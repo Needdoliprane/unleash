@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Button } from "react-aria-components";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
+import { Button, Dialog, Modal, ModalOverlay } from "react-aria-components";
 import { AgentTreePanel } from "./components/AgentTreePanel";
 import { DiffAndReportPanel } from "./components/DiffAndReportPanel";
 import { InspectorPanel } from "./components/InspectorPanel";
@@ -82,6 +90,9 @@ export function App({
   const [paletteQuery, setPaletteQuery] = useState("");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const paletteInputRef = useRef<HTMLInputElement | null>(null);
+  const paletteDialogRef = useRef<HTMLDivElement | null>(null);
+  const paletteOpenerRef = useRef<HTMLElement | null>(null);
+  const wasPaletteOpenRef = useRef(false);
 
   const hasInspector =
     activeSpace === "overview" ||
@@ -122,27 +133,69 @@ export function App({
     setLiveStatus(`Espace actif : ${def.label}`);
   }, []);
 
+  const openPalette = useCallback(() => {
+    const activeEl = document.activeElement;
+    paletteOpenerRef.current = activeEl instanceof HTMLElement ? activeEl : null;
+    setPaletteOpen(true);
+  }, []);
+
+  const closePalette = useCallback(() => {
+    setPaletteOpen(false);
+  }, []);
+
   useEffect(() => {
     const onGlobalKeyDown = (event: globalThis.KeyboardEvent): void => {
-      if ((event.ctrlKey || event.metaKey) && (event.key === "k" || event.key === "p")) {
+      const keyLower = event.key.toLowerCase();
+      if ((event.ctrlKey || event.metaKey) && (keyLower === "k" || keyLower === "p")) {
         event.preventDefault();
-        setPaletteOpen((open) => !open);
+        if (paletteOpen) {
+          closePalette();
+        } else {
+          openPalette();
+        }
       } else if (event.key === "Escape" && paletteOpen) {
         event.preventDefault();
-        setPaletteOpen(false);
+        closePalette();
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => {
       window.removeEventListener("keydown", onGlobalKeyDown);
     };
-  }, [paletteOpen]);
+  }, [closePalette, openPalette, paletteOpen]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (paletteOpen) {
+      wasPaletteOpenRef.current = true;
       paletteInputRef.current?.focus();
+    } else if (wasPaletteOpenRef.current) {
+      wasPaletteOpenRef.current = false;
+      paletteOpenerRef.current?.focus();
     }
   }, [paletteOpen]);
+
+  const handlePaletteKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    if (event.key !== "Tab" || !paletteDialogRef.current) {
+      return;
+    }
+    const focusables = Array.from(
+      paletteDialogRef.current.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    if (focusables.length === 0) {
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last?.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first?.focus();
+    }
+  };
 
   const handleTabKeyDown = (index: number, event: KeyboardEvent<HTMLButtonElement>): void => {
     let nextIndex: number | null = null;
@@ -202,25 +255,28 @@ export function App({
         </div>
 
         <div className="header-meta">
+          <span
+            className={showsMissionFixture ? "mono" : "sr-only"}
+            role="status"
+            aria-live="polite"
+            data-testid="app-live-status"
+          >
+            {liveStatus}
+          </span>
           {showsMissionFixture ? (
-            <>
-              <span className="mono" role="status" aria-live="polite">
-                {liveStatus}
-              </span>
-              <Button
-                className="control-button"
-                onPress={() => {
-                  void handleRefreshAstFromHost();
-                }}
-              >
-                Rafraîchir AST Rust
-              </Button>
-            </>
+            <Button
+              className="control-button"
+              onPress={() => {
+                void handleRefreshAstFromHost();
+              }}
+            >
+              Rafraîchir AST Rust
+            </Button>
           ) : null}
           <Button
             className="control-button"
             onPress={() => {
-              setPaletteOpen(true);
+              openPalette();
             }}
           >
             Palette (Ctrl+K)
@@ -237,87 +293,92 @@ export function App({
         </div>
       </header>
 
-      {paletteOpen ? (
-        <div
-          className="palette-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Palette de commandes OVPT Unleash"
-        >
-          <div className="palette-dialog panel-card">
-            <div className="panel-header">
-              <h2 className="panel-title">Palette — 10 espaces &amp; 58 groupes PAR</h2>
-              <Button
-                className="control-button"
-                onPress={() => {
-                  setPaletteOpen(false);
-                }}
-              >
-                Fermer (Échap)
-              </Button>
-            </div>
-            <label className="space-field">
-              <span>Filtrer espace, groupe PAR ou opération</span>
-              <input
-                ref={paletteInputRef}
-                type="search"
-                className="control-input"
-                placeholder="Ex : PAR-SKILLS-01, Settings, BeginSecretImport…"
-                value={paletteQuery}
-                onChange={(e) => {
-                  setPaletteQuery(e.currentTarget.value);
-                }}
-              />
-            </label>
-            <div className="palette-section">
-              <h3>Espaces GUI</h3>
-              <div className="space-shortcuts">
-                {SPACE_DEFINITIONS.filter((s) => {
-                  const q = paletteQuery.trim().toLowerCase();
-                  return (
-                    !q ||
-                    s.label.toLowerCase().includes(q) ||
-                    s.description.toLowerCase().includes(q) ||
-                    s.parityGroupIds.some((id) => id.toLowerCase().includes(q))
-                  );
-                }).map((space) => (
-                  <Button
-                    key={space.id}
-                    className="control-button"
-                    onPress={() => {
-                      selectSpace(space.id);
-                      setPaletteOpen(false);
-                    }}
-                  >
-                    {space.label} ({space.groupCountLabel})
-                  </Button>
-                ))}
+      <ModalOverlay
+        className="palette-backdrop"
+        isOpen={paletteOpen}
+        onOpenChange={(open) => {
+          if (!open) {
+            closePalette();
+          }
+        }}
+        isDismissable
+      >
+        <Modal className="palette-modal">
+          <Dialog aria-label="Palette de commandes OVPT Unleash">
+            <div
+              ref={paletteDialogRef}
+              className="palette-dialog panel-card"
+              onKeyDown={handlePaletteKeyDown}
+            >
+              <div className="panel-header">
+                <h2 className="panel-title">Palette — 10 espaces &amp; 58 groupes PAR</h2>
+                <Button className="control-button" onPress={closePalette}>
+                  Fermer (Échap)
+                </Button>
               </div>
-            </div>
-            <div className="palette-section">
-              <h3>Groupes de parité correspondants</h3>
-              <ul className="space-list">
-                {filteredPaletteGroups.map((group) => (
-                  <li key={group.id} className="space-list-row">
-                    <div>
-                      <strong className="mono">{group.id}</strong> — {group.title}
-                    </div>
+              <label className="space-field">
+                <span>Filtrer espace, groupe PAR ou opération</span>
+                <input
+                  ref={paletteInputRef}
+                  type="search"
+                  className="control-input"
+                  placeholder="Ex : PAR-SKILLS-01, Settings, BeginSecretImport…"
+                  value={paletteQuery}
+                  onChange={(e) => {
+                    setPaletteQuery(e.currentTarget.value);
+                  }}
+                />
+              </label>
+              <div className="palette-section">
+                <h3>Espaces GUI</h3>
+                <div className="space-shortcuts">
+                  {SPACE_DEFINITIONS.filter((s) => {
+                    const q = paletteQuery.trim().toLowerCase();
+                    return (
+                      !q ||
+                      s.label.toLowerCase().includes(q) ||
+                      s.description.toLowerCase().includes(q) ||
+                      s.parityGroupIds.some((id) => id.toLowerCase().includes(q))
+                    );
+                  }).map((space) => (
                     <Button
+                      key={space.id}
                       className="control-button"
                       onPress={() => {
-                        selectSpace(group.spaceId);
-                        setPaletteOpen(false);
+                        selectSpace(space.id);
+                        closePalette();
                       }}
                     >
-                      Aller à {getSpaceDefinition(group.spaceId).label}
+                      {space.label} ({space.groupCountLabel})
                     </Button>
-                  </li>
-                ))}
-              </ul>
+                  ))}
+                </div>
+              </div>
+              <div className="palette-section">
+                <h3>Groupes de parité correspondants</h3>
+                <ul className="space-list">
+                  {filteredPaletteGroups.map((group) => (
+                    <li key={group.id} className="space-list-row">
+                      <div>
+                        <strong className="mono">{group.id}</strong> — {group.title}
+                      </div>
+                      <Button
+                        className="control-button"
+                        onPress={() => {
+                          selectSpace(group.spaceId);
+                          closePalette();
+                        }}
+                      >
+                        Aller à {getSpaceDefinition(group.spaceId).label}
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             </div>
-          </div>
-        </div>
-      ) : null}
+          </Dialog>
+        </Modal>
+      </ModalOverlay>
 
       <div className="workspace-grid" data-space={activeSpace}>
         <nav className="sidebar-nav" aria-label="Espaces principaux OVPT Unleash">
@@ -327,12 +388,15 @@ export function App({
               return (
                 <button
                   key={space.id}
+                  id={`space-tab-${space.id}`}
                   ref={(el) => {
                     tabRefs.current[index] = el;
                   }}
                   type="button"
                   role="tab"
                   aria-selected={isSelected}
+                  aria-controls={`space-panel-${space.id}`}
+                  tabIndex={isSelected ? 0 : -1}
                   data-selected={isSelected}
                   className="nav-button"
                   onKeyDown={(event) => {
@@ -353,38 +417,72 @@ export function App({
         </nav>
 
         <main className="main-column" aria-label={`Espace ${activeSpaceDef.label}`}>
-          {activeSpace === "overview" ? (
-            <>
-              <section className="mission-header-card" aria-labelledby="mission-heading">
-                <h2 id="mission-heading" className="mission-title">
-                  {M0_MISSION_SUMMARY.title}
-                </h2>
-                <p className="mission-objective">{M0_MISSION_SUMMARY.objective}</p>
-                <div className="status-strip">
-                  <span className="badge">Responsable : {M0_MISSION_SUMMARY.ownerLabel}</span>
-                  <span className="badge badge-danger">
-                    {M0_MISSION_SUMMARY.blockedIntegrationNote}
-                  </span>
-                  <span className="badge badge-attention">
-                    {M0_MISSION_SUMMARY.staleDocumentNote}
-                  </span>
-                  <span className="badge badge-unknown">
-                    Coût : est. {M0_MISSION_SUMMARY.cost.estimatedUsd} / eng.{" "}
-                    {M0_MISSION_SUMMARY.cost.committedUsd} / conf.{" "}
-                    {M0_MISSION_SUMMARY.cost.confirmedUsd}
-                    {M0_MISSION_SUMMARY.cost.hasUnknownUsage ? " (+ usage inconnu)" : ""}
-                  </span>
-                </div>
-              </section>
+          <div
+            id={`space-panel-${activeSpace}`}
+            role="tabpanel"
+            aria-labelledby={`space-tab-${activeSpace}`}
+            className="space-tabpanel"
+          >
+            {activeSpace === "overview" ? (
+              <>
+                <section className="mission-header-card" aria-labelledby="mission-heading">
+                  <h2 id="mission-heading" className="mission-title">
+                    {M0_MISSION_SUMMARY.title}
+                  </h2>
+                  <p className="mission-objective">{M0_MISSION_SUMMARY.objective}</p>
+                  <div className="status-strip">
+                    <span className="badge">Responsable : {M0_MISSION_SUMMARY.ownerLabel}</span>
+                    <span className="badge badge-danger">
+                      {M0_MISSION_SUMMARY.blockedIntegrationNote}
+                    </span>
+                    <span className="badge badge-attention">
+                      {M0_MISSION_SUMMARY.staleDocumentNote}
+                    </span>
+                    <span className="badge badge-unknown">
+                      Coût : est. {M0_MISSION_SUMMARY.cost.estimatedUsd} / eng.{" "}
+                      {M0_MISSION_SUMMARY.cost.committedUsd} / conf.{" "}
+                      {M0_MISSION_SUMMARY.cost.confirmedUsd}
+                      {M0_MISSION_SUMMARY.cost.hasUnknownUsage ? " (+ usage inconnu)" : ""}
+                    </span>
+                  </div>
+                </section>
 
-              <OverviewSpace
+                <OverviewSpace
+                  transport={transport}
+                  daemonStatus={daemonStatus}
+                  onNavigateSpace={selectSpace}
+                  autoLoad={false}
+                />
+
+                <AgentTreePanel
+                  agents={agents}
+                  pool={M0_MISSION_SUMMARY.pool}
+                  selectedAgentId={selectedAgent?.id ?? null}
+                  onSelectAgent={(agent) => {
+                    setSelectedAgent(agent);
+                    setLiveStatus(`Agent sélectionné : ${agent.name}`);
+                  }}
+                />
+
+                <TimelinePanel
+                  totalEvents={eventTotalCount}
+                  laggingCount={0}
+                  selectedEventId={selectedEvent?.envelope.event_id ?? null}
+                  onSelectEvent={(item) => {
+                    setSelectedEvent(item);
+                    setLiveStatus(`Événement sélectionné : #${String(item.envelope.sequence)}`);
+                  }}
+                />
+
+                <DiffAndReportPanel diff={diff} reportAst={reportAst} />
+
+                <TerminalPanel terminal={M0_TERMINAL_INITIAL} transport={transport} />
+              </>
+            ) : null}
+
+            {activeSpace === "agents" ? (
+              <AgentsSpace
                 transport={transport}
-                daemonStatus={daemonStatus}
-                onNavigateSpace={selectSpace}
-                autoLoad={false}
-              />
-
-              <AgentTreePanel
                 agents={agents}
                 pool={M0_MISSION_SUMMARY.pool}
                 selectedAgentId={selectedAgent?.id ?? null}
@@ -393,8 +491,17 @@ export function App({
                   setLiveStatus(`Agent sélectionné : ${agent.name}`);
                 }}
               />
+            ) : null}
 
-              <TimelinePanel
+            {activeSpace === "conversations" ? <MissionsSpace transport={transport} /> : null}
+
+            {activeSpace === "workspaces" ? (
+              <WorkspacesSpace transport={transport} diff={diff} reportAst={reportAst} />
+            ) : null}
+
+            {activeSpace === "workflows" ? (
+              <WorkflowsSpace
+                transport={transport}
                 totalEvents={eventTotalCount}
                 laggingCount={0}
                 selectedEventId={selectedEvent?.envelope.event_id ?? null}
@@ -403,80 +510,44 @@ export function App({
                   setLiveStatus(`Événement sélectionné : #${String(item.envelope.sequence)}`);
                 }}
               />
+            ) : null}
 
-              <DiffAndReportPanel diff={diff} reportAst={reportAst} />
+            {activeSpace === "skills" ? <StudioSpace transport={transport} /> : null}
 
-              <TerminalPanel terminal={M0_TERMINAL_INITIAL} transport={transport} />
-            </>
-          ) : null}
+            {activeSpace === "knowledge" ? (
+              <KnowledgeSpace transport={transport} diff={diff} reportAst={reportAst} />
+            ) : null}
 
-          {activeSpace === "agents" ? (
-            <AgentsSpace
-              transport={transport}
-              agents={agents}
-              pool={M0_MISSION_SUMMARY.pool}
-              selectedAgentId={selectedAgent?.id ?? null}
-              onSelectAgent={(agent) => {
-                setSelectedAgent(agent);
-                setLiveStatus(`Agent sélectionné : ${agent.name}`);
-              }}
-            />
-          ) : null}
+            {activeSpace === "activity" ? (
+              <>
+                <TerminalsSpace transport={transport} showActivityHeading />
+                <TimelinePanel
+                  totalEvents={eventTotalCount}
+                  laggingCount={0}
+                  selectedEventId={selectedEvent?.envelope.event_id ?? null}
+                  onSelectEvent={(item) => {
+                    setSelectedEvent(item);
+                    setLiveStatus(`Événement sélectionné : #${String(item.envelope.sequence)}`);
+                  }}
+                />
+                <AgentTreePanel
+                  agents={agents}
+                  pool={M0_MISSION_SUMMARY.pool}
+                  selectedAgentId={selectedAgent?.id ?? null}
+                  onSelectAgent={(agent) => {
+                    setSelectedAgent(agent);
+                    setLiveStatus(`Agent sélectionné : ${agent.name}`);
+                  }}
+                />
+              </>
+            ) : null}
 
-          {activeSpace === "conversations" ? <MissionsSpace transport={transport} /> : null}
+            {activeSpace === "reports" ? (
+              <ReportsSpace transport={transport} diff={diff} reportAst={reportAst} />
+            ) : null}
 
-          {activeSpace === "workspaces" ? (
-            <WorkspacesSpace transport={transport} diff={diff} reportAst={reportAst} />
-          ) : null}
-
-          {activeSpace === "workflows" ? (
-            <WorkflowsSpace
-              transport={transport}
-              totalEvents={eventTotalCount}
-              laggingCount={0}
-              selectedEventId={selectedEvent?.envelope.event_id ?? null}
-              onSelectEvent={(item) => {
-                setSelectedEvent(item);
-                setLiveStatus(`Événement sélectionné : #${String(item.envelope.sequence)}`);
-              }}
-            />
-          ) : null}
-
-          {activeSpace === "skills" ? <StudioSpace transport={transport} /> : null}
-
-          {activeSpace === "knowledge" ? (
-            <KnowledgeSpace transport={transport} diff={diff} reportAst={reportAst} />
-          ) : null}
-
-          {activeSpace === "activity" ? (
-            <>
-              <TerminalsSpace transport={transport} showActivityHeading />
-              <TimelinePanel
-                totalEvents={eventTotalCount}
-                laggingCount={0}
-                selectedEventId={selectedEvent?.envelope.event_id ?? null}
-                onSelectEvent={(item) => {
-                  setSelectedEvent(item);
-                  setLiveStatus(`Événement sélectionné : #${String(item.envelope.sequence)}`);
-                }}
-              />
-              <AgentTreePanel
-                agents={agents}
-                pool={M0_MISSION_SUMMARY.pool}
-                selectedAgentId={selectedAgent?.id ?? null}
-                onSelectAgent={(agent) => {
-                  setSelectedAgent(agent);
-                  setLiveStatus(`Agent sélectionné : ${agent.name}`);
-                }}
-              />
-            </>
-          ) : null}
-
-          {activeSpace === "reports" ? (
-            <ReportsSpace transport={transport} diff={diff} reportAst={reportAst} />
-          ) : null}
-
-          {activeSpace === "settings" ? <SettingsSpace transport={transport} /> : null}
+            {activeSpace === "settings" ? <SettingsSpace transport={transport} /> : null}
+          </div>
         </main>
 
         {hasInspector ? (

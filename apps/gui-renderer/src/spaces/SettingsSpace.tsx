@@ -9,16 +9,18 @@ import { newUuid } from "../ipc/uuid";
 import { ConnectorsSpace } from "./ConnectorsSpace";
 import {
   CommandFeedbackBox,
-  DEFAULT_AGGREGATE_UUID,
-  DEFAULT_PROJECT_UUID,
   ParityOperationDrawer,
   QueryStateView,
   SpaceSubNav,
   asOptionalRecord,
   asRecord,
   decodeRecordList,
+  isValidUuid,
   readNumber,
+  readOptionalNumber,
+  readOptionalString,
   readString,
+  useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
 
@@ -30,20 +32,30 @@ type GuardHealthSummary = {
 };
 
 type PolicySummaryView = {
-  readonly isolationMode: string;
-  readonly policyVersionsCount: number;
+  readonly effectiveIsolationMode: "standard" | "strict" | null;
+  readonly globalPolicyRevision: number | null;
+  readonly projectPolicyRevision: number | null;
+  readonly activeSuspensionsCount: number;
+  readonly activeRevocationsCount: number;
 };
 
 type SettingsPoolView = {
+  readonly revision: number;
   readonly maxActiveExecutions: number;
   readonly controlReserveMode: string;
   readonly controlReservedUnits: number;
+  readonly controlBurstLimit: number;
+  readonly checkpointEscalationS: number;
+  readonly projectWeight: number;
   readonly retentionVersion: string;
+  readonly modelPolicyVersionsCount: number;
 };
 
 type SecretRefRow = {
   readonly refId: string;
+  readonly aggregateId: string | null;
   readonly status: string;
+  readonly revision: number;
 };
 
 function decodeGuardHealth(value: unknown): GuardHealthSummary {
@@ -69,10 +81,17 @@ function decodeGuardHealth(value: unknown): GuardHealthSummary {
 
 function decodePolicySummary(value: unknown): PolicySummaryView {
   const rec = asRecord(value);
-  const versions = Array.isArray(rec.model_policy_versions) ? rec.model_policy_versions : [];
+  const rawMode = readOptionalString(rec, "effective_isolation_mode");
+  const effectiveIsolationMode =
+    rawMode === "standard" || rawMode === "strict" ? rawMode : null;
+  const globalPolicy = asOptionalRecord(rec.global_policy);
+  const projectPolicy = asOptionalRecord(rec.project_policy);
   return {
-    isolationMode: readString(rec, "isolation_mode", "standard"),
-    policyVersionsCount: versions.length,
+    effectiveIsolationMode,
+    globalPolicyRevision: globalPolicy ? readOptionalNumber(globalPolicy, "revision") : null,
+    projectPolicyRevision: projectPolicy ? readOptionalNumber(projectPolicy, "revision") : null,
+    activeSuspensionsCount: readNumber(rec, "active_suspensions_count", 0),
+    activeRevocationsCount: readNumber(rec, "active_revocations_count", 0),
   };
 }
 
@@ -80,38 +99,71 @@ function decodeSettings(value: unknown): SettingsPoolView {
   const rec = asRecord(value);
   const pool = asOptionalRecord(rec.execution_pool);
   const retention = asOptionalRecord(rec.retention_policy);
+  const modelPolicies = Array.isArray(rec.model_policy_versions) ? rec.model_policy_versions : [];
   return {
+    revision: readNumber(rec, "revision", 1),
     maxActiveExecutions: pool ? readNumber(pool, "max_active_executions", 5) : 5,
     controlReserveMode: pool ? readString(pool, "control_reserve_mode", "soft") : "soft",
     controlReservedUnits: pool ? readNumber(pool, "control_reserved_units", 1) : 1,
+    controlBurstLimit: pool ? readNumber(pool, "control_burst_limit", 2) : 2,
+    checkpointEscalationS: pool ? readNumber(pool, "checkpoint_escalation_s", 60) : 60,
+    projectWeight: pool ? readNumber(pool, "project_weight", 1) : 1,
     retentionVersion: retention
       ? readString(retention, "policy_version", "unleash.retention.default.v1")
       : "unleash.retention.default.v1",
+    modelPolicyVersionsCount: modelPolicies.length,
   };
 }
 
 function decodeSecretRefs(value: unknown): SecretRefRow[] {
-  return decodeRecordList(value, ["references", "items"]).map((rec, idx) => ({
-    refId: readString(rec, "ref_id", `sec-${String(idx)}`),
-    status: readString(rec, "status", "configured"),
-  }));
+  return decodeRecordList(value, ["references", "items"]).map((rec, idx) => {
+    const refId = readString(rec, "ref_id", `sec-${String(idx)}`);
+    return {
+      refId,
+      aggregateId: isValidUuid(refId) ? refId : readOptionalString(rec, "secret_ref_id"),
+      status: readString(rec, "status", "active"),
+      revision: readNumber(rec, "revision", 1),
+    };
+  });
+}
+
+function decodeDaemonMeta(value: unknown): {
+  readonly authorityGeneration: string | null;
+  readonly revision: number | null;
+} {
+  const rec = asRecord(value);
+  return {
+    authorityGeneration: readOptionalString(rec, "authority_generation"),
+    revision: readOptionalNumber(rec, "revision"),
+  };
 }
 
 function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }) {
   const [attempt, setAttempt] = useState(0);
-  const [poolLimit, setPoolLimit] = useState(5);
-  const [subjectId, setSubjectId] = useState(DEFAULT_AGGREGATE_UUID);
+  const [poolLimitInput, setPoolLimitInput] = useState<number | null>(null);
+  const [policyScopeKind, setPolicyScopeKind] = useState<"project" | "global">("project");
+  const [targetIsolation, setTargetIsolation] = useState<"strict" | "standard">("strict");
+  const [subjectId, setSubjectId] = useState("");
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
   const settingsReq = useMemo<GuiQueryInput>(
     () => ({ project_id: null, payload: { scope_kind: "user", scope_id: "default" } }),
     [],
   );
 
+  const daemonRead = useIpcRead(transport, "GetDaemonStatus", emptyReq, decodeDaemonMeta, attempt);
+  const projectsDir = useProjectDirectory(transport, null, attempt);
+  const activeProject = projectsDir.selectedProjectId;
+
+  const policyReq = useMemo<GuiQueryInput>(
+    () => ({ project_id: policyScopeKind === "project" ? activeProject : null, payload: {} }),
+    [activeProject, policyScopeKind],
+  );
+
   const guardRead = useIpcRead(transport, "ReadGuardHealth", emptyReq, decodeGuardHealth, attempt);
   const policyRead = useIpcRead(
     transport,
     "ReadPolicySummary",
-    emptyReq,
+    policyReq,
     decodePolicySummary,
     attempt,
   );
@@ -120,7 +172,21 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, refresh);
+  const cmd = useSpaceCommand(transport, () => {
+    refresh();
+  });
+
+  const authorityGeneration =
+    daemonRead.state === "ready" ? daemonRead.data.authorityGeneration : null;
+  const loadedSettings = settingsRead.state === "ready" ? settingsRead.data : null;
+  const effectivePoolLimit = poolLimitInput ?? loadedSettings?.maxActiveExecutions ?? 5;
+  const canSubmitPolicy =
+    policyScopeKind === "global"
+      ? Boolean(authorityGeneration && isValidUuid(authorityGeneration))
+      : Boolean(activeProject && isValidUuid(activeProject));
+  const canSubmitSettings = Boolean(
+    authorityGeneration && isValidUuid(authorityGeneration) && loadedSettings,
+  );
 
   return (
     <section className="panel-card space-panel" aria-label="Politiques, AI-Guard et Isolation">
@@ -194,18 +260,27 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
                   <dd>
                     <span
                       className={`badge ${
-                        policy.isolationMode === "strict" ? "badge-success" : "badge-attention"
+                        policy.effectiveIsolationMode === "strict"
+                          ? "badge-success"
+                          : policy.effectiveIsolationMode === "standard"
+                            ? "badge-attention"
+                            : "badge-unknown"
                       }`}
                     >
-                      {policy.isolationMode === "strict"
+                      {policy.effectiveIsolationMode === "strict"
                         ? "strict (confinement OS Seatbelt/bubblewrap)"
-                        : "standard (non confiné — même UID OS)"}
+                        : policy.effectiveIsolationMode === "standard"
+                          ? "standard (non confiné — même UID OS)"
+                          : "non renseigné"}
                     </span>
                   </dd>
                 </div>
                 <div>
-                  <dt>Versions politique modèle</dt>
-                  <dd className="mono">{String(policy.policyVersionsCount)}</dd>
+                  <dt>Suspensions / Révocations actives</dt>
+                  <dd className="mono">
+                    {String(policy.activeSuspensionsCount)} /{" "}
+                    {String(policy.activeRevocationsCount)}
+                  </dd>
                 </div>
               </dl>
             )}
@@ -218,17 +293,50 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
             onRetry={refresh}
           >
             {(settings) => (
-              <p className="mono" style={{ marginTop: "8px" }}>
+              <p className="mono space-mt-2">
                 Pool : {String(settings.maxActiveExecutions)}/50 · réserve{" "}
                 {settings.controlReserveMode} ({String(settings.controlReservedUnits)}) · rétention{" "}
-                {settings.retentionVersion}
+                {settings.retentionVersion} · {String(settings.modelPolicyVersionsCount)} politiques
+                modèle (rev {String(settings.revision)})
               </p>
             )}
           </QueryStateView>
         </section>
       </div>
 
-      <div className="space-inline-form" style={{ marginTop: "12px" }}>
+      <div className="space-form-grid">
+        <label className="space-field">
+          <span>Portée SetPolicy</span>
+          <select
+            className="control-input mono"
+            value={policyScopeKind}
+            onChange={(e) => {
+              const v = e.currentTarget.value;
+              if (v === "project" || v === "global") {
+                setPolicyScopeKind(v);
+              }
+            }}
+          >
+            <option value="project">project ({activeProject ?? "aucun projet"})</option>
+            <option value="global">global</option>
+          </select>
+        </label>
+        <label className="space-field">
+          <span>Mode d&apos;isolation cible</span>
+          <select
+            className="control-input mono"
+            value={targetIsolation}
+            onChange={(e) => {
+              const v = e.currentTarget.value;
+              if (v === "strict" || v === "standard") {
+                setTargetIsolation(v);
+              }
+            }}
+          >
+            <option value="strict">strict</option>
+            <option value="standard">standard</option>
+          </select>
+        </label>
         <label className="space-field">
           <span>Plafond pool global (1..50)</span>
           <input
@@ -236,17 +344,18 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
             min={1}
             max={50}
             className="control-input mono"
-            value={poolLimit}
+            value={effectivePoolLimit}
             onChange={(e) => {
-              setPoolLimit(Number(e.currentTarget.value) || 5);
+              setPoolLimitInput(Math.max(1, Math.min(50, Number(e.currentTarget.value) || 5)));
             }}
           />
         </label>
         <label className="space-field">
-          <span>Sujet ciblé (Guard)</span>
+          <span>Sujet / action ciblé (UUID, Guard)</span>
           <input
             className="control-input mono"
             value={subjectId}
+            placeholder="UUID sujet ou action Guard…"
             onChange={(e) => {
               setSubjectId(e.currentTarget.value);
             }}
@@ -254,37 +363,70 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
         </label>
       </div>
 
-      <div className="space-actions" style={{ marginTop: "8px" }}>
+      <div className="space-actions space-mt-2">
         <Button
           className="control-button control-button-primary"
+          isDisabled={!canSubmitPolicy}
           onPress={() => {
-            void cmd.submit("SetPolicy", {
-              projectId: DEFAULT_PROJECT_UUID,
-              aggregateId: DEFAULT_PROJECT_UUID,
-              expectedRevision: 1,
-              payload: {
-                scope_kind: "project",
-                scope_id: DEFAULT_PROJECT_UUID,
-                isolation_mode: "strict",
-                policy_version: "v1",
-                reason: "Activation confinement strict Q-05",
-              },
-            });
+            if (!canSubmitPolicy) {
+              return;
+            }
+            const policyState = policyRead.state === "ready" ? policyRead.data : null;
+            if (policyScopeKind === "global" && authorityGeneration) {
+              void cmd.submit("SetPolicy", {
+                projectId: null,
+                aggregateId: authorityGeneration,
+                expectedRevision: policyState?.globalPolicyRevision ?? 0,
+                payload: {
+                  scope_kind: "global",
+                  scope_id: "global",
+                  isolation_mode: targetIsolation,
+                  policy_version: "v1",
+                  reason: `Application isolation ${targetIsolation} Q-05`,
+                },
+              });
+            } else if (activeProject) {
+              void cmd.submit("SetPolicy", {
+                projectId: activeProject,
+                aggregateId: activeProject,
+                expectedRevision: policyState?.projectPolicyRevision ?? 0,
+                payload: {
+                  scope_kind: "project",
+                  scope_id: activeProject,
+                  isolation_mode: targetIsolation,
+                  policy_version: "v1",
+                  reason: `Application isolation ${targetIsolation} Q-05`,
+                },
+              });
+            }
           }}
         >
           Appliquer isolation strict (SetPolicy)
         </Button>
         <Button
           className="control-button"
+          isDisabled={!canSubmitSettings}
           onPress={() => {
+            if (!authorityGeneration || !loadedSettings) {
+              return;
+            }
             void cmd.submit("SetSettings", {
               projectId: null,
-              aggregateId: DEFAULT_AGGREGATE_UUID,
-              expectedRevision: 1,
+              aggregateId: authorityGeneration,
+              expectedRevision: loadedSettings.revision,
               payload: {
                 scope_kind: "user",
                 scope_id: "default",
-                patch: { execution_pool: { max_active_executions: poolLimit } },
+                patch: {
+                  execution_pool: {
+                    max_active_executions: effectivePoolLimit,
+                    control_reserve_mode: loadedSettings.controlReserveMode,
+                    control_reserved_units: loadedSettings.controlReservedUnits,
+                    control_burst_limit: loadedSettings.controlBurstLimit,
+                    checkpoint_escalation_s: loadedSettings.checkpointEscalationS,
+                    project_weight: loadedSettings.projectWeight,
+                  },
+                },
               },
             });
           }}
@@ -293,29 +435,20 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
         </Button>
         <Button
           className="control-button"
+          isDisabled={!isValidUuid(subjectId)}
           onPress={() => {
+            if (!isValidUuid(subjectId)) {
+              return;
+            }
             void cmd.submit("SuspendSubject", {
               projectId: null,
-              aggregateId: subjectId,
+              aggregateId: subjectId.trim(),
               expectedRevision: 1,
               payload: { reason: "Suspension préventive" },
             });
           }}
         >
           Suspendre sujet
-        </Button>
-        <Button
-          className="control-button"
-          onPress={() => {
-            void cmd.submit("ResolveActionApproval", {
-              projectId: DEFAULT_PROJECT_UUID,
-              aggregateId: subjectId,
-              expectedRevision: 1,
-              payload: { decision: "approve", reason: "Approbation humaine explicite" },
-            });
-          }}
-        >
-          Approuver action Guard
         </Button>
       </div>
 
@@ -337,6 +470,7 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
   const [attempt, setAttempt] = useState(0);
   const [namespace, setNamespace] = useState("providers.openai");
   const [purpose, setPurpose] = useState("api_key");
+  const [selectedRefId, setSelectedRefId] = useState<string | null>(null);
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
   const secretRefsRead = useIpcRead(
     transport,
@@ -348,7 +482,25 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, refresh);
+  const cmd = useSpaceCommand(transport, () => {
+    refresh();
+  });
+
+  const refs = useMemo(
+    () => (secretRefsRead.state === "ready" ? secretRefsRead.data : []),
+    [secretRefsRead],
+  );
+  const selectedRef = useMemo(() => {
+    if (selectedRefId) {
+      const found = refs.find((r) => r.refId === selectedRefId);
+      if (found) {
+        return found;
+      }
+    }
+    return refs[0] ?? null;
+  }, [refs, selectedRefId]);
+
+  const revocableUuid = selectedRef?.aggregateId ?? null;
 
   return (
     <section className="panel-card space-panel" aria-label="Import natif de secrets OS">
@@ -372,19 +524,34 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
         emptyLabel="Aucune référence de secret enregistrée."
         onRetry={refresh}
       >
-        {(refs) => (
+        {(items) => (
           <ul className="space-list">
-            {refs.map((item) => (
-              <li key={item.refId} className="space-list-row">
+            {items.map((item) => (
+              <li
+                key={item.refId}
+                className="space-list-row"
+                data-selected={selectedRef?.refId === item.refId}
+              >
                 <strong className="mono">{item.refId}</strong>
-                <span className="badge badge-success">{item.status}</span>
+                <div className="header-meta">
+                  <span className="badge badge-success">{item.status}</span>
+                  <Button
+                    className="control-button"
+                    aria-pressed={selectedRef?.refId === item.refId}
+                    onPress={() => {
+                      setSelectedRefId(item.refId);
+                    }}
+                  >
+                    Cibler
+                  </Button>
+                </div>
               </li>
             ))}
           </ul>
         )}
       </QueryStateView>
 
-      <div className="space-inline-form" style={{ marginTop: "12px" }}>
+      <div className="space-inline-form">
         <label className="space-field">
           <span>Namespace cible</span>
           <input
@@ -407,7 +574,7 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
         </label>
       </div>
 
-      <div className="space-actions" style={{ marginTop: "8px" }}>
+      <div className="space-actions space-mt-2">
         <Button
           className="control-button control-button-primary"
           onPress={() => {
@@ -423,12 +590,16 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
         </Button>
         <Button
           className="control-button"
+          isDisabled={!revocableUuid || !selectedRef}
           onPress={() => {
+            if (!revocableUuid || !selectedRef) {
+              return;
+            }
             void cmd.submit("RevokeSecretReference", {
               projectId: null,
-              aggregateId: DEFAULT_AGGREGATE_UUID,
-              expectedRevision: 1,
-              payload: { namespace, revocation: "local_only" },
+              aggregateId: revocableUuid,
+              expectedRevision: selectedRef.revision,
+              payload: { secret_ref_id: selectedRef.refId, revocation: "local_only" },
             });
           }}
         >
@@ -452,24 +623,21 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
 
 function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
   const [attempt, setAttempt] = useState(0);
+  const [confirmStopDaemon, setConfirmStopDaemon] = useState(false);
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
-  const statusRead = useIpcRead(
-    transport,
-    "GetDaemonStatus",
-    emptyReq,
-    (v) => asRecord(v),
-    attempt,
-  );
+  const statusRead = useIpcRead(transport, "GetDaemonStatus", emptyReq, decodeDaemonMeta, attempt);
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, refresh);
+  const cmd = useSpaceCommand(transport, () => {
+    refresh();
+  });
 
-  const generation =
-    statusRead.state === "ready"
-      ? readString(statusRead.data, "authority_generation", DEFAULT_AGGREGATE_UUID)
-      : DEFAULT_AGGREGATE_UUID;
-  const daemonRev = statusRead.state === "ready" ? readNumber(statusRead.data, "revision", 1) : 1;
+  const generation = statusRead.state === "ready" ? statusRead.data.authorityGeneration : null;
+  const daemonRev = statusRead.state === "ready" ? statusRead.data.revision : null;
+  const canStopDaemon = Boolean(
+    generation && isValidUuid(generation) && daemonRev !== null && confirmStopDaemon,
+  );
 
   return (
     <section className="panel-card space-panel" aria-label="Maintenance, rétention et daemon">
@@ -517,9 +685,26 @@ function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
         >
           Purger historique (PurgeHistory)
         </Button>
+      </div>
+
+      <div className="space-warning-box space-mt-3">
+        <label className="space-checkbox">
+          <input
+            type="checkbox"
+            checked={confirmStopDaemon}
+            onChange={(e) => {
+              setConfirmStopDaemon(e.currentTarget.checked);
+            }}
+          />
+          <span>Confirmer l&apos;arrêt contrôlé du daemon local (StopDaemon)</span>
+        </label>
         <Button
           className="control-button"
+          isDisabled={!canStopDaemon}
           onPress={() => {
+            if (!generation || daemonRev === null) {
+              return;
+            }
             void cmd.submit("StopDaemon", {
               projectId: null,
               aggregateId: generation,
@@ -546,7 +731,11 @@ function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
         }}
       />
 
-      <ParityOperationDrawer spaceId="settings" transport={transport} />
+      <ParityOperationDrawer
+        spaceId="settings"
+        transport={transport}
+        defaultAggregateId={generation}
+      />
     </section>
   );
 }
@@ -558,7 +747,7 @@ export function SettingsSpace({ transport }: { transport: TransportAdapter }) {
   >("profiles");
 
   return (
-    <div className="space-stack" aria-labelledby={headingId}>
+    <section className="space-stack" aria-labelledby={headingId}>
       <div className="panel-card space-subnav-bar">
         <h2 id={headingId} className="sr-only">
           Espace Paramètres et Maintenance
@@ -592,6 +781,6 @@ export function SettingsSpace({ transport }: { transport: TransportAdapter }) {
       {subView === "secrets" ? <NativeSecretsSection transport={transport} /> : null}
       {subView === "connectors" ? <ConnectorsSpace transport={transport} /> : null}
       {subView === "maintenance" ? <MaintenanceSection transport={transport} /> : null}
-    </div>
+    </section>
   );
 }

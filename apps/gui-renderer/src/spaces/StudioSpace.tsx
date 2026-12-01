@@ -7,44 +7,59 @@ import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import {
   CommandFeedbackBox,
-  DEFAULT_AGGREGATE_UUID,
-  DEFAULT_PROJECT_UUID,
   ParityOperationDrawer,
   QueryStateView,
   decodeRecordList,
+  isValidUuid,
   readNumber,
+  readOptionalString,
   readString,
+  useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
 
 type RegistryEntry = {
   readonly id: string;
+  readonly aggregateId: string | null;
   readonly version: number;
+  readonly revision: number;
   readonly namespace: string;
   readonly status: string;
 };
 
 function decodeSkills(value: unknown): RegistryEntry[] {
-  return decodeRecordList(value, ["skills", "items"]).map((rec, idx) => ({
-    id: readString(rec, "skill_id", readString(rec, "id", `skill-${String(idx)}`)),
-    version: readNumber(rec, "version", 1),
-    namespace: readString(rec, "namespace", "global"),
-    status: readString(rec, "status", "draft"),
-  }));
+  return decodeRecordList(value, ["skills", "items"]).map((rec, idx) => {
+    const id = readString(rec, "skill_id", readString(rec, "id", `skill-${String(idx)}`));
+    const agg = readOptionalString(rec, "draft_id") ?? readOptionalString(rec, "version_id");
+    return {
+      id,
+      aggregateId: agg && isValidUuid(agg) ? agg : isValidUuid(id) ? id : null,
+      version: readNumber(rec, "version", 1),
+      revision: readNumber(rec, "revision", 1),
+      namespace: readString(rec, "namespace", "global"),
+      status: readString(rec, "status", "draft"),
+    };
+  });
 }
 
 function decodeRoles(value: unknown): RegistryEntry[] {
-  return decodeRecordList(value, ["roles", "items"]).map((rec, idx) => ({
-    id: readString(rec, "role_id", readString(rec, "id", `role-${String(idx)}`)),
-    version: readNumber(rec, "version", 1),
-    namespace: readString(rec, "namespace", "project"),
-    status: readString(rec, "status", "draft"),
-  }));
+  return decodeRecordList(value, ["roles", "items"]).map((rec, idx) => {
+    const id = readString(rec, "role_id", readString(rec, "id", `role-${String(idx)}`));
+    const agg = readOptionalString(rec, "draft_id") ?? readOptionalString(rec, "version_id");
+    return {
+      id,
+      aggregateId: agg && isValidUuid(agg) ? agg : isValidUuid(id) ? id : null,
+      version: readNumber(rec, "version", 1),
+      revision: readNumber(rec, "revision", 1),
+      namespace: readString(rec, "namespace", "project"),
+      status: readString(rec, "status", "draft"),
+    };
+  });
 }
 
 export function StudioSpace({
   transport,
-  projectId = DEFAULT_PROJECT_UUID,
+  projectId,
 }: {
   transport: TransportAdapter;
   projectId?: string | null;
@@ -55,10 +70,20 @@ export function StudioSpace({
   const [skillName, setSkillName] = useState("skill.reconcile");
   const [skillContent, setSkillContent] = useState("# SKILL\n## Contrat\nSortie typée JSON.");
   const [draftId] = useState(() => newUuid());
+  const [draftRevision, setDraftRevision] = useState(0);
+  const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
+
+  const projectsDir = useProjectDirectory(
+    transport,
+    projectId,
+    attempt,
+    projectId === undefined,
+  );
+  const activeProject = projectId ?? projectsDir.selectedProjectId;
 
   const searchReq = useMemo<GuiQueryInput>(
-    () => ({ project_id: projectId, payload: { query: searchTerm } }),
-    [projectId, searchTerm],
+    () => ({ project_id: activeProject, payload: { query: searchTerm } }),
+    [activeProject, searchTerm],
   );
   const skillsRead = useIpcRead(transport, "SearchSkills", searchReq, decodeSkills, attempt);
   const rolesRead = useIpcRead(transport, "SearchRoles", searchReq, decodeRoles, attempt);
@@ -66,7 +91,25 @@ export function StudioSpace({
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, refresh);
+  const cmd = useSpaceCommand(transport, (op, receipt) => {
+    if (op === "CreateSkillDraft" || op === "SaveSkillDraft") {
+      setDraftRevision(receipt.new_revision > 0 ? receipt.new_revision : 1);
+    }
+    refresh();
+  });
+
+  const skills = useMemo(() => (skillsRead.state === "ready" ? skillsRead.data : []), [skillsRead]);
+  const selectedSkill = useMemo(() => {
+    if (selectedSkillId) {
+      const match = skills.find((s) => s.id === selectedSkillId);
+      if (match) {
+        return match;
+      }
+    }
+    return skills[0] ?? null;
+  }, [selectedSkillId, skills]);
+
+  const lifecycleTargetId = selectedSkill?.aggregateId ?? null;
 
   return (
     <section className="panel-card space-panel" aria-labelledby={headingId}>
@@ -105,19 +148,32 @@ export function StudioSpace({
             emptyLabel="Aucun skill enregistré dans cette portée."
             onRetry={refresh}
           >
-            {(skills) => (
+            {(items) => (
               <ul className="space-list">
-                {skills.map((skill) => (
-                  <li key={`${skill.id}-${String(skill.version)}`} className="space-list-row">
-                    <div>
+                {items.map((skill) => (
+                  <li
+                    key={`${skill.id}-${String(skill.version)}`}
+                    className="space-list-row"
+                    data-selected={selectedSkill?.id === skill.id}
+                  >
+                    <div className="space-inline-badge">
                       <strong className="mono">
                         {skill.id}@{String(skill.version)}
                       </strong>
-                      <span className="badge" style={{ marginLeft: "6px" }}>
-                        {skill.namespace}
-                      </span>
+                      <span className="badge">{skill.namespace}</span>
                     </div>
-                    <span className="badge badge-success">{skill.status}</span>
+                    <div className="header-meta">
+                      <span className="badge badge-success">{skill.status}</span>
+                      <Button
+                        className="control-button"
+                        aria-pressed={selectedSkill?.id === skill.id}
+                        onPress={() => {
+                          setSelectedSkillId(skill.id);
+                        }}
+                      >
+                        Sélectionner
+                      </Button>
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -137,13 +193,11 @@ export function StudioSpace({
               <ul className="space-list">
                 {roles.map((role) => (
                   <li key={`${role.id}-${String(role.version)}`} className="space-list-row">
-                    <div>
+                    <div className="space-inline-badge">
                       <strong className="mono">
                         {role.id}@{String(role.version)}
                       </strong>
-                      <span className="badge" style={{ marginLeft: "6px" }}>
-                        {role.namespace}
-                      </span>
+                      <span className="badge">{role.namespace}</span>
                     </div>
                     <span className="badge">{role.status}</span>
                   </li>
@@ -154,7 +208,7 @@ export function StudioSpace({
         </section>
       </div>
 
-      <div className="space-form-stack" style={{ marginTop: "12px" }}>
+      <div className="space-form-stack">
         <label className="space-field">
           <span>Identifiant du brouillon Skill</span>
           <input
@@ -178,12 +232,12 @@ export function StudioSpace({
         </label>
       </div>
 
-      <div className="space-actions" style={{ marginTop: "8px" }}>
+      <div className="space-actions space-mt-2">
         <Button
           className="control-button control-button-primary"
           onPress={() => {
             void cmd.submit("CreateSkillDraft", {
-              projectId,
+              projectId: activeProject,
               aggregateId: draftId,
               expectedRevision: 0,
               payload: { skill_id: skillName, content: skillContent },
@@ -194,11 +248,12 @@ export function StudioSpace({
         </Button>
         <Button
           className="control-button"
+          isDisabled={draftRevision < 1}
           onPress={() => {
             void cmd.submit("SaveSkillDraft", {
-              projectId,
+              projectId: activeProject,
               aggregateId: draftId,
-              expectedRevision: 1,
+              expectedRevision: draftRevision,
               payload: { skill_id: skillName, content: skillContent },
             });
           }}
@@ -207,11 +262,12 @@ export function StudioSpace({
         </Button>
         <Button
           className="control-button"
+          isDisabled={draftRevision < 1}
           onPress={() => {
             void cmd.submit("ValidateSkill", {
-              projectId,
+              projectId: activeProject,
               aggregateId: draftId,
-              expectedRevision: 1,
+              expectedRevision: draftRevision,
               payload: {},
             });
           }}
@@ -220,11 +276,12 @@ export function StudioSpace({
         </Button>
         <Button
           className="control-button"
+          isDisabled={draftRevision < 1}
           onPress={() => {
             void cmd.submit("PublishSkillVersion", {
-              projectId,
+              projectId: activeProject,
               aggregateId: draftId,
-              expectedRevision: 1,
+              expectedRevision: draftRevision,
               payload: {},
             });
           }}
@@ -233,11 +290,15 @@ export function StudioSpace({
         </Button>
         <Button
           className="control-button"
+          isDisabled={!lifecycleTargetId || !selectedSkill}
           onPress={() => {
+            if (!lifecycleTargetId || !selectedSkill) {
+              return;
+            }
             void cmd.submit("DeprecateSkillVersion", {
-              projectId,
-              aggregateId: DEFAULT_AGGREGATE_UUID,
-              expectedRevision: 1,
+              projectId: activeProject,
+              aggregateId: lifecycleTargetId,
+              expectedRevision: selectedSkill.revision,
               payload: { reason: "Remplacé par nouvelle version" },
             });
           }}
@@ -246,11 +307,15 @@ export function StudioSpace({
         </Button>
         <Button
           className="control-button"
+          isDisabled={!lifecycleTargetId || !selectedSkill}
           onPress={() => {
+            if (!lifecycleTargetId || !selectedSkill) {
+              return;
+            }
             void cmd.submit("RevokeSkillVersion", {
-              projectId,
-              aggregateId: DEFAULT_AGGREGATE_UUID,
-              expectedRevision: 1,
+              projectId: activeProject,
+              aggregateId: lifecycleTargetId,
+              expectedRevision: selectedSkill.revision,
               payload: { reason: "Révocation contrat" },
             });
           }}
@@ -261,7 +326,7 @@ export function StudioSpace({
           className="control-button"
           onPress={() => {
             void cmd.submit("CreateRoleDraft", {
-              projectId,
+              projectId: activeProject,
               aggregateId: newUuid(),
               expectedRevision: 0,
               payload: { role_id: "role.verifier", skills: [skillName] },
@@ -283,7 +348,12 @@ export function StudioSpace({
         }}
       />
 
-      <ParityOperationDrawer spaceId="skills" transport={transport} projectId={projectId} />
+      <ParityOperationDrawer
+        spaceId="skills"
+        transport={transport}
+        projectId={activeProject}
+        defaultAggregateId={lifecycleTargetId ?? draftId}
+      />
     </section>
   );
 }

@@ -1,21 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "react-aria-components";
+import { PROJECTS_REQUEST } from "../ipc/projections";
 import type {
   CommandReceipt,
+  EventCursor,
   GuiCommandInput,
   GuiQueryInput,
+  GuiStreamNotification,
   OperationName,
   SpaceId,
+  StreamSubscription,
   TransportAdapter,
 } from "../ipc/types";
-import type { Reading } from "../ipc/useIpcRead";
-import { newUuid } from "../ipc/uuid";
+import { type Reading, useIpcRead } from "../ipc/useIpcRead";
+import { UUID_PATTERN, newUuid } from "../ipc/uuid";
 import { getParityGroupsForSpace, type MappedOperation } from "./registry";
 
-export const DEFAULT_PROJECT_UUID = "00000000-0000-4000-8000-000000000100";
-export const DEFAULT_AGGREGATE_UUID = "00000000-0000-4000-8000-000000000200";
+const UUID_REGEX = new RegExp(`^${UUID_PATTERN}$`);
+
+export function isValidUuid(value: string): boolean {
+  return UUID_REGEX.test(value.trim());
+}
 
 export function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -36,9 +43,19 @@ export function readString(record: Record<string, unknown>, key: string, fallbac
   return typeof value === "string" ? value : fallback;
 }
 
+export function readOptionalString(record: Record<string, unknown>, key: string): string | null {
+  const value = record[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
 export function readNumber(record: Record<string, unknown>, key: string, fallback = 0): number {
   const value = record[key];
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+export function readOptionalNumber(record: Record<string, unknown>, key: string): number | null {
+  const value = record[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 export function decodeRecordList(
@@ -56,6 +73,86 @@ export function decodeRecordList(
     }
   }
   throw new Error("Liste IPC illisible");
+}
+
+export type ProjectSummaryItem = {
+  readonly id: string;
+  readonly name: string;
+  readonly revision: number;
+  readonly repositories: ReadonlyArray<{ readonly repoId: string; readonly rootPath: string }>;
+};
+
+export function decodeProjectList(value: unknown): ProjectSummaryItem[] {
+  return decodeRecordList(value, ["projects", "items"]).flatMap((rec) => {
+    const id = readOptionalString(rec, "project_id");
+    if (!id) {
+      return [];
+    }
+    const rawRepos = Array.isArray(rec.repositories) ? rec.repositories : [];
+    const repositories = rawRepos.flatMap((entry) => {
+      const r = asOptionalRecord(entry);
+      if (!r) {
+        return [];
+      }
+      const repoId = readOptionalString(r, "repo_id");
+      if (!repoId) {
+        return [];
+      }
+      return [{ repoId, rootPath: readString(r, "root_path", "") }];
+    });
+    return [
+      {
+        id,
+        name: readString(rec, "name", id),
+        revision: readNumber(rec, "revision", 1),
+        repositories,
+      },
+    ];
+  });
+}
+
+export function useProjectDirectory(
+  transport: TransportAdapter,
+  preferredProjectId: string | null | undefined,
+  attempt: number,
+  enabled = true,
+) {
+  const projectsRead = useIpcRead(
+    transport,
+    "ListProjects",
+    enabled ? PROJECTS_REQUEST : null,
+    decodeProjectList,
+    attempt,
+  );
+  const [selectedOverride, setSelectedOverride] = useState<string | null>(null);
+
+  const projects = useMemo(
+    () => (projectsRead.state === "ready" ? projectsRead.data : []),
+    [projectsRead],
+  );
+
+  const selectedProjectId = useMemo(() => {
+    if (selectedOverride && projects.some((p) => p.id === selectedOverride)) {
+      return selectedOverride;
+    }
+    if (preferredProjectId) {
+      return preferredProjectId;
+    }
+    return projects[0]?.id ?? null;
+  }, [preferredProjectId, projects, selectedOverride]);
+
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === selectedProjectId) ?? null,
+    [projects, selectedProjectId],
+  );
+
+  return {
+    projectsRead,
+    projects,
+    selectedProjectId,
+    selectedProject,
+    setSelectedProjectId: setSelectedOverride,
+  };
 }
 
 export type SpaceCommandState =
@@ -95,7 +192,7 @@ export type SpaceCommandState =
       message: string;
     };
 
-function extractErrorDetails(error: unknown): {
+export function extractErrorDetails(error: unknown): {
   code: string | null;
   reasonCode: string | null;
   retryClass: string | null;
@@ -127,21 +224,25 @@ function extractErrorDetails(error: unknown): {
   };
 }
 
-export function useSpaceCommand(transport: TransportAdapter, onAfterReceipt?: () => void) {
+export function useSpaceCommand(
+  transport: TransportAdapter,
+  onAfterReceipt?: (operation: OperationName, receipt: CommandReceipt) => void,
+) {
   const [state, setState] = useState<SpaceCommandState>({ kind: "idle" });
   const inFlight = useRef(false);
 
   const sendEnvelope = useCallback(
-    async (operation: OperationName, command: GuiCommandInput): Promise<void> => {
+    async (operation: OperationName, command: GuiCommandInput): Promise<boolean> => {
       if (inFlight.current) {
-        return;
+        return false;
       }
       inFlight.current = true;
       setState({ kind: "submitting", operation, commandId: command.command_id });
       try {
         const receipt = await transport.submitCommand(operation, command);
         setState({ kind: "receipt", operation, receipt, command });
-        onAfterReceipt?.();
+        onAfterReceipt?.(operation, receipt);
+        return receipt.state === "accepted" || receipt.state === "completed";
       } catch (error) {
         const details = extractErrorDetails(error);
         if (details.code === "StaleFence" || details.reasonCode === "STALE_AUTHORITY_GENERATION") {
@@ -180,6 +281,7 @@ export function useSpaceCommand(transport: TransportAdapter, onAfterReceipt?: ()
             message: details.message,
           });
         }
+        return false;
       } finally {
         inFlight.current = false;
       }
@@ -196,7 +298,7 @@ export function useSpaceCommand(transport: TransportAdapter, onAfterReceipt?: ()
         expectedRevision?: number;
         payload?: Record<string, unknown>;
       } = {},
-    ): Promise<void> => {
+    ): Promise<boolean> => {
       const command: GuiCommandInput = {
         project_id: options.projectId ?? null,
         aggregate_id: options.aggregateId ?? newUuid(),
@@ -204,16 +306,16 @@ export function useSpaceCommand(transport: TransportAdapter, onAfterReceipt?: ()
         command_id: newUuid(),
         payload: options.payload ?? {},
       };
-      await sendEnvelope(operation, command);
+      return sendEnvelope(operation, command);
     },
     [sendEnvelope],
   );
 
-  const retryPreserved = useCallback(async (): Promise<void> => {
+  const retryPreserved = useCallback(async (): Promise<boolean> => {
     if (state.kind !== "retryable") {
-      return;
+      return false;
     }
-    await sendEnvelope(state.operation, state.command);
+    return sendEnvelope(state.operation, state.command);
   }, [sendEnvelope, state]);
 
   const inspectReceipt = useCallback(async (): Promise<void> => {
@@ -295,11 +397,11 @@ export function CommandFeedbackBox({
             <span className="mono">cmd={state.command.command_id}</span>
             <span className="mono">expected_rev={String(state.command.expected_revision)}</span>
           </div>
-          <p style={{ margin: "6px 0 0 0" }}>
+          <p className="space-receipt-note">
             {state.operation} : {state.reason}. Inspectez le reçu ou réconciliez explicitement.
           </p>
           {onInspectReceipt ? (
-            <Button className="control-button" onPress={onInspectReceipt}>
+            <Button className="control-button space-mt-2" onPress={onInspectReceipt}>
               Inspecter le reçu (GetCommandReceipt)
             </Button>
           ) : null}
@@ -413,50 +515,236 @@ export function SpaceSubNav({
   );
 }
 
+export const SENSITIVE_PARITY_COMMANDS: ReadonlySet<OperationName> = new Set<OperationName>([
+  "StopDaemon",
+  "RestoreBackup",
+  "PurgeHistory",
+  "RevokeSubject",
+  "SuspendSubject",
+  "CancelRun",
+  "CancelMission",
+  "DisconnectAccount",
+  "RetireWorktree",
+  "RevokeSecretReference",
+  "RevokeRoleVersion",
+  "RevokeSkillVersion",
+  "RevokeAutomationVersion",
+  "DeprecateRoleVersion",
+  "DeprecateSkillVersion",
+  "DeprecateAutomationVersion",
+  "StopProcess",
+  "ReleaseTerminal",
+  "RemoveAssignment",
+  "ResolveActionOutcome",
+  "ResolveActionApproval",
+]);
+
+function isCreationOperation(operation: OperationName): boolean {
+  return (
+    operation.startsWith("Create") ||
+    operation.startsWith("Request") ||
+    operation === "BeginSecretImport" ||
+    operation === "DeclareWorkIntent" ||
+    operation === "DiscoverResources" ||
+    operation === "RecordDiscoveryDecision" ||
+    operation === "ConnectAccount" ||
+    operation === "AssignDocumentScope" ||
+    operation === "PurgeHistory" ||
+    operation === "PrepareIntegration" ||
+    operation === "RepairAutomation" ||
+    operation === "ImportAutomationData"
+  );
+}
+
+function defaultPayloadTemplate(operation: OperationName, projectId: string | null): string {
+  switch (operation) {
+    case "StopDaemon":
+      return JSON.stringify({ reason: "", drain_timeout_ms: 5000 }, null, 2);
+    case "PurgeHistory":
+      return JSON.stringify(
+        { scope_kind: "user", scope_id: "default", reason: "" },
+        null,
+        2,
+      );
+    case "ReadSettings":
+      return JSON.stringify(
+        projectId
+          ? { scope_kind: "project", scope_id: projectId }
+          : { scope_kind: "user", scope_id: "default" },
+        null,
+        2,
+      );
+    case "GetCommandReceipt":
+      return JSON.stringify({ command_id: "" }, null, 2);
+    case "GetRun":
+      return JSON.stringify({ run_id: "" }, null, 2);
+    case "ResolveActionOutcome":
+      return JSON.stringify(
+        { action_id: "", disposition: "abandon_effect", reason: "" },
+        null,
+        2,
+      );
+    case "ReconcileAction":
+      return JSON.stringify(
+        { action_id: "", outcome: "confirmed_failure_no_effect", reason: "" },
+        null,
+        2,
+      );
+    default:
+      return "{}";
+  }
+}
+
 export function ParityOperationDrawer({
   spaceId,
   transport,
   projectId = null,
+  defaultAggregateId = null,
 }: {
   spaceId: SpaceId;
   transport: TransportAdapter;
   projectId?: string | null;
+  defaultAggregateId?: string | null;
 }) {
+  const editorTitleId = useId();
   const groups = getParityGroupsForSpace(spaceId);
-  const [lastResult, setLastResult] = useState<string | null>(null);
+  const [selectedOp, setSelectedOp] = useState<MappedOperation | null>(null);
+  const [projectInput, setProjectInput] = useState(projectId ?? "");
+  const [aggregateInput, setAggregateInput] = useState(defaultAggregateId ?? "");
+  const [revisionInput, setRevisionInput] = useState("0");
+  const [payloadText, setPayloadText] = useState("{}");
+  const [destructiveConfirmed, setDestructiveConfirmed] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [queryPreview, setQueryPreview] = useState<string | null>(null);
+
+  const [streamState, setStreamState] = useState<{
+    sub: StreamSubscription;
+    cursor: EventCursor;
+  } | null>(null);
+  const [streamEvents, setStreamEvents] = useState<GuiStreamNotification[]>([]);
+  const streamSubRef = useRef<StreamSubscription | null>(null);
   const cmd = useSpaceCommand(transport);
 
-  const runOperation = async (mapped: MappedOperation): Promise<void> => {
+  useEffect(() => {
+    return () => {
+      streamSubRef.current?.close();
+      streamSubRef.current = null;
+    };
+  }, []);
+
+  const selectOperation = (mapped: MappedOperation): void => {
+    setSelectedOp(mapped);
+    setProjectInput(projectId ?? "");
     if (mapped.kind === "command") {
-      await cmd.submit(mapped.operation, {
-        projectId,
-        aggregateId: DEFAULT_AGGREGATE_UUID,
-        expectedRevision: 0,
-        payload: {},
-      });
-      setLastResult(`${mapped.operation} (${mapped.tauriCommand}) soumis via submitCommand.`);
+      setAggregateInput(
+        isCreationOperation(mapped.operation) ? newUuid() : (defaultAggregateId ?? ""),
+      );
+    } else {
+      setAggregateInput(defaultAggregateId ?? "");
+    }
+    setRevisionInput("0");
+    setPayloadText(defaultPayloadTemplate(mapped.operation, projectId));
+    setDestructiveConfirmed(false);
+    setValidationError(null);
+    setQueryPreview(null);
+  };
+
+  const stopStream = (): void => {
+    streamSubRef.current?.close();
+    streamSubRef.current = null;
+    setStreamState(null);
+  };
+
+  const isSensitive =
+    selectedOp !== null &&
+    selectedOp.kind === "command" &&
+    SENSITIVE_PARITY_COMMANDS.has(selectedOp.operation);
+
+  const executeSelected = async (): Promise<void> => {
+    if (!selectedOp) {
       return;
     }
-    if (mapped.kind === "stream") {
-      const sub = await transport.subscribeEvents(
-        { project_id: projectId, aggregate_id: null, batch_limit: 20 },
-        () => {},
-      );
-      setLastResult(
-        `SubscribeEvents (${mapped.tauriCommand}) curseur seq=${String(sub.cursor.sequence)}.`,
-      );
-      sub.close();
-      return;
-    }
-    const query: GuiQueryInput = { project_id: projectId, payload: {} };
+    setValidationError(null);
+
+    let parsedPayload: Record<string, unknown>;
     try {
-      const response = await transport.executeQuery(mapped.operation, query);
-      setLastResult(
-        `${mapped.operation} (${mapped.tauriCommand}) → request_id=${response.request_id}`,
-      );
+      const parsed: unknown = JSON.parse(payloadText);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        setValidationError("Le payload JSON doit être un objet JSON (ex: {}).");
+        return;
+      }
+      parsedPayload = parsed as Record<string, unknown>;
+    } catch {
+      setValidationError("Payload JSON syntaxiquement invalide.");
+      return;
+    }
+
+    const effectiveProject = projectInput.trim() ? projectInput.trim() : null;
+    if (effectiveProject && !isValidUuid(effectiveProject)) {
+      setValidationError("project_id doit être un UUID valide ou vide.");
+      return;
+    }
+
+    if (selectedOp.kind === "command") {
+      if (isSensitive && !destructiveConfirmed) {
+        setValidationError(
+          `Confirmation explicite requise avant d'exécuter l'acte sensible ${selectedOp.operation}.`,
+        );
+        return;
+      }
+      const agg = aggregateInput.trim();
+      if (!isValidUuid(agg)) {
+        setValidationError("aggregate_id doit être un UUID valide non nul.");
+        return;
+      }
+      const parsedRev = Number(revisionInput.trim());
+      if (!Number.isSafeInteger(parsedRev) || parsedRev < 0) {
+        setValidationError("expected_revision doit être un entier >= 0.");
+        return;
+      }
+      await cmd.submit(selectedOp.operation, {
+        projectId: effectiveProject,
+        aggregateId: agg,
+        expectedRevision: parsedRev,
+        payload: parsedPayload,
+      });
+      return;
+    }
+
+    if (selectedOp.kind === "stream") {
+      stopStream();
+      setStreamEvents([]);
+      const agg = aggregateInput.trim();
+      try {
+        const sub = await transport.subscribeEvents(
+          {
+            project_id: effectiveProject,
+            aggregate_id: agg.length > 0 ? agg : null,
+            batch_limit: 20,
+          },
+          (notification) => {
+            setStreamEvents((prev) => [...prev, notification].slice(-20));
+          },
+        );
+        streamSubRef.current = sub;
+        setStreamState({ sub, cursor: sub.cursor });
+        setQueryPreview(
+          `Abonnement SubscribeEvents actif (stream=${sub.cursor.stream_id}, seq=${String(sub.cursor.sequence)}).`,
+        );
+      } catch (error) {
+        const details = extractErrorDetails(error);
+        setValidationError(`Erreur SubscribeEvents : ${details.message}`);
+      }
+      return;
+    }
+
+    const query: GuiQueryInput = { project_id: effectiveProject, payload: parsedPayload };
+    try {
+      const response = await transport.executeQuery(selectedOp.operation, query);
+      setQueryPreview(JSON.stringify(response.result, null, 2));
     } catch (error) {
       const details = extractErrorDetails(error);
-      setLastResult(`${mapped.operation} → erreur : ${details.message}`);
+      setValidationError(`${selectedOp.operation} → erreur : ${details.message}`);
     }
   };
 
@@ -479,7 +767,7 @@ export function ParityOperationDrawer({
                   key={`${group.id}-${op.operation}`}
                   className="control-button mono"
                   onPress={() => {
-                    void runOperation(op);
+                    selectOperation(op);
                   }}
                 >
                   {op.operation} ({op.tauriCommand})
@@ -489,11 +777,136 @@ export function ParityOperationDrawer({
           </div>
         ))}
       </div>
-      {lastResult ? (
-        <p className="mono" role="status" aria-live="polite" style={{ marginTop: "8px" }}>
-          {lastResult}
+
+      {selectedOp ? (
+        <section className="space-parity-editor" aria-labelledby={editorTitleId}>
+          <div className="panel-header">
+            <h4 id={editorTitleId} className="panel-title mono">
+              {selectedOp.operation} ({selectedOp.kind} · {selectedOp.tauriCommand})
+            </h4>
+            <Button
+              className="control-button"
+              onPress={() => {
+                setSelectedOp(null);
+              }}
+            >
+              Fermer éditeur
+            </Button>
+          </div>
+
+          <div className="space-form-grid">
+            <label className="space-field">
+              <span>project_id (UUID ou vide)</span>
+              <input
+                className="control-input mono"
+                value={projectInput}
+                onChange={(e) => {
+                  setProjectInput(e.currentTarget.value);
+                }}
+              />
+            </label>
+            {selectedOp.kind !== "query" ? (
+              <label className="space-field">
+                <span>aggregate_id (UUID)</span>
+                <input
+                  className="control-input mono"
+                  value={aggregateInput}
+                  onChange={(e) => {
+                    setAggregateInput(e.currentTarget.value);
+                  }}
+                />
+              </label>
+            ) : null}
+            {selectedOp.kind === "command" ? (
+              <label className="space-field">
+                <span>expected_revision</span>
+                <input
+                  type="number"
+                  min={0}
+                  className="control-input mono"
+                  value={revisionInput}
+                  onChange={(e) => {
+                    setRevisionInput(e.currentTarget.value);
+                  }}
+                />
+              </label>
+            ) : null}
+          </div>
+
+          {selectedOp.kind !== "stream" ? (
+            <label className="space-field">
+              <span>Payload JSON typé</span>
+              <textarea
+                className="control-input mono"
+                rows={4}
+                value={payloadText}
+                onChange={(e) => {
+                  setPayloadText(e.currentTarget.value);
+                }}
+              />
+            </label>
+          ) : null}
+
+          {isSensitive ? (
+            <div className="space-warning-box" role="alert">
+              <label className="space-checkbox">
+                <input
+                  type="checkbox"
+                  checked={destructiveConfirmed}
+                  onChange={(e) => {
+                    setDestructiveConfirmed(e.currentTarget.checked);
+                  }}
+                />
+                <span>
+                  Je confirme l&apos;exécution explicite de l&apos;acte sensible{" "}
+                  <code>{selectedOp.operation}</code>
+                </span>
+              </label>
+            </div>
+          ) : null}
+
+          <div className="space-actions">
+            <Button
+              className="control-button control-button-primary"
+              isDisabled={isSensitive && !destructiveConfirmed}
+              onPress={() => {
+                void executeSelected();
+              }}
+            >
+              Exécuter l&apos;opération
+            </Button>
+            {streamState ? (
+              <>
+                <span className="badge badge-success mono">
+                  flux seq={String(streamState.cursor.sequence)}
+                </span>
+                <Button className="control-button" onPress={stopStream}>
+                  Arrêter l&apos;abonnement
+                </Button>
+              </>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
+      {validationError ? (
+        <p className="badge badge-danger space-mt-2" role="alert">
+          {validationError}
         </p>
       ) : null}
+
+      {queryPreview ? (
+        <pre className="mono space-code-preview" role="status" aria-live="polite">
+          {queryPreview}
+        </pre>
+      ) : null}
+
+      {streamEvents.length > 0 ? (
+        <pre className="mono space-code-preview" role="status" aria-live="polite">
+          {JSON.stringify(streamEvents, null, 2)}
+        </pre>
+      ) : null}
+
       <CommandFeedbackBox
         state={cmd.state}
         testId={`parity-feedback-${spaceId}`}

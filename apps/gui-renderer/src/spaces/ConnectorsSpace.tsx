@@ -7,12 +7,13 @@ import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import {
   CommandFeedbackBox,
-  DEFAULT_AGGREGATE_UUID,
-  DEFAULT_PROJECT_UUID,
   ParityOperationDrawer,
   QueryStateView,
   decodeRecordList,
+  readNumber,
+  readOptionalString,
   readString,
+  useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
 
@@ -21,6 +22,7 @@ type ConnectorRow = {
   readonly provider: string;
   readonly status: string;
   readonly scope: string;
+  readonly revision: number;
 };
 
 type AssignmentRow = {
@@ -36,12 +38,21 @@ const PROVIDER_DISPLAY: Readonly<Record<string, string>> = {
 };
 
 function decodeConnectors(value: unknown): ConnectorRow[] {
-  return decodeRecordList(value, ["accounts", "connectors", "items"]).map((rec, idx) => ({
-    id: readString(rec, "account_id", `acc-${String(idx)}`),
-    provider: readString(rec, "provider", "google_drive"),
-    status: readString(rec, "status", "pending"),
-    scope: readString(rec, "scope", "read_only"),
-  }));
+  return decodeRecordList(value, ["accounts", "connectors", "items"]).flatMap((rec) => {
+    const id = readOptionalString(rec, "account_id");
+    if (!id) {
+      return [];
+    }
+    return [
+      {
+        id,
+        provider: readString(rec, "provider", "google_drive"),
+        status: readString(rec, "status", "pending"),
+        scope: readString(rec, "scope", "read_only"),
+        revision: readNumber(rec, "revision", 1),
+      },
+    ];
+  });
 }
 
 function decodeAssignments(value: unknown): AssignmentRow[] {
@@ -64,13 +75,14 @@ function statusBadgeClass(status: string): string {
 
 export function ConnectorsSpace({
   transport,
-  projectId = DEFAULT_PROJECT_UUID,
+  projectId,
 }: {
   transport: TransportAdapter;
   projectId?: string | null;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] = useState<"google_drive" | "onedrive" | "notion">(
     "google_drive",
   );
@@ -79,10 +91,18 @@ export function ConnectorsSpace({
   );
   const [allowedRoot, setAllowedRoot] = useState("/Specs");
 
+  const projectsDir = useProjectDirectory(
+    transport,
+    projectId,
+    attempt,
+    projectId === undefined,
+  );
+  const activeProject = projectId ?? projectsDir.selectedProjectId;
+
   const accountReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
-  const assignReq = useMemo<GuiQueryInput>(
-    () => ({ project_id: projectId, payload: {} }),
-    [projectId],
+  const assignReq = useMemo<GuiQueryInput | null>(
+    () => (activeProject ? { project_id: activeProject, payload: {} } : null),
+    [activeProject],
   );
 
   const accountsRead = useIpcRead(
@@ -103,10 +123,23 @@ export function ConnectorsSpace({
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, refresh);
+  const cmd = useSpaceCommand(transport, () => {
+    refresh();
+  });
 
-  const firstAccount =
-    accountsRead.state === "ready" && accountsRead.data[0] ? accountsRead.data[0] : null;
+  const accounts = useMemo(
+    () => (accountsRead.state === "ready" ? accountsRead.data : []),
+    [accountsRead],
+  );
+  const selectedAccount = useMemo(() => {
+    if (selectedAccountId) {
+      const found = accounts.find((acc) => acc.id === selectedAccountId);
+      if (found) {
+        return found;
+      }
+    }
+    return accounts[0] ?? null;
+  }, [accounts, selectedAccountId]);
 
   return (
     <section className="panel-card space-panel" aria-labelledby={headingId}>
@@ -134,17 +167,32 @@ export function ConnectorsSpace({
             emptyLabel="Aucun compte documentaire connecté."
             onRetry={refresh}
           >
-            {(accounts) => (
+            {(items) => (
               <ul className="space-list">
-                {accounts.map((acc) => (
-                  <li key={acc.id} className="space-list-row">
+                {items.map((acc) => (
+                  <li
+                    key={acc.id}
+                    className="space-list-row"
+                    data-selected={selectedAccount?.id === acc.id}
+                  >
                     <div>
                       <strong>{PROVIDER_DISPLAY[acc.provider] ?? acc.provider}</strong>
                       <div className="mono space-muted">
                         scope={acc.scope} · {acc.id}
                       </div>
                     </div>
-                    <span className={statusBadgeClass(acc.status)}>{acc.status}</span>
+                    <div className="header-meta">
+                      <span className={statusBadgeClass(acc.status)}>{acc.status}</span>
+                      <Button
+                        className="control-button"
+                        aria-pressed={selectedAccount?.id === acc.id}
+                        onPress={() => {
+                          setSelectedAccountId(acc.id);
+                        }}
+                      >
+                        Cibler
+                      </Button>
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -154,27 +202,31 @@ export function ConnectorsSpace({
 
         <section className="space-subcard" aria-label="Portées, racines et provenance">
           <h3>Portées, racines autorisées &amp; provenance</h3>
-          <QueryStateView
-            reading={assignmentsRead}
-            emptyCheck={(items) => items.length === 0}
-            emptyLabel="Aucune racine documentaire assignée à ce projet."
-            onRetry={refresh}
-          >
-            {(assignments) => (
-              <ul className="space-list">
-                {assignments.map((asg) => (
-                  <li key={asg.id} className="space-list-row">
-                    <strong className="mono">{asg.root}</strong>
-                    <span className="badge">{asg.accessMode}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </QueryStateView>
+          {!activeProject ? (
+            <p className="space-empty-note">Sélectionnez un projet pour consulter ses portées.</p>
+          ) : (
+            <QueryStateView
+              reading={assignmentsRead}
+              emptyCheck={(items) => items.length === 0}
+              emptyLabel="Aucune racine documentaire assignée à ce projet."
+              onRetry={refresh}
+            >
+              {(assignments) => (
+                <ul className="space-list">
+                  {assignments.map((asg) => (
+                    <li key={asg.id} className="space-list-row">
+                      <strong className="mono">{asg.root}</strong>
+                      <span className="badge">{asg.accessMode}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </QueryStateView>
+          )}
         </section>
       </div>
 
-      <div className="space-inline-form" style={{ marginTop: "12px" }}>
+      <div className="space-inline-form">
         <label className="space-field">
           <span>Fournisseur documentaire</span>
           <select
@@ -220,7 +272,7 @@ export function ConnectorsSpace({
         </label>
       </div>
 
-      <div className="space-actions" style={{ marginTop: "8px" }}>
+      <div className="space-actions space-mt-2">
         <Button
           className="control-button control-button-primary"
           onPress={() => {
@@ -236,11 +288,15 @@ export function ConnectorsSpace({
         </Button>
         <Button
           className="control-button"
+          isDisabled={!selectedAccount}
           onPress={() => {
+            if (!selectedAccount) {
+              return;
+            }
             void cmd.submit("TestConnectorAccount", {
               projectId: null,
-              aggregateId: firstAccount?.id ?? DEFAULT_AGGREGATE_UUID,
-              expectedRevision: 1,
+              aggregateId: selectedAccount.id,
+              expectedRevision: selectedAccount.revision,
               payload: { bounded_check: true },
             });
           }}
@@ -249,12 +305,16 @@ export function ConnectorsSpace({
         </Button>
         <Button
           className="control-button"
+          isDisabled={!activeProject || !allowedRoot.trim()}
           onPress={() => {
+            if (!activeProject || !allowedRoot.trim()) {
+              return;
+            }
             void cmd.submit("AssignDocumentScope", {
-              projectId,
+              projectId: activeProject,
               aggregateId: newUuid(),
               expectedRevision: 0,
-              payload: { root: allowedRoot, access_mode: "read_only" },
+              payload: { root: allowedRoot.trim(), access_mode: "read_only" },
             });
           }}
         >
@@ -262,11 +322,15 @@ export function ConnectorsSpace({
         </Button>
         <Button
           className="control-button"
+          isDisabled={!activeProject || !selectedAccount}
           onPress={() => {
+            if (!activeProject || !selectedAccount) {
+              return;
+            }
             void cmd.submit("RefreshResource", {
-              projectId,
-              aggregateId: firstAccount?.id ?? DEFAULT_AGGREGATE_UUID,
-              expectedRevision: 1,
+              projectId: activeProject,
+              aggregateId: selectedAccount.id,
+              expectedRevision: selectedAccount.revision,
               payload: { mode: "delta_sync" },
             });
           }}
@@ -275,11 +339,15 @@ export function ConnectorsSpace({
         </Button>
         <Button
           className="control-button"
+          isDisabled={!selectedAccount}
           onPress={() => {
+            if (!selectedAccount) {
+              return;
+            }
             void cmd.submit("DisconnectAccount", {
               projectId: null,
-              aggregateId: firstAccount?.id ?? DEFAULT_AGGREGATE_UUID,
-              expectedRevision: 1,
+              aggregateId: selectedAccount.id,
+              expectedRevision: selectedAccount.revision,
               payload: { revocation: "local_only" },
             });
           }}
@@ -299,7 +367,12 @@ export function ConnectorsSpace({
         }}
       />
 
-      <ParityOperationDrawer spaceId="settings" transport={transport} projectId={projectId} />
+      <ParityOperationDrawer
+        spaceId="settings"
+        transport={transport}
+        projectId={activeProject}
+        defaultAggregateId={selectedAccount?.id ?? null}
+      />
     </section>
   );
 }

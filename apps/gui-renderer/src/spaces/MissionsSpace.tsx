@@ -6,13 +6,13 @@ import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import {
   CommandFeedbackBox,
-  DEFAULT_AGGREGATE_UUID,
-  DEFAULT_PROJECT_UUID,
   ParityOperationDrawer,
   QueryStateView,
   decodeRecordList,
   readNumber,
+  readOptionalString,
   readString,
+  useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
 
@@ -22,6 +22,8 @@ type MissionItem = {
   readonly title: string;
   readonly state: string;
   readonly revision: number;
+  readonly ownerRef: string;
+  readonly ownerEpoch: number;
 };
 
 type ConversationItem = {
@@ -38,25 +40,34 @@ type DecisionItem = {
   readonly revision: number;
 };
 
-function decodeProjects(value: unknown) {
-  return decodeRecordList(value, ["projects", "items"]).map((rec, idx) => ({
-    id: readString(rec, "project_id", `proj-${String(idx)}`),
-    name: readString(rec, "name", "Projet"),
-  }));
-}
+type MissionVerdict = "accept" | "rework" | "escalate" | "fail";
 
 function decodeMissions(value: unknown): MissionItem[] {
-  return decodeRecordList(value, ["missions", "items"]).map((rec, idx) => ({
-    id: readString(rec, "mission_id", `mission-${String(idx)}`),
-    projectId: readString(rec, "project_id", DEFAULT_PROJECT_UUID),
-    title: readString(rec, "title", readString(rec, "mission_id", "Mission")),
-    state: readString(rec, "state", "active"),
-    revision: readNumber(rec, "revision", 1),
-  }));
+  return decodeRecordList(value, ["missions", "items"]).flatMap((rec) => {
+    const id = readOptionalString(rec, "mission_id");
+    if (!id) {
+      return [];
+    }
+    return [
+      {
+        id,
+        projectId: readString(rec, "project_id", ""),
+        title: readString(rec, "title", id),
+        state: readString(rec, "state", "active"),
+        revision: readNumber(rec, "revision", 1),
+        ownerRef: readString(rec, "owner_ref", "user"),
+        ownerEpoch: readNumber(rec, "owner_epoch", 0),
+      },
+    ];
+  });
 }
 
 function decodeConversations(value: unknown): ConversationItem[] {
-  return decodeRecordList(value, ["conversations", "items"]).map((rec, idx) => {
+  return decodeRecordList(value, ["conversations", "items"]).flatMap((rec) => {
+    const id = readOptionalString(rec, "conversation_id");
+    if (!id) {
+      return [];
+    }
     const rawMsgs = Array.isArray(rec.messages) ? rec.messages : [];
     const messages = rawMsgs.flatMap((m, mIdx) => {
       if (typeof m !== "object" || m === null || Array.isArray(m)) {
@@ -71,12 +82,14 @@ function decodeConversations(value: unknown): ConversationItem[] {
         },
       ];
     });
-    return {
-      id: readString(rec, "conversation_id", `conv-${String(idx)}`),
-      title: readString(rec, "title", "Fil structuré"),
-      visibility: readString(rec, "n2_visibility", "visible_sans_lecture_llm"),
-      messages,
-    };
+    return [
+      {
+        id,
+        title: readString(rec, "title", "Fil structuré"),
+        visibility: readString(rec, "n2_visibility", "visible_sans_lecture_llm"),
+        messages,
+      },
+    ];
   });
 }
 
@@ -100,13 +113,21 @@ function decodeAlerts(value: unknown) {
 export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
+  const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
+  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [messageDraft, setMessageDraft] = useState("");
   const [citationRef, setCitationRef] = useState("");
-  const [decisionVerdict, setDecisionVerdict] = useState<"approve" | "reject">("approve");
-  const [confirmedDecision, setConfirmedDecision] = useState(true);
+  const [decisionVerdict, setDecisionVerdict] = useState<MissionVerdict>("accept");
+  const [decisionReason, setDecisionReason] = useState(
+    "Critères vérifiés sur les preuves observées",
+  );
+  const [confirmedDecision, setConfirmedDecision] = useState(false);
 
-  const req = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
-  const projectsRead = useIpcRead(transport, "ListProjects", req, decodeProjects, attempt);
+  const projectsDir = useProjectDirectory(transport, null, attempt);
+  const req = useMemo<GuiQueryInput>(
+    () => ({ project_id: projectsDir.selectedProjectId, payload: {} }),
+    [projectsDir.selectedProjectId],
+  );
   const missionsRead = useIpcRead(transport, "ListMissions", req, decodeMissions, attempt);
   const conversationsRead = useIpcRead(
     transport,
@@ -121,34 +142,58 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, refresh);
+  const cmd = useSpaceCommand(transport, () => {
+    refresh();
+  });
 
-  const activeProjectId =
-    projectsRead.state === "ready" && projectsRead.data[0]
-      ? projectsRead.data[0].id
-      : DEFAULT_PROJECT_UUID;
-  const activeMission =
-    missionsRead.state === "ready" && missionsRead.data[0] ? missionsRead.data[0] : null;
-  const activeConversation =
-    conversationsRead.state === "ready" && conversationsRead.data[0]
-      ? conversationsRead.data[0]
-      : null;
+  const missions = useMemo(
+    () => (missionsRead.state === "ready" ? missionsRead.data : []),
+    [missionsRead],
+  );
+  const activeMission = useMemo(() => {
+    if (selectedMissionId) {
+      const match = missions.find((m) => m.id === selectedMissionId);
+      if (match) {
+        return match;
+      }
+    }
+    return missions[0] ?? null;
+  }, [missions, selectedMissionId]);
 
-  const sendMessage = (): void => {
+  const conversations = useMemo(
+    () => (conversationsRead.state === "ready" ? conversationsRead.data : []),
+    [conversationsRead],
+  );
+  const activeConversation = useMemo(() => {
+    if (selectedConversationId) {
+      const match = conversations.find((c) => c.id === selectedConversationId);
+      if (match) {
+        return match;
+      }
+    }
+    return conversations[0] ?? null;
+  }, [conversations, selectedConversationId]);
+
+  const activeProjectId = activeMission?.projectId || projectsDir.selectedProjectId;
+
+  const sendMessage = async (): Promise<void> => {
     const trimmed = messageDraft.trim();
-    if (!trimmed) {
+    if (!trimmed || !activeProjectId || !activeConversation) {
       return;
     }
-    void cmd.submit("SendHumanMessage", {
+    const ok = await cmd.submit("SendHumanMessage", {
       projectId: activeProjectId,
-      aggregateId: activeConversation?.id ?? DEFAULT_AGGREGATE_UUID,
-      expectedRevision: activeMission?.revision ?? 1,
+      aggregateId: activeConversation.id,
+      expectedRevision: activeMission?.revision ?? 0,
       payload: {
         body: trimmed,
         citations: citationRef.trim() ? [citationRef.trim()] : [],
       },
     });
-    setMessageDraft("");
+    if (ok) {
+      setMessageDraft("");
+      setCitationRef("");
+    }
   };
 
   return (
@@ -163,9 +208,27 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
             prétendre à une lecture LLM.
           </p>
         </div>
-        <Button className="control-button" onPress={refresh}>
-          Actualiser fils et décisions
-        </Button>
+        <div className="header-meta">
+          {projectsDir.projects.length > 0 ? (
+            <select
+              aria-label="Projet actif"
+              className="control-input"
+              value={projectsDir.selectedProjectId ?? ""}
+              onChange={(e) => {
+                projectsDir.setSelectedProjectId(e.currentTarget.value);
+              }}
+            >
+              {projectsDir.projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          ) : null}
+          <Button className="control-button" onPress={refresh}>
+            Actualiser fils et décisions
+          </Button>
+        </div>
       </div>
 
       <div className="space-grid">
@@ -177,24 +240,39 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
             emptyLabel="Aucune mission active (un projet généraliste n'en impose pas avant préparation)."
             onRetry={refresh}
           >
-            {(missions) => (
+            {(items) => (
               <ul className="space-list">
-                {missions.map((m) => (
-                  <li key={m.id} className="space-list-row">
+                {items.map((m) => (
+                  <li
+                    key={m.id}
+                    className="space-list-row"
+                    data-selected={activeMission?.id === m.id}
+                  >
                     <div>
                       <strong>{m.title}</strong>
                       <div className="mono space-muted">
                         rev={String(m.revision)} · {m.id}
                       </div>
                     </div>
-                    <span className="badge">{m.state}</span>
+                    <div className="header-meta">
+                      <span className="badge">{m.state}</span>
+                      <Button
+                        className="control-button"
+                        aria-pressed={activeMission?.id === m.id}
+                        onPress={() => {
+                          setSelectedMissionId(m.id);
+                        }}
+                      >
+                        Sélectionner
+                      </Button>
+                    </div>
                   </li>
                 ))}
               </ul>
             )}
           </QueryStateView>
 
-          <h4 style={{ marginTop: "12px" }}>Alertes mission</h4>
+          <h4 className="space-mt-3">Alertes mission</h4>
           <QueryStateView
             reading={alertsRead}
             emptyCheck={(items) => items.length === 0}
@@ -222,13 +300,28 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
             emptyLabel="Aucune conversation ouverte."
             onRetry={refresh}
           >
-            {(conversations) => (
+            {(convs) => (
               <ul className="space-list">
-                {conversations.map((conv) => (
-                  <li key={conv.id} className="space-list-row-col">
+                {convs.map((conv) => (
+                  <li
+                    key={conv.id}
+                    className="space-list-row-col"
+                    data-selected={activeConversation?.id === conv.id}
+                  >
                     <div className="space-list-row">
                       <strong>{conv.title}</strong>
-                      <span className="badge">N+2 : {conv.visibility.replaceAll("_", " ")}</span>
+                      <div className="header-meta">
+                        <span className="badge">N+2 : {conv.visibility.replaceAll("_", " ")}</span>
+                        <Button
+                          className="control-button"
+                          aria-pressed={activeConversation?.id === conv.id}
+                          onPress={() => {
+                            setSelectedConversationId(conv.id);
+                          }}
+                        >
+                          Cibler
+                        </Button>
+                      </div>
                     </div>
                     {conv.messages.map((msg) => (
                       <div key={msg.id} className="space-message-item">
@@ -246,7 +339,7 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
             className="space-form-stack"
             onSubmit={(event) => {
               event.preventDefault();
-              sendMessage();
+              void sendMessage();
             }}
           >
             <label className="space-field">
@@ -273,7 +366,11 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
               />
             </label>
             <div className="space-actions">
-              <Button type="submit" className="control-button control-button-primary">
+              <Button
+                type="submit"
+                className="control-button control-button-primary"
+                isDisabled={!activeProjectId || !activeConversation || !messageDraft.trim()}
+              >
                 Envoyer le message (SendHumanMessage)
               </Button>
               {messageDraft.trim().length > 0 ? (
@@ -285,9 +382,8 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
       </div>
 
       <section
-        className="space-subcard"
+        className="space-subcard space-mt-3"
         aria-label="Décisions et approbations"
-        style={{ marginTop: "12px" }}
       >
         <h3>Décisions &amp; approbations (confirmation explicite requise)</h3>
         <QueryStateView
@@ -309,7 +405,40 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
             </ul>
           )}
         </QueryStateView>
-        <div className="space-actions" style={{ marginTop: "8px" }}>
+
+        <div className="space-form-grid">
+          <label className="space-field">
+            <span>Verdict de décision mission</span>
+            <select
+              aria-label="Verdict de décision mission"
+              className="control-input"
+              value={decisionVerdict}
+              onChange={(e) => {
+                const v = e.currentTarget.value;
+                if (v === "accept" || v === "rework" || v === "escalate" || v === "fail") {
+                  setDecisionVerdict(v);
+                }
+              }}
+            >
+              <option value="accept">accept — Accepter la clôture sur critères</option>
+              <option value="rework">rework — Demander une reprise</option>
+              <option value="escalate">escalate — Escalader la décision</option>
+              <option value="fail">fail — Clore en échec après quiescence</option>
+            </select>
+          </label>
+          <label className="space-field">
+            <span>Motif partageable de décision</span>
+            <input
+              className="control-input"
+              value={decisionReason}
+              onChange={(e) => {
+                setDecisionReason(e.currentTarget.value);
+              }}
+            />
+          </label>
+        </div>
+
+        <div className="space-actions space-mt-2">
           <label className="space-checkbox">
             <input
               type="checkbox"
@@ -320,42 +449,56 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
             />
             <span>Confirmer la décision explicite sur la révision examinée</span>
           </label>
-          <select
-            aria-label="Verdict de décision mission"
-            className="control-input"
-            value={decisionVerdict}
-            onChange={(e) => {
-              const v = e.currentTarget.value;
-              if (v === "approve" || v === "reject") {
-                setDecisionVerdict(v);
-              }
-            }}
-          >
-            <option value="approve">Approuver la clôture / révision</option>
-            <option value="reject">Refuser et demander correction</option>
-          </select>
           <Button
             className="control-button control-button-primary"
-            isDisabled={!confirmedDecision}
+            isDisabled={
+              !activeProjectId ||
+              !activeMission ||
+              !confirmedDecision ||
+              !decisionReason.trim()
+            }
             onPress={() => {
-              void cmd.submit("RecordMissionDecision", {
-                projectId: activeProjectId,
-                aggregateId: activeMission?.id ?? DEFAULT_AGGREGATE_UUID,
-                expectedRevision: activeMission?.revision ?? 1,
-                payload: { verdict: decisionVerdict, confirmed_explicitly: confirmedDecision },
-              });
+              if (!activeProjectId || !activeMission) {
+                return;
+              }
+              void cmd
+                .submit("RecordMissionDecision", {
+                  projectId: activeProjectId,
+                  aggregateId: activeMission.id,
+                  expectedRevision: activeMission.revision,
+                  payload: {
+                    subject_id: activeMission.id,
+                    criteria_revision: activeMission.revision,
+                    owner_ref: activeMission.ownerRef,
+                    owner_epoch: activeMission.ownerEpoch,
+                    verdict: decisionVerdict,
+                    evidence_bundle_id: null,
+                    reviewed_revision: activeMission.revision,
+                    reason: decisionReason.trim(),
+                    confirmed_explicitly: true,
+                  },
+                })
+                .then((ok) => {
+                  if (ok) {
+                    setConfirmedDecision(false);
+                  }
+                });
             }}
           >
             Confirmer décision mission
           </Button>
           <Button
             className="control-button"
+            isDisabled={!activeProjectId || !activeMission || !decisionReason.trim()}
             onPress={() => {
+              if (!activeProjectId || !activeMission) {
+                return;
+              }
               void cmd.submit("ReviseMission", {
                 projectId: activeProjectId,
-                aggregateId: activeMission?.id ?? DEFAULT_AGGREGATE_UUID,
-                expectedRevision: activeMission?.revision ?? 1,
-                payload: { reason: "Révision explicite depuis Conversations" },
+                aggregateId: activeMission.id,
+                expectedRevision: activeMission.revision,
+                payload: { reason: decisionReason.trim() },
               });
             }}
           >
@@ -379,6 +522,7 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
         spaceId="conversations"
         transport={transport}
         projectId={activeProjectId}
+        defaultAggregateId={activeMission?.id ?? null}
       />
     </section>
   );

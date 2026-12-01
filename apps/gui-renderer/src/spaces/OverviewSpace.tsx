@@ -9,25 +9,25 @@ import { AutomationsSpace } from "./AutomationsSpace";
 import { SPACE_DEFINITIONS } from "./registry";
 import {
   CommandFeedbackBox,
-  DEFAULT_AGGREGATE_UUID,
-  DEFAULT_PROJECT_UUID,
   ParityOperationDrawer,
   QueryStateView,
   asOptionalRecord,
   asRecord,
   decodeRecordList,
-  readNumber,
+  readOptionalNumber,
+  readOptionalString,
   readString,
+  useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
 
 export type DaemonStatusSummary = {
   readonly mode: string;
-  readonly authorityGeneration: string;
-  readonly activeSlots: number;
-  readonly configuredLimit: number;
-  readonly hardMaxLimit: number;
-  readonly controlReserve: number;
+  readonly authorityGeneration: string | null;
+  readonly activeSlots: number | null;
+  readonly configuredLimit: number | null;
+  readonly hardMaxLimit: number | null;
+  readonly controlReserve: number | null;
   readonly resyncState: string;
 };
 
@@ -54,20 +54,20 @@ export function decodeDaemonStatusSummary(value: unknown): DaemonStatusSummary {
   const poolObj = asOptionalRecord(obj.pool);
   return {
     mode,
-    authorityGeneration: readString(obj, "authority_generation", DEFAULT_AGGREGATE_UUID),
+    authorityGeneration: readOptionalString(obj, "authority_generation"),
     activeSlots: poolObj
-      ? readNumber(poolObj, "active_slots", 0)
-      : readNumber(obj, "active_slots", 0),
+      ? readOptionalNumber(poolObj, "active_slots")
+      : readOptionalNumber(obj, "active_slots"),
     configuredLimit: poolObj
-      ? readNumber(poolObj, "configured_limit", 5)
-      : readNumber(obj, "configured_limit", 5),
+      ? readOptionalNumber(poolObj, "configured_limit")
+      : readOptionalNumber(obj, "configured_limit"),
     hardMaxLimit: poolObj
-      ? readNumber(poolObj, "hard_max_limit", 50)
-      : readNumber(obj, "hard_max_limit", 50),
+      ? readOptionalNumber(poolObj, "hard_max_limit")
+      : readOptionalNumber(obj, "hard_max_limit"),
     controlReserve: poolObj
-      ? readNumber(poolObj, "control_reserve", 1)
-      : readNumber(obj, "control_reserve", 1),
-    resyncState: readString(obj, "resync_state", "synchronized"),
+      ? readOptionalNumber(poolObj, "control_reserve")
+      : readOptionalNumber(obj, "control_reserve"),
+    resyncState: readOptionalString(obj, "resync_state") ?? "non renseigné",
   };
 }
 
@@ -133,6 +133,7 @@ export function OverviewSpace({
   );
   const daemonRead = externalDaemonStatus ?? internalDaemonRead;
 
+  const projectsDir = useProjectDirectory(transport, null, attempt, loadedExplicitly);
   const overviewRead = useIpcRead(
     transport,
     "GetOverview",
@@ -153,21 +154,46 @@ export function OverviewSpace({
     setAttempt((n) => n + 1);
   }, []);
 
-  const cmd = useSpaceCommand(transport, refresh);
+  const cmd = useSpaceCommand(transport, () => {
+    refresh();
+  });
 
-  const handleCreateProject = (): void => {
+  const handleCreateProject = async (): Promise<void> => {
     const trimmed = projectName.trim();
     if (!trimmed) {
       return;
     }
     const projectId = newUuid();
-    void cmd.submit("CreateProject", {
+    const ok = await cmd.submit("CreateProject", {
       projectId,
       aggregateId: projectId,
       expectedRevision: 0,
       payload: { name: trimmed, weight: 1 },
     });
-    setProjectName("");
+    if (ok) {
+      setProjectName("");
+    }
+  };
+
+  const handleCreateGoal = async (): Promise<void> => {
+    const trimmed = goalTitle.trim();
+    const targetProject = projectsDir.selectedProjectId;
+    if (!trimmed || !targetProject) {
+      return;
+    }
+    const ok = await cmd.submit("CreateGoal", {
+      projectId: targetProject,
+      aggregateId: newUuid(),
+      expectedRevision: 0,
+      payload: {
+        title: trimmed,
+        completion_policy: "human",
+        definition_ref: `goal:${trimmed}`,
+      },
+    });
+    if (ok) {
+      setGoalTitle("");
+    }
   };
 
   return (
@@ -224,8 +250,10 @@ export function OverviewSpace({
                 <div>
                   <dt>Pool d&apos;admission global</dt>
                   <dd className="mono">
-                    {status.activeSlots} / {status.configuredLimit} (max {status.hardMaxLimit},
-                    réserve contrôle {status.controlReserve})
+                    {status.activeSlots !== null ? String(status.activeSlots) : "—"} /{" "}
+                    {status.configuredLimit !== null ? String(status.configuredLimit) : "—"} (max{" "}
+                    {status.hardMaxLimit !== null ? String(status.hardMaxLimit) : "—"}, réserve
+                    contrôle {status.controlReserve !== null ? String(status.controlReserve) : "—"})
                   </dd>
                 </div>
                 <div>
@@ -234,7 +262,7 @@ export function OverviewSpace({
                 </div>
                 <div>
                   <dt>Lignée autorité</dt>
-                  <dd className="mono">{status.authorityGeneration}</dd>
+                  <dd className="mono">{status.authorityGeneration ?? "non renseigné"}</dd>
                 </div>
               </dl>
             )}
@@ -260,7 +288,7 @@ export function OverviewSpace({
       </div>
 
       {loadedExplicitly ? (
-        <div className="space-grid" style={{ marginTop: "12px" }}>
+        <div className="space-grid space-mt-3">
           <section className="space-subcard" aria-label="Tâches et approbations en attente">
             <h3>Tâches &amp; approbations en attente</h3>
             <QueryStateView
@@ -311,57 +339,80 @@ export function OverviewSpace({
         </div>
       ) : null}
 
-      <form
-        className="space-inline-form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          handleCreateProject();
-        }}
-      >
-        <label className="space-field">
-          <span>Nom du projet</span>
-          <input
-            className="control-input"
-            value={projectName}
-            placeholder="Ex : Atlas"
-            onChange={(e) => {
-              setProjectName(e.currentTarget.value);
-            }}
-          />
-        </label>
-        <Button type="submit" className="control-button control-button-primary">
-          Créer le projet
-        </Button>
-
-        <label className="space-field">
-          <span>Titre du goal</span>
-          <input
-            className="control-input"
-            value={goalTitle}
-            placeholder="Ex : Livrer lot M5"
-            onChange={(e) => {
-              setGoalTitle(e.currentTarget.value);
-            }}
-          />
-        </label>
-        <Button
-          className="control-button"
-          onPress={() => {
-            if (!goalTitle.trim()) {
-              return;
-            }
-            void cmd.submit("CreateGoal", {
-              projectId: DEFAULT_PROJECT_UUID,
-              aggregateId: newUuid(),
-              expectedRevision: 0,
-              payload: { title: goalTitle.trim() },
-            });
-            setGoalTitle("");
+      <div className="space-grid space-mt-3">
+        <form
+          className="space-inline-form space-subcard"
+          aria-label="Création de projet"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleCreateProject();
           }}
         >
-          Créer le goal
-        </Button>
-      </form>
+          <label className="space-field">
+            <span>Nom du projet</span>
+            <input
+              className="control-input"
+              value={projectName}
+              placeholder="Ex : Atlas"
+              onChange={(e) => {
+                setProjectName(e.currentTarget.value);
+              }}
+            />
+          </label>
+          <Button
+            type="submit"
+            className="control-button control-button-primary"
+            isDisabled={!projectName.trim()}
+          >
+            Créer le projet
+          </Button>
+        </form>
+
+        <form
+          className="space-inline-form space-subcard"
+          aria-label="Création de goal"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleCreateGoal();
+          }}
+        >
+          <label className="space-field">
+            <span>Projet cible du goal</span>
+            <select
+              className="control-input"
+              value={projectsDir.selectedProjectId ?? ""}
+              onChange={(e) => {
+                projectsDir.setSelectedProjectId(e.currentTarget.value);
+              }}
+            >
+              <option value="">— Choisir un projet —</option>
+              {projectsDir.projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="space-field">
+            <span>Titre du goal</span>
+            <input
+              className="control-input"
+              value={goalTitle}
+              placeholder="Ex : Livrer lot M5"
+              onChange={(e) => {
+                setGoalTitle(e.currentTarget.value);
+              }}
+            />
+          </label>
+          <Button
+            type="submit"
+            className="control-button"
+            isDisabled={!projectsDir.selectedProjectId || !goalTitle.trim()}
+          >
+            Créer le goal
+          </Button>
+        </form>
+      </div>
 
       <CommandFeedbackBox
         state={cmd.state}
@@ -374,9 +425,19 @@ export function OverviewSpace({
         }}
       />
 
-      {showGuidedSetup ? <AutomationsSpace transport={transport} /> : null}
+      {showGuidedSetup ? (
+        <AutomationsSpace
+          transport={transport}
+          projectId={projectsDir.selectedProjectId}
+          showParityDrawer={false}
+        />
+      ) : null}
 
-      <ParityOperationDrawer spaceId="overview" transport={transport} />
+      <ParityOperationDrawer
+        spaceId="overview"
+        transport={transport}
+        projectId={projectsDir.selectedProjectId}
+      />
     </section>
   );
 }

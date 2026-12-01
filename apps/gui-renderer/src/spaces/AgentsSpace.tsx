@@ -9,14 +9,15 @@ import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import {
   CommandFeedbackBox,
-  DEFAULT_AGGREGATE_UUID,
-  DEFAULT_PROJECT_UUID,
   ParityOperationDrawer,
   QueryStateView,
   asRecord,
   decodeRecordList,
+  isValidUuid,
   readNumber,
+  readOptionalString,
   readString,
+  useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
 
@@ -25,6 +26,18 @@ type InvocationRow = {
   readonly agentId: string;
   readonly state: string;
   readonly attempt: number;
+  readonly revision: number;
+};
+
+type BackendMissionRow = {
+  readonly id: string;
+  readonly title: string;
+  readonly revision: number;
+};
+
+type BackendAgentRow = {
+  readonly id: string;
+  readonly revision: number;
 };
 
 type ContextManifestSummary = {
@@ -35,26 +48,57 @@ type ContextManifestSummary = {
 };
 
 function decodeInvocations(value: unknown): InvocationRow[] {
-  return decodeRecordList(value, ["invocations", "items"]).map((rec, idx) => ({
-    id: readString(rec, "invocation_id", `inv-${String(idx)}`),
-    agentId: readString(rec, "agent_id", "agent"),
-    state: readString(rec, "state", "queued"),
-    attempt: readNumber(rec, "attempt", 1),
-  }));
+  return decodeRecordList(value, ["invocations", "items"]).flatMap((rec) => {
+    const id = readOptionalString(rec, "invocation_id");
+    if (!id) {
+      return [];
+    }
+    return [
+      {
+        id,
+        agentId: readString(rec, "agent_id", "agent"),
+        state: readString(rec, "state", "queued"),
+        attempt: readNumber(rec, "attempt", 1),
+        revision: readNumber(rec, "revision", 1),
+      },
+    ];
+  });
 }
 
 function decodeContextManifest(value: unknown): ContextManifestSummary {
   const rec = asRecord(value);
   return {
-    manifestId: readString(rec, "manifest_id", "ctx-manifest"),
-    selection: readString(rec, "selection", "included"),
-    availability: readString(rec, "availability", "retained"),
-    transmissionState: readString(rec, "transmission_state", "prepared"),
+    manifestId: readString(rec, "manifest_id", "—"),
+    selection: readString(rec, "selection", "non renseigné"),
+    availability: readString(rec, "availability", "non renseigné"),
+    transmissionState: readString(rec, "transmission_state", "non renseigné"),
   };
 }
 
-function decodeAgentCount(value: unknown): number {
-  return decodeRecordList(value, ["agents", "items"]).length;
+function decodeBackendAgents(value: unknown): BackendAgentRow[] {
+  return decodeRecordList(value, ["agents", "items"]).flatMap((rec) => {
+    const id = readOptionalString(rec, "agent_id") ?? readOptionalString(rec, "id");
+    if (!id) {
+      return [];
+    }
+    return [{ id, revision: readNumber(rec, "revision", 1) }];
+  });
+}
+
+function decodeBackendMissions(value: unknown): BackendMissionRow[] {
+  return decodeRecordList(value, ["missions", "items"]).flatMap((rec) => {
+    const id = readOptionalString(rec, "mission_id");
+    if (!id) {
+      return [];
+    }
+    return [
+      {
+        id,
+        title: readString(rec, "title", id),
+        revision: readNumber(rec, "revision", 1),
+      },
+    ];
+  });
 }
 
 export function AgentsSpace({
@@ -76,33 +120,44 @@ export function AgentsSpace({
   const [localSelectedId, setLocalSelectedId] = useState<string | null>(
     () => selectedAgentId ?? localAgents[0]?.id ?? null,
   );
-  const [newAgentRole, setNewAgentRole] = useState("verifier");
+  const [taskId, setTaskId] = useState("");
+  const [taskRevision, setTaskRevision] = useState(1);
 
   const effectiveAgents = providedAgents ?? localAgents;
   const effectiveSelectedId = selectedAgentId ?? localSelectedId;
 
-  const emptyReq = useMemo<GuiQueryInput>(
-    () => ({ project_id: DEFAULT_PROJECT_UUID, payload: {} }),
-    [],
+  const projectsDir = useProjectDirectory(transport, null, attempt);
+  const activeProject = projectsDir.selectedProjectId;
+  const scopedReq = useMemo<GuiQueryInput | null>(
+    () => (activeProject ? { project_id: activeProject, payload: {} } : null),
+    [activeProject],
+  );
+
+  const missionsRead = useIpcRead(
+    transport,
+    "ListMissions",
+    scopedReq,
+    decodeBackendMissions,
+    attempt,
   );
   const agentsBackendRead = useIpcRead(
     transport,
     "ListAgents",
-    emptyReq,
-    decodeAgentCount,
+    scopedReq,
+    decodeBackendAgents,
     attempt,
   );
   const invocationsRead = useIpcRead(
     transport,
     "ListInvocations",
-    emptyReq,
+    scopedReq,
     decodeInvocations,
     attempt,
   );
   const contextRead = useIpcRead(
     transport,
     "GetContextManifest",
-    emptyReq,
+    scopedReq,
     decodeContextManifest,
     attempt,
   );
@@ -110,13 +165,23 @@ export function AgentsSpace({
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, refresh);
+  const cmd = useSpaceCommand(transport, () => {
+    refresh();
+  });
 
+  const activeMission =
+    missionsRead.state === "ready" && missionsRead.data[0] ? missionsRead.data[0] : null;
   const firstInvocation =
     invocationsRead.state === "ready" && invocationsRead.data[0] ? invocationsRead.data[0] : null;
+  const firstBackendAgent =
+    agentsBackendRead.state === "ready" && agentsBackendRead.data[0]
+      ? agentsBackendRead.data[0]
+      : null;
+
+  const canCreateAgent = Boolean(activeProject && activeMission && isValidUuid(taskId));
 
   return (
-    <div className="space-stack" aria-labelledby={headingId}>
+    <section className="space-stack" aria-labelledby={headingId}>
       <section className="panel-card space-panel">
         <div className="panel-header">
           <div>
@@ -125,13 +190,13 @@ export function AgentsSpace({
             </h2>
             <p className="space-subtitle">
               Séparation stricte entre agent logique, session durable, invocation en file, tentative
-              et état de transmission du contexte.
+              et état de transmission du contexte (rôle dérivé côté daemon depuis la tâche).
             </p>
           </div>
           <div className="header-meta">
             {agentsBackendRead.state === "ready" ? (
               <span className="badge badge-success">
-                Catalogue backend : {agentsBackendRead.data} agents
+                Catalogue backend : {agentsBackendRead.data.length} agents
               </span>
             ) : null}
             <Button className="control-button" onPress={refresh}>
@@ -143,81 +208,111 @@ export function AgentsSpace({
         <div className="space-grid">
           <section className="space-subcard" aria-label="File des invocations et tentatives">
             <h3>File des invocations &amp; tentatives</h3>
-            <QueryStateView
-              reading={invocationsRead}
-              emptyCheck={(items) => items.length === 0}
-              emptyLabel="Aucune invocation active (un agent logique dormant n'occupe aucun slot)."
-              onRetry={refresh}
-            >
-              {(invocations) => (
-                <ul className="space-list">
-                  {invocations.map((inv) => (
-                    <li key={inv.id} className="space-list-row">
-                      <div>
-                        <strong className="mono">{inv.agentId}</strong>
-                        <div className="mono space-muted">
-                          tentative #{String(inv.attempt)} · {inv.id}
+            {!activeProject ? (
+              <p className="space-empty-note">Aucun projet actif dans le catalogue.</p>
+            ) : (
+              <QueryStateView
+                reading={invocationsRead}
+                emptyCheck={(items) => items.length === 0}
+                emptyLabel="Aucune invocation active (un agent logique dormant n'occupe aucun slot)."
+                onRetry={refresh}
+              >
+                {(invocations) => (
+                  <ul className="space-list">
+                    {invocations.map((inv) => (
+                      <li key={inv.id} className="space-list-row">
+                        <div>
+                          <strong className="mono">{inv.agentId}</strong>
+                          <div className="mono space-muted">
+                            tentative #{String(inv.attempt)} · rev={String(inv.revision)} · {inv.id}
+                          </div>
                         </div>
-                      </div>
-                      <span className="badge">{inv.state}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </QueryStateView>
+                        <span className="badge">{inv.state}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </QueryStateView>
+            )}
           </section>
 
           <section className="space-subcard" aria-label="Lignée et contexte transmis">
             <h3>Lignée &amp; Contexte transmis</h3>
-            <QueryStateView
-              reading={contextRead}
-              emptyCheck={() => false}
-              emptyLabel="Aucun manifeste de contexte."
-              onRetry={refresh}
-            >
-              {(ctx) => (
-                <dl className="space-kv-list">
-                  <div>
-                    <dt>Manifeste</dt>
-                    <dd className="mono">{ctx.manifestId}</dd>
-                  </div>
-                  <div>
-                    <dt>Sélection</dt>
-                    <dd className="badge">{ctx.selection}</dd>
-                  </div>
-                  <div>
-                    <dt>Disponibilité (rétention)</dt>
-                    <dd className="badge badge-success">{ctx.availability}</dd>
-                  </div>
-                  <div>
-                    <dt>Transmission ModelCallRecord</dt>
-                    <dd className="badge">{ctx.transmissionState}</dd>
-                  </div>
-                </dl>
-              )}
-            </QueryStateView>
+            {!activeProject ? (
+              <p className="space-empty-note">Aucun projet sélectionné.</p>
+            ) : (
+              <QueryStateView
+                reading={contextRead}
+                emptyCheck={() => false}
+                emptyLabel="Aucun manifeste de contexte."
+                onRetry={refresh}
+              >
+                {(ctx) => (
+                  <dl className="space-kv-list">
+                    <div>
+                      <dt>Manifeste</dt>
+                      <dd className="mono">{ctx.manifestId}</dd>
+                    </div>
+                    <div>
+                      <dt>Sélection</dt>
+                      <dd className="badge">{ctx.selection}</dd>
+                    </div>
+                    <div>
+                      <dt>Disponibilité (rétention)</dt>
+                      <dd className="badge badge-success">{ctx.availability}</dd>
+                    </div>
+                    <div>
+                      <dt>Transmission ModelCallRecord</dt>
+                      <dd className="badge">{ctx.transmissionState}</dd>
+                    </div>
+                  </dl>
+                )}
+              </QueryStateView>
+            )}
           </section>
         </div>
 
-        <div className="space-inline-form" style={{ marginTop: "12px" }}>
+        <div className="space-inline-form">
           <label className="space-field">
-            <span>Rôle du nouvel agent</span>
+            <span>Identifiant de tâche (task_id)</span>
             <input
               className="control-input mono"
-              value={newAgentRole}
+              value={taskId}
+              placeholder="UUID tâche prête de la mission…"
               onChange={(e) => {
-                setNewAgentRole(e.currentTarget.value);
+                setTaskId(e.currentTarget.value);
+              }}
+            />
+          </label>
+          <label className="space-field">
+            <span>Révision de tâche</span>
+            <input
+              type="number"
+              min={1}
+              className="control-input mono"
+              value={taskRevision}
+              onChange={(e) => {
+                setTaskRevision(Math.max(1, Number(e.currentTarget.value) || 1));
               }}
             />
           </label>
           <Button
             className="control-button control-button-primary"
+            isDisabled={!canCreateAgent}
             onPress={() => {
+              if (!activeProject || !activeMission || !isValidUuid(taskId)) {
+                return;
+              }
               void cmd.submit("CreateAgent", {
-                projectId: DEFAULT_PROJECT_UUID,
+                projectId: activeProject,
                 aggregateId: newUuid(),
                 expectedRevision: 0,
-                payload: { role: newAgentRole },
+                payload: {
+                  mission_id: activeMission.id,
+                  mission_revision: activeMission.revision,
+                  task_id: taskId.trim(),
+                  task_revision: taskRevision,
+                },
               });
             }}
           >
@@ -225,11 +320,15 @@ export function AgentsSpace({
           </Button>
           <Button
             className="control-button"
+            isDisabled={!activeProject || !activeMission}
             onPress={() => {
+              if (!activeProject || !activeMission) {
+                return;
+              }
               void cmd.submit("PauseMission", {
-                projectId: DEFAULT_PROJECT_UUID,
-                aggregateId: DEFAULT_AGGREGATE_UUID,
-                expectedRevision: 1,
+                projectId: activeProject,
+                aggregateId: activeMission.id,
+                expectedRevision: activeMission.revision,
                 payload: { reason: "Pause demandée depuis Agents" },
               });
             }}
@@ -238,11 +337,15 @@ export function AgentsSpace({
           </Button>
           <Button
             className="control-button"
+            isDisabled={!activeProject || !activeMission}
             onPress={() => {
+              if (!activeProject || !activeMission) {
+                return;
+              }
               void cmd.submit("ResumeMission", {
-                projectId: DEFAULT_PROJECT_UUID,
-                aggregateId: DEFAULT_AGGREGATE_UUID,
-                expectedRevision: 1,
+                projectId: activeProject,
+                aggregateId: activeMission.id,
+                expectedRevision: activeMission.revision,
                 payload: { reason: "Reprise demandée depuis Agents" },
               });
             }}
@@ -251,11 +354,15 @@ export function AgentsSpace({
           </Button>
           <Button
             className="control-button"
+            isDisabled={!activeProject || !firstInvocation}
             onPress={() => {
+              if (!activeProject || !firstInvocation) {
+                return;
+              }
               void cmd.submit("RequestInterruption", {
-                projectId: DEFAULT_PROJECT_UUID,
-                aggregateId: firstInvocation?.id ?? DEFAULT_AGGREGATE_UUID,
-                expectedRevision: 1,
+                projectId: activeProject,
+                aggregateId: firstInvocation.id,
+                expectedRevision: firstInvocation.revision,
                 payload: { target_kind: "invocation", reason: "Arrêt explicite opérateur" },
               });
             }}
@@ -264,11 +371,15 @@ export function AgentsSpace({
           </Button>
           <Button
             className="control-button"
+            isDisabled={!activeProject || !firstBackendAgent}
             onPress={() => {
+              if (!activeProject || !firstBackendAgent) {
+                return;
+              }
               void cmd.submit("RequestAgentReassignment", {
-                projectId: DEFAULT_PROJECT_UUID,
-                aggregateId: DEFAULT_AGGREGATE_UUID,
-                expectedRevision: 1,
+                projectId: activeProject,
+                aggregateId: firstBackendAgent.id,
+                expectedRevision: firstBackendAgent.revision,
                 payload: { drain_policy: "safe_point", reason: "Réaffectation contrôlée" },
               });
             }}
@@ -291,7 +402,8 @@ export function AgentsSpace({
         <ParityOperationDrawer
           spaceId="agents"
           transport={transport}
-          projectId={DEFAULT_PROJECT_UUID}
+          projectId={activeProject}
+          defaultAggregateId={activeMission?.id ?? null}
         />
       </section>
 
@@ -304,6 +416,6 @@ export function AgentsSpace({
           onSelectAgent?.(agent);
         }}
       />
-    </div>
+    </section>
   );
 }

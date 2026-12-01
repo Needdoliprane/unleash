@@ -24,6 +24,7 @@
   --radius-control: 8px;
   --radius-panel: 12px;
   --shadow-overlay: 0 8px 24px rgba(24, 33, 49, 0.12);
+  --color-overlay-backdrop: color-mix(in srgb, var(--color-text-primary) 55%, transparent);
 
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
@@ -45,6 +46,7 @@
   --color-unknown: #c2b6dc;
 
   --shadow-overlay: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --color-overlay-backdrop: color-mix(in srgb, var(--color-background) 72%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {

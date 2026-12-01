@@ -14,12 +14,13 @@ import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import {
   CommandFeedbackBox,
-  DEFAULT_AGGREGATE_UUID,
-  DEFAULT_PROJECT_UUID,
   ParityOperationDrawer,
   QueryStateView,
   decodeRecordList,
+  readNumber,
+  readOptionalString,
   readString,
+  useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
 
@@ -28,15 +29,25 @@ type ReportRow = {
   readonly title: string;
   readonly status: string;
   readonly scope: string;
+  readonly revision: number;
 };
 
 function decodeReports(value: unknown): ReportRow[] {
-  return decodeRecordList(value, ["reports", "items"]).map((rec, idx) => ({
-    id: readString(rec, "report_id", `rep-${String(idx)}`),
-    title: readString(rec, "title", "Rapport"),
-    status: readString(rec, "status", "ready"),
-    scope: readString(rec, "scope", DEFAULT_PROJECT_UUID),
-  }));
+  return decodeRecordList(value, ["reports", "items"]).flatMap((rec) => {
+    const id = readOptionalString(rec, "report_id");
+    if (!id) {
+      return [];
+    }
+    return [
+      {
+        id,
+        title: readString(rec, "title", "Rapport"),
+        status: readString(rec, "status", "ready"),
+        scope: readString(rec, "scope", "project"),
+        revision: readNumber(rec, "revision", 1),
+      },
+    ];
+  });
 }
 
 export function ReportsSpace({
@@ -50,24 +61,44 @@ export function ReportsSpace({
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
+  const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
   const [exportFormat, setExportFormat] = useState<"markdown" | "json">("markdown");
   const [fallbackDiff] = useState(() => providedDiff ?? buildTenThousandLineDiff(40));
   const [fallbackAst] = useState(() => providedAst ?? buildInitialReportAst());
   const effectiveDiff = providedDiff ?? fallbackDiff;
   const effectiveAst = providedAst ?? fallbackAst;
 
-  const req = useMemo<GuiQueryInput>(() => ({ project_id: DEFAULT_PROJECT_UUID, payload: {} }), []);
+  const projectsDir = useProjectDirectory(transport, null, attempt);
+  const activeProject = projectsDir.selectedProjectId;
+
+  const req = useMemo<GuiQueryInput | null>(
+    () => (activeProject ? { project_id: activeProject, payload: {} } : null),
+    [activeProject],
+  );
   const reportsRead = useIpcRead(transport, "ListReports", req, decodeReports, attempt);
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, refresh);
+  const cmd = useSpaceCommand(transport, () => {
+    refresh();
+  });
 
-  const firstReport =
-    reportsRead.state === "ready" && reportsRead.data[0] ? reportsRead.data[0] : null;
+  const reports = useMemo(
+    () => (reportsRead.state === "ready" ? reportsRead.data : []),
+    [reportsRead],
+  );
+  const selectedReport = useMemo(() => {
+    if (selectedReportId) {
+      const match = reports.find((r) => r.id === selectedReportId);
+      if (match) {
+        return match;
+      }
+    }
+    return reports[0] ?? null;
+  }, [reports, selectedReportId]);
 
   return (
-    <div className="space-stack" aria-labelledby={headingId}>
+    <section className="space-stack" aria-labelledby={headingId}>
       <section className="panel-card space-panel">
         <div className="panel-header">
           <div>
@@ -84,36 +115,61 @@ export function ReportsSpace({
           </Button>
         </div>
 
-        <QueryStateView
-          reading={reportsRead}
-          emptyCheck={(items) => items.length === 0}
-          emptyLabel="Aucun rapport généré pour ce projet."
-          onRetry={refresh}
-        >
-          {(reports) => (
-            <ul className="space-list">
-              {reports.map((rep) => (
-                <li key={rep.id} className="space-list-row">
-                  <div>
-                    <strong>{rep.title}</strong>
-                    <div className="mono space-muted">
-                      {rep.id} · scope={rep.scope}
-                    </div>
-                  </div>
-                  <span
-                    className={`badge ${
-                      rep.status.includes("unknown") ? "badge-unknown" : "badge-success"
-                    }`}
+        {!activeProject ? (
+          projectsDir.projectsRead.state === "error" ? (
+            <div className="space-error-box" role="alert">
+              <span>Lecture IPC indisponible ou daemon déconnecté.</span>
+            </div>
+          ) : (
+            <p className="space-empty-note">Aucun projet actif dans le catalogue.</p>
+          )
+        ) : (
+          <QueryStateView
+            reading={reportsRead}
+            emptyCheck={(items) => items.length === 0}
+            emptyLabel="Aucun rapport généré pour ce projet."
+            onRetry={refresh}
+          >
+            {(items) => (
+              <ul className="space-list">
+                {items.map((rep) => (
+                  <li
+                    key={rep.id}
+                    className="space-list-row"
+                    data-selected={selectedReport?.id === rep.id}
                   >
-                    {rep.status}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </QueryStateView>
+                    <div>
+                      <strong>{rep.title}</strong>
+                      <div className="mono space-muted">
+                        {rep.id} · scope={rep.scope} · rev={String(rep.revision)}
+                      </div>
+                    </div>
+                    <div className="header-meta">
+                      <span
+                        className={`badge ${
+                          rep.status.includes("unknown") ? "badge-unknown" : "badge-success"
+                        }`}
+                      >
+                        {rep.status}
+                      </span>
+                      <Button
+                        className="control-button"
+                        aria-pressed={selectedReport?.id === rep.id}
+                        onPress={() => {
+                          setSelectedReportId(rep.id);
+                        }}
+                      >
+                        Sélectionner
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </QueryStateView>
+        )}
 
-        <div className="space-inline-form" style={{ marginTop: "12px" }}>
+        <div className="space-inline-form">
           <label className="space-field">
             <span>Format d&apos;export</span>
             <select
@@ -132,9 +188,13 @@ export function ReportsSpace({
           </label>
           <Button
             className="control-button control-button-primary"
+            isDisabled={!activeProject}
             onPress={() => {
+              if (!activeProject) {
+                return;
+              }
               void cmd.submit("CreateReportSnapshot", {
-                projectId: DEFAULT_PROJECT_UUID,
+                projectId: activeProject,
                 aggregateId: newUuid(),
                 expectedRevision: 0,
                 payload: { scope: "project" },
@@ -145,11 +205,15 @@ export function ReportsSpace({
           </Button>
           <Button
             className="control-button"
+            isDisabled={!activeProject || !selectedReport}
             onPress={() => {
+              if (!activeProject || !selectedReport) {
+                return;
+              }
               void cmd.submit("ExportReport", {
-                projectId: DEFAULT_PROJECT_UUID,
-                aggregateId: firstReport?.id ?? DEFAULT_AGGREGATE_UUID,
-                expectedRevision: 1,
+                projectId: activeProject,
+                aggregateId: selectedReport.id,
+                expectedRevision: selectedReport.revision,
                 payload: { format: exportFormat },
               });
             }}
@@ -158,13 +222,17 @@ export function ReportsSpace({
           </Button>
           <Button
             className="control-button"
+            isDisabled={!activeProject || !selectedReport}
             onPress={() => {
+              if (!activeProject || !selectedReport) {
+                return;
+              }
               void cmd.submit("RepairAutomation", {
-                projectId: DEFAULT_PROJECT_UUID,
+                projectId: activeProject,
                 aggregateId: newUuid(),
                 expectedRevision: 0,
                 payload: {
-                  source_report_id: firstReport?.id ?? DEFAULT_AGGREGATE_UUID,
+                  source_report_id: selectedReport.id,
                   reason: "Réparation séparée après dérive observée",
                 },
               });
@@ -188,11 +256,12 @@ export function ReportsSpace({
         <ParityOperationDrawer
           spaceId="reports"
           transport={transport}
-          projectId={DEFAULT_PROJECT_UUID}
+          projectId={activeProject}
+          defaultAggregateId={selectedReport?.id ?? null}
         />
       </section>
 
       <DiffAndReportPanel diff={effectiveDiff} reportAst={effectiveAst} />
-    </div>
+    </section>
   );
 }
