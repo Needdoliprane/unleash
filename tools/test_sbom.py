@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Unit and integration tests for tools/generate_sbom.py and M7 packaging."""
+"""Unit and integration tests for tools/generate_sbom.py and M7 packaging.
+
+Authorities: ADR-14 (Q-06, Q-16), INV-046, INV-049, INV-055, EXT-OSS, EXT-DIST.
+"""
+import base64
+import hashlib
 import importlib.util
 import json
 import re
@@ -17,7 +22,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 GENERATOR_PATH = TOOLS_DIR / "generate_sbom.py"
 SOURCE_PACKAGE_PATH = TOOLS_DIR / "source-package.py"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release-package.yml"
-PURL_RE = re.compile(r"^pkg:(cargo|npm)/[A-Za-z0-9._%~/-]+@[^\s@]+$")
+PURL_RE = re.compile(r"^pkg:(cargo|npm)/[A-Za-z0-9._%~/-]+@[^\s@+]+$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
 
@@ -32,8 +37,8 @@ def load_generator():
     return module
 
 
-def get_prop(component, name):
-    for prop in component.get("properties", []):
+def get_prop(obj, name):
+    for prop in obj.get("properties", []):
         if prop.get("name") == name:
             return prop.get("value")
     return None
@@ -50,7 +55,7 @@ class SbomGeneratorTests(unittest.TestCase):
         notices_b = gen.render_third_party_licenses_bytes(REPO_ROOT)
         self.assertEqual(notices_a, notices_b)
 
-    def test_cyclonedx_15_structure_sorting_and_key_components(self):
+    def test_cyclonedx_15_structure_sorting_honesty_and_key_components(self):
         gen = load_generator()
         bom = json.loads(gen.render_sbom_bytes(REPO_ROOT).decode("utf-8"))
 
@@ -69,6 +74,12 @@ class SbomGeneratorTests(unittest.TestCase):
         tools_blob = json.dumps(meta["tools"])
         self.assertIn("tools/generate_sbom.py", tools_blob)
         self.assertEqual(meta["timestamp"], gen.DEFAULT_TIMESTAMP)
+
+        # Honesty & traceability metadata properties (E3 / M4)
+        self.assertEqual(get_prop(meta, "unleash:sbom:generation_mode"), "lockfile-only-offline")
+        self.assertEqual(get_prop(meta, "unleash:sbom:third_party_license_resolution"), "pending-ext-oss")
+        self.assertEqual(get_prop(meta, "unleash:policy:cargo_deny_scope"), "cargo-only")
+        self.assertIn("spikes", get_prop(meta, "unleash:sbom:excluded_scopes") or "")
 
         components = bom["components"]
         self.assertGreater(len(components), 1000)
@@ -110,7 +121,6 @@ class SbomGeneratorTests(unittest.TestCase):
 
         self.assertEqual(sort_keys, sorted(sort_keys), "components must be strictly sorted")
 
-        # Key external Cargo crates
         for crate in ["rusqlite", "tokio", "ring", "ratatui", "tauri"]:
             matches = by_eco_name.get(("cargo", crate), [])
             self.assertTrue(matches, f"missing external cargo crate: {crate}")
@@ -119,7 +129,6 @@ class SbomGeneratorTests(unittest.TestCase):
                 f"{crate} should have external scope",
             )
 
-        # Key workspace Cargo crates
         for crate in [
             "unleash-daemon",
             "unleash-update",
@@ -129,8 +138,8 @@ class SbomGeneratorTests(unittest.TestCase):
             matches = by_eco_name.get(("cargo", crate), [])
             self.assertEqual(len(matches), 1, f"missing workspace cargo crate: {crate}")
             self.assertEqual(get_prop(matches[0], "unleash:scope"), "workspace")
+            self.assertEqual(matches[0]["licenses"][0]["license"]["id"], "Apache-2.0")
 
-        # Key npm packages
         for pkg in ["react", "vite", "vitest"]:
             matches = by_eco_name.get(("npm", pkg), [])
             self.assertTrue(matches, f"missing npm package: {pkg}")
@@ -139,13 +148,46 @@ class SbomGeneratorTests(unittest.TestCase):
                 f"{pkg} should have external scope",
             )
 
-        # Scoped npm PURL encoding (@ -> %40, slash preserved)
         scoped_matches = by_eco_name.get(("npm", "@codemirror/state"), [])
         self.assertTrue(scoped_matches, "missing scoped npm package @codemirror/state")
         self.assertTrue(
             scoped_matches[0]["purl"].startswith("pkg:npm/%40codemirror/state@"),
             f"unexpected scoped purl: {scoped_matches[0]['purl']}",
         )
+
+    def test_purl_encodes_semver_plus_and_scoped_npm(self):
+        gen = load_generator()
+        self.assertEqual(
+            gen.make_purl("cargo", "ring", "0.17.14+build.1"),
+            "pkg:cargo/ring@0.17.14%2Bbuild.1",
+        )
+        self.assertEqual(
+            gen.make_purl("npm", "@scope/pkg", "1.2.3+meta.4"),
+            "pkg:npm/%40scope/pkg@1.2.3%2Bmeta.4",
+        )
+
+    def test_sri_dynamic_algorithms_and_length_validation(self):
+        gen = load_generator()
+        for prefix, alg, hasher in [
+            ("sha512", "SHA-512", hashlib.sha512),
+            ("sha384", "SHA-384", hashlib.sha384),
+            ("sha256", "SHA-256", hashlib.sha256),
+        ]:
+            raw = hasher(b"ovpt-unleash").digest()
+            sri = f"{prefix}-{base64.b64encode(raw).decode('ascii')}"
+            decoded = gen._decode_sri(sri)
+            self.assertEqual(decoded, {"alg": alg, "content": raw.hex()})
+
+        # Wrong decoded byte length for sha512 must raise ValueError
+        wrong_len = "sha512-" + base64.b64encode(b"too-short").decode("ascii")
+        with self.assertRaises(ValueError):
+            gen._decode_sri(wrong_len)
+
+        # Unsupported algorithms must raise ValueError
+        for bad_prefix in ("md5", "sha1"):
+            bad = f"{bad_prefix}-" + base64.b64encode(b"\x00" * 20).decode("ascii")
+            with self.assertRaises(ValueError):
+                gen._decode_sri(bad)
 
     def test_cargo_lock_pure_python_parser_matches_tomllib(self):
         gen = load_generator()
@@ -164,11 +206,15 @@ class SbomGeneratorTests(unittest.TestCase):
             self.assertEqual(parsed.get("source"), expected.get("source"))
             self.assertEqual(parsed.get("checksum"), expected.get("checksum"))
 
-    def test_third_party_licenses_contents(self):
+    def test_third_party_licenses_contents_and_honesty_limits(self):
         gen = load_generator()
         text = gen.render_third_party_licenses_bytes(REPO_ROOT).decode("utf-8")
         self.assertIn("Apache-2.0", text)
         self.assertIn("deny.toml", text)
+        self.assertIn("lockfile-only-offline", text)
+        self.assertIn("EXT-OSS", text)
+        self.assertIn("cargo-only", text)
+        self.assertIn("spikes/", text)
         for allowed in ["MIT", "BSD-3-Clause", "MPL-2.0", "ISC"]:
             self.assertIn(allowed, text)
         self.assertIn("Matt Pocock", text)
@@ -193,13 +239,14 @@ class SbomGeneratorTests(unittest.TestCase):
     def test_cli_write_and_check_detects_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
-            # Copy minimal lockfiles & metadata files required by generator
             for rel in [
                 "Cargo.toml",
                 "Cargo.lock",
                 "deny.toml",
+                "LICENSE",
                 "NOTICE",
                 "skills-lock.json",
+                "apps/gui-renderer/package.json",
                 "apps/gui-renderer/pnpm-lock.yaml",
                 ".agents/licenses/mattpocock-skills.MIT.txt",
                 ".agents/licenses/humanlayer-show-me.MIT.txt",
@@ -207,8 +254,12 @@ class SbomGeneratorTests(unittest.TestCase):
                 dst = tmp_root / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO_ROOT / rel, dst)
+            for crate_toml in (REPO_ROOT / "crates").glob("*/Cargo.toml"):
+                rel = crate_toml.relative_to(REPO_ROOT)
+                dst = tmp_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(crate_toml, dst)
 
-            # Before write, --check must fail
             before = subprocess.run(
                 [sys.executable, "-B", str(GENERATOR_PATH), "--root", str(tmp_root), "--check"],
                 capture_output=True,
@@ -216,7 +267,6 @@ class SbomGeneratorTests(unittest.TestCase):
             )
             self.assertNotEqual(before.returncode, 0)
 
-            # --write creates both artifacts
             written = subprocess.run(
                 [sys.executable, "-B", str(GENERATOR_PATH), "--root", str(tmp_root), "--write"],
                 capture_output=True,
@@ -229,7 +279,6 @@ class SbomGeneratorTests(unittest.TestCase):
             self.assertTrue(sbom_path.is_file())
             self.assertTrue(notices_path.is_file())
 
-            # --check passes immediately after --write
             ok = subprocess.run(
                 [sys.executable, "-B", str(GENERATOR_PATH), "--root", str(tmp_root), "--check"],
                 capture_output=True,
@@ -237,7 +286,6 @@ class SbomGeneratorTests(unittest.TestCase):
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
 
-            # Tamper SBOM -> --check must return non-zero
             original_sbom = sbom_path.read_bytes()
             sbom_path.write_bytes(original_sbom + b"\n")
             drifted_sbom = subprocess.run(
@@ -247,7 +295,6 @@ class SbomGeneratorTests(unittest.TestCase):
             )
             self.assertNotEqual(drifted_sbom.returncode, 0)
 
-            # Restore SBOM, tamper THIRD-PARTY-LICENSES -> --check must return non-zero
             sbom_path.write_bytes(original_sbom)
             notices_path.write_text(
                 notices_path.read_text(encoding="utf-8") + "tampered\n",
@@ -260,18 +307,22 @@ class SbomGeneratorTests(unittest.TestCase):
             )
             self.assertNotEqual(drifted_notices.returncode, 0)
 
-    def test_check_spdx_pass_and_fail_on_temp_tree(self):
+    def test_check_spdx_pass_fail_and_relative_exclusions(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            # Nest repo inside a parent named 'dist' to prove S1: exclusions apply to rel.parts only
+            root = Path(tmp) / "dist" / "repo"
             (root / "crates" / "demo" / "src").mkdir(parents=True)
+            (root / "crates" / "demo" / "target").mkdir(parents=True)
             (root / "apps" / "gui-renderer" / "src").mkdir(parents=True)
             (root / "tools").mkdir(parents=True)
 
             rs_file = root / "crates" / "demo" / "src" / "lib.rs"
+            ignored_rs = root / "crates" / "demo" / "target" / "generated.rs"
             ts_file = root / "apps" / "gui-renderer" / "src" / "app.tsx"
             py_file = root / "tools" / "helper.py"
 
             rs_file.write_text("// SPDX-License-Identifier: Apache-2.0\npub fn ok() {}\n", encoding="utf-8")
+            ignored_rs.write_text("pub fn ignored() {}\n", encoding="utf-8")
             ts_file.write_text("// SPDX-License-Identifier: Apache-2.0\nexport const x = 1;\n", encoding="utf-8")
             py_file.write_text("#!/usr/bin/env python3\n# SPDX-License-Identifier: Apache-2.0\n", encoding="utf-8")
 
@@ -281,9 +332,8 @@ class SbomGeneratorTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-            self.assertIn("missing: 0", ok.stdout)
+            self.assertIn("scanned: 3, present: 3, missing: 0", ok.stdout)
 
-            # Remove SPDX header from ts_file -> must fail and name the file
             ts_file.write_text("export const x = 1;\n", encoding="utf-8")
             fail = subprocess.run(
                 [sys.executable, "-B", str(GENERATOR_PATH), "--root", str(root), "--check-spdx"],
@@ -291,8 +341,138 @@ class SbomGeneratorTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(fail.returncode, 0)
-            self.assertIn("missing: 1", fail.stdout)
+            self.assertIn("scanned: 3, present: 2, missing: 1", fail.stdout)
             self.assertIn("apps/gui-renderer/src/app.tsx", fail.stdout)
+
+    def test_prepare_source_inputs_reads_pinned_commit_ignoring_dirty_worktree(self):
+        """Regression test for B2/E2: dirty working tree must never pollute commit-pinned inputs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            subprocess.check_call(["git", "init", "-q"], cwd=repo)
+            subprocess.check_call(["git", "config", "user.name", "Test"], cwd=repo)
+            subprocess.check_call(["git", "config", "user.email", "test@example.com"], cwd=repo)
+
+            (repo / "crates" / "unleash-demo").mkdir(parents=True)
+            (repo / "apps" / "gui-renderer").mkdir(parents=True)
+            (repo / ".agents" / "licenses").mkdir(parents=True)
+
+            sri_committed = "sha512-" + base64.b64encode(hashlib.sha512(b"committed-pkg").digest()).decode("ascii")
+            sri_dirty = "sha512-" + base64.b64encode(hashlib.sha512(b"dirty-pkg").digest()).decode("ascii")
+
+            committed_files = {
+                "LICENSE": "Apache-2.0\n",
+                "NOTICE": "OVPT Unleash committed notice\n",
+                "CONTRIBUTING.md": "# Contributing\n",
+                "SECURITY.md": "# Security\n",
+                "README.md": "# Readme\n",
+                "deny.toml": '[licenses]\nallow = ["Apache-2.0", "MIT"]\n',
+                "Cargo.toml": (
+                    '[workspace]\nmembers = ["crates/unleash-demo"]\nexclude = ["spikes"]\n\n'
+                    '[workspace.package]\nversion = "0.1.0"\nlicense = "Apache-2.0"\n'
+                ),
+                "crates/unleash-demo/Cargo.toml": (
+                    '[package]\nname = "unleash-demo"\nversion = "0.1.0"\nlicense.workspace = true\n'
+                ),
+                "Cargo.lock": (
+                    'version = 4\n\n'
+                    '[[package]]\nname = "unleash-demo"\nversion = "0.1.0"\n\n'
+                    '[[package]]\nname = "committed-crate"\nversion = "1.0.0"\n'
+                    'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                    f'checksum = "{hashlib.sha256(b"committed-crate").hexdigest()}"\n'
+                ),
+                "apps/gui-renderer/package.json": '{"name": "@unleash/gui-renderer", "version": "0.1.0"}\n',
+                "apps/gui-renderer/pnpm-lock.yaml": (
+                    "lockfileVersion: '9.0'\n\npackages:\n\n"
+                    f"  committed-npm@1.0.0:\n    resolution: {{integrity: {sri_committed}}}\n"
+                ),
+                ".agents/licenses/demo.MIT.txt": "MIT License — Committed Skill\n",
+            }
+            for rel, content in committed_files.items():
+                (repo / rel).write_text(content, encoding="utf-8")
+
+            subprocess.check_call(["git", "add", "."], cwd=repo)
+            subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=repo)
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo).decode("ascii").strip()
+
+            # Mutate the working tree WITHOUT committing!
+            (repo / "NOTICE").write_text("DIRTY UNCOMMITTED NOTICE\n", encoding="utf-8")
+            (repo / "deny.toml").write_text('[licenses]\nallow = ["DIRTY-LICENSE"]\n', encoding="utf-8")
+            (repo / ".agents/licenses/demo.MIT.txt").write_text("DIRTY LICENSE TEXT\n", encoding="utf-8")
+            (repo / "Cargo.lock").write_text(
+                committed_files["Cargo.lock"]
+                + '\n[[package]]\nname = "dirty-crate"\nversion = "9.9.9"\n'
+                + 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                + f'checksum = "{hashlib.sha256(b"dirty-crate").hexdigest()}"\n',
+                encoding="utf-8",
+            )
+            (repo / "apps/gui-renderer/pnpm-lock.yaml").write_text(
+                committed_files["apps/gui-renderer/pnpm-lock.yaml"]
+                + f"\n  dirty-npm@9.9.9:\n    resolution: {{integrity: {sri_dirty}}}\n",
+                encoding="utf-8",
+            )
+
+            meta_dir = tmp_path / "inputs"
+            out_dir = tmp_path / "packaged"
+            prep = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(GENERATOR_PATH),
+                    "--root",
+                    str(repo),
+                    "--prepare-source-inputs",
+                    str(meta_dir),
+                    "--commit",
+                    commit,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+
+            bom = json.loads((meta_dir / "sbom.source-candidate.cdx.json").read_text(encoding="utf-8"))
+            names = {c["name"] for c in bom["components"]}
+            self.assertEqual(names, {"unleash-demo", "committed-crate", "committed-npm"})
+            self.assertNotIn("dirty-crate", names)
+            self.assertNotIn("dirty-npm", names)
+
+            notices = (meta_dir / "THIRD-PARTY-LICENSES.candidate").read_text(encoding="utf-8")
+            self.assertTrue(notices.startswith(f"OVPT Unleash source candidate {commit}\n"))
+            self.assertIn("OVPT Unleash committed notice", notices)
+            self.assertNotIn("DIRTY", notices)
+            self.assertNotIn("dirty-crate", notices)
+            self.assertNotIn("dirty-npm", notices)
+
+            graph = json.loads((meta_dir / "source-lock-graph.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                get_prop(bom["metadata"], "unleash:lockfile:Cargo.lock:sha256"),
+                graph["lock_sha256"]["Cargo.lock"],
+            )
+            self.assertEqual(
+                get_prop(bom["metadata"], "unleash:lockfile:apps/gui-renderer/pnpm-lock.yaml:sha256"),
+                graph["lock_sha256"]["apps/gui-renderer/pnpm-lock.yaml"],
+            )
+
+            # Packaging the pinned commit must succeed even with dirty working tree!
+            pkg = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SOURCE_PACKAGE_PATH),
+                    commit,
+                    str(out_dir),
+                    "--inputs",
+                    str(meta_dir),
+                ],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(pkg.returncode, 0, pkg.stdout + pkg.stderr)
+            receipt = json.loads((out_dir / "source-package-receipt.json").read_text(encoding="utf-8"))
+            self.assertTrue(receipt["reproduced_byte_for_byte"])
 
     def test_prepare_source_inputs_and_source_package_end_to_end(self):
         commit = (
@@ -356,17 +536,26 @@ class SbomGeneratorTests(unittest.TestCase):
                     embedded_notices.startswith(f"OVPT Unleash source candidate {commit}\n")
                 )
 
-    def test_release_workflow_manual_dispatch_only(self):
+    def test_release_workflow_hardening_and_authorities(self):
         self.assertTrue(WORKFLOW_PATH.is_file(), f"missing workflow: {WORKFLOW_PATH}")
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("# SPDX-License-Identifier: Apache-2.0\n"))
         self.assertIn("workflow_dispatch:", text)
         self.assertIn("version_label:", text)
         self.assertNotRegex(text, r"(?m)^\s*(push|pull_request|release):")
-        self.assertIn("tools/generate_sbom.py --check", text)
+        self.assertIn("[[ ! \"$VERSION_LABEL\" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]", text)
+        self.assertNotIn("GITHUB_ENV", text)
+        self.assertIn("GITHUB_OUTPUT", text)
+        self.assertIn("python3 -B tools/generate_sbom.py --check", text)
+        self.assertIn("python3 -B -m unittest discover -s tools -p 'test_*.py'", text)
         self.assertIn("tools/source-package.py", text)
         self.assertIn("SHA256SUMS", text)
+        self.assertIn("ADR-14", text)
+        self.assertIn("EXT-OSS", text)
         self.assertIn("EXT-DIST", text)
+        # M5: no nonexistent REQ-DIST-* identifiers in packaging scripts or workflow
+        for check_path in (GENERATOR_PATH, WORKFLOW_PATH):
+            self.assertNotIn("REQ-DIST-", check_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

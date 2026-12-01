@@ -10,7 +10,7 @@
         {
           "type": "application",
           "name": "tools/generate_sbom.py",
-          "version": "1.0.0"
+          "version": "1.1.0"
         }
       ]
     },
@@ -47,6 +47,26 @@
       {
         "name": "unleash:components:npm:external",
         "value": "442"
+      },
+      {
+        "name": "unleash:sbom:generation_mode",
+        "value": "lockfile-only-offline"
+      },
+      {
+        "name": "unleash:sbom:third_party_license_resolution",
+        "value": "pending-ext-oss"
+      },
+      {
+        "name": "unleash:policy:cargo_deny_scope",
+        "value": "cargo-only"
+      },
+      {
+        "name": "unleash:sbom:excluded_scopes",
+        "value": "spikes (excluded from Cargo workspace and V1 distribution)"
+      },
+      {
+        "name": "unleash:gui_renderer:package",
+        "value": "@unleash/gui-renderer@0.1.0"
       }
     ]
   },
@@ -8201,11 +8221,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/ndk-sys@0.6.0+11769913",
+      "bom-ref": "pkg:cargo/ndk-sys@0.6.0%2B11769913",
       "name": "ndk-sys",
       "version": "0.6.0+11769913",
       "scope": "required",
-      "purl": "pkg:cargo/ndk-sys@0.6.0+11769913",
+      "purl": "pkg:cargo/ndk-sys@0.6.0%2B11769913",
       "hashes": [
         {
           "alg": "SHA-256",
@@ -15117,11 +15137,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/toml@1.2.1+spec-1.1.0",
+      "bom-ref": "pkg:cargo/toml@1.2.1%2Bspec-1.1.0",
       "name": "toml",
       "version": "1.2.1+spec-1.1.0",
       "scope": "required",
-      "purl": "pkg:cargo/toml@1.2.1+spec-1.1.0",
+      "purl": "pkg:cargo/toml@1.2.1%2Bspec-1.1.0",
       "hashes": [
         {
           "alg": "SHA-256",
@@ -15173,11 +15193,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/toml_datetime@1.1.3+spec-1.1.0",
+      "bom-ref": "pkg:cargo/toml_datetime@1.1.3%2Bspec-1.1.0",
       "name": "toml_datetime",
       "version": "1.1.3+spec-1.1.0",
       "scope": "required",
-      "purl": "pkg:cargo/toml_datetime@1.1.3+spec-1.1.0",
+      "purl": "pkg:cargo/toml_datetime@1.1.3%2Bspec-1.1.0",
       "hashes": [
         {
           "alg": "SHA-256",
@@ -15257,11 +15277,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/toml_edit@0.25.19+spec-1.1.0",
+      "bom-ref": "pkg:cargo/toml_edit@0.25.19%2Bspec-1.1.0",
       "name": "toml_edit",
       "version": "0.25.19+spec-1.1.0",
       "scope": "required",
-      "purl": "pkg:cargo/toml_edit@0.25.19+spec-1.1.0",
+      "purl": "pkg:cargo/toml_edit@0.25.19%2Bspec-1.1.0",
       "hashes": [
         {
           "alg": "SHA-256",
@@ -15285,11 +15305,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/toml_parser@1.1.5+spec-1.1.0",
+      "bom-ref": "pkg:cargo/toml_parser@1.1.5%2Bspec-1.1.0",
       "name": "toml_parser",
       "version": "1.1.5+spec-1.1.0",
       "scope": "required",
-      "purl": "pkg:cargo/toml_parser@1.1.5+spec-1.1.0",
+      "purl": "pkg:cargo/toml_parser@1.1.5%2Bspec-1.1.0",
       "hashes": [
         {
           "alg": "SHA-256",
@@ -15313,11 +15333,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/toml_writer@1.2.0+spec-1.1.0",
+      "bom-ref": "pkg:cargo/toml_writer@1.2.0%2Bspec-1.1.0",
       "name": "toml_writer",
       "version": "1.2.0+spec-1.1.0",
       "scope": "required",
-      "purl": "pkg:cargo/toml_writer@1.2.0+spec-1.1.0",
+      "purl": "pkg:cargo/toml_writer@1.2.0%2Bspec-1.1.0",
       "hashes": [
         {
           "alg": "SHA-256",
@@ -17017,11 +17037,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/wasi@0.11.1+wasi-snapshot-preview1",
+      "bom-ref": "pkg:cargo/wasi@0.11.1%2Bwasi-snapshot-preview1",
       "name": "wasi",
       "version": "0.11.1+wasi-snapshot-preview1",
       "scope": "required",
-      "purl": "pkg:cargo/wasi@0.11.1+wasi-snapshot-preview1",
+      "purl": "pkg:cargo/wasi@0.11.1%2Bwasi-snapshot-preview1",
       "hashes": [
         {
           "alg": "SHA-256",
@@ -17045,11 +17065,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/wasip2@1.0.4+wasi-0.2.12",
+      "bom-ref": "pkg:cargo/wasip2@1.0.4%2Bwasi-0.2.12",
       "name": "wasip2",
       "version": "1.0.4+wasi-0.2.12",
       "scope": "required",
-      "purl": "pkg:cargo/wasip2@1.0.4+wasi-0.2.12",
+      "purl": "pkg:cargo/wasip2@1.0.4%2Bwasi-0.2.12",
       "hashes": [
         {
           "alg": "SHA-256",
