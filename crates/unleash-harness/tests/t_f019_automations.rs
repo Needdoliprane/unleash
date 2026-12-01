@@ -810,6 +810,18 @@ fn t_f019_007_replay_worker_admission_pool_and_distinct_counters() {
         Err(AutomationError::PoolExhausted { .. })
     ));
 
+    // Abaisser le plafond global draine les unités actives sans perte ni réadmission avant libération.
+    pool.update_global_limit(2).expect("baisse de limite admise");
+    assert_eq!(pool.global_limit(), 2);
+    assert_eq!(pool.active_units(), 5);
+    assert!(pool.release(AdmissionUnitKind::ReplayWorker, "worker-0"));
+    assert!(pool.release(AdmissionUnitKind::ReplayWorker, "worker-1"));
+    assert_eq!(pool.active_units(), 3);
+    assert!(matches!(
+        pool.acquire(AdmissionUnitKind::ProviderProbe, "probe-blocked"),
+        Err(AutomationError::PoolExhausted { .. })
+    ));
+
     // Saturation indépendante des 2 contextes navigateur
     let mut big_pool = AdmissionPool::new(50, 2).expect("pool max 50");
     big_pool.acquire_browser_context("ctx-1").expect("ctx 1");
@@ -1564,6 +1576,66 @@ fn t_f019_016_dry_run_evaluation_report_digest_and_contradiction_gate() {
     assert_eq!(bad_param_eval.overall_verdict, VerdictStatus::Fail);
     assert!(!bad_param_eval.publish_eligible);
     assert_eq!(bad_param_eval.external_effects_count, 0);
+
+    // 6. Dry-run supervisé par blocs avec MechanicalOnly + LeaderReview (0 effet externe, 0 dispatch réel)
+    let supervised_blocks = vec![
+        BlockSpec {
+            block_id: "sup-block-0".to_owned(),
+            action_count: 2,
+            checkpoint_policy: CheckpointPolicy::MechanicalOnly,
+            approval_gate: ApprovalGatePolicy::None,
+            declared_corrective_branches: Vec::new(),
+            declared_exception_routes: Vec::new(),
+        },
+        BlockSpec {
+            block_id: "sup-block-1".to_owned(),
+            action_count: 3,
+            checkpoint_policy: CheckpointPolicy::LeaderReview,
+            approval_gate: ApprovalGatePolicy::None,
+            declared_corrective_branches: Vec::new(),
+            declared_exception_routes: Vec::new(),
+        },
+    ];
+    let sup_eval = evaluate_automation_draft(&AutomationEvaluationRequest {
+        draft_id: "draft-sup-01".to_owned(),
+        draft_revision: 1,
+        template_id: GuidedTemplateId::SupervisedReport,
+        parameters: json!({
+            "data_source": "/exports/ledger.csv",
+            "report_title": "Rapport trimestriel dry-run",
+            "checkpoint_batch_size": 50,
+            "max_llm_calls": 1,
+            "max_cost_microusd": 1_000_000
+        }),
+        requested_mode: ExecutionMode::SupervisedBlocks,
+        requested_model_policy: ModelPolicy::AllowedBounded,
+        expected_compiled_digest: None,
+        sample_data: EvaluationSampleData::SupervisedSample {
+            blocks: supervised_blocks,
+            observations: vec![
+                observed_ok("act-0", 1, vec![]),
+                observed_ok("act-1", 2, vec![]),
+            ],
+            decisions: vec![SupervisorDecision::Continue {
+                reason: "dry-run validé".to_owned(),
+                evidence_bundle_id: "sup-block-1:2".to_owned(),
+                observed_revision: 2,
+            }],
+            budget: SupervisionBudget {
+                max_iterations: 4,
+                max_supervisor_calls: 1,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+        },
+        claim_check: None,
+    })
+    .expect("dry-run SupervisedReport");
+    assert_eq!(sup_eval.overall_verdict, VerdictStatus::Pass);
+    assert!(sup_eval.publish_eligible);
+    assert_eq!(sup_eval.external_effects_count, 0);
+    assert_eq!(sup_eval.model_dispatch_count, 0);
+    assert!(sup_eval.verify_digest());
 }
 
 // T-F019-004 & T-F019-012 / REQ-AUTO-004, REQ-AUTO-012 — Reprise sur checkpoint sérialisable,

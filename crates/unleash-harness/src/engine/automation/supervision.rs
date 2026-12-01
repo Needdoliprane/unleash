@@ -598,6 +598,16 @@ impl SupervisionSession {
         observation: ObservationReport,
     ) -> Result<(), AutomationError> {
         self.check_fence(fence)?;
+        let block = self.prepare_block_execution()?;
+        observation.validate()?;
+        self.iterations_used += 1;
+        self.total_actions_executed = self
+            .total_actions_executed
+            .saturating_add(u64::from(block.action_count));
+        self.record_block_observation(&block, observation)
+    }
+
+    fn prepare_block_execution(&mut self) -> Result<BlockSpec, AutomationError> {
         match &self.state {
             SupervisionState::Ready => {}
             SupervisionState::WaitingHumanEvidence { reason, .. } => {
@@ -646,13 +656,14 @@ impl SupervisionSession {
                 reason: "plafond max_iterations atteint".to_owned(),
             });
         }
+        Ok(block)
+    }
 
-        observation.validate()?;
-        self.iterations_used += 1;
-        self.total_actions_executed = self
-            .total_actions_executed
-            .saturating_add(u64::from(block.action_count));
-
+    fn record_block_observation(
+        &mut self,
+        block: &BlockSpec,
+        observation: ObservationReport,
+    ) -> Result<(), AutomationError> {
         if observation.effect_state == EffectState::Unknown {
             for action_ref in &observation.action_refs {
                 let _ = self.unresolved_effects.insert(action_ref.clone());
@@ -682,14 +693,7 @@ impl SupervisionSession {
                 self.last_observation = Some(observation);
                 return Err(AutomationError::BusinessPostconditionFailed { detail: reason });
             }
-            let evidence_bundle_id = format!("{}:{}", block.block_id, observation.observed_revision);
-            let rev = observation.observed_revision;
-            self.last_observation = Some(observation);
-            self.state = SupervisionState::AwaitingSupervisorDecision {
-                block_index: self.next_block_index,
-                evidence_bundle_id,
-                observed_revision: rev,
-            };
+            self.enter_leader_review(block, observation);
             return Ok(());
         }
 
@@ -706,22 +710,25 @@ impl SupervisionSession {
                     return Err(AutomationError::BusinessPostconditionFailed { detail: reason });
                 }
                 let obs_digest = canonical_jcs_digest(&observation)?;
-                self.seal_block(&block, obs_digest, None);
+                self.seal_block(block, obs_digest, None);
                 Ok(())
             }
             CheckpointPolicy::LeaderReview => {
-                let evidence_bundle_id =
-                    format!("{}:{}", block.block_id, observation.observed_revision);
-                let rev = observation.observed_revision;
-                self.last_observation = Some(observation);
-                self.state = SupervisionState::AwaitingSupervisorDecision {
-                    block_index: self.next_block_index,
-                    evidence_bundle_id,
-                    observed_revision: rev,
-                };
+                self.enter_leader_review(block, observation);
                 Ok(())
             }
         }
+    }
+
+    fn enter_leader_review(&mut self, block: &BlockSpec, observation: ObservationReport) {
+        let evidence_bundle_id = format!("{}:{}", block.block_id, observation.observed_revision);
+        let rev = observation.observed_revision;
+        self.last_observation = Some(observation);
+        self.state = SupervisionState::AwaitingSupervisorDecision {
+            block_index: self.next_block_index,
+            evidence_bundle_id,
+            observed_revision: rev,
+        };
     }
 
     /// Enregistre une décision humaine sur un `ApprovalGate`.
@@ -903,41 +910,7 @@ impl SupervisionSession {
         decision: SupervisorDecision,
     ) -> Result<(), AutomationError> {
         self.check_fence(fence)?;
-        let SupervisionState::AwaitingSupervisorDecision {
-            block_index,
-            evidence_bundle_id,
-            observed_revision,
-        } = &self.state
-        else {
-            return Err(AutomationError::ContractViolation {
-                reason: "aucune décision superviseur attendue dans l'état courant".to_owned(),
-            });
-        };
-        let block_index = *block_index;
-        let expected_bundle = evidence_bundle_id.clone();
-        let expected_rev = *observed_revision;
-
-        let (got_bundle, got_rev) = decision.evidence_coords();
-        if got_bundle != expected_bundle || got_rev != expected_rev {
-            return Err(AutomationError::StaleEvidence {
-                reason: format!(
-                    "bundle/révision périmés : attendu `{expected_bundle}`@{expected_rev}, reçu `{got_bundle}`@{got_rev}"
-                ),
-            });
-        }
-
-        let Some(block) = self.blocks.get(block_index).cloned() else {
-            return Err(AutomationError::ContractViolation {
-                reason: "bloc introuvable lors de l'application de décision".to_owned(),
-            });
-        };
-        let obs = self
-            .last_observation
-            .as_ref()
-            .ok_or_else(|| AutomationError::ContractViolation {
-                reason: "observation absente pour valider la décision".to_owned(),
-            })?;
-
+        let (block_index, block, obs) = self.validate_decision_target(&decision)?;
         match &decision {
             SupervisorDecision::Continue { .. } => {
                 if !obs.safe_to_continue
@@ -950,7 +923,7 @@ impl SupervisionSession {
                             .to_owned(),
                     });
                 }
-                let obs_digest = canonical_jcs_digest(obs)?;
+                let obs_digest = canonical_jcs_digest(&obs)?;
                 self.seal_block(&block, obs_digest, Some(decision));
                 Ok(())
             }
@@ -983,7 +956,7 @@ impl SupervisionSession {
                         ),
                     });
                 }
-                let obs_digest = canonical_jcs_digest(obs)?;
+                let obs_digest = canonical_jcs_digest(&obs)?;
                 self.seal_block(&block, obs_digest, Some(decision));
                 Ok(())
             }
@@ -1001,6 +974,42 @@ impl SupervisionSession {
                 Ok(())
             }
         }
+    }
+
+    fn validate_decision_target(
+        &self,
+        decision: &SupervisorDecision,
+    ) -> Result<(usize, BlockSpec, ObservationReport), AutomationError> {
+        let SupervisionState::AwaitingSupervisorDecision {
+            block_index,
+            evidence_bundle_id,
+            observed_revision,
+        } = &self.state
+        else {
+            return Err(AutomationError::ContractViolation {
+                reason: "aucune décision superviseur attendue dans l'état courant".to_owned(),
+            });
+        };
+        let (got_bundle, got_rev) = decision.evidence_coords();
+        if got_bundle != evidence_bundle_id || got_rev != *observed_revision {
+            return Err(AutomationError::StaleEvidence {
+                reason: format!(
+                    "bundle/révision périmés : attendu `{evidence_bundle_id}`@{observed_revision}, reçu `{got_bundle}`@{got_rev}"
+                ),
+            });
+        }
+        let Some(block) = self.blocks.get(*block_index).cloned() else {
+            return Err(AutomationError::ContractViolation {
+                reason: "bloc introuvable lors de l'application de décision".to_owned(),
+            });
+        };
+        let obs = self
+            .last_observation
+            .clone()
+            .ok_or_else(|| AutomationError::ContractViolation {
+                reason: "observation absente pour valider la décision".to_owned(),
+            })?;
+        Ok((*block_index, block, obs))
     }
 
     /// Réconcilie explicitement un effet externe inconnu (`REQ-AUTO-011`).

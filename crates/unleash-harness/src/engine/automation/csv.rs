@@ -249,6 +249,131 @@ fn decode_utf8_no_bom(bytes: &[u8]) -> Result<&str, AutomationError> {
     Ok(text.strip_prefix('\u{FEFF}').unwrap_or(text))
 }
 
+struct CsvParserState {
+    sep: u8,
+    max_records: usize,
+    max_columns: usize,
+    max_cell_bytes: usize,
+    records: Vec<Vec<String>>,
+    current_row: Vec<String>,
+    cell: String,
+    in_quotes: bool,
+    field_start: bool,
+    after_closing_quote: bool,
+    row_num: usize,
+}
+
+impl CsvParserState {
+    fn commit_record(&mut self) -> Result<(), AutomationError> {
+        push_field(
+            &mut self.current_row,
+            &mut self.cell,
+            self.row_num,
+            self.max_columns,
+        )?;
+        let row = std::mem::take(&mut self.current_row);
+        push_record(&mut self.records, row, self.max_records)?;
+        self.field_start = true;
+        self.after_closing_quote = false;
+        self.row_num += 1;
+        Ok(())
+    }
+
+    fn step_quoted(
+        &mut self,
+        ch: char,
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ) -> Result<(), AutomationError> {
+        if ch == '"' {
+            if chars.peek() == Some(&'"') {
+                let _ = chars.next();
+                push_cell_char(&mut self.cell, '"', self.row_num, self.max_cell_bytes)?;
+            } else {
+                self.in_quotes = false;
+                self.after_closing_quote = true;
+            }
+        } else {
+            push_cell_char(&mut self.cell, ch, self.row_num, self.max_cell_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn step_after_quote(
+        &mut self,
+        ch: char,
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ) -> Result<(), AutomationError> {
+        if u8::try_from(ch).ok() == Some(self.sep) {
+            push_field(
+                &mut self.current_row,
+                &mut self.cell,
+                self.row_num,
+                self.max_columns,
+            )?;
+            self.field_start = true;
+            self.after_closing_quote = false;
+            return Ok(());
+        }
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            let _ = chars.next();
+            return self.commit_record();
+        }
+        if ch == '\n' {
+            return self.commit_record();
+        }
+        Err(AutomationError::InputInvalid {
+            message: format!(
+                "caractère inattendu `{ch}` après guillemet fermant à la ligne {}",
+                self.row_num
+            ),
+        })
+    }
+
+    fn step_unquoted(
+        &mut self,
+        ch: char,
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ) -> Result<(), AutomationError> {
+        if self.field_start && ch == '"' {
+            self.in_quotes = true;
+            self.field_start = false;
+            return Ok(());
+        }
+        if ch == '"' {
+            return Err(AutomationError::InputInvalid {
+                message: format!(
+                    "guillemet non échappé dans un champ non cité à la ligne {}",
+                    self.row_num
+                ),
+            });
+        }
+        if u8::try_from(ch).ok() == Some(self.sep) {
+            push_field(
+                &mut self.current_row,
+                &mut self.cell,
+                self.row_num,
+                self.max_columns,
+            )?;
+            self.field_start = true;
+            return Ok(());
+        }
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+                return self.commit_record();
+            }
+            return Err(AutomationError::InputInvalid {
+                message: format!("retour chariot CR nu interdit à la ligne {}", self.row_num),
+            });
+        }
+        if ch == '\n' {
+            return self.commit_record();
+        }
+        self.field_start = false;
+        push_cell_char(&mut self.cell, ch, self.row_num, self.max_cell_bytes)
+    }
+}
+
 fn parse_rfc4180_records(
     text: &str,
     profile: &CsvParseProfile,
@@ -256,121 +381,39 @@ fn parse_rfc4180_records(
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    let sep = profile.separator.as_byte();
-    let max_records = profile.max_rows + usize::from(profile.has_header);
-    let mut records = Vec::new();
-    let mut current_row = Vec::new();
-    let mut cell = String::new();
+    let mut state = CsvParserState {
+        sep: profile.separator.as_byte(),
+        max_records: profile.max_rows + usize::from(profile.has_header),
+        max_columns: profile.max_columns,
+        max_cell_bytes: profile.max_cell_bytes,
+        records: Vec::new(),
+        current_row: Vec::new(),
+        cell: String::new(),
+        in_quotes: false,
+        field_start: true,
+        after_closing_quote: false,
+        row_num: 1,
+    };
     let mut chars = text.chars().peekable();
-    let mut in_quotes = false;
-    let mut field_start = true;
-    let mut after_closing_quote = false;
-    let mut row_num = 1_usize;
-
     while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    let _ = chars.next();
-                    push_cell_char(&mut cell, '"', row_num, profile.max_cell_bytes)?;
-                } else {
-                    in_quotes = false;
-                    after_closing_quote = true;
-                }
-            } else {
-                push_cell_char(&mut cell, ch, row_num, profile.max_cell_bytes)?;
-            }
-            continue;
+        if state.in_quotes {
+            state.step_quoted(ch, &mut chars)?;
+        } else if state.after_closing_quote {
+            state.step_after_quote(ch, &mut chars)?;
+        } else {
+            state.step_unquoted(ch, &mut chars)?;
         }
-
-        if after_closing_quote {
-            if u8::try_from(ch).ok() == Some(sep) {
-                push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
-                field_start = true;
-                after_closing_quote = false;
-                continue;
-            }
-            if ch == '\r' && chars.peek() == Some(&'\n') {
-                let _ = chars.next();
-                push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
-                push_record(&mut records, current_row, max_records)?;
-                current_row = Vec::new();
-                field_start = true;
-                after_closing_quote = false;
-                row_num += 1;
-                continue;
-            }
-            if ch == '\n' {
-                push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
-                push_record(&mut records, current_row, max_records)?;
-                current_row = Vec::new();
-                field_start = true;
-                after_closing_quote = false;
-                row_num += 1;
-                continue;
-            }
-            return Err(AutomationError::InputInvalid {
-                message: format!(
-                    "caractère inattendu `{ch}` après guillemet fermant à la ligne {row_num}"
-                ),
-            });
-        }
-
-        if field_start && ch == '"' {
-            in_quotes = true;
-            field_start = false;
-            continue;
-        }
-        if ch == '"' {
-            return Err(AutomationError::InputInvalid {
-                message: format!("guillemet non échappé dans un champ non cité à la ligne {row_num}"),
-            });
-        }
-        if u8::try_from(ch).ok() == Some(sep) {
-            push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
-            field_start = true;
-            continue;
-        }
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                let _ = chars.next();
-                push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
-                push_record(&mut records, current_row, max_records)?;
-                current_row = Vec::new();
-                field_start = true;
-                row_num += 1;
-                continue;
-            }
-            return Err(AutomationError::InputInvalid {
-                message: format!("retour chariot CR nu interdit à la ligne {row_num}"),
-            });
-        }
-        if ch == '\n' {
-            push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
-            push_record(&mut records, current_row, max_records)?;
-            current_row = Vec::new();
-            field_start = true;
-            row_num += 1;
-            continue;
-        }
-
-        field_start = false;
-        push_cell_char(&mut cell, ch, row_num, profile.max_cell_bytes)?;
     }
-
-    if in_quotes {
+    if state.in_quotes {
         return Err(AutomationError::InputInvalid {
-            message: format!("guillemet non fermé à la fin du CSV (ligne {row_num})"),
+            message: format!("guillemet non fermé à la fin du CSV (ligne {})", state.row_num),
         });
     }
-
     // Une fin de fichier juste après `\n` ou `\r\n` ne crée pas de ligne fantôme.
-    if !field_start || !current_row.is_empty() || !cell.is_empty() {
-        push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
-        push_record(&mut records, current_row, max_records)?;
+    if !state.field_start || !state.current_row.is_empty() || !state.cell.is_empty() {
+        state.commit_record()?;
     }
-
-    Ok(records)
+    Ok(state.records)
 }
 
 fn push_cell_char(

@@ -29,6 +29,44 @@ use super::{
     validate_workflow_mode,
 };
 
+mod verdict_status_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::contract::VerdictStatus;
+
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Signature &VerdictStatus imposée par #[serde(with)]"
+    )]
+    pub(super) fn serialize<S>(status: &VerdictStatus, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let tag = match status {
+            VerdictStatus::Pass => "pass",
+            VerdictStatus::Fail => "fail",
+            VerdictStatus::Unknown => "unknown",
+        };
+        serializer.serialize_str(tag)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<VerdictStatus, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "pass" => Ok(VerdictStatus::Pass),
+            "fail" => Ok(VerdictStatus::Fail),
+            "unknown" => Ok(VerdictStatus::Unknown),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["pass", "fail", "unknown"],
+            )),
+        }
+    }
+}
+
 /// Jeu d'échantillons fourni pour exécuter le dry-run déterministe sans effet externe.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -105,6 +143,7 @@ pub struct EvaluationCheckVerdict {
     /// Libellé lisible du contrôle.
     pub label: String,
     /// Statut (`pass`, `fail`, `unknown`).
+    #[serde(with = "verdict_status_serde")]
     pub status: VerdictStatus,
     /// Code raison normalisé en cas d'échec ou de blocage.
     pub reason_code: Option<String>,
@@ -177,6 +216,7 @@ pub struct AutomationEvaluationReport {
     /// Contradictions conservées entre trace/claim et oracle indépendant.
     pub contradictions: Vec<String>,
     /// Verdict global consolidé par le moteur de contrats.
+    #[serde(with = "verdict_status_serde")]
     pub overall_verdict: VerdictStatus,
     /// Indique si les gates permettent la publication atomique de ce candidat.
     pub publish_eligible: bool,
@@ -204,6 +244,7 @@ struct EvaluationDigestBody<'a> {
     bounds_summary: &'a Option<EvaluationBoundsSummary>,
     checks: &'a [EvaluationCheckVerdict],
     contradictions: &'a [String],
+    #[serde(with = "verdict_status_serde")]
     overall_verdict: VerdictStatus,
     publish_eligible: bool,
     summary: &'a EvaluationHumanSummary,
@@ -527,120 +568,17 @@ fn run_dry_run_sample(
             left_csv,
             right_csv,
         } => {
-            let GuidedTemplateParams::ReconcileCsv(csv_params) = params else {
-                checks.push(check_fail(
-                    "dry_run_execution",
-                    "Simulation dry-run sur échantillons",
-                    "AUTOMATION_INPUT_INVALID",
-                    "échantillons ReconcileCsv incompatibles avec ce template".to_owned(),
-                ));
-                return;
-            };
-            let cfg = ReconcileCsvConfig {
-                left_profile: CsvParseProfile {
-                    separator: csv_params.separator,
-                    ..CsvParseProfile::default()
-                },
-                right_profile: CsvParseProfile {
-                    separator: csv_params.separator,
-                    ..CsvParseProfile::default()
-                },
-                join_key: csv_params.join_key.clone(),
-                compare_columns: csv_params.compare_columns.clone(),
-                amount_columns: csv_params.amount_columns.clone(),
-                duplicate_policy: csv_params.duplicate_policy,
-                max_items: usize::try_from(csv_params.max_items).unwrap_or(10_000),
-                max_bytes: csv_params.max_bytes,
-                max_steps: 50_000,
-            };
-            let mut null_port = NullModelPort;
-            let mut gate = ModelDispatchGate::forbidden(&mut null_port);
-            match execute_reconcile_csv(left_csv, right_csv, &cfg, &mut gate) {
-                Ok(report) => {
-                    *model_denied_attempt_count = gate.denied_attempt_count();
-                    if let Some(claim) = &request.claim_check
-                        && claim.expected_all_matched == Some(true)
-                        && !report.all_matched
-                    {
-                        let msg = format!(
-                            "contradiction oracle : claim attendait concordance complète mais {} écart(s) détecté(s)",
-                            report.discrepancies.len()
-                        );
-                        contradictions.push(msg.clone());
-                        checks.push(check_fail(
-                            "dry_run_execution",
-                            "Simulation dry-run sur échantillons",
-                            "CLAIM_CONTRADICTED",
-                            msg,
-                        ));
-                        return;
-                    }
-                    checks.push(check_pass(
-                        "dry_run_execution",
-                        "Simulation dry-run sur échantillons",
-                        format!(
-                            "Rapprochement dry-run terminé ({} concordantes, {} écarts)",
-                            report.summary.matched_count,
-                            report.discrepancies.len()
-                        ),
-                    ));
-                }
-                Err(err) => checks.push(check_fail(
-                    "dry_run_execution",
-                    "Simulation dry-run sur échantillons",
-                    err.reason_code(),
-                    err.to_string(),
-                )),
-            }
+            run_reconcile_csv_dry_run(
+                request,
+                params,
+                (left_csv, right_csv),
+                checks,
+                contradictions,
+                model_denied_attempt_count,
+            );
         }
         EvaluationSampleData::ReplayRows { rows_csv } => {
-            let rev = match import_csv_revision(rows_csv, &CsvParseProfile::default(), None, 1, None)
-            {
-                Ok(rev) => rev,
-                Err(err) => {
-                    checks.push(check_fail(
-                        "dry_run_execution",
-                        "Simulation dry-run sur échantillons",
-                        err.reason_code(),
-                        err.to_string(),
-                    ));
-                    return;
-                }
-            };
-            let items: Vec<Value> = rev
-                .rows
-                .iter()
-                .map(|r| serde_json::json!({"row_id": r.row_id, "cells": r.raw_cells}))
-                .collect();
-            let mut port = DryRunReplayPort;
-            let mut null_port = NullModelPort;
-            let mut gate = ModelDispatchGate::forbidden(&mut null_port);
-            let mut barrier = EffectBarrierRegistry::default();
-            match execute_for_each_replay(
-                &compiled.definition,
-                &items,
-                &ReplayExecutionBudget::default(),
-                &mut port,
-                &mut gate,
-                &mut barrier,
-            ) {
-                Ok(res) => {
-                    checks.push(check_pass(
-                        "dry_run_execution",
-                        "Simulation dry-run sur échantillons",
-                        format!(
-                            "Dry-run v1.2 for_each terminé ({} lignes, {} lots, 0 effet externe)",
-                            res.completed_count, res.batch_count
-                        ),
-                    ));
-                }
-                Err(err) => checks.push(check_fail(
-                    "dry_run_execution",
-                    "Simulation dry-run sur échantillons",
-                    err.reason_code(),
-                    err.to_string(),
-                )),
-            }
+            run_replay_rows_dry_run(compiled, rows_csv, checks);
         }
         EvaluationSampleData::SupervisedSample {
             blocks,
@@ -658,6 +596,135 @@ fn run_dry_run_sample(
                 checks,
             );
         }
+    }
+}
+
+fn run_reconcile_csv_dry_run(
+    request: &AutomationEvaluationRequest,
+    params: &GuidedTemplateParams,
+    sources: (&[u8], &[u8]),
+    checks: &mut Vec<EvaluationCheckVerdict>,
+    contradictions: &mut Vec<String>,
+    model_denied_attempt_count: &mut u64,
+) {
+    let (left_csv, right_csv) = sources;
+    let GuidedTemplateParams::ReconcileCsv(csv_params) = params else {
+        checks.push(check_fail(
+            "dry_run_execution",
+            "Simulation dry-run sur échantillons",
+            "AUTOMATION_INPUT_INVALID",
+            "échantillons ReconcileCsv incompatibles avec ce template".to_owned(),
+        ));
+        return;
+    };
+    let cfg = ReconcileCsvConfig {
+        left_profile: CsvParseProfile {
+            separator: csv_params.separator,
+            ..CsvParseProfile::default()
+        },
+        right_profile: CsvParseProfile {
+            separator: csv_params.separator,
+            ..CsvParseProfile::default()
+        },
+        join_key: csv_params.join_key.clone(),
+        compare_columns: csv_params.compare_columns.clone(),
+        amount_columns: csv_params.amount_columns.clone(),
+        duplicate_policy: csv_params.duplicate_policy,
+        max_items: usize::try_from(csv_params.max_items).unwrap_or(10_000),
+        max_bytes: csv_params.max_bytes,
+        max_steps: 50_000,
+    };
+    let mut null_port = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_port);
+    match execute_reconcile_csv(left_csv, right_csv, &cfg, &mut gate) {
+        Ok(report) => {
+            *model_denied_attempt_count = gate.denied_attempt_count();
+            if let Some(claim) = &request.claim_check
+                && claim.expected_all_matched == Some(true)
+                && !report.all_matched
+            {
+                let msg = format!(
+                    "contradiction oracle : claim attendait concordance complète mais {} écart(s) détecté(s)",
+                    report.discrepancies.len()
+                );
+                contradictions.push(msg.clone());
+                checks.push(check_fail(
+                    "dry_run_execution",
+                    "Simulation dry-run sur échantillons",
+                    "CLAIM_CONTRADICTED",
+                    msg,
+                ));
+                return;
+            }
+            checks.push(check_pass(
+                "dry_run_execution",
+                "Simulation dry-run sur échantillons",
+                format!(
+                    "Rapprochement dry-run terminé ({} concordantes, {} écarts)",
+                    report.summary.matched_count,
+                    report.discrepancies.len()
+                ),
+            ));
+        }
+        Err(err) => checks.push(check_fail(
+            "dry_run_execution",
+            "Simulation dry-run sur échantillons",
+            err.reason_code(),
+            err.to_string(),
+        )),
+    }
+}
+
+fn run_replay_rows_dry_run(
+    compiled: &crate::templates::CompiledTemplateWorkflow,
+    rows_csv: &[u8],
+    checks: &mut Vec<EvaluationCheckVerdict>,
+) {
+    let rev = match import_csv_revision(rows_csv, &CsvParseProfile::default(), None, 1, None) {
+        Ok(rev) => rev,
+        Err(err) => {
+            checks.push(check_fail(
+                "dry_run_execution",
+                "Simulation dry-run sur échantillons",
+                err.reason_code(),
+                err.to_string(),
+            ));
+            return;
+        }
+    };
+    let items: Vec<Value> = rev
+        .rows
+        .iter()
+        .map(|r| serde_json::json!({"row_id": r.row_id, "cells": r.raw_cells}))
+        .collect();
+    let mut port = DryRunReplayPort;
+    let mut null_port = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_port);
+    let mut barrier = EffectBarrierRegistry::default();
+    match execute_for_each_replay(
+        &compiled.definition,
+        &items,
+        &ReplayExecutionBudget::default(),
+        &mut port,
+        &mut gate,
+        &mut barrier,
+    ) {
+        Ok(res) => {
+            checks.push(check_pass(
+                "dry_run_execution",
+                "Simulation dry-run sur échantillons",
+                format!(
+                    "Dry-run v1.2 for_each terminé ({} lignes, {} lots, 0 effet externe)",
+                    res.completed_count, res.batch_count
+                ),
+            ));
+        }
+        Err(err) => checks.push(check_fail(
+            "dry_run_execution",
+            "Simulation dry-run sur échantillons",
+            err.reason_code(),
+            err.to_string(),
+        )),
     }
 }
 
