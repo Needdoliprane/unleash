@@ -1965,15 +1965,121 @@ async fn handle_validate_backup(
     Ok(receipt)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Transaction atomique finale de bascule RestoreBackup dans le writer unique"
-)]
+struct RestoreHandoverRowArgs<'a> {
+    daemon: &'a unleash_store::DaemonStateRow,
+    activation: &'a unleash_store::RestoreActivationResult,
+    backup_id_str: &'a str,
+    cmd_id: CommandId,
+    request_id: unleash_domain::RequestId,
+    command_digest: Sha256Digest,
+    actor_id: &'a unleash_domain::ActorId,
+    actor_ref: &'a str,
+    ids: &'a unleash_domain::IdGenerator,
+    retention_days: u32,
+    now_ms: TimestampMs,
+}
+
+fn persist_restore_handover_conn(
+    tx: &Transaction<'_>,
+    args: RestoreHandoverRowArgs<'_>,
+) -> Result<CommandReceipt, StoreError> {
+    let next_mode = transition_daemon_mode(args.daemon.mode, DaemonMode::ReadOnlyRecovery)?;
+    let next_daemon_rev = args.daemon.revision.next();
+    let restore_id_str = args.activation.restore_id.to_string();
+    let src_auth_str = args.activation.source_authority_generation.to_string();
+    let payload_json = json!({
+        "restore_id": restore_id_str,
+        "backup_id": args.backup_id_str,
+        "source_authority_generation": src_auth_str,
+        "target_authority_generation": args.activation.target_authority_generation.to_string(),
+        "target_stream_id": args.activation.target_stream_id.to_string(),
+        "target_daemon_epoch": args.activation.target_daemon_epoch.as_u64(),
+        "coverage": args.activation.coverage.as_str(),
+        "global_freeze_active": args.activation.global_freeze_active,
+        "frozen_scopes": args.activation.frozen_scopes,
+    });
+    let (seq, rcpt_id_str) = append_backup_or_restore_event_conn(
+        tx,
+        args.daemon,
+        &BackupRestoreEvent {
+            event_id: args.ids.new_uuid(),
+            now_ms: args.now_ms,
+            aggregate_type: AggregateKind::RestoreRequest,
+            aggregate_id: &restore_id_str,
+            event_type: "RestoreActivated",
+            actor_ref: args.actor_ref,
+            actor_id: args.actor_id,
+            command_id: args.cmd_id,
+            receipt_id: args.activation.command_receipt_id,
+            payload: payload_json,
+        },
+    )?;
+    let accepted_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(args.now_ms.as_i64())
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    let receipt = CommandReceipt {
+        receipt_id: args.activation.command_receipt_id,
+        command_id: args.cmd_id,
+        accepted_at,
+        aggregate_id: args.activation.restore_id.as_uuid(),
+        new_revision: Revision::new(1),
+        operation_id: None,
+        state: ReceiptState::Accepted,
+        event_cursor: EventCursor::new(args.daemon.stream_id, seq),
+        result_ref: Some(format!(
+            "restore:{}:{}",
+            args.activation.restore_id, args.activation.target_authority_generation
+        )),
+    };
+    let receipt_json = serde_json::to_string(&receipt)?;
+    let retained_until_ms = args
+        .now_ms
+        .as_i64()
+        .saturating_add(i64::from(args.retention_days).saturating_mul(86_400_000));
+    let seq_i64 = i64::try_from(seq.as_u64()).unwrap_or(0);
+    tx.execute(
+        "INSERT INTO command_receipts
+         (actor_id, command_id, authority_generation, receipt_id, request_id,
+          command_type, command_digest, aggregate_id, state, response_state,
+          response_json, response_retained_until_ms, first_event_seq, last_event_seq,
+          committed_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'RestoreBackup', ?6, ?7, 'accepted', 'full',
+                 ?8, ?9, ?10, ?10, ?11)",
+        params![
+            args.actor_id.as_str(),
+            args.cmd_id.to_string(),
+            args.daemon.authority_generation.to_string(),
+            rcpt_id_str,
+            args.request_id.to_string(),
+            args.command_digest.as_prefixed_str(),
+            restore_id_str,
+            receipt_json,
+            retained_until_ms,
+            seq_i64,
+            args.now_ms.as_i64(),
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO restore_requests
+         (restore_id, command_receipt_id, backup_id, source_authority_generation,
+          state, blocked_reason, capsule_object_hash, revision)
+         VALUES (?1, ?2, ?3, ?4, 'handed_over', NULL, NULL, 1)",
+        params![restore_id_str, rcpt_id_str, args.backup_id_str, src_auth_str],
+    )?;
+    tx.execute(
+        "UPDATE daemon_state SET mode = ?1, revision = ?2 WHERE singleton = 1",
+        params![
+            next_mode.to_string(),
+            i64::try_from(next_daemon_rev.as_u64()).unwrap_or(1)
+        ],
+    )?;
+    Ok(receipt)
+}
+
 fn commit_restore_activated_atomic_tx(
     store: &UnleashStore,
     activation: unleash_store::RestoreActivationResult,
     backup_id: BackupId,
-    cmd: CommandEnvelope,
+    cmd: &CommandEnvelope,
     command_digest: Sha256Digest,
     actor_id: &unleash_domain::ActorId,
     actor_ref: &str,
@@ -1982,106 +2088,35 @@ fn commit_restore_activated_atomic_tx(
     let actor_ref_owned = actor_ref.to_owned();
     let retention_days = store.config().default_receipt_retention_days;
     let ids = Arc::clone(&store.config().id_generator);
+    let backup_id_str = backup_id.to_string();
+    let cmd_id = cmd.command_id;
+    let req_id = cmd.request_id;
+    let cmd_auth = cmd.authority_generation;
     store.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
         let daemon = read_daemon_row_conn(tx)?;
-        if daemon.authority_generation != cmd.authority_generation {
+        if daemon.authority_generation != cmd_auth {
             return Err(StoreError::StaleAuthorityGeneration {
                 expected: daemon.authority_generation,
-                actual: cmd.authority_generation,
-                command_id: Some(cmd.command_id),
+                actual: cmd_auth,
+                command_id: Some(cmd_id),
             });
         }
-        let next_mode = transition_daemon_mode(daemon.mode, DaemonMode::ReadOnlyRecovery)?;
-        let next_daemon_rev = daemon.revision.next();
-        let cid = cmd.command_id;
-        let restore_id_str = activation.restore_id.to_string();
-        let backup_id_str = backup_id.to_string();
-        let src_auth_str = activation.source_authority_generation.to_string();
-        let payload_json = json!({
-            "restore_id": restore_id_str,
-            "backup_id": backup_id_str,
-            "source_authority_generation": src_auth_str,
-            "target_authority_generation": activation.target_authority_generation.to_string(),
-            "target_stream_id": activation.target_stream_id.to_string(),
-            "target_daemon_epoch": activation.target_daemon_epoch.as_u64(),
-            "coverage": activation.coverage.as_str(),
-            "global_freeze_active": activation.global_freeze_active,
-            "frozen_scopes": activation.frozen_scopes,
-        });
-        let (seq, rcpt_id_str) = append_backup_or_restore_event_conn(
+        persist_restore_handover_conn(
             tx,
-            &daemon,
-            &BackupRestoreEvent {
-                event_id: ids.new_uuid(),
-                now_ms,
-                aggregate_type: AggregateKind::RestoreRequest,
-                aggregate_id: &restore_id_str,
-                event_type: "RestoreActivated",
-                actor_ref: &actor_ref_owned,
+            RestoreHandoverRowArgs {
+                daemon: &daemon,
+                activation: &activation,
+                backup_id_str: &backup_id_str,
+                cmd_id,
+                request_id: req_id,
+                command_digest,
                 actor_id: &actor_owned,
-                command_id: cid,
-                receipt_id: activation.command_receipt_id,
-                payload: payload_json,
+                actor_ref: &actor_ref_owned,
+                ids: &ids,
+                retention_days,
+                now_ms,
             },
-        )?;
-        let accepted_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms.as_i64())
-            .unwrap_or(chrono::DateTime::UNIX_EPOCH);
-        let receipt = CommandReceipt {
-            receipt_id: activation.command_receipt_id,
-            command_id: cid,
-            accepted_at,
-            aggregate_id: activation.restore_id.as_uuid(),
-            new_revision: Revision::new(1),
-            operation_id: None,
-            state: ReceiptState::Accepted,
-            event_cursor: EventCursor::new(daemon.stream_id, seq),
-            result_ref: Some(format!(
-                "restore:{}:{}",
-                activation.restore_id, activation.target_authority_generation
-            )),
-        };
-        let receipt_json = serde_json::to_string(&receipt)?;
-        let retained_until_ms = now_ms
-            .as_i64()
-            .saturating_add(i64::from(retention_days).saturating_mul(86_400_000));
-        let seq_i64 = i64::try_from(seq.as_u64()).unwrap_or(0);
-        tx.execute(
-            "INSERT INTO command_receipts
-             (actor_id, command_id, authority_generation, receipt_id, request_id,
-              command_type, command_digest, aggregate_id, state, response_state,
-              response_json, response_retained_until_ms, first_event_seq, last_event_seq,
-              committed_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'RestoreBackup', ?6, ?7, 'accepted', 'full',
-                     ?8, ?9, ?10, ?10, ?11)",
-            params![
-                actor_owned.as_str(),
-                cid.to_string(),
-                daemon.authority_generation.to_string(),
-                rcpt_id_str,
-                cmd.request_id.to_string(),
-                command_digest.as_prefixed_str(),
-                restore_id_str,
-                receipt_json,
-                retained_until_ms,
-                seq_i64,
-                now_ms.as_i64(),
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO restore_requests
-             (restore_id, command_receipt_id, backup_id, source_authority_generation,
-              state, blocked_reason, capsule_object_hash, revision)
-             VALUES (?1, ?2, ?3, ?4, 'handed_over', NULL, NULL, 1)",
-            params![restore_id_str, rcpt_id_str, backup_id_str, src_auth_str],
-        )?;
-        tx.execute(
-            "UPDATE daemon_state SET mode = ?1, revision = ?2 WHERE singleton = 1",
-            params![
-                next_mode.to_string(),
-                i64::try_from(next_daemon_rev.as_u64()).unwrap_or(1)
-            ],
-        )?;
-        Ok(receipt)
+        )
     })
 }
 
@@ -2169,7 +2204,7 @@ fn execute_restore_backup_blocking(
         &args.store,
         activation,
         args.backup_id,
-        args.cmd,
+        &args.cmd,
         args.command_digest,
         &args.actor_id,
         &args.actor_ref,
@@ -3204,10 +3239,6 @@ fn check_subject_entity_project_conn(
     Ok(true)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Résolution de subject_kind scopée et validation stricte d'appartenance projet"
-)]
 async fn resolve_subject_kind_and_ownership(
     state: &DaemonRuntimeState,
     cid: CommandId,
@@ -3370,6 +3401,7 @@ async fn handle_subject_transition(
 // 14. RecordDeclassificationDecision (command)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 enum ResolvedDeclassRefProject {
     Scoped(ProjectId),
     Global,
@@ -3701,20 +3733,13 @@ fn validate_declassification_sources(
     Ok((sources, before, after))
 }
 
-async fn handle_record_declassification_decision(
+async fn authorize_declassification_payload(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     cmd: &CommandEnvelope,
-) -> Result<CommandReceipt, IpcError> {
+    payload: &RecordDeclassificationDecisionPayload,
+) -> Result<(Vec<String>, String, String, TimestampMs, bool, bool), IpcError> {
     let cid = cmd.command_id;
-    let _wire_guard = acquire_wire_command_lock(&session.actor_id, cid).await;
-    let payload: RecordDeclassificationDecisionPayload =
-        decode_command_payload(cmd, "Payload RecordDeclassificationDecision invalide")?;
-    let wire_digest =
-        match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
-            WireCommandPreflight::Replay(replay) => return Ok(replay),
-            WireCommandPreflight::Proceed(d) => d,
-        };
     if cmd.aggregate_id.is_nil() {
         return Err(invalid_command_arg(
             cid,
@@ -3749,30 +3774,61 @@ async fn handle_record_declassification_decision(
     let sources_check = sources.clone();
     let dest_check = payload.destination.clone();
     let digest_check = payload.content_digest;
-    let (authorized_on_sources, authorized_on_destination) =
-        tokio::task::spawn_blocking(move || {
-            let snap = store_check
-                .read_snapshot(move |conn, _ctx| {
-                    Ok(verify_declassification_authorization_conn(
-                        conn,
-                        cid,
-                        cmd_proj,
-                        allowed.as_ref(),
-                        &sources_check,
-                        &dest_check,
-                        digest_check,
-                    ))
-                })
-                .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
-            snap
-        })
-        .await
-        .map_err(|_| {
-            internal_ipc_error(
-                "Vérification autorisation RecordDeclassificationDecision interrompue",
-                Some(cid),
-            )
-        })??;
+    let (authorized_on_sources, authorized_on_destination) = tokio::task::spawn_blocking(move || {
+        store_check
+            .read_snapshot(move |conn, _ctx| {
+                Ok(verify_declassification_authorization_conn(
+                    conn,
+                    cid,
+                    cmd_proj,
+                    allowed.as_ref(),
+                    &sources_check,
+                    &dest_check,
+                    digest_check,
+                ))
+            })
+            .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?
+    })
+    .await
+    .map_err(|_| {
+        internal_ipc_error(
+            "Vérification autorisation RecordDeclassificationDecision interrompue",
+            Some(cid),
+        )
+    })??;
+
+    Ok((
+        sources,
+        before_policy,
+        after_policy,
+        TimestampMs::new(valid_until_raw),
+        authorized_on_sources,
+        authorized_on_destination,
+    ))
+}
+
+async fn handle_record_declassification_decision(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+) -> Result<CommandReceipt, IpcError> {
+    let cid = cmd.command_id;
+    let _wire_guard = acquire_wire_command_lock(&session.actor_id, cid).await;
+    let payload: RecordDeclassificationDecisionPayload =
+        decode_command_payload(cmd, "Payload RecordDeclassificationDecision invalide")?;
+    let wire_digest =
+        match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
+            WireCommandPreflight::Replay(replay) => return Ok(replay),
+            WireCommandPreflight::Proceed(d) => d,
+        };
+    let (
+        sources,
+        before_policy,
+        after_policy,
+        valid_until_ms,
+        authorized_on_sources,
+        authorized_on_destination,
+    ) = authorize_declassification_payload(state, session, cmd, &payload).await?;
 
     super::ensure_principal_registered(&state.store, session).await?;
     let req = RecordDeclassificationDecisionRequest {
@@ -3791,7 +3847,7 @@ async fn handle_record_declassification_decision(
         destination: payload.destination,
         content_digest: payload.content_digest,
         scope: payload.scope,
-        valid_until_ms: TimestampMs::new(valid_until_raw),
+        valid_until_ms,
         verdict: DeclassificationVerdict::Approved,
         decided_by_principal_id: session.actor_ref.clone(),
         authorized_on_sources,

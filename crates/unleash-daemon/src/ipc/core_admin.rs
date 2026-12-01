@@ -1721,6 +1721,16 @@ pub(super) fn write_wire_sidecar(
     Ok(())
 }
 
+type ReceiptPreflightRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
+
 /// Vérifie **`authority_generation` en premier (`E1`)** puis l'idempotence filaire complète (`E2`)
 /// dans un snapshot cohérent AVANT tout contrôle d'entité, scope ou révision.
 pub(super) fn preflight_wire_command_conn(
@@ -1740,15 +1750,6 @@ pub(super) fn preflight_wire_command_conn(
         });
     }
 
-    type ReceiptPreflightRow = (
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-    );
     let row: Option<ReceiptPreflightRow> = conn
         .query_row(
             "SELECT receipt_id, authority_generation, command_type, command_digest, aggregate_id,
@@ -1791,16 +1792,15 @@ pub(super) fn preflight_wire_command_conn(
     }
 
     if check_sidecar {
-        if let Some(sidecar) = read_wire_sidecar(data_root, actor_id, cmd.command_id)? {
-            if sidecar.authority_generation != daemon.authority_generation
+        if let Some(sidecar) = read_wire_sidecar(data_root, actor_id, cmd.command_id)?
+            && (sidecar.authority_generation != daemon.authority_generation
                 || sidecar.command_type != cmd.command_type
                 || sidecar.aggregate_id != cmd.aggregate_id
-                || sidecar.wire_digest != wire_digest
-            {
-                return Err(StoreError::IdempotencyConflict {
-                    command_id: cmd.command_id,
-                });
-            }
+                || sidecar.wire_digest != wire_digest)
+        {
+            return Err(StoreError::IdempotencyConflict {
+                command_id: cmd.command_id,
+            });
         }
     } else if stored_digest != wire_digest.as_prefixed_str() {
         return Err(StoreError::IdempotencyConflict {
@@ -5208,7 +5208,7 @@ fn validate_stop_process_target(
             Some(cid),
         ));
     }
-    if target.host_id.is_some() && !target.lease_fence.is_some_and(|fence| fence > 0) {
+    if target.host_id.is_some() && target.lease_fence.is_none_or(|fence| fence <= 0) {
         return Err(store_error_to_ipc_error(
             &StoreError::StaleFence {
                 message: String::from(
@@ -5221,20 +5221,11 @@ fn validate_stop_process_target(
     Ok(())
 }
 
-async fn handle_stop_process_command(
-    state: &Arc<DaemonRuntimeState>,
-    session: &AuthenticatedSession,
+fn validate_stop_process_inputs(
     cmd: &CommandEnvelope,
-) -> Result<CommandReceipt, IpcError> {
+    payload: &StopProcessPayload,
+) -> Result<ProjectId, IpcError> {
     let cid = cmd.command_id;
-    let _wire_guard = acquire_wire_command_lock(&session.actor_id, cid).await;
-    let payload: StopProcessPayload = decode_command_payload(cmd, "Payload StopProcess invalide")?;
-    let wire_digest =
-        match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
-            WireCommandPreflight::Replay(replay) => return Ok(replay),
-            WireCommandPreflight::Proceed(d) => d,
-        };
-
     let Some(cmd_project) = cmd.project_id else {
         return Err(invalid_command_arg(
             cid,
@@ -5264,6 +5255,23 @@ async fn handle_stop_process_command(
             "StopProcess : identifiant de processus, terminal ou process_run_uuid requis",
         ));
     }
+    Ok(cmd_project)
+}
+
+async fn handle_stop_process_command(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+) -> Result<CommandReceipt, IpcError> {
+    let cid = cmd.command_id;
+    let _wire_guard = acquire_wire_command_lock(&session.actor_id, cid).await;
+    let payload: StopProcessPayload = decode_command_payload(cmd, "Payload StopProcess invalide")?;
+    let wire_digest =
+        match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
+            WireCommandPreflight::Replay(replay) => return Ok(replay),
+            WireCommandPreflight::Proceed(d) => d,
+        };
+    let cmd_project = validate_stop_process_inputs(cmd, &payload)?;
 
     let store = Arc::clone(&state.store);
     let p_id_arg = payload.process_id;
