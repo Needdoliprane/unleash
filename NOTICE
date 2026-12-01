@@ -7,3 +7,12 @@ see the trademark section of CONTRIBUTING.md.
 
 Third-party components and their licenses are listed in the software bill of
 materials (SBOM) shipped with each release.
+
+The source archive also includes these third-party development materials:
+
+- Matt Pocock's development skills in .agents/skills, at the revision recorded
+  in skills-lock.json. See .agents/licenses/mattpocock-skills.MIT.txt.
+- Material from the HumanLayer show-me skill in .agents/skills/pr/SKILL.md.
+  See .agents/skills/pr/CREDITS.md for Dex Horthy's attribution and
+  .agents/licenses/humanlayer-show-me.MIT.txt for the license. The license
+  comes from humanlayer/skills at 4d69d20f6e9b57b4fcf0d501ccfb1be961f0f329.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # Générateur d'export TypeScript pour l'interface utilisateur
 //!
 //! Responsabilité exclusive : Générer les définitions TypeScript (`.ts`) de tous les DTOs
@@ -47,7 +48,7 @@ fn insert_ts_type<T: TS + 'static>(
         format!("{imports}\n\n{export_decl}")
     };
     let content = format!(
-        "// Ce fichier a été généré automatiquement par unleash-protocol (ts-rs).\n// Ne pas modifier manuellement.\n\n{body}\n"
+        "// SPDX-License-Identifier: Apache-2.0\n// Ce fichier a été généré automatiquement par unleash-protocol (ts-rs).\n// Ne pas modifier manuellement.\n\n{body}\n"
     );
     files.insert(format!("{name}.ts"), content);
 }
@@ -86,7 +87,7 @@ pub fn generate_all_ts_files() -> BTreeMap<String, String> {
 
     // Génération de l'index.ts réexportant l'ensemble
     let mut index_content = String::from(
-        "// Ce fichier a été généré automatiquement par unleash-protocol.\n// Ne pas modifier manuellement.\n\n",
+        "// SPDX-License-Identifier: Apache-2.0\n// Ce fichier a été généré automatiquement par unleash-protocol.\n// Ne pas modifier manuellement.\n\n",
     );
     for filename in files.keys() {
         let base = filename.trim_end_matches(".ts");

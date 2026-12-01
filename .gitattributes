@@ -11,6 +11,9 @@
 /COMMENCER-ICI.html -text
 /CHECKSUMS.sha256 -text
 
+# Le suivi de travail reste dans le dépôt et sort du périmètre de git archive.
+/.claude/state export-ignore
+
 # Code et configuration
 *.rs text eol=lf
 *.toml text eol=lf
