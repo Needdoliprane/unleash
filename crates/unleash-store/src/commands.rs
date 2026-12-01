@@ -104,7 +104,72 @@ pub enum AggregateKind {
     DiscoveryReceipt,
     /// Essai de préparation d'un candidat Git.
     IntegrationAttempt,
+    /// Compte connecteur documentaire (F013, `connector_accounts`).
+    ConnectorAccount,
+    /// Tentative de connexion d'un compte connecteur (F013, `connector_account_connections`).
+    ConnectorConnection,
+    /// Affectation d'une ressource ou portée connecteur (F013, `connector_assignments`).
+    ConnectorAssignment,
+    /// Surveillance de fraîcheur d'un connecteur (F013, `connector_watches`).
+    ConnectorWatch,
+    /// Fil de conversation durable (F004, `conversations`).
+    Conversation,
+    /// Décision métier immuable (F004/F016, `domain_decisions`).
+    DomainDecision,
+    /// Instantané de rapport immuable (F016, `report_snapshots`).
+    ReportSnapshot,
+    /// Brouillon de préparation guidée (F004, `guided_setup_drafts`).
+    GuidedSetupDraft,
+    /// Rapport de simulation de workflow (F006, `workflow_simulations`).
+    WorkflowSimulation,
+    /// Publication d'un candidat d'intégration Git (F010, `integration_publications`).
+    IntegrationPublication,
+    /// Session d'import de secret hors `WebView` (F017, `secret_import_sessions`).
+    SecretImportSession,
+    /// Rapport de reprise et réconciliation (F018, `recovery_reports`).
+    RecoveryReport,
+    /// Brouillon d'automatisation réutilisable (F019, `automation_drafts`).
+    AutomationDraft,
+    /// Évaluation de qualification d'une automatisation (F019, `automation_evaluations`).
+    AutomationEvaluation,
+    /// Point de contrôle de supervision bornée (F019, `supervision_checkpoints`).
+    SupervisionCheckpoint,
+    /// Arête de dépendance entre missions (F004/F008, `dependency_edges`).
+    DependencyEdge,
+    /// Espace de travail logique rattaché à un projet (`workspaces`).
+    Workspace,
+    /// Génération d'index local F009 (`index_generations`).
+    IndexGeneration,
+    /// Instantané de source F009 (`source_snapshots`).
+    SourceSnapshot,
+    /// Brouillon de registre versionné F007 (`registry_drafts`).
+    RegistryDraft,
+    /// Version publiée de registre F007 (`registry_versions`).
+    RegistryVersion,
+    /// Rapport d'évaluation immuable (`evaluation_reports`).
+    EvaluationReport,
+    /// Version publiée d'automatisation F019 (`automation_versions`).
+    AutomationVersion,
+    /// Révision immuable de données d'automatisation F019 (`automation_data_revisions`).
+    AutomationDataRevision,
+    /// Worktree Git géré F010 (`worktrees`).
+    Worktree,
+    /// Processus supervisé F011 (`processes`).
+    Process,
+    /// Session d'agent durable F003 (`sessions`).
+    Session,
+    /// Ressource distante observée par connecteur F013 (`connector_resources`).
+    ConnectorResource,
+    /// Export borné d'artefact ou de rapport (`ExportBundle` / `ExportReport`).
+    ArtifactExport,
+    /// Demande de restauration F018 (`restore_requests`).
+    RestoreRequest,
 }
+
+/// Erreur de parsing d'un nom canonique d'agrégat (`AggregateKind`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("type d'agrégat inconnu : {0}")]
+pub struct ParseAggregateKindError(pub String);
 
 impl AggregateKind {
     /// Nom canonique stocké dans `events.aggregate_type`.
@@ -143,6 +208,108 @@ impl AggregateKind {
             Self::DiscoveryQuery => "discovery_query",
             Self::DiscoveryReceipt => "discovery_receipt",
             Self::IntegrationAttempt => "integration_attempt",
+            Self::ConnectorAccount => "connector_account",
+            Self::ConnectorConnection => "connector_connection",
+            Self::ConnectorAssignment => "connector_assignment",
+            Self::ConnectorWatch => "connector_watch",
+            Self::Conversation => "conversation",
+            Self::DomainDecision => "domain_decision",
+            Self::ReportSnapshot => "report_snapshot",
+            Self::GuidedSetupDraft => "guided_setup_draft",
+            Self::WorkflowSimulation => "workflow_simulation",
+            Self::IntegrationPublication => "integration_publication",
+            Self::SecretImportSession => "secret_import_session",
+            Self::RecoveryReport => "recovery_report",
+            Self::AutomationDraft => "automation_draft",
+            Self::AutomationEvaluation => "automation_evaluation",
+            Self::SupervisionCheckpoint => "supervision_checkpoint",
+            Self::DependencyEdge => "dependency_edge",
+            Self::Workspace => "workspace",
+            Self::IndexGeneration => "index_generation",
+            Self::SourceSnapshot => "source_snapshot",
+            Self::RegistryDraft => "registry_draft",
+            Self::RegistryVersion => "registry_version",
+            Self::EvaluationReport => "evaluation_report",
+            Self::AutomationVersion => "automation_version",
+            Self::AutomationDataRevision => "automation_data_revision",
+            Self::Worktree => "worktree",
+            Self::Process => "process",
+            Self::Session => "session",
+            Self::ConnectorResource => "connector_resource",
+            Self::ArtifactExport => "artifact_export",
+            Self::RestoreRequest => "restore_request",
+        }
+    }
+}
+
+impl std::str::FromStr for AggregateKind {
+    type Err = ParseAggregateKindError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "daemon" => Ok(Self::Daemon),
+            "project" => Ok(Self::Project),
+            "goal" => Ok(Self::Goal),
+            "mission" => Ok(Self::Mission),
+            "workflow_run" => Ok(Self::WorkflowRun),
+            "task" => Ok(Self::Task),
+            "agent" => Ok(Self::Agent),
+            "invocation" => Ok(Self::Invocation),
+            "action" => Ok(Self::Action),
+            "settings" => Ok(Self::Settings),
+            "security_policy" => Ok(Self::SecurityPolicy),
+            "guard_config" => Ok(Self::GuardConfig),
+            "subject_suspension" => Ok(Self::SubjectSuspension),
+            "secret_reference" => Ok(Self::SecretReference),
+            "alert" => Ok(Self::Alert),
+            "approval_resolution" => Ok(Self::ApprovalResolution),
+            "retention_purge" => Ok(Self::RetentionPurge),
+            "backup_job" => Ok(Self::BackupJob),
+            "provider_probe" => Ok(Self::ProviderProbe),
+            "provider_profile" => Ok(Self::ProviderProfile),
+            "provider_service_launch" => Ok(Self::ProviderServiceLaunch),
+            "terminal_allocation" => Ok(Self::TerminalAllocation),
+            "terminal_control" => Ok(Self::TerminalControl),
+            "terminal_control_intent" => Ok(Self::TerminalControlIntent),
+            "terminal_input_intent" => Ok(Self::TerminalInputIntent),
+            "workflow_draft" => Ok(Self::WorkflowDraft),
+            "workflow_validation_report" => Ok(Self::WorkflowValidationReport),
+            "workflow_version" => Ok(Self::WorkflowVersion),
+            "discovery_intent" => Ok(Self::DiscoveryIntent),
+            "discovery_query" => Ok(Self::DiscoveryQuery),
+            "discovery_receipt" => Ok(Self::DiscoveryReceipt),
+            "integration_attempt" => Ok(Self::IntegrationAttempt),
+            "connector_account" => Ok(Self::ConnectorAccount),
+            "connector_connection" => Ok(Self::ConnectorConnection),
+            "connector_assignment" => Ok(Self::ConnectorAssignment),
+            "connector_watch" => Ok(Self::ConnectorWatch),
+            "conversation" => Ok(Self::Conversation),
+            "domain_decision" => Ok(Self::DomainDecision),
+            "report_snapshot" => Ok(Self::ReportSnapshot),
+            "guided_setup_draft" => Ok(Self::GuidedSetupDraft),
+            "workflow_simulation" => Ok(Self::WorkflowSimulation),
+            "integration_publication" => Ok(Self::IntegrationPublication),
+            "secret_import_session" => Ok(Self::SecretImportSession),
+            "recovery_report" => Ok(Self::RecoveryReport),
+            "automation_draft" => Ok(Self::AutomationDraft),
+            "automation_evaluation" => Ok(Self::AutomationEvaluation),
+            "supervision_checkpoint" => Ok(Self::SupervisionCheckpoint),
+            "dependency_edge" => Ok(Self::DependencyEdge),
+            "workspace" => Ok(Self::Workspace),
+            "index_generation" => Ok(Self::IndexGeneration),
+            "source_snapshot" => Ok(Self::SourceSnapshot),
+            "registry_draft" => Ok(Self::RegistryDraft),
+            "registry_version" => Ok(Self::RegistryVersion),
+            "evaluation_report" => Ok(Self::EvaluationReport),
+            "automation_version" => Ok(Self::AutomationVersion),
+            "automation_data_revision" => Ok(Self::AutomationDataRevision),
+            "worktree" => Ok(Self::Worktree),
+            "process" => Ok(Self::Process),
+            "session" => Ok(Self::Session),
+            "connector_resource" => Ok(Self::ConnectorResource),
+            "artifact_export" => Ok(Self::ArtifactExport),
+            "restore_request" => Ok(Self::RestoreRequest),
+            other => Err(ParseAggregateKindError(other.to_owned())),
         }
     }
 }

@@ -97,7 +97,7 @@ pub use budgets::{
 };
 pub use commands::{
     AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow,
-    EventAppendSpec, ReceiptInspectionOutcome, ReceiptPurgeReport,
+    EventAppendSpec, ParseAggregateKindError, ReceiptInspectionOutcome, ReceiptPurgeReport,
 };
 pub use config::{
     CutpointObserver, DEFAULT_EXPORT_CHUNK_BYTES, DEFAULT_EXPORT_MAX_BYTES,
