@@ -143,15 +143,22 @@ impl Drop for DaemonHarness {
             .unwrap_or_default();
         for pid in pids {
             let pid_s = pid.to_string();
-            let Ok(out) = Command::new("ps").args(["-o", "args=", "-p", &pid_s]).output() else {
+            let Ok(out) = Command::new("ps")
+                .args(["-o", "args=", "-p", &pid_s])
+                .output()
+            else {
                 continue;
             };
             let args = String::from_utf8_lossy(&out.stdout);
             if args.contains("t_v1_ipc_3b_a") || args.contains("unleash-process-host") {
-                let _ = Command::new("kill").args(["-KILL", &format!("-{pid}")]).output();
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{pid}")])
+                    .output();
                 let _ = Command::new("kill").args(["-KILL", &pid_s]).output();
                 for _ in 0..40 {
-                    let Ok(probe) = Command::new("ps").args(["-o", "stat=", "-p", &pid_s]).output()
+                    let Ok(probe) = Command::new("ps")
+                        .args(["-o", "stat=", "-p", &pid_s])
+                        .output()
                     else {
                         break;
                     };
