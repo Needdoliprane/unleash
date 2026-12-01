@@ -12,14 +12,13 @@ use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::{OperationName, ReceiptState};
-use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
     draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query,
+    request_query, resolve_aggregate_id,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{FocusPane, InputMode, TuiState};
@@ -505,10 +504,7 @@ fn acquire_or_release_lease(state: &mut TuiState, transport: Transport<'_>) {
         Value::String(proc_entry.process_run_uuid.clone()),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = proc_entry
-        .process_run_uuid
-        .parse::<Uuid>()
-        .unwrap_or_else(|_| project_id.map_or_else(Uuid::nil, ProjectId::as_uuid));
+    let aggregate_id = resolve_aggregate_id(Some(&proc_entry.process_run_uuid), project_id);
     match dispatch_tracked_command(
         &state.connection,
         state.authority_generation,
@@ -553,10 +549,7 @@ fn reconcile_selected_uncertain(state: &mut TuiState, transport: Transport<'_>) 
         Value::String(entry.action_id.clone()),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = entry
-        .action_id
-        .parse::<Uuid>()
-        .unwrap_or_else(|_| project_id.map_or_else(Uuid::nil, ProjectId::as_uuid));
+    let aggregate_id = resolve_aggregate_id(Some(&entry.action_id), project_id);
     match dispatch_tracked_command(
         &state.connection,
         state.authority_generation,

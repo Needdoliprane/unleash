@@ -13,14 +13,13 @@ use ratatui::widgets::Paragraph;
 use serde_json::{Map, Value};
 use unleash_domain::ProjectId;
 use unleash_protocol::OperationName;
-use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     SemanticStatus, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
     draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    ovpt_muted_style, request_query, status_badge,
+    ovpt_muted_style, request_query, resolve_aggregate_id, status_badge,
 };
 use crate::spaces::{KeyFlow, Transport, fit, overview};
 use crate::state::{ConnectionBanner, TuiState};
@@ -443,7 +442,7 @@ fn apply_selected_template(state: &mut TuiState, transport: Transport<'_>) {
         Value::String(tpl.model_policy.clone()),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = project_id.map_or_else(Uuid::nil, ProjectId::as_uuid);
+    let aggregate_id = resolve_aggregate_id(None, project_id);
     let attempt = dispatch_tracked_command(
         &state.connection,
         state.authority_generation,

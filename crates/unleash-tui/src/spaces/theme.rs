@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use unleash_domain::{AuthorityGeneration, CommandId, ProjectId, RequestId, Revision};
 use unleash_protocol::{
-    CommandEnvelope, CommandReceipt, IpcError, OperationName, ProtocolVersion, ReceiptState,
+    CommandEnvelope, IpcError, OperationName, ProtocolVersion, ReceiptState,
 };
 use uuid::Uuid;
 
@@ -315,6 +315,13 @@ pub fn build_command_envelope(
         command_type: command_type.to_owned(),
         payload,
     }
+}
+
+/// Résout l'identifiant d'agrégat cible depuis une chaîne UUID ou le projet actif.
+#[must_use]
+pub(crate) fn resolve_aggregate_id(raw: Option<&str>, project_id: Option<ProjectId>) -> Uuid {
+    raw.and_then(|value| value.parse::<Uuid>().ok())
+        .unwrap_or_else(|| project_id.map_or_else(Uuid::nil, |id| id.as_uuid()))
 }
 
 /// Résultat du déclenchement d'une commande depuis un espace TUI.

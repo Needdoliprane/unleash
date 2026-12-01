@@ -9,14 +9,13 @@ use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::OperationName;
-use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
     draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query, visible_slice,
+    request_query, resolve_aggregate_id, visible_slice,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -377,10 +376,7 @@ fn request_retire_worktree(state: &mut TuiState, transport: Transport<'_>) {
         Value::String(wt.worktree_id.clone()),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = wt
-        .worktree_id
-        .parse::<Uuid>()
-        .unwrap_or_else(|_| project_id.map_or_else(Uuid::nil, ProjectId::as_uuid));
+    let aggregate_id = resolve_aggregate_id(Some(&wt.worktree_id), project_id);
     match dispatch_tracked_command(
         &state.connection,
         state.authority_generation,

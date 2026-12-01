@@ -530,7 +530,7 @@ fn request_agent_action(state: &mut TuiState, kind: AgentActionKind, transport: 
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = agent
         .mission_id
-        .map(MissionId::as_uuid)
+        .map(|id| id.as_uuid())
         .or_else(|| agent.agent_id.parse::<Uuid>().ok())
         .unwrap_or_else(Uuid::nil);
 

@@ -10,7 +10,6 @@ use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::OperationName;
-use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::editor::TuiEditor;
@@ -18,7 +17,7 @@ use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
     draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query,
+    request_query, resolve_aggregate_id,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{FocusPane, InputMode, TuiState};
@@ -462,10 +461,7 @@ fn trigger_lifecycle(
     payload.insert(String::from("artifact_id"), Value::String(entry.id.clone()));
     payload.insert(String::from("version"), Value::String(entry.version));
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = entry
-        .id
-        .parse::<Uuid>()
-        .unwrap_or_else(|_| project_id.map_or_else(Uuid::nil, ProjectId::as_uuid));
+    let aggregate_id = resolve_aggregate_id(Some(&entry.id), project_id);
     match dispatch_tracked_command(
         &state.connection,
         state.authority_generation,

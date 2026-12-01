@@ -11,14 +11,13 @@ use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::OperationName;
-use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
     draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query,
+    request_query, resolve_aggregate_id,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{InputMode, TuiState};
@@ -444,10 +443,7 @@ fn confirm_decision(state: &mut TuiState, transport: Transport<'_>) {
         Value::String(String::from("approved")),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = dec
-        .target_id
-        .parse::<Uuid>()
-        .unwrap_or_else(|_| project_id.map_or_else(Uuid::nil, ProjectId::as_uuid));
+    let aggregate_id = resolve_aggregate_id(Some(&dec.target_id), project_id);
     match dispatch_tracked_command(
         &state.connection,
         state.authority_generation,
@@ -491,10 +487,7 @@ fn send_draft_message(state: &mut TuiState, transport: Transport<'_>) {
     );
     payload.insert(String::from("body"), Value::String(draft));
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = thread
-        .thread_id
-        .parse::<Uuid>()
-        .unwrap_or_else(|_| project_id.map_or_else(Uuid::nil, ProjectId::as_uuid));
+    let aggregate_id = resolve_aggregate_id(Some(&thread.thread_id), project_id);
 
     match dispatch_tracked_command(
         &state.connection,

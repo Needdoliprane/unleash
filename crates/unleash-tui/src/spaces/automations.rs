@@ -12,14 +12,13 @@ use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::OperationName;
-use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
     draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query,
+    request_query, resolve_aggregate_id,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -372,7 +371,7 @@ fn run_dry_run_evaluation(state: &mut TuiState, transport: Transport<'_>) {
         Value::String(tpl.policy.as_str().to_owned()),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = project_id.map_or_else(Uuid::nil, ProjectId::as_uuid);
+    let aggregate_id = resolve_aggregate_id(None, project_id);
     match dispatch_tracked_command(
         &state.connection,
         state.authority_generation,
@@ -405,10 +404,7 @@ fn accept_human_checkpoint(state: &mut TuiState, transport: Transport<'_>) {
         Value::String(String::from("AUTOMATION_HUMAN_STEP_REQUIRED")),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = eval
-        .draft_id
-        .parse::<Uuid>()
-        .unwrap_or_else(|_| project_id.map_or_else(Uuid::nil, ProjectId::as_uuid));
+    let aggregate_id = resolve_aggregate_id(Some(&eval.draft_id), project_id);
     match dispatch_tracked_command(
         &state.connection,
         state.authority_generation,
