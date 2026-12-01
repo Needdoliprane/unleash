@@ -69,7 +69,9 @@ export function InspectorPanel({ selectedAgent, selectedEvent }: InspectorPanelP
         </div>
       ) : (
         <p className="mono">
-          Sélectionnez un événement de la timeline pour inspecter sa causalité.
+          {selectedAgent
+            ? "Sélectionnez un événement de la timeline pour inspecter sa causalité."
+            : "Sélectionnez un agent logique ou un événement de la timeline pour inspecter sa provenance."}
         </p>
       )}
     </aside>

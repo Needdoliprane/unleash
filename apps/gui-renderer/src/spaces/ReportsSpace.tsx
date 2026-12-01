@@ -4,6 +4,11 @@ import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
+import {
+  decodeReportSummaryList,
+  reportSnapshotToMarkdownAst,
+  reportSummaryToMarkdownAst,
+} from "../ipc/connectedProjections";
 import type {
   DiffDocument,
   GuiQueryInput,
@@ -16,66 +21,38 @@ import {
   CommandFeedbackBox,
   ParityOperationDrawer,
   QueryStateView,
-  decodeRecordList,
-  readNumber,
-  readOptionalString,
-  readString,
   useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
-
-type ReportRow = {
-  readonly id: string;
-  readonly title: string;
-  readonly status: string;
-  readonly scope: string;
-  readonly revision: number;
-};
-
-function decodeReports(value: unknown): ReportRow[] {
-  return decodeRecordList(value, ["reports", "items"]).flatMap((rec) => {
-    const id = readOptionalString(rec, "report_id");
-    if (!id) {
-      return [];
-    }
-    return [
-      {
-        id,
-        title: readString(rec, "title", "Rapport"),
-        status: readString(rec, "status", "ready"),
-        scope: readString(rec, "scope", "project"),
-        revision: readNumber(rec, "revision", 1),
-      },
-    ];
-  });
-}
 
 export function ReportsSpace({
   transport,
   diff: providedDiff,
   reportAst: providedAst,
+  demoMode = false,
+  daemonReady = true,
 }: {
   transport: TransportAdapter;
-  diff?: DiffDocument;
-  reportAst?: MarkdownDocumentAst;
+  diff?: DiffDocument | null;
+  reportAst?: MarkdownDocumentAst | null;
+  demoMode?: boolean;
+  daemonReady?: boolean;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
   const [exportFormat, setExportFormat] = useState<"markdown" | "json">("markdown");
-  const [fallbackDiff] = useState(() => providedDiff ?? buildTenThousandLineDiff(40));
-  const [fallbackAst] = useState(() => providedAst ?? buildInitialReportAst());
-  const effectiveDiff = providedDiff ?? fallbackDiff;
-  const effectiveAst = providedAst ?? fallbackAst;
+  const demoDiff = useMemo(() => (demoMode ? buildTenThousandLineDiff(40) : null), [demoMode]);
+  const demoAst = useMemo(() => (demoMode ? buildInitialReportAst() : null), [demoMode]);
 
-  const projectsDir = useProjectDirectory(transport, null, attempt);
+  const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const activeProject = projectsDir.selectedProjectId;
 
   const req = useMemo<GuiQueryInput | null>(
-    () => (activeProject ? { project_id: activeProject, payload: {} } : null),
-    [activeProject],
+    () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
+    [activeProject, daemonReady],
   );
-  const reportsRead = useIpcRead(transport, "ListReports", req, decodeReports, attempt);
+  const reportsRead = useIpcRead(transport, "ListReports", req, decodeReportSummaryList, attempt);
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
@@ -89,13 +66,49 @@ export function ReportsSpace({
   );
   const selectedReport = useMemo(() => {
     if (selectedReportId) {
-      const match = reports.find((r) => r.id === selectedReportId);
+      const match = reports.find((r) => r.reportId === selectedReportId);
       if (match) {
         return match;
       }
     }
     return reports[0] ?? null;
   }, [reports, selectedReportId]);
+
+  const snapshotReq = useMemo<GuiQueryInput | null>(() => {
+    if (
+      !daemonReady ||
+      demoMode ||
+      providedAst !== undefined ||
+      !activeProject ||
+      !selectedReport
+    ) {
+      return null;
+    }
+    return {
+      project_id: activeProject,
+      payload: { report_id: selectedReport.reportId },
+    };
+  }, [activeProject, daemonReady, demoMode, providedAst, selectedReport]);
+
+  const snapshotRead = useIpcRead(
+    transport,
+    "GetReportSnapshot",
+    snapshotReq,
+    reportSnapshotToMarkdownAst,
+    attempt,
+  );
+
+  const effectiveDiff = providedDiff !== undefined ? providedDiff : demoDiff;
+  const effectiveAst =
+    providedAst !== undefined
+      ? providedAst
+      : demoMode
+        ? demoAst
+        : snapshotRead.state === "ready"
+          ? snapshotRead.data
+          : selectedReport
+            ? reportSummaryToMarkdownAst(selectedReport)
+            : null;
 
   return (
     <section className="space-stack" aria-labelledby={headingId}>
@@ -134,17 +147,19 @@ export function ReportsSpace({
               <ul className="space-list">
                 {items.map((rep) => (
                   <li
-                    key={rep.id}
+                    key={rep.reportId}
                     className="space-list-row"
-                    data-selected={selectedReport?.id === rep.id}
+                    data-selected={selectedReport?.reportId === rep.reportId}
                   >
                     <div>
                       <strong>{rep.title}</strong>
                       <div className="mono space-muted">
-                        {rep.id} · scope={rep.scope} · rev={String(rep.revision)}
+                        {rep.reportId} · scope={rep.scope} · rev={String(rep.revision)}
+                        {rep.costSummary ? ` · coût=${rep.costSummary}` : ""}
                       </div>
                     </div>
                     <div className="header-meta">
+                      {rep.verdict ? <span className="badge">{rep.verdict}</span> : null}
                       <span
                         className={`badge ${
                           rep.status.includes("unknown") ? "badge-unknown" : "badge-success"
@@ -154,9 +169,9 @@ export function ReportsSpace({
                       </span>
                       <Button
                         className="control-button"
-                        aria-pressed={selectedReport?.id === rep.id}
+                        aria-pressed={selectedReport?.reportId === rep.reportId}
                         onPress={() => {
-                          setSelectedReportId(rep.id);
+                          setSelectedReportId(rep.reportId);
                         }}
                       >
                         Sélectionner
@@ -212,7 +227,7 @@ export function ReportsSpace({
               }
               void cmd.submit("ExportReport", {
                 projectId: activeProject,
-                aggregateId: selectedReport.id,
+                aggregateId: selectedReport.reportId,
                 expectedRevision: selectedReport.revision,
                 payload: { format: exportFormat },
               });
@@ -232,7 +247,7 @@ export function ReportsSpace({
                 aggregateId: newUuid(),
                 expectedRevision: 0,
                 payload: {
-                  source_report_id: selectedReport.id,
+                  source_report_id: selectedReport.reportId,
                   reason: "Réparation séparée après dérive observée",
                 },
               });
@@ -257,11 +272,16 @@ export function ReportsSpace({
           spaceId="reports"
           transport={transport}
           projectId={activeProject}
-          defaultAggregateId={selectedReport?.id ?? null}
+          defaultAggregateId={selectedReport?.reportId ?? null}
         />
       </section>
 
-      <DiffAndReportPanel diff={effectiveDiff} reportAst={effectiveAst} />
+      <DiffAndReportPanel
+        diff={effectiveDiff}
+        reportAst={effectiveAst}
+        diffEmptyLabel="Aucun diff rattaché à cette vue rapports."
+        reportEmptyLabel="Aucun rapport généré pour ce projet."
+      />
     </section>
   );
 }

@@ -4,6 +4,7 @@ import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { AgentTreePanel } from "../components/AgentTreePanel";
 import { buildAgentTree, M0_MISSION_SUMMARY } from "../data/m0Fixtures";
+import { decodeAgentTreeNodes } from "../ipc/connectedProjections";
 import type { AgentNode, GuiQueryInput, PoolStatus, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
@@ -104,33 +105,36 @@ function decodeBackendMissions(value: unknown): BackendMissionRow[] {
 export function AgentsSpace({
   transport,
   agents: providedAgents,
-  pool = M0_MISSION_SUMMARY.pool,
+  pool,
   selectedAgentId = null,
   onSelectAgent,
+  demoMode = false,
+  daemonReady = true,
 }: {
   transport: TransportAdapter;
   agents?: readonly AgentNode[];
-  pool?: PoolStatus;
+  pool?: PoolStatus | null;
   selectedAgentId?: string | null;
   onSelectAgent?: (agent: AgentNode) => void;
+  demoMode?: boolean;
+  daemonReady?: boolean;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
-  const [localAgents] = useState(() => providedAgents ?? buildAgentTree(12));
-  const [localSelectedId, setLocalSelectedId] = useState<string | null>(
-    () => selectedAgentId ?? localAgents[0]?.id ?? null,
-  );
+  const demoAgents = useMemo(() => (demoMode ? buildAgentTree(12) : []), [demoMode]);
+  const [localSelectedId, setLocalSelectedId] = useState<string | null>(() => selectedAgentId);
   const [taskId, setTaskId] = useState("");
   const [taskRevision, setTaskRevision] = useState(1);
 
-  const effectiveAgents = providedAgents ?? localAgents;
-  const effectiveSelectedId = selectedAgentId ?? localSelectedId;
-
-  const projectsDir = useProjectDirectory(transport, null, attempt);
+  const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const activeProject = projectsDir.selectedProjectId;
   const scopedReq = useMemo<GuiQueryInput | null>(
-    () => (activeProject ? { project_id: activeProject, payload: {} } : null),
-    [activeProject],
+    () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
+    [activeProject, daemonReady],
+  );
+  const agentsReq = useMemo<GuiQueryInput | null>(
+    () => (daemonReady && !demoMode ? { project_id: activeProject, payload: {} } : null),
+    [activeProject, daemonReady, demoMode],
   );
 
   const missionsRead = useIpcRead(
@@ -143,8 +147,15 @@ export function AgentsSpace({
   const agentsBackendRead = useIpcRead(
     transport,
     "ListAgents",
-    scopedReq,
+    agentsReq ?? scopedReq,
     decodeBackendAgents,
+    attempt,
+  );
+  const agentsTreeRead = useIpcRead(
+    transport,
+    "ListAgents",
+    providedAgents || demoMode ? null : agentsReq,
+    decodeAgentTreeNodes,
     attempt,
   );
   const invocationsRead = useIpcRead(
@@ -161,6 +172,12 @@ export function AgentsSpace({
     decodeContextManifest,
     attempt,
   );
+
+  const effectiveAgents =
+    providedAgents ??
+    (demoMode ? demoAgents : agentsTreeRead.state === "ready" ? agentsTreeRead.data : []);
+  const effectivePool = pool !== undefined ? pool : demoMode ? M0_MISSION_SUMMARY.pool : null;
+  const effectiveSelectedId = selectedAgentId ?? localSelectedId ?? effectiveAgents[0]?.id ?? null;
 
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
@@ -409,7 +426,13 @@ export function AgentsSpace({
 
       <AgentTreePanel
         agents={effectiveAgents}
-        pool={pool}
+        pool={effectivePool}
+        loading={!providedAgents && !demoMode && daemonReady && agentsTreeRead.state === "loading"}
+        errorMessage={
+          !providedAgents && !demoMode && agentsTreeRead.state === "error"
+            ? `Agents indisponibles${agentsTreeRead.code ? ` (${agentsTreeRead.code})` : ""}`
+            : null
+        }
         selectedAgentId={effectiveSelectedId}
         onSelectAgent={(agent) => {
           setLocalSelectedId(agent.id);

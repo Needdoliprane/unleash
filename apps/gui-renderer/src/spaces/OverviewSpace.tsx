@@ -2,6 +2,7 @@
 
 import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
+import { decodeDaemonOverview } from "../ipc/connectedProjections";
 import type { GuiQueryInput, SpaceId, TransportAdapter } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
@@ -31,20 +32,6 @@ export type DaemonStatusSummary = {
   readonly resyncState: string;
 };
 
-type OverviewSummary = {
-  readonly projectsCount: number;
-  readonly pendingTasks: Array<{
-    readonly id: string;
-    readonly title: string;
-    readonly state: string;
-  }>;
-  readonly alerts: Array<{
-    readonly id: string;
-    readonly severity: string;
-    readonly message: string;
-  }>;
-};
-
 export function decodeDaemonStatusSummary(value: unknown): DaemonStatusSummary {
   const obj = asRecord(value);
   const mode = readString(obj, "mode");
@@ -71,32 +58,6 @@ export function decodeDaemonStatusSummary(value: unknown): DaemonStatusSummary {
   };
 }
 
-function decodeOverviewSummary(value: unknown): OverviewSummary {
-  const obj = asRecord(value);
-  const projects = Array.isArray(obj.projects) ? obj.projects : [];
-  const pendingRaw = Array.isArray(obj.pending_tasks) ? obj.pending_tasks : [];
-  const alertsRaw = Array.isArray(obj.alerts) ? obj.alerts : [];
-  return {
-    projectsCount: projects.length,
-    pendingTasks: pendingRaw.map((entry, idx) => {
-      const rec = asRecord(entry);
-      return {
-        id: readString(rec, "task_id", `task-${String(idx)}`),
-        title: readString(rec, "title", "Tâche en attente"),
-        state: readString(rec, "state", "pending"),
-      };
-    }),
-    alerts: alertsRaw.map((entry, idx) => {
-      const rec = asRecord(entry);
-      return {
-        id: readString(rec, "alert_id", `alert-${String(idx)}`),
-        severity: readString(rec, "severity", "attention"),
-        message: readString(rec, "message", "Alerte active"),
-      };
-    }),
-  };
-}
-
 function decodeAlerts(value: unknown) {
   return decodeRecordList(value, ["alerts", "items"]).map((rec, idx) => ({
     id: readString(rec, "alert_id", `alert-${String(idx)}`),
@@ -110,11 +71,13 @@ export function OverviewSpace({
   daemonStatus: externalDaemonStatus,
   onNavigateSpace,
   autoLoad = true,
+  onMutation,
 }: {
   transport: TransportAdapter;
   daemonStatus?: Reading<DaemonStatusSummary>;
   onNavigateSpace: (spaceId: SpaceId) => void;
   autoLoad?: boolean;
+  onMutation?: () => void;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
@@ -122,6 +85,7 @@ export function OverviewSpace({
   const [showGuidedSetup, setShowGuidedSetup] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [goalTitle, setGoalTitle] = useState("");
+  const isLoaded = loadedExplicitly || autoLoad;
 
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
   const internalDaemonRead = useIpcRead(
@@ -133,18 +97,18 @@ export function OverviewSpace({
   );
   const daemonRead = externalDaemonStatus ?? internalDaemonRead;
 
-  const projectsDir = useProjectDirectory(transport, null, attempt, loadedExplicitly);
+  const projectsDir = useProjectDirectory(transport, null, attempt, isLoaded);
   const overviewRead = useIpcRead(
     transport,
     "GetOverview",
-    loadedExplicitly ? emptyReq : null,
-    decodeOverviewSummary,
+    isLoaded ? emptyReq : null,
+    decodeDaemonOverview,
     attempt,
   );
   const alertsRead = useIpcRead(
     transport,
     "ListAlerts",
-    loadedExplicitly ? emptyReq : null,
+    isLoaded ? emptyReq : null,
     decodeAlerts,
     attempt,
   );
@@ -156,6 +120,7 @@ export function OverviewSpace({
 
   const cmd = useSpaceCommand(transport, () => {
     refresh();
+    onMutation?.();
   });
 
   const handleCreateProject = async (): Promise<void> => {
@@ -209,7 +174,7 @@ export function OverviewSpace({
         </div>
         <div className="header-meta">
           <Button className="control-button" onPress={refresh}>
-            {loadedExplicitly ? "Actualiser la vue" : "Charger l'aperçu IPC"}
+            {isLoaded ? "Actualiser la vue" : "Charger l'aperçu IPC"}
           </Button>
           <Button
             className="control-button control-button-primary"
@@ -233,39 +198,46 @@ export function OverviewSpace({
             errorLabel="Daemon indisponible ou déconnecté."
             onRetry={refresh}
           >
-            {(status) => (
-              <dl className="space-kv-list">
-                <div>
-                  <dt>Mode daemon</dt>
-                  <dd>
-                    <span
-                      className={`badge ${
-                        status.mode === "ready" ? "badge-success" : "badge-attention"
-                      }`}
-                    >
-                      {status.mode}
-                    </span>
-                  </dd>
-                </div>
-                <div>
-                  <dt>Pool d&apos;admission global</dt>
-                  <dd className="mono">
-                    {status.activeSlots !== null ? String(status.activeSlots) : "—"} /{" "}
-                    {status.configuredLimit !== null ? String(status.configuredLimit) : "—"} (max{" "}
-                    {status.hardMaxLimit !== null ? String(status.hardMaxLimit) : "—"}, réserve
-                    contrôle {status.controlReserve !== null ? String(status.controlReserve) : "—"})
-                  </dd>
-                </div>
-                <div>
-                  <dt>Santé reconnexion / resync</dt>
-                  <dd className="mono">{status.resyncState}</dd>
-                </div>
-                <div>
-                  <dt>Lignée autorité</dt>
-                  <dd className="mono">{status.authorityGeneration ?? "non renseigné"}</dd>
-                </div>
-              </dl>
-            )}
+            {(status) => {
+              const overviewPool = overviewRead.state === "ready" ? overviewRead.data : null;
+              const activeSlots = status.activeSlots ?? overviewPool?.activeSlots ?? null;
+              const configuredLimit =
+                status.configuredLimit ?? overviewPool?.configuredLimit ?? null;
+              const hardMaxLimit = status.hardMaxLimit ?? overviewPool?.hardMaxLimit ?? null;
+              return (
+                <dl className="space-kv-list">
+                  <div>
+                    <dt>Mode daemon</dt>
+                    <dd>
+                      <span
+                        className={`badge ${
+                          status.mode === "ready" ? "badge-success" : "badge-attention"
+                        }`}
+                      >
+                        {status.mode}
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Pool d&apos;admission global</dt>
+                    <dd className="mono">
+                      {activeSlots !== null ? String(activeSlots) : "—"} /{" "}
+                      {configuredLimit !== null ? String(configuredLimit) : "—"} (max{" "}
+                      {hardMaxLimit !== null ? String(hardMaxLimit) : "—"}, réserve contrôle{" "}
+                      {status.controlReserve !== null ? String(status.controlReserve) : "—"})
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Santé reconnexion / resync</dt>
+                    <dd className="mono">{status.resyncState}</dd>
+                  </div>
+                  <div>
+                    <dt>Lignée autorité</dt>
+                    <dd className="mono">{status.authorityGeneration ?? "non renseigné"}</dd>
+                  </div>
+                </dl>
+              );
+            }}
           </QueryStateView>
         </section>
 
@@ -287,25 +259,49 @@ export function OverviewSpace({
         </section>
       </div>
 
-      {loadedExplicitly ? (
+      {isLoaded ? (
         <div className="space-grid space-mt-3">
           <section className="space-subcard" aria-label="Tâches et approbations en attente">
             <h3>Tâches &amp; approbations en attente</h3>
+            {overviewRead.state === "ready" ? (
+              <p className="mono space-muted" data-testid="overview-daemon-counters">
+                Projets : {String(overviewRead.data.projectsCount)} · Goals actifs :{" "}
+                {String(overviewRead.data.activeGoalsCount)} · Missions actives :{" "}
+                {String(overviewRead.data.activeMissionsCount)} · Runs actifs :{" "}
+                {String(overviewRead.data.activeRunsCount)}
+              </p>
+            ) : null}
             <QueryStateView
               reading={overviewRead}
-              emptyCheck={(ov) => ov.pendingTasks.length === 0}
-              emptyLabel="Aucune tâche ou approbation en attente."
+              emptyCheck={(ov) => ov.pendingTasks.length === 0 && ov.guidedSetupDrafts.length === 0}
+              emptyLabel="Aucune tâche, approbation ou brouillon guidé en attente."
               onRetry={refresh}
             >
               {(ov) => (
-                <ul className="space-list">
-                  {ov.pendingTasks.map((task) => (
-                    <li key={task.id} className="space-list-row">
-                      <span>{task.title}</span>
-                      <span className="badge badge-attention">{task.state}</span>
-                    </li>
-                  ))}
-                </ul>
+                <>
+                  {ov.pendingTasks.length > 0 ? (
+                    <ul className="space-list space-mt-2">
+                      {ov.pendingTasks.map((task) => (
+                        <li key={task.id} className="space-list-row">
+                          <span>{task.title}</span>
+                          <span className="badge badge-attention">{task.state}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  {ov.guidedSetupDrafts.length > 0 ? (
+                    <ul className="space-list space-mt-2">
+                      {ov.guidedSetupDrafts.map((draft) => (
+                        <li key={draft.draftId} className="space-list-row">
+                          <span>
+                            Setup guidé : {draft.name} ({draft.templateVersionId})
+                          </span>
+                          <span className="badge">{draft.state}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </>
               )}
             </QueryStateView>
           </section>
@@ -430,6 +426,10 @@ export function OverviewSpace({
           transport={transport}
           projectId={projectsDir.selectedProjectId}
           showParityDrawer={false}
+          onApplied={() => {
+            refresh();
+            onMutation?.();
+          }}
         />
       ) : null}
 

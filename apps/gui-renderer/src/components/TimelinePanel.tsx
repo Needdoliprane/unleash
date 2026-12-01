@@ -1,24 +1,54 @@
-import { useMemo, useRef, useState } from "react";
+// SPDX-License-Identifier: Apache-2.0
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Button, Input, Label, SearchField } from "react-aria-components";
 import { buildEventPage } from "../data/m0Fixtures";
-import type { TimelineEventItem } from "../ipc/types";
+import {
+  decodeActivitySnapshot,
+  decodeSearchEventsPage,
+  eventEnvelopeToTimelineItem,
+} from "../ipc/connectedProjections";
+import type {
+  EventCursor,
+  GuiQueryInput,
+  StreamSubscription,
+  TimelineEventItem,
+  TransportAdapter,
+} from "../ipc/types";
+import { useIpcRead } from "../ipc/useIpcRead";
+
+type ConnectionStatusLabel = "connected" | "daemon non prêt" | "disconnected" | "connecting";
 
 type TimelinePanelProps = {
-  totalEvents: number;
+  transport?: TransportAdapter;
+  enabled?: boolean;
+  demoMode?: boolean;
+  connectionStatus?: ConnectionStatusLabel;
+  projectId?: string | null;
+  totalEvents?: number;
   pageSize?: number;
-  laggingCount: number;
+  laggingCount?: number;
   selectedEventId: string | null;
   onSelectEvent: (item: TimelineEventItem) => void;
+  refreshSignal?: number;
 };
 
-export function TimelinePanel({
+const NOOP_READ = (v: unknown): unknown => v;
+
+function DemoTimelinePanel({
   totalEvents,
-  pageSize = 200,
+  pageSize,
   laggingCount,
   selectedEventId,
   onSelectEvent,
-}: TimelinePanelProps) {
+}: {
+  totalEvents: number;
+  pageSize: number;
+  laggingCount: number;
+  selectedEventId: string | null;
+  onSelectEvent: (item: TimelineEventItem) => void;
+}) {
   const [pageOffset, setPageOffset] = useState(0);
   const [filterInput, setFilterInput] = useState("");
   const [committedFilter, setCommittedFilter] = useState("");
@@ -206,7 +236,7 @@ export function TimelinePanel({
               setPageOffset(Math.max(0, totalEvents - pageSize));
             }}
           >
-            Fin (100 000)
+            Fin ({totalEvents.toLocaleString("fr-FR").replace(/[\u202f\u00a0]/g, " ")})
           </Button>
         </div>
         <span className="mono">
@@ -214,5 +244,529 @@ export function TimelinePanel({
         </span>
       </div>
     </section>
+  );
+}
+
+function ConnectedTimelinePanel({
+  transport,
+  enabled,
+  connectionStatus,
+  projectId,
+  pageSize,
+  laggingCount,
+  selectedEventId,
+  onSelectEvent,
+  refreshSignal,
+}: {
+  transport: TransportAdapter | undefined;
+  enabled: boolean;
+  connectionStatus: ConnectionStatusLabel;
+  projectId: string | null;
+  pageSize: number;
+  laggingCount: number;
+  selectedEventId: string | null;
+  onSelectEvent: (item: TimelineEventItem) => void;
+  refreshSignal: number;
+}) {
+  const [attempt, setAttempt] = useState(0);
+  const [filterInput, setFilterInput] = useState("");
+  const [committedFilter, setCommittedFilter] = useState("");
+  const [isComposing, setIsComposing] = useState(false);
+  const [activeCursor, setActiveCursor] = useState<string | null>(null);
+  const [cursorHistory, setCursorHistory] = useState<Array<string | null>>([]);
+  const [liveState, setLiveState] = useState<{
+    key: string;
+    events: TimelineEventItem[];
+    watermark: EventCursor | null;
+    streamStatus: "connecting" | "live" | "disconnected" | "unavailable";
+    disconnectReason: string | null;
+  }>(() => ({
+    key: "",
+    events: [],
+    watermark: null,
+    streamStatus: "connecting",
+    disconnectReason: null,
+  }));
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const effectiveAttempt = attempt + refreshSignal;
+  const shouldRead = Boolean(transport && enabled && connectionStatus === "connected");
+  const streamKey = `${projectId ?? "all"}:${String(effectiveAttempt)}`;
+
+  const activityReq = useMemo<GuiQueryInput | null>(
+    () => (shouldRead ? { project_id: projectId, payload: { limit: pageSize } } : null),
+    [pageSize, projectId, shouldRead],
+  );
+  const searchReq = useMemo<GuiQueryInput | null>(() => {
+    if (!shouldRead) {
+      return null;
+    }
+    const payload: Record<string, unknown> = { page_size: pageSize };
+    if (committedFilter.trim().length > 0) {
+      payload.query = committedFilter.trim();
+    }
+    if (activeCursor !== null) {
+      payload.opaque_cursor = activeCursor;
+    }
+    return { project_id: projectId, payload };
+  }, [activeCursor, committedFilter, pageSize, projectId, shouldRead]);
+
+  const dummyTransport = useMemo<TransportAdapter>(
+    () =>
+      transport ?? {
+        executeQuery: () => Promise.reject(new Error("Transport IPC absent")),
+        submitCommand: () => Promise.reject(new Error("Transport IPC absent")),
+        subscribeEvents: () => Promise.reject(new Error("Transport IPC absent")),
+        renderMarkdownAst: () => Promise.reject(new Error("Transport IPC absent")),
+        listExposedOperations: () => Promise.resolve([]),
+      },
+    [transport],
+  );
+
+  const activityRead = useIpcRead(
+    dummyTransport,
+    "GetActivitySnapshot",
+    activityReq,
+    decodeActivitySnapshot,
+    effectiveAttempt,
+  );
+  const searchRead = useIpcRead(
+    dummyTransport,
+    "SearchEvents",
+    searchReq,
+    decodeSearchEventsPage,
+    effectiveAttempt,
+  );
+  // Keep hook signature consistent when transport is undefined (never executes since request is null).
+  useIpcRead(dummyTransport, "GetDaemonStatus", null, NOOP_READ, effectiveAttempt);
+
+  useEffect(() => {
+    if (!shouldRead || !transport) {
+      return;
+    }
+    let cancelled = false;
+    let subscription: StreamSubscription | null = null;
+    void transport
+      .subscribeEvents(
+        { project_id: projectId, aggregate_id: null, batch_limit: Math.min(200, pageSize) },
+        (notification) => {
+          if (cancelled) {
+            return;
+          }
+          if (notification.kind === "snapshot_loaded") {
+            setLiveState((prev) => ({
+              key: streamKey,
+              events: prev.key === streamKey ? prev.events : [],
+              watermark: notification.watermark,
+              streamStatus: "live",
+              disconnectReason: notification.resync_reason,
+            }));
+          } else if (notification.kind === "events") {
+            const incoming = notification.events.flatMap((ev) => {
+              const item = eventEnvelopeToTimelineItem(ev);
+              return item ? [item] : [];
+            });
+            setLiveState((prev) => {
+              const base = prev.key === streamKey ? prev.events : [];
+              const seen = new Set(base.map((item) => item.envelope.event_id));
+              const merged = [...incoming.filter((i) => !seen.has(i.envelope.event_id)), ...base];
+              return {
+                key: streamKey,
+                events: merged.slice(0, pageSize),
+                watermark: notification.cursor,
+                streamStatus: "live",
+                disconnectReason: null,
+              };
+            });
+          } else {
+            setLiveState((prev) => ({
+              key: streamKey,
+              events: prev.key === streamKey ? prev.events : [],
+              watermark: prev.key === streamKey ? prev.watermark : null,
+              streamStatus: "disconnected",
+              disconnectReason: notification.reason,
+            }));
+          }
+        },
+      )
+      .then((sub) => {
+        if (cancelled) {
+          sub.close();
+          return;
+        }
+        subscription = sub;
+        setLiveState((prev) => ({
+          key: streamKey,
+          events: prev.key === streamKey ? prev.events : [],
+          watermark: prev.key === streamKey ? (prev.watermark ?? sub.cursor) : sub.cursor,
+          streamStatus:
+            prev.key === streamKey && prev.streamStatus === "disconnected"
+              ? "disconnected"
+              : "live",
+          disconnectReason: prev.key === streamKey ? prev.disconnectReason : null,
+        }));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLiveState((prev) => ({
+            key: streamKey,
+            events: prev.key === streamKey ? prev.events : [],
+            watermark: prev.key === streamKey ? prev.watermark : null,
+            streamStatus: "unavailable",
+            disconnectReason: null,
+          }));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      subscription?.close();
+    };
+  }, [pageSize, projectId, shouldRead, streamKey, transport]);
+
+  const activeLiveEvents = useMemo(
+    () => (liveState.key === streamKey ? liveState.events : []),
+    [liveState, streamKey],
+  );
+  const activeWatermark = liveState.key === streamKey ? liveState.watermark : null;
+  const activeStreamStatus = liveState.key === streamKey ? liveState.streamStatus : "connecting";
+  const activeDisconnectReason = liveState.key === streamKey ? liveState.disconnectReason : null;
+
+  const { items, nextCursor, isLoading, hasError } = useMemo(() => {
+    if (!shouldRead) {
+      return { items: [], nextCursor: null as string | null, isLoading: false, hasError: false };
+    }
+    const needle = committedFilter.trim().toLowerCase();
+    const matchesNeedle = (item: TimelineEventItem): boolean =>
+      !needle ||
+      item.summary.toLowerCase().includes(needle) ||
+      item.envelope.event_type.toLowerCase().includes(needle) ||
+      item.envelope.aggregate_id.toLowerCase().includes(needle);
+
+    if (searchRead.state === "ready") {
+      const serverItems = searchRead.data.items;
+      const merged =
+        activeCursor === null
+          ? [
+              ...activeLiveEvents.filter(
+                (live) =>
+                  matchesNeedle(live) &&
+                  !serverItems.some((s) => s.envelope.event_id === live.envelope.event_id),
+              ),
+              ...serverItems,
+            ]
+          : serverItems;
+      return {
+        items: merged,
+        nextCursor: searchRead.data.nextCursor,
+        isLoading: false,
+        hasError: false,
+      };
+    }
+
+    if (activityRead.state === "ready") {
+      const base = activityRead.data.recentEvents;
+      const merged = [
+        ...activeLiveEvents.filter(
+          (live) => !base.some((b) => b.envelope.event_id === live.envelope.event_id),
+        ),
+        ...base,
+      ].filter(matchesNeedle);
+      return {
+        items: merged,
+        nextCursor: null as string | null,
+        isLoading: false,
+        hasError: false,
+      };
+    }
+
+    if (searchRead.state === "error" && activityRead.state === "error") {
+      return { items: [], nextCursor: null as string | null, isLoading: false, hasError: true };
+    }
+
+    return { items: [], nextCursor: null as string | null, isLoading: true, hasError: false };
+  }, [activeCursor, activeLiveEvents, activityRead, committedFilter, searchRead, shouldRead]);
+
+  const virtualizer = useVirtualizer({
+    count: items.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => 38,
+    overscan: 10,
+    initialRect: { width: 640, height: 300 },
+    observeElementRect: (instance, cb) => {
+      const el = instance.scrollElement;
+      if (!el) {
+        cb({ width: 640, height: 300 });
+        return () => {};
+      }
+      const update = (): void => {
+        const rect = el.getBoundingClientRect();
+        cb(
+          rect.height > 0
+            ? { width: rect.width, height: rect.height }
+            : { width: 640, height: 300 },
+        );
+      };
+      update();
+      const observer = new ResizeObserver(update);
+      observer.observe(el);
+      return () => {
+        observer.disconnect();
+      };
+    },
+  });
+
+  const handleRetry = useCallback(() => {
+    setAttempt((n) => n + 1);
+  }, []);
+
+  const watermarkSeq =
+    activeWatermark?.sequence ??
+    (activityRead.state === "ready" ? activityRead.data.sequence : null) ??
+    items.reduce((max, item) => Math.max(max, item.envelope.sequence), 0);
+
+  const countLabel =
+    nextCursor !== null ? `${String(items.length)}+ affichés` : String(items.length);
+
+  return (
+    <section className="panel-card" aria-labelledby="timeline-panel-title">
+      <div className="panel-header">
+        <div>
+          <h2 id="timeline-panel-title" className="panel-title">
+            Timeline des événements ({countLabel})
+          </h2>
+          <div className="header-meta" style={{ marginTop: "6px" }}>
+            <span className="badge mono">
+              Curseur : seq {connectionStatus === "connected" ? String(watermarkSeq) : "—"}
+            </span>
+            {activityRead.state === "ready" ? (
+              <span className="badge mono">
+                Runs : {String(activityRead.data.activeRuns)} · Terminaux :{" "}
+                {String(activityRead.data.activeTerminals)} · OutcomeUnknown :{" "}
+                {String(activityRead.data.unknownOutcomeActions)}
+              </span>
+            ) : null}
+            {connectionStatus === "disconnected" || activeStreamStatus === "disconnected" ? (
+              <span className="badge badge-danger" role="status">
+                Flux interrompu
+                {activeDisconnectReason ? ` : ${activeDisconnectReason}` : " (daemon déconnecté)"}
+              </span>
+            ) : laggingCount > 0 ? (
+              <span className="badge badge-attention" role="status">
+                Flux retardé : {laggingCount} en attente
+              </span>
+            ) : connectionStatus === "connected" ? (
+              <span className="badge badge-success">
+                {activeStreamStatus === "live"
+                  ? "Flux temps réel actif"
+                  : "Lecture IPC synchronisée"}
+              </span>
+            ) : (
+              <span className="badge">{connectionStatus}</span>
+            )}
+          </div>
+        </div>
+
+        <div className="header-meta">
+          <SearchField
+            aria-label="Filtrer les événements de la timeline"
+            value={filterInput}
+            onChange={(nextValue) => {
+              setFilterInput(nextValue);
+              if (!isComposing) {
+                setCommittedFilter(nextValue);
+                setActiveCursor(null);
+                setCursorHistory([]);
+              }
+            }}
+          >
+            <Label className="mono" style={{ marginRight: "8px" }}>
+              Filtre events
+            </Label>
+            <Input
+              className="control-input"
+              placeholder="Type, agrégat, texte..."
+              data-testid="timeline-filter-input"
+              onCompositionStart={() => {
+                setIsComposing(true);
+              }}
+              onCompositionEnd={(event) => {
+                setIsComposing(false);
+                setCommittedFilter(event.currentTarget.value);
+                setActiveCursor(null);
+                setCursorHistory([]);
+              }}
+            />
+          </SearchField>
+          {shouldRead ? (
+            <Button className="control-button" onPress={handleRetry}>
+              Actualiser
+            </Button>
+          ) : null}
+        </div>
+      </div>
+
+      {connectionStatus === "disconnected" ? (
+        <div className="space-error-box" role="alert" data-testid="timeline-disconnected">
+          <span>Timeline indisponible : daemon déconnecté.</span>
+        </div>
+      ) : connectionStatus !== "connected" ? (
+        <p className="space-empty-note" role="status" data-testid="timeline-waiting">
+          {connectionStatus === "connecting"
+            ? "Connexion au daemon IPC en cours pour charger les événements…"
+            : "Daemon non prêt — lecture des événements en attente."}
+        </p>
+      ) : isLoading ? (
+        <p className="space-empty-note" role="status" data-testid="timeline-loading">
+          Chargement des événements IPC…
+        </p>
+      ) : hasError ? (
+        <div className="space-error-box" role="alert" data-testid="timeline-error">
+          <span>Timeline indisponible : impossible de lire les événements du daemon.</span>
+          <Button className="control-button" onPress={handleRetry}>
+            Réessayer la lecture
+          </Button>
+        </div>
+      ) : items.length === 0 ? (
+        <p className="space-empty-note" role="status" data-testid="timeline-empty">
+          Aucun événement enregistré par le daemon.
+        </p>
+      ) : (
+        <div
+          ref={scrollContainerRef}
+          className="virtual-scroll"
+          role="listbox"
+          aria-label="Journal d'événements paginé"
+          data-testid="timeline-scroll"
+        >
+          <div
+            style={{
+              height: `${String(virtualizer.getTotalSize())}px`,
+              width: "100%",
+              position: "relative",
+            }}
+          >
+            {virtualizer.getVirtualItems().map((virtualRow) => {
+              const item = items[virtualRow.index];
+              if (!item) {
+                return null;
+              }
+              const isSelected = item.envelope.event_id === selectedEventId;
+              return (
+                <button
+                  key={item.envelope.event_id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  data-selected={isSelected}
+                  data-testid={`event-row-${String(item.envelope.sequence)}`}
+                  className="virtual-row"
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    height: `${String(virtualRow.size)}px`,
+                    transform: `translateY(${String(virtualRow.start)}px)`,
+                  }}
+                  onClick={() => {
+                    onSelectEvent(item);
+                  }}
+                >
+                  <span
+                    style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  >
+                    {item.summary}
+                  </span>
+                  <span
+                    className={`badge ${
+                      item.severity === "danger"
+                        ? "badge-danger"
+                        : item.severity === "attention"
+                          ? "badge-attention"
+                          : ""
+                    }`}
+                  >
+                    {item.envelope.sensitivity}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="timeline-pagination">
+        <div className="timeline-pagination-actions">
+          <Button
+            className="control-button"
+            isDisabled={cursorHistory.length === 0}
+            onPress={() => {
+              const prevCursor = cursorHistory[cursorHistory.length - 1] ?? null;
+              setCursorHistory((hist) => hist.slice(0, -1));
+              setActiveCursor(prevCursor);
+            }}
+          >
+            Page précédente
+          </Button>
+          <Button
+            className="control-button"
+            isDisabled={nextCursor === null}
+            onPress={() => {
+              if (nextCursor === null) {
+                return;
+              }
+              setCursorHistory((hist) => [...hist, activeCursor]);
+              setActiveCursor(nextCursor);
+            }}
+          >
+            Page suivante
+          </Button>
+        </div>
+        <span className="mono">
+          Cache borné : {items.length} / {pageSize} max par page
+        </span>
+      </div>
+    </section>
+  );
+}
+
+export function TimelinePanel({
+  transport,
+  enabled = true,
+  demoMode = false,
+  connectionStatus = "connected",
+  projectId = null,
+  totalEvents = 100_000,
+  pageSize = 200,
+  laggingCount = 0,
+  selectedEventId,
+  onSelectEvent,
+  refreshSignal = 0,
+}: TimelinePanelProps) {
+  if (demoMode) {
+    return (
+      <DemoTimelinePanel
+        totalEvents={totalEvents}
+        pageSize={pageSize}
+        laggingCount={laggingCount}
+        selectedEventId={selectedEventId}
+        onSelectEvent={onSelectEvent}
+      />
+    );
+  }
+
+  return (
+    <ConnectedTimelinePanel
+      transport={transport}
+      enabled={enabled}
+      connectionStatus={connectionStatus}
+      projectId={projectId}
+      pageSize={pageSize}
+      laggingCount={laggingCount}
+      selectedEventId={selectedEventId}
+      onSelectEvent={onSelectEvent}
+      refreshSignal={refreshSignal}
+    />
   );
 }

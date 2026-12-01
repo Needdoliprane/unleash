@@ -12,10 +12,14 @@ function percentile(sorted: readonly number[], ratio: number): number {
 }
 
 describe("AC-F014-011 — Charge GUI (1 000 agents, 100 000 événements, diff 10 000 lignes)", () => {
-  it("rend et filtre la charge M0 en p95 < 100 ms sans matérialiser toutes les lignes", () => {
+  it("rend et filtre la charge M0 en mode démo explicite en p95 < 100 ms sans matérialiser toutes les lignes", () => {
     const startRender = performance.now();
-    render(<App />);
+    render(<App demoMode />);
     const initialRenderMs = performance.now() - startRender;
+
+    expect(screen.getByTestId("demo-mode-banner")).toHaveTextContent(
+      /Mode démo — données synthétiques/i,
+    );
 
     expect(screen.getByText(/Arbre hiérarchique des agents \(1000 logiques\)/)).toBeInTheDocument();
     expect(screen.getByText(/100[\s\u202f]000 total, page de 200/)).toBeInTheDocument();

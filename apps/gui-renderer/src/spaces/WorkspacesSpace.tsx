@@ -4,6 +4,7 @@ import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
+import { decodeWorkspaceDiffDocument } from "../ipc/connectedProjections";
 import type {
   DiffDocument,
   GuiQueryInput,
@@ -101,10 +102,14 @@ export function WorkspacesSpace({
   transport,
   diff: providedDiff,
   reportAst: providedAst,
+  demoMode = false,
+  daemonReady = true,
 }: {
   transport: TransportAdapter;
-  diff?: DiffDocument;
-  reportAst?: MarkdownDocumentAst;
+  diff?: DiffDocument | null;
+  reportAst?: MarkdownDocumentAst | null;
+  demoMode?: boolean;
+  daemonReady?: boolean;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
@@ -116,25 +121,23 @@ export function WorkspacesSpace({
     "ff_only",
   );
   const [preparedIntegrationId, setPreparedIntegrationId] = useState<string | null>(null);
-  const [fallbackDiff] = useState(() => providedDiff ?? buildTenThousandLineDiff(40));
-  const [fallbackAst] = useState(() => providedAst ?? buildInitialReportAst());
-  const effectiveDiff = providedDiff ?? fallbackDiff;
-  const effectiveAst = providedAst ?? fallbackAst;
+  const demoDiff = useMemo(() => (demoMode ? buildTenThousandLineDiff(40) : null), [demoMode]);
+  const demoAst = useMemo(() => (demoMode ? buildInitialReportAst() : null), [demoMode]);
 
-  const projectsDir = useProjectDirectory(transport, null, attempt);
+  const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const activeProject = projectsDir.selectedProjectId;
   const activeRepoId = projectsDir.selectedProject?.repositories[0]?.repoId ?? null;
 
   const scopedReq = useMemo<GuiQueryInput | null>(
-    () => (activeProject ? { project_id: activeProject, payload: {} } : null),
-    [activeProject],
+    () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
+    [activeProject, daemonReady],
   );
   const worktreesReq = useMemo<GuiQueryInput | null>(
     () =>
-      activeProject && activeRepoId
+      daemonReady && activeProject && activeRepoId
         ? { project_id: activeProject, payload: { repo_id: activeRepoId } }
         : null,
-    [activeProject, activeRepoId],
+    [activeProject, activeRepoId, daemonReady],
   );
 
   const workspacesRead = useIpcRead(
@@ -182,6 +185,46 @@ export function WorkspacesSpace({
     }
     return worktrees[0] ?? null;
   }, [selectedWorktreePath, worktrees]);
+  const diffReq = useMemo<GuiQueryInput | null>(() => {
+    if (
+      !daemonReady ||
+      demoMode ||
+      providedDiff !== undefined ||
+      !activeProject ||
+      (!activeRepoId && !selectedWorktree?.worktreeId)
+    ) {
+      return null;
+    }
+    const payload: Record<string, unknown> = {};
+    if (activeRepoId) {
+      payload.repo_id = activeRepoId;
+    }
+    if (selectedWorktree?.worktreeId) {
+      payload.worktree_id = selectedWorktree.worktreeId;
+    }
+    return { project_id: activeProject, payload };
+  }, [
+    activeProject,
+    activeRepoId,
+    daemonReady,
+    demoMode,
+    providedDiff,
+    selectedWorktree?.worktreeId,
+  ]);
+  const diffRead = useIpcRead(
+    transport,
+    "GetWorkspaceDiff",
+    diffReq,
+    decodeWorkspaceDiffDocument,
+    attempt,
+  );
+  const effectiveDiff =
+    providedDiff !== undefined
+      ? providedDiff
+      : diffRead.state === "ready"
+        ? diffRead.data
+        : demoDiff;
+  const effectiveAst = providedAst !== undefined ? providedAst : demoAst;
   const activeMission =
     missionsRead.state === "ready" && missionsRead.data[0] ? missionsRead.data[0] : null;
   const objectFormat = worktreesRead.state === "ready" ? worktreesRead.data.objectFormat : "sha1";
@@ -440,7 +483,17 @@ export function WorkspacesSpace({
         />
       </section>
 
-      <DiffAndReportPanel diff={effectiveDiff} reportAst={effectiveAst} />
+      <DiffAndReportPanel
+        diff={effectiveDiff}
+        reportAst={effectiveAst}
+        diffErrorLabel={
+          providedDiff === undefined && !demoMode && diffRead.state === "error"
+            ? `Diff indisponible${diffRead.code ? ` (${diffRead.code})` : ""}`
+            : null
+        }
+        diffEmptyLabel="Aucun diff d'espace de travail disponible (sélectionnez un dépôt ou worktree actif)."
+        reportEmptyLabel="Aucun rapport sélectionné dans cet espace."
+      />
     </section>
   );
 }
