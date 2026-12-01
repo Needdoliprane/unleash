@@ -434,6 +434,33 @@ fn t_f015_009_all_10_spaces_render_80x24_and_120x40_across_states() {
             render_once(&mut term, &mut ready).expect("rendu ready sans panique");
             let text = buffer_text(&term);
             assert!(text.contains("OVPT Unleash"), "{space:?} {width}x{height}");
+            if width >= 100 {
+                assert!(
+                    text.contains("1:Overview") && text.contains("0:Settings"),
+                    "barre d'onglets 120x40 sans troncature : {text}"
+                );
+            } else {
+                assert!(
+                    text.contains("1:Ovw") && text.contains("0:Set"),
+                    "barre d'onglets 80x24 sans troncature : {text}"
+                );
+            }
+            let expected_marker = match space {
+                Space::Overview => "Alpha",
+                Space::Workspaces => "wt-m5",
+                Space::Agents => "Leader-Alpha",
+                Space::Conversations => "Décision architecture TUI",
+                Space::Workflows => "Workflows",
+                Space::Skills => "skill.reconcile",
+                Space::Knowledge => "Contrat F015",
+                Space::Activity => "proc-pty-01",
+                Space::Reports => "rep-01",
+                Space::Settings => "ollama-local",
+            };
+            assert!(
+                text.contains(expected_marker),
+                "{space:?} {width}x{height} doit contenir `{expected_marker}` dans :\n{text}"
+            );
         }
         // Sous-vues Overview Dashboard & Workflows Automations
         ready.active_space = Space::Overview;
@@ -453,7 +480,46 @@ fn t_f015_009_all_10_spaces_render_80x24_and_120x40_across_states() {
             render_once(&mut term, &mut empty).expect("rendu empty sans panique");
         }
 
-        // 3. État Error / Disconnected / ResyncRequired
+        // 3. État Error (QueryRefused)
+        let mut errored = connected_state(TerminalCapabilities::default());
+        for op in [
+            OperationName::GetDaemonStatus,
+            OperationName::ListWorktrees,
+            OperationName::ListAgents,
+            OperationName::ListConversations,
+            OperationName::SearchAutomations,
+            OperationName::SearchSkills,
+            OperationName::SearchKnowledge,
+            OperationName::ListProcesses,
+            OperationName::ListReports,
+            OperationName::ReadGuardHealth,
+        ] {
+            apply_backend_update(
+                &mut errored,
+                BackendUpdate::QueryRefused {
+                    operation: op,
+                    error: unleash_protocol::IpcError::new(
+                        unleash_protocol::ErrorCode::InternalFailure,
+                        None,
+                        format!("échec lecture {}", op.as_str()),
+                        unleash_protocol::RetryClass::AfterRefresh,
+                    ),
+                },
+            );
+        }
+        errored.spaces.overview_meta.sub_view = OverviewSubView::DashboardAndOnboarding;
+        errored.spaces.workflows_view = WorkflowsSubView::Automations;
+        for space in Space::ALL {
+            errored.active_space = space;
+            render_once(&mut term, &mut errored).expect("rendu error sans panique");
+            let screen = buffer_text(&term);
+            assert!(
+                screen.contains("[BLOQUE]") || screen.contains("Erreur"),
+                "{space:?} {width}x{height} doit afficher l'état Error"
+            );
+        }
+
+        // 4. État Disconnected + ResyncRequired
         let mut broken = TuiState::new(TerminalCapabilities {
             no_color: true,
             ascii_only: true,
@@ -473,6 +539,20 @@ fn t_f015_009_all_10_spaces_render_80x24_and_120x40_across_states() {
             assert!(
                 screen.contains("DECONNECTE"),
                 "{space:?} doit afficher DECONNECTE"
+            );
+        }
+
+        let mut resync = connected_state(TerminalCapabilities::default());
+        for idx in 0..=unleash_tui::MAX_NOTIFICATION_QUEUE {
+            resync.push_notification(&format!("notif-{idx}"));
+        }
+        for space in Space::ALL {
+            resync.active_space = space;
+            render_once(&mut term, &mut resync).expect("rendu resync sans panique");
+            let screen = buffer_text(&term);
+            assert!(
+                screen.contains("RESYNC"),
+                "{space:?} {width}x{height} doit afficher RESYNC"
             );
         }
     }
@@ -572,9 +652,19 @@ fn t_f015_003_terminals_outcome_unknown_never_auto_retries_and_reconciles_explic
     );
     assert!(drain(&mut cmd_rx).is_empty());
 
-    // Aller dans Activity/Terminals ('8') et demander réconciliation explicite ('c')
+    // Aller dans Activity/Terminals ('8') et demander réconciliation explicite ('c' -> confirmation -> 'y')
     handle_terminal_event(&mut state, key(KeyCode::Char('8')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('c')), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "une mutation exige confirmation explicite avant émission"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
+    assert!(drain(&mut cmd_rx).is_empty(), "n doit annuler sans envoi");
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('c')), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
     let emitted = drain(&mut cmd_rx);
     assert_eq!(emitted.len(), 1, "exactement un ReconcileAction émis");
     let BackendCommand::SendCommand { envelope } = &emitted[0] else {
@@ -678,3 +768,708 @@ fn t_f015_012_settings_secret_import_never_stores_displays_or_emits_secret_bytes
     assert!(payload_str.contains("namespace"));
     assert!(payload_str.contains("purpose"));
 }
+
+/// `E1` + `M3` + `S1` + `S4` : vrais payloads `SettingsRecord`, `PolicySummary`, `ReadGuardHealth`
+/// (`null` et `unknown`), `ProviderProfilePage`, zéro fabrication `"healthy"`/`"openai"`/`"standard"`,
+/// et filtrage modificateurs + plafond masque `BeginSecretImport`.
+#[test]
+fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
+    let mut state = connected_state(TerminalCapabilities::default());
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).expect("TestBackend 120x40");
+
+    // Avant lecture ReadPolicySummary, aucune isolation "standard" optimiste ne doit apparaître.
+    handle_terminal_event(&mut state, key(KeyCode::Char('0')), transport);
+    render_once(&mut term, &mut state).expect("render settings initial");
+    let initial = buffer_text(&term);
+    assert!(
+        !initial.contains("healthy"),
+        "AI-Guard non lu ne doit jamais afficher healthy : {initial}"
+    );
+    assert!(
+        initial.contains("non lu"),
+        "isolation/guard non lus doivent afficher non lu : {initial}"
+    );
+
+    // Déclencher 'r' dans Settings -> vérifier les vraies requêtes IPC
+    handle_terminal_event(&mut state, key(KeyCode::Char('r')), transport);
+    let queries = drain(&mut cmd_rx);
+    let read_settings_q = queries
+        .iter()
+        .find_map(|c| match c {
+            BackendCommand::Query {
+                operation: OperationName::ReadSettings,
+                project_id,
+                payload,
+            } => Some((project_id, payload)),
+            _ => None,
+        })
+        .expect("ReadSettings doit être émis");
+    assert_eq!(
+        read_settings_q.1.get("scope_kind").and_then(Value::as_str),
+        Some("user")
+    );
+    assert_eq!(
+        read_settings_q.1.get("scope_id").and_then(Value::as_str),
+        Some("default")
+    );
+    assert!(read_settings_q.0.is_none());
+
+    let guard_q = queries
+        .iter()
+        .find_map(|c| match c {
+            BackendCommand::Query {
+                operation: OperationName::ReadGuardHealth,
+                project_id,
+                payload,
+            } => Some((project_id, payload)),
+            _ => None,
+        })
+        .expect("ReadGuardHealth doit être émis");
+    assert!(
+        guard_q.0.is_none(),
+        "ReadGuardHealth doit envoyer project_id: None (ipc.rs:1169)"
+    );
+    assert!(guard_q.1.is_empty());
+
+    assert!(
+        queries.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::ReadPolicySummary,
+                ..
+            }
+        )),
+        "ReadPolicySummary doit être interrogé dans Settings"
+    );
+
+    // 1. ReadGuardHealth = null -> "non configuré", JAMAIS "healthy"
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ReadGuardHealth,
+            result: Value::Null,
+            watermark: None,
+        },
+    );
+    render_once(&mut term, &mut state).expect("render guard null");
+    let screen_null = buffer_text(&term);
+    assert!(
+        screen_null.contains("non configuré"),
+        "ReadGuardHealth null doit afficher non configuré : {screen_null}"
+    );
+    assert!(
+        !screen_null.contains("healthy"),
+        "ReadGuardHealth null ne doit jamais afficher healthy"
+    );
+
+    // 2. ReadGuardHealth avec health_status="unknown"
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ReadGuardHealth,
+            result: json!({
+                "guard_mode": "broker_only",
+                "guard_mapping_profile": "none_accepted",
+                "health_status": "unknown",
+                "negotiated_version": null,
+                "capabilities": ["policy_check"],
+                "last_health_check_ms": null
+            }),
+            watermark: None,
+        },
+    );
+    render_once(&mut term, &mut state).expect("render guard unknown");
+    let screen_unk = buffer_text(&term);
+    assert!(screen_unk.contains("unknown"));
+    assert!(screen_unk.contains("broker_only"));
+    assert!(!screen_unk.contains("healthy"));
+
+    // 3. SettingsRecord réel (retention_policy = objet JSON) + PolicySummary (effective_isolation_mode = "strict")
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ReadSettings,
+            result: json!({
+                "scope_kind": "user",
+                "scope_id": "default",
+                "revision": 3,
+                "execution_pool": {
+                    "max_active_executions": 5,
+                    "control_reserve_mode": "always",
+                    "control_reserved_units": 1,
+                    "control_burst_limit": 2,
+                    "checkpoint_escalation_s": 30,
+                    "project_weight": 5
+                },
+                "retention_policy": {
+                    "policy_version": "unleash.retention.custom.v2",
+                    "command_receipts_min_days": 90,
+                    "events_min_days": 90,
+                    "model_payloads_days": 30,
+                    "tool_terminal_logs_days": 14
+                },
+                "pending_retention": null,
+                "analyzer_paths": [],
+                "model_selection_bindings": [],
+                "model_policy_versions": [],
+                "extra_typed": {},
+                "updated_at_ms": 1000,
+                "updated_by_actor": "local:user"
+            }),
+            watermark: None,
+        },
+    );
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ReadPolicySummary,
+            result: json!({
+                "global_policy": null,
+                "project_policy": null,
+                "effective_isolation_mode": "strict",
+                "guard_config": null,
+                "active_suspensions_count": 0,
+                "active_revocations_count": 0,
+                "provider_probe_mandates": []
+            }),
+            watermark: None,
+        },
+    );
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListProviderProfiles,
+            result: json!({
+                "profiles": [{
+                    "profile_id": "00000000-0000-4000-8000-000000000901",
+                    "profile_version": 2,
+                    "profile_version_ref": "prof:2",
+                    "provider_kind": "lmstudio",
+                    "model": "qwen3-32b",
+                    "qualification": "untested"
+                }],
+                "next_after_profile_id": null
+            }),
+            watermark: None,
+        },
+    );
+    render_once(&mut term, &mut state).expect("render settings real");
+    let real_screen = buffer_text(&term);
+    assert!(real_screen.contains("unleash.retention.custom.v2"));
+    assert!(real_screen.contains("strict"));
+    assert!(real_screen.contains("lmstudio"));
+    assert!(real_screen.contains("qwen3-32b"));
+    assert!(
+        !real_screen.contains("openai"),
+        "ne doit pas fabriquer openai sur un profil lmstudio : {real_screen}"
+    );
+    assert!(
+        !real_screen.contains("healthy"),
+        "aucun healthy fabriqué : {real_screen}"
+    );
+
+    // 4. SecretEntry en 80x24 : ouvre inspector_open, ignore Ctrl+X / Alt+X, plafonne le masque <= 64
+    state.inspector_open = false;
+    let mut term80 = Terminal::new(TestBackend::new(80, 24)).expect("TestBackend 80x24");
+    handle_terminal_event(&mut state, key(KeyCode::Char('s')), transport);
+    assert!(
+        state.inspector_open,
+        "'s' doit ouvrir l'inspecteur en 80x24"
+    );
+    handle_terminal_event(
+        &mut state,
+        Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+        transport,
+    );
+    handle_terminal_event(
+        &mut state,
+        Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT)),
+        transport,
+    );
+    assert_eq!(
+        state
+            .spaces
+            .settings
+            .secret_prompt
+            .as_ref()
+            .unwrap()
+            .masked_len,
+        0,
+        "Ctrl/Alt ne doivent pas compter comme caractères de secret"
+    );
+    for _ in 0..90 {
+        handle_terminal_event(&mut state, key(KeyCode::Char('a')), transport);
+    }
+    render_once(&mut term80, &mut state).expect("render 80x24 secret entry");
+    let s80 = buffer_text(&term80);
+    assert!(s80.contains("[SAISIE MASQUEE]"));
+    assert!(!s80.contains(&"*".repeat(65)), "masque plafonné à 64");
+    handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
+}
+
+/// `E3` + `B3` : `Workspaces` envoie `{ repo_id }` sur `ListWorktrees`, décode `WorktreeItem`,
+/// n'affiche JAMAIS `[propre]` sur `"dirty"` ou `"unknown"`, et exige confirmation sur `PrepareIntegration`/`RetireWorktree`.
+#[test]
+fn t_f015_workspaces_real_worktrees_never_propre_on_dirty_or_unknown() {
+    let mut state = connected_state(TerminalCapabilities::default());
+    state.spaces.overview.selected_project = Some(ProjectId::from_u128(PROJECT));
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).expect("TestBackend 120x40");
+
+    // Renseigner le dépôt du projet via GetProject
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetProject,
+            result: json!({
+                "project_id": ProjectId::from_u128(PROJECT),
+                "name": "Alpha",
+                "revision": 2,
+                "repositories": [{
+                    "repo_id": "repo-main",
+                    "local_path": "/tmp/alpha",
+                    "default_branch": "main"
+                }]
+            }),
+            watermark: None,
+        },
+    );
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('2')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('r')), transport);
+    let queries = drain(&mut cmd_rx);
+    let lw_payload = queries
+        .iter()
+        .find_map(|c| match c {
+            BackendCommand::Query {
+                operation: OperationName::ListWorktrees,
+                payload,
+                ..
+            } => Some(payload),
+            _ => None,
+        })
+        .expect("ListWorktrees doit être émis quand repo_id est connu");
+    assert_eq!(
+        lw_payload.get("repo_id").and_then(Value::as_str),
+        Some("repo-main"),
+        "ListWorktrees doit porter repo_id et jamais {{}}"
+    );
+
+    // Injecter la vraie forme ListWorktreesResult (WorktreeItem avec dirty="dirty" et "unknown")
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListWorktrees,
+            result: json!({
+                "project_id": ProjectId::from_u128(PROJECT),
+                "repo_id": "repo-main",
+                "object_format": "sha1",
+                "git_profile_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "observed_at": "2026-12-01T00:00:00Z",
+                "items": [
+                    {
+                        "path": "/tmp/alpha/wt-dirty",
+                        "head_oid": { "format": "sha1", "hex": "0123456789abcdef0123456789abcdef01234567" },
+                        "branch_ref": "refs/heads/feat-dirty",
+                        "dirty": "dirty",
+                        "operations": [],
+                        "operations_complete": true,
+                        "operation_branches": [],
+                        "operation_branches_complete": true,
+                        "ownership": "managed"
+                    },
+                    {
+                        "path": "/tmp/alpha/wt-unknown",
+                        "head_oid": { "format": "sha1", "hex": "fedcba9876543210fedcba9876543210fedcba98" },
+                        "branch_ref": "refs/heads/feat-unk",
+                        "dirty": "unknown",
+                        "operations": ["rebase"],
+                        "operations_complete": false,
+                        "operation_branches": [],
+                        "operation_branches_complete": false,
+                        "ownership": "external"
+                    }
+                ],
+                "coverage": { "status": "incomplete" },
+                "next_cursor": null
+            }),
+            watermark: None,
+        },
+    );
+    render_once(&mut term, &mut state).expect("render worktrees");
+    let screen = buffer_text(&term);
+    assert!(
+        !screen.contains("[propre]"),
+        "dirty=\"dirty\" et \"unknown\" ne doivent JAMAIS afficher [propre] : {screen}"
+    );
+    assert!(screen.contains("[dirty]"));
+    assert!(screen.contains("inconnu"));
+
+    // RetireWorktree ('x') exige confirmation explicite y/Enter, annulable par Esc/n
+    handle_terminal_event(&mut state, key(KeyCode::Char('x')), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+}
+
+/// `B1` + `B2` + `E2` + `E5` + `S1` : `InspectRecovery` (`items`), `ReadTerminalLog` (`text` ANSI),
+/// sortie de deadlock sur `OutcomeUnknown` depuis `TerminalsState.tracked_command` avec préservation
+/// de `expected_revision`, et visibilité `TimelineAndCheckpoints` + `PtyPanel` en `120x40`.
+#[test]
+fn t_f015_terminals_real_contracts_no_deadlock_and_ansi_sanitized() {
+    let mut state = connected_state(TerminalCapabilities::default());
+    state.spaces.overview.selected_project = Some(ProjectId::from_u128(PROJECT));
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).expect("TestBackend 120x40");
+
+    let terminal_uuid = uuid::Uuid::from_u128(0x1111_2222_3333_4444_8000_0000_0000_0001);
+    let run_uuid = uuid::Uuid::from_u128(0x1111_2222_3333_4444_8000_0000_0000_0002);
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetStateSnapshot,
+            result: json!({
+                "daemon": { "mode": "ready" },
+                "projects": [{
+                    "project_id": ProjectId::from_u128(PROJECT),
+                    "name": "Alpha",
+                    "state": "active",
+                    "revision": 2
+                }],
+                "missions": [],
+                "terminals": {
+                    "items": [{
+                        "terminal_id": terminal_uuid.to_string(),
+                        "process_run_uuid": run_uuid.to_string(),
+                        "project_id": ProjectId::from_u128(PROJECT),
+                        "control_revision": 7,
+                        "terminal_state": "ready",
+                        "process_state": "live",
+                        "lease_state": "none",
+                        "control_state": null
+                    }],
+                    "truncated": false
+                }
+            }),
+            watermark: None,
+        },
+    );
+    assert_eq!(state.spaces.terminals.processes.len(), 1);
+    assert_eq!(
+        state.spaces.terminals.processes[0].revision,
+        Revision::new(7)
+    );
+
+    // Basculer sur Activity ('8') et déclencher 'b' (AcquireTerminal) -> confirmer 'y'
+    handle_terminal_event(&mut state, key(KeyCode::Char('8')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('b')), transport);
+    assert!(drain(&mut cmd_rx).is_empty(), "confirmation requise pour AcquireTerminal");
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let cmds = drain(&mut cmd_rx);
+    assert_eq!(cmds.len(), 1);
+    let BackendCommand::SendCommand { envelope: acq_env } = &cmds[0] else {
+        panic!("AcquireTerminal attendu");
+    };
+    assert_eq!(acq_env.command_type, "AcquireTerminal");
+    assert_eq!(acq_env.expected_revision, Revision::new(7));
+    assert_eq!(
+        acq_env.payload.get("terminal_id").and_then(Value::as_str),
+        Some(terminal_uuid.to_string().as_str())
+    );
+    assert_eq!(
+        acq_env.payload.get("control_mode").and_then(Value::as_str),
+        Some("exclusive")
+    );
+
+    // Simuler CommandOutcomeUnknown sur cette commande suivie -> DOIT apparaître dans uncertain_actions
+    // en conservant expected_revision == 7, SANS deadlock pour ReconcileAction !
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::CommandOutcomeUnknown {
+            command_id: acq_env.command_id,
+            reason: String::from("EOF socket pendant AcquireTerminal"),
+        },
+    );
+    assert!(
+        !state.spaces.terminals.uncertain_actions.is_empty(),
+        "tracked_command OutcomeUnknown doit enregistrer une entrée dans uncertain_actions"
+    );
+    assert_eq!(
+        state.spaces.terminals.uncertain_actions[0].revision,
+        Revision::new(7),
+        "expected_revision d'origine doit être préservée"
+    );
+
+    // Une commande non-réconciliation ('b') reste bloquée (zéro auto-retry), mais ReconcileAction ('c' -> 'y') DOIT passer !
+    handle_terminal_event(&mut state, key(KeyCode::Char('b')), transport);
+    let _ = handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "aucun retry non-réconciliation autorisé sous OutcomeUnknown"
+    );
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('c')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let rec_cmds = drain(&mut cmd_rx);
+    assert_eq!(
+        rec_cmds.len(),
+        1,
+        "ReconcileAction ne doit PAS être deadlocké après CommandOutcomeUnknown sur tracked_command"
+    );
+    let BackendCommand::SendCommand { envelope: rec_env } = &rec_cmds[0] else {
+        panic!("ReconcileAction attendu");
+    };
+    assert_eq!(rec_env.command_type, "ReconcileAction");
+    assert_eq!(rec_env.expected_revision, Revision::new(7));
+
+    // ReadTerminalLog réel avec ANSI/OSC52/CSI/CR injectés dans `text`
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ReadTerminalLog,
+            result: json!({
+                "terminal_id": terminal_uuid.to_string(),
+                "process_run_uuid": run_uuid.to_string(),
+                "pid": 4321,
+                "text": "sortie ok\n\x1b]52;c;ZXZpbA==\x07\x1b[2J\rFAKE_PROMPT\n",
+                "durable_log_seq": 2,
+                "log": {}
+            }),
+            watermark: None,
+        },
+    );
+    render_once(&mut term, &mut state).expect("render terminals");
+    let rendered = buffer_text(&term);
+    assert!(!rendered.contains('\x1b'), "ANSI échappé interdit dans le rendu");
+    assert!(!rendered.contains('\x07'), "BEL interdit dans le rendu");
+    assert!(rendered.contains("sortie ok"));
+    assert!(rendered.contains("FAKE_PROMPT"));
+    assert!(
+        rendered.contains("Timeline") || rendered.contains("Checkpoints"),
+        "TimelineAndCheckpoints doit être accessible en 120x40 : {rendered}"
+    );
+
+    // InspectRecovery réel avec `items: Vec<RecoveryItem>`
+    let act_uuid = uuid::Uuid::from_u128(0x9999_0000_0000_4000_8000_0000_0000_0001);
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::InspectRecovery,
+            result: json!({
+                "daemon_mode": "degraded",
+                "storage_corrupt": false,
+                "blocked_runs": [],
+                "frozen_scopes": [],
+                "items": [{
+                    "action_id": act_uuid.to_string(),
+                    "state": "outcome_unknown",
+                    "classification": "unknown",
+                    "reconcile_strategy": "attest",
+                    "reason": "crash pendant dispatch",
+                    "revision": 4
+                }]
+            }),
+            watermark: None,
+        },
+    );
+    assert!(
+        state
+            .spaces
+            .terminals
+            .uncertain_actions
+            .iter()
+            .any(|a| a.action_id == act_uuid.to_string() && a.revision == Revision::new(4))
+    );
+}
+
+/// `E4` + `E6` + `B1` + `S2` + `S3` + `S5` + `M1` + `M2` :
+/// `PauseMission` sans `agent_id`, `Conversations` multiline + clear sur `Completed`,
+/// `Knowledge` status `unknown` + `RecordDiscoveryDecision`, `Palette` intelligente,
+/// `Tab` cycle les panneaux internes, `--ascii` sans `·`/`…`, et `linear_lines` dédupliquées.
+#[test]
+fn t_f015_agents_knowledge_conversations_palette_ascii_and_linear_remediation() {
+    let mut state = connected_state(TerminalCapabilities {
+        no_color: true,
+        ascii_only: true,
+        enable_mouse: false,
+        linear_reader_mode: false,
+    });
+    populate_ready_ten_spaces(&mut state);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).expect("TestBackend 120x40");
+
+    // 1. Agents : PauseMission ne contient PAS agent_id et exige confirmation
+    handle_terminal_event(&mut state, key(KeyCode::Char('3')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
+    assert!(drain(&mut cmd_rx).is_empty(), "confirmation requise dans Agents");
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let ag_cmds = drain(&mut cmd_rx);
+    assert_eq!(ag_cmds.len(), 1);
+    let BackendCommand::SendCommand { envelope: pause_env } = &ag_cmds[0] else {
+        panic!("PauseMission attendu");
+    };
+    assert_eq!(pause_env.command_type, "PauseMission");
+    assert!(
+        !pause_env.payload.contains_key("agent_id"),
+        "MissionTransitionPayload (deny_unknown_fields) refuse agent_id : {:?}",
+        pause_env.payload
+    );
+
+    // Tab cycle le panneau interne de Agents hors fixture
+    let before_pane = state.spaces.agents.pane;
+    handle_terminal_event(&mut state, key(KeyCode::Tab), transport);
+    assert_ne!(
+        state.spaces.agents.pane, before_pane,
+        "Tab doit cycler les panneaux internes en mode normal"
+    );
+
+    // 2. Conversations : brouillon multiligne assaini au rendu, vidé uniquement sur Completed de SendHumanMessage
+    handle_terminal_event(&mut state, key(KeyCode::Char('4')), transport);
+    state.spaces.conversations.draft_message =
+        String::from("ligne 1\nligne 2 \x1b[31mROUGE\x1b[0m");
+    render_once(&mut term, &mut state).expect("render conversations draft");
+    let conv_buf = buffer_text(&term);
+    assert!(!conv_buf.contains('\x1b'));
+    assert!(conv_buf.contains("ligne 1"));
+    assert!(conv_buf.contains("ligne 2 ROUGE"));
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('s')), transport);
+    assert!(drain(&mut cmd_rx).is_empty(), "SendHumanMessage exige confirmation");
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let msg_cmds = drain(&mut cmd_rx);
+    assert_eq!(msg_cmds.len(), 1);
+    let BackendCommand::SendCommand { envelope: msg_env } = &msg_cmds[0] else {
+        panic!("SendHumanMessage attendu");
+    };
+    assert_eq!(msg_env.command_type, "SendHumanMessage");
+
+    // Reçu Accepted ne vide pas le brouillon ; seul Completed vide le brouillon
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x8001),
+                command_id: msg_env.command_id,
+                accepted_at: "2026-12-01T00:00:00Z".parse().unwrap(),
+                aggregate_id: msg_env.aggregate_id,
+                new_revision: Revision::new(3),
+                operation_id: None,
+                state: ReceiptState::Accepted,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(101)),
+                result_ref: None,
+            },
+        },
+    );
+    assert!(!state.spaces.conversations.draft_message.is_empty());
+
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x8002),
+                command_id: msg_env.command_id,
+                accepted_at: "2026-12-01T00:00:01Z".parse().unwrap(),
+                aggregate_id: msg_env.aggregate_id,
+                new_revision: Revision::new(4),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(102)),
+                result_ref: None,
+            },
+        },
+    );
+    assert!(
+        state.spaces.conversations.draft_message.is_empty(),
+        "draft_message doit être vidé après Completed de SendHumanMessage"
+    );
+
+    // 3. Knowledge : index.status absent -> "unknown" (JAMAIS "ready")
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::SearchKnowledge,
+            result: json!({
+                "index": { "count": 0 },
+                "items": []
+            }),
+            watermark: None,
+        },
+    );
+    assert_eq!(state.spaces.knowledge.index_status.status, "unknown");
+
+    // 4. --ascii : zéro '·' ni '…' dans le rendu normal
+    for space in Space::ALL {
+        state.active_space = space;
+        render_once(&mut term, &mut state).expect("render ascii");
+        let txt = buffer_text(&term);
+        assert!(
+            !txt.contains('·') && !txt.contains('…'),
+            "--ascii ne doit pas contenir '·' ou '…' sur {space:?} :\n{txt}"
+        );
+    }
+
+    // 5. Mode linéaire : pas de doublon "Espace:" et contenu enrichi (logs, diff, Q-20)
+    state.capabilities.linear_reader_mode = true;
+    let mut term_lin = Terminal::new(TestBackend::new(120, 60)).expect("TestBackend lin");
+    for (space, expected_fragment) in [
+        (Space::Overview, "template.reconcile-csv"),
+        (Space::Workspaces, "+ fn parity()"),
+        (Space::Activity, "[stdout] démon prêt"),
+    ] {
+        state.active_space = space;
+        render_once(&mut term_lin, &mut state).expect("render linear");
+        let txt = buffer_text(&term_lin);
+        let espace_headers = txt
+            .lines()
+            .filter(|l| l.trim_start().starts_with("Espace"))
+            .count();
+        assert_eq!(
+            espace_headers, 1,
+            "{space:?} ne doit pas dupliquer la ligne Espace: dans :\n{txt}"
+        );
+        assert!(
+            txt.contains(expected_fragment),
+            "{space:?} en mode linéaire doit inclure `{expected_fragment}`"
+        );
+    }
+
+    // 6. Palette globale : InspectRecovery envoie project_id: None ; ListWorktrees sans repo_id n'envoie pas {}
+    handle_terminal_event(&mut state, ctrl('p'), transport);
+    for c in "InspectRecovery".chars() {
+        handle_terminal_event(&mut state, key(KeyCode::Char(c)), transport);
+    }
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    let pal_cmds = drain(&mut cmd_rx);
+    assert!(pal_cmds.iter().any(|c| matches!(
+        c,
+        BackendCommand::Query {
+            operation: OperationName::InspectRecovery,
+            project_id: None,
+            payload,
+        } if payload.is_empty()
+    )));
+
+    handle_terminal_event(&mut state, ctrl('p'), transport);
+    for c in "ListWorktrees".chars() {
+        handle_terminal_event(&mut state, key(KeyCode::Char(c)), transport);
+    }
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    let lw_pal = drain(&mut cmd_rx);
+    assert!(
+        !lw_pal.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::ListWorktrees,
+                payload,
+                ..
+            } if payload.is_empty()
+        )),
+        "palette ne doit jamais envoyer ListWorktrees avec payload {{}}"
+    );
+}
+
