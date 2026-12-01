@@ -69,7 +69,7 @@ use unleash_protocol::{
     ValidateWorkflowDraftPayload, from_json_str_strict,
 };
 use unleash_testkit::local_test_dir;
-use unleash_tui::spaces::overview_panel::OverviewSubView;
+use unleash_tui::spaces::overview_panel::{GuidedSetupDraftState, OverviewSubView};
 use unleash_tui::spaces::parity::PARITY_GROUPS;
 use unleash_tui::{
     BackendCommand, BackendUpdate, InputMode, Space, TerminalCapabilities, TuiState,
@@ -625,6 +625,13 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
     state.capabilities.no_color = true;
     state.capabilities.ascii_only = true;
     render_once(&mut term80, &mut state).unwrap();
+    let s80 = buffer_text(&term80);
+    assert!(
+        s80.contains("Brouillon, Validation & Apercu Q-20")
+            && (s80.contains("Validation : valid") || s80.contains("validation"))
+            && (s80.contains("Creer mission finale") || s80.contains("replay")),
+        "Q-20 brouillon, validation et aperçu doivent rester visibles en 80x24 :\n{s80}"
+    );
     state.capabilities.linear_reader_mode = true;
     render_once(&mut term120, &mut state).unwrap();
     assert!(buffer_text(&term120).contains("Créer mission finale"));
@@ -732,7 +739,49 @@ fn fun002_guided_setup_daemon_refusal_recovery_and_overview_capacity() {
         ),
         transport,
     );
-    let _ = drain(&mut cmd_rx);
+    let after_val = drain(&mut cmd_rx);
+    assert!(after_val.iter().any(|c| matches!(
+        c,
+        BackendCommand::Query {
+            operation: OperationName::GetGuidedSetupValidation,
+            ..
+        }
+    )));
+    // Tant que GetGuidedSetupValidation n'a pas retourné "valid", ApplyGuidedSetup reste bloqué.
+    assert_eq!(
+        state
+            .spaces
+            .overview_meta
+            .guided_draft
+            .as_ref()
+            .and_then(|d| d.validation_status.as_deref()),
+        None
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('a')), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetGuidedSetupValidation,
+            result: json!({
+                "validation_id": val_id.to_string(),
+                "draft_id": draft_id.to_string(),
+                "draft_revision": 1,
+                "content_hash": ZERO_DIGEST,
+                "template_version_id": "template.reconcile-csv@1",
+                "catalogue_digest": ZERO_DIGEST,
+                "status": "valid",
+                "diagnostics": [],
+                "missing_prerequisites": [],
+                "preview_digest": ZERO_DIGEST,
+                "command_receipt_id": ReceiptId::from_u128(0x9007),
+                "validated_at_ms": 10
+            }),
+            watermark: Some(cursor(8)),
+        },
+        transport,
+    );
 
     handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
     let _ = drain(&mut cmd_rx);
@@ -757,7 +806,7 @@ fn fun002_guided_setup_daemon_refusal_recovery_and_overview_capacity() {
                 "input_refs": [],
                 "unknown_or_stale_items": []
             }),
-            watermark: Some(cursor(8)),
+            watermark: Some(cursor(9)),
         },
         transport,
     );
@@ -811,7 +860,13 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
     let val = Value::Object(env.payload.clone());
     match op {
         OperationName::AcceptStep => {
-            serde_json::from_value::<AcceptStepPayload>(val).unwrap();
+            let parsed: AcceptStepPayload = serde_json::from_value(val).unwrap();
+            let sid = parsed.step_id.expect("AcceptStep requiert step_id");
+            assert_eq!(
+                sid.as_uuid(),
+                env.aggregate_id,
+                "AcceptStep aggregate_id doit égaler step_id"
+            );
         }
         OperationName::ApplyGuidedSetup => {
             serde_json::from_value::<ApplyGuidedSetupPayload>(val).unwrap();
@@ -861,7 +916,9 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
             serde_json::from_value::<CreateGuidedSetupDraftPayload>(val).unwrap();
         }
         OperationName::CreateReportSnapshot => {
-            serde_json::from_value::<CreateReportSnapshotPayload>(val).unwrap();
+            let parsed: CreateReportSnapshotPayload = serde_json::from_value(val).unwrap();
+            assert_eq!(parsed.subject_kind, parsed.scope);
+            assert!(parsed.subject_id.is_some());
         }
         OperationName::CreateRoleDraft => {
             serde_json::from_value::<CreateRoleDraftPayload>(val).unwrap();
@@ -897,19 +954,30 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
             serde_json::from_value::<DraftWorkflowFromIntentPayload>(val).unwrap();
         }
         OperationName::EvaluateAutomationDraft => {
-            serde_json::from_value::<EvaluateAutomationDraftPayload>(val).unwrap();
+            let parsed: EvaluateAutomationDraftPayload = serde_json::from_value(val).unwrap();
+            let did = parsed
+                .draft_id
+                .as_deref()
+                .expect("EvaluateAutomationDraft requiert draft_id");
+            assert_eq!(did, env.aggregate_id.to_string());
+            assert!(parsed.draft_revision.is_some());
+            assert!(parsed.automation_mode.is_some());
         }
         OperationName::ExportBundle => {
             serde_json::from_value::<ExportBundlePayload>(val).unwrap();
         }
         OperationName::ExportReport => {
-            serde_json::from_value::<ExportReportPayload>(val).unwrap();
+            let parsed: ExportReportPayload = serde_json::from_value(val).unwrap();
+            let rid = parsed.report_id.expect("report_id requis");
+            assert_eq!(rid.parse::<Uuid>().unwrap(), env.aggregate_id);
         }
         OperationName::ImportAutomationData => {
             serde_json::from_value::<ImportAutomationDataPayload>(val).unwrap();
         }
         OperationName::LearnAutomation => {
             serde_json::from_value::<LearnAutomationPayload>(val).unwrap();
+            assert_eq!(env.expected_revision, Revision::INITIAL);
+            assert!(!env.aggregate_id.is_nil());
         }
         OperationName::NormalizeWorkflowDraft => {
             serde_json::from_value::<NormalizeWorkflowDraftPayload>(val).unwrap();
@@ -946,7 +1014,12 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
             p.validate().unwrap();
         }
         OperationName::RecordDeclassificationDecision => {
-            serde_json::from_value::<RecordDeclassificationDecisionPayload>(val).unwrap();
+            let parsed: RecordDeclassificationDecisionPayload =
+                serde_json::from_value(val).unwrap();
+            assert!(
+                parsed.valid_until_ms.is_some_and(|ms| ms > 1_700_000_000_000),
+                "RecordDeclassificationDecision exige valid_until_ms futur"
+            );
         }
         OperationName::RecordDiscoveryDecision => {
             serde_json::from_value::<RecordDiscoveryDecisionPayload>(val).unwrap();
@@ -970,13 +1043,25 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
             serde_json::from_value::<RequestAgentReassignmentPayload>(val).unwrap();
         }
         OperationName::RequestContextCompaction => {
-            serde_json::from_value::<RequestContextCompactionPayload>(val).unwrap();
+            let parsed: RequestContextCompactionPayload = serde_json::from_value(val).unwrap();
+            let sid = parsed
+                .session_id
+                .expect("RequestContextCompaction requiert session_id");
+            assert_eq!(sid.as_uuid(), env.aggregate_id);
         }
         OperationName::RequestCorrection => {
-            serde_json::from_value::<RequestCorrectionPayload>(val).unwrap();
+            let parsed: RequestCorrectionPayload = serde_json::from_value(val).unwrap();
+            let sid = parsed
+                .step_id
+                .expect("RequestCorrection requiert step_id");
+            assert_eq!(sid.as_uuid(), env.aggregate_id);
         }
         OperationName::RequestDependency => {
-            serde_json::from_value::<RequestDependencyPayload>(val).unwrap();
+            let parsed: RequestDependencyPayload = serde_json::from_value(val).unwrap();
+            assert!(
+                parsed.reason.is_none(),
+                "RequestDependency rejette reason côté daemon"
+            );
         }
         OperationName::RequestInterruption => {
             serde_json::from_value::<RequestInterruptionPayload>(val).unwrap();
@@ -991,7 +1076,11 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
             serde_json::from_value::<ResolveActionOutcomePayload>(val).unwrap();
         }
         OperationName::RestoreBackup => {
-            serde_json::from_value::<RestoreBackupPayload>(val).unwrap();
+            let parsed: RestoreBackupPayload = serde_json::from_value(val).unwrap();
+            assert_eq!(env.expected_revision, Revision::INITIAL);
+            if let Some(bid) = parsed.backup_id {
+                assert_eq!(bid.as_uuid(), env.aggregate_id);
+            }
         }
         OperationName::ResumeRecoveredInvocation => {
             serde_json::from_value::<ResumeRecoveredInvocationPayload>(val).unwrap();
@@ -1003,13 +1092,26 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
             serde_json::from_value::<ResumeSubjectPayload>(val).unwrap();
         }
         OperationName::RetireWorktree => {
-            serde_json::from_value::<RetireWorktreePayload>(val).unwrap();
+            let parsed: RetireWorktreePayload = serde_json::from_value(val).unwrap();
+            let wid = parsed
+                .worktree_id
+                .parse::<Uuid>()
+                .expect("worktree_id doit être un UUID valide");
+            assert_eq!(wid, env.aggregate_id);
         }
         OperationName::ReviseGoal => {
-            serde_json::from_value::<ReviseGoalPayload>(val).unwrap();
+            let parsed: ReviseGoalPayload = serde_json::from_value(val).unwrap();
+            assert!(
+                parsed.title.is_none(),
+                "ReviseGoal rejette title côté daemon"
+            );
         }
         OperationName::ReviseMission => {
-            serde_json::from_value::<ReviseMissionPayload>(val).unwrap();
+            let parsed: ReviseMissionPayload = serde_json::from_value(val).unwrap();
+            assert!(
+                parsed.title.is_none() && parsed.mandate.is_none(),
+                "ReviseMission rejette title et mandate côté daemon"
+            );
         }
         OperationName::RevokeAutomationVersion => {
             serde_json::from_value::<RevokeAutomationVersionPayload>(val).unwrap();
@@ -1073,7 +1175,11 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
             serde_json::from_value::<ValidateAutomationDraftPayload>(val).unwrap();
         }
         OperationName::ValidateBackup => {
-            serde_json::from_value::<ValidateBackupPayload>(val).unwrap();
+            let parsed: ValidateBackupPayload = serde_json::from_value(val).unwrap();
+            assert_eq!(env.expected_revision, Revision::INITIAL);
+            if let Some(bid) = parsed.backup_id {
+                assert_eq!(bid.as_uuid(), env.aggregate_id);
+            }
         }
         OperationName::ValidateGuidedSetup => {
             serde_json::from_value::<ValidateGuidedSetupPayload>(val).unwrap();
@@ -1220,6 +1326,16 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
                 "AcquireTerminal requiert mode registered ou new_allocation : {:?}",
                 env.payload
             );
+            if env.payload.contains_key("program") {
+                assert_eq!(
+                    env.payload.get("mission_id").and_then(Value::as_str),
+                    Some(Uuid::from_u128(MISSION).to_string().as_str())
+                );
+                assert_eq!(
+                    env.payload.get("scope_revision").and_then(Value::as_u64),
+                    Some(3)
+                );
+            }
         }
         OperationName::SendTerminalInput => {
             assert!(env.project_id.is_some());
@@ -1289,6 +1405,21 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
 
     for (idx, op) in client_cmds.iter().enumerate() {
         let mut state = connected_populated_state();
+        if *op == OperationName::ApplyGuidedSetup {
+            let tpl = state.spaces.overview_meta.templates[0].clone();
+            let mut draft = GuidedSetupDraftState::from_template(
+                &tpl,
+                state.spaces.overview.selected_project,
+            );
+            draft.draft_id = Some(Uuid::from_u128(0xABCD_0001));
+            draft.expected_revision = Revision::new(2);
+            draft.content_hash = Some(String::from(ALT_DIGEST));
+            draft.draft_state = String::from("draft");
+            draft.validation_id = Some(Uuid::from_u128(0xABCD_0002).to_string());
+            draft.validation_status = Some(String::from("valid"));
+            draft.preview_digest = Some(String::from(ALT_DIGEST));
+            state.spaces.overview_meta.guided_draft = Some(draft);
+        }
         let _ = drain(&mut cmd_rx);
 
         // 1. Ouvrir palette (`Ctrl+P`), filtrer par le nom exact de commande, appuyer sur Entrée
@@ -1419,6 +1550,14 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
             handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
         }
         let env2 = next_sent_command(&mut cmd_rx);
+        assert!(
+            state
+                .command_drawer
+                .as_ref()
+                .is_some_and(|d| d.last_ipc_error.is_none()),
+            "{} : last_ipc_error doit être effacé après re-soumission",
+            op.as_str()
+        );
         assert_ne!(
             env2.command_id, env.command_id,
             "nouveau command_id après édition/rejeu"
@@ -1495,6 +1634,7 @@ struct LiveOnboardingDaemonState {
     previews: BTreeMap<String, (u64, String)>,            // draft_id -> (rev, digest)
     commands_seen: Vec<CommandEnvelope>,
     queries_seen: Vec<String>,
+    responses_sent: BTreeMap<String, usize>,
     notify: Arc<tokio::sync::Notify>,
     seq: u64,
 }
@@ -1509,6 +1649,7 @@ impl LiveOnboardingDaemonState {
             previews: BTreeMap::new(),
             commands_seen: Vec::new(),
             queries_seen: Vec::new(),
+            responses_sent: BTreeMap::new(),
             notify: Arc::new(tokio::sync::Notify::new()),
             seq: 1,
         }
@@ -1712,7 +1853,11 @@ async fn run_live_onboarding_conn(
                 result: resp_val,
             };
             write_frame(&mut stream, serde_json::to_vec(&qresp).unwrap()).await;
-            shared.lock().unwrap().notify.notify_waiters();
+            {
+                let mut st = shared.lock().unwrap();
+                *st.responses_sent.entry(q.query_type).or_insert(0) += 1;
+                st.notify.notify_waiters();
+            }
             continue;
         }
 
@@ -2036,17 +2181,26 @@ async fn fun004_empty_profile_onboarding_socket_roundtrip_via_unleash_client() {
         let _ = ev_tx.send(Ok(key(KeyCode::Char('y'))));
         wait_until(Box::new(|s| {
             !s.validations.is_empty()
-                && s.queries_seen
-                    .iter()
-                    .any(|q| q == "GetGuidedSetupValidation")
+                && s.responses_sent
+                    .get("GetGuidedSetupValidation")
+                    .copied()
+                    .unwrap_or(0)
+                    >= 1
         }))
         .await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
 
         let _ = ev_tx.send(Ok(key(KeyCode::Char('p'))));
         wait_until(Box::new(|s| {
-            !s.previews.is_empty() && s.queries_seen.iter().any(|q| q == "GetSetupPreview")
+            !s.previews.is_empty()
+                && s.responses_sent
+                    .get("GetSetupPreview")
+                    .copied()
+                    .unwrap_or(0)
+                    >= 1
         }))
         .await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
 
         let _ = ev_tx.send(Ok(key(KeyCode::Char('a'))));
         let _ = ev_tx.send(Ok(key(KeyCode::Char('y'))));
@@ -2097,4 +2251,825 @@ async fn fun004_empty_profile_onboarding_socket_roundtrip_via_unleash_client() {
     assert_eq!(state.spaces.overview.projects.len(), 1);
     assert_eq!(state.spaces.overview.projects[0].name, "Projet V1 Socket");
     assert_eq!(state.spaces.overview_meta.goals.len(), 1);
+}
+
+#[test]
+fn fun002_fail_closed_when_create_fails_or_validation_non_valid_or_refused_or_blocked() {
+    let mut state = connected_empty_state();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(32);
+    let transport = Some(&cmd_tx);
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('g')), transport);
+
+    // 1. Avant reçu Completed de CreateGuidedSetupDraft, draft_id reste None et état "uncreated"
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let c_env = next_sent_command(&mut cmd_rx);
+    let pending_draft_id = c_env.aggregate_id;
+    let draft_before = state
+        .spaces
+        .overview_meta
+        .guided_draft
+        .as_ref()
+        .expect("brouillon local initialisé");
+    assert!(
+        draft_before.draft_id.is_none(),
+        "draft_id ne doit pas être posé avant Receipt::Completed"
+    );
+    assert_eq!(draft_before.draft_state, "uncreated");
+
+    for k in ['w', 't', 'p', 'a'] {
+        handle_terminal_event(&mut state, key(KeyCode::Char(k)), transport);
+        assert!(
+            drain(&mut cmd_rx).is_empty(),
+            "action '{k}' doit être bloquée avant création confirmée"
+        );
+    }
+
+    // Refus daemon sur CreateGuidedSetupDraft -> draft_id reste None et brouillon inutilisable
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::CommandRefused {
+            command_id: c_env.command_id,
+            error: IpcError::new(
+                ErrorCode::InvalidArgument,
+                Some(ReasonCode::ContractRejected),
+                String::from("création refusée"),
+                RetryClass::Never,
+            )
+            .with_command_id(c_env.command_id),
+        },
+        transport,
+    );
+    let after_refusal = state.spaces.overview_meta.guided_draft.as_ref().unwrap();
+    assert!(after_refusal.draft_id.is_none());
+    assert_eq!(after_refusal.draft_state, "uncreated");
+
+    // 2. Re-tenter création -> Completed débloque draft_id
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let c2_env = next_sent_command(&mut cmd_rx);
+    let draft_id = c2_env.aggregate_id;
+    assert_ne!(draft_id, pending_draft_id);
+    apply_backend_update_with_transport(
+        &mut state,
+        completed_receipt(c2_env.command_id, draft_id, 1, 20, None),
+        transport,
+    );
+    let _ = drain(&mut cmd_rx);
+    assert_eq!(
+        state
+            .spaces
+            .overview_meta
+            .guided_draft
+            .as_ref()
+            .and_then(|d| d.draft_id),
+        Some(draft_id)
+    );
+
+    // 3. ValidateGuidedSetup Completed NE met PAS validation_status="valid" sans GetGuidedSetupValidation
+    handle_terminal_event(&mut state, key(KeyCode::Char('t')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let v_env = next_sent_command(&mut cmd_rx);
+    let val_id = Uuid::from_u128(0xABCD_0010);
+    apply_backend_update_with_transport(
+        &mut state,
+        completed_receipt(
+            v_env.command_id,
+            draft_id,
+            1,
+            21,
+            Some(format!("guided-validation:{val_id}")),
+        ),
+        transport,
+    );
+    let _ = drain(&mut cmd_rx);
+    assert!(
+        state
+            .spaces
+            .overview_meta
+            .guided_draft
+            .as_ref()
+            .unwrap()
+            .ready_for_apply()
+            .is_none(),
+        "ValidateGuidedSetup Completed seul ne doit jamais débloquer ready_for_apply()"
+    );
+
+    // Injecter verdict `invalid` puis `needs_prerequisites` -> doit rester bloqué
+    for bad_status in ["invalid", "needs_prerequisites"] {
+        apply_backend_update_with_transport(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::GetGuidedSetupValidation,
+                result: json!({
+                    "validation_id": val_id.to_string(),
+                    "draft_id": draft_id.to_string(),
+                    "draft_revision": 1,
+                    "content_hash": ZERO_DIGEST,
+                    "template_version_id": "template.reconcile-csv@1",
+                    "catalogue_digest": ZERO_DIGEST,
+                    "status": bad_status,
+                    "diagnostics": [{"code": "ERR", "message": bad_status}],
+                    "missing_prerequisites": ["Fournisseur actif"],
+                    "preview_digest": null,
+                    "command_receipt_id": ReceiptId::from_u128(0x9021),
+                    "validated_at_ms": 20
+                }),
+                watermark: Some(cursor(22)),
+            },
+            transport,
+        );
+        assert!(
+            state
+                .spaces
+                .overview_meta
+                .guided_draft
+                .as_ref()
+                .unwrap()
+                .ready_for_apply()
+                .is_none(),
+            "verdict {bad_status} ne doit jamais autoriser Apply"
+        );
+        handle_terminal_event(&mut state, key(KeyCode::Char('a')), transport);
+        assert!(drain(&mut cmd_rx).is_empty());
+        assert!(
+            state
+                .status_line
+                .contains("Valider puis prévisualiser avant d'appliquer")
+        );
+    }
+
+    // 4. QueryRefused(GetGuidedSetupValidation) doit nettoyer validation_id et validation_status
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryRefused {
+            operation: OperationName::GetGuidedSetupValidation,
+            error: IpcError::new(
+                ErrorCode::NotFoundOrHidden,
+                None,
+                String::from("validation introuvable"),
+                RetryClass::Never,
+            ),
+        },
+        transport,
+    );
+    let draft_after_qref = state.spaces.overview_meta.guided_draft.as_ref().unwrap();
+    assert!(draft_after_qref.validation_id.is_none());
+    assert!(draft_after_qref.validation_status.is_none());
+
+    // 5. ReceiptState::Blocked sur ApplyGuidedSetup et Rejected sur ValidateGuidedSetup -> invalidate
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetGuidedSetupValidation,
+            result: json!({
+                "validation_id": val_id.to_string(),
+                "draft_id": draft_id.to_string(),
+                "draft_revision": 1,
+                "content_hash": ZERO_DIGEST,
+                "template_version_id": "template.reconcile-csv@1",
+                "catalogue_digest": ZERO_DIGEST,
+                "status": "valid",
+                "diagnostics": [],
+                "missing_prerequisites": [],
+                "preview_digest": ZERO_DIGEST,
+                "command_receipt_id": ReceiptId::from_u128(0x9021),
+                "validated_at_ms": 21
+            }),
+            watermark: Some(cursor(23)),
+        },
+        transport,
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
+    let _ = drain(&mut cmd_rx);
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetSetupPreview,
+            result: json!({
+                "draft_id": draft_id.to_string(),
+                "template_id": "template.reconcile-csv",
+                "preview_digest": ZERO_DIGEST,
+                "source_mode": "replay",
+                "steps": ["Step 1"],
+                "owner_ref": "user:local",
+                "agents_required": false,
+                "selected_sources": [],
+                "locality": null,
+                "estimated_budget_micros": null,
+                "potential_effects": [],
+                "covered_permissions": [],
+                "missing_permissions": [],
+                "input_refs": [],
+                "unknown_or_stale_items": []
+            }),
+            watermark: Some(cursor(24)),
+        },
+        transport,
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('a')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let apply_env = next_sent_command(&mut cmd_rx);
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x9025),
+                command_id: apply_env.command_id,
+                accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
+                aggregate_id: draft_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Blocked,
+                event_cursor: cursor(25),
+                result_ref: None,
+            },
+        },
+        transport,
+    );
+    let after_blocked = state.spaces.overview_meta.guided_draft.as_ref().unwrap();
+    assert!(after_blocked.validation_id.is_none());
+    assert!(after_blocked.validation_status.is_none());
+    assert!(after_blocked.preview_digest.is_none());
+    assert!(after_blocked.ready_for_apply().is_none());
+
+    // ValidateGuidedSetup -> ReceiptState::Rejected invalide également
+    handle_terminal_event(&mut state, key(KeyCode::Char('t')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let v2_env = next_sent_command(&mut cmd_rx);
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x9026),
+                command_id: v2_env.command_id,
+                accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
+                aggregate_id: draft_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Rejected,
+                event_cursor: cursor(26),
+                result_ref: None,
+            },
+        },
+        transport,
+    );
+    let after_rej = state.spaces.overview_meta.guided_draft.as_ref().unwrap();
+    assert!(after_rej.validation_status.is_none());
+    assert!(after_rej.last_error.is_some());
+}
+
+#[test]
+fn fun002_palette_apply_guided_setup_enforces_preconditions_and_never_uses_fake_defaults() {
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+
+    // Cas 1 : aucun brouillon guidé -> ni FALLBACK_UUID_C ni DEFAULT_SHA256, et soumission bloquée
+    let mut state = connected_populated_state();
+    handle_terminal_event(&mut state, ctrl('p'), transport);
+    type_str(&mut state, "ApplyGuidedSetup", transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    let drawer = state.command_drawer.as_ref().expect("tiroir ouvert");
+    for f in &drawer.fields {
+        assert_ne!(f.value, "00000000-0000-4000-8000-000000000003");
+        assert_ne!(f.value, ZERO_DIGEST);
+    }
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "ApplyGuidedSetup palette sans validation/preview ne doit rien envoyer"
+    );
+    assert!(
+        state
+            .status_line
+            .contains("Valider puis prévisualiser avant d'appliquer"),
+        "message de blocage attendu : {}",
+        state.status_line
+    );
+
+    // Cas 2 : brouillon dirty / invalid / needs_prerequisites -> également bloqué
+    let tpl = state.spaces.overview_meta.templates[0].clone();
+    let did = Uuid::from_u128(0xABCD_1111);
+    let vid = Uuid::from_u128(0xABCD_2222).to_string();
+    let mut draft = GuidedSetupDraftState::from_template(&tpl, state.spaces.overview.selected_project);
+    draft.draft_id = Some(did);
+    draft.expected_revision = Revision::new(2);
+    draft.validation_id = Some(vid.clone());
+    draft.validation_status = Some(String::from("invalid"));
+    draft.preview_digest = Some(String::from(ALT_DIGEST));
+    state.spaces.overview_meta.guided_draft = Some(draft);
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+
+    if let Some(d) = state.spaces.overview_meta.guided_draft.as_mut() {
+        d.validation_status = Some(String::from("needs_prerequisites"));
+    }
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+
+    if let Some(d) = state.spaces.overview_meta.guided_draft.as_mut() {
+        d.validation_status = Some(String::from("valid"));
+        d.dirty = true;
+    }
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+
+    // Cas 3 : brouillon valide, propre et prévisualisé -> soumission autorisée avec vraies métadonnées
+    if let Some(d) = state.spaces.overview_meta.guided_draft.as_mut() {
+        d.dirty = false;
+        d.content_hash = Some(String::from(ALT_DIGEST));
+    }
+    handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
+    handle_terminal_event(&mut state, ctrl('p'), transport);
+    type_str(&mut state, "ApplyGuidedSetup", transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+
+    let env = next_sent_command(&mut cmd_rx);
+    assert_eq!(env.command_type, "ApplyGuidedSetup");
+    assert_eq!(env.aggregate_id, did);
+    assert_eq!(env.expected_revision, Revision::new(2));
+    let parsed: ApplyGuidedSetupPayload =
+        serde_json::from_value(Value::Object(env.payload)).unwrap();
+    assert_eq!(parsed.draft_revision, Some(2));
+    assert_eq!(
+        parsed.content_hash.map(|h| h.as_prefixed_str()).as_deref(),
+        Some(ALT_DIGEST)
+    );
+    assert_eq!(parsed.validation_id.as_deref(), Some(vid.as_str()));
+    assert_eq!(
+        parsed.preview_digest.map(|d| d.as_prefixed_str()).as_deref(),
+        Some(ALT_DIGEST)
+    );
+}
+
+#[test]
+fn fun004_drawer_clears_error_on_resubmit_outcome_unknown_clamps_and_linear_status() {
+    let mut state = connected_populated_state();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+
+    // Commande avec confirmation (CancelRun) pour vérifier effacement last_ipc_error après 'y' ET OutcomeUnknown
+    handle_terminal_event(&mut state, ctrl('p'), transport);
+    type_str(&mut state, "CancelRun", transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let env1 = next_sent_command(&mut cmd_rx);
+
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::CommandRefused {
+            command_id: env1.command_id,
+            error: IpcError::new(
+                ErrorCode::InvalidArgument,
+                None,
+                String::from("refus initial"),
+                RetryClass::Never,
+            )
+            .with_command_id(env1.command_id),
+        },
+        transport,
+    );
+    assert!(
+        state
+            .command_drawer
+            .as_ref()
+            .unwrap()
+            .last_ipc_error
+            .is_some()
+    );
+
+    // Re-soumettre avec confirmation 'y' -> last_ipc_error effacé -> [ATTENTE] affiché
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let env2 = next_sent_command(&mut cmd_rx);
+    assert!(
+        state
+            .command_drawer
+            .as_ref()
+            .unwrap()
+            .last_ipc_error
+            .is_none()
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    render_once(&mut term, &mut state).unwrap();
+    let waiting_screen = buffer_text(&term);
+    assert!(waiting_screen.contains("[ATTENTE]"));
+    assert!(!waiting_screen.contains("refus initial"));
+
+    // Simuler nouvel échec puis rejeu menant à OutcomeUnknown -> last_ipc_error effacé, [ISSUE INCONNUE] affiché
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::CommandRefused {
+            command_id: env2.command_id,
+            error: IpcError::new(
+                ErrorCode::InvalidArgument,
+                None,
+                String::from("second refus"),
+                RetryClass::Never,
+            )
+            .with_command_id(env2.command_id),
+        },
+        transport,
+    );
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let env3 = next_sent_command(&mut cmd_rx);
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::CommandOutcomeUnknown {
+            command_id: env3.command_id,
+            reason: String::from("perte transport avant reçu"),
+        },
+        transport,
+    );
+    let drawer = state.command_drawer.as_ref().unwrap();
+    assert!(
+        drawer.last_ipc_error.is_none(),
+        "OutcomeUnknown doit effacer last_ipc_error"
+    );
+    let lin = drawer
+        .linear_lines()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        lin.contains("[ISSUE INCONNUE]"),
+        "linear_lines doit exposer tracked_command :\n{lin}"
+    );
+
+    render_once(&mut term, &mut state).unwrap();
+    let unk_screen = buffer_text(&term);
+    assert!(unk_screen.contains("[ISSUE INCONNUE]"));
+    assert!(!unk_screen.contains("second refus"));
+
+    // Petit terminal 16x8 ne doit ni paniquer ni déborder
+    let mut tiny = Terminal::new(TestBackend::new(16, 8)).unwrap();
+    render_once(&mut tiny, &mut state).unwrap();
+}
+
+#[test]
+fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts() {
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(32);
+    let transport = Some(&cmd_tx);
+
+    // Helper d'ouverture + édition d'un champ texte/UUID puis soumission
+    let mut submit_with_edited_field = |op: OperationName,
+                                    field_key: &'static str,
+                                    new_val: &str|
+     -> CommandEnvelope {
+        let mut st = connected_populated_state();
+        let _ = drain(&mut cmd_rx);
+        handle_terminal_event(&mut st, ctrl('p'), transport);
+        type_str(&mut st, op.as_str(), transport);
+        let pos = st
+            .filtered_palette_commands()
+            .iter()
+            .position(|c| c.operation == op)
+            .unwrap();
+        for _ in 0..pos {
+            handle_terminal_event(&mut st, key(KeyCode::Down), transport);
+        }
+        handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
+        let idx = st
+            .command_drawer
+            .as_ref()
+            .unwrap()
+            .fields
+            .iter()
+            .position(|f| f.key == field_key)
+            .unwrap_or_else(|| panic!("champ {field_key} absent pour {}", op.as_str()));
+        for _ in 0..idx {
+            handle_terminal_event(&mut st, key(KeyCode::Down), transport);
+        }
+        handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
+        for _ in 0..64 {
+            handle_terminal_event(&mut st, key(KeyCode::Backspace), transport);
+        }
+        handle_terminal_event(&mut st, Event::Paste(new_val.to_owned()), transport);
+        handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
+        handle_terminal_event(&mut st, ctrl('s'), transport);
+        if st
+            .command_drawer
+            .as_ref()
+            .is_some_and(|d| d.pending_confirm.is_some())
+        {
+            handle_terminal_event(&mut st, key(KeyCode::Char('y')), transport);
+        }
+        next_sent_command(&mut cmd_rx)
+    };
+
+    let custom = Uuid::from_u128(0xDEAD_BEEF_CAFE_0001);
+    let custom_s = custom.to_string();
+
+    assert_eq!(
+        submit_with_edited_field(OperationName::BindRole, "run_id", &custom_s).aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::AcceptStep, "step_id", &custom_s).aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::RequestCorrection, "step_id", &custom_s)
+            .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(
+            OperationName::RequestContextCompaction,
+            "session_id",
+            &custom_s
+        )
+        .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::RetireWorktree, "worktree_id", &custom_s)
+            .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(
+            OperationName::EvaluateAutomationDraft,
+            "draft_id",
+            &custom_s
+        )
+        .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::RequestSkillEvaluation, "draft_id", &custom_s)
+            .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::ExportReport, "report_id", &custom_s).aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::ValidateBackup, "backup_id", &custom_s)
+            .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::RestoreBackup, "backup_id", &custom_s).aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::ResolveActionApproval, "action_id", &custom_s)
+            .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::ReconcileAction, "action_id", &custom_s)
+            .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(
+            OperationName::ResolveActionOutcome,
+            "action_id",
+            &custom_s
+        )
+        .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(
+            OperationName::ResumeRecoveredInvocation,
+            "invocation_id",
+            &custom_s
+        )
+        .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::TestProviderProfile, "profile_id", &custom_s)
+            .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(OperationName::DisconnectAccount, "account_id", &custom_s)
+            .aggregate_id,
+        custom
+    );
+    assert_eq!(
+        submit_with_edited_field(
+            OperationName::RevokeSecretReference,
+            "secret_ref_id",
+            &custom_s
+        )
+        .aggregate_id,
+        custom
+    );
+
+    // RequestSkillEvaluation avec registry_version_id explicite lorsque draft_id est vidé
+    let mut sk_state = connected_populated_state();
+    handle_terminal_event(&mut sk_state, ctrl('p'), transport);
+    type_str(&mut sk_state, "RequestSkillEvaluation", transport);
+    handle_terminal_event(&mut sk_state, key(KeyCode::Enter), transport);
+    // Vider draft_id (champ 0)
+    handle_terminal_event(&mut sk_state, key(KeyCode::Enter), transport);
+    for _ in 0..48 {
+        handle_terminal_event(&mut sk_state, key(KeyCode::Backspace), transport);
+    }
+    handle_terminal_event(&mut sk_state, key(KeyCode::Enter), transport);
+    // Renseigner registry_version_id (champ 1)
+    handle_terminal_event(&mut sk_state, key(KeyCode::Down), transport);
+    handle_terminal_event(&mut sk_state, key(KeyCode::Enter), transport);
+    handle_terminal_event(&mut sk_state, Event::Paste(custom_s.clone()), transport);
+    handle_terminal_event(&mut sk_state, key(KeyCode::Enter), transport);
+    handle_terminal_event(&mut sk_state, ctrl('s'), transport);
+    let sk_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(sk_env.aggregate_id, custom);
+    let sk_p: RequestSkillEvaluationPayload =
+        serde_json::from_value(Value::Object(sk_env.payload)).unwrap();
+    assert!(sk_p.draft_id.is_none());
+    assert_eq!(sk_p.registry_version_id.as_ref().map(ToString::to_string).as_deref(), Some(custom_s.as_str()));
+
+    // Automations ('5' -> 'v' -> 'd' et 'c' avec step_id)
+    let mut auto_state = connected_populated_state();
+    let eval_draft = Uuid::from_u128(0xABCD_5001);
+    let eval_step = Uuid::from_u128(0xABCD_5002);
+    auto_state.spaces.automations.workflow_draft.draft_id = Some(eval_draft.to_string());
+    auto_state.spaces.automations.workflow_draft.draft_revision = Revision::new(3);
+    handle_terminal_event(&mut auto_state, key(KeyCode::Char('5')), transport);
+    handle_terminal_event(&mut auto_state, key(KeyCode::Char('v')), transport);
+    let _ = drain(&mut cmd_rx);
+    handle_terminal_event(&mut auto_state, key(KeyCode::Char('d')), transport);
+    handle_terminal_event(&mut auto_state, key(KeyCode::Char('y')), transport);
+    let d_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(d_env.command_type, "EvaluateAutomationDraft");
+    assert_eq!(d_env.aggregate_id, eval_draft);
+    assert_eq!(d_env.expected_revision, Revision::new(3));
+    let d_p: EvaluateAutomationDraftPayload =
+        serde_json::from_value(Value::Object(d_env.payload)).unwrap();
+    assert_eq!(d_p.draft_id.as_deref(), Some(eval_draft.to_string().as_str()));
+    assert_eq!(d_p.draft_revision, Some(3));
+    assert!(d_p.automation_mode.is_some());
+
+    apply_backend_update_with_transport(
+        &mut auto_state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetAutomationEvaluation,
+            result: json!({
+                "draft_id": eval_draft.to_string(),
+                "step_id": eval_step.to_string(),
+                "target": "fixture",
+                "verdict": "waiting_human",
+                "detail": "AUTOMATION_HUMAN_STEP_REQUIRED",
+                "revision": 4
+            }),
+            watermark: Some(cursor(30)),
+        },
+        transport,
+    );
+    handle_terminal_event(&mut auto_state, key(KeyCode::Char('c')), transport);
+    handle_terminal_event(&mut auto_state, key(KeyCode::Char('y')), transport);
+    let acc_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(acc_env.command_type, "AcceptStep");
+    assert_eq!(acc_env.aggregate_id, eval_step);
+    let acc_p: AcceptStepPayload = serde_json::from_value(Value::Object(acc_env.payload)).unwrap();
+    assert_eq!(acc_p.step_id.map(|s| s.as_uuid()), Some(eval_step));
+
+    // Refresh queries Settings / Providers / Connectors / Policy / Guard / BeginSecretImport
+    let refresh_cases = [
+        (OperationName::SetProviderProfile, OperationName::ListProviderProfiles),
+        (OperationName::TestProviderProfile, OperationName::ListProviderProfiles),
+        (OperationName::ConnectAccount, OperationName::ListConnectorAccounts),
+        (OperationName::CancelAccountConnection, OperationName::ListConnectorAccounts),
+        (OperationName::DisconnectAccount, OperationName::ListConnectorAccounts),
+        (OperationName::TestConnectorAccount, OperationName::ListConnectorAccounts),
+        (OperationName::SetPolicy, OperationName::ReadPolicySummary),
+        (OperationName::ConfigureGuard, OperationName::ReadGuardHealth),
+        (OperationName::SetSettings, OperationName::ReadSettings),
+        (
+            OperationName::SetSecretReference,
+            OperationName::GetSecretReferenceStatus,
+        ),
+        (
+            OperationName::RevokeSecretReference,
+            OperationName::GetSecretReferenceStatus,
+        ),
+    ];
+    for (cmd_op, expected_query) in refresh_cases {
+        let mut st = connected_populated_state();
+        let _ = drain(&mut cmd_rx);
+        handle_terminal_event(&mut st, ctrl('p'), transport);
+        type_str(&mut st, cmd_op.as_str(), transport);
+        let pos = st
+            .filtered_palette_commands()
+            .iter()
+            .position(|c| c.operation == cmd_op)
+            .unwrap();
+        for _ in 0..pos {
+            handle_terminal_event(&mut st, key(KeyCode::Down), transport);
+        }
+        handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
+        handle_terminal_event(&mut st, ctrl('s'), transport);
+        if st
+            .command_drawer
+            .as_ref()
+            .is_some_and(|d| d.pending_confirm.is_some())
+        {
+            handle_terminal_event(&mut st, key(KeyCode::Char('y')), transport);
+        }
+        let env = next_sent_command(&mut cmd_rx);
+        apply_backend_update_with_transport(
+            &mut st,
+            completed_receipt(env.command_id, env.aggregate_id, 2, 40, None),
+            transport,
+        );
+        let refreshes = drain(&mut cmd_rx);
+        assert!(
+            refreshes.iter().any(|c| matches!(
+                c,
+                BackendCommand::Query { operation, .. } if *operation == expected_query
+            )),
+            "{} doit rafraîchir {:?} : {refreshes:?}",
+            cmd_op.as_str(),
+            expected_query
+        );
+    }
+
+    // BeginSecretImport : refus préservé puis succès déclenche GetSecretReferenceStatus & projette secret_refs
+    let mut sec_state = connected_populated_state();
+    handle_terminal_event(&mut sec_state, key(KeyCode::Char('0')), transport);
+    let _ = drain(&mut cmd_rx);
+    handle_terminal_event(&mut sec_state, key(KeyCode::Char('s')), transport);
+    handle_terminal_event(&mut sec_state, key(KeyCode::Char('a')), transport);
+    handle_terminal_event(&mut sec_state, key(KeyCode::Enter), transport);
+    let imp1 = next_sent_command(&mut cmd_rx);
+    apply_backend_update_with_transport(
+        &mut sec_state,
+        BackendUpdate::CommandRefused {
+            command_id: imp1.command_id,
+            error: IpcError::new(
+                ErrorCode::InvalidArgument,
+                Some(ReasonCode::ContractRejected),
+                String::from("refus secret contrôlé"),
+                RetryClass::Never,
+            )
+            .with_command_id(imp1.command_id),
+        },
+        transport,
+    );
+    assert!(
+        sec_state.status_line.contains("refus secret contrôlé")
+            && sec_state.spaces.settings.tracked_command.is_some(),
+        "SettingsState doit préserver le refus BeginSecretImport"
+    );
+
+    handle_terminal_event(&mut sec_state, key(KeyCode::Char('s')), transport);
+    handle_terminal_event(&mut sec_state, key(KeyCode::Char('b')), transport);
+    handle_terminal_event(&mut sec_state, key(KeyCode::Enter), transport);
+    let imp2 = next_sent_command(&mut cmd_rx);
+    apply_backend_update_with_transport(
+        &mut sec_state,
+        completed_receipt(imp2.command_id, imp2.aggregate_id, 1, 50, None),
+        transport,
+    );
+    let sec_queries = drain(&mut cmd_rx);
+    assert!(sec_queries.iter().any(|c| matches!(
+        c,
+        BackendCommand::Query {
+            operation: OperationName::GetSecretReferenceStatus,
+            ..
+        }
+    )));
+    apply_backend_update_with_transport(
+        &mut sec_state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetSecretReferenceStatus,
+            result: json!({
+                "items": [{
+                    "secret_ref_id": "sec-1",
+                    "namespace": "provider",
+                    "purpose": "api_key",
+                    "secret_kind": "bearer_token",
+                    "target_kind": "provider_profile",
+                    "target_id": "default",
+                    "scope_kind": "user",
+                    "scope_id": "default",
+                    "backend_kind": "os_keychain",
+                    "status": "active",
+                    "local_revoked_at_ms": null,
+                    "remote_revocation_state": "none",
+                    "revision": 1,
+                    "created_at_ms": 1,
+                    "updated_at_ms": 1
+                }],
+                "next_cursor": null
+            }),
+            watermark: Some(cursor(51)),
+        },
+        transport,
+    );
+    assert_eq!(sec_state.spaces.settings.secret_refs.len(), 1);
+    assert_eq!(sec_state.spaces.settings.secret_refs[0].ref_id, "sec-1");
 }
