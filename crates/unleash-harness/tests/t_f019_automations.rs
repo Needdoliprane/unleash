@@ -23,7 +23,7 @@ use unleash_harness::engine::automation::csv::{
 };
 use unleash_harness::engine::automation::evaluator::{
     AutomationEvaluationRequest, EvaluationClaimCheck, EvaluationSampleData,
-    evaluate_automation_draft,
+    evaluate_automation_draft, evaluate_automation_for_publication,
 };
 use unleash_harness::engine::automation::replay::{
     ActionInvocationOutcome, AdmissionPool, AdmissionUnitKind, EffectBarrierRegistry, EffectStatus,
@@ -174,6 +174,21 @@ fn t_f019_002_q20_catalog_lists_all_six_templates_and_recommends_deterministical
         GuidedTemplateCatalog::get(GuidedTemplateId::DevFeature).default_mode,
         ExecutionMode::SupervisedBlocks
     );
+    // R6 : description (= 1) sur max_llm_calls de template.supervised-report
+    let sup_spec = GuidedTemplateCatalog::get(GuidedTemplateId::SupervisedReport);
+    let llm_field = sup_spec
+        .parameter_fields
+        .iter()
+        .find(|f| f.name == "max_llm_calls")
+        .expect("champ max_llm_calls présent");
+    assert!(
+        llm_field.label.contains("(= 1)"),
+        "le libellé max_llm_calls doit préciser `(= 1)` : {}",
+        llm_field.label
+    );
+    assert!(!ExecutionMode::AgentWorkflow.is_publishable_automation_mode());
+    assert!(ExecutionMode::DeterministicReplay.is_publishable_automation_mode());
+    assert!(ExecutionMode::SupervisedBlocks.is_publishable_automation_mode());
 }
 
 // T-F019-003 / AC-F019-003 / REQ-AUTO-003 — Compilation déterministe v1.2 + rejets fermés
@@ -521,11 +536,13 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
         );
     }
 
-    // B3 / E5 : contrôle direct ValidatedResourcePath, ValidatedOrigin, contains_literal_secret, S2, B2
+    // B3 / E5 / R5 : contrôle direct ValidatedResourcePath, ValidatedOrigin, contains_literal_secret, S2, B2
     assert!(ValidatedResourcePath::new("exports/left.csv").is_ok());
     assert!(ValidatedResourcePath::new("exports/.env_local").is_err());
     assert!(ValidatedResourcePath::new("exports/\u{200B}left.csv").is_err());
     assert!(ValidatedResourcePath::new("exports/\u{FEFF}left.csv").is_err());
+    assert!(ValidatedResourcePath::new("exports/\u{E0001}left.csv").is_err());
+    assert!(ValidatedResourcePath::new("exports/\u{E002E}left.csv").is_err());
     assert!(ValidatedOrigin::new("http://localhost:8080").is_ok());
     assert!(ValidatedOrigin::new("http://127.0.0.1:8080").is_ok());
     assert!(ValidatedOrigin::new("http://[::1]:8080").is_ok());
@@ -539,6 +556,8 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
     assert!(contains_literal_secret(
         "https://ok.example et https://user:secret@evil.test/cb"
     ));
+    assert!(contains_literal_secret("https://secret_token@evil.test"));
+    assert!(contains_literal_secret("https://secret_token@evil.test/cb"));
     assert!(!contains_literal_secret(
         "https://fixture.example.test sk-ok"
     ));
@@ -723,13 +742,16 @@ fn t_f019_005_csv_reconcile_nominal_discrepancies_duplicates_malformed_and_bound
         neutralize_spreadsheet_cell("=CMD|'/C calc'!A0"),
         "'=CMD|'/C calc'!A0"
     );
-    // E4 : neutralisation complète (+, -, @, \t, \r et espaces/retours à la ligne en tête)
+    // E4 / R4 : neutralisation complète (+, -, @, \t, \r et espaces/LF en tête sans falsifier \t/\r)
     for dangerous in [
         "+1+1",
         "-1+1",
         "@SUM(A1)",
         "\tCMD",
         "\rCMD",
+        " \tCMD",
+        " \rCMD",
+        "\t Facture",
         " =CMD|'/C calc'!A0",
         "  +1+1",
         "\n=1+1",
@@ -1315,6 +1337,11 @@ fn t_f019_010_valid_click_wrong_business_outcome_rejected() {
     assert_eq!(err.reason_code(), "BUSINESS_POSTCONDITION_FAILED");
     assert_eq!(port.mutations_executed, 1);
     assert!(port.batches_recorded.is_empty());
+    // R1 : la clé réconciliable verrouillée suite à mutation est exposée dans l'erreur.
+    let locked_key = err
+        .locked_effect_key()
+        .expect("clé réconciliable exposée après BusinessMismatch + mutation_count > 0")
+        .to_owned();
 
     // E1 : après mutation sur BusinessMismatch, un retry aveugle sur le même barrier est bloqué.
     let mut spy_port = ScriptedReplayPort::uniform_success(1);
@@ -1329,6 +1356,23 @@ fn t_f019_010_valid_click_wrong_business_outcome_rejected() {
     .expect_err("retry aveugle après mutation rejeté");
     assert_eq!(retry_after_mutation.reason_code(), "UNRESOLVED_EFFECT");
     assert_eq!(spy_port.mutations_executed, 0);
+
+    // R1 : réconciliation sur la clé exposée débloque la reprise.
+    barrier
+        .reconcile(&locked_key, ReconcileOutcome::ConfirmedFailureNoEffect)
+        .expect("réconciliation via clé exposée");
+    let mut resumed_port = ScriptedReplayPort::uniform_success(1);
+    let resumed_ok = execute_for_each_replay(
+        &def,
+        &items,
+        &budget,
+        &mut resumed_port,
+        &mut gate,
+        &mut barrier,
+    )
+    .expect("reprise autorisée après ConfirmedFailureNoEffect");
+    assert!(resumed_ok.all_items_completed);
+    assert_eq!(resumed_port.mutations_executed, 1);
 }
 
 // T-F019-011 / AC-F019-011 / REQ-AUTO-011 — Effet inconnu bloque curseur et interdit auto-retry
@@ -1401,7 +1445,22 @@ fn t_f019_011_unknown_effect_blocks_cursor_and_forbids_auto_retry() {
     assert_eq!(real_retry_err.reason_code(), "UNRESOLVED_EFFECT");
     assert_eq!(retry_port.mutations_executed, 0);
 
-    // Seule une réconciliation explicite lève la barrière (ou marque le succès déjà acquis).
+    // R1 : la liste d'origine contenant `id=0` (ObservedSuccess) + `id=1` (OutcomeUnknown)
+    // signale bien UNRESOLVED_EFFECT sans ré-exécuter `id=0` et sans fausse ContractViolation.
+    let mut same_order_retry_port = ScriptedReplayPort::uniform_success(3);
+    let same_order_err = execute_for_each_replay(
+        &def,
+        &items,
+        &budget,
+        &mut same_order_retry_port,
+        &mut gate,
+        &mut barrier,
+    )
+    .expect_err("rejeu à l'identique bloqué sur l'effet inconnu");
+    assert_eq!(same_order_err.reason_code(), "UNRESOLVED_EFFECT");
+    assert_eq!(same_order_retry_port.mutations_executed, 0);
+
+    // Seule une réconciliation explicite sur l'alias logique lève la barrière liée sur l'item.
     barrier
         .reconcile(
             "logical-effect-invoice-0012",
@@ -1411,6 +1470,122 @@ fn t_f019_011_unknown_effect_blocks_cursor_and_forbids_auto_retry() {
     barrier
         .ensure_dispatchable("logical-effect-invoice-0012")
         .expect("nouveau dispatch autorisé après confirmation d'absence d'effet");
+
+    // R1 : 3e appel RÉEL à execute_for_each_replay réussit : `id=0` déjà ObservedSuccess n'est pas
+    // ré-exécuté (mutations = 2 pour `id=1` et `id=2`), et les deux lots sont clos.
+    let mut resumed_port = ScriptedReplayPort::uniform_success(3);
+    let resumed = execute_for_each_replay(
+        &def,
+        &items,
+        &budget,
+        &mut resumed_port,
+        &mut gate,
+        &mut barrier,
+    )
+    .expect("reprise effective après réconciliation");
+    assert!(resumed.all_items_completed);
+    assert_eq!(resumed.completed_count, 3);
+    assert_eq!(resumed.batch_count, 2);
+    assert_eq!(resumed_port.mutations_executed, 2);
+    assert_eq!(
+        resumed_port.batches_recorded,
+        vec![(0, 2, false), (2, 3, true)]
+    );
+
+    // R1 : deux lignes CSV identiques dans la même exécution exécutent bien les 2 occurrences.
+    let dup_rows = vec![
+        json!({"sku": "IDENTICAL", "qty": 1}),
+        json!({"sku": "IDENTICAL", "qty": 1}),
+    ];
+    let mut dup_port = ScriptedReplayPort::uniform_success(2);
+    let mut dup_barrier = EffectBarrierRegistry::default();
+    let dup_res = execute_for_each_replay(
+        &def,
+        &dup_rows,
+        &budget,
+        &mut dup_port,
+        &mut gate,
+        &mut dup_barrier,
+    )
+    .expect("deux lignes identiques exécutées distinctement");
+    assert_eq!(dup_res.completed_count, 2);
+    assert_eq!(dup_port.mutations_executed, 2);
+
+    // R1 : IdentityDrift + mutation_count > 0 verrouille la barrière OutcomeUnknown avant TargetDrift.
+    let drift_items = vec![json!({"sku": "DRIFT-MUT"})];
+    let mut drift_barrier = EffectBarrierRegistry::default();
+    let mut drift_port = ScriptedReplayPort {
+        outcomes: vec![Ok(ActionInvocationOutcome {
+            target: TargetObservation::IdentityDrift {
+                expected: "DRIFT-MUT".to_owned(),
+                observed: "WRONG-TARGET".to_owned(),
+            },
+            effect: EffectStatus::Succeeded,
+            mutation_count: 1,
+        })],
+        batches_recorded: Vec::new(),
+        mutations_executed: 0,
+    };
+    let drift_err = execute_for_each_replay(
+        &def,
+        &drift_items,
+        &budget,
+        &mut drift_port,
+        &mut gate,
+        &mut drift_barrier,
+    )
+    .expect_err("IdentityDrift retourne une erreur");
+    assert_eq!(drift_err.reason_code(), "AUTOMATION_TARGET_DRIFT");
+    assert!(!drift_barrier.pending_unknown_keys().is_empty());
+    let mut drift_retry_port = ScriptedReplayPort::uniform_success(1);
+    let drift_retry_err = execute_for_each_replay(
+        &def,
+        &drift_items,
+        &budget,
+        &mut drift_retry_port,
+        &mut gate,
+        &mut drift_barrier,
+    )
+    .expect_err("mutation + IdentityDrift bloque un second appel avant port");
+    assert_eq!(drift_retry_err.reason_code(), "UNRESOLVED_EFFECT");
+    assert_eq!(drift_retry_port.mutations_executed, 0);
+
+    // R1 : EffectStatus::Unknown avec TargetObservation::Missing verrouille la barrière et retourne UNRESOLVED_EFFECT.
+    let missing_unknown_items = vec![json!({"sku": "MISSING-UNKNOWN"})];
+    let mut missing_unknown_barrier = EffectBarrierRegistry::default();
+    let mut missing_unknown_port = ScriptedReplayPort {
+        outcomes: vec![Ok(ActionInvocationOutcome {
+            target: TargetObservation::Missing,
+            effect: EffectStatus::Unknown {
+                effect_key: "logical-missing-unknown".to_owned(),
+            },
+            mutation_count: 0,
+        })],
+        batches_recorded: Vec::new(),
+        mutations_executed: 0,
+    };
+    let missing_unknown_err = execute_for_each_replay(
+        &def,
+        &missing_unknown_items,
+        &budget,
+        &mut missing_unknown_port,
+        &mut gate,
+        &mut missing_unknown_barrier,
+    )
+    .expect_err("EffectStatus::Unknown prime sur TargetObservation::Missing");
+    assert_eq!(missing_unknown_err.reason_code(), "UNRESOLVED_EFFECT");
+    let mut missing_retry_port = ScriptedReplayPort::uniform_success(1);
+    let missing_retry_err = execute_for_each_replay(
+        &def,
+        &missing_unknown_items,
+        &budget,
+        &mut missing_retry_port,
+        &mut gate,
+        &mut missing_unknown_barrier,
+    )
+    .expect_err("barrière posée sur l'item et l'alias logique");
+    assert_eq!(missing_retry_err.reason_code(), "UNRESOLVED_EFFECT");
+    assert_eq!(missing_retry_port.mutations_executed, 0);
 }
 
 // T-F019-014 / AC-F019-014 / REQ-AUTO-014 — IsolationUnavailable si confinement absent
@@ -1995,7 +2170,8 @@ fn t_f019_001_replay_vs_supervised_block_frequency_and_decisions() {
         Err(AutomationError::ContractViolation { .. })
     ));
 
-    // E3 : Bloc mécanique avec Unknown réconcilié ConfirmedSuccess scelle et avance au bloc suivant
+    // E3 / R2 : Bloc mécanique avec Unknown réconcilié ConfirmedSuccess ne promeut PAS silencieusement
+    // Unknown -> Observed ni safe_to_continue=true, et exige une réobservation explicite avant scellement.
     let mech_blocks = vec![
         BlockSpec {
             block_id: "mech-0".to_owned(),
@@ -2052,11 +2228,27 @@ fn t_f019_001_replay_vs_supervised_block_frequency_and_decisions() {
     ));
     ses_mech
         .reconcile_unknown_effect("pay-ref-0", ReconcileOutcome::ConfirmedSuccess)
-        .expect("ConfirmedSuccess scelle mech-0 sans rejeu");
+        .expect("ConfirmedSuccess sans échec partiel place le bloc en attente de réobservation");
+    assert_eq!(ses_mech.next_block_index(), 0);
+    assert!(ses_mech.completed_blocks().is_empty());
+    let obs_after_reconcile = ses_mech
+        .last_observation()
+        .expect("observation conservée");
+    assert_eq!(obs_after_reconcile.outcome, ObservationOutcome::Unknown);
+    assert!(!obs_after_reconcile.safe_to_continue);
+    assert!(matches!(
+        ses_mech.state(),
+        SupervisionState::SuspendedFailure { block_index: 0, .. }
+    ));
+
+    // Réobservation explicite des postconditions scelle mech-0 sans ré-exécuter les actions
+    ses_mech
+        .reobserve_reconciled_block(fm2, observed_ok("mech-reobs-0", 2, vec![]))
+        .expect("réobservation explicite scelle mech-0 sans rejeu");
     assert_eq!(ses_mech.next_block_index(), 1);
     assert_eq!(ses_mech.completed_blocks().len(), 1);
     ses_mech
-        .step_block(fm2, observed_ok("mech-act-1", 2, vec![]))
+        .step_block(fm2, observed_ok("mech-act-1", 3, vec![]))
         .expect("seul mech-1 reste à exécuter");
     assert!(matches!(
         ses_mech.state(),
@@ -2303,6 +2495,138 @@ fn t_f019_016_harness_dry_run_evaluation_report_digest_and_contradiction_gate() 
     assert_eq!(bad_sup_eval.overall_verdict, VerdictStatus::Fail);
     assert!(!bad_sup_eval.publish_eligible);
     assert!(!bad_sup_eval.contradictions.is_empty());
+
+    // R3 : 3 blocs LeaderReview + 3 décisions avec budget.max_supervisor_calls = 1 -> échec
+    let over_sup_calls_eval = evaluate_automation_draft(&AutomationEvaluationRequest {
+        draft_id: "draft-sup-over-calls".to_owned(),
+        draft_revision: 1,
+        template_id: GuidedTemplateId::SupervisedReport,
+        parameters: json!({
+            "data_source": "exports/ledger.csv",
+            "report_title": "Trop d'appels superviseur",
+            "checkpoint_batch_size": 50,
+            "max_llm_calls": 1,
+            "max_cost_microusd": 1_000_000
+        }),
+        requested_mode: ExecutionMode::SupervisedBlocks,
+        requested_model_policy: ModelPolicy::AllowedBounded,
+        expected_compiled_digest: None,
+        sample_data: EvaluationSampleData::SupervisedSample {
+            blocks: three_blocks_of_four(),
+            observations: vec![
+                observed_ok("act-0", 1, vec![]),
+                observed_ok("act-1", 2, vec![]),
+                observed_ok("act-2", 3, vec![]),
+            ],
+            decisions: vec![
+                SupervisorDecision::Continue {
+                    reason: "lot 0".to_owned(),
+                    evidence_bundle_id: "block-0:1".to_owned(),
+                    observed_revision: 1,
+                },
+                SupervisorDecision::Continue {
+                    reason: "lot 1".to_owned(),
+                    evidence_bundle_id: "block-1:2".to_owned(),
+                    observed_revision: 2,
+                },
+                SupervisorDecision::Continue {
+                    reason: "lot 2".to_owned(),
+                    evidence_bundle_id: "block-2:3".to_owned(),
+                    observed_revision: 3,
+                },
+            ],
+            budget: SupervisionBudget {
+                max_iterations: 6,
+                max_supervisor_calls: 1,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+        },
+        claim_check: None,
+    })
+    .expect("rapport dry-run hors plafond d'appels");
+    assert_eq!(over_sup_calls_eval.overall_verdict, VerdictStatus::Fail);
+    assert!(!over_sup_calls_eval.publish_eligible);
+    assert!(over_sup_calls_eval.checks.iter().any(|c| {
+        c.check_id == "dry_run_execution"
+            && c.status == VerdictStatus::Fail
+            && c.reason_code.as_deref() == Some("SUPERVISION_BUDGET_EXHAUSTED")
+    }));
+
+    // R3 : max_iterations > compiled.definition.budget().max_step_activations() (11 > 10) -> rejeté
+    let over_iters_eval = evaluate_automation_draft(&AutomationEvaluationRequest {
+        draft_id: "draft-sup-over-iters".to_owned(),
+        draft_revision: 1,
+        template_id: GuidedTemplateId::SupervisedReport,
+        parameters: json!({
+            "data_source": "exports/ledger.csv",
+            "report_title": "Trop d'itérations",
+            "checkpoint_batch_size": 50,
+            "max_llm_calls": 1,
+            "max_cost_microusd": 1_000_000
+        }),
+        requested_mode: ExecutionMode::SupervisedBlocks,
+        requested_model_policy: ModelPolicy::AllowedBounded,
+        expected_compiled_digest: None,
+        sample_data: EvaluationSampleData::SupervisedSample {
+            blocks: vec![BlockSpec {
+                block_id: "block-0".to_owned(),
+                action_count: 1,
+                checkpoint_policy: CheckpointPolicy::LeaderReview,
+                approval_gate: ApprovalGatePolicy::None,
+                declared_corrective_branches: Vec::new(),
+                declared_exception_routes: Vec::new(),
+            }],
+            observations: vec![observed_ok("act-0", 1, vec![])],
+            decisions: vec![SupervisorDecision::Continue {
+                reason: "ok".to_owned(),
+                evidence_bundle_id: "block-0:1".to_owned(),
+                observed_revision: 1,
+            }],
+            budget: SupervisionBudget {
+                max_iterations: 11,
+                max_supervisor_calls: 1,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+        },
+        claim_check: None,
+    })
+    .expect("rapport dry-run hors max_step_activations");
+    assert_eq!(over_iters_eval.overall_verdict, VerdictStatus::Fail);
+    assert!(!over_iters_eval.publish_eligible);
+
+    // R6 : ExecutionMode::AgentWorkflow est utilisable pour conception interne uniquement,
+    // jamais publish_eligible et explicitement refusé pour PublishAutomationVersion.
+    let agent_wf_req = AutomationEvaluationRequest {
+        draft_id: "draft-agent-learn".to_owned(),
+        draft_revision: 1,
+        template_id: GuidedTemplateId::LearnBrowser,
+        parameters: json!({
+            "target_origin": "https://fixture.example.test",
+            "objective": "Capturer la séquence panier",
+            "sample_data_source": "exports/panier.csv",
+            "max_cost_microusd": 1_500_000
+        }),
+        requested_mode: ExecutionMode::AgentWorkflow,
+        requested_model_policy: ModelPolicy::AllowedBounded,
+        expected_compiled_digest: None,
+        sample_data: EvaluationSampleData::None,
+        claim_check: None,
+    };
+    let agent_eval = evaluate_automation_draft(&agent_wf_req).expect("évaluation design OK");
+    assert!(!agent_eval.publish_eligible);
+    assert!(
+        !agent_eval
+            .summary
+            .next_actions
+            .iter()
+            .any(|act| act == "PublishAutomationVersion")
+    );
+    assert!(matches!(
+        evaluate_automation_for_publication(&agent_wf_req),
+        Err(AutomationError::ModePolicyMismatch { .. })
+    ));
 }
 
 // T-F019-004 & T-F019-012 / REQ-AUTO-004, REQ-AUTO-012 — Reprise sur checkpoint sérialisable,
@@ -2467,6 +2791,135 @@ fn t_f019_012_checkpoint_resume_without_reexecuting_blocks_and_new_fence() {
             total_actions_executed: 12
         }
     ));
+
+    // R2 : bloc MechanicalOnly avec 2 effets inconnus : 1 ConfirmedSuccess + 1 ConfirmedFailureNoEffect
+    // NE DOIT PAS sceller le bloc ni promouvoir Unknown -> Observed + safe_to_continue=true.
+    let mixed_block = vec![BlockSpec {
+        block_id: "mech-mixed".to_owned(),
+        action_count: 2,
+        checkpoint_policy: CheckpointPolicy::MechanicalOnly,
+        approval_gate: ApprovalGatePolicy::None,
+        declared_corrective_branches: Vec::new(),
+        declared_exception_routes: Vec::new(),
+    }];
+    let mut ses_mixed = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_v1,
+        csv_v1,
+        mixed_block,
+        SupervisionBudget {
+            max_iterations: 4,
+            max_supervisor_calls: 1,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session mixte");
+    let f_mixed = ses_mixed.fence();
+    let mixed_unknown_obs = ObservationReport {
+        schema_version: "unleash.automation-observation.v1".to_owned(),
+        run_id: "run-mixed-1".to_owned(),
+        step_activation_id: "act-mixed".to_owned(),
+        observed_revision: 1,
+        outcome: ObservationOutcome::Unknown,
+        safe_to_continue: false,
+        effect_state: EffectState::Unknown,
+        reason: "perte de reçu sur 2 effets".to_owned(),
+        action_refs: vec!["fx-1".to_owned(), "fx-2".to_owned()],
+        assertion_refs: vec!["pre-check".to_owned()],
+        log_refs: Vec::new(),
+        capture_limits: Vec::new(),
+        mandatory_assertions_passed: true,
+    };
+    assert!(matches!(
+        ses_mixed.step_block(f_mixed, mixed_unknown_obs),
+        Err(AutomationError::UnresolvedEffect { .. })
+    ));
+    ses_mixed
+        .reconcile_unknown_effect("fx-1", ReconcileOutcome::ConfirmedSuccess)
+        .expect("premier effet réconcilié ConfirmedSuccess");
+    assert!(matches!(
+        ses_mixed.state(),
+        SupervisionState::SuspendedUnknownEffect { .. }
+    ));
+    ses_mixed
+        .reconcile_unknown_effect("fx-2", ReconcileOutcome::ConfirmedFailureNoEffect)
+        .expect("second effet réconcilié ConfirmedFailureNoEffect");
+
+    assert!(
+        ses_mixed.completed_blocks().is_empty(),
+        "aucun scellement permis sur échec partiel après réconciliation"
+    );
+    assert_eq!(ses_mixed.next_block_index(), 0);
+    let last_obs = ses_mixed
+        .last_observation()
+        .expect("dernière observation conservée");
+    assert_eq!(last_obs.outcome, ObservationOutcome::Unknown);
+    assert!(!last_obs.safe_to_continue);
+    assert!(matches!(
+        ses_mixed.state(),
+        SupervisionState::SuspendedFailure { block_index: 0, .. }
+    ));
+    let mixed_cp = ses_mixed
+        .to_checkpoint()
+        .expect("checkpoint mixte sérialisable");
+    assert!(mixed_cp.any_confirmed_success_in_block);
+    assert!(mixed_cp.any_confirmed_failure_in_block);
+    assert!(mixed_cp.verify_integrity());
+
+    // Lorsque TOUS les effets d'un bloc sont ConfirmedFailureNoEffect (0 succès), retour propre Ready.
+    let mut ses_clean_fail = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_v1,
+        csv_v1,
+        vec![BlockSpec {
+            block_id: "mech-rollback".to_owned(),
+            action_count: 1,
+            checkpoint_policy: CheckpointPolicy::MechanicalOnly,
+            approval_gate: ApprovalGatePolicy::None,
+            declared_corrective_branches: Vec::new(),
+            declared_exception_routes: Vec::new(),
+        }],
+        SupervisionBudget {
+            max_iterations: 4,
+            max_supervisor_calls: 1,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session fail clean");
+    let fc = ses_clean_fail.fence();
+    assert!(matches!(
+        ses_clean_fail.step_block(
+            fc,
+            ObservationReport {
+                schema_version: "unleash.automation-observation.v1".to_owned(),
+                run_id: "run-clean-fail".to_owned(),
+                step_activation_id: "act-clean-fail".to_owned(),
+                observed_revision: 1,
+                outcome: ObservationOutcome::Unknown,
+                safe_to_continue: false,
+                effect_state: EffectState::Unknown,
+                reason: "connexion coupée avant émission".to_owned(),
+                action_refs: vec!["fx-none".to_owned()],
+                assertion_refs: Vec::new(),
+                log_refs: Vec::new(),
+                capture_limits: Vec::new(),
+                mandatory_assertions_passed: true,
+            },
+        ),
+        Err(AutomationError::UnresolvedEffect { .. })
+    ));
+    ses_clean_fail
+        .reconcile_unknown_effect("fx-none", ReconcileOutcome::ConfirmedFailureNoEffect)
+        .expect("ConfirmedFailureNoEffect ramène à Ready");
+    assert_eq!(*ses_clean_fail.state(), SupervisionState::Ready);
 }
 
 // T-F019-004 (digest pinning) — Empreintes exactes et absence de substitution silencieux
