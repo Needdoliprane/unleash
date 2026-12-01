@@ -416,7 +416,11 @@ fn parse_rfc4180_records(
     Ok(state.records)
 }
 
-fn push_cell_char(cell: &mut String, ch: char, max_cell_bytes: usize) -> Result<(), AutomationError> {
+fn push_cell_char(
+    cell: &mut String,
+    ch: char,
+    max_cell_bytes: usize,
+) -> Result<(), AutomationError> {
     let next_len = cell.len() + ch.len_utf8();
     if next_len > max_cell_bytes {
         return Err(AutomationError::BoundExceeded {

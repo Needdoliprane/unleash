@@ -475,7 +475,14 @@ pub fn evaluate_automation_draft(
 
     // 5. Dry-run déterministe sur échantillons (compteurs réels observés sans effet externe)
     if let (Some(params), Some(wf)) = (validated_params.as_ref(), compiled.as_ref()) {
-        run_dry_run_sample(request, params, wf, &mut checks, &mut contradictions, &mut counters);
+        run_dry_run_sample(
+            request,
+            params,
+            wf,
+            &mut checks,
+            &mut contradictions,
+            &mut counters,
+        );
     }
 
     if counters.external_effects_count == 0 {

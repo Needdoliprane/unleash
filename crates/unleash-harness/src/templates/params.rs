@@ -208,7 +208,8 @@ impl ValidatedOrigin {
             });
         }
         let host = parse_origin_authority_host(authority)?;
-        if is_http && !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]")
+        if is_http
+            && !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]")
         {
             return Err(TemplateError::InvalidParameter {
                 field: "target_origin".to_owned(),
@@ -251,12 +252,13 @@ fn parse_origin_authority_host(authority: &str) -> Result<&str, TemplateError> {
             };
             validate_origin_port(port_str)?;
         }
-        let host = authority
-            .get(..=before.len())
-            .ok_or_else(|| TemplateError::InvalidParameter {
-                field: "target_origin".to_owned(),
-                reason: "hôte IPv6 invalide".to_owned(),
-            })?;
+        let host =
+            authority
+                .get(..=before.len())
+                .ok_or_else(|| TemplateError::InvalidParameter {
+                    field: "target_origin".to_owned(),
+                    reason: "hôte IPv6 invalide".to_owned(),
+                })?;
         return Ok(host);
     }
 
@@ -285,10 +287,7 @@ fn parse_origin_authority_host(authority: &str) -> Result<&str, TemplateError> {
 fn validate_origin_port(port_str: &str) -> Result<(), TemplateError> {
     if port_str.is_empty()
         || !port_str.bytes().all(|b| b.is_ascii_digit())
-        || port_str
-            .parse::<u16>()
-            .ok()
-            .is_none_or(|port| port == 0)
+        || port_str.parse::<u16>().ok().is_none_or(|port| port == 0)
     {
         return Err(TemplateError::InvalidParameter {
             field: "target_origin".to_owned(),

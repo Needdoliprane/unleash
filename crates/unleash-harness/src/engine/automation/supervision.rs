@@ -963,8 +963,9 @@ impl SupervisionSession {
                     || target_action_refs.iter().any(|r| r.trim().is_empty())
                 {
                     return Err(AutomationError::ContractViolation {
-                        reason: "SupervisorDecision::Reconcile exige >= 1 référence d'action non vide"
-                            .to_owned(),
+                        reason:
+                            "SupervisorDecision::Reconcile exige >= 1 référence d'action non vide"
+                                .to_owned(),
                     });
                 }
                 for action_ref in target_action_refs {

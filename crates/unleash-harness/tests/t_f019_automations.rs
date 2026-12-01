@@ -18,8 +18,8 @@ use unleash_harness::ast::decode;
 use unleash_harness::compiler::{validate_local_references, validate_result_visibility};
 use unleash_harness::contract::VerdictStatus;
 use unleash_harness::engine::automation::csv::{
-    ColumnType, CsvColumnSchema, CsvParseProfile, CsvSchema, TypedCellValue,
-    import_csv_revision, neutralize_spreadsheet_cell,
+    ColumnType, CsvColumnSchema, CsvParseProfile, CsvSchema, TypedCellValue, import_csv_revision,
+    neutralize_spreadsheet_cell,
 };
 use unleash_harness::engine::automation::evaluator::{
     AutomationEvaluationRequest, EvaluationClaimCheck, EvaluationSampleData,
@@ -325,7 +325,10 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
     )
     .expect("dev-merge-only compile sous AgentWorkflow");
     assert!(matches!(
-        validate_workflow_mode(&dev_merge_compiled.definition, ExecutionMode::SupervisedBlocks),
+        validate_workflow_mode(
+            &dev_merge_compiled.definition,
+            ExecutionMode::SupervisedBlocks
+        ),
         Err(AutomationError::ModePolicyMismatch { .. })
     ));
 
@@ -536,7 +539,9 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
     assert!(contains_literal_secret(
         "https://ok.example et https://user:secret@evil.test/cb"
     ));
-    assert!(!contains_literal_secret("https://fixture.example.test sk-ok"));
+    assert!(!contains_literal_secret(
+        "https://fixture.example.test sk-ok"
+    ));
 
     // S2 : erreur serde sur variante inconnue ne recopie pas le secret brut dans le message
     let canary = "sk-ant-canary-never-leak-in-serde-error-0123456789";
@@ -563,7 +568,8 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
         .is_err()
     );
     assert!(
-        serde_json::from_str::<TypedCellValue>(r#"{"kind":"text","value":"ok","extra":1}"#).is_err()
+        serde_json::from_str::<TypedCellValue>(r#"{"kind":"text","value":"ok","extra":1}"#)
+            .is_err()
     );
 }
 
@@ -756,10 +762,22 @@ fn t_f019_005_csv_reconcile_nominal_discrepancies_duplicates_malformed_and_bound
     };
     let big_a = b"invoice_id,amount_minor\n0001,9007199254740992\n";
     let big_b = b"invoice_id,amount_minor\n0001,9007199254740993\n";
-    let rev_big_a = import_csv_revision(big_a, &CsvParseProfile::default(), Some(&big_schema), 1, None)
-        .expect("import 2^53");
-    let rev_big_b = import_csv_revision(big_b, &CsvParseProfile::default(), Some(&big_schema), 1, None)
-        .expect("import 2^53 + 1");
+    let rev_big_a = import_csv_revision(
+        big_a,
+        &CsvParseProfile::default(),
+        Some(&big_schema),
+        1,
+        None,
+    )
+    .expect("import 2^53");
+    let rev_big_b = import_csv_revision(
+        big_b,
+        &CsvParseProfile::default(),
+        Some(&big_schema),
+        1,
+        None,
+    )
+    .expect("import 2^53 + 1");
     assert_ne!(rev_big_a.rows[0].row_digest, rev_big_b.rows[0].row_digest);
     assert_ne!(rev_big_a.normalized_digest, rev_big_b.normalized_digest);
 
@@ -1300,9 +1318,15 @@ fn t_f019_010_valid_click_wrong_business_outcome_rejected() {
 
     // E1 : après mutation sur BusinessMismatch, un retry aveugle sur le même barrier est bloqué.
     let mut spy_port = ScriptedReplayPort::uniform_success(1);
-    let retry_after_mutation =
-        execute_for_each_replay(&def, &items, &budget, &mut spy_port, &mut gate, &mut barrier)
-            .expect_err("retry aveugle après mutation rejeté");
+    let retry_after_mutation = execute_for_each_replay(
+        &def,
+        &items,
+        &budget,
+        &mut spy_port,
+        &mut gate,
+        &mut barrier,
+    )
+    .expect_err("retry aveugle après mutation rejeté");
     assert_eq!(retry_after_mutation.reason_code(), "UNRESOLVED_EFFECT");
     assert_eq!(spy_port.mutations_executed, 0);
 }
@@ -1463,7 +1487,10 @@ fn t_f019_014_isolation_unavailable_refuses_unqualified_zero_model_attestation()
     let fail_closed_err =
         validate_workflow_mode(&unknown_op_def, ExecutionMode::DeterministicReplay)
             .expect_err("opération absente du catalogue refusée fail-closed");
-    assert_eq!(fail_closed_err.reason_code(), "AUTOMATION_PROFILE_UNAVAILABLE");
+    assert_eq!(
+        fail_closed_err.reason_code(),
+        "AUTOMATION_PROFILE_UNAVAILABLE"
+    );
 
     let mut spy_port = ScriptedReplayPort::uniform_success(1);
     let mut null_model = NullModelPort;
