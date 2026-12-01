@@ -1521,7 +1521,8 @@ impl UnleashStore {
     ///
     /// Ne fabrique jamais un état `exited` avant observation réelle de l'OS et refuse tout arrêt
     /// si l'identité du processus n'est pas prouvée (`identity_mismatch`/`suspect`/`unknown`) ou
-    /// si l'action propriétaire est déjà terminale ou `outcome_unknown`.
+    /// si l'action propriétaire est déjà terminale (hors lancement terminal/service actif en
+    /// `observed_success`) ou `outcome_unknown`.
     ///
     /// # Errors
     /// Refuse une lignée obsolète (`StaleAuthorityGeneration`), une divergence d'incarnation
@@ -2280,12 +2281,16 @@ fn verify_process_stoppable_tx(
             ),
         ));
     }
-    let (current_action_state, proj_str, run_str): (String, Option<String>, Option<String>) = tx
-        .query_row(
-            "SELECT state, project_id, run_id FROM actions WHERE action_id = ?1",
-            [current.action_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+    let (current_action_state, action_type, proj_str, run_str): (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = tx.query_row(
+        "SELECT state, action_type, project_id, run_id FROM actions WHERE action_id = ?1",
+        [current.action_id.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
     let project_id: Option<ProjectId> = proj_str.map(|s| s.parse()).transpose()?;
     let run_id: Option<RunId> = run_str.map(|s| s.parse()).transpose()?;
     ensure_scope_not_frozen_tx(tx, project_id, None, run_id)?;
@@ -2304,10 +2309,15 @@ fn verify_process_stoppable_tx(
                     .to_owned(),
         });
     }
+    let is_live_spawn_launch = current_action_state == "observed_success"
+        && (action_type == crate::terminal_allocations::TERMINAL_ALLOCATION_VERB
+            || matches!(action_type.as_str(), "terminal_spawn" | "service_spawn"))
+        && matches!(current.state.as_str(), "prepared" | "live");
     if matches!(
         current_action_state.as_str(),
         "observed_success" | "observed_failure" | "denied" | "cancelled"
-    ) {
+    ) && !is_live_spawn_launch
+    {
         return Err(contract_err(
             ReasonCode::TerminalImmutable,
             format!(
