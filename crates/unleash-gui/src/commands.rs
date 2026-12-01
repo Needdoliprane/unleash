@@ -382,15 +382,18 @@ define_mutation_command!(op_validate_role, ValidateRole);
 define_mutation_command!(op_validate_skill, ValidateSkill);
 define_mutation_command!(op_validate_workflow_draft, ValidateWorkflowDraft);
 
-/// Enregistre le routeur exhaustif des 203 commandes Tauri autorisées sur un `Builder`.
+/// Enregistre le routeur exhaustif des 206 commandes Tauri autorisées sur un `Builder`.
 #[expect(
     clippy::too_many_lines,
-    reason = "Table exhaustive 1-à-1 des 200 opérations exposées du catalogue plus 3 commandes hôte"
+    reason = "Table exhaustive 1-à-1 des 200 opérations exposées du catalogue plus 6 commandes hôte"
 )]
 pub(crate) fn install_invoke_handler<R: tauri::Runtime>(
     builder: tauri::Builder<R>,
 ) -> tauri::Builder<R> {
     builder.invoke_handler(tauri::generate_handler![
+        crate::update_bridge::gui_apply_update,
+        crate::update_bridge::gui_check_update,
+        crate::secret_bridge::gui_complete_native_secret_import,
         gui_list_exposed_operations,
         gui_render_markdown_ast,
         gui_subscribe_events,

@@ -5,6 +5,8 @@
 //! `unleash_protocol::OperationName` sont exposées. `Hello`, `RecordClaim`, `RecordObservation`
 //! et `RecordJudgment` sont explicitement exclues.
 
+use std::collections::BTreeSet;
+
 use unleash_protocol::{OperationKind, OperationName};
 
 use crate::errors::GuiError;
@@ -24,6 +26,15 @@ pub fn exposed_gui_operations() -> Vec<OperationName> {
         .iter()
         .copied()
         .filter(OperationName::is_exposed_to_gui)
+        .collect()
+}
+
+/// Retourne l'ensemble ordonné des 58 groupes `PAR-*` couverts par les opérations GUI exposées.
+#[must_use]
+pub fn exposed_gui_parity_groups() -> BTreeSet<&'static str> {
+    exposed_gui_operations()
+        .into_iter()
+        .flat_map(|op| op.parity_group_ids().iter().copied())
         .collect()
 }
 

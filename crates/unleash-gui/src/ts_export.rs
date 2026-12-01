@@ -17,7 +17,14 @@ use ts_rs::{Config, TS};
 use crate::commands::{GuiCommandInput, GuiMarkdownInput, GuiQueryInput, GuiSubscribeInput};
 use crate::errors::{GuiError, GuiErrorPayload};
 use crate::markdown::{MarkdownBlockNode, MarkdownDocumentAst, MarkdownInlineNode};
+use crate::secret_bridge::{
+    NativeSecretImportOutcome, NativeSecretImportSpec, NativeSecretImportState,
+};
 use crate::state::GuiStreamNotification;
+use crate::update_bridge::{
+    GuiUpdateApplyRequest, GuiUpdateApplyResponse, GuiUpdateApplyStatus, GuiUpdateCheckRequest,
+    GuiUpdateCheckResponse, GuiUpdateCheckStatus,
+};
 
 const PROTOCOL_TYPES: &[&str] = &[
     "CommandEnvelope",
@@ -101,6 +108,19 @@ pub fn generate_gui_ts_files() -> BTreeMap<String, String> {
     insert_gui_ts_type::<GuiMarkdownInput>(&mut files, &config, "GuiMarkdownInput");
     insert_gui_ts_type::<GuiStreamNotification>(&mut files, &config, "GuiStreamNotification");
     insert_gui_ts_type::<GuiErrorPayload>(&mut files, &config, "GuiErrorPayload");
+    insert_gui_ts_type::<GuiUpdateCheckRequest>(&mut files, &config, "GuiUpdateCheckRequest");
+    insert_gui_ts_type::<GuiUpdateCheckStatus>(&mut files, &config, "GuiUpdateCheckStatus");
+    insert_gui_ts_type::<GuiUpdateCheckResponse>(&mut files, &config, "GuiUpdateCheckResponse");
+    insert_gui_ts_type::<GuiUpdateApplyRequest>(&mut files, &config, "GuiUpdateApplyRequest");
+    insert_gui_ts_type::<GuiUpdateApplyStatus>(&mut files, &config, "GuiUpdateApplyStatus");
+    insert_gui_ts_type::<GuiUpdateApplyResponse>(&mut files, &config, "GuiUpdateApplyResponse");
+    insert_gui_ts_type::<NativeSecretImportSpec>(&mut files, &config, "NativeSecretImportSpec");
+    insert_gui_ts_type::<NativeSecretImportState>(&mut files, &config, "NativeSecretImportState");
+    insert_gui_ts_type::<NativeSecretImportOutcome>(
+        &mut files,
+        &config,
+        "NativeSecretImportOutcome",
+    );
 
     let mut index_content = String::from(
         "// SPDX-License-Identifier: Apache-2.0\n// Ce fichier a été généré automatiquement par unleash-gui (ts-rs).\n// Ne pas modifier manuellement.\n\n",

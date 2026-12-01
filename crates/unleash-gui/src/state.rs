@@ -19,6 +19,7 @@ use unleash_client::{
     EventSynchronizer, IpcConnection, UnleashClient,
 };
 use unleash_domain::{RequestId, Revision};
+use unleash_platform::{KeyringPort, UnavailableOsKeyring};
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, EventEnvelope, OperationKind,
     OperationName, ProtocolVersion, QueryEnvelope, QueryResponse,
@@ -29,6 +30,8 @@ use crate::commands::{
 };
 use crate::errors::GuiError;
 use crate::registry::{ensure_operation_kind, validate_exposed_operation};
+use crate::secret_bridge::{NativeSecretReader, PlatformSecretPromptReader};
+use crate::update_bridge::GuiUpdaterPolicy;
 
 /// Lot borné poussé vers la `WebView` via [`tauri::ipc::Channel`].
 #[derive(Debug, Clone, Serialize, TS)]
@@ -84,13 +87,28 @@ fn map_sync_update(update: EventSyncUpdate) -> Result<GuiStreamNotification, Gui
 }
 
 /// État partagé de l'hôte Tauri `unleash-gui` (présentation et adaptateur IPC uniquement).
-#[derive(Debug)]
 pub struct GuiAppState {
     client_config: RwLock<Option<ClientConfig>>,
     client: Mutex<Option<UnleashClient>>,
     correlation_queue: Mutex<CommandCorrelationQueue>,
     stream_task: std::sync::Mutex<Option<JoinHandle<()>>>,
     next_seq: Arc<AtomicU64>,
+    secret_reader: Arc<dyn NativeSecretReader>,
+    secret_keyring: Arc<dyn KeyringPort>,
+    secret_prompt_lock: Arc<std::sync::Mutex<()>>,
+    updater_policy: Option<GuiUpdaterPolicy>,
+}
+
+impl core::fmt::Debug for GuiAppState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GuiAppState")
+            .field("client_config", &self.client_config)
+            .field("next_seq", &self.next_seq)
+            .field("secret_reader", &"[REDACTED_NATIVE_READER]")
+            .field("secret_keyring", &"[REDACTED_KEYRING]")
+            .field("updater_configured", &self.updater_policy.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for GuiAppState {
@@ -123,7 +141,58 @@ impl GuiAppState {
             correlation_queue: Mutex::new(correlation_queue),
             stream_task: std::sync::Mutex::new(None),
             next_seq: Arc::new(AtomicU64::new(seed.saturating_mul(1024).saturating_add(1))),
+            secret_reader: Arc::new(PlatformSecretPromptReader::default()),
+            secret_keyring: Arc::new(UnavailableOsKeyring::new(
+                "Aucun backend de trousseau OS signé configuré sur cet hôte (EXT-DIST)",
+            )),
+            secret_prompt_lock: Arc::new(std::sync::Mutex::new(())),
+            updater_policy: None,
         }
+    }
+
+    /// Remplace le lecteur natif de secrets (utilisé par les tests d'intégration `BeginSecretImport`).
+    #[must_use]
+    pub fn with_secret_reader(mut self, reader: Arc<dyn NativeSecretReader>) -> Self {
+        self.secret_reader = reader;
+        self
+    }
+
+    /// Injecte le backend [`KeyringPort`] utilisé pour persister réellement les secrets importés.
+    #[must_use]
+    pub fn with_secret_keyring(mut self, keyring: Arc<dyn KeyringPort>) -> Self {
+        self.secret_keyring = keyring;
+        self
+    }
+
+    /// Épingle la politique hôte de mise à jour [`GuiUpdaterPolicy`] (`ADR-14`, `Q-16`, `EXT-DIST`).
+    #[must_use]
+    pub fn with_updater_policy(mut self, policy: GuiUpdaterPolicy) -> Self {
+        self.updater_policy = Some(policy);
+        self
+    }
+
+    /// Retourne le lecteur natif de secrets actif pour l'hôte desktop.
+    #[must_use]
+    pub fn secret_reader(&self) -> Arc<dyn NativeSecretReader> {
+        Arc::clone(&self.secret_reader)
+    }
+
+    /// Retourne le coffre [`KeyringPort`] actif pour la persistance des secrets importés.
+    #[must_use]
+    pub fn secret_keyring(&self) -> Arc<dyn KeyringPort> {
+        Arc::clone(&self.secret_keyring)
+    }
+
+    /// Retourne le verrou sérialisant les captures natives concurrentes sur le terminal/dialogue.
+    #[must_use]
+    pub fn secret_prompt_lock(&self) -> Arc<std::sync::Mutex<()>> {
+        Arc::clone(&self.secret_prompt_lock)
+    }
+
+    /// Retourne la politique hôte de mise à jour épinglée si configurée (`None` = *fail-closed*).
+    #[must_use]
+    pub fn updater_policy(&self) -> Option<&GuiUpdaterPolicy> {
+        self.updater_policy.as_ref()
     }
 
     fn stop_active_stream(&self) {

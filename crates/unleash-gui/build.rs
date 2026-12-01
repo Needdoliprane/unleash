@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Script de build Tauri 2 déclarant explicitement les 203 commandes exposées au manifeste ACL.
+//! Script de build Tauri 2 déclarant explicitement les 206 commandes exposées au manifeste ACL.
 
 const EXPOSED_TAURI_COMMANDS: &[&str] = &[
+    "gui_apply_update",
+    "gui_check_update",
+    "gui_complete_native_secret_import",
     "gui_list_exposed_operations",
     "gui_render_markdown_ast",
     "gui_subscribe_events",
