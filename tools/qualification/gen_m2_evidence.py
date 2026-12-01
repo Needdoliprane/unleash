@@ -66,7 +66,7 @@ CI_GROUP = re.compile(r"^##\[group\]Run (.*)$")
 CI_ERROR = re.compile(r"^##\[error\](.*)$")
 CI_IMAGE = re.compile(r"^Image: (\S+)$")
 CI_VERSION = re.compile(r"^Version: (\S+)$")
-CI_TOOLCHAIN = re.compile(r"(\d+\.\d+\.\d+-[a-z0-9_]+-unknown-[a-z]+)")
+CI_TOOLCHAIN = re.compile(r"(\d+\.\d+\.\d+-[a-z0-9_]+-(?:unknown|apple)-[a-z0-9_-]+)")
 CONVENTION = re.compile(r"^(?:test_)?t[-_]f(\d{3})[-_](\d{3})(?![0-9])", re.IGNORECASE)
 CONVENTION_ANY = re.compile(r"(?<![a-z0-9])t[-_]f(\d{3})[-_](\d{3})(?![0-9])", re.IGNORECASE)
 FEATURE_PREFIX = re.compile(r"^(?:test_)?t[-_]f(\d{3})(?![0-9])", re.IGNORECASE)
@@ -241,6 +241,9 @@ def parse_test_log(text, label, path, kind, bench_pass=None):
             match = CI_TOOLCHAIN.search(line)
             if match and "toolchain" not in log["environment"]:
                 log["environment"]["toolchain"] = match.group(1)
+            if group is not None and log["groups"][group]["pass"] is None:
+                if "UNLEASH_LIVE_TESTS" in line or ("cargo test" in line and "--ignored" in line):
+                    log["groups"][group]["pass"] = "fixture"
             active = group is not None and log["groups"][group]["pass"] is not None
         else:
             match = SECTION.match(line)
@@ -529,11 +532,43 @@ def read_attachments(path):
 
 
 def read_ci_summary(path):
-    """Résumé d'une exécution de CI, tel que l'écrit le pilote de publication du dépôt."""
+    """Résumé d'une exécution de CI (JSON ``gh run view`` ou format texte du pilote)."""
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError as error:
         raise InputError("résumé de CI illisible : %s" % error)
+    if text.lstrip().startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError as error:
+            raise InputError("résumé de CI JSON illisible (%s) : %s" % (error, path))
+        jobs = OrderedDict()
+        for item in data.get("jobs") or []:
+            job_id = str(item.get("databaseId") or "")
+            if not job_id.isdigit():
+                continue
+            failed_steps = [
+                step.get("name", "?")
+                for step in item.get("steps") or []
+                if step.get("conclusion") == "failure"
+            ]
+            jobs[job_id] = {
+                "name": item.get("name", "?"),
+                "status": item.get("status", "?"),
+                "conclusion": item.get("conclusion", "?"),
+                "failed_steps": failed_steps,
+            }
+        summary = {
+            "run": str(data.get("databaseId") or ""),
+            "sha": data.get("headSha"),
+            "conclusion": data.get("conclusion"),
+            "status": data.get("status") or data.get("conclusion"),
+            "finished": data.get("updatedAt") or "",
+            "jobs": jobs,
+        }
+        if not (summary["run"] and summary["sha"] and summary["jobs"]):
+            raise InputError("résumé de CI JSON incomplet (databaseId, headSha, jobs attendus) : %s" % path)
+        return summary
     summary = {"run": None, "sha": None, "conclusion": None, "status": None, "finished": None, "jobs": OrderedDict()}
     for line in text.split("\n"):
         match = re.match(r"^exécution (\d+) : statut (\w+).*\((\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\)\s*$", line)
@@ -738,6 +773,20 @@ def classify_bench(record, bench_label):
     return "absent"
 
 
+def classify_ci(record):
+    """Statut d'un témoin lu dans les journaux de CI seuls."""
+    statuses = [test["status"] for _, (test, _) in record["statuses"].items()]
+    if "FAILED" in statuses:
+        return "failed"
+    if any(origin.endswith("/campaign") and test["status"] == "ok" for origin, (test, _) in record["statuses"].items()):
+        return "campaign_ok"
+    if any(origin.endswith("/fixture") and test["status"] == "ok" for origin, (test, _) in record["statuses"].items()):
+        return "fixture_ok"
+    if "ignored" in statuses:
+        return "ignored"
+    return "absent"
+
+
 def coverage(records, job_label):
     """Nombre de témoins de la ligne par statut sur un job de CI."""
     counts = OrderedDict([("ok", 0), ("FAILED", 0), ("ignored", 0), ("absent", 0)])
@@ -844,9 +893,16 @@ def render_environment(logs):
 def render_limits(context, line, result, ok, failed, ignored):
     """Limites honnêtes de la preuve : ce qui a tourné, où, et ce que la ligne demande en plus."""
     records = context["by_line"].get(line, {})
-    out = ["Preuve lue dans des journaux d'exécution par tools/qualification/gen_m2_evidence.py ; aucun test n'a été "
-           "relancé pour l'écrire. Campagne du banc Docker sur le commit %s (%s) ; étape « tests à binaires de fixture » "
-           "du même banc (%s)." % (context["sha"], context["bench_totals"]["campaign"], context["bench_totals"]["fixture"])]
+    has_bench = bool(context["bench_totals"])
+    if has_bench:
+        intro = ("Preuve lue dans des journaux d'exécution par tools/qualification/gen_m2_evidence.py ; aucun test n'a été "
+                 "relancé pour l'écrire. Campagne du banc Docker sur le commit %s (%s) ; étape « tests à binaires de fixture » "
+                 "du même banc (%s)." % (context["sha"], context["bench_totals"]["campaign"], context["bench_totals"]["fixture"]))
+    else:
+        intro = ("Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été "
+                 "relancé pour l'écrire. Exécution CI %s sur le commit %s (%s)." % (
+                     context["ci_summary"]["run"], context["sha"], context["ci_totals_text"]))
+    out = [intro]
     if not records:
         out.append("Résultat not_run : aucun test rattaché à cette ligne par la convention de nommage ne figure dans les "
                    "journaux. Information, pas un échec.")
@@ -855,19 +911,32 @@ def render_limits(context, line, result, ok, failed, ignored):
     else:
         counts = OrderedDict((kind, 0) for kind in ("campaign_ok", "fixture_ok", "failed", "ignored", "absent"))
         for record in records.values():
-            counts[classify_bench(record, context["bench_label"])] += 1
+            kind = classify_bench(record, context["bench_label"]) if has_bench else classify_ci(record)
+            counts[kind] += 1
         bases = ", ".join(sorted({record["by"] for record in records.values()}))
         parts = []
-        if counts["campaign_ok"]:
-            parts.append("%d « ok » dans la campagne du banc" % counts["campaign_ok"])
-        if counts["fixture_ok"]:
-            parts.append("%d ignoré(s) de la campagne et « ok » à l'étape « tests à binaires de fixture »" % counts["fixture_ok"])
-        if counts["failed"]:
-            parts.append("%d en échec dans le banc" % counts["failed"])
-        if counts["ignored"]:
-            parts.append("%d resté(s) ignoré(s)" % counts["ignored"])
-        if counts["absent"]:
-            parts.append("%d absent(s) des journaux du banc" % counts["absent"])
+        if has_bench:
+            if counts["campaign_ok"]:
+                parts.append("%d « ok » dans la campagne du banc" % counts["campaign_ok"])
+            if counts["fixture_ok"]:
+                parts.append("%d ignoré(s) de la campagne et « ok » à l'étape « tests à binaires de fixture »" % counts["fixture_ok"])
+            if counts["failed"]:
+                parts.append("%d en échec dans le banc" % counts["failed"])
+            if counts["ignored"]:
+                parts.append("%d resté(s) ignoré(s)" % counts["ignored"])
+            if counts["absent"]:
+                parts.append("%d absent(s) des journaux du banc" % counts["absent"])
+        else:
+            if counts["campaign_ok"]:
+                parts.append("%d « ok » en campagne CI" % counts["campaign_ok"])
+            if counts["fixture_ok"]:
+                parts.append("%d ignoré(s) de la campagne et « ok » à l'étape « tests à binaires de fixture » CI" % counts["fixture_ok"])
+            if counts["failed"]:
+                parts.append("%d en échec en CI" % counts["failed"])
+            if counts["ignored"]:
+                parts.append("%d resté(s) ignoré(s)" % counts["ignored"])
+            if counts["absent"]:
+                parts.append("%d absent(s) des journaux CI fournis" % counts["absent"])
         out.append("Témoins rattachés par la convention de nommage (%s) : %d, dont %s." % (bases, len(records), ", ".join(parts)))
     if ignored and result != "not_run":
         out.append("Témoins restés ignorés, non exécutés : %s." % ignored_text(ignored, context["bench_label"]))
@@ -948,9 +1017,11 @@ def environment_sentence(context, records):
     drift = "arbre Rust identique à celui du commit contrôlé"
     if context["drift"]:
         drift = "arbre Rust différent de celui du commit contrôlé par %d fichier(s), liste dans le rapport latéral" % len(context["drift"])
-    return ("Environnements : banc Docker (conteneur Linux sans réseau) et CI hébergée, exécution %s sur %s (%s) ; %s. "
+    prefix = ("Environnements : banc Docker (conteneur Linux sans réseau) et CI hébergée"
+              if context["bench_totals"] else "Environnements : CI hébergée uniquement")
+    return ("%s, exécution %s sur %s (%s) ; %s. "
             "La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés "
-            "n'y tournent sur aucun runner." % (context["ci_summary"]["run"], context["ci_summary"]["sha"], drift, " ; ".join(parts)))
+            "n'y tournent sur aucun runner." % (prefix, context["ci_summary"]["run"], context["ci_summary"]["sha"], drift, " ; ".join(parts)))
 
 
 # --------------------------------------------------------------------------- rapport latéral
@@ -986,7 +1057,9 @@ def render_side_report(context):
     """Rapport latéral : entrées, chiffres, lignes, rattachements proposés, anomalies."""
     c = context
     jobs = rust_jobs(c)
-    out = ["# Rapport latéral des preuves du jalon M2", "",
+    title = "# Rapport latéral des preuves du jalon M2" if set(c["features"]) == {"F003", "F011", "F012"} \
+        else "# Rapport latéral des preuves (%s)" % ", ".join(c["features"])
+    out = [title, "",
            "Généré par `tools/qualification/gen_m2_evidence.py` avec l'horodatage %s. Une nouvelle exécution l'écrase : "
            "ne pas l'éditer." % c["observed_at"], "",
            "Commit contrôlé : `%s`. Features : %s. Aucun test n'a été lancé pour ce rapport." % (
@@ -1025,14 +1098,13 @@ def render_side_report(context):
             out.append("| %s | %s | %d | %d | %d | %d | %d | %d | %d |" % (
                 cell(log["label"]), pass_kind, len(targets), totals["suites"], totals["passed"], totals["failed"],
                 totals["ignored"], totals["filtered"], totals["failed_suites"]))
-    header = ["Feature", "Test", "Preuve", "Exigence", "Statut", "Témoins", "Rattachement", "Banc : ok campagne / ok fixture / échec / ignoré / absent"]
+    header = ["Feature", "Test", "Preuve", "Exigence", "Statut", "Témoins", "Rattachement"]
+    if c["bench_totals"]:
+        header.append("Banc : ok campagne / ok fixture / échec / ignoré / absent")
     header += ["%s : ok / échec / ignoré / non exécuté" % cell(job["name"]) for job in jobs]
     out += ["", "## Lignes de test", "", "| %s |" % " | ".join(header), "|%s" % (" --- |" * len(header))]
     for line, info in c["dossier"].items():
         records = c["by_line"].get(line, {})
-        counts = OrderedDict((kind, 0) for kind in ("campaign_ok", "fixture_ok", "failed", "ignored", "absent"))
-        for record in records.values():
-            counts[classify_bench(record, c["bench_label"])] += 1
         bases = ", ".join(sorted({record["by"].split()[0] for record in records.values()})) or "—"
         extra = []
         for job in jobs:
@@ -1041,8 +1113,12 @@ def render_side_report(context):
                 continue
             marks = coverage(records, job["name"])
             extra.append("%d / %d / %d / %d" % (marks["ok"], marks["FAILED"], marks["ignored"], marks["absent"]))
-        row = [info["feature"], line, info["evidence"], info["requirement"], c["results"][line][0], str(len(records)), bases,
-               "%d / %d / %d / %d / %d" % (counts["campaign_ok"], counts["fixture_ok"], counts["failed"], counts["ignored"], counts["absent"])]
+        row = [info["feature"], line, info["evidence"], info["requirement"], c["results"][line][0], str(len(records)), bases]
+        if c["bench_totals"]:
+            counts = OrderedDict((kind, 0) for kind in ("campaign_ok", "fixture_ok", "failed", "ignored", "absent"))
+            for record in records.values():
+                counts[classify_bench(record, c["bench_label"])] += 1
+            row.append("%d / %d / %d / %d / %d" % (counts["campaign_ok"], counts["fixture_ok"], counts["failed"], counts["ignored"], counts["absent"]))
         row += extra
         out.append("| %s |" % " | ".join(row))
     out += ["", "## Rattachements proposés (hors convention, non comptés)", ""]
@@ -1122,17 +1198,24 @@ def run(args):
     if args.observed_at is None:
         print("avertissement : --observed-at absent, horodatage à l'heure courante (%s) ; la sortie n'est pas reproductible" % observed_at,
               file=sys.stderr)
+    if bool(args.campaign_log) != bool(args.fixture_log):
+        raise InputError("--campaign-log et --fixture-log doivent être fournis ensemble")
+    if not args.campaign_log and not (args.ci_summary and args.ci_job_log):
+        raise InputError("fournir (--campaign-log et --fixture-log) et/ou (--ci-summary avec --ci-job-log)")
     logs = []
-    for role, path, pass_kind in (("campagne", args.campaign_log, "campaign"), ("étape fixture", args.fixture_log, "fixture")):
-        try:
-            text = Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError as error:
-            raise InputError("journal %s illisible : %s" % (role, error))
-        log = parse_test_log(text, BENCH, str(path), "bench", pass_kind)
-        if log["sha"] != repo.sha:
-            raise InputError("journal %s : en-tête commit=%s, attendu %s" % (role, log["sha"], repo.sha))
-        logs.append(log)
-    bench_suites = len([item for item in logs[0]["targets"] if item["pass"] == "campaign"])
+    if args.campaign_log and args.fixture_log:
+        for role, path, pass_kind in (("campagne", args.campaign_log, "campaign"), ("étape fixture", args.fixture_log, "fixture")):
+            try:
+                text = Path(path).read_text(encoding="utf-8", errors="replace")
+            except OSError as error:
+                raise InputError("journal %s illisible : %s" % (role, error))
+            log = parse_test_log(text, BENCH, str(path), "bench", pass_kind)
+            if log["sha"] != repo.sha:
+                raise InputError("journal %s : en-tête commit=%s, attendu %s" % (role, log["sha"], repo.sha))
+            logs.append(log)
+        bench_suites = len([item for item in logs[0]["targets"] if item["pass"] == "campaign"])
+    else:
+        bench_suites = 0
     ci_summary = read_ci_summary(args.ci_summary) if args.ci_summary else None
     ci_logs = OrderedDict()
     drift = []
@@ -1157,10 +1240,13 @@ def run(args):
             logs.append(log)
     elif args.ci_job_log:
         raise InputError("--ci-job-log exige --ci-summary")
+    if not bench_suites:
+        bench_suites = max((len([item for item in log["targets"] if item["pass"] == "campaign"]) for log in ci_logs.values()), default=0)
     dossier = read_dossier(repo, features)
     commands = bench_commands(repo)
-    notes = read_notes(args.notes if args.notes is not None else here.with_name("m2-line-notes.json"))
-    attachments = read_attachments(args.attachments if args.attachments is not None else here.with_name("m2-attachments.json"))
+    is_m2 = set(features) == {"F003", "F011", "F012"}
+    notes = read_notes(args.notes if args.notes is not None else (here.with_name("m2-line-notes.json") if is_m2 else None))
+    attachments = read_attachments(args.attachments if args.attachments is not None else (here.with_name("m2-attachments.json") if is_m2 else None))
     records, anomalies = collect(logs, repo)
     proposals = propose(records, set(features), repo, attachments)
     for proposal in proposals.values():
@@ -1178,10 +1264,17 @@ def run(args):
             else:
                 totals["fixture"] = "%d tests exécutés, %d réussites, %d échec(s), %d ignoré(s)" % (
                     total["passed"] + total["failed"], total["passed"], total["failed"], total["ignored"])
+    ci_totals_parts = []
+    for log in ci_logs.values():
+        camp = suite_totals([item for item in log["targets"] if item["pass"] == "campaign"])
+        fix = suite_totals([item for item in log["targets"] if item["pass"] == "fixture"])
+        ci_totals_parts.append("%s : campagne %s ; fixture %d exécuté(s), %d réussites, %d échec(s)" % (
+            log["label"], campaign_totals_text(camp), fix["passed"] + fix["failed"], fix["passed"], fix["failed"]))
     context = {
         "sha": repo.sha, "features": features, "observed_at": observed_at, "logs": logs, "dossier": dossier,
         "records": records, "by_line": by_line, "results": results, "proposals": proposals, "anomalies": anomalies,
         "notes": notes, "bench_label": BENCH, "bench_totals": totals, "bench_suites": bench_suites,
+        "ci_totals_text": " ; ".join(ci_totals_parts),
         "ci_summary": ci_summary, "ci_summary_path": args.ci_summary, "ci_logs": ci_logs, "drift": drift,
         "roots": roots,
     }
@@ -1216,9 +1309,9 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Preuves EV d'un jalon lues dans des journaux d'exécution réels.")
-    parser.add_argument("--sha", required=True, help="commit contrôlé des journaux du banc")
-    parser.add_argument("--campaign-log", required=True, help="journal de la campagne de tests du banc")
-    parser.add_argument("--fixture-log", required=True, help="journal de l'étape « tests à binaires de fixture »")
+    parser.add_argument("--sha", required=True, help="commit contrôlé des journaux")
+    parser.add_argument("--campaign-log", help="journal de la campagne de tests du banc")
+    parser.add_argument("--fixture-log", help="journal de l'étape « tests à binaires de fixture »")
     parser.add_argument("--ci-summary", help="résumé d'exécution de CI écrit par le pilote de publication")
     parser.add_argument("--ci-job-log", action="append", default=[], metavar="ID=JOURNAL",
                         help="journal d'un job Rust de la CI, à répéter (exige --ci-summary)")

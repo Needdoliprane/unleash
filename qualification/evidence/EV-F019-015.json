@@ -1,0 +1,17 @@
+{
+  "evidence_id": "EV-F019-015",
+  "test_id": "T-F019-015",
+  "requirement_id": "REQ-AUTO-015",
+  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
+  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "environment": {
+    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
+    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+  },
+  "result": "passed",
+  "observed_at": "2026-12-01T13:56:10Z",
+  "artifacts": [
+    "crates/unleash-harness/tests/t_f019_automations.rs"
+  ],
+  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (nom du test) : 1, dont 1 « ok » en campagne CI. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 1 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 1 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F019-015 du dossier (tests.md) demande : « T-F019-015 → AC-F019-015 → EV-F019-015 | Rapport au watermark fixé avec succès partiel, preuves absentes, effet unknown, tentatives modèle refusées et supervision facturée ; reconstruire après reboot. Comparer projection canonique/template/digests, vérifier totaux mission et zéro nouvel appel de rédaction. ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+}
