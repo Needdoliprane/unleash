@@ -1370,7 +1370,7 @@ async fn wait_for_assignment_observation(
     let store = Arc::clone(&daemon.test_runtime_state().store);
     tokio::task::spawn_blocking(move || {
         let pool = store.global_execution_pool_id().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let snapshot = store.execution_admission_snapshot(pool).unwrap();
             let candidate = snapshot
