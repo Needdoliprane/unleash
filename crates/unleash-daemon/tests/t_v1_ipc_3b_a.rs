@@ -826,7 +826,7 @@ fn seed_core_admin_fixtures_offline(data_root: &Path) -> CoreFixtureIds {
 
             // Actions et processus non-live (identity_mismatch + outcome_unknown) préservés au boot
             for (aid, pid, st, auth_ref) in [
-                (act_mismatch, PROJECT_A, "in_flight", Some("auth-mis")),
+                (act_mismatch, PROJECT_A, "authorized", Some("auth-mis")),
                 (act_unk, PROJECT_A, "outcome_unknown", Some("auth-unk")),
             ] {
                 tx.execute(
@@ -1660,7 +1660,7 @@ fn seed_security_fixtures_offline(data_root: &Path) -> SecurityFixtureIds {
                     "approval_required",
                     Some("scope:write:ext"),
                     approval_dig_s,
-                    Some("auth-app"),
+                    None,
                 ),
                 (
                     act_unk_rec,
