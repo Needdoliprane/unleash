@@ -2975,6 +2975,67 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
     );
     assert_eq!(blocked_rcpt_q.code, ErrorCode::NotFoundOrHidden);
 
+    // 4g) Même garantie sur payload 1-segment (<= 1 MiB) : Backpressure retourne ClientError::Remote (jamais Disconnected)
+    let open_single_cid = CommandId::from_u128(0xE2ED_100C);
+    let open_single_seg0 =
+        ClientUploadSegment::from_bytes(open_single_cid, 0, 2, 0, b"id,label\n").unwrap();
+    cli.connection_mut()
+        .send_json_frame(&open_single_seg0, "ClientUploadSegment")
+        .await
+        .unwrap();
+
+    assert!(sample_csv.len() <= usize::try_from(cli.hello().suggested_segment_bytes).unwrap());
+    let single_blocked_cid = CommandId::from_u128(0xE2ED_100D);
+    let mut single_blocked_q = CommandCorrelationQueue::in_memory();
+    single_blocked_q
+        .enqueue(
+            CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(seq.next()),
+                command_id: single_blocked_cid,
+                authority_generation: auth,
+                actor_ref: None,
+                project_id: Some(pid),
+                aggregate_id: Uuid::from_u128(0xE2ED_100D),
+                expected_revision: Revision::INITIAL,
+                command_type: "ImportAutomationData".to_owned(),
+                payload: serde_json::from_value(json!({
+                    "source": {
+                        "kind": "client_upload",
+                        "byte_length": sample_csv.len(),
+                        "sha256": Sha256Digest::from_bytes(sample_csv)
+                    }
+                }))
+                .unwrap(),
+            },
+            1_008,
+        )
+        .unwrap();
+    let single_slot_err = expect_remote_err(
+        cli.upload_and_submit(
+            &mut single_blocked_q,
+            single_blocked_cid,
+            RequestId::from_u128(seq.next()),
+            sample_csv,
+            1_009,
+        )
+        .await,
+    );
+    assert_eq!(single_slot_err.code, ErrorCode::ResourceBusy);
+    assert_eq!(single_slot_err.reason_code, Some(ReasonCode::Backpressure));
+
+    cli.reconnect().await.unwrap();
+    let single_blocked_rcpt_q = expect_remote_err(
+        cli.query(&qry_env(
+            &seq,
+            Some(pid),
+            "GetCommandReceipt",
+            json!({ "command_id": single_blocked_cid }),
+        ))
+        .await,
+    );
+    assert_eq!(single_blocked_rcpt_q.code, ErrorCode::NotFoundOrHidden);
+
     let mut reuse_q = CommandCorrelationQueue::in_memory();
     let reuse_env = CommandEnvelope {
         protocol_version: ProtocolVersion,

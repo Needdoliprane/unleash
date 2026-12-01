@@ -35,7 +35,9 @@ use unleash_action_broker::{
     IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
     PlatformKeyringSecretStore, ScopeKind, compute_effective_authority,
 };
-use unleash_client::{ClientConfig, ClientError, CommandCorrelationQueue, UnleashClient};
+use unleash_client::{
+    ClientConfig, ClientError, CommandCorrelationQueue, CorrelationState, UnleashClient,
+};
 use unleash_daemon::{
     AuthVerifierPort, AuthenticatedSession, Capability, DaemonConfig, DaemonHandle,
     DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
@@ -2456,7 +2458,56 @@ async fn m6_audit_03_identity_and_authority_anti_spoofing() {
         assert_eq!(err.code, ErrorCode::CapabilityDenied, "Probe sur {verb}");
     }
 
-    // 3f. Rejet ClientUploadSegment + fermeture propre + audit sur Worker et Probe (M2)
+    // 3f. Rejet ClientUploadSegment + upload_and_submit 1-segment (CapabilityDenied, jamais Disconnected) sur Worker et Probe (M2, E1)
+    let w_upload_cid = CommandId::from_u128(seq.next());
+    let w_payload = b"id,v\n1,2\n";
+    let mut worker_upload_q = CommandCorrelationQueue::in_memory();
+    worker_upload_q
+        .enqueue(
+            CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(seq.next()),
+                command_id: w_upload_cid,
+                authority_generation: auth,
+                actor_ref: None,
+                project_id: Some(PROJECT_A),
+                aggregate_id: w_upload_cid.as_uuid(),
+                expected_revision: Revision::INITIAL,
+                command_type: String::from("ImportAutomationData"),
+                payload: serde_json::from_value(json!({
+                    "source": {
+                        "kind": "client_upload",
+                        "byte_length": w_payload.len(),
+                        "sha256": Sha256Digest::from_bytes(w_payload)
+                    }
+                }))
+                .unwrap(),
+            },
+            2_001,
+        )
+        .unwrap();
+    let w_submit_err = expect_remote_err(
+        worker_a
+            .upload_and_submit(
+                &mut worker_upload_q,
+                w_upload_cid,
+                RequestId::from_u128(seq.next()),
+                w_payload,
+                2_002,
+            )
+            .await,
+    );
+    assert_eq!(w_submit_err.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        w_submit_err.reason_code,
+        Some(ReasonCode::OperationNotAuthorized)
+    );
+    assert!(matches!(
+        worker_upload_q.get(w_upload_cid).unwrap().state,
+        CorrelationState::Failed { .. }
+    ));
+    worker_a.reconnect().await.unwrap();
+
     for (label, client) in [("worker_a", &mut worker_a), ("probe", &mut probe)] {
         let upload_cmd = CommandId::from_u128(seq.next());
         let seg = ClientUploadSegment::from_bytes(upload_cmd, 0, 1, 0, b"id,v\n1,2\n").unwrap();
