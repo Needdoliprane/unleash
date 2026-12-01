@@ -325,7 +325,7 @@ impl DaemonHarness {
                 "mission_id": mission_id,
                 "invocation_id": null,
                 "purpose_key": purpose_key,
-                "reuse_policy": "never_reuse",
+                "reuse_policy": "reuse_compatible",
                 "scope_id": project_id.to_string(),
                 "scope_revision": scope_revision,
                 "worktree_id": null,
@@ -651,6 +651,7 @@ fn seed_core_admin_fixtures_offline(data_root: &Path) -> CoreFixtureIds {
     let alpha_snap1 = snapshot_alpha1.clone();
     let alpha_snap2 = snapshot_alpha2.clone();
     let beta_snap1 = snapshot_beta1.clone();
+    let owner_principal = format!("uid:{}", store.config().owner_uid);
 
     store
         .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
@@ -665,12 +666,7 @@ fn seed_core_admin_fixtures_offline(data_root: &Path) -> CoreFixtureIds {
             let d3 = Sha256Digest::from_bytes(b"obj-del-a").as_prefixed_str();
             let d4 = Sha256Digest::from_bytes(b"obj-del-b").as_prefixed_str();
 
-            let principal_id = "uid:fixture-core";
-            tx.execute(
-                "INSERT INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
-                 VALUES(?1, 'user', 'actor:fixture-core', 'active', ?2)",
-                params![principal_id, now_ms],
-            )?;
+            let principal_id = owner_principal.as_str();
 
             for (aid, lvl, parent, pid) in [
                 (n2_a, "N+2", None, PROJECT_A),
@@ -1661,7 +1657,7 @@ fn seed_security_fixtures_offline(data_root: &Path) -> SecurityFixtureIds {
                 (
                     act_approval,
                     PROJECT_A,
-                    "awaiting_approval",
+                    "approval_required",
                     Some("scope:write:ext"),
                     approval_dig_s,
                     Some("auth-app"),
@@ -2580,11 +2576,14 @@ fn seed_adversarial_fixtures_offline(data_root: &Path) -> AdversarialFixtureIds 
 
     let ag_a = AgentId::from_u128(0x3ba6_0001);
     let ag_b = AgentId::from_u128(0x3ba6_0002);
+    let ag_a2 = AgentId::from_u128(0x3ba6_0003);
     let sess_a = SessionId::from_u128(0x3ba6_0010);
     let sess_b = SessionId::from_u128(0x3ba6_0011);
+    let sess_a2 = SessionId::from_u128(0x3ba6_0012);
     let man_live = ManifestId::from_u128(0x3ba6_0020);
     let man_purged = ManifestId::from_u128(0x3ba6_0021);
     let man_b_live = ManifestId::from_u128(0x3ba6_0022);
+    let man_live2 = ManifestId::from_u128(0x3ba6_0023);
     let inv_purged_man = InvocationId::from_u128(0x3ba6_0030);
     let inv_budget_exhausted = InvocationId::from_u128(0x3ba6_0031);
     let inv_resumable_b = InvocationId::from_u128(0x3ba6_0032);
@@ -2621,23 +2620,32 @@ fn seed_adversarial_fixtures_offline(data_root: &Path) -> AdversarialFixtureIds 
                 params![purged_s, now_ms, PROJECT_A.to_string()],
             )?;
             tx.execute(
-                "INSERT INTO agents(agent_id, level, project_id, state, revision) VALUES(?1, 'N+1', ?2, 'active', 1), (?3, 'N+1', ?4, 'active', 1)",
-                params![ag_a.to_string(), PROJECT_A.to_string(), ag_b.to_string(), PROJECT_B.to_string()],
+                "INSERT INTO agents(agent_id, level, project_id, state, revision)
+                 VALUES(?1, 'N+1', ?2, 'active', 1), (?3, 'N+1', ?4, 'active', 1), (?5, 'N+1', ?2, 'active', 1)",
+                params![
+                    ag_a.to_string(),
+                    PROJECT_A.to_string(),
+                    ag_b.to_string(),
+                    PROJECT_B.to_string(),
+                    ag_a2.to_string(),
+                ],
             )?;
             tx.execute(
                 "INSERT INTO sessions(session_id, agent_id, head_manifest_id, revision, state, created_at_ms)
-                 VALUES(?1, ?2, NULL, 1, 'open', ?3), (?4, ?5, NULL, 1, 'open', ?3)",
+                 VALUES(?1, ?2, NULL, 1, 'open', ?3), (?4, ?5, NULL, 1, 'open', ?3), (?6, ?7, NULL, 1, 'open', ?3)",
                 params![
                     sess_a.to_string(),
                     ag_a.to_string(),
                     now_ms,
                     sess_b.to_string(),
                     ag_b.to_string(),
+                    sess_a2.to_string(),
+                    ag_a2.to_string(),
                 ],
             )?;
             tx.execute(
                 "INSERT INTO context_manifests(manifest_id, session_id, base_session_revision, content_hash, schema_version, created_at_ms)
-                 VALUES(?1, ?2, 0, ?3, 1, ?4), (?5, ?2, 1, ?6, 1, ?4), (?7, ?8, 0, ?3, 1, ?4)",
+                 VALUES(?1, ?2, 0, ?3, 1, ?4), (?5, ?2, 1, ?6, 1, ?4), (?7, ?8, 0, ?3, 1, ?4), (?9, ?10, 0, ?3, 1, ?4)",
                 params![
                     man_live.to_string(),
                     sess_a.to_string(),
@@ -2647,6 +2655,8 @@ fn seed_adversarial_fixtures_offline(data_root: &Path) -> AdversarialFixtureIds 
                     purged_s,
                     man_b_live.to_string(),
                     sess_b.to_string(),
+                    man_live2.to_string(),
+                    sess_a2.to_string(),
                 ],
             )?;
             tx.execute(
@@ -2662,7 +2672,7 @@ fn seed_adversarial_fixtures_offline(data_root: &Path) -> AdversarialFixtureIds 
             tx.execute(
                 "INSERT INTO invocations(invocation_id, agent_id, session_id, trigger_event_id, effective_bundle_hash, context_manifest_id, state, wait_reason, admission_class, revision, created_at_ms)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'waiting_durable', 'timer', NULL, 1, ?7),
-                       (?8, ?2, ?3, ?4, ?5, ?9, 'waiting_durable', 'timer', NULL, 1, ?7),
+                       (?8, ?14, ?15, ?4, ?5, ?9, 'waiting_durable', 'timer', NULL, 1, ?7),
                        (?10, ?11, ?12, ?4, ?5, ?13, 'waiting_durable', 'timer', NULL, 1, ?7)",
                 params![
                     inv_purged_man.to_string(),
@@ -2673,11 +2683,13 @@ fn seed_adversarial_fixtures_offline(data_root: &Path) -> AdversarialFixtureIds 
                     man_purged.to_string(),
                     now_ms,
                     inv_budget_exhausted.to_string(),
-                    man_live.to_string(),
+                    man_live2.to_string(),
                     inv_resumable_b.to_string(),
                     ag_b.to_string(),
                     sess_b.to_string(),
                     man_b_live.to_string(),
+                    ag_a2.to_string(),
+                    sess_a2.to_string(),
                 ],
             )?;
             tx.execute(
