@@ -174,8 +174,7 @@ pub async fn run(args: &DevSeedArgs, timeout: Duration) -> Result<Value, CliErro
     let stopped = session.stop(timeout).await;
     let seeded = seeded?;
     stopped?;
-    let outcome = seeded.outcome;
-    Ok(build_report(&root, outcome, &seeded.fixture))
+    Ok(build_report(&root, &seeded.outcome, &seeded.fixture))
 }
 
 /// Pose le jeu et le dépôt de fixture sur un daemon déjà démarré et connecté (tests et
@@ -188,10 +187,10 @@ pub async fn seed_connected(
     root: &Path,
 ) -> Result<Value, CliError> {
     let seeded = seed_with_client(client, root).await?;
-    Ok(build_report(root, seeded.outcome, &seeded.fixture))
+    Ok(build_report(root, &seeded.outcome, &seeded.fixture))
 }
 
-fn build_report(root: &Path, outcome: Outcome, fixture: &fixture::Fixture) -> Value {
+fn build_report(root: &Path, outcome: &Outcome, fixture: &fixture::Fixture) -> Value {
     let mode = if outcome.replayed.is_empty() {
         "seeded"
     } else if outcome.applied.is_empty() {
