@@ -47,7 +47,7 @@ use unleash_protocol::dto::{
     SearchResourcesResponse, VersionDiffResponse,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, HelloRequest, IpcError,
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, GitObjectId, HelloRequest, IpcError,
     ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, canonicalize_to_vec,
 };
 use unleash_store::{
@@ -314,8 +314,21 @@ fn seed_discovery_receipt(
     let i_cmd_id = Uuid::new_v4();
     let d_cmd_id = Uuid::new_v4();
     let q_cmd_id = Uuid::new_v4();
-    let bytes = canonicalize_to_vec(&json!({"ok": true, "disc": disc_id})).unwrap();
-    let content_hash = Sha256Digest::from_bytes(&bytes);
+    let bytes = canonicalize_to_vec(&json!({
+        "schema_version": "unleash.discovery.v1",
+        "receipt_id": disc_id,
+        "decision": "proceed",
+        "freshness": "valid",
+        "validation_basis": {"scope_ref": project_id}
+    }))
+    .unwrap();
+    let content_hash = stage_cas_object(
+        store,
+        &bytes,
+        "application/json",
+        "discovery_receipt",
+        &disc_id.to_string(),
+    );
     let _ = store.register_principal("uid:fixture", "user", "uid:fixture");
     store
         .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
@@ -4444,4 +4457,1566 @@ async fn setup_git_repo(repo: &Path) -> (String, String, String) {
 
 async fn read_git_ref_oid(repo: &Path, target_ref: &str) -> String {
     git_exec(repo, &["show-ref", "--verify", "--hash", target_ref]).await
+}
+
+fn seed_custom_discovery_receipt(
+    store: &UnleashStore,
+    disc_id: DiscoveryReceiptId,
+    project_id: ProjectId,
+    auth_gen: unleash_domain::AuthorityGeneration,
+    decision: &str,
+    cas_doc: &Value,
+    valid_until_offset_ms: i64,
+) {
+    let query_id = Uuid::new_v4();
+    let intent_id = Uuid::new_v4();
+    let i_rcpt_id = Uuid::new_v4();
+    let rcpt_id = Uuid::new_v4();
+    let q_rcpt_id = Uuid::new_v4();
+    let i_cmd_id = Uuid::new_v4();
+    let d_cmd_id = Uuid::new_v4();
+    let q_cmd_id = Uuid::new_v4();
+    let bytes = canonicalize_to_vec(cas_doc).unwrap();
+    let content_hash = stage_cas_object(
+        store,
+        &bytes,
+        "application/json",
+        "discovery_receipt",
+        &disc_id.to_string(),
+    );
+    let decision_owned = decision.to_owned();
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let actor = format!("uid:{}", effective_uid());
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                 VALUES(?1, 'user', ?1, 'active', ?2)",
+                rusqlite::params![actor, now.as_i64()],
+            );
+            for (rid, cid) in [
+                (i_rcpt_id, i_cmd_id),
+                (q_rcpt_id, q_cmd_id),
+                (rcpt_id, d_cmd_id),
+            ] {
+                tx.execute(
+                    "INSERT INTO command_receipts(
+                        actor_id, command_id, authority_generation, receipt_id, request_id,
+                        command_type, command_digest, aggregate_id, state, response_state,
+                        response_json, response_retained_until_ms, committed_at_ms
+                     ) VALUES(?1, ?2, ?3, ?4, ?2, 'RecordDiscoveryDecision', ?5, ?2, 'completed', 'full', '{}', ?6, ?7)",
+                    rusqlite::params![
+                        actor,
+                        cid.to_string(),
+                        auth_gen.to_string(),
+                        rid.to_string(),
+                        content_hash.as_prefixed_str(),
+                        now.as_i64() + 86_400_000,
+                        now.as_i64(),
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO work_intents(
+                    intent_id, project_id, mission_id, category, objective,
+                    constraints_json, owner_principal_id, authority_generation,
+                    command_receipt_id, revision, created_at_ms
+                 ) VALUES(?1, ?2, NULL, 'technical_resource', 'discovery', '[]', ?3, ?4, ?5, 1, ?6)",
+                rusqlite::params![
+                    intent_id.to_string(),
+                    project_id.to_string(),
+                    actor,
+                    auth_gen.to_string(),
+                    i_rcpt_id.to_string(),
+                    now.as_i64(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO discovery_queries(
+                    query_id, project_id, project_revision, intent_id, intent_revision,
+                    mission_id, mission_revision, command_id, owner_principal_id,
+                    authority_generation, command_receipt_id, request_json, page_json,
+                    coverage_ref, catalog_revision, observed_at_ms
+                 ) VALUES(?1, ?2, 1, ?3, 1, NULL, NULL, ?4, ?5, ?6, ?7, '{}', '{}', 'local', 1, ?8)",
+                rusqlite::params![
+                    query_id.to_string(),
+                    project_id.to_string(),
+                    intent_id.to_string(),
+                    q_cmd_id.to_string(),
+                    actor,
+                    auth_gen.to_string(),
+                    q_rcpt_id.to_string(),
+                    now.as_i64(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO discovery_query_access_observations(query_id, actor_suspensions_json)
+                 VALUES(?1, '[]')",
+                [query_id.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO discovery_receipts(discovery_receipt_id, authority_generation, decision, content_hash, created_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    disc_id.to_string(),
+                    auth_gen.to_string(),
+                    decision_owned,
+                    content_hash.as_prefixed_str(),
+                    now.as_i64(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO discovery_receipt_details(
+                    discovery_receipt_id, decision_id, command_receipt_id, project_id,
+                    query_id, owner_principal_id, object_generation, valid_until_ms
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                rusqlite::params![
+                    disc_id.to_string(),
+                    Uuid::new_v4().to_string(),
+                    rcpt_id.to_string(),
+                    project_id.to_string(),
+                    query_id.to_string(),
+                    actor,
+                    now.as_i64() + valid_until_offset_ms,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn t_3b_d_07_delta_fixes_regression_coverage() {
+    let data = local_test_dir("w3bd-delta7-dat").unwrap();
+    let rdv = local_test_dir("w3bd-delta7-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let proj_b = ProjectId::from_u128(0x70B2);
+    let mission_b = Uuid::from_u128(0x70B2_0001);
+    let disc_wrong_role = DiscoveryReceiptId::from_u128(0xD701);
+    let disc_block = DiscoveryReceiptId::from_u128(0xD702);
+    let disc_expired = DiscoveryReceiptId::from_u128(0xD703);
+    let disc_other_proj = DiscoveryReceiptId::from_u128(0xD704);
+    let disc_reuse_ok = DiscoveryReceiptId::from_u128(0xD705);
+    let acc_uuid = Uuid::from_u128(0x7100_0001);
+    let acc_id = acc_uuid.to_string();
+    let sec_id = String::from("sec-delta7-mcp");
+    let res_a_id = String::from("res-delta7-a");
+    let cand_rec_uuid = Uuid::from_u128(0x7200_0001);
+    let obs_a_id = EvidenceId::from_u128(0x7300_0001);
+    let claim_a_id = EvidenceId::from_u128(0x7300_0002);
+    let claim_b_id = EvidenceId::from_u128(0x7300_0003);
+    let act_a_id = ActionId::from_u128(0x7300_0010);
+    let act_b_id = ActionId::from_u128(0x7300_0011);
+
+    let repo_dir = local_test_dir("w3bd-git-d7").unwrap();
+    let (old_oid, new_oid, _div) = setup_git_repo(repo_dir.path()).await;
+    let git_repo_path = repo_dir.path().to_path_buf();
+
+    let mut cfg = StoreConfig::new(data.path());
+    cfg.owner_uid = effective_uid();
+
+    let acc_seed = acc_id.clone();
+    let sec_seed = sec_id.clone();
+    let res_seed = res_a_id.clone();
+    let old_oid_seed = old_oid.clone();
+    let new_oid_seed = new_oid.clone();
+    let (proj_a, snap_sha_hex) = tokio::task::spawn_blocking(move || {
+        let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
+        let actor_str = actor.to_string();
+        let (fixture, create_run_cmd, caller) = workflow_run::prepare(
+            cfg,
+            actor.clone(),
+            AgentLevel::N,
+            |wf, scope, project| {
+                *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
+                    "scope_id": project.to_string(),
+                    "scope_revision": 1
+                });
+                *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(20);
+                *wf.pointer_mut("/bindings/future/capability_ceiling")
+                    .unwrap() = json!(["fs.read"]);
+                let reuse_slot = wf.pointer("/bindings/future").unwrap().clone();
+                wf.pointer_mut("/bindings")
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(String::from("future_reuse"), reuse_slot);
+                let mut develop = wf.get("body").unwrap().clone();
+                develop
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("binding".to_owned(), json!("developer"));
+                let mut review = develop.clone();
+                review
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("id".to_owned(), json!("review"));
+                review
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("binding".to_owned(), json!("future"));
+                let mut review_reuse = develop.clone();
+                review_reuse
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("id".to_owned(), json!("review_reuse"));
+                review_reuse
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("binding".to_owned(), json!("future_reuse"));
+                wf.as_object_mut().unwrap().insert(
+                    "body".to_owned(),
+                    json!({
+                        "kind": "sequence",
+                        "id": "main",
+                        "steps": [develop, review, review_reuse]
+                    }),
+                );
+            },
+        );
+        let proj_a = create_run_cmd.project_id.unwrap();
+        let rule = json!({
+            "id": "output-shape", "validator": "json_schema", "phase": "completion",
+            "severity": "required", "on_unknown": "block", "parameters": {"target": "output"}
+        });
+        let skill_v2 = json!({
+            "schema_version": "unleash.skill.v1",
+            "skill_id": "skill.fixture",
+            "version": 2,
+            "scope": {"kind": "project", "owner_id": proj_a},
+            "name": "Skill v2",
+            "description": "Skill tardive",
+            "instructions": "Return JSON.",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "object"},
+            "requested_capabilities": ["fs.read"],
+            "tools": [],
+            "resources": [],
+            "acl": {"read_scopes": ["project"], "requested_grants": []},
+            "evaluation_policy": {"required_checks": ["schema"], "judge_policy": "none"},
+            "contract": {"contract_id": "contract.fixture", "version": 1, "rules": [rule]},
+            "provenance": {
+                "author": format!("uid:{}", effective_uid()),
+                "source_uri": null,
+                "license": "Apache-2.0",
+                "discovery_receipt_id": "skill-v2-disc",
+                "derived_from": []
+            }
+        });
+        workflow_run::publish_scoped_fixture_version(
+            &fixture,
+            &actor.to_string(),
+            "skill",
+            ("project", &proj_a.to_string()),
+            "skill.fixture",
+            ("skill-v2", 2),
+            &skill_v2,
+        );
+        let mut role_v2 = workflow_run::workflow_task::fixture_role(
+            "role.fixture",
+            "role-v2-disc",
+            "N",
+            proj_a,
+            &actor.to_string(),
+        );
+        let skill_ref = json!({
+            "id": "skill.fixture",
+            "version": 2,
+            "scope": {"kind": "project", "owner_id": proj_a}
+        });
+        role_v2
+            .as_object_mut()
+            .unwrap()
+            .insert("version".to_owned(), json!(2));
+        role_v2
+            .as_object_mut()
+            .unwrap()
+            .insert("entry_skill".to_owned(), skill_ref.clone());
+        role_v2
+            .as_object_mut()
+            .unwrap()
+            .insert("skills".to_owned(), json!([skill_ref]));
+        role_v2
+            .as_object_mut()
+            .unwrap()
+            .insert("requested_capabilities".to_owned(), json!(["fs.read"]));
+        workflow_run::publish_scoped_fixture_version(
+            &fixture,
+            &actor.to_string(),
+            "role",
+            ("project", &proj_a.to_string()),
+            "role.fixture",
+            ("role-v2", 2),
+            &role_v2,
+        );
+        let prepared = fixture
+            .store
+            .create_prepared_workflow_run(create_run_cmd, caller.clone())
+            .unwrap();
+        let mut start_cmd = fixture.envelope(
+            23,
+            RUN.as_uuid(),
+            prepared.receipt().new_revision,
+            "StartRun",
+        );
+        start_cmd.payload = Map::new();
+        let _ = fixture
+            .store
+            .start_prepared_workflow_run(start_cmd, caller)
+            .unwrap();
+
+        let auth_gen = fixture
+            .store
+            .read_snapshot(|conn, _| {
+                let s: String = conn.query_row(
+                    "SELECT authority_generation FROM daemon_state WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(s.parse::<unleash_domain::AuthorityGeneration>().unwrap())
+            })
+            .unwrap();
+
+        seed_custom_discovery_receipt(
+            &fixture.store,
+            disc_wrong_role,
+            proj_a,
+            auth_gen,
+            "reuse",
+            &json!({
+                "schema_version": "unleash.discovery.v1",
+                "receipt_id": disc_wrong_role,
+                "decision": "reuse",
+                "freshness": "valid",
+                "target_resource_id": "role.other",
+                "validation_basis": {"scope_ref": proj_a}
+            }),
+            86_400_000,
+        );
+        seed_custom_discovery_receipt(
+            &fixture.store,
+            disc_block,
+            proj_a,
+            auth_gen,
+            "block",
+            &json!({
+                "schema_version": "unleash.discovery.v1",
+                "receipt_id": disc_block,
+                "decision": "block",
+                "freshness": "valid",
+                "validation_basis": {"scope_ref": proj_a}
+            }),
+            86_400_000,
+        );
+        seed_custom_discovery_receipt(
+            &fixture.store,
+            disc_expired,
+            proj_a,
+            auth_gen,
+            "proceed",
+            &json!({
+                "schema_version": "unleash.discovery.v1",
+                "receipt_id": disc_expired,
+                "decision": "proceed",
+                "freshness": "valid",
+                "validation_basis": {"scope_ref": proj_a}
+            }),
+            -60_000,
+        );
+        seed_custom_discovery_receipt(
+            &fixture.store,
+            disc_reuse_ok,
+            proj_a,
+            auth_gen,
+            "reuse",
+            &json!({
+                "schema_version": "unleash.discovery.v1",
+                "receipt_id": disc_reuse_ok,
+                "decision": "reuse",
+                "freshness": "valid",
+                "target_resource_id": "role.fixture",
+                "target_version_ref": "2",
+                "validation_basis": {"scope_ref": proj_a}
+            }),
+            86_400_000,
+        );
+
+        fixture
+            .store
+            .register_principal(
+                HARNESS_SERVICE_PRINCIPAL,
+                "service",
+                HARNESS_SERVICE_PRINCIPAL,
+            )
+            .unwrap();
+        let snap_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let snap_id = "snap-delta7-judg";
+        let obs_hash = stage_cas_object(
+            &fixture.store,
+            b"{\"exit_code\":0}",
+            "application/json",
+            "evidence",
+            &obs_a_id.to_string(),
+        );
+        let claim_doc = json!({
+            "claim_id": "claim",
+            "subject": {
+                "subject_id": "cand-d7",
+                "subject_revision": 1,
+                "scope_id": "scope",
+                "scope_revision": 1,
+                "snapshot_ref": {"kind": "git_tree", "id": snap_id, "sha256": snap_sha}
+            }
+        });
+        let claim_bytes = canonicalize_to_vec(&claim_doc).unwrap();
+        let claim_a_hash = stage_cas_object(
+            &fixture.store,
+            &claim_bytes,
+            "application/json",
+            "evidence",
+            &claim_a_id.to_string(),
+        );
+        let claim_b_hash = stage_cas_object(
+            &fixture.store,
+            &claim_bytes,
+            "application/json",
+            "evidence",
+            &claim_b_id.to_string(),
+        );
+        let res_snap_hash = stage_cas_object(
+            &fixture.store,
+            b"# Connector Doc M2",
+            "text/markdown",
+            "connector_snapshot",
+            "snap-m2-0",
+        );
+
+        let acc_ref = acc_seed;
+        let sec_ref = sec_seed;
+        let res_ref = res_seed;
+        let repo_root_str = git_repo_path.display().to_string();
+        let old_oid_json = serde_json::to_string(
+            &GitObjectId::parse(unleash_protocol::GitObjectFormat::Sha1, &old_oid_seed).unwrap(),
+        )
+        .unwrap();
+        let new_oid_json = serde_json::to_string(
+            &GitObjectId::parse(unleash_protocol::GitObjectFormat::Sha1, &new_oid_seed).unwrap(),
+        )
+        .unwrap();
+
+        fixture
+            .store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                     VALUES(?1, 'user', ?1, 'active', ?2)",
+                    rusqlite::params![actor_str, now.as_i64()],
+                )?;
+                // Créer proj_b (avec repo-secret-b), mission_b, et actions pour obs_a / claim_b
+                tx.execute(
+                    "INSERT INTO projects(project_id, name, weight, state, repositories_json, revision, created_at_ms)
+                     VALUES(?1, 'ProjB', 1, 'active', ?2, 1, ?3)",
+                    rusqlite::params![
+                        proj_b.to_string(),
+                        json!([{"repo_id": "repo-secret-b"}]).to_string(),
+                        now.as_i64()
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO missions(
+                        mission_id, goal_id, project_id, owner_kind, owner_user_id, owner_agent_id,
+                        completion_policy, leader_agent_id, worktree_id, state, revision
+                     ) VALUES(?1, NULL, ?2, 'user', ?3, NULL, 'mechanical', NULL, NULL, 'active', 1)",
+                    rusqlite::params![mission_b.to_string(), proj_b.to_string(), actor_str],
+                )?;
+                // Secret connecteur pour TestConnectorAccount / RefreshResource
+                tx.execute(
+                    "INSERT INTO secret_references(
+                        secret_ref_id, opaque_secret_ref, namespace, purpose, secret_kind,
+                        target_kind, target_id, scope_kind, scope_id, backend_kind,
+                        status, revision, created_at_ms, updated_at_ms
+                     ) VALUES(?1, ?1, 'connectors', 'connector_auth', 'api_token', 'connector', ?2, 'user', 'default', 'local_keyring', 'active', 1, ?3, ?3)",
+                    rusqlite::params![sec_ref, acc_ref, now.as_i64()],
+                )?;
+                // Actions ancrées dans proj_a vs proj_b (sans run_id pour tester RecordJudgment avec run_id=None, action_id=None, project_id=None)
+                for (aid, pid) in [(act_a_id, proj_a), (act_b_id, proj_b)] {
+                    tx.execute(
+                        "INSERT INTO actions(
+                            action_id, origin_kind, control_principal_id, run_id, step_id,
+                            invocation_id, attempt_id, replay_worker_id, action_type, payload_hash,
+                            authorization_ref, policy_revision, resource_lease_id, authority_generation,
+                            daemon_epoch, fence, state, reconcile_strategy, provider_idempotency_key,
+                            revision, created_at_ms, project_id, updated_at_ms
+                         ) VALUES(
+                            ?1, 'control_plane', ?5, NULL, NULL,
+                            NULL, NULL, NULL, 'RunTests', 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                            NULL, 0, NULL, ?2,
+                            1, 1, 'observed_success', 'observe_then_decide', NULL,
+                            1, ?3, ?4, ?3
+                         )",
+                        rusqlite::params![
+                            aid.to_string(),
+                            auth_gen.to_string(),
+                            now.as_i64(),
+                            pid.to_string(),
+                            HARNESS_SERVICE_PRINCIPAL,
+                        ],
+                    )?;
+                }
+                let worker_p = String::from("worker:delta7");
+                tx.execute(
+                    "INSERT OR IGNORE INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                     VALUES(?1, 'agent', ?1, 'active', ?2)",
+                    rusqlite::params![worker_p, now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO evidence(
+                        evidence_id, kind, action_id, run_id, snapshot_ref, object_hash,
+                        producer_id, observed_at_ms, schema_version, supersedes_id, availability
+                     ) VALUES(?1, 'observation', ?2, NULL, ?3, ?4, ?5, ?6, 1, NULL, 'available')",
+                    rusqlite::params![
+                        obs_a_id.to_string(),
+                        act_a_id.to_string(),
+                        snap_id,
+                        obs_hash.as_prefixed_str(),
+                        HARNESS_SERVICE_PRINCIPAL,
+                        now.as_i64(),
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO evidence(
+                        evidence_id, kind, action_id, run_id, snapshot_ref, object_hash,
+                        producer_id, observed_at_ms, schema_version, supersedes_id, availability
+                     ) VALUES(?1, 'claim', ?2, NULL, ?3, ?4, ?5, ?6, 1, NULL, 'available')",
+                    rusqlite::params![
+                        claim_a_id.to_string(),
+                        act_a_id.to_string(),
+                        snap_id,
+                        claim_a_hash.as_prefixed_str(),
+                        worker_p,
+                        now.as_i64(),
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO evidence(
+                        evidence_id, kind, action_id, run_id, snapshot_ref, object_hash,
+                        producer_id, observed_at_ms, schema_version, supersedes_id, availability
+                     ) VALUES(?1, 'claim', ?2, NULL, ?3, ?4, ?5, ?6, 1, NULL, 'available')",
+                    rusqlite::params![
+                        claim_b_id.to_string(),
+                        act_b_id.to_string(),
+                        snap_id,
+                        claim_b_hash.as_prefixed_str(),
+                        worker_p,
+                        now.as_i64(),
+                    ],
+                )?;
+                // Candidat d'intégration réel (sera publié en 'published' puis passé en 'reconciled')
+                tx.execute(
+                    "INSERT INTO integration_candidates(
+                        candidate_id, project_id, project_revision, revision, repo_id,
+                        repository_root_path, target_ref, git_profile_digest, old_oid_json,
+                        source_oid_json, new_oid_json
+                     ) VALUES(?1, ?2, 1, 0, 'repo-main', ?3, 'refs/heads/integration_ok', 'sha256:0000000000000000000000000000000000000000000000000000000000000000', ?4, ?4, ?5)",
+                    rusqlite::params![
+                        cand_rec_uuid.to_string(),
+                        proj_a.to_string(),
+                        repo_root_str,
+                        old_oid_json,
+                        new_oid_json,
+                    ],
+                )?;
+                let _ = (&res_ref, res_snap_hash);
+                Ok(())
+            })
+            .unwrap();
+
+        seed_custom_discovery_receipt(
+            &fixture.store,
+            disc_other_proj,
+            proj_b,
+            auth_gen,
+            "create",
+            &json!({
+                "schema_version": "unleash.discovery.v1",
+                "receipt_id": disc_other_proj,
+                "decision": "create",
+                "freshness": "valid",
+                "validation_basis": {"scope_ref": proj_b}
+            }),
+            86_400_000,
+        );
+
+        fixture.store.shutdown().unwrap();
+        (proj_a, snap_sha.to_owned())
+    })
+    .await
+    .unwrap();
+
+    let daemon_cfg = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        auth_verifier: Arc::new(TestAuthVerifier {
+            allowed_project: proj_a,
+        }),
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(daemon_cfg).await.unwrap()
+    else {
+        panic!("daemon attendu démarré");
+    };
+    let sock = handle.socket_path().to_path_buf();
+    let mut cli = UnleashClient::connect(ClientConfig::new(sock.clone(), ClientKind::Cli, "d7"))
+        .await
+        .unwrap();
+    let mut scoped_a = UnleashClient::connect(
+        ClientConfig::new(sock.clone(), ClientKind::Cli, "d7")
+            .with_capabilities(vec![String::from("scope:a")]),
+    )
+    .await
+    .unwrap();
+    let harness = UnleashClient::connect(
+        ClientConfig::new(sock, ClientKind::Worker, "d7")
+            .with_capabilities(vec![String::from("harness:service")]),
+    )
+    .await
+    .unwrap();
+
+    // ---- 1. E2 : BindRole refus sur reçus F009 non conformes, puis succès avec vrai `RecordDiscoveryDecision` (`create`) et `reuse` ----
+    for (idx, bad_disc) in [disc_wrong_role, disc_block, disc_expired, disc_other_proj]
+        .into_iter()
+        .enumerate()
+    {
+        let err = assert_ipc_error(
+            cli.send_command(&cmd_env(
+                &cli,
+                0x7100 + u128::try_from(idx).unwrap(),
+                Some(proj_a),
+                RUN.as_uuid(),
+                Revision::new(2),
+                "BindRole",
+                json!({
+                    "run_id": RUN.to_string(),
+                    "slot_id": "future",
+                    "role_ref": {"id": "role.fixture", "version": 2, "scope": {"kind": "project", "owner_id": proj_a}},
+                    "discovery_receipt_id": bad_disc
+                }),
+            ))
+            .await,
+            ErrorCode::ContractViolation,
+        );
+        assert_eq!(err.reason_code, Some(ReasonCode::DiscoveryRequired));
+    }
+
+    // Vrai parcours F009 IPC : DeclareWorkIntent -> DiscoverResources -> GetCommandReceipt -> RecordDiscoveryDecision (decision = 'create')
+    let intent_id = Uuid::from_u128(0x7150_0001);
+    let r_intent = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7151,
+            Some(proj_a),
+            intent_id,
+            Revision::INITIAL,
+            "DeclareWorkIntent",
+            json!({
+                "category": "technical_resource",
+                "objective": "Valider BindRole avec vrai reçu create",
+                "mission_id": null,
+                "constraints": [],
+                "deadline_at": null
+            }),
+        ))
+        .await
+        .unwrap();
+    let query_agg = Uuid::from_u128(0x7150_0002);
+    let r_disc = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7152,
+            Some(proj_a),
+            query_agg,
+            Revision::INITIAL,
+            "DiscoverResources",
+            json!({
+                "intent_id": r_intent.aggregate_id,
+                "intent_revision": r_intent.new_revision,
+                "resource_kinds": ["technical_resource"],
+                "query": "role.fixture",
+                "scope": {
+                    "project_id": proj_a,
+                    "repo_ids": [],
+                    "source_binding_ids": [],
+                    "registry_scopes": ["project"]
+                },
+                "consumer_context_ref": null,
+                "include_unmerged": false,
+                "required_freshness": "current",
+                "limit": 20
+            }),
+        ))
+        .await
+        .unwrap();
+    let page = cli
+        .query(&query_env(
+            0x7153,
+            Some(proj_a),
+            "GetCommandReceipt",
+            json!({
+                "command_id": r_disc.command_id,
+                "result_ref": format!("discovery-query:{query_agg}")
+            }),
+        ))
+        .await
+        .unwrap()
+        .result;
+    let cat_rev = page["catalog_revision"].as_u64().unwrap();
+    let r_dec = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7154,
+            Some(proj_a),
+            Uuid::from_u128(0x7150_0003),
+            Revision::INITIAL,
+            "RecordDiscoveryDecision",
+            json!({
+                "intent_id": r_intent.aggregate_id,
+                "intent_revision": r_intent.new_revision,
+                "query_ids": [query_agg],
+                "purpose": "pre_creation",
+                "decision": "create",
+                "strategy": "new",
+                "candidate_ids": [],
+                "justification": "Reçu create réel F009 pour BindRole",
+                "target_resource_id": null,
+                "target_version_ref": null,
+                "supersedes_receipt_id": null,
+                "creation_use_id": null,
+                "expected_catalog_revision": cat_rev
+            }),
+        ))
+        .await
+        .unwrap();
+    let real_create_disc_id = r_dec.result_ref.clone().unwrap();
+
+    let r_bind_create = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7155,
+            Some(proj_a),
+            RUN.as_uuid(),
+            Revision::new(2),
+            "BindRole",
+            json!({
+                "run_id": RUN.to_string(),
+                "slot_id": "future",
+                "role_ref": {"id": "role.fixture", "version": 2, "scope": {"kind": "project", "owner_id": proj_a}},
+                "discovery_receipt_id": real_create_disc_id
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_bind_create.state, ReceiptState::Completed);
+
+    let r_bind_reuse = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7156,
+            Some(proj_a),
+            RUN.as_uuid(),
+            r_bind_create.new_revision,
+            "BindRole",
+            json!({
+                "run_id": RUN.to_string(),
+                "slot_id": "future_reuse",
+                "role_ref": {"id": "role.fixture", "version": 2, "scope": {"kind": "project", "owner_id": proj_a}},
+                "discovery_receipt_id": disc_reuse_ok
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_bind_reuse.state, ReceiptState::Completed);
+
+    // ---- 2. M3 resolve_studio_scope non-oracle (`repository` autre projet vs inexistant -> identique NotFoundOrHidden) ----
+    let err_repo_other = assert_ipc_error(
+        scoped_a
+            .send_command(&cmd_env(
+                &scoped_a,
+                0x7201,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "CreateRoleDraft",
+                json!({
+                    "role_id": "role.repo.other",
+                    "scope_kind": "repository",
+                    "scope_owner_key": "repo-secret-b",
+                    "content": "secret"
+                }),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    let err_repo_missing = assert_ipc_error(
+        scoped_a
+            .send_command(&cmd_env(
+                &scoped_a,
+                0x7202,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "CreateRoleDraft",
+                json!({
+                    "role_id": "role.repo.missing",
+                    "scope_kind": "repository",
+                    "scope_owner_key": "repo-missing",
+                    "content": "missing"
+                }),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    assert_eq!(err_repo_other.reason_code, None);
+    assert_eq!(err_repo_other.reason_code, err_repo_missing.reason_code);
+
+    // ---- 3. M2 SaveRoleDraft après évolution DB + S2 DeprecateRoleVersion strict + M4 ExportBundle rédaction ----
+    let draft_m2 = Uuid::from_u128(0x7210);
+    let r_cr = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7211,
+            Some(proj_a),
+            draft_m2,
+            Revision::INITIAL,
+            "CreateRoleDraft",
+            json!({
+                "role_id": "role.m4.export",
+                "scope_kind": "project",
+                "content": serde_json::to_string(&json!({
+                    "title": "M4 Redact",
+                    "instructions_markdown": "v1",
+                    "contract": {},
+                    "permissions": [],
+                    "dependencies": [],
+                    "metadata": {"discovery_receipt_id": real_create_disc_id}
+                })).unwrap()
+            }),
+        ))
+        .await
+        .unwrap();
+    let save1 = cmd_env(
+        &cli,
+        0x7212,
+        Some(proj_a),
+        draft_m2,
+        r_cr.new_revision,
+        "SaveRoleDraft",
+        json!({"role_id": "role.m4.export", "content": "https://secret_token@vault.invalid/path access_token=tok_a1 auth_token=tok_a2 session_secret=sec_a3 bearer_token=bt_a4 oauth_secret=oa_a5 signing_key=sk_a6 my_credential=cr_a7"}),
+    );
+    let r_save1 = cli.send_command(&save1).await.unwrap();
+    let save2 = cmd_env(
+        &cli,
+        0x7213,
+        Some(proj_a),
+        draft_m2,
+        r_save1.new_revision,
+        "SaveRoleDraft",
+        json!({"content": "https://secret_token@vault.invalid/path access_token=tok_a1 auth_token=tok_a2 session_secret=sec_a3 bearer_token=bt_a4 oauth_secret=oa_a5 signing_key=sk_a6 my_credential=cr_a7"}),
+    );
+    let r_save2 = cli.send_command(&save2).await.unwrap();
+
+    // Retry save1 (expected_revision=1) alors que le brouillon est désormais en révision 3 !
+    let mut save1_retry = save1.clone();
+    save1_retry.request_id = RequestId::from_u128(0x7212_0001);
+    assert_eq!(cli.send_command(&save1_retry).await.unwrap(), r_save1);
+
+    // Conflit d'idempotence si contenu modifié sur save1.command_id
+    let mut save1_conflict = save1.clone();
+    save1_conflict.request_id = RequestId::from_u128(0x7212_0002);
+    save1_conflict.payload = serde_json::from_value(json!({"content": "tampered"})).unwrap();
+    assert_ipc_error(
+        cli.send_command(&save1_conflict).await,
+        ErrorCode::IdempotencyConflict,
+    );
+
+    let r_val = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7214,
+            Some(proj_a),
+            draft_m2,
+            r_save2.new_revision,
+            "ValidateRole",
+            json!({"draft_id": draft_m2.to_string()}),
+        ))
+        .await
+        .unwrap();
+    let eval_m4 = r_val
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evaluation-report:")
+        .unwrap()
+        .to_owned();
+    let r_pub = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7215,
+            Some(proj_a),
+            draft_m2,
+            r_val.new_revision,
+            "PublishRoleVersion",
+            json!({
+                "draft_id": draft_m2.to_string(),
+                "evaluation_report_id": eval_m4,
+                "discovery_receipt_id": real_create_disc_id
+            }),
+        ))
+        .await
+        .unwrap();
+    let role_m4_ver_id = r_pub
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("registry-version:")
+        .unwrap()
+        .to_owned();
+
+    // S2 : version non numérique ou "0" refusée explicitement (`InvalidArgument`)
+    for (idx, bad_ver) in ["latest", "v0"].into_iter().enumerate() {
+        assert_ipc_error(
+            cli.send_command(&cmd_env(
+                &cli,
+                0x7220 + u128::try_from(idx).unwrap(),
+                Some(proj_a),
+                r_pub.aggregate_id,
+                Revision::new(1),
+                "DeprecateRoleVersion",
+                json!({
+                    "artifact_id": role_m4_ver_id,
+                    "version": bad_ver,
+                    "reason": "strict parse"
+                }),
+            ))
+            .await,
+            ErrorCode::InvalidArgument,
+        );
+    }
+
+    // M4 ExportBundle vérification rédaction complète
+    let r_exp = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7225,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "ExportBundle",
+            json!({
+                "target_ref": {"kind": "role", "id": role_m4_ver_id},
+                "format": "markdown"
+            }),
+        ))
+        .await
+        .unwrap();
+    let exp_hash: Sha256Digest = r_exp
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .split(':')
+        .skip(2)
+        .collect::<Vec<_>>()
+        .join(":")
+        .parse()
+        .unwrap();
+
+    // ---- 4. M2 RebuildIndex (`snapshot_id = None`) retry après délai + après évolution DB ----
+    let reb1 = cmd_env(
+        &cli,
+        0x7230,
+        Some(proj_a),
+        Uuid::from_u128(0x7230_0001),
+        Revision::INITIAL,
+        "RebuildIndex",
+        json!({"scope": "project", "reason": "m2 first build"}),
+    );
+    let r_reb1 = cli.send_command(&reb1).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let mut reb1_retry_delay = reb1.clone();
+    reb1_retry_delay.request_id = RequestId::from_u128(0x7230_0002);
+    assert_eq!(cli.send_command(&reb1_retry_delay).await.unwrap(), r_reb1);
+
+    // Faire évoluer `index_generations` avec un 2e RebuildIndex, puis rejouer reb1
+    let _r_reb2 = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7231,
+            Some(proj_a),
+            Uuid::from_u128(0x7231_0001),
+            Revision::INITIAL,
+            "RebuildIndex",
+            json!({"scope": "project", "reason": "m2 second build"}),
+        ))
+        .await
+        .unwrap();
+    let mut reb1_retry_after = reb1.clone();
+    reb1_retry_after.request_id = RequestId::from_u128(0x7230_0003);
+    assert_eq!(cli.send_command(&reb1_retry_after).await.unwrap(), r_reb1);
+
+    let mut reb1_conflict = reb1.clone();
+    reb1_conflict.request_id = RequestId::from_u128(0x7230_0004);
+    reb1_conflict.payload =
+        serde_json::from_value(json!({"scope": "project", "reason": "mutated reason"})).unwrap();
+    assert_ipc_error(
+        cli.send_command(&reb1_conflict).await,
+        ErrorCode::IdempotencyConflict,
+    );
+
+    // ---- 5. M3 GetReportSnapshot / CompareReports uniformité `NotFoundOrHidden` (`reason_code: None`) ----
+    let rep_a = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7240,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "CreateReportSnapshot",
+            json!({"subject": {"kind": "project", "id": proj_a}, "format": "json"}),
+        ))
+        .await
+        .unwrap()
+        .result_ref
+        .unwrap()
+        .strip_prefix("report:")
+        .unwrap()
+        .to_owned();
+    let rep_b = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x7241,
+            Some(proj_b),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "CreateReportSnapshot",
+            json!({"subject": {"kind": "project", "id": proj_b}, "format": "json"}),
+        ))
+        .await
+        .unwrap()
+        .result_ref
+        .unwrap()
+        .strip_prefix("report:")
+        .unwrap()
+        .to_owned();
+
+    let missing_rep = Uuid::new_v4().to_string();
+    let e_get_missing = assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x7242,
+                Some(proj_a),
+                "GetReportSnapshot",
+                json!({"report_id": missing_rep}),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    let e_get_other = assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x7243,
+                Some(proj_a),
+                "GetReportSnapshot",
+                json!({"report_id": rep_b}),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    assert_eq!(e_get_missing.reason_code, None);
+    assert_eq!(e_get_other.reason_code, e_get_missing.reason_code);
+
+    let e_cmp_missing = assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x7244,
+                Some(proj_a),
+                "CompareReports",
+                json!({"left_report_id": rep_a, "right_report_id": missing_rep}),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    let e_cmp_other = assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x7245,
+                Some(proj_a),
+                "CompareReports",
+                json!({"left_report_id": rep_a, "right_report_id": rep_b}),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    assert_eq!(e_cmp_missing.reason_code, None);
+    assert_eq!(e_cmp_other.reason_code, e_cmp_missing.reason_code);
+
+    // M5 pré-condition Git réel : publication `published` créée par IPC puis bloquée (`TerminalImmutable`)
+    assert_eq!(
+        read_git_ref_oid(repo_dir.path(), "refs/heads/integration_ok").await,
+        old_oid
+    );
+    let r_pub_ok = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x725E,
+            Some(proj_a),
+            cand_rec_uuid,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({
+                "target_ref": "refs/heads/integration_ok",
+                "candidate_id": cand_rec_uuid.to_string(),
+                "candidate_revision": 0,
+                "repo_id": "repo-main"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_pub_ok.state, ReceiptState::Completed);
+    assert_eq!(
+        read_git_ref_oid(repo_dir.path(), "refs/heads/integration_ok").await,
+        new_oid
+    );
+    let err_published = assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x725F,
+            Some(proj_a),
+            cand_rec_uuid,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({"target_ref": "refs/heads/integration_ok", "candidate_id": cand_rec_uuid.to_string()}),
+        ))
+        .await,
+        ErrorCode::ContractViolation,
+    );
+    assert_eq!(
+        err_published.reason_code,
+        Some(ReasonCode::TerminalImmutable)
+    );
+
+    // ---- 6. M2 & M3 Connecteurs : ConnectAccount -> seed resource -> Assign* non-oracle -> RefreshResource & TestConnectorAccount replay ----
+    cli.send_command(&cmd_env(
+        &cli,
+        0x7250,
+        None,
+        acc_uuid,
+        Revision::INITIAL,
+        "ConnectAccount",
+        json!({"provider": "mcp", "auth_mode": "secret_ref", "secret_ref_id": sec_id}),
+    ))
+    .await
+    .unwrap();
+
+    drop(harness);
+    drop(scoped_a);
+    drop(cli);
+    handle
+        .shutdown_graceful("seed connector delta7")
+        .await
+        .unwrap();
+
+    {
+        let cfg = StoreConfig::new(data.path());
+        let mut sc = cfg;
+        sc.owner_uid = effective_uid();
+        let acc_ref = acc_id.clone();
+        let res_ref = res_a_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(sc).unwrap();
+            let h = stage_cas_object(&store, b"# Delta7 M2", "text/markdown", "snap", "s-d7");
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    tx.execute(
+                        "UPDATE integration_publications
+                            SET state = 'reconciled',
+                                reconciliation_status = 'effect_observed',
+                                updated_at_ms = ?2
+                          WHERE candidate_id = ?1",
+                        rusqlite::params![cand_rec_uuid.to_string(), now.as_i64()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO connector_resources(
+                            resource_id, connector_account_id, provider_kind, resource_kind,
+                            provider_object_id, container_id, title, mime_type, parent_refs_json,
+                            capabilities_json, access_state, permissions_observed_at_ms, updated_at_ms
+                         ) VALUES(?1, ?2, 'mcp', 'page', 'ext-d7', 'ws-d7', 'DocM2', 'text/markdown', '[]', '[\"preview\"]', 'accessible', ?3, ?3)",
+                        rusqlite::params![res_ref, acc_ref, now.as_i64()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO connector_resource_snapshots(
+                            snapshot_id, resource_id, connector_account_id, auth_generation,
+                            revision_ref, content_hash, extraction_version, capture_consistency,
+                            byte_count, observed_at_ms
+                         ) VALUES('snap-m2-0', ?1, ?2, 1, 'r0', ?3, 'md.v1', 'immutable_version_coherent', 11, ?4)",
+                        rusqlite::params![res_ref, acc_ref, h.as_prefixed_str(), now.as_i64()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        auth_verifier: Arc::new(TestAuthVerifier {
+            allowed_project: proj_a,
+        }),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon attendu redémarré");
+    };
+    let sock = handle.socket_path().to_path_buf();
+    let mut cli = UnleashClient::connect(ClientConfig::new(sock.clone(), ClientKind::Cli, "d7"))
+        .await
+        .unwrap();
+    let mut scoped_a = UnleashClient::connect(
+        ClientConfig::new(sock.clone(), ClientKind::Cli, "d7")
+            .with_capabilities(vec![String::from("scope:a")]),
+    )
+    .await
+    .unwrap();
+    let mut harness = UnleashClient::connect(
+        ClientConfig::new(sock, ClientKind::Worker, "d7")
+            .with_capabilities(vec![String::from("harness:service")]),
+    )
+    .await
+    .unwrap();
+
+    // M3 AssignResource & AssignDocumentScope cross-project owner_id -> NotFoundOrHidden (sans oracle ScopeDenied)
+    let e_ar_cross = assert_ipc_error(
+        scoped_a
+            .send_command(&cmd_env(
+                &scoped_a,
+                0x7251,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "AssignResource",
+                json!({
+                    "connector_account_id": acc_id,
+                    "resource_id": res_a_id,
+                    "owner_type": "mission",
+                    "owner_id": mission_b,
+                    "access_mode": "read_only",
+                    "revision_policy": "latest_at_activation"
+                }),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    assert_eq!(e_ar_cross.reason_code, None);
+    let e_ads_cross = assert_ipc_error(
+        scoped_a
+            .send_command(&cmd_env(
+                &scoped_a,
+                0x7252,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "AssignDocumentScope",
+                json!({
+                    "connector_account_id": acc_id,
+                    "root": "/",
+                    "owner_type": "project",
+                    "owner_id": proj_b,
+                    "access_mode": "read_only"
+                }),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    assert_eq!(e_ads_cross.reason_code, None);
+
+    cli.send_command(&cmd_env(
+        &cli,
+        0x7253,
+        Some(proj_a),
+        Uuid::from_u128(0x7253_0001),
+        Revision::INITIAL,
+        "AssignResource",
+        json!({
+            "connector_account_id": acc_id,
+            "resource_id": res_a_id,
+            "owner_type": "project",
+            "owner_id": proj_a,
+            "access_mode": "read_only",
+            "revision_policy": "latest_at_activation"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let test1 = cmd_env(
+        &cli,
+        0x7254,
+        None,
+        acc_uuid,
+        Revision::new(1),
+        "TestConnectorAccount",
+        json!({"connector_account_id": acc_id, "provider": "mcp", "auth_mode": "secret_ref"}),
+    );
+    let r_test1 = cli.send_command(&test1).await.unwrap();
+
+    let ref1 = cmd_env(
+        &cli,
+        0x7255,
+        Some(proj_a),
+        acc_uuid,
+        Revision::INITIAL,
+        "RefreshResource",
+        json!({"connector_account_id": acc_id, "resource_id": res_a_id, "mode": "snapshot_refresh"}),
+    );
+    let r_ref1 = cli.send_command(&ref1).await.unwrap();
+
+    // Retry RefreshResource après >= 25ms
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let mut ref1_delay = ref1.clone();
+    ref1_delay.request_id = RequestId::from_u128(0x7255_0001);
+    assert_eq!(cli.send_command(&ref1_delay).await.unwrap(), r_ref1);
+
+    // 2e RefreshResource + DisconnectAccount -> retry ref1 et test1 doivent encore rejouer proprement !
+    cli.send_command(&cmd_env(
+        &cli,
+        0x7256,
+        Some(proj_a),
+        acc_uuid,
+        Revision::INITIAL,
+        "RefreshResource",
+        json!({"connector_account_id": acc_id, "resource_id": res_a_id, "mode": "delta_sync"}),
+    ))
+    .await
+    .unwrap();
+    cli.send_command(&cmd_env(
+        &cli,
+        0x7257,
+        None,
+        acc_uuid,
+        r_test1.new_revision,
+        "DisconnectAccount",
+        json!({"connector_account_id": acc_id, "revocation": "local_only", "reason": "m2 check"}),
+    ))
+    .await
+    .unwrap();
+
+    let mut ref1_after_disconnect = ref1.clone();
+    ref1_after_disconnect.request_id = RequestId::from_u128(0x7255_0002);
+    assert_eq!(
+        cli.send_command(&ref1_after_disconnect).await.unwrap(),
+        r_ref1
+    );
+
+    let mut test1_after_disconnect = test1.clone();
+    test1_after_disconnect.request_id = RequestId::from_u128(0x7254_0001);
+    assert_eq!(
+        cli.send_command(&test1_after_disconnect).await.unwrap(),
+        r_test1
+    );
+
+    let mut ref1_conflict = ref1.clone();
+    ref1_conflict.request_id = RequestId::from_u128(0x7255_0003);
+    ref1_conflict.payload =
+        serde_json::from_value(json!({"connector_account_id": acc_id, "resource_id": "other-res"}))
+            .unwrap();
+    assert_ipc_error(
+        cli.send_command(&ref1_conflict).await,
+        ErrorCode::IdempotencyConflict,
+    );
+
+    // ---- 7. M5 : PublishIntegration bloqué sur `'reconciled'` + RecordJudgment interdit mélange cross-projets sans ancrage ----
+    let err_reconciled = assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x7260,
+            Some(proj_a),
+            cand_rec_uuid,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({"target_ref": "refs/heads/integration_ok", "candidate_id": cand_rec_uuid.to_string()}),
+        ))
+        .await,
+        ErrorCode::ContractViolation,
+    );
+    assert_eq!(
+        err_reconciled.reason_code,
+        Some(ReasonCode::TerminalImmutable)
+    );
+    assert_eq!(
+        read_git_ref_oid(repo_dir.path(), "refs/heads/integration_ok").await,
+        new_oid
+    );
+
+    let err_mix = assert_ipc_error(
+        harness
+            .send_command(&cmd_env(
+                &harness,
+                0x7261,
+                None,
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordJudgment",
+                json!({
+                    "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+                    "subject": {
+                        "subject_id": "cand-d7",
+                        "subject_revision": 1,
+                        "scope_id": proj_a.to_string(),
+                        "scope_revision": 1,
+                        "snapshot_ref": {"kind": "git_tree", "id": "snap-delta7-judg", "sha256": snap_sha_hex}
+                    },
+                    "verdict": "satisfied",
+                    "observation_ids": [obs_a_id],
+                    "claim_ids": [claim_b_id],
+                    "reason": "cross project mix must fail",
+                    "authority_ref": HARNESS_SERVICE_PRINCIPAL
+                }),
+            ))
+            .await,
+        ErrorCode::ContractViolation,
+    );
+    assert_eq!(
+        err_mix.reason_code,
+        Some(ReasonCode::EvidenceSnapshotMismatch)
+    );
+
+    let r_same_proj = harness
+        .send_command(&cmd_env(
+            &harness,
+            0x7262,
+            None,
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "RecordJudgment",
+            json!({
+                "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+                "subject": {
+                    "subject_id": "cand-d7",
+                    "subject_revision": 1,
+                    "scope_id": proj_a.to_string(),
+                    "scope_revision": 1,
+                    "snapshot_ref": {"kind": "git_tree", "id": "snap-delta7-judg", "sha256": snap_sha_hex}
+                },
+                "verdict": "satisfied",
+                "observation_ids": [obs_a_id],
+                "claim_ids": [claim_a_id],
+                "reason": "same project without explicit envelope project",
+                "authority_ref": HARNESS_SERVICE_PRINCIPAL
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_same_proj.state, ReceiptState::Completed);
+
+    // ---- 8. S1 CreateReportSnapshot bloqué sous scope gelé + inspection M4 CAS ----
+    drop(harness);
+    drop(scoped_a);
+    drop(cli);
+    handle.shutdown_graceful("freeze s1 check").await.unwrap();
+
+    let exp_text = tokio::task::spawn_blocking(move || {
+        let mut sc = StoreConfig::new(data.path());
+        sc.owner_uid = effective_uid();
+        let store = UnleashStore::open(sc).unwrap();
+        let exp_bytes = store.read_verified_object_bytes(exp_hash).unwrap();
+        let exp_text = String::from_utf8(exp_bytes).unwrap();
+        let cap_hash = stage_cas_object(&store, b"{}", "application/json", "restore", "r-s1");
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let restore_id = Uuid::from_u128(0x7400_0001).to_string();
+                tx.execute(
+                    "INSERT INTO restore_imports(
+                        restore_id, command_receipt_id, backup_id,
+                        source_authority_generation, target_authority_generation,
+                        capsule_object_hash, coverage, state, frozen_scopes_json, revision
+                     ) VALUES(?1, 'rcpt-s1', 'bkp-s1', 'gen-old', 'gen-new', ?2, 'partial', 'activated', ?3, 1)",
+                    rusqlite::params![
+                        restore_id,
+                        cap_hash.as_prefixed_str(),
+                        json!([proj_a.to_string()]).to_string(),
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO recovery_scope_freezes(
+                        scope_id, restore_id, reason, global_freeze, state, created_at_ms
+                     ) VALUES(?1, ?2, 's1_freeze', 0, 'frozen', ?3)",
+                    rusqlite::params![proj_a.to_string(), restore_id, now.as_i64()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store.shutdown().unwrap();
+        (exp_text, data)
+    })
+    .await
+    .unwrap();
+
+    for forbidden in [
+        "tok_a1",
+        "tok_a2",
+        "sec_a3",
+        "bt_a4",
+        "oa_a5",
+        "sk_a6",
+        "cr_a7",
+        "secret_token",
+    ] {
+        assert!(
+            !exp_text.0.contains(forbidden),
+            "secret `{forbidden}` ne doit pas fuiter dans ExportBundle: {}",
+            exp_text.0
+        );
+    }
+    assert!(exp_text.0.contains("https://[REDACTED]@vault.invalid/path"));
+    assert!(exp_text.0.contains("access_token=[REDACTED]"));
+    assert!(exp_text.0.contains("signing_key=[REDACTED]"));
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(exp_text.1.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        auth_verifier: Arc::new(TestAuthVerifier {
+            allowed_project: proj_a,
+        }),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon attendu redémarré");
+    };
+    let mut cli = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "d7",
+    ))
+    .await
+    .unwrap();
+    let err_s1 = assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x7401,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "CreateReportSnapshot",
+            json!({"subject": {"kind": "project", "id": proj_a}}),
+        ))
+        .await,
+        ErrorCode::ResourceBusy,
+    );
+    assert_eq!(err_s1.reason_code, Some(ReasonCode::RecoveryInProgress));
+    drop(cli);
+    handle.shutdown_graceful("delta7 done").await.unwrap();
 }

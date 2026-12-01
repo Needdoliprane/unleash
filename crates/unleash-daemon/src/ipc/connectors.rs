@@ -58,11 +58,12 @@ use crate::auth::AuthenticatedSession;
 use crate::error::store_error_to_ipc_error;
 
 use super::skills_reports::{
-    DirectEventParams, check_daemon_guard_conn, check_direct_replay_tx, compute_wire_digest,
-    derive_uuid, deterministic_version_uuid, enforce_target_project_visibility,
-    ensure_active_user_principal_tx, ensure_query_project_scope, has_command_receipt_conn,
-    insert_direct_event_and_outbox_tx, insert_direct_receipt_last_tx, invalid_cmd, paginate_slice,
-    parse_pagination, preflight_command_guard, read_committed_receipt_conn,
+    DirectEventParams, check_daemon_guard_conn, check_direct_replay_tx,
+    compute_store_request_digest, compute_wire_digest, derive_uuid, deterministic_version_uuid,
+    enforce_target_project_visibility, ensure_active_user_principal_tx, ensure_query_project_scope,
+    finalize_verified_replay_receipt, has_command_receipt_conn, insert_direct_event_and_outbox_tx,
+    insert_direct_receipt_last_tx, invalid_cmd, lookup_verified_command_receipt_meta_conn,
+    paginate_slice, parse_pagination, preflight_command_guard, read_committed_receipt_conn,
     read_snapshot_projection, read_verified_cas_bytes_conn,
 };
 use super::{
@@ -1132,12 +1133,29 @@ async fn cmd_test_account(
     let cmd_clone = cmd.clone();
 
     let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
-        let (was_replayed, outcome) = store.read_snapshot(|conn, _| {
-            let _ = check_daemon_guard_conn(conn, &cmd_clone, &[&account_id])?;
-            let rep = has_command_receipt_conn(conn, &actor_id, cmd_clone.command_id)?;
+        enum TestPrep {
+            Replayed(CommandReceipt),
+            Execute(ConnectorAccountTestOutcome),
+        }
+        let prep = store.read_snapshot(|conn, _| {
+            let daemon = check_daemon_guard_conn(conn, &cmd_clone, &[&account_id])?;
+            if let Some(replayed) = check_test_account_replay_conn(
+                conn,
+                &actor_id,
+                &cmd_clone,
+                &account_id,
+                &payload,
+                daemon.authority_generation,
+            )? {
+                return Ok(TestPrep::Replayed(replayed));
+            }
             let outcome = determine_test_account_outcome_sql(conn, &account_id, payload.provider)?;
-            Ok((rep, outcome))
+            Ok(TestPrep::Execute(outcome))
         })?;
+        let outcome = match prep {
+            TestPrep::Replayed(r) => return Ok::<_, StoreError>((r, false)),
+            TestPrep::Execute(outcome) => outcome,
+        };
         let ctx = connector_ctx(&actor_id, &cmd_clone);
         let _res = store.test_connector_account(TestConnectorAccountRequest {
             command: ctx,
@@ -1148,7 +1166,7 @@ async fn cmd_test_account(
             detail: payload.auth_mode,
         })?;
         let receipt = read_committed_receipt_conn(&store, &actor_id, cmd_clone.command_id)?;
-        Ok::<_, StoreError>((receipt, !was_replayed))
+        Ok::<_, StoreError>((receipt, true))
     })
     .await
     .map_err(|_| internal_ipc_error("TestConnectorAccount interrompu", Some(cmd.command_id)))?
@@ -2054,9 +2072,22 @@ async fn cmd_refresh_resource(
     let cmd_clone = cmd.clone();
 
     let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
-        let (was_replayed, target_res) = store.read_snapshot(|conn, _| {
-            let _ = check_daemon_guard_conn(conn, &cmd_clone, &[])?;
-            let rep = has_command_receipt_conn(conn, &actor_id, cmd_clone.command_id)?;
+        enum RefreshPrep {
+            Replayed(CommandReceipt),
+            Execute(Box<ResolvedRefreshTarget>),
+        }
+        let prep = store.read_snapshot(|conn, _| {
+            let daemon = check_daemon_guard_conn(conn, &cmd_clone, &[])?;
+            if let Some(replayed) = check_refresh_resource_replay_conn(
+                conn,
+                &actor_id,
+                &cmd_clone,
+                &payload,
+                allowed.as_ref(),
+                daemon.authority_generation,
+            )? {
+                return Ok(RefreshPrep::Replayed(replayed));
+            }
             let target = resolve_refresh_target_conn(conn, &payload, &cmd_clone, allowed.as_ref())?;
             let _ = check_daemon_guard_conn(
                 conn,
@@ -2066,8 +2097,12 @@ async fn cmd_refresh_resource(
                     target.resource.resource_id.as_str(),
                 ],
             )?;
-            Ok((rep, target))
+            Ok(RefreshPrep::Execute(Box::new(target)))
         })?;
+        let target_res = match prep {
+            RefreshPrep::Replayed(r) => return Ok::<_, StoreError>((r, false)),
+            RefreshPrep::Execute(t) => *t,
+        };
         let snapshot_id = format!("snap-{}", cmd_clone.command_id);
         let revision_ref = format!("refresh:{}", cmd_clone.command_id);
         let ctx = connector_ctx(&actor_id, &cmd_clone);
@@ -2096,7 +2131,7 @@ async fn cmd_refresh_resource(
             evidence_ref: target_res.evidence_ref,
         })?;
         let receipt = read_committed_receipt_conn(&store, &actor_id, cmd_clone.command_id)?;
-        Ok::<_, StoreError>((receipt, !was_replayed))
+        Ok::<_, StoreError>((receipt, true))
     })
     .await
     .map_err(|_| internal_ipc_error("RefreshResource interrompu", Some(cmd.command_id)))?
@@ -2217,12 +2252,6 @@ fn resolve_refresh_target_conn(
             "aucun snapshot préalable disponible pour rafraîchir la ressource",
         ))
     })?;
-    let max_ts: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(recorded_at_ms), 0) FROM events",
-        [],
-        |r| r.get(0),
-    )?;
-    let now_i64 = chrono::Utc::now().timestamp_millis().max(max_ts);
     Ok(ResolvedRefreshTarget {
         resource,
         content_hash: snap.content_hash,
@@ -2230,7 +2259,7 @@ fn resolve_refresh_target_conn(
         capture_consistency: snap.capture_consistency,
         byte_count: snap.byte_count,
         evidence_ref: snap.evidence_ref,
-        observed_at_ms: TimestampMs::new(now_i64),
+        observed_at_ms: snap.observed_at_ms,
     })
 }
 
@@ -2448,37 +2477,30 @@ fn enforce_owner_scope_sql(
     let resolved = resolve_client_owner_project_id_sql(conn, owner_type, owner_id)?;
     match resolved {
         OwnerScopeResolution::Project(pid) => {
-            if explicit_project.is_some_and(|ep| ep != pid) {
-                return Err(StoreError::ScopeDenied {
-                    reason: Some(ReasonCode::AccessDenied),
-                    message: String::from("Cible hors du projet de l'enveloppe"),
-                });
-            }
-            if allowed.is_some_and(|set| !set.contains(&pid)) {
-                return Err(StoreError::ScopeDenied {
-                    reason: Some(ReasonCode::AccessDenied),
-                    message: String::from("Cible hors du périmètre projet autorisé"),
-                });
+            if explicit_project.is_some_and(|ep| ep != pid)
+                || allowed.is_some_and(|set| !set.contains(&pid))
+            {
+                return Err(StoreError::NotFound(String::from(
+                    "entité cible d'affectation introuvable",
+                )));
             }
             Ok(Some(pid))
         }
         OwnerScopeResolution::RepositoryProjects(pids) => {
             if let Some(ep) = explicit_project {
                 if !pids.contains(&ep) {
-                    return Err(StoreError::ScopeDenied {
-                        reason: Some(ReasonCode::AccessDenied),
-                        message: String::from("Cible dépôt hors du projet de l'enveloppe"),
-                    });
+                    return Err(StoreError::NotFound(String::from(
+                        "entité cible d'affectation introuvable",
+                    )));
                 }
                 return Ok(Some(ep));
             }
             if let Some(set) = allowed {
                 let visible = pids.iter().find(|p| set.contains(p)).copied();
                 let Some(found) = visible else {
-                    return Err(StoreError::ScopeDenied {
-                        reason: Some(ReasonCode::AccessDenied),
-                        message: String::from("Cible dépôt hors du périmètre projet autorisé"),
-                    });
+                    return Err(StoreError::NotFound(String::from(
+                        "entité cible d'affectation introuvable",
+                    )));
                 };
                 return Ok(Some(found));
             }
@@ -2538,7 +2560,7 @@ fn resolve_client_owner_project_id_sql(
             )?;
             if !exists {
                 return Err(StoreError::NotFound(String::from(
-                    "projet cible introuvable",
+                    "entité cible d'affectation introuvable",
                 )));
             }
             Ok(OwnerScopeResolution::Project(pid))
@@ -2551,8 +2573,9 @@ fn resolve_client_owner_project_id_sql(
                     |r| r.get(0),
                 )
                 .optional()?;
-            let pid_str =
-                raw.ok_or_else(|| StoreError::NotFound(String::from("mission cible introuvable")))?;
+            let pid_str = raw.ok_or_else(|| {
+                StoreError::NotFound(String::from("entité cible d'affectation introuvable"))
+            })?;
             Ok(OwnerScopeResolution::Project(parse_db_project_id(
                 &pid_str,
                 "missions.project_id",
@@ -2569,8 +2592,9 @@ fn resolve_client_owner_project_id_sql(
                     |r| r.get(0),
                 )
                 .optional()?;
-            let pid_str =
-                raw.ok_or_else(|| StoreError::NotFound(String::from("run cible introuvable")))?;
+            let pid_str = raw.ok_or_else(|| {
+                StoreError::NotFound(String::from("entité cible d'affectation introuvable"))
+            })?;
             Ok(OwnerScopeResolution::Project(parse_db_project_id(
                 &pid_str,
                 "missions.project_id",
@@ -2586,7 +2610,7 @@ fn resolve_client_owner_project_id_sql(
                 .optional()?;
             let Some(pid_opt) = raw else {
                 return Err(StoreError::NotFound(String::from(
-                    "agent cible introuvable",
+                    "entité cible d'affectation introuvable",
                 )));
             };
             match pid_opt {
@@ -2691,7 +2715,7 @@ fn resolve_registry_owner_scope_sql(
     }
 
     Err(StoreError::NotFound(String::from(
-        "entrée de registre cible introuvable",
+        "entité cible d'affectation introuvable",
     )))
 }
 
@@ -3726,4 +3750,244 @@ fn parse_consistency(
             "capture_consistency inconnu : {other}"
         ))),
     }
+}
+
+fn check_test_account_replay_conn(
+    conn: &Connection,
+    actor_id: &ActorId,
+    cmd: &CommandEnvelope,
+    account_id: &str,
+    payload: &TestConnectorAccountPayload,
+    expected_auth_gen: unleash_domain::AuthorityGeneration,
+) -> Result<Option<CommandReceipt>, StoreError> {
+    let Some(meta) = lookup_verified_command_receipt_meta_conn(
+        conn,
+        actor_id,
+        cmd,
+        expected_auth_gen,
+        Some(account_id),
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(seq) = meta.last_event_seq else {
+        return Err(StoreError::StorageCorrupt(String::from(
+            "command_receipts.last_event_seq absent pour TestConnectorAccount",
+        )));
+    };
+    let ev_json: String = conn.query_row(
+        "SELECT payload_json FROM events WHERE sequence = ?1",
+        [seq],
+        |r| r.get(0),
+    )?;
+    let ev_val: Value = serde_json::from_str(&ev_json).map_err(|e| {
+        StoreError::StorageCorrupt(format!("events.payload_json corrompu au rejeu : {e}"))
+    })?;
+    let outcome = match ev_val.get("state").and_then(Value::as_str) {
+        Some("active") => ConnectorAccountTestOutcome::Active,
+        Some("access_revoked") => ConnectorAccountTestOutcome::AccessRevoked,
+        Some("auth_required") => ConnectorAccountTestOutcome::AuthRequired,
+        other => {
+            return Err(StoreError::StorageCorrupt(format!(
+                "état d'événement TestConnectorAccount invalide au rejeu : {other:?}"
+            )));
+        }
+    };
+    if let Some(exp_prov) = payload.provider {
+        let account = read_connector_account_sql(conn, account_id)?.ok_or_else(|| {
+            StoreError::StorageCorrupt(String::from("compte connecteur absent au rejeu"))
+        })?;
+        if wire_to_store_provider(exp_prov)? != account.provider_kind {
+            return Err(StoreError::IdempotencyConflict {
+                command_id: cmd.command_id,
+            });
+        }
+    }
+    let req = TestConnectorAccountRequest {
+        command: connector_ctx(actor_id, cmd),
+        connector_account_id: account_id.to_owned(),
+        expected_revision: cmd.expected_revision,
+        outcome,
+        observed_scopes: None,
+        detail: payload.auth_mode.clone(),
+    };
+    let digest = compute_store_request_digest("TestConnectorAccount", &req, true)?;
+    finalize_verified_replay_receipt(cmd.command_id, meta, digest).map(Some)
+}
+
+type CommittedRefreshSnapRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+);
+
+fn read_refresh_replay_snapshot_conn(
+    conn: &Connection,
+    snap_id: &str,
+) -> Result<CommittedRefreshSnapRow, StoreError> {
+    let row: Option<CommittedRefreshSnapRow> = conn
+        .query_row(
+            "SELECT rowid, resource_id, connector_account_id, content_hash, extraction_version,
+                    capture_consistency, byte_count, evidence_ref
+               FROM connector_resource_snapshots
+              WHERE snapshot_id = ?1",
+            [snap_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.ok_or_else(|| {
+        StoreError::StorageCorrupt(String::from("snapshot RefreshResource absent au rejeu"))
+    })
+}
+
+fn build_refresh_replay_request_conn(
+    conn: &Connection,
+    actor_id: &ActorId,
+    cmd: &CommandEnvelope,
+    snap_id: String,
+    row: CommittedRefreshSnapRow,
+) -> Result<RefreshResourceRequest, StoreError> {
+    let (
+        snap_rowid,
+        snap_resource_id,
+        snap_account_id,
+        hash_raw,
+        extraction_version,
+        consistency_str,
+        byte_count_i64,
+        evidence_raw,
+    ) = row;
+    let prior_obs_ms: Option<i64> = conn
+        .query_row(
+            "SELECT observed_at_ms
+               FROM connector_resource_snapshots
+              WHERE resource_id = ?1 AND rowid < ?2
+              ORDER BY rowid DESC
+              LIMIT 1",
+            params![snap_resource_id, snap_rowid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let observed_at_ms = TimestampMs::new(prior_obs_ms.ok_or_else(|| {
+        StoreError::StorageCorrupt(String::from(
+            "snapshot préalable absent au rejeu RefreshResource",
+        ))
+    })?);
+    let resource = read_resource_sql(conn, &snap_resource_id)?.ok_or_else(|| {
+        StoreError::StorageCorrupt(String::from("ressource connecteur absente au rejeu"))
+    })?;
+    if resource.connector_account_id != snap_account_id {
+        return Err(StoreError::StorageCorrupt(String::from(
+            "compte connecteur divergent sur ressource au rejeu",
+        )));
+    }
+    let content_hash: Sha256Digest = hash_raw.parse().map_err(|_| {
+        StoreError::StorageCorrupt(String::from("snapshot.content_hash invalide au rejeu"))
+    })?;
+    let byte_count = u64::try_from(byte_count_i64).map_err(|_| {
+        StoreError::StorageCorrupt(String::from("snapshot.byte_count négatif au rejeu"))
+    })?;
+    let evidence_ref = evidence_raw
+        .as_deref()
+        .map(|s| {
+            s.parse::<unleash_domain::EvidenceId>().map_err(|_| {
+                StoreError::StorageCorrupt(String::from("snapshot.evidence_ref invalide au rejeu"))
+            })
+        })
+        .transpose()?;
+    let revision_ref = format!("refresh:{}", cmd.command_id);
+    Ok(RefreshResourceRequest {
+        command: connector_ctx(actor_id, cmd),
+        resource_id: snap_resource_id,
+        connector_account_id: snap_account_id,
+        provider_kind: resource.provider_kind,
+        resource_kind: resource.resource_kind,
+        provider_object_id: resource.provider_object_id,
+        container_id: resource.container_id,
+        title: resource.title,
+        mime_type: resource.mime_type,
+        parent_refs: resource.parent_refs,
+        display_url: resource.display_url,
+        revision_hint: Some(revision_ref.clone()),
+        capabilities: resource.capabilities,
+        access_state: resource.access_state,
+        permissions_observed_at_ms: observed_at_ms,
+        snapshot_id: snap_id,
+        revision_ref,
+        content_hash,
+        extraction_version,
+        capture_consistency: parse_consistency(&consistency_str)?,
+        byte_count,
+        evidence_ref,
+    })
+}
+
+fn check_refresh_resource_replay_conn(
+    conn: &Connection,
+    actor_id: &ActorId,
+    cmd: &CommandEnvelope,
+    payload: &RefreshResourcePayload,
+    allowed: Option<&HashSet<ProjectId>>,
+    expected_auth_gen: unleash_domain::AuthorityGeneration,
+) -> Result<Option<CommandReceipt>, StoreError> {
+    if let Some(ep) = cmd.project_id
+        && allowed.is_some_and(|set| !set.contains(&ep))
+    {
+        return Err(StoreError::ScopeDenied {
+            reason: Some(ReasonCode::AccessDenied),
+            message: String::from("Projet hors du périmètre autorisé"),
+        });
+    }
+    let Some(meta) = lookup_verified_command_receipt_meta_conn(
+        conn,
+        actor_id,
+        cmd,
+        expected_auth_gen,
+        payload.resource_id.as_deref(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let snap_id = format!("snap-{}", cmd.command_id);
+    let expected_ref = format!("connector-snapshot:{snap_id}");
+    let row = read_refresh_replay_snapshot_conn(conn, &snap_id)?;
+    let (_, ref snap_resource_id, ref snap_account_id, ..) = row;
+    let agg_ok = meta.stored_aggregate_id == *snap_resource_id;
+    let result_ref_matches = meta.result_ref.as_deref() == Some(expected_ref.as_str());
+    let resource_matches = payload
+        .resource_id
+        .as_deref()
+        .is_none_or(|r| r == snap_resource_id);
+    let acc_ok = payload
+        .connector_account_id
+        .as_deref()
+        .is_none_or(|a| a == snap_account_id);
+    let default_acc_ok = !(payload.resource_id.is_none()
+        && payload.connector_account_id.is_none()
+        && cmd.aggregate_id.to_string() != *snap_account_id);
+    if !agg_ok || !result_ref_matches || !resource_matches || !acc_ok || !default_acc_ok {
+        return Err(StoreError::IdempotencyConflict {
+            command_id: cmd.command_id,
+        });
+    }
+    let _ = check_daemon_guard_conn(conn, cmd, &[snap_account_id, snap_resource_id])?;
+    let req = build_refresh_replay_request_conn(conn, actor_id, cmd, snap_id, row)?;
+    let digest = compute_store_request_digest("RefreshResource", &req, true)?;
+    finalize_verified_replay_receipt(cmd.command_id, meta, digest).map(Some)
 }

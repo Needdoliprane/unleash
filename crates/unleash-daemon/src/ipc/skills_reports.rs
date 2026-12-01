@@ -1095,6 +1095,35 @@ async fn query_get_integration(
     query_projection_response(query.request_id, snapshot)
 }
 
+fn load_visible_report_snapshot(
+    store: &UnleashStore,
+    report_id: Uuid,
+    explicit_project: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<
+    unleash_store::SnapshotProjection<unleash_store::reports::ReportSnapshotDetail>,
+    StoreError,
+> {
+    store.read_snapshot(|conn, _| {
+        let row = read_report_snapshot_row_conn(conn, report_id)?;
+        enforce_target_project_visibility(
+            row.project_id,
+            explicit_project,
+            allowed,
+            "Rapport scellé introuvable",
+        )
+    })?;
+    store
+        .get_report_snapshot(report_id)
+        .map_err(|err| match err {
+            StoreError::ContractViolation {
+                reason: Some(ReasonCode::HistoryUnavailable),
+                ..
+            } => StoreError::NotFound(String::from("Rapport scellé introuvable")),
+            other => other,
+        })
+}
+
 async fn query_get_report_snapshot(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -1109,13 +1138,8 @@ async fn query_get_report_snapshot(
     let artifacts_dir = store.config().artifacts_dir.clone();
 
     let snapshot = tokio::task::spawn_blocking(move || {
-        let detail = store.get_report_snapshot(report_id)?;
-        enforce_target_project_visibility(
-            detail.value.report.project_id,
-            explicit_project,
-            allowed.as_ref(),
-            "Rapport scellé introuvable",
-        )?;
+        let detail =
+            load_visible_report_snapshot(&store, report_id, explicit_project, allowed.as_ref())?;
         let content_value = if detail.value.report.format == StoreReportFormat::Json {
             let live_on_disk = store.read_snapshot(|conn, _| {
                 let obj_state: Option<String> = conn
@@ -1292,20 +1316,10 @@ async fn query_compare_reports(
     let store = Arc::clone(&state.store);
 
     let snapshot = tokio::task::spawn_blocking(move || {
-        let left = store.get_report_snapshot(left_id)?;
-        enforce_target_project_visibility(
-            left.value.report.project_id,
-            explicit_project,
-            allowed.as_ref(),
-            "Rapport scellé introuvable",
-        )?;
-        let right = store.get_report_snapshot(right_id)?;
-        enforce_target_project_visibility(
-            right.value.report.project_id,
-            explicit_project,
-            allowed.as_ref(),
-            "Rapport scellé introuvable",
-        )?;
+        let left =
+            load_visible_report_snapshot(&store, left_id, explicit_project, allowed.as_ref())?;
+        let right =
+            load_visible_report_snapshot(&store, right_id, explicit_project, allowed.as_ref())?;
         for detail in [&left.value, &right.value] {
             if detail.report.format == StoreReportFormat::Json
                 && let Some(raw) = detail.content_utf8.as_deref()
@@ -1315,7 +1329,15 @@ async fn query_compare_reports(
                 })?;
             }
         }
-        let cmp = store.compare_reports(left_id, right_id)?;
+        let cmp = store
+            .compare_reports(left_id, right_id)
+            .map_err(|err| match err {
+                StoreError::ContractViolation {
+                    reason: Some(ReasonCode::HistoryUnavailable),
+                    ..
+                } => StoreError::NotFound(String::from("Rapport scellé introuvable")),
+                other => other,
+            })?;
         let entries_all = cmp
             .value
             .section_diffs
@@ -1470,6 +1492,22 @@ async fn cmd_save_studio_draft(
     let cmd_clone = cmd.clone();
 
     let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
+        let artifacts_dir = store.config().artifacts_dir.clone();
+        if let Some(replayed) = store.read_snapshot(|conn, _| {
+            check_studio_draft_replay_conn(
+                conn,
+                &artifacts_dir,
+                kind,
+                &actor_id,
+                &cmd_clone,
+                &save_input,
+                draft_id,
+                allowed.as_ref(),
+            )
+        })? {
+            return Ok::<_, StoreError>((replayed, false));
+        }
+
         let existing = if kind == StudioEntryKind::Role {
             store.get_role_draft(draft_id)?.value
         } else {
@@ -1521,6 +1559,7 @@ async fn cmd_save_studio_draft(
     Ok(receipt)
 }
 
+#[derive(Clone)]
 enum SaveStudioInput {
     Role(SaveRoleDraftPayload),
     Skill(SaveSkillDraftPayload),
@@ -2342,6 +2381,23 @@ async fn cmd_change_studio_state(
         ));
     }
 
+    let ver_u64 = ver_str_opt
+        .as_deref()
+        .map(|raw| {
+            let trimmed = raw.trim().trim_start_matches('v');
+            let parsed = trimmed
+                .parse::<u64>()
+                .map_err(|_| invalid_cmd(cmd.command_id, "numéro de version exact invalide"))?;
+            if parsed == 0 {
+                return Err(invalid_cmd(
+                    cmd.command_id,
+                    "le numéro de version doit être >= 1",
+                ));
+            }
+            Ok(parsed)
+        })
+        .transpose()?;
+
     let wire_digest = compute_wire_digest(cmd)?;
     let store = Arc::clone(&state.store);
     let actor_id = session.actor_id.clone();
@@ -2369,9 +2425,6 @@ async fn cmd_change_studio_state(
             (!cmd_clone.aggregate_id.is_nil())
                 .then(|| RegistryVersionId::from_uuid(cmd_clone.aggregate_id))
         });
-        let ver_u64 = ver_str_opt
-            .as_deref()
-            .and_then(|s| s.trim().trim_start_matches('v').parse::<u64>().ok());
 
         store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             change_studio_state_tx(
@@ -2695,6 +2748,7 @@ async fn cmd_bind_role(
             &run_str,
         )?;
         let staged_tx = staged.clone();
+        let artifacts_tx = store.config().artifacts_dir.clone();
         let id_gen = Arc::clone(&store.config().id_generator);
         let consumer_ver = store.config().consumer_version.clone();
         let retention_days = store.config().default_receipt_retention_days;
@@ -2729,12 +2783,14 @@ async fn cmd_bind_role(
             if let Some(ref disc_id) = payload.discovery_receipt_id {
                 verify_bind_discovery_receipt_conn(
                     tx,
+                    &artifacts_tx,
                     &daemon,
                     now,
                     cmd_clone.command_id,
                     disc_id,
                     header.project_id,
-                    &prepared.role_id,
+                    &prepared.role_ref,
+                    &prepared.role,
                     &payload.slot_id,
                 )?;
             }
@@ -3486,25 +3542,26 @@ async fn cmd_record_judgment(
                 return Ok(JudgPrep::Replayed(replay.receipt));
             }
             require_trusted_service_or_system_principal_conn(conn, &actor_ref)?;
-            let (proj, run) = verify_observation_or_judgment_anchor_conn(
+            let (anchor_proj, run) = verify_observation_or_judgment_anchor_conn(
                 conn,
                 payload.run_id,
                 payload.action_id,
                 cmd_clone.project_id,
                 allowed.as_ref(),
             )?;
-            verify_judgment_evidence_inputs_conn(
+            let eff_proj = verify_judgment_evidence_inputs_conn(
                 conn,
                 &artifacts_dir,
                 &actor_ref,
                 &payload,
-                proj,
+                anchor_proj,
                 run,
+                allowed.as_ref(),
             )?;
             let now = read_monotonic_event_now_conn(conn)?;
             Ok(JudgPrep::Stage {
                 judgment_uuid: derive_uuid(cmd_clone.command_id.as_uuid(), "judgment-evidence"),
-                resolved_project: proj,
+                resolved_project: eff_proj,
                 effective_run: run,
                 obs_now: now,
             })
@@ -3566,20 +3623,21 @@ async fn cmd_record_judgment(
                 return Ok((replay.receipt, false));
             }
             require_trusted_service_or_system_principal_conn(tx, &actor_ref)?;
-            let (tx_proj, tx_run) = verify_observation_or_judgment_anchor_conn(
+            let (anchor_tx_proj, tx_run) = verify_observation_or_judgment_anchor_conn(
                 tx,
                 payload.run_id,
                 payload.action_id,
                 cmd_clone.project_id,
                 allowed.as_ref(),
             )?;
-            verify_judgment_evidence_inputs_conn(
+            let tx_proj = verify_judgment_evidence_inputs_conn(
                 tx,
                 &artifacts_dir,
                 &actor_ref,
                 &payload,
-                tx_proj,
+                anchor_tx_proj,
                 tx_run,
+                allowed.as_ref(),
             )?;
 
             let object_hash = tx_publish_cas_handle(
@@ -3798,20 +3856,48 @@ async fn cmd_rebuild_index(
     let cmd_clone = cmd.clone();
 
     let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
-        let (was_replayed, project_id, existing_snap, active_rev) =
-            store.read_snapshot(|conn, _| {
-                let _ = check_daemon_guard_conn(conn, &cmd_clone, &[])?;
-                let rep = has_command_receipt_conn(conn, &actor_id, cmd_clone.command_id)?;
-                let (pid, snap, rev) = read_rebuild_index_context_conn(
-                    conn,
-                    cmd_clone.project_id,
-                    payload.snapshot_id.as_deref(),
-                    allowed.as_ref(),
-                )?;
-                let pid_str = pid.to_string();
-                let _ = check_daemon_guard_conn(conn, &cmd_clone, &[&pid_str])?;
-                Ok((rep, pid, snap, rev))
-            })?;
+        enum RebuildPrep {
+            Replayed(CommandReceipt),
+            Execute {
+                project_id: ProjectId,
+                existing_snap: Option<RebuildIndexSnapshotRow>,
+                active_rev: Option<Revision>,
+            },
+        }
+        let prep = store.read_snapshot(|conn, _| {
+            let daemon = check_daemon_guard_conn(conn, &cmd_clone, &[])?;
+            if let Some(replayed) = check_rebuild_index_replay_conn(
+                conn,
+                &actor_id,
+                &cmd_clone,
+                &payload,
+                allowed.as_ref(),
+                daemon.authority_generation,
+            )? {
+                return Ok(RebuildPrep::Replayed(replayed));
+            }
+            let (pid, snap, rev) = read_rebuild_index_context_conn(
+                conn,
+                cmd_clone.project_id,
+                payload.snapshot_id.as_deref(),
+                allowed.as_ref(),
+            )?;
+            let pid_str = pid.to_string();
+            let _ = check_daemon_guard_conn(conn, &cmd_clone, &[&pid_str])?;
+            Ok(RebuildPrep::Execute {
+                project_id: pid,
+                existing_snap: snap,
+                active_rev: rev,
+            })
+        })?;
+        let (project_id, existing_snap, active_rev) = match prep {
+            RebuildPrep::Replayed(r) => return Ok::<_, StoreError>((r, false)),
+            RebuildPrep::Execute {
+                project_id,
+                existing_snap,
+                active_rev,
+            } => (project_id, existing_snap, active_rev),
+        };
         let req = build_rebuild_index_request(
             &actor_id,
             &cmd_clone,
@@ -3822,7 +3908,7 @@ async fn cmd_rebuild_index(
         )?;
         let _res = store.rebuild_index(req)?;
         let receipt = read_committed_receipt_conn(&store, &actor_id, cmd_clone.command_id)?;
-        Ok::<_, StoreError>((receipt, !was_replayed))
+        Ok::<_, StoreError>((receipt, true))
     })
     .await
     .map_err(|_| internal_ipc_error("RebuildIndex interrompu", Some(cmd.command_id)))?
@@ -4184,7 +4270,11 @@ async fn cmd_create_report_snapshot(
         if !was_replayed {
             let a_ref = actor_ref.clone();
             let a_id = actor_id.clone();
+            let c_guard = cmd_clone.clone();
+            let extra_proj = resolved_project.map(|p| p.to_string());
             store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let extra: Vec<&str> = extra_proj.iter().map(String::as_str).collect();
+                let _ = check_daemon_guard_conn(tx, &c_guard, &extra)?;
                 ensure_active_user_principal_tx(tx, client_kind, &a_ref, &a_id, now)
             })?;
         }
@@ -5037,18 +5127,16 @@ fn resolve_studio_scope(
             if let Some(ep) = envelope_project
                 && !repo_projects.contains(&ep)
             {
-                return Err(StoreError::ScopeDenied {
-                    reason: Some(ReasonCode::AccessDenied),
-                    message: String::from("Dépôt hors du projet demandé"),
-                });
+                return Err(StoreError::NotFound(String::from(
+                    "dépôt de registre introuvable",
+                )));
             }
             if let Some(set) = allowed
                 && !repo_projects.iter().any(|p| set.contains(p))
             {
-                return Err(StoreError::ScopeDenied {
-                    reason: Some(ReasonCode::AccessDenied),
-                    message: String::from("Dépôt hors du périmètre autorisé"),
-                });
+                return Err(StoreError::NotFound(String::from(
+                    "dépôt de registre introuvable",
+                )));
             }
             repo_id.to_owned()
         }
@@ -5539,27 +5627,7 @@ fn resolve_version_by_uuid_conn(
     kind: StudioEntryKind,
     vid: RegistryVersionId,
 ) -> Result<RegistryVersionRecord, StoreError> {
-    let target = vid.as_uuid();
-    let target_str = target.to_string();
-    let mut stmt = conn.prepare(
-        "SELECT registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id,
-                version, schema_version, content_hash, publication_state, author_principal_id,
-                discovery_receipt_id, evaluation_report_id, published_at_ms
-           FROM registry_versions
-          WHERE entry_kind = ?1",
-    )?;
-    let rows = stmt.query_map([kind.as_str()], map_registry_version_row_sql)?;
-    for row in rows {
-        let rec = row??;
-        if rec.registry_version_id == target_str
-            || deterministic_version_uuid(&rec.registry_version_id) == target
-        {
-            return Ok(rec);
-        }
-    }
-    Err(StoreError::NotFound(String::from(
-        "version de registre introuvable",
-    )))
+    resolve_version_by_ref_conn(conn, Some(kind), &vid.as_uuid().to_string())
 }
 
 fn resolve_version_by_ref_conn(
@@ -5567,23 +5635,46 @@ fn resolve_version_by_ref_conn(
     kind_filter: Option<StudioEntryKind>,
     reference: &str,
 ) -> Result<RegistryVersionRecord, StoreError> {
-    let parsed_uuid = Uuid::parse_str(reference.trim()).ok();
+    let trimmed = reference.trim();
     let kind_str = kind_filter.map(StudioEntryKind::as_str);
-    let mut stmt = conn.prepare(
-        "SELECT registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id,
-                version, schema_version, content_hash, publication_state, author_principal_id,
-                discovery_receipt_id, evaluation_report_id, published_at_ms
-           FROM registry_versions
-          WHERE (?1 IS NULL OR entry_kind = ?1)",
-    )?;
-    let rows = stmt.query_map([kind_str], map_registry_version_row_sql)?;
-    for row in rows {
-        let rec = row??;
-        if rec.registry_version_id == reference
-            || parsed_uuid
-                .is_some_and(|u| deterministic_version_uuid(&rec.registry_version_id) == u)
+    let direct = conn
+        .query_row(
+            "SELECT registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id,
+                    version, schema_version, content_hash, publication_state, author_principal_id,
+                    discovery_receipt_id, evaluation_report_id, published_at_ms
+               FROM registry_versions
+              WHERE registry_version_id = ?1
+                AND (?2 IS NULL OR entry_kind = ?2)",
+            params![trimmed, kind_str],
+            map_registry_version_row_sql,
+        )
+        .optional()?;
+    if let Some(res) = direct {
+        return res;
+    }
+    if let Ok(target_uuid) = Uuid::parse_str(trimmed) {
+        let mut stmt = conn.prepare(
+            "SELECT registry_version_id
+               FROM registry_versions
+              WHERE (?1 IS NULL OR entry_kind = ?1)",
+        )?;
+        let ids = stmt
+            .query_map([kind_str], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(vid) = ids
+            .into_iter()
+            .find(|id| deterministic_version_uuid(id) == target_uuid)
         {
-            return Ok(rec);
+            return conn.query_row(
+                "SELECT registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id,
+                        version, schema_version, content_hash, publication_state,
+                        author_principal_id, discovery_receipt_id, evaluation_report_id,
+                        published_at_ms
+                   FROM registry_versions
+                  WHERE registry_version_id = ?1",
+                [vid],
+                map_registry_version_row_sql,
+            )?;
         }
     }
     Err(StoreError::NotFound(String::from(
@@ -6261,7 +6352,7 @@ struct BindContractProfileDoc {
 
 struct PreparedBindPlan {
     slot_nodes: Vec<String>,
-    role_id: String,
+    role_ref: BindVersionRef,
     role: BindRegistryVersion,
     entry_skill: BindRegistryVersion,
     skills: Vec<BindRegistryVersion>,
@@ -6520,20 +6611,6 @@ fn prepare_late_binding_conn(
     ensure_bind_slot_virgin_conn(conn, run_id, &payload.slot_id, &slot_nodes)?;
 
     let role_ver_ref = resolve_bind_role_ref_conn(conn, header.project_id, payload, allowed)?;
-    let role_id_logical = role_ver_ref.id.clone();
-
-    if let Some(ref disc_id) = payload.discovery_receipt_id {
-        verify_bind_discovery_receipt_conn(
-            conn,
-            daemon,
-            now,
-            cmd.command_id,
-            disc_id,
-            header.project_id,
-            &role_id_logical,
-            &payload.slot_id,
-        )?;
-    }
 
     let role_ver =
         resolve_bind_registry_version_conn(conn, header.project_id, "role", &role_ver_ref)?;
@@ -6545,6 +6622,21 @@ fn prepare_late_binding_conn(
             reason: Some(ReasonCode::ContractRejected),
             message: String::from("role_version_id diverge de role_ref"),
         });
+    }
+
+    if let Some(ref disc_id) = payload.discovery_receipt_id {
+        verify_bind_discovery_receipt_conn(
+            conn,
+            artifacts_dir,
+            daemon,
+            now,
+            cmd.command_id,
+            disc_id,
+            header.project_id,
+            &role_ver_ref,
+            &role_ver,
+            &payload.slot_id,
+        )?;
     }
 
     let role_bytes = read_verified_cas_bytes_conn(conn, artifacts_dir, role_ver.content_hash)?;
@@ -6632,7 +6724,7 @@ fn prepare_late_binding_conn(
 
     Ok(PreparedBindPlan {
         slot_nodes,
-        role_id: role_id_logical,
+        role_ref: role_ver_ref,
         role: role_ver,
         entry_skill,
         skills,
@@ -7054,19 +7146,30 @@ fn verify_bind_versions_live_tx(
     Ok(())
 }
 
+type BindDiscoveryReceiptRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Validation complète discovery_receipt_id avant engagement de BindRole"
 )]
 fn verify_bind_discovery_receipt_conn(
     conn: &Connection,
+    artifacts_dir: &Path,
     daemon: &DaemonGuardContext,
     now: TimestampMs,
     command_id: CommandId,
     disc_id: &str,
     project_id: ProjectId,
-    _role_id: &str,
-    _slot_id: &str,
+    role_ref: &BindVersionRef,
+    role_ver: &BindRegistryVersion,
+    slot_id: &str,
 ) -> Result<(), StoreError> {
     let trimmed = disc_id.trim();
     if trimmed.is_empty() {
@@ -7075,18 +7178,30 @@ fn verify_bind_discovery_receipt_conn(
             message: String::from("discovery_receipt_id invalide"),
         });
     }
-    let row: Option<(String, String, Option<String>, Option<i64>)> = conn
+    let row: Option<BindDiscoveryReceiptRow> = conn
         .query_row(
-            "SELECT r.authority_generation, r.decision, d.project_id, d.valid_until_ms
+            "SELECT r.authority_generation, r.decision, r.content_hash,
+                    d.project_id, d.valid_until_ms, q.project_id
                FROM discovery_receipts r
                LEFT JOIN discovery_receipt_details d
                  ON d.discovery_receipt_id = r.discovery_receipt_id
+               LEFT JOIN discovery_queries q
+                 ON q.query_id = d.query_id
               WHERE r.discovery_receipt_id = ?1",
             [trimmed],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((gen_str, decision, detail_proj, valid_until)) = row else {
+    let Some((gen_str, decision, hash_str, detail_proj, valid_until, query_proj)) = row else {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::DiscoveryRequired),
             message: String::from("reçu de découverte F009 absent pour BindRole"),
@@ -7100,7 +7215,7 @@ fn verify_bind_discovery_receipt_conn(
             command_id: Some(command_id),
         });
     }
-    if decision != "proceed" {
+    if !matches!(decision.as_str(), "create" | "proceed" | "reuse") {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::DiscoveryRequired),
             message: String::from("décision de découverte non favorable pour BindRole"),
@@ -7122,6 +7237,239 @@ fn verify_bind_discovery_receipt_conn(
             reason: Some(ReasonCode::DiscoveryRequired),
             message: String::from("reçu de découverte expiré ou hors projet"),
         });
+    }
+    if let Some(qp_raw) = query_proj {
+        let qp: ProjectId = qp_raw.parse().map_err(|_| {
+            StoreError::StorageCorrupt(String::from("discovery_queries.project_id invalide"))
+        })?;
+        if qp != project_id {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DiscoveryRequired),
+                message: String::from("requête de découverte F009 hors projet cible"),
+            });
+        }
+    }
+    if role_ver.scope.kind == "project"
+        && role_ver.scope.owner() != Some(project_id.to_string().as_str())
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DiscoveryRequired),
+            message: String::from("portée du rôle incompatible avec le projet du reçu"),
+        });
+    }
+    let content_hash: Sha256Digest = hash_str.parse().map_err(|_| {
+        StoreError::StorageCorrupt(String::from("discovery_receipts.content_hash invalide"))
+    })?;
+    let bytes = read_verified_cas_bytes_conn(conn, artifacts_dir, content_hash)?;
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|e| {
+        StoreError::StorageCorrupt(format!("contenu JSON du reçu de découverte corrompu : {e}"))
+    })?;
+    verify_bind_discovery_cas_doc(
+        &doc, trimmed, &decision, project_id, role_ref, role_ver, slot_id,
+    )?;
+    verify_bind_discovery_uses_conn(conn, trimmed, project_id, role_ref, role_ver, slot_id)
+}
+
+fn verify_bind_discovery_cas_doc(
+    doc: &Value,
+    receipt_id: &str,
+    decision: &str,
+    project_id: ProjectId,
+    role_ref: &BindVersionRef,
+    role_ver: &BindRegistryVersion,
+    slot_id: &str,
+) -> Result<(), StoreError> {
+    let Some(obj) = doc.as_object() else {
+        return Err(StoreError::StorageCorrupt(String::from(
+            "document CAS de découverte non objet JSON",
+        )));
+    };
+    let proj_str = project_id.to_string();
+
+    if let Some(cas_rid) = obj.get("receipt_id").and_then(Value::as_str)
+        && cas_rid != receipt_id
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DiscoveryRequired),
+            message: String::from("receipt_id du reçu CAS diverge de discovery_receipt_id"),
+        });
+    }
+    if let Some(cas_dec) = obj.get("decision").and_then(Value::as_str)
+        && cas_dec != decision
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DiscoveryRequired),
+            message: String::from("décision du reçu CAS diverge de discovery_receipts.decision"),
+        });
+    }
+    if let Some(fresh) = obj.get("freshness").and_then(Value::as_str)
+        && fresh != "valid"
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DiscoveryRequired),
+            message: String::from("reçu de découverte F009 non frais (freshness != valid)"),
+        });
+    }
+    let scope_ref = obj
+        .get("validation_basis")
+        .and_then(|v| v.get("scope_ref"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("project_id").and_then(Value::as_str));
+    if let Some(sr) = scope_ref
+        && sr != proj_str
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DiscoveryRequired),
+            message: String::from("scope_ref du reçu de découverte diverge du projet cible"),
+        });
+    }
+    if let Some(scope_obj) = obj.get("scope").and_then(Value::as_object) {
+        let kind_ok = scope_obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k == role_ver.scope.kind);
+        let owner_ok = match scope_obj.get("owner_id") {
+            Some(Value::String(owner)) => role_ver.scope.owner() == Some(owner.as_str()),
+            Some(Value::Null) | None => role_ver.scope.kind == "global",
+            _ => false,
+        };
+        if !kind_ok || !owner_ok {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DiscoveryRequired),
+                message: String::from("scope du reçu de découverte incompatible avec role_ref"),
+            });
+        }
+    }
+    verify_bind_discovery_target_fields(obj, decision, role_ref, role_ver, slot_id)
+}
+
+fn verify_bind_discovery_target_fields(
+    obj: &serde_json::Map<String, Value>,
+    decision: &str,
+    role_ref: &BindVersionRef,
+    role_ver: &BindRegistryVersion,
+    slot_id: &str,
+) -> Result<(), StoreError> {
+    let scope_owner = role_ver.scope.owner().unwrap_or("global");
+    let qualified_role = format!("role:{}:{scope_owner}:{}", role_ver.scope.kind, role_ref.id);
+    let matches_role_target =
+        |cand: &str| cand == role_ref.id || cand == qualified_role || cand == role_ver.id;
+
+    match obj.get("target_resource_id") {
+        Some(Value::String(trid)) if !trid.trim().is_empty() => {
+            if !matches_role_target(trid.trim()) {
+                return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::DiscoveryRequired),
+                    message: String::from(
+                        "target_resource_id du reçu de découverte ne correspond pas au rôle ciblé",
+                    ),
+                });
+            }
+        }
+        Some(Value::Null) | None if decision != "reuse" => {}
+        _ => {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DiscoveryRequired),
+                message: String::from(
+                    "reçu de découverte reuse/ciblé sans target_resource_id concordant",
+                ),
+            });
+        }
+    }
+    if let Some(tvr) = obj.get("target_version_ref")
+        && !tvr.is_null()
+    {
+        let ver_str = role_ref.version.to_string();
+        let ver_v = format!("v{ver_str}");
+        let ver_at = format!("{}@{ver_str}", role_ref.id);
+        let ok = match tvr {
+            Value::String(s) => s == &role_ver.id || s == &ver_str || s == &ver_v || s == &ver_at,
+            Value::Object(m) => {
+                let id_ok = m
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| id == role_ref.id);
+                let num_ok = m
+                    .get("version")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|v| v == u64::from(role_ref.version));
+                id_ok && num_ok
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DiscoveryRequired),
+                message: String::from("target_version_ref du reçu diverge de role_ref"),
+            });
+        }
+    }
+    if let Some(cas_slot) = obj.get("slot_id").and_then(Value::as_str)
+        && cas_slot != slot_id
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DiscoveryRequired),
+            message: String::from("slot_id du reçu de découverte diverge du slot ciblé"),
+        });
+    }
+    Ok(())
+}
+
+fn verify_bind_discovery_uses_conn(
+    conn: &Connection,
+    receipt_id: &str,
+    project_id: ProjectId,
+    role_ref: &BindVersionRef,
+    role_ver: &BindRegistryVersion,
+    slot_id: &str,
+) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT project_id, target_kind, target_id, target_version
+           FROM discovery_uses
+          WHERE discovery_receipt_id = ?1",
+    )?;
+    let rows = stmt
+        .query_map([receipt_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let proj_str = project_id.to_string();
+    let scope_owner = role_ver.scope.owner().unwrap_or("global");
+    let qualified_role = format!("role:{}:{scope_owner}:{}", role_ver.scope.kind, role_ref.id);
+    let ver_str = role_ref.version.to_string();
+    let ver_v = format!("v{ver_str}");
+    for (u_proj, target_kind, target_id, target_ver) in rows {
+        if u_proj != proj_str {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DiscoveryRequired),
+                message: String::from("usage discovery_uses hors projet cible"),
+            });
+        }
+        if matches!(target_kind.as_str(), "role" | "registry_role") {
+            let id_ok =
+                target_id == role_ref.id || target_id == qualified_role || target_id == role_ver.id;
+            let ver_ok = target_ver
+                .as_deref()
+                .is_none_or(|tv| tv == ver_str || tv == ver_v || tv == role_ver.id);
+            if !id_ok || !ver_ok {
+                return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::DiscoveryRequired),
+                    message: String::from(
+                        "usage discovery_uses incompatible avec la version de rôle ciblée",
+                    ),
+                });
+            }
+        } else if matches!(target_kind.as_str(), "slot" | "workflow_slot") && target_id != slot_id {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DiscoveryRequired),
+                message: String::from("usage discovery_uses lié à un autre slot"),
+            });
+        }
     }
     Ok(())
 }
@@ -7695,10 +8043,310 @@ struct JudgmentClaimRow {
     superseded: bool,
 }
 
+#[derive(Clone, Copy)]
+enum JudgmentProjectScope {
+    Unbound,
+    Scoped(Option<ProjectId>),
+}
+
+fn track_judgment_evidence_project(
+    expected_proj: &mut JudgmentProjectScope,
+    item_proj: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<(), StoreError> {
+    if let Some(pid) = item_proj
+        && allowed.is_some_and(|set| !set.contains(&pid))
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+            message: String::from("preuve hors périmètre projet autorisé"),
+        });
+    }
+    if item_proj.is_none() && allowed.is_some() {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+            message: String::from("preuve sans ancrage projet sous session restreinte"),
+        });
+    }
+    match *expected_proj {
+        JudgmentProjectScope::Unbound => *expected_proj = JudgmentProjectScope::Scoped(item_proj),
+        JudgmentProjectScope::Scoped(prev) if prev != item_proj => {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+                message: String::from(
+                    "mélange cross-projets ou divergence de projet entre preuves dans RecordJudgment",
+                ),
+            });
+        }
+        JudgmentProjectScope::Scoped(_) => {}
+    }
+    Ok(())
+}
+
+fn read_judgment_observation_row_conn(
+    conn: &Connection,
+    obs_id: EvidenceId,
+) -> Result<JudgmentObservationRow, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT e.kind, e.run_id, e.action_id, e.object_hash, e.availability,
+                    p.principal_kind, o.state,
+                    COALESCE(
+                        wm.project_id,
+                        a.project_id,
+                        awm.project_id,
+                        (SELECT ev.project_id
+                           FROM events ev
+                          WHERE ev.aggregate_type = 'evidence'
+                            AND ev.aggregate_id = e.evidence_id
+                            AND ev.project_id IS NOT NULL
+                          ORDER BY ev.sequence ASC
+                          LIMIT 1)
+                    ),
+                    EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
+               FROM evidence e
+               LEFT JOIN principals p ON p.principal_id = e.producer_id
+               LEFT JOIN object_records o ON o.object_hash = e.object_hash
+               LEFT JOIN workflow_runs wr ON wr.run_id = e.run_id
+               LEFT JOIN missions wm ON wm.mission_id = wr.mission_id
+               LEFT JOIN actions a ON a.action_id = e.action_id
+               LEFT JOIN workflow_runs awr ON awr.run_id = a.run_id
+               LEFT JOIN missions awm ON awm.mission_id = awr.mission_id
+              WHERE e.evidence_id = ?1",
+            [obs_id.to_string()],
+            |r| {
+                Ok(JudgmentObservationRow {
+                    kind: r.get(0)?,
+                    run_raw: r.get(1)?,
+                    _action_raw: r.get(2)?,
+                    obj_hash_raw: r.get(3)?,
+                    availability: r.get(4)?,
+                    producer_kind: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    obj_state: r.get(6)?,
+                    proj_raw: r.get(7)?,
+                    superseded: r.get(8)?,
+                })
+            },
+        )
+        .optional()?;
+    row.ok_or_else(|| StoreError::ContractViolation {
+        reason: Some(ReasonCode::EvidenceUnavailable),
+        message: String::from("observation référencée absente"),
+    })
+}
+
+fn verify_judgment_observation_item_conn(
+    conn: &Connection,
+    artifacts_dir: &Path,
+    obs_id: EvidenceId,
+    effective_run: Option<RunId>,
+    expected_proj: &mut JudgmentProjectScope,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<(), StoreError> {
+    let obs_row = read_judgment_observation_row_conn(conn, obs_id)?;
+    if obs_row.kind != "observation" {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from("preuve non conforme : observation attendue"),
+        });
+    }
+    if !matches!(obs_row.producer_kind.as_str(), "service" | "system") {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from("observation non émise par un principal fiable service/system"),
+        });
+    }
+    if obs_row.availability != "available" || obs_row.obj_state.as_deref() != Some("live") {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceUnavailable),
+            message: String::from("observation ou objet CAS indisponible"),
+        });
+    }
+    if obs_row.superseded {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceUnavailable),
+            message: String::from("observation supplantée par une révision plus récente"),
+        });
+    }
+    let obs_run = obs_row
+        .run_raw
+        .as_deref()
+        .map(|s| {
+            s.parse::<RunId>().map_err(|_| {
+                StoreError::StorageCorrupt(String::from("evidence.run_id invalide en base"))
+            })
+        })
+        .transpose()?;
+    if let Some(er) = effective_run
+        && obs_run != Some(er)
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+            message: String::from("divergence de run_id entre observation et jugement"),
+        });
+    }
+    let obs_proj = obs_row
+        .proj_raw
+        .as_deref()
+        .map(|s| {
+            s.parse::<ProjectId>().map_err(|_| {
+                StoreError::StorageCorrupt(String::from("projet d'observation invalide en base"))
+            })
+        })
+        .transpose()?;
+    track_judgment_evidence_project(expected_proj, obs_proj, allowed)?;
+    let digest: Sha256Digest = obs_row.obj_hash_raw.parse().map_err(|_| {
+        StoreError::StorageCorrupt(String::from("evidence.object_hash observation invalide"))
+    })?;
+    let _ = read_verified_cas_bytes_conn(conn, artifacts_dir, digest)?;
+    Ok(())
+}
+
+fn read_judgment_claim_row_conn(
+    conn: &Connection,
+    claim_id: EvidenceId,
+) -> Result<JudgmentClaimRow, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT e.kind, e.run_id, e.snapshot_ref, e.object_hash, e.producer_id,
+                    e.availability, o.state,
+                    COALESCE(
+                        wm.project_id,
+                        a.project_id,
+                        awm.project_id,
+                        (SELECT ev.project_id
+                           FROM events ev
+                          WHERE ev.aggregate_type = 'evidence'
+                            AND ev.aggregate_id = e.evidence_id
+                            AND ev.project_id IS NOT NULL
+                          ORDER BY ev.sequence ASC
+                          LIMIT 1)
+                    ),
+                    EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
+               FROM evidence e
+               LEFT JOIN object_records o ON o.object_hash = e.object_hash
+               LEFT JOIN workflow_runs wr ON wr.run_id = e.run_id
+               LEFT JOIN missions wm ON wm.mission_id = wr.mission_id
+               LEFT JOIN actions a ON a.action_id = e.action_id
+               LEFT JOIN workflow_runs awr ON awr.run_id = a.run_id
+               LEFT JOIN missions awm ON awm.mission_id = awr.mission_id
+              WHERE e.evidence_id = ?1",
+            [claim_id.to_string()],
+            |r| {
+                Ok(JudgmentClaimRow {
+                    kind: r.get(0)?,
+                    run_raw: r.get(1)?,
+                    snap: r.get(2)?,
+                    obj_hash_str: r.get(3)?,
+                    producer_id: r.get(4)?,
+                    availability: r.get(5)?,
+                    obj_state: r.get(6)?,
+                    proj_raw: r.get(7)?,
+                    superseded: r.get(8)?,
+                })
+            },
+        )
+        .optional()?;
+    row.ok_or_else(|| StoreError::ContractViolation {
+        reason: Some(ReasonCode::EvidenceUnavailable),
+        message: String::from("claim référencé introuvable"),
+    })
+}
+
 #[expect(
-    clippy::too_many_lines,
-    reason = "Validation stricte contrat, observations et tous claims pour tous verdicts de RecordJudgment"
+    clippy::too_many_arguments,
+    reason = "Validation complète de chaque claim référencé et cohérence projet cross-preuves"
 )]
+fn verify_judgment_claim_item_conn(
+    conn: &Connection,
+    artifacts_dir: &Path,
+    judge_actor_ref: &str,
+    payload: &RecordJudgmentPayload,
+    claim_id: EvidenceId,
+    effective_run: Option<RunId>,
+    expected_proj: &mut JudgmentProjectScope,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<(), StoreError> {
+    let claim_row = read_judgment_claim_row_conn(conn, claim_id)?;
+    if claim_row.kind != "claim" {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from("preuve référencée dans claim_ids n'est pas un claim"),
+        });
+    }
+    if claim_row.availability != "available" || claim_row.obj_state.as_deref() != Some("live") {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceUnavailable),
+            message: String::from("claim ou objet CAS indisponible"),
+        });
+    }
+    if claim_row.superseded {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceUnavailable),
+            message: String::from("claim supplanté par une révision plus récente"),
+        });
+    }
+    if claim_row.producer_id == judge_actor_ref {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from("auto-certification interdite : juge == producteur du claim"),
+        });
+    }
+    let claim_run = claim_row
+        .run_raw
+        .as_deref()
+        .map(|s| {
+            s.parse::<RunId>().map_err(|_| {
+                StoreError::StorageCorrupt(String::from("evidence.run_id claim invalide"))
+            })
+        })
+        .transpose()?;
+    if let Some(er) = effective_run
+        && claim_run != Some(er)
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+            message: String::from("divergence de run_id entre claim et jugement"),
+        });
+    }
+    if claim_row.snap.as_deref() != Some(payload.subject.snapshot_ref.id.as_str()) {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+            message: String::from("divergence de snapshot_ref entre claim et jugement"),
+        });
+    }
+    let digest: Sha256Digest = claim_row.obj_hash_str.parse().map_err(|_| {
+        StoreError::StorageCorrupt(String::from("evidence.object_hash claim invalide"))
+    })?;
+    let bytes = read_verified_cas_bytes_conn(conn, artifacts_dir, digest)?;
+    let doc: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| StoreError::StorageCorrupt(format!("JSON du claim CAS corrompu : {e}")))?;
+    let Some(claim_sha) = doc
+        .pointer("/subject/snapshot_ref/sha256")
+        .and_then(Value::as_str)
+    else {
+        return Err(StoreError::StorageCorrupt(String::from(
+            "subject.snapshot_ref.sha256 absent du document claim",
+        )));
+    };
+    if claim_sha != payload.subject.snapshot_ref.sha256 {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+            message: String::from("divergence de snapshot_ref.sha256 entre claim et jugement"),
+        });
+    }
+    let claim_proj = match claim_row.proj_raw.as_deref() {
+        Some(s) => Some(s.parse::<ProjectId>().map_err(|_| {
+            StoreError::StorageCorrupt(String::from("projet du claim invalide en base"))
+        })?),
+        None => doc
+            .pointer("/subject/scope_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<ProjectId>().ok()),
+    };
+    track_judgment_evidence_project(expected_proj, claim_proj, allowed)
+}
+
 fn verify_judgment_evidence_inputs_conn(
     conn: &Connection,
     artifacts_dir: &Path,
@@ -7706,14 +8354,8 @@ fn verify_judgment_evidence_inputs_conn(
     payload: &RecordJudgmentPayload,
     resolved_project: Option<ProjectId>,
     effective_run: Option<RunId>,
-) -> Result<(), StoreError> {
-    verify_judgment_contract_ref_conn(
-        conn,
-        artifacts_dir,
-        &payload.contract_ref,
-        resolved_project,
-    )?;
-
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Option<ProjectId>, StoreError> {
     if payload.verdict == JudgmentVerdict::Satisfied && payload.observation_ids.is_empty() {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::EvidenceUnavailable),
@@ -7723,235 +8365,54 @@ fn verify_judgment_evidence_inputs_conn(
         });
     }
 
+    let mut expected_proj = match resolved_project {
+        Some(pid) => JudgmentProjectScope::Scoped(Some(pid)),
+        None => JudgmentProjectScope::Unbound,
+    };
     for obs_id in &payload.observation_ids {
-        let row = conn
-            .query_row(
-                "SELECT e.kind, e.run_id, e.action_id, e.object_hash, e.availability,
-                        p.principal_kind, o.state,
-                        COALESCE(wm.project_id, a.project_id, awm.project_id),
-                        EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
-                   FROM evidence e
-                   LEFT JOIN principals p ON p.principal_id = e.producer_id
-                   LEFT JOIN object_records o ON o.object_hash = e.object_hash
-                   LEFT JOIN workflow_runs wr ON wr.run_id = e.run_id
-                   LEFT JOIN missions wm ON wm.mission_id = wr.mission_id
-                   LEFT JOIN actions a ON a.action_id = e.action_id
-                   LEFT JOIN workflow_runs awr ON awr.run_id = a.run_id
-                   LEFT JOIN missions awm ON awm.mission_id = awr.mission_id
-                  WHERE e.evidence_id = ?1",
-                [obs_id.to_string()],
-                |r| {
-                    Ok(JudgmentObservationRow {
-                        kind: r.get(0)?,
-                        run_raw: r.get(1)?,
-                        _action_raw: r.get(2)?,
-                        obj_hash_raw: r.get(3)?,
-                        availability: r.get(4)?,
-                        producer_kind: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                        obj_state: r.get(6)?,
-                        proj_raw: r.get(7)?,
-                        superseded: r.get(8)?,
-                    })
-                },
-            )
-            .optional()?;
-        let Some(obs_row) = row else {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceUnavailable),
-                message: String::from("observation référencée absente"),
-            });
-        };
-        if obs_row.kind != "observation" {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::ContractRejected),
-                message: String::from("preuve non conforme : observation attendue"),
-            });
-        }
-        if !matches!(obs_row.producer_kind.as_str(), "service" | "system") {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::ContractRejected),
-                message: String::from(
-                    "observation non émise par un principal fiable service/system",
-                ),
-            });
-        }
-        if obs_row.availability != "available" || obs_row.obj_state.as_deref() != Some("live") {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceUnavailable),
-                message: String::from("observation ou objet CAS indisponible"),
-            });
-        }
-        if obs_row.superseded {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceUnavailable),
-                message: String::from("observation supplantée par une révision plus récente"),
-            });
-        }
-        let obs_run = obs_row
-            .run_raw
-            .as_deref()
-            .map(|s| {
-                s.parse::<RunId>().map_err(|_| {
-                    StoreError::StorageCorrupt(String::from("evidence.run_id invalide en base"))
-                })
-            })
-            .transpose()?;
-        if let Some(er) = effective_run
-            && obs_run != Some(er)
-        {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceSnapshotMismatch),
-                message: String::from("divergence de run_id entre observation et jugement"),
-            });
-        }
-        let obs_proj = obs_row
-            .proj_raw
-            .as_deref()
-            .map(|s| {
-                s.parse::<ProjectId>().map_err(|_| {
-                    StoreError::StorageCorrupt(String::from(
-                        "projet d'observation invalide en base",
-                    ))
-                })
-            })
-            .transpose()?;
-        if let Some(rp) = resolved_project
-            && obs_proj != Some(rp)
-        {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceSnapshotMismatch),
-                message: String::from("divergence de projet entre observation et jugement"),
-            });
-        }
-        let digest: Sha256Digest = obs_row.obj_hash_raw.parse().map_err(|_| {
-            StoreError::StorageCorrupt(String::from("evidence.object_hash observation invalide"))
-        })?;
-        let _ = read_verified_cas_bytes_conn(conn, artifacts_dir, digest)?;
+        verify_judgment_observation_item_conn(
+            conn,
+            artifacts_dir,
+            *obs_id,
+            effective_run,
+            &mut expected_proj,
+            allowed,
+        )?;
+    }
+    for claim_id in &payload.claim_ids {
+        verify_judgment_claim_item_conn(
+            conn,
+            artifacts_dir,
+            judge_actor_ref,
+            payload,
+            *claim_id,
+            effective_run,
+            &mut expected_proj,
+            allowed,
+        )?;
     }
 
-    for claim_id in &payload.claim_ids {
-        let row = conn
-            .query_row(
-                "SELECT e.kind, e.run_id, e.snapshot_ref, e.object_hash, e.producer_id,
-                        e.availability, o.state,
-                        COALESCE(wm.project_id, a.project_id, awm.project_id),
-                        EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
-                   FROM evidence e
-                   LEFT JOIN object_records o ON o.object_hash = e.object_hash
-                   LEFT JOIN workflow_runs wr ON wr.run_id = e.run_id
-                   LEFT JOIN missions wm ON wm.mission_id = wr.mission_id
-                   LEFT JOIN actions a ON a.action_id = e.action_id
-                   LEFT JOIN workflow_runs awr ON awr.run_id = a.run_id
-                   LEFT JOIN missions awm ON awm.mission_id = awr.mission_id
-                  WHERE e.evidence_id = ?1",
-                [claim_id.to_string()],
-                |r| {
-                    Ok(JudgmentClaimRow {
-                        kind: r.get(0)?,
-                        run_raw: r.get(1)?,
-                        snap: r.get(2)?,
-                        obj_hash_str: r.get(3)?,
-                        producer_id: r.get(4)?,
-                        availability: r.get(5)?,
-                        obj_state: r.get(6)?,
-                        proj_raw: r.get(7)?,
-                        superseded: r.get(8)?,
-                    })
-                },
-            )
-            .optional()?;
-        let Some(claim_row) = row else {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceUnavailable),
-                message: String::from("claim référencé introuvable"),
-            });
-        };
-        if claim_row.kind != "claim" {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::ContractRejected),
-                message: String::from("preuve référencée dans claim_ids n'est pas un claim"),
-            });
-        }
-        if claim_row.availability != "available" || claim_row.obj_state.as_deref() != Some("live") {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceUnavailable),
-                message: String::from("claim ou objet CAS indisponible"),
-            });
-        }
-        if claim_row.superseded {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceUnavailable),
-                message: String::from("claim supplanté par une révision plus récente"),
-            });
-        }
-        if claim_row.producer_id == judge_actor_ref {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::ContractRejected),
-                message: String::from("auto-certification interdite : juge == producteur du claim"),
-            });
-        }
-        let claim_run = claim_row
-            .run_raw
-            .as_deref()
-            .map(|s| {
-                s.parse::<RunId>().map_err(|_| {
-                    StoreError::StorageCorrupt(String::from("evidence.run_id claim invalide"))
-                })
-            })
-            .transpose()?;
-        if let Some(er) = effective_run
-            && claim_run != Some(er)
-        {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceSnapshotMismatch),
-                message: String::from("divergence de run_id entre claim et jugement"),
-            });
-        }
-        let claim_proj = claim_row
-            .proj_raw
-            .as_deref()
-            .map(|s| {
-                s.parse::<ProjectId>().map_err(|_| {
-                    StoreError::StorageCorrupt(String::from("projet du claim invalide en base"))
-                })
-            })
-            .transpose()?;
-        if let Some(rp) = resolved_project
-            && claim_proj != Some(rp)
-        {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceSnapshotMismatch),
-                message: String::from("divergence de projet entre claim et jugement"),
-            });
-        }
-        if claim_row.snap.as_deref() != Some(payload.subject.snapshot_ref.id.as_str()) {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceSnapshotMismatch),
-                message: String::from("divergence de snapshot_ref entre claim et jugement"),
-            });
-        }
-        let digest: Sha256Digest = claim_row.obj_hash_str.parse().map_err(|_| {
-            StoreError::StorageCorrupt(String::from("evidence.object_hash claim invalide"))
-        })?;
-        let bytes = read_verified_cas_bytes_conn(conn, artifacts_dir, digest)?;
-        let doc: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| StoreError::StorageCorrupt(format!("JSON du claim CAS corrompu : {e}")))?;
-        let Some(claim_sha) = doc
-            .pointer("/subject/snapshot_ref/sha256")
-            .and_then(Value::as_str)
-        else {
-            return Err(StoreError::StorageCorrupt(String::from(
-                "subject.snapshot_ref.sha256 absent du document claim",
-            )));
-        };
-        if claim_sha != payload.subject.snapshot_ref.sha256 {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::EvidenceSnapshotMismatch),
-                message: String::from("divergence de snapshot_ref.sha256 entre claim et jugement"),
-            });
-        }
+    let inferred_project = match expected_proj {
+        JudgmentProjectScope::Scoped(pid) => pid.or(resolved_project),
+        JudgmentProjectScope::Unbound => resolved_project,
+    };
+    if let (Some(ip), Ok(scope_pid)) = (
+        inferred_project,
+        payload.subject.scope_id.parse::<ProjectId>(),
+    ) && scope_pid != ip
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+            message: String::from("subject.scope_id diverge du projet des preuves du jugement"),
+        });
     }
-    Ok(())
+    verify_judgment_contract_ref_conn(
+        conn,
+        artifacts_dir,
+        &payload.contract_ref,
+        inferred_project,
+    )?;
+    Ok(inferred_project)
 }
 
 fn verify_judgment_contract_ref_conn(
@@ -8124,17 +8585,27 @@ fn prepare_and_record_integration_intent_tx(
         let blocking_pub: Option<String> = tx
             .query_row(
                 "SELECT state FROM integration_publications
-                  WHERE candidate_id = ?1 AND state IN ('outcome_unknown', 'published', 'intended', 'in_flight')
+                  WHERE candidate_id = ?1
+                    AND state IN ('outcome_unknown', 'published', 'reconciled', 'intended', 'in_flight')
+                  ORDER BY CASE state
+                             WHEN 'outcome_unknown' THEN 0
+                             WHEN 'in_flight' THEN 1
+                             WHEN 'intended' THEN 2
+                             WHEN 'published' THEN 3
+                             ELSE 4
+                           END ASC
                   LIMIT 1",
                 [&cand_str],
                 |r| r.get(0),
             )
             .optional()?;
         match blocking_pub.as_deref() {
-            Some("published") => {
+            Some("published" | "reconciled") => {
                 return Err(StoreError::ContractViolation {
                     reason: Some(ReasonCode::TerminalImmutable),
-                    message: String::from("candidat déjà publié (état terminal immutable)"),
+                    message: String::from(
+                        "candidat déjà publié ou réconcilié (état terminal immutable)",
+                    ),
                 });
             }
             Some("outcome_unknown" | "intended" | "in_flight") => {
@@ -8590,6 +9061,48 @@ fn finalize_integration_publish(
     }
 }
 
+fn classify_finalize_tx_error(
+    command_id: CommandId,
+    prior_err: Option<IpcError>,
+    store_err: &StoreError,
+) -> IpcError {
+    if matches!(
+        store_err,
+        StoreError::BuildUnqualified { .. }
+            | StoreError::StorageFull(_)
+            | StoreError::StorageUnavailable(_)
+            | StoreError::StorageCorrupt(_)
+            | StoreError::InvariantViolation(_)
+            | StoreError::UnsupportedSchemaVersion { .. }
+            | StoreError::SqliteSchemaMismatch(_)
+            | StoreError::Io(_)
+            | StoreError::Json(_)
+            | StoreError::CutpointInjected { .. }
+    ) {
+        return store_error_to_ipc_error(store_err, Some(command_id));
+    }
+    if let Some(err) = prior_err {
+        if err.code == ErrorCode::OutcomeUnknown
+            || err.reason_code == Some(ReasonCode::GitOutcomeUnknown)
+        {
+            return err;
+        }
+        return IpcError::from_reason(
+            ReasonCode::GitOutcomeUnknown,
+            format!(
+                "Finalisation d'échec Git interrompue ({store_err} ; cause : {}) ; réconciliation requise",
+                err.message
+            ),
+        )
+        .with_command_id(command_id);
+    }
+    IpcError::from_reason(
+        ReasonCode::GitOutcomeUnknown,
+        "Issue inconnue lors de l'enregistrement final de publication Git ; réconciliation requise",
+    )
+    .with_command_id(command_id)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Transaction atomique complète finalisant observation, publication, bail et reçu réel"
@@ -8603,6 +9116,23 @@ fn finalize_integration_success(
     prepared: &PreparedIntegrationPublish,
     observed_old: Option<&GitObjectId>,
 ) -> PublishFinalizeOutcome {
+    let old_oid_json = observed_old
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| {
+            tracing::error!(error = %e, "Échec sérialisation observed_old Git");
+            (
+                store_error_to_ipc_error(&StoreError::from(e), Some(cmd.command_id)),
+                None,
+            )
+        })?;
+    let new_oid_json = serde_json::to_string(&prepared.candidate.new_oid).map_err(|e| {
+        tracing::error!(error = %e, "Échec sérialisation new_oid Git");
+        (
+            store_error_to_ipc_error(&StoreError::from(e), Some(cmd.command_id)),
+            None,
+        )
+    })?;
     let ev_id = derive_uuid(cmd.command_id.as_uuid(), "pub-obs-evidence");
     let obs_bytes = canonicalize_to_vec(&json!({
         "kind": "git_publish_observation",
@@ -8651,8 +9181,6 @@ fn finalize_integration_success(
     let lease_id = prepared.lease_id;
     let lease_epoch = prepared.lease_epoch;
     let auto_lease = prepared.auto_acquired_lease;
-    let old_oid_json = observed_old.and_then(|o| serde_json::to_string(o).ok());
-    let new_oid_json = serde_json::to_string(&cand.new_oid).ok();
 
     let tx_res = store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
         let daemon = read_daemon_guard_lineage_tx(tx, &cmd_owned)?;
@@ -8789,13 +9317,16 @@ fn finalize_integration_success(
             release_cas_handle(store, &staged);
             Ok((receipt, stream_id, seq, 0))
         }
-        Err(_) => {
+        Err(store_err) => {
             release_cas_handle(store, &staged);
+            tracing::error!(
+                error = %store_err,
+                publication_id = %prepared.publication_id,
+                action_id = %prepared.action_id,
+                "Échec SQLite lors de la finalisation de publication Git réussie"
+            );
             Err((
-                IpcError::from_reason(
-                    ReasonCode::GitOutcomeUnknown,
-                    "Issue inconnue lors de l'enregistrement final de publication Git ; réconciliation requise",
-                ),
+                classify_finalize_tx_error(cmd.command_id, None, &store_err),
                 None,
             ))
         }
@@ -8820,6 +9351,16 @@ fn finalize_integration_failure(
     observed_old: Option<&GitObjectId>,
     err: IpcError,
 ) -> PublishFinalizeOutcome {
+    let old_oid_json = observed_old
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| {
+            tracing::error!(error = %e, "Échec sérialisation observed_old Git");
+            (
+                store_error_to_ipc_error(&StoreError::from(e), Some(cmd.command_id)),
+                None,
+            )
+        })?;
     let is_unknown = err.code == ErrorCode::OutcomeUnknown
         || err.reason_code == Some(ReasonCode::GitOutcomeUnknown)
         || err.code == ErrorCode::InternalFailure;
@@ -8856,7 +9397,6 @@ fn finalize_integration_failure(
     let lease_id = prepared.lease_id;
     let lease_epoch = prepared.lease_epoch;
     let auto_lease = prepared.auto_acquired_lease;
-    let old_oid_json = observed_old.and_then(|o| serde_json::to_string(o).ok());
 
     let cursor_res = store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
         let daemon = read_daemon_guard_lineage_tx(tx, &cmd_owned)?;
@@ -8969,7 +9509,21 @@ fn finalize_integration_failure(
         Ok(Some((daemon.stream_id, seq_u64)))
     });
 
-    Err((err, cursor_res.ok().flatten()))
+    match cursor_res {
+        Ok(cursor) => Err((err, cursor)),
+        Err(store_err) => {
+            tracing::error!(
+                error = %store_err,
+                publication_id = %prepared.publication_id,
+                action_id = %prepared.action_id,
+                "Échec SQLite lors de la finalisation d'échec de publication Git"
+            );
+            Err((
+                classify_finalize_tx_error(cmd.command_id, Some(err), &store_err),
+                None,
+            ))
+        }
+    }
 }
 
 async fn apply_adoption_ref_cas(
@@ -10188,11 +10742,15 @@ fn redact_url_credentials(input: &str) -> String {
         out.push_str(rest.get(..after_scheme).unwrap_or(""));
         rest = rest.get(after_scheme..).unwrap_or("");
         let authority_end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ',' | ';')
+            })
             .unwrap_or(rest.len());
         let authority = rest.get(..authority_end).unwrap_or("");
         if let Some(at_pos) = authority.rfind('@')
-            && authority.get(..at_pos).is_some_and(|u| u.contains(':'))
+            && authority.get(..at_pos).is_some_and(|u| !u.is_empty())
+            && authority.get(at_pos + 1..).is_some_and(|h| !h.is_empty())
         {
             out.push_str("[REDACTED]@");
             out.push_str(authority.get(at_pos + 1..).unwrap_or(""));
@@ -10293,41 +10851,77 @@ fn redact_prefixed_tokens(input: &str) -> String {
     out
 }
 
+fn is_sensitive_kv_key(key: &str) -> bool {
+    let norm = key.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "api_key"
+            | "apikey"
+            | "token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "cookie"
+            | "code_verifier"
+            | "auth_code"
+    ) || [
+        "_token",
+        "_secret",
+        "_password",
+        "_passwd",
+        "_api_key",
+        "_apikey",
+        "_key",
+        "_credential",
+        "_credentials",
+    ]
+    .iter()
+    .any(|suffix| norm.ends_with(suffix))
+}
+
 fn redact_inline_kv_secrets(input: &str) -> String {
-    const KEYS: [&str; 12] = [
-        "api_key=",
-        "apikey=",
-        "api-key=",
-        "token=",
-        "secret=",
-        "password=",
-        "passwd=",
-        "access_key=",
-        "private_key=",
-        "authorization=",
-        "client_secret=",
-        "refresh_token=",
-    ];
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while let Some(slice) = input.get(i..) {
         if slice.is_empty() {
             break;
         }
-        let matched = KEYS.iter().find(|k| {
-            slice
-                .get(..k.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(k))
-        });
-        if let Some(key_eq) = matched {
-            let prev_ok = i == 0
-                || input
-                    .get(..i)
-                    .and_then(|head| head.chars().next_back())
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
-            if prev_ok {
-                let original_key = slice.get(..key_eq.len()).unwrap_or(key_eq);
-                let after = slice.get(key_eq.len()..).unwrap_or("");
+        let prev_ok = i == 0
+            || input
+                .get(..i)
+                .and_then(|head| head.chars().next_back())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        if prev_ok {
+            let key_len = slice
+                .char_indices()
+                .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
+                .last()
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            if key_len > 0
+                && slice.get(key_len..key_len + 1) == Some("=")
+                && let Some(key) = slice.get(..key_len)
+                && is_sensitive_kv_key(key)
+            {
+                let after = slice.get(key_len + 1..).unwrap_or("");
+                out.push_str(key);
+                out.push('=');
+                if let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'')
+                    && let Some(after_q) = after.get(1..)
+                    && let Some(end_q) = after_q.find(quote)
+                    && !after_q
+                        .get(..end_q)
+                        .is_some_and(|s| s.contains('\n') || s.contains('\r'))
+                {
+                    out.push(quote);
+                    out.push_str("[REDACTED]");
+                    out.push(quote);
+                    i += key_len + 1 + 1 + end_q + 1;
+                    continue;
+                }
                 let val_len = after
                     .char_indices()
                     .take_while(|(_, c)| {
@@ -10335,9 +10929,8 @@ fn redact_inline_kv_secrets(input: &str) -> String {
                     })
                     .last()
                     .map_or(0, |(idx, c)| idx + c.len_utf8());
-                out.push_str(original_key);
                 out.push_str("[REDACTED]");
-                i += key_eq.len() + val_len;
+                i += key_len + 1 + val_len;
                 continue;
             }
         }
@@ -11857,4 +12450,524 @@ pub(super) fn insert_direct_receipt_last_tx(
         ],
     )?;
     Ok(receipt)
+}
+
+pub(super) struct StoredCommandReceiptRow {
+    pub(super) receipt_id: String,
+    pub(super) command_digest: String,
+    pub(super) response_state: String,
+    pub(super) response_json: Option<String>,
+    pub(super) stored_aggregate_id: String,
+    pub(super) last_event_seq: Option<i64>,
+    pub(super) result_ref: Option<String>,
+}
+
+pub(super) fn compute_store_request_digest<T: Serialize>(
+    command_type: &str,
+    request: &T,
+    nested_command: bool,
+) -> Result<Sha256Digest, StoreError> {
+    let mut val = serde_json::to_value(request)?;
+    if nested_command {
+        if let Some(cmd_obj) = val.get_mut("command").and_then(Value::as_object_mut) {
+            cmd_obj.remove("request_id");
+        }
+    } else if let Value::Object(ref mut map) = val {
+        map.remove("request_id");
+    }
+    Ok(canonical_sha256(&json!({
+        "command_type": command_type,
+        "request": val,
+    }))?)
+}
+
+type ReceiptMetaTuple = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<i64>,
+    Option<String>,
+);
+
+pub(super) fn lookup_verified_command_receipt_meta_conn(
+    conn: &Connection,
+    actor_id: &ActorId,
+    cmd: &CommandEnvelope,
+    expected_auth_gen: AuthorityGeneration,
+    expected_agg_id: Option<&str>,
+) -> Result<Option<StoredCommandReceiptRow>, StoreError> {
+    if cmd.authority_generation != expected_auth_gen {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: expected_auth_gen,
+            actual: cmd.authority_generation,
+            command_id: Some(cmd.command_id),
+        });
+    }
+    let row: Option<ReceiptMetaTuple> = conn
+        .query_row(
+            "SELECT r.receipt_id, r.command_type, r.command_digest, r.response_state,
+                    r.response_json, r.authority_generation, r.aggregate_id, r.last_event_seq,
+                    json_extract(r.response_json, '$.result_ref')
+               FROM command_receipts r
+              WHERE r.actor_id = ?1 AND r.command_id = ?2",
+            params![actor_id.as_str(), cmd.command_id.to_string()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        receipt_id,
+        existing_type,
+        command_digest,
+        response_state,
+        response_json,
+        stored_auth,
+        stored_aggregate_id,
+        last_event_seq,
+        result_ref,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let agg_matches = expected_agg_id.is_none_or(|exp| exp == stored_aggregate_id);
+    if stored_auth != expected_auth_gen.to_string()
+        || existing_type != cmd.command_type
+        || !agg_matches
+    {
+        return Err(StoreError::IdempotencyConflict {
+            command_id: cmd.command_id,
+        });
+    }
+    Ok(Some(StoredCommandReceiptRow {
+        receipt_id,
+        command_digest,
+        response_state,
+        response_json,
+        stored_aggregate_id,
+        last_event_seq,
+        result_ref,
+    }))
+}
+
+pub(super) fn finalize_verified_replay_receipt(
+    command_id: CommandId,
+    row: StoredCommandReceiptRow,
+    expected_digest: Sha256Digest,
+) -> Result<CommandReceipt, StoreError> {
+    if row.command_digest != expected_digest.as_prefixed_str() {
+        return Err(StoreError::IdempotencyConflict { command_id });
+    }
+    if row.response_state == "tombstone" {
+        let parsed_rid = row.receipt_id.parse().map_err(|_| {
+            StoreError::StorageCorrupt(String::from("command_receipts.receipt_id invalide"))
+        })?;
+        return Err(StoreError::IdempotencyWindowExpired {
+            command_id,
+            receipt_id: parsed_rid,
+        });
+    }
+    let raw = row
+        .response_json
+        .ok_or_else(|| StoreError::StorageCorrupt(String::from("reçu full sans response_json")))?;
+    serde_json::from_str(&raw).map_err(|e| {
+        StoreError::StorageCorrupt(format!("command_receipts.response_json corrompu : {e}"))
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Court-circuit vérifié d'idempotence SaveRoleDraft/SaveSkillDraft avant lecture/fusion mutable"
+)]
+fn check_studio_draft_replay_conn(
+    conn: &Connection,
+    artifacts_dir: &Path,
+    kind: StudioEntryKind,
+    actor_id: &ActorId,
+    cmd: &CommandEnvelope,
+    save_input: &SaveStudioInput,
+    draft_id: DraftId,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Option<CommandReceipt>, StoreError> {
+    let daemon = check_daemon_guard_conn(conn, cmd, &[])?;
+    let draft_id_str = draft_id.to_string();
+    let Some(meta) = lookup_verified_command_receipt_meta_conn(
+        conn,
+        actor_id,
+        cmd,
+        daemon.authority_generation,
+        Some(&draft_id_str),
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let draft_row = read_studio_draft_row_conn(conn, kind, draft_id)?;
+    let _ = check_daemon_guard_conn(conn, cmd, &[&draft_row.scope_owner_key])?;
+    enforce_registry_write_scope(
+        conn,
+        draft_row.scope_kind,
+        &draft_row.scope_owner_key,
+        cmd.project_id,
+        allowed,
+    )?;
+
+    let Some(seq) = meta.last_event_seq else {
+        return Err(StoreError::StorageCorrupt(String::from(
+            "command_receipts.last_event_seq absent pour SaveDraft",
+        )));
+    };
+    let ev_json: String = conn.query_row(
+        "SELECT payload_json FROM events WHERE sequence = ?1",
+        [seq],
+        |r| r.get(0),
+    )?;
+    let ev_val: Value = serde_json::from_str(&ev_json).map_err(|e| {
+        StoreError::StorageCorrupt(format!("events.payload_json corrompu au rejeu : {e}"))
+    })?;
+    let Some(hash_str) = ev_val.get("content_hash").and_then(Value::as_str) else {
+        return Err(StoreError::StorageCorrupt(String::from(
+            "events.payload_json.content_hash absent au rejeu SaveDraft",
+        )));
+    };
+    let content_hash: Sha256Digest = hash_str.parse().map_err(|_| {
+        StoreError::StorageCorrupt(String::from("content_hash invalide au rejeu SaveDraft"))
+    })?;
+    let bytes = read_verified_cas_bytes_conn(conn, artifacts_dir, content_hash)?;
+    let committed_doc: RegistryBundleDocument = serde_json::from_slice(&bytes).map_err(|e| {
+        StoreError::StorageCorrupt(format!("bundle draft CAS corrompu au rejeu : {e}"))
+    })?;
+    if apply_save_studio_merge(&committed_doc, save_input.clone()) != committed_doc {
+        return Err(StoreError::IdempotencyConflict {
+            command_id: cmd.command_id,
+        });
+    }
+    let req = SaveRegistryDraftRequest {
+        actor_id: actor_id.clone(),
+        command_id: cmd.command_id,
+        request_id: cmd.request_id,
+        authority_generation: cmd.authority_generation,
+        project_id: cmd.project_id,
+        draft_id,
+        expected_revision: cmd.expected_revision,
+        document: committed_doc,
+    };
+    let digest = compute_store_request_digest(cmd.command_type.as_str(), &req, false)?;
+    finalize_verified_replay_receipt(cmd.command_id, meta, digest).map(Some)
+}
+
+type CommittedSnapReplayRow = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    i64,
+    Option<i64>,
+);
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Court-circuit vérifié d'idempotence RebuildIndex avant lecture/construction sur générations mutables"
+)]
+fn check_rebuild_index_replay_conn(
+    conn: &Connection,
+    actor_id: &ActorId,
+    cmd: &CommandEnvelope,
+    payload: &RebuildIndexPayload,
+    allowed: Option<&HashSet<ProjectId>>,
+    expected_auth_gen: AuthorityGeneration,
+) -> Result<Option<CommandReceipt>, StoreError> {
+    if let Some(ep) = cmd.project_id
+        && allowed.is_some_and(|set| !set.contains(&ep))
+    {
+        return Err(StoreError::ScopeDenied {
+            reason: Some(ReasonCode::AccessDenied),
+            message: String::from("Projet hors du périmètre autorisé"),
+        });
+    }
+    let expected_gen_id = if cmd.aggregate_id.is_nil() {
+        format!("gen-{}", cmd.command_id)
+    } else {
+        cmd.aggregate_id.to_string()
+    };
+    let Some(meta) = lookup_verified_command_receipt_meta_conn(
+        conn,
+        actor_id,
+        cmd,
+        expected_auth_gen,
+        Some(&expected_gen_id),
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let snap_id = format!("snap-{}", cmd.command_id);
+    let snap_row: Option<CommittedSnapReplayRow> = conn
+        .query_row(
+            "SELECT project_id, source_kind, source_ref, content_digest, generation,
+                    consistency, manifest_object_hash, policy_revision, retained_until_ms
+               FROM source_snapshots
+              WHERE snapshot_id = ?1",
+            [&snap_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        proj_raw,
+        sk_raw,
+        source_ref,
+        content_digest,
+        gen_i64,
+        cons_raw,
+        manifest_raw,
+        policy_rev_raw,
+        retained_ms_opt,
+    )) = snap_row
+    else {
+        return Err(StoreError::StorageCorrupt(String::from(
+            "source_snapshot RebuildIndex absent au rejeu",
+        )));
+    };
+    let project_id = parse_db_project_id(&proj_raw, "source_snapshots.project_id")?;
+    let pid_str = project_id.to_string();
+    let daemon = check_daemon_guard_conn(conn, cmd, &[&pid_str])?;
+    if cmd.project_id.is_some_and(|ep| ep != project_id) {
+        return Err(StoreError::IdempotencyConflict {
+            command_id: cmd.command_id,
+        });
+    }
+    if cmd.project_id.is_none()
+        && (payload.snapshot_id.is_none() || allowed.is_some_and(|set| !set.contains(&project_id)))
+    {
+        return Err(StoreError::IdempotencyConflict {
+            command_id: cmd.command_id,
+        });
+    }
+
+    let source_kind = parse_source_snapshot_kind(&sk_raw)?;
+    let consistency = parse_source_consistency(&cons_raw)?;
+    let source_generation = u64::try_from(gen_i64).map_err(|_| {
+        StoreError::StorageCorrupt(String::from("source_snapshots.generation négative"))
+    })?;
+    if source_generation == 1
+        && source_kind == SourceSnapshotKind::FileSnapshot
+        && consistency == SourceSnapshotConsistency::Unverified
+    {
+        let exp_ref = payload
+            .snapshot_id
+            .clone()
+            .unwrap_or_else(|| format!("project:{project_id}"));
+        let exp_digest = canonical_sha256(&json!({
+            "project_id": project_id,
+            "source_ref": exp_ref,
+            "reason": payload.reason,
+        }))?
+        .as_prefixed_str();
+        if source_ref != exp_ref || content_digest != exp_digest {
+            return Err(StoreError::IdempotencyConflict {
+                command_id: cmd.command_id,
+            });
+        }
+    } else if let Some(ref sid) = payload.snapshot_id {
+        let matched: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT source_kind, source_ref, content_digest
+                   FROM source_snapshots
+                  WHERE snapshot_id = ?1 AND project_id = ?2",
+                params![sid, pid_str],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if matched
+            .is_none_or(|(mk, mr, md)| mk != sk_raw || mr != source_ref || md != content_digest)
+        {
+            return Err(StoreError::IdempotencyConflict {
+                command_id: cmd.command_id,
+            });
+        }
+    }
+
+    let index_db_relpath: String = conn
+        .query_row(
+            "SELECT index_db_relpath FROM index_generations WHERE generation_id = ?1",
+            [&expected_gen_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            StoreError::StorageCorrupt(String::from(
+                "index_generation RebuildIndex absente au rejeu",
+            ))
+        })?;
+
+    let Some(seq) = meta.last_event_seq else {
+        return Err(StoreError::StorageCorrupt(String::from(
+            "command_receipts.last_event_seq absent pour RebuildIndex",
+        )));
+    };
+    let ev_json: String = conn.query_row(
+        "SELECT payload_json FROM events WHERE sequence = ?1",
+        [seq],
+        |r| r.get(0),
+    )?;
+    let ev_val: Value = serde_json::from_str(&ev_json).map_err(|e| {
+        StoreError::StorageCorrupt(format!("events.payload_json corrompu au rejeu : {e}"))
+    })?;
+    let expected_active_generation_revision =
+        if let Some(prev_id) = ev_val.get("previous_generation_id").and_then(Value::as_str) {
+            let prev_rev_raw: i64 = conn.query_row(
+                "SELECT revision FROM index_generations WHERE generation_id = ?1",
+                [prev_id],
+                |r| r.get(0),
+            )?;
+            let parsed_prev_rev = u64::try_from(prev_rev_raw).map_err(|_| {
+                StoreError::StorageCorrupt(String::from("index_generations.revision négative"))
+            })?;
+            let later_count: i64 = conn.query_row(
+                "SELECT COUNT(*)
+               FROM events
+              WHERE stream_id = ?1
+                AND project_id = ?2
+                AND event_type = 'IndexGenerationPublished'
+                AND sequence > ?3",
+                params![daemon.stream_id.to_string(), pid_str, seq],
+                |r| r.get(0),
+            )?;
+            let demotions = if later_count == 0 { 1 } else { 2 };
+            Some(Revision::new(parsed_prev_rev.saturating_sub(demotions)))
+        } else {
+            None
+        };
+
+    let manifest_object_hash = manifest_raw
+        .as_deref()
+        .map(|s| {
+            s.parse::<Sha256Digest>().map_err(|_| {
+                StoreError::StorageCorrupt(String::from(
+                    "source_snapshots.manifest_object_hash invalide",
+                ))
+            })
+        })
+        .transpose()?;
+    let parsed_policy_rev = u64::try_from(policy_rev_raw).map_err(|_| {
+        StoreError::StorageCorrupt(String::from("source_snapshots.policy_revision négative"))
+    })?;
+
+    let req = RebuildIndexRequest {
+        command: knowledge_ctx(actor_id, cmd),
+        project_id,
+        snapshot_id: snap_id,
+        source_kind,
+        source_ref,
+        content_digest,
+        source_generation,
+        consistency,
+        manifest_object_hash,
+        policy_revision: Revision::new(parsed_policy_rev),
+        retained_until_ms: retained_ms_opt.map(TimestampMs::new),
+        generation_id: expected_gen_id,
+        index_db_relpath,
+        analyzer_profile: Value::Object(payload.analyzer_profile.clone().unwrap_or_default()),
+        workspace_id: None,
+        expected_active_generation_revision,
+    };
+    let digest = compute_store_request_digest("RebuildIndex", &req, true)?;
+    finalize_verified_replay_receipt(cmd.command_id, meta, digest).map(Some)
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+
+    #[test]
+    fn redacts_url_userinfo_with_or_without_colon() {
+        assert_eq!(
+            redact_url_credentials("https://secret_token@host/path"),
+            "https://[REDACTED]@host/path"
+        );
+        assert_eq!(
+            redact_url_credentials("https://user:pass@host.example:8443/repo?a=1"),
+            "https://[REDACTED]@host.example:8443/repo?a=1"
+        );
+        assert_eq!(
+            redact_url_credentials("https://host.example/no-creds"),
+            "https://host.example/no-creds"
+        );
+    }
+
+    #[test]
+    fn redacts_inline_kv_sensitive_suffixes_without_false_positives() {
+        let sample = "access_token=abc auth_token=def session_secret=ghi bearer_token=jkl oauth_secret=mno signing_key=pqr custom_credential=stu svc_credentials=vwx mode=json count=5";
+        let redacted = redact_secrets_in_text(sample);
+        assert_eq!(
+            redacted,
+            "access_token=[REDACTED] auth_token=[REDACTED] session_secret=[REDACTED] bearer_token=[REDACTED] oauth_secret=[REDACTED] signing_key=[REDACTED] custom_credential=[REDACTED] svc_credentials=[REDACTED] mode=json count=5"
+        );
+        assert_eq!(
+            redact_inline_kv_secrets("access_token=\"quoted secret\" ok_flag=true"),
+            "access_token=\"[REDACTED]\" ok_flag=true"
+        );
+    }
+
+    #[test]
+    fn classify_finalize_tx_error_never_swallows_store_error() {
+        let cid = CommandId::from_u128(0x9999);
+        let conflict = IpcError::from_reason(ReasonCode::TargetMoved, "head changed");
+        let escalated = classify_finalize_tx_error(
+            cid,
+            Some(conflict),
+            &StoreError::RecoveryInProgress(String::from("frozen")),
+        );
+        assert_eq!(escalated.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(escalated.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+
+        let corrupt = classify_finalize_tx_error(
+            cid,
+            Some(IpcError::from_reason(
+                ReasonCode::TargetMoved,
+                "head changed",
+            )),
+            &StoreError::StorageCorrupt(String::from("corrupt receipt row")),
+        );
+        assert_eq!(corrupt.code, ErrorCode::InternalFailure);
+        assert_eq!(corrupt.reason_code, Some(ReasonCode::StorageCorrupt));
+
+        let unknown = IpcError::from_reason(ReasonCode::GitOutcomeUnknown, "git status uncertain");
+        let kept = classify_finalize_tx_error(
+            cid,
+            Some(unknown),
+            &StoreError::RecoveryInProgress(String::from("frozen")),
+        );
+        assert_eq!(kept.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(kept.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+    }
 }
