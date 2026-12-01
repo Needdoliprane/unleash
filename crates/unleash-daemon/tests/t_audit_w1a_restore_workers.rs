@@ -391,8 +391,25 @@ fn qry_env(
     }
 }
 
+async fn read_task_for_run(data: &Path, run_id: unleash_domain::RunId) -> Uuid {
+    let db_path = data.join("unleash-authority.db");
+    blocking(move || {
+        let ro = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let task_str: String = ro
+            .query_row(
+                "SELECT task_id FROM tasks WHERE run_id = ?1 LIMIT 1",
+                [run_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        task_str.parse().unwrap()
+    })
+    .await
+}
+
 async fn setup_zero_call_agent_and_task(
     client: &mut UnleashClient,
+    data: &Path,
     seed: &SeededWorkflow,
     auth: AuthorityGeneration,
     seq: &mut u128,
@@ -521,21 +538,7 @@ async fn setup_zero_call_agent_and_task(
         .unwrap();
     assert_eq!(set_settings.state, ReceiptState::Accepted);
 
-    let run_detail = client
-        .query(&qry_env(
-            seq,
-            Some(project_id),
-            "GetWorkflowRun",
-            json!({"run_id": workflow_run::RUN}),
-        ))
-        .await
-        .unwrap()
-        .result;
-    let task_id_str = run_detail["tasks"][0]["task_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let task_id: Uuid = task_id_str.parse().unwrap();
+    let task_id = read_task_for_run(data, workflow_run::RUN).await;
 
     client
         .send_command(&cmd_env(
@@ -560,6 +563,7 @@ async fn setup_zero_call_agent_and_task(
 
 async fn setup_extra_mission_agent_and_task(
     client: &mut UnleashClient,
+    data: &Path,
     seed: &SeededWorkflow,
     auth: AuthorityGeneration,
     seq: &mut u128,
@@ -642,21 +646,7 @@ async fn setup_extra_mission_agent_and_task(
         .await
         .unwrap();
 
-    let run_detail = client
-        .query(&qry_env(
-            seq,
-            Some(project_id),
-            "GetWorkflowRun",
-            json!({"run_id": run_id}),
-        ))
-        .await
-        .unwrap()
-        .result;
-    let task_id: Uuid = run_detail["tasks"][0]["task_id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let task_id = read_task_for_run(data, run_id).await;
 
     client
         .send_command(&cmd_env(
@@ -913,7 +903,7 @@ async fn fun001_restore_waits_for_active_worker_before_snapshotting_and_captures
     let auth = cli.hello().authority_generation;
     let mut seq = 0x2000_u128;
 
-    let task_id = setup_zero_call_agent_and_task(&mut cli, &seed, auth, &mut seq).await;
+    let task_id = setup_zero_call_agent_and_task(&mut cli, &data, &seed, auth, &mut seq).await;
     let (bkp_id, manifest_digest) = request_and_validate_backup(&mut cli, auth, &mut seq).await;
 
     assert!(handle.select_packaged_worker(worker_script));
@@ -1083,7 +1073,7 @@ async fn fun001_restore_blocks_on_unneutralized_worker_without_early_snapshot() 
     let auth = cli.hello().authority_generation;
     let mut seq = 0x3000_u128;
 
-    let task_id = setup_zero_call_agent_and_task(&mut cli, &seed, auth, &mut seq).await;
+    let task_id = setup_zero_call_agent_and_task(&mut cli, &data, &seed, auth, &mut seq).await;
     let (bkp_id, manifest_digest) = request_and_validate_backup(&mut cli, auth, &mut seq).await;
 
     assert!(handle.select_packaged_worker(worker_script));
@@ -1307,9 +1297,10 @@ async fn fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_a
     let auth = cli.hello().authority_generation;
     let mut seq = 0x5000_u128;
 
-    let task1 = setup_zero_call_agent_and_task(&mut cli, &seed, auth, &mut seq).await;
+    let task1 = setup_zero_call_agent_and_task(&mut cli, &data, &seed, auth, &mut seq).await;
     let task2 = setup_extra_mission_agent_and_task(
         &mut cli,
+        &data,
         &seed,
         auth,
         &mut seq,
@@ -1593,7 +1584,7 @@ async fn fun007_worker_eof_while_child_still_alive_reconciles_immediately_and_ne
     let auth = cli.hello().authority_generation;
     let mut seq = 0x6000_u128;
 
-    let task1 = setup_zero_call_agent_and_task(&mut cli, &seed, auth, &mut seq).await;
+    let task1 = setup_zero_call_agent_and_task(&mut cli, &data, &seed, auth, &mut seq).await;
     assert!(handle.select_packaged_worker(worker_script));
     let inv1 = assign_task_on(&mut cli, auth, &mut seq, seed.project_id, WORKER_1, task1).await;
     let child_pid = wait_for_marker(&started_marker).await;
@@ -1666,9 +1657,10 @@ async fn fun007_worker_crash_exit_code_keeps_daemon_healthy_for_subsequent_worke
     let auth = cli.hello().authority_generation;
     let mut seq = 0x7000_u128;
 
-    let task1 = setup_zero_call_agent_and_task(&mut cli, &seed, auth, &mut seq).await;
+    let task1 = setup_zero_call_agent_and_task(&mut cli, &data, &seed, auth, &mut seq).await;
     let task2 = setup_extra_mission_agent_and_task(
         &mut cli,
+        &data,
         &seed,
         auth,
         &mut seq,
@@ -1735,11 +1727,12 @@ async fn sec005_sequential_uploads_and_failures_never_exhaust_global_upload_budg
     let auth = cli.hello().authority_generation;
     let mut seq = 0x8000_u128;
 
-    // Repeating 8 x 5 MiB (total 40 MiB > 32 MiB global limit!) sequential uploads & failures
-    // must succeed without ever accumulating leaked reservations.
+    // Repeating 8 x ~5.2 MiB (total ~42 MiB > 32 MiB global limit!) sequential uploads & failures
+    // must succeed without ever accumulating leaked reservations (rows <= 2500 << MAX_CSV_ROWS = 10_000).
+    let padding = "a".repeat(2100);
     let mut payload_rows = String::from("id,val\n");
-    while payload_rows.len() < 5 * 1024 * 1024 {
-        payload_rows.push_str("row,100\n");
+    for row_idx in 0_u32..2500 {
+        payload_rows.push_str(&format!("r{row_idx},{padding}\n"));
     }
     let mut queue = CommandCorrelationQueue::in_memory();
 
@@ -1781,10 +1774,10 @@ async fn sec005_sequential_uploads_and_failures_never_exhaust_global_upload_budg
         seq += 1;
     }
 
-    // One malformed CSV (~5 MiB) failing during parse must also release cleanly.
+    // One malformed CSV (~5.2 MiB) failing during parse must also release cleanly.
     let mut bad_rows = String::from("id,id\n");
-    while bad_rows.len() < 5 * 1024 * 1024 {
-        bad_rows.push_str("x,y\n");
+    for row_idx in 0_u32..2500 {
+        bad_rows.push_str(&format!("x{row_idx},{padding}\n"));
     }
     let bad_bytes = bad_rows.as_bytes();
     let bad_sha = Sha256Digest::from_bytes(bad_bytes);
