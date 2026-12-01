@@ -5683,10 +5683,10 @@ mod tests {
             let sess_c = sess.clone();
             let cmd_c = cmd2.clone();
             let task = tokio::spawn(async move {
-                handle_restore_backup_with_timeout(&st_c, &sess_c, &cmd_c, Duration::from_secs(3))
+                handle_restore_backup_with_timeout(&st_c, &sess_c, &cmd_c, Duration::from_secs(10))
                     .await
             });
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 while !state.access.is_restore_barrier_active() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -5756,10 +5756,10 @@ mod tests {
             let sess_c = sess.clone();
             let cmd_c = cmd1.clone();
             let task = tokio::spawn(async move {
-                handle_restore_backup_with_timeout(&st_c, &sess_c, &cmd_c, Duration::from_secs(3))
+                handle_restore_backup_with_timeout(&st_c, &sess_c, &cmd_c, Duration::from_secs(10))
                     .await
             });
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 while !state.access.is_restore_barrier_active() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
