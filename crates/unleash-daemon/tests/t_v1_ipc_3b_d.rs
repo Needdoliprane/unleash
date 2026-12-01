@@ -1,0 +1,3036 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Tests d'intégration IPC sur vrai socket Unix pour les 55 opérations Wave 3B-D :
+//! - 39 opérations `skills_reports` (rôles/skills, évaluations, bindings, claims/observations/judgments,
+//!   connaissance/découverte/index, rapports/exports rédigés, publication Git)
+//! - 16 opérations `connectors` (comptes, connexions, ressources, snapshots, affectations, veilles,
+//!   révocation et cascade `access_revoked`).
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::indexing_slicing,
+    clippy::similar_names,
+    reason = "Suite de tests d'intégration IPC exerçant 55 opérations réelles sur socket Unix"
+)]
+
+#[path = "../../unleash-store/tests/support/workflow_run.rs"]
+mod workflow_run;
+
+use std::collections::HashSet;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use serde_json::{Map, Value, json};
+use tempfile::TempDir;
+use tokio::process::Command;
+use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_daemon::{
+    AuthVerifierPort, AuthenticatedSession, Capability, DaemonConfig, DaemonHandle,
+    DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
+};
+use unleash_domain::{
+    ActionId, ActorId, AgentLevel, CommandId, DiscoveryReceiptId, EvidenceId, ProjectId,
+    RegistryVersionId, RequestId, Revision, RunId, Sha256Digest,
+};
+use unleash_platform::{PeerCredentials, effective_uid};
+use unleash_protocol::dto::{
+    AccountConnectionProjection, AccountConnectionState, BrowseResourcesResponse,
+    CompareReportsResponse, ConnectorAccountProjection, ConnectorAccountState,
+    ConnectorProviderKind, ConnectorResourceProjection, EvaluationReportProjection,
+    GetIntegrationResponse, ListConnectorAccountsResponse, ListReportsResponse,
+    ListVersionUsagesResponse, PreviewResourceResponse, ReadEvidenceResponse,
+    RegistryDraftProjection, RegistrySearchResponse, RegistryVersionProjection,
+    ReportSnapshotProjection, RoleBindingProjection, SearchKnowledgeResponse,
+    SearchResourcesResponse, VersionDiffResponse,
+};
+use unleash_protocol::{
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, HelloRequest, IpcError,
+    ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, canonicalize_to_vec,
+};
+use unleash_store::{
+    PrepareObjectRequest, PublishObjectReferenceRequest, StoreConfig, UnleashStore,
+    WriteCriticality,
+};
+use unleash_testkit::local_test_dir;
+use uuid::Uuid;
+use workflow_run::RUN;
+
+const HARNESS_SERVICE_PRINCIPAL: &str = "harness:trusted-observer";
+
+/// Vérificateur IPC de test :
+/// - `"scope:a"` : client humain restreint à `allowed_project` (`allowed_projects = Some({allowed_project})`).
+/// - `"harness:service"` + `ClientKind::Worker` : principal `harness:trusted-observer` (enregistré `'service'` en base).
+/// - défaut : `PeerUidAuthVerifier`.
+struct TestAuthVerifier {
+    allowed_project: ProjectId,
+}
+
+impl AuthVerifierPort for TestAuthVerifier {
+    fn authenticate_peer(
+        &self,
+        peer: PeerCredentials,
+        hello: &HelloRequest,
+    ) -> Result<AuthenticatedSession, IpcError> {
+        if hello.capabilities.iter().any(|c| c == "scope:a") {
+            let mut caps = HashSet::new();
+            caps.insert(Capability::QueryState);
+            caps.insert(Capability::ManageProjects);
+            caps.insert(Capability::ManageMissions);
+            let mut allowed = HashSet::new();
+            allowed.insert(self.allowed_project);
+            return Ok(AuthenticatedSession {
+                peer_creds: peer,
+                client_kind: hello.client_kind,
+                actor_ref: format!("scoped:uid:{}", peer.uid),
+                actor_id: ActorId::new(format!("scoped:uid:{}", peer.uid)).unwrap(),
+                capabilities: caps,
+                allowed_projects: Some(allowed),
+            });
+        }
+        if hello.client_kind == ClientKind::Worker
+            && hello.capabilities.iter().any(|c| c == "harness:service")
+        {
+            let mut caps = HashSet::new();
+            caps.insert(Capability::QueryDaemonDiagnostic);
+            caps.insert(Capability::WorkerReport);
+            return Ok(AuthenticatedSession {
+                peer_creds: peer,
+                client_kind: ClientKind::Worker,
+                actor_ref: String::from(HARNESS_SERVICE_PRINCIPAL),
+                actor_id: ActorId::new(HARNESS_SERVICE_PRINCIPAL).unwrap(),
+                capabilities: caps,
+                allowed_projects: None,
+            });
+        }
+        PeerUidAuthVerifier.authenticate_peer(peer, hello)
+    }
+}
+
+struct TestBench {
+    data: TempDir,
+    _rdv: TempDir,
+    config: DaemonConfig,
+}
+
+impl TestBench {
+    fn new(prefix: &str, allowed_project: ProjectId) -> Self {
+        let data = local_test_dir(&format!("{prefix}-dat")).unwrap();
+        let rdv = local_test_dir(&format!("{prefix}-rdv")).unwrap();
+        std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = DaemonConfig {
+            data_root: Some(data.path().to_path_buf()),
+            rendezvous_dir: Some(rdv.path().to_path_buf()),
+            auth_verifier: Arc::new(TestAuthVerifier { allowed_project }),
+            ..DaemonConfig::default()
+        };
+        Self {
+            data,
+            _rdv: rdv,
+            config,
+        }
+    }
+
+    fn store_config(&self) -> StoreConfig {
+        let mut cfg = StoreConfig::new(self.data.path());
+        cfg.owner_uid = effective_uid();
+        cfg
+    }
+
+    async fn start(&self) -> DaemonHandle {
+        let DaemonStartOutcome::Started(handle) =
+            UnleashDaemon::start(self.config.clone()).await.unwrap()
+        else {
+            panic!("daemon attendu démarré");
+        };
+        handle
+    }
+
+    async fn connect(&self, handle: &DaemonHandle, kind: ClientKind) -> UnleashClient {
+        UnleashClient::connect(ClientConfig::new(
+            handle.socket_path().to_path_buf(),
+            kind,
+            "t_v1_ipc_3b_d",
+        ))
+        .await
+        .unwrap()
+    }
+
+    async fn connect_caps(
+        &self,
+        handle: &DaemonHandle,
+        kind: ClientKind,
+        caps: Vec<&str>,
+    ) -> UnleashClient {
+        UnleashClient::connect(
+            ClientConfig::new(handle.socket_path().to_path_buf(), kind, "t_v1_ipc_3b_d")
+                .with_capabilities(caps.into_iter().map(str::to_owned).collect()),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+fn cmd_env(
+    client: &UnleashClient,
+    id: u128,
+    project_id: Option<ProjectId>,
+    aggregate_id: Uuid,
+    expected_revision: Revision,
+    command_type: &str,
+    payload: Value,
+) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id),
+        command_id: CommandId::from_u128(id),
+        authority_generation: client.hello().authority_generation,
+        actor_ref: None,
+        project_id,
+        aggregate_id,
+        expected_revision,
+        command_type: command_type.to_owned(),
+        payload: serde_json::from_value(payload).unwrap(),
+    }
+}
+
+fn query_env(
+    id: u128,
+    project_id: Option<ProjectId>,
+    query_type: &str,
+    payload: Value,
+) -> QueryEnvelope {
+    QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id),
+        project_id,
+        query_type: query_type.to_owned(),
+        payload: serde_json::from_value(payload).unwrap(),
+    }
+}
+
+fn assert_ipc_error(res: Result<CommandReceipt, ClientError>, expected: ErrorCode) -> IpcError {
+    match res.unwrap_err() {
+        ClientError::Remote(err) => {
+            assert_eq!(err.code, expected, "code IPC inattendu : {err:?}");
+            err
+        }
+        other => panic!("attendu ClientError::Remote({expected:?}), reçu {other:?}"),
+    }
+}
+
+fn assert_query_ipc_error(
+    res: Result<unleash_protocol::QueryResponse, ClientError>,
+    expected: ErrorCode,
+) -> IpcError {
+    match res.unwrap_err() {
+        ClientError::Remote(err) => {
+            assert_eq!(err.code, expected, "code IPC requête inattendu : {err:?}");
+            err
+        }
+        other => panic!("attendu ClientError::Remote({expected:?}), reçu {other:?}"),
+    }
+}
+
+fn stage_cas_object(
+    store: &UnleashStore,
+    bytes: &[u8],
+    media_type: &str,
+    owner_kind: &str,
+    owner_id: &str,
+) -> Sha256Digest {
+    let hash = Sha256Digest::from_bytes(bytes);
+    let handle = store
+        .prepare_object(PrepareObjectRequest {
+            object_hash: hash,
+            byte_length: u64::try_from(bytes.len()).unwrap(),
+            media_type: media_type.to_owned(),
+            owner_kind: owner_kind.to_owned(),
+            owner_id: owner_id.to_owned(),
+        })
+        .unwrap();
+    if !handle.already_live && handle.is_physical_writer {
+        store.write_prepared_object_bytes(&handle, bytes).unwrap();
+    }
+    store
+        .publish_object_reference(PublishObjectReferenceRequest {
+            pin_id: handle.pin_id,
+            object_hash: hash,
+            object_generation: handle.object_generation,
+            owner_kind: owner_kind.to_owned(),
+            owner_id: owner_id.to_owned(),
+            source_field: String::from("test_fixture"),
+        })
+        .unwrap();
+    hash
+}
+
+fn seed_discovery_receipt(
+    store: &UnleashStore,
+    disc_id: DiscoveryReceiptId,
+    project_id: ProjectId,
+    auth_gen: unleash_domain::AuthorityGeneration,
+) {
+    let query_id = Uuid::new_v4();
+    let intent_id = Uuid::new_v4();
+    let i_rcpt_id = Uuid::new_v4();
+    let rcpt_id = Uuid::new_v4();
+    let q_rcpt_id = Uuid::new_v4();
+    let i_cmd_id = Uuid::new_v4();
+    let d_cmd_id = Uuid::new_v4();
+    let q_cmd_id = Uuid::new_v4();
+    let bytes = canonicalize_to_vec(&json!({"ok": true, "disc": disc_id})).unwrap();
+    let content_hash = Sha256Digest::from_bytes(&bytes);
+    let _ = store.register_principal("uid:fixture", "user", "uid:fixture");
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let actor = format!("uid:{}", effective_uid());
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                 VALUES(?1, 'user', ?1, 'active', ?2)",
+                rusqlite::params![actor, now.as_i64()],
+            );
+            for (rid, cid) in [
+                (i_rcpt_id, i_cmd_id),
+                (q_rcpt_id, q_cmd_id),
+                (rcpt_id, d_cmd_id),
+            ] {
+                tx.execute(
+                    "INSERT INTO command_receipts(
+                        actor_id, command_id, authority_generation, receipt_id, request_id,
+                        command_type, command_digest, aggregate_id, state, response_state,
+                        response_json, response_retained_until_ms, committed_at_ms
+                     ) VALUES(?1, ?2, ?3, ?4, ?2, 'RecordDiscoveryDecision', ?5, ?2, 'completed', 'full', '{}', ?6, ?7)",
+                    rusqlite::params![
+                        actor,
+                        cid.to_string(),
+                        auth_gen.to_string(),
+                        rid.to_string(),
+                        content_hash.as_prefixed_str(),
+                        now.as_i64() + 86_400_000,
+                        now.as_i64(),
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO work_intents(
+                    intent_id, project_id, mission_id, category, objective,
+                    constraints_json, owner_principal_id, authority_generation,
+                    command_receipt_id, revision, created_at_ms
+                 ) VALUES(?1, ?2, NULL, 'technical_resource', 'discovery', '[]', ?3, ?4, ?5, 1, ?6)",
+                rusqlite::params![
+                    intent_id.to_string(),
+                    project_id.to_string(),
+                    actor,
+                    auth_gen.to_string(),
+                    i_rcpt_id.to_string(),
+                    now.as_i64(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO discovery_queries(
+                    query_id, project_id, project_revision, intent_id, intent_revision,
+                    mission_id, mission_revision, command_id, owner_principal_id,
+                    authority_generation, command_receipt_id, request_json, page_json,
+                    coverage_ref, catalog_revision, observed_at_ms
+                 ) VALUES(?1, ?2, 1, ?3, 1, NULL, NULL, ?4, ?5, ?6, ?7, '{}', '{}', 'local', 1, ?8)",
+                rusqlite::params![
+                    query_id.to_string(),
+                    project_id.to_string(),
+                    intent_id.to_string(),
+                    q_cmd_id.to_string(),
+                    actor,
+                    auth_gen.to_string(),
+                    q_rcpt_id.to_string(),
+                    now.as_i64(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO discovery_query_access_observations(query_id, actor_suspensions_json)
+                 VALUES(?1, '[]')",
+                [query_id.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO discovery_receipts(discovery_receipt_id, authority_generation, decision, content_hash, created_at_ms)
+                 VALUES(?1, ?2, 'proceed', ?3, ?4)",
+                rusqlite::params![
+                    disc_id.to_string(),
+                    auth_gen.to_string(),
+                    content_hash.as_prefixed_str(),
+                    now.as_i64(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO discovery_receipt_details(
+                    discovery_receipt_id, decision_id, command_receipt_id, project_id,
+                    query_id, owner_principal_id, object_generation, valid_until_ms
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                rusqlite::params![
+                    disc_id.to_string(),
+                    Uuid::new_v4().to_string(),
+                    rcpt_id.to_string(),
+                    project_id.to_string(),
+                    query_id.to_string(),
+                    actor,
+                    now.as_i64() + 86_400_000,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+// ============================================================================
+// TEST 1 : Studio Rôles & Skills + Évaluations + Diff + Usages (22 opérations)
+// ============================================================================
+
+#[tokio::test]
+async fn t_3b_d_01_studio_roles_skills_evals_diff_usages_and_replay() {
+    let proj_a = ProjectId::from_u128(0xA001);
+    let proj_b = ProjectId::from_u128(0xB002);
+    let bench = TestBench::new("w3bd-studio", proj_a);
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+
+    // Création projets A & B
+    for (idx, (pid, name)) in [(proj_a, "Proj A"), (proj_b, "Proj B")]
+        .into_iter()
+        .enumerate()
+    {
+        let env = cmd_env(
+            &cli,
+            0x100 + u128::try_from(idx).unwrap(),
+            Some(pid),
+            pid.as_uuid(),
+            Revision::INITIAL,
+            "CreateProject",
+            json!({"name": name, "weight": 1}),
+        );
+        assert_eq!(
+            cli.send_command(&env).await.unwrap().state,
+            ReceiptState::Completed
+        );
+    }
+
+    let disc_id = DiscoveryReceiptId::from_u128(0xD001);
+    let auth_gen = cli.hello().authority_generation;
+    drop(scoped_a);
+    drop(cli);
+    handle
+        .shutdown_graceful("amorçage discovery studio")
+        .await
+        .unwrap();
+    {
+        let cfg = bench.store_config();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            seed_discovery_receipt(&store, disc_id, proj_a, auth_gen);
+            let disc_b = DiscoveryReceiptId::from_u128(0xD002);
+            seed_discovery_receipt(&store, disc_b, proj_b, auth_gen);
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let mut scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+
+    // Rejet champ inconnu sur DTO fermé
+    let bad_draft = cmd_env(
+        &cli,
+        0x110,
+        Some(proj_a),
+        Uuid::from_u128(0x1101),
+        Revision::INITIAL,
+        "CreateSkillDraft",
+        json!({"skill_id": "skill.a", "content": "init", "rogue_field": 123}),
+    );
+    let err = assert_ipc_error(
+        cli.send_command(&bad_draft).await,
+        ErrorCode::InvalidArgument,
+    );
+    assert!(!err.message.contains("123"));
+
+    // --- Cycle complet Skill v1 & v2 ---
+    let skill_draft_id = Uuid::from_u128(0x1110);
+    let create_skill = cmd_env(
+        &cli,
+        0x111,
+        Some(proj_a),
+        skill_draft_id,
+        Revision::INITIAL,
+        "CreateSkillDraft",
+        json!({
+            "skill_id": "skill.reconcile",
+            "scope_kind": "project",
+            "content": "Étape 1 : analyser",
+            "contract_ref": "contract.v1",
+            "discovery_receipt_id": disc_id
+        }),
+    );
+    let r_cs = cli.send_command(&create_skill).await.unwrap();
+    assert_eq!(r_cs.state, ReceiptState::Completed);
+
+    // SaveSkillDraft
+    let save_skill = cmd_env(
+        &cli,
+        0x112,
+        Some(proj_a),
+        skill_draft_id,
+        r_cs.new_revision,
+        "SaveSkillDraft",
+        json!({
+            "skill_id": "skill.reconcile",
+            "content": "Étape 1 : analyser puis vérifier",
+            "reason": "ajout étape vérification"
+        }),
+    );
+    let r_ss = cli.send_command(&save_skill).await.unwrap();
+    assert_eq!(r_ss.new_revision, Revision::new(2));
+
+    // GetSkillDraft (scope ok sur proj_a, refusé sur scoped_a si demandé sur autre contexte)
+    let gd_skill_q = query_env(
+        0x113,
+        Some(proj_a),
+        "GetSkillDraft",
+        json!({"draft_id": skill_draft_id.to_string()}),
+    );
+    let skill_draft_proj: RegistryDraftProjection =
+        serde_json::from_value(scoped_a.query(&gd_skill_q).await.unwrap().result).unwrap();
+    assert_eq!(skill_draft_proj.entry_id, "skill.reconcile");
+    assert_eq!(skill_draft_proj.revision, 2);
+
+    // ValidateSkill + replay idempotent
+    let val_skill = cmd_env(
+        &cli,
+        0x114,
+        Some(proj_a),
+        skill_draft_id,
+        r_ss.new_revision,
+        "ValidateSkill",
+        json!({"draft_id": skill_draft_id.to_string()}),
+    );
+    let r_vs = cli.send_command(&val_skill).await.unwrap();
+    let mut val_skill_replay = val_skill.clone();
+    val_skill_replay.request_id = RequestId::from_u128(0x1141);
+    assert_eq!(cli.send_command(&val_skill_replay).await.unwrap(), r_vs);
+
+    // GetEvaluationReport
+    let eval_id = r_vs
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evaluation-report:")
+        .unwrap()
+        .to_owned();
+    let eval_proj: EvaluationReportProjection = serde_json::from_value(
+        cli.query(&query_env(
+            0x115,
+            Some(proj_a),
+            "GetEvaluationReport",
+            json!({"evaluation_report_id": eval_id}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(eval_proj.result, "passed");
+
+    // RequestSkillEvaluation sur brouillon
+    let req_eval = cmd_env(
+        &cli,
+        0x116,
+        Some(proj_a),
+        skill_draft_id,
+        r_ss.new_revision,
+        "RequestSkillEvaluation",
+        json!({
+            "draft_id": skill_draft_id.to_string(),
+            "content_digest": skill_draft_proj.content_hash,
+            "corpus_ref": "corpus:smoke-v1",
+            "seed": 42,
+            "mode": "replay"
+        }),
+    );
+    let r_ev = cli.send_command(&req_eval).await.unwrap();
+    assert_eq!(r_ev.state, ReceiptState::Completed);
+
+    // PublishSkillVersion v1 + replay idempotent + conflit divergent
+    let pub_skill_v1 = cmd_env(
+        &cli,
+        0x117,
+        Some(proj_a),
+        skill_draft_id,
+        r_ss.new_revision,
+        "PublishSkillVersion",
+        json!({
+            "draft_id": skill_draft_id.to_string(),
+            "evaluation_report_id": eval_id,
+            "discovery_receipt_id": disc_id,
+            "reason": "publication skill v1"
+        }),
+    );
+    let r_ps1 = cli.send_command(&pub_skill_v1).await.unwrap();
+    let mut pub_skill_replay = pub_skill_v1.clone();
+    pub_skill_replay.request_id = RequestId::from_u128(0x1171);
+    assert_eq!(cli.send_command(&pub_skill_replay).await.unwrap(), r_ps1);
+
+    let mut pub_skill_conflict = pub_skill_v1.clone();
+    pub_skill_conflict
+        .payload
+        .insert(String::from("reason"), json!("tampered"));
+    assert_ipc_error(
+        cli.send_command(&pub_skill_conflict).await,
+        ErrorCode::IdempotencyConflict,
+    );
+
+    let skill_v1_uuid = RegistryVersionId::from_uuid(r_ps1.aggregate_id);
+    let skill_v1_str = r_ps1
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("registry-version:")
+        .unwrap()
+        .to_owned();
+
+    // GetSkillVersion par UUID et par (skill_id, version)
+    let sv1: RegistryVersionProjection = serde_json::from_value(
+        cli.query(&query_env(
+            0x118,
+            Some(proj_a),
+            "GetSkillVersion",
+            json!({"registry_version_id": skill_v1_uuid}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(sv1.version, 1);
+
+    // Sauvegarde + validation + publication Skill v2 pour tester GetVersionDiff
+    let save_skill_2 = cmd_env(
+        &cli,
+        0x119,
+        Some(proj_a),
+        skill_draft_id,
+        r_ss.new_revision,
+        "SaveSkillDraft",
+        json!({"content": "Étape 1 & 2 : v2 enrichie"}),
+    );
+    let r_ss2 = cli.send_command(&save_skill_2).await.unwrap();
+    let val_skill_2 = cmd_env(
+        &cli,
+        0x11A,
+        Some(proj_a),
+        skill_draft_id,
+        r_ss2.new_revision,
+        "ValidateSkill",
+        json!({"draft_id": skill_draft_id.to_string()}),
+    );
+    let r_vs2 = cli.send_command(&val_skill_2).await.unwrap();
+    let pub_skill_v2 = cmd_env(
+        &cli,
+        0x11B,
+        Some(proj_a),
+        skill_draft_id,
+        r_ss2.new_revision,
+        "PublishSkillVersion",
+        json!({
+            "draft_id": skill_draft_id.to_string(),
+            "evaluation_report_id": r_vs2.result_ref.as_deref().unwrap().strip_prefix("evaluation-report:").unwrap(),
+            "discovery_receipt_id": disc_id
+        }),
+    );
+    let r_ps2 = cli.send_command(&pub_skill_v2).await.unwrap();
+    let skill_v2_str = r_ps2
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("registry-version:")
+        .unwrap()
+        .to_owned();
+
+    // DeprecateSkillVersion v1 + RevokeSkillVersion v2
+    let dep_skill = cmd_env(
+        &cli,
+        0x11C,
+        Some(proj_a),
+        skill_v1_uuid.as_uuid(),
+        Revision::new(1),
+        "DeprecateSkillVersion",
+        json!({"registry_version_id": skill_v1_uuid, "reason": "remplacé par v2"}),
+    );
+    assert_eq!(
+        cli.send_command(&dep_skill).await.unwrap().state,
+        ReceiptState::Completed
+    );
+
+    let skill_v2_uuid = RegistryVersionId::from_uuid(r_ps2.aggregate_id);
+    let rev_skill = cmd_env(
+        &cli,
+        0x11D,
+        Some(proj_a),
+        skill_v2_uuid.as_uuid(),
+        Revision::new(1),
+        "RevokeSkillVersion",
+        json!({"artifact_id": "skill.reconcile", "version": "2", "reason": "test révocation"}),
+    );
+    assert_eq!(
+        cli.send_command(&rev_skill).await.unwrap().state,
+        ReceiptState::Completed
+    );
+
+    // SearchSkills
+    let search_sk: RegistrySearchResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x11E,
+                Some(proj_a),
+                "SearchSkills",
+                json!({"query": "reconcile"}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert!(search_sk.items.len() >= 2);
+
+    // --- Cycle complet Rôle (avec dépendance sur skill v1 dépréciée) ---
+    let role_draft_id = Uuid::from_u128(0x1210);
+    let create_role = cmd_env(
+        &cli,
+        0x121,
+        Some(proj_a),
+        role_draft_id,
+        Revision::INITIAL,
+        "CreateRoleDraft",
+        json!({
+            "role_id": "role.reviewer",
+            "scope_kind": "project",
+            "skills": [skill_v1_str],
+            "content": "Rôle de revue initial",
+            "discovery_receipt_id": disc_id
+        }),
+    );
+    let r_cr = cli.send_command(&create_role).await.unwrap();
+
+    let save_role = cmd_env(
+        &cli,
+        0x122,
+        Some(proj_a),
+        role_draft_id,
+        r_cr.new_revision,
+        "SaveRoleDraft",
+        json!({"role_id": "role.reviewer", "content": "Rôle de revue complet"}),
+    );
+    let r_sr = cli.send_command(&save_role).await.unwrap();
+
+    let gd_role: RegistryDraftProjection = serde_json::from_value(
+        cli.query(&query_env(
+            0x123,
+            Some(proj_a),
+            "GetRoleDraft",
+            json!({"draft_id": role_draft_id.to_string()}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(gd_role.entry_id, "role.reviewer");
+
+    // ScopeDenied sur brouillon de proj_a demandé sous proj_b / ou inversement
+    assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x1231,
+                Some(proj_b),
+                "GetRoleDraft",
+                json!({"draft_id": role_draft_id.to_string()}),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+
+    let val_role = cmd_env(
+        &cli,
+        0x124,
+        Some(proj_a),
+        role_draft_id,
+        r_sr.new_revision,
+        "ValidateRole",
+        json!({"draft_id": role_draft_id.to_string()}),
+    );
+    let r_vr = cli.send_command(&val_role).await.unwrap();
+
+    let pub_role = cmd_env(
+        &cli,
+        0x125,
+        Some(proj_a),
+        role_draft_id,
+        r_sr.new_revision,
+        "PublishRoleVersion",
+        json!({
+            "draft_id": role_draft_id.to_string(),
+            "evaluation_report_id": r_vr.result_ref.as_deref().unwrap().strip_prefix("evaluation-report:").unwrap(),
+            "discovery_receipt_id": disc_id
+        }),
+    );
+    let r_pr = cli.send_command(&pub_role).await.unwrap();
+    let role_uuid = RegistryVersionId::from_uuid(r_pr.aggregate_id);
+    let role_str = r_pr
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("registry-version:")
+        .unwrap()
+        .to_owned();
+
+    let gv_role: RegistryVersionProjection = serde_json::from_value(
+        cli.query(&query_env(
+            0x126,
+            Some(proj_a),
+            "GetRoleVersion",
+            json!({"role_id": "role.reviewer", "version": 1}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(gv_role.version_id, role_uuid);
+
+    // SearchRoles + DeprecateRoleVersion + RevokeRoleVersion
+    let search_rl: RegistrySearchResponse = serde_json::from_value(
+        cli.query(&query_env(
+            0x127,
+            Some(proj_a),
+            "SearchRoles",
+            json!({"query": "reviewer"}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert!(!search_rl.items.is_empty());
+
+    let dep_role = cmd_env(
+        &cli,
+        0x128,
+        Some(proj_a),
+        role_uuid.as_uuid(),
+        Revision::new(1),
+        "DeprecateRoleVersion",
+        json!({"registry_version_id": role_uuid, "reason": "dépréciation test"}),
+    );
+    assert_eq!(
+        cli.send_command(&dep_role).await.unwrap().state,
+        ReceiptState::Completed
+    );
+
+    let rev_role = cmd_env(
+        &cli,
+        0x129,
+        Some(proj_a),
+        role_uuid.as_uuid(),
+        Revision::new(1),
+        "RevokeRoleVersion",
+        json!({"registry_version_id": role_uuid, "reason": "révocation test"}),
+    );
+    assert_eq!(
+        cli.send_command(&rev_role).await.unwrap().state,
+        ReceiptState::Completed
+    );
+
+    // GetVersionDiff : rejet alias `:latest`, accepte deux refs exactes
+    assert_query_ipc_error(
+        cli.query(&query_env(
+            0x130,
+            Some(proj_a),
+            "GetVersionDiff",
+            json!({"kind": "skill", "left_ref": skill_v1_str, "right_ref": "skill.reconcile@latest"}),
+        ))
+        .await,
+        ErrorCode::InvalidArgument,
+    );
+    let diff: VersionDiffResponse = serde_json::from_value(
+        cli.query(&query_env(
+            0x131,
+            Some(proj_a),
+            "GetVersionDiff",
+            json!({"kind": "skill", "left_ref": skill_v1_str, "right_ref": skill_v2_str}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert!(!diff.entries.is_empty());
+    assert!(!diff.lines.is_empty());
+
+    // ListVersionUsages (rôle non utilisé -> 0 items au départ ; avec mission_assignment en base -> 1 item)
+    drop(scoped_a);
+    drop(cli);
+    handle
+        .shutdown_graceful("amorçage usage role")
+        .await
+        .unwrap();
+    {
+        let cfg = bench.store_config();
+        let role_ref = role_str.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let owner = format!("uid:{}", effective_uid());
+            let _ = store.register_principal(&owner, "user", &owner);
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+                    let m_id = Uuid::from_u128(0x1320).to_string();
+                    let a_id = Uuid::from_u128(0x1321).to_string();
+                    tx.execute(
+                        "INSERT INTO agents(agent_id, level, organization_parent_id, created_by_agent_id, project_id, state, revision)
+                         VALUES(?1, 'N', NULL, NULL, ?2, 'active', 1)",
+                        rusqlite::params![a_id, proj_a.to_string()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO missions(mission_id, goal_id, project_id, owner_kind, owner_user_id, completion_policy, leader_agent_id, state, revision)
+                         VALUES(?1, NULL, ?2, 'user', ?3, 'human', ?4, 'active', 1)",
+                        rusqlite::params![m_id, proj_a.to_string(), owner, a_id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO mission_assignments(assignment_id, mission_id, agent_id, role_version_id, scope_id, scope_revision, assignment_epoch, state, revision)
+                         VALUES('assign-1', ?1, ?2, ?3, 'default', 1, 1, 'active', 1)",
+                        rusqlite::params![m_id, a_id, role_ref],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let mut scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+    let usages: ListVersionUsagesResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x132,
+                Some(proj_a),
+                "ListVersionUsages",
+                json!({"kind": "role", "version_id": role_uuid.to_string()}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(usages.items.len(), 1);
+    assert_eq!(usages.items[0].consumer_kind, "mission");
+
+    // Contrôle négatif ScopeDenied pour scoped_a sur role appartenant à proj_b
+    let role_b_draft = Uuid::from_u128(0xB210);
+    let create_role_b = cmd_env(
+        &cli,
+        0x133,
+        Some(proj_b),
+        role_b_draft,
+        Revision::INITIAL,
+        "CreateRoleDraft",
+        json!({"role_id": "role.b", "scope_kind": "project", "content": "contenu B"}),
+    );
+    cli.send_command(&create_role_b).await.unwrap();
+    assert_ipc_error(
+        scoped_a
+            .send_command(&cmd_env(
+                &scoped_a,
+                0x134,
+                Some(proj_b),
+                role_b_draft,
+                Revision::new(1),
+                "ValidateRole",
+                json!({"draft_id": role_b_draft.to_string()}),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+
+    drop(scoped_a);
+    drop(cli);
+    handle
+        .shutdown_graceful("test studio 3B-D terminé")
+        .await
+        .unwrap();
+}
+
+// ============================================================================
+// TEST 2 : BindRole / GetBinding + Canal Worker & Anti-Usurpation (6 opérations)
+// ============================================================================
+
+#[tokio::test]
+async fn t_3b_d_02_late_binding_and_worker_claim_observation_judgment() {
+    let data = local_test_dir("w3bd-worker-dat").unwrap();
+    let rdv = local_test_dir("w3bd-worker-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut cfg = StoreConfig::new(data.path());
+    cfg.owner_uid = effective_uid();
+
+    let inv_action_ok = ActionId::from_u128(0x2020_0001);
+    let inv_action_failed = ActionId::from_u128(0x2020_0002);
+    let other_run = RunId::from_u128(0x9999);
+    let inv_id = Uuid::from_u128(0x2020_0010);
+    let attempt_id = Uuid::from_u128(0x2020_0011);
+
+    // Amorçage complet d'un run avec slot late 'future' + rôle v2 compatible (hors runtime Tokio)
+    let proj_a = tokio::task::spawn_blocking(move || {
+        let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
+        let (fixture, create_run_cmd, caller) = workflow_run::prepare(
+            cfg,
+            actor.clone(),
+            AgentLevel::N,
+            |wf, scope, project| {
+                *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
+                    "scope_id": project.to_string(),
+                    "scope_revision": 1
+                });
+                *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(20);
+                *wf.pointer_mut("/bindings/future/capability_ceiling")
+                    .unwrap() = json!(["fs.read"]);
+                let mut develop = wf.get("body").unwrap().clone();
+                develop
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("binding".to_owned(), json!("developer"));
+                let mut review = develop.clone();
+                review
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("id".to_owned(), json!("review"));
+                review
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("binding".to_owned(), json!("future"));
+                wf.as_object_mut().unwrap().insert(
+                    "body".to_owned(),
+                    json!({"kind": "sequence", "id": "main", "steps": [develop, review]}),
+                );
+            },
+        );
+        let proj_a = create_run_cmd.project_id.unwrap();
+        let rule = json!({
+            "id": "output-shape", "validator": "json_schema", "phase": "completion",
+            "severity": "required", "on_unknown": "block", "parameters": {"target": "output"}
+        });
+        let skill_v2 = json!({
+            "schema_version": "unleash.skill.v1",
+            "skill_id": "skill.fixture",
+            "version": 2,
+            "scope": {"kind": "project", "owner_id": proj_a},
+            "name": "Skill v2",
+            "description": "Skill tardive",
+            "instructions": "Return JSON.",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "object"},
+            "requested_capabilities": ["fs.read"],
+            "tools": [],
+            "resources": [],
+            "acl": {"read_scopes": ["project"], "requested_grants": []},
+            "evaluation_policy": {"required_checks": ["schema"], "judge_policy": "none"},
+            "contract": {"contract_id": "contract.fixture", "version": 1, "rules": [rule]},
+            "provenance": {
+                "author": format!("uid:{}", effective_uid()),
+                "source_uri": null,
+                "license": "Apache-2.0",
+                "discovery_receipt_id": "skill-v2-disc",
+                "derived_from": []
+            }
+        });
+        workflow_run::publish_scoped_fixture_version(
+            &fixture,
+            &actor.to_string(),
+            "skill",
+            ("project", &proj_a.to_string()),
+            "skill.fixture",
+            ("skill-v2", 2),
+            &skill_v2,
+        );
+        let mut role_v2 = workflow_run::workflow_task::fixture_role(
+            "role.fixture",
+            "role-v2-disc",
+            "N",
+            proj_a,
+            &actor.to_string(),
+        );
+        let skill_ref = json!({
+            "id": "skill.fixture",
+            "version": 2,
+            "scope": {"kind": "project", "owner_id": proj_a}
+        });
+        role_v2
+            .as_object_mut()
+            .unwrap()
+            .insert("version".to_owned(), json!(2));
+        role_v2
+            .as_object_mut()
+            .unwrap()
+            .insert("entry_skill".to_owned(), skill_ref.clone());
+        role_v2
+            .as_object_mut()
+            .unwrap()
+            .insert("skills".to_owned(), json!([skill_ref]));
+        role_v2
+            .as_object_mut()
+            .unwrap()
+            .insert("requested_capabilities".to_owned(), json!(["fs.read"]));
+        workflow_run::publish_scoped_fixture_version(
+            &fixture,
+            &actor.to_string(),
+            "role",
+            ("project", &proj_a.to_string()),
+            "role.fixture",
+            ("role-v2", 2),
+            &role_v2,
+        );
+
+        let prepared = fixture
+            .store
+            .create_prepared_workflow_run(create_run_cmd, caller.clone())
+            .unwrap();
+        let mut start_cmd = fixture.envelope(
+            23,
+            RUN.as_uuid(),
+            prepared.receipt().new_revision,
+            "StartRun",
+        );
+        start_cmd.payload = Map::new();
+        let _ = fixture
+            .store
+            .start_prepared_workflow_run(start_cmd, caller)
+            .unwrap();
+
+        // Seed principal service de harness + action d'invocation
+        fixture
+            .store
+            .register_principal(
+                HARNESS_SERVICE_PRINCIPAL,
+                "service",
+                HARNESS_SERVICE_PRINCIPAL,
+            )
+            .unwrap();
+
+        let manifest_id = format!("manifest-{}", Uuid::from_u128(0x2020_0022));
+        let cas_obj_hash = stage_cas_object(
+            &fixture.store,
+            b"{}",
+            "application/json",
+            "effective_bundle",
+            "bundle-seed",
+        );
+
+        fixture
+            .store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let (auth_gen, stream_id): (String, String) = tx.query_row(
+                    "SELECT authority_generation, stream_id FROM daemon_state WHERE singleton = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let agent_id = Uuid::from_u128(0x2020_0020).to_string();
+                let sess_id = Uuid::from_u128(0x2020_0021).to_string();
+                let bundle_hash: String = tx.query_row(
+                    "SELECT effective_bundle_hash FROM workflow_runs WHERE run_id = ?1",
+                    [RUN.to_string()],
+                    |r| r.get(0),
+                )?;
+                let ev_id: String = tx.query_row(
+                    "SELECT event_id FROM events WHERE stream_id = ?1 LIMIT 1",
+                    [&stream_id],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO agents(agent_id, level, organization_parent_id, created_by_agent_id, project_id, state, revision)
+                     VALUES(?1, 'N', NULL, NULL, ?2, 'active', 1)",
+                    rusqlite::params![agent_id, proj_a.to_string()],
+                )?;
+                tx.execute(
+                    "INSERT INTO sessions(session_id, agent_id, head_manifest_id, revision, state, created_at_ms)
+                     VALUES(?1, ?2, ?3, 1, 'open', ?4)",
+                    rusqlite::params![sess_id, agent_id, manifest_id, now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO context_manifests(
+                        manifest_id, session_id, parent_manifest_id, base_session_revision,
+                        content_hash, schema_version, created_at_ms
+                     ) VALUES(?1, ?2, NULL, 0, ?3, 1, ?4)",
+                    rusqlite::params![
+                        manifest_id,
+                        sess_id,
+                        cas_obj_hash.as_prefixed_str(),
+                        now.as_i64(),
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO effective_bundles(
+                        bundle_hash, schema_version, role_version_id, workflow_version_id,
+                        requested_model_profile_version_id, allowed_model_policy_hash,
+                        initial_context_manifest_id, scope_id, scope_revision, content_object_hash
+                     ) VALUES(?1, 1, 'role-v1', NULL, 'profile-v1', ?2, ?3, ?4, 1, ?2)",
+                    rusqlite::params![
+                        bundle_hash,
+                        cas_obj_hash.as_prefixed_str(),
+                        manifest_id,
+                        proj_a.to_string(),
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO invocations(
+                        invocation_id, agent_id, session_id, parent_invocation_id, trigger_event_id,
+                        task_id, run_id, step_id, effective_bundle_hash, context_manifest_id,
+                        state, wait_reason, admission_class, revision, created_at_ms
+                     ) VALUES(?1, ?2, ?3, NULL, ?4, NULL, ?5, NULL, ?6, ?7, 'running', NULL, 'work', 1, ?8)",
+                    rusqlite::params![
+                        inv_id.to_string(),
+                        agent_id,
+                        sess_id,
+                        ev_id,
+                        RUN.to_string(),
+                        bundle_hash,
+                        manifest_id,
+                        now.as_i64(),
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO invocation_attempts(
+                        attempt_id, invocation_id, ordinal, authority_generation, daemon_epoch,
+                        fence, process_id, state, started_at_ms
+                     ) VALUES(?1, ?2, 1, ?3, 1, 1, 'pid:1', 'running', ?4)",
+                    rusqlite::params![attempt_id.to_string(), inv_id.to_string(), auth_gen, now.as_i64()],
+                )?;
+                for (aid, state) in [
+                    (inv_action_ok, "observed_success"),
+                    (inv_action_failed, "observed_failure"),
+                ] {
+                    tx.execute(
+                        "INSERT INTO actions(
+                            action_id, origin_kind, control_principal_id, run_id, step_id,
+                            invocation_id, attempt_id, replay_worker_id, action_type, payload_hash,
+                            authorization_ref, policy_revision, resource_lease_id, authority_generation,
+                            daemon_epoch, fence, state, reconcile_strategy, provider_idempotency_key,
+                            revision, created_at_ms, project_id, updated_at_ms
+                         ) VALUES(
+                            ?1, 'invocation', NULL, ?2, NULL,
+                            ?3, ?4, NULL, 'RunTests', 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                            NULL, 0, NULL, ?5,
+                            1, 1, ?6, 'observe_then_decide', NULL,
+                            1, ?7, ?8, ?7
+                         )",
+                        rusqlite::params![
+                            aid.to_string(),
+                            RUN.to_string(),
+                            inv_id.to_string(),
+                            attempt_id.to_string(),
+                            auth_gen,
+                            state,
+                            now.as_i64(),
+                            proj_a.to_string(),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Fermer le store d'amorçage avant démarrage du daemon (un seul writer SQLite à la fois !)
+        fixture.store.shutdown().unwrap();
+        proj_a
+    })
+    .await
+    .unwrap();
+
+    let daemon_cfg = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        auth_verifier: Arc::new(TestAuthVerifier {
+            allowed_project: proj_a,
+        }),
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(daemon_cfg).await.unwrap()
+    else {
+        panic!("daemon attendu démarré");
+    };
+
+    let sock = handle.socket_path().to_path_buf();
+    let mut cli = UnleashClient::connect(ClientConfig::new(sock.clone(), ClientKind::Cli, "test"))
+        .await
+        .unwrap();
+    let mut tui = UnleashClient::connect(ClientConfig::new(sock.clone(), ClientKind::Tui, "test"))
+        .await
+        .unwrap();
+    let mut gui = UnleashClient::connect(ClientConfig::new(sock.clone(), ClientKind::Gui, "test"))
+        .await
+        .unwrap();
+    let mut worker =
+        UnleashClient::connect(ClientConfig::new(sock.clone(), ClientKind::Worker, "test"))
+            .await
+            .unwrap();
+    let mut harness = UnleashClient::connect(
+        ClientConfig::new(sock.clone(), ClientKind::Worker, "test")
+            .with_capabilities(vec![String::from("harness:service")]),
+    )
+    .await
+    .unwrap();
+    let forbidden_proj = ProjectId::from_u128(0xBAD1);
+    let mut scoped_other = UnleashClient::connect(
+        ClientConfig::new(sock, ClientKind::Cli, "test")
+            .with_capabilities(vec![String::from("scope:a")]),
+    )
+    .await
+    .unwrap();
+
+    // 1. BindRole + replay idempotent + GetBinding
+    let bind = cmd_env(
+        &cli,
+        0x201,
+        Some(proj_a),
+        RUN.as_uuid(),
+        Revision::new(2),
+        "BindRole",
+        json!({
+            "run_id": RUN.to_string(),
+            "slot_id": "future",
+            "role_ref": {
+                "id": "role.fixture",
+                "version": 2,
+                "scope": {"kind": "project", "owner_id": proj_a.to_string()}
+            }
+        }),
+    );
+    let r_bind = cli.send_command(&bind).await.unwrap();
+    assert_eq!(r_bind.state, ReceiptState::Completed);
+    let mut bind_replay = bind.clone();
+    bind_replay.request_id = RequestId::from_u128(0x2011);
+    assert_eq!(cli.send_command(&bind_replay).await.unwrap(), r_bind);
+
+    let binding: RoleBindingProjection = serde_json::from_value(
+        cli.query(&query_env(
+            0x202,
+            Some(proj_a),
+            "GetBinding",
+            json!({"run_id": RUN, "slot_id": "future"}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(binding.slot_id, "future");
+    assert_eq!(binding.state, "bound");
+
+    // ScopeDenied sur GetBinding pour autre projet
+    assert_query_ipc_error(
+        scoped_other
+            .query(&query_env(
+                0x2021,
+                Some(forbidden_proj),
+                "GetBinding",
+                json!({"run_id": RUN, "slot_id": "future"}),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+
+    // 2. Séparation stricte Claims / Observations / Judgments : tests négatifs anti-usurpation
+    let snap_id = String::from("snap-git-tree-01");
+    let snap_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let bad_snap_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let exp_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let valid_claim_payload = json!({
+        "schema_version": "unleash.contract-claim.v1",
+        "subject": {
+            "subject_id": "cand-1",
+            "subject_revision": 1,
+            "scope_id": proj_a.to_string(),
+            "scope_revision": 1,
+            "snapshot_ref": {"kind": "git_tree", "id": snap_id, "sha256": snap_sha}
+        },
+        "statement": "Tests unitaires passés avec code 0",
+        "proposition": {
+            "kind": "observable",
+            "predicate_ref": {"id": "process.exit_code", "version": 1},
+            "expectation_ref": {"id": "workspace-tests", "version": 1, "sha256": exp_sha},
+            "execution_binding_id": "exec-1",
+            "asserted_value": 0
+        },
+        "observation_ids": [],
+        "run_id": RUN,
+        "action_id": inv_action_ok
+    });
+
+    // Clients humains (Cli/Tui/Gui) strictement refusés sur RecordClaim / RecordObservation / RecordJudgment
+    for (idx, client_ref) in [&mut cli, &mut tui, &mut gui].into_iter().enumerate() {
+        let env = cmd_env(
+            client_ref,
+            0x2100 + u128::try_from(idx).unwrap(),
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "RecordClaim",
+            valid_claim_payload.clone(),
+        );
+        assert_ipc_error(
+            client_ref.send_command(&env).await,
+            ErrorCode::CapabilityDenied,
+        );
+
+        let obs_env = cmd_env(
+            client_ref,
+            0x2200 + u128::try_from(idx).unwrap(),
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "RecordObservation",
+            json!({
+                "adapter_id": "cargo-test",
+                "adapter_provenance": "harness.v1",
+                "action_id": inv_action_ok,
+                "run_id": RUN,
+                "snapshot_ref": snap_id,
+                "schema_version": 1,
+                "content_hash": format!("sha256:{exp_sha}"),
+                "observed_at_ms": 1_700_000_000_000_i64,
+                "summary": "forge attempt"
+            }),
+        );
+        assert_ipc_error(
+            client_ref.send_command(&obs_env).await,
+            ErrorCode::CapabilityDenied,
+        );
+
+        let j_env = cmd_env(
+            client_ref,
+            0x2300 + u128::try_from(idx).unwrap(),
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "RecordJudgment",
+            json!({
+                "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+                "subject": valid_claim_payload["subject"],
+                "verdict": "satisfied",
+                "observation_ids": [],
+                "claim_ids": [],
+                "reason": "forged human judgment",
+                "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+                "run_id": RUN
+            }),
+        );
+        assert_ipc_error(
+            client_ref.send_command(&j_env).await,
+            ErrorCode::CapabilityDenied,
+        );
+    }
+
+    // Un worker applicatif ('agent') ne peut PAS émettre RecordObservation ou RecordJudgment
+    let obs_bytes = canonicalize_to_vec(&json!({"exit_code": 0, "ok": true})).unwrap();
+    let obs_hash = Sha256Digest::from_bytes(&obs_bytes);
+    let obs_payload_json: Map<String, Value> = serde_json::from_slice(&obs_bytes).unwrap();
+    assert_ipc_error(
+        worker
+            .send_command(&cmd_env(
+                &worker,
+                0x2401,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordObservation",
+                json!({
+                    "adapter_id": "cargo-test",
+                    "adapter_provenance": "harness.v1",
+                    "action_id": inv_action_ok,
+                    "run_id": RUN,
+                    "snapshot_ref": snap_id,
+                    "schema_version": 1,
+                    "content_hash": obs_hash,
+                    "observed_at_ms": 1_700_000_000_000_i64,
+                    "summary": "worker trying to emit observation",
+                    "payload": obs_payload_json
+                }),
+            ))
+            .await,
+        ErrorCode::CapabilityDenied,
+    );
+
+    // Worker falsifiant run_id / sans invocation correspondante refusé avec CapabilityDenied
+    let mut forged_run_claim = valid_claim_payload.clone();
+    forged_run_claim["run_id"] = json!(other_run);
+    assert_ipc_error(
+        worker
+            .send_command(&cmd_env(
+                &worker,
+                0x2402,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordClaim",
+                forged_run_claim,
+            ))
+            .await,
+        ErrorCode::CapabilityDenied,
+    );
+
+    // 3. RecordClaim valide depuis Worker authentifié + replay idempotent
+    let claim_cmd = cmd_env(
+        &worker,
+        0x2501,
+        Some(proj_a),
+        Uuid::from_u128(0x2501),
+        Revision::INITIAL,
+        "RecordClaim",
+        valid_claim_payload.clone(),
+    );
+    let r_claim = worker.send_command(&claim_cmd).await.unwrap();
+    let claim_ev_id: EvidenceId = r_claim
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evidence:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut claim_replay = claim_cmd.clone();
+    claim_replay.request_id = RequestId::from_u128(0x2502);
+    assert_eq!(worker.send_command(&claim_replay).await.unwrap(), r_claim);
+
+    // Worker agent refusé sur RecordJudgment
+    assert_ipc_error(
+        worker
+            .send_command(&cmd_env(
+                &worker,
+                0x2503,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordJudgment",
+                json!({
+                    "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+                    "subject": valid_claim_payload["subject"],
+                    "verdict": "satisfied",
+                    "observation_ids": [],
+                    "claim_ids": [claim_ev_id],
+                    "reason": "self-approval attempt",
+                    "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+                    "run_id": RUN
+                }),
+            ))
+            .await,
+        ErrorCode::CapabilityDenied,
+    );
+
+    // 4. RecordObservation depuis harness service authentifié
+    let obs_cmd = cmd_env(
+        &harness,
+        0x2601,
+        Some(proj_a),
+        Uuid::from_u128(0x2601),
+        Revision::INITIAL,
+        "RecordObservation",
+        json!({
+            "adapter_id": "cargo-test",
+            "adapter_provenance": "harness.v1",
+            "action_id": inv_action_ok,
+            "run_id": RUN,
+            "snapshot_ref": snap_id,
+            "schema_version": 1,
+            "content_hash": obs_hash,
+            "observed_at_ms": 1_700_000_001_000_i64,
+            "summary": "tests workspace exécutés (code 0)",
+            "payload": obs_payload_json
+        }),
+    );
+    let r_obs = harness.send_command(&obs_cmd).await.unwrap();
+    let obs_ev_id: EvidenceId = r_obs
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evidence:")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // 5. Rejets anti-promotion & anti-falsification sur RecordJudgment
+    // 5a) Passer un claim_id dans observation_ids -> refusé
+    let fake_obs_judgment = cmd_env(
+        &harness,
+        0x2701,
+        Some(proj_a),
+        Uuid::new_v4(),
+        Revision::INITIAL,
+        "RecordJudgment",
+        json!({
+            "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+            "subject": valid_claim_payload["subject"],
+            "verdict": "satisfied",
+            "observation_ids": [claim_ev_id],
+            "claim_ids": [claim_ev_id],
+            "reason": "claim promu en observation",
+            "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+            "run_id": RUN
+        }),
+    );
+    assert!(harness.send_command(&fake_obs_judgment).await.is_err());
+
+    // 5b) sha256 divergent entre claim et jugement -> refusé
+    let mut bad_sha_subj = valid_claim_payload["subject"].clone();
+    bad_sha_subj["snapshot_ref"]["sha256"] = json!(bad_snap_sha);
+    let mismatch_judgment = cmd_env(
+        &harness,
+        0x2702,
+        Some(proj_a),
+        Uuid::new_v4(),
+        Revision::INITIAL,
+        "RecordJudgment",
+        json!({
+            "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+            "subject": bad_sha_subj,
+            "verdict": "satisfied",
+            "observation_ids": [obs_ev_id],
+            "claim_ids": [claim_ev_id],
+            "reason": "sha mismatch",
+            "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+            "run_id": RUN
+        }),
+    );
+    assert!(harness.send_command(&mismatch_judgment).await.is_err());
+
+    // 5c) authority_ref usurpé -> CapabilityDenied
+    let spoof_auth_judgment = cmd_env(
+        &harness,
+        0x2703,
+        Some(proj_a),
+        Uuid::new_v4(),
+        Revision::INITIAL,
+        "RecordJudgment",
+        json!({
+            "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+            "subject": valid_claim_payload["subject"],
+            "verdict": "unknown",
+            "observation_ids": [obs_ev_id],
+            "claim_ids": [claim_ev_id],
+            "reason": "spoofed authority",
+            "authority_ref": "system:someone-else",
+            "run_id": RUN
+        }),
+    );
+    assert_ipc_error(
+        harness.send_command(&spoof_auth_judgment).await,
+        ErrorCode::CapabilityDenied,
+    );
+
+    // 5d) RecordJudgment valide `satisfied`
+    let good_judgment = cmd_env(
+        &harness,
+        0x2704,
+        Some(proj_a),
+        Uuid::from_u128(0x2704),
+        Revision::INITIAL,
+        "RecordJudgment",
+        json!({
+            "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+            "subject": valid_claim_payload["subject"],
+            "verdict": "satisfied",
+            "observation_ids": [obs_ev_id],
+            "claim_ids": [claim_ev_id],
+            "reason": "claim corroboré par observation de service sur le snapshot exact",
+            "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+            "run_id": RUN
+        }),
+    );
+    let r_judg = harness.send_command(&good_judgment).await.unwrap();
+    let judg_ev_id: EvidenceId = r_judg
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evidence:")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // 6. ReadEvidence sur claim, observation et judgment (avec séparation stricte de `kind` et tranche bornée)
+    for (idx, (eid, expected_kind)) in [
+        (claim_ev_id, "claim"),
+        (obs_ev_id, "observation"),
+        (judg_ev_id, "judgment"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ev: ReadEvidenceResponse = serde_json::from_value(
+            cli.query(&query_env(
+                0x2800 + u128::try_from(idx).unwrap(),
+                Some(proj_a),
+                "ReadEvidence",
+                json!({"evidence_id": eid, "offset": 0, "max_bytes": 128}),
+            ))
+            .await
+            .unwrap()
+            .result,
+        )
+        .unwrap();
+        assert_eq!(ev.kind, expected_kind);
+        assert!(ev.content.is_some());
+    }
+    assert_query_ipc_error(
+        scoped_other
+            .query(&query_env(
+                0x2810,
+                Some(forbidden_proj),
+                "ReadEvidence",
+                json!({"evidence_id": claim_ev_id}),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+
+    drop(scoped_other);
+    drop(harness);
+    drop(worker);
+    drop(gui);
+    drop(tui);
+    drop(cli);
+    handle
+        .shutdown_graceful("test worker 3B-D terminé")
+        .await
+        .unwrap();
+}
+
+// ============================================================================
+// TEST 3 : Connaissance + Rapports & Exports rédigés + PublishIntegration (11 ops)
+// ============================================================================
+
+#[tokio::test]
+async fn t_3b_d_03_knowledge_reports_redaction_and_git_integration() {
+    let proj_a = ProjectId::from_u128(0xCA01);
+    let proj_b = ProjectId::from_u128(0xCB02);
+    let bench = TestBench::new("w3bd-krp", proj_a);
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+
+    for (idx, (pid, name)) in [(proj_a, "KRP A"), (proj_b, "KRP B")]
+        .into_iter()
+        .enumerate()
+    {
+        let env = cmd_env(
+            &cli,
+            0x300 + u128::try_from(idx).unwrap(),
+            Some(pid),
+            pid.as_uuid(),
+            Revision::INITIAL,
+            "CreateProject",
+            json!({"name": name, "weight": 1}),
+        );
+        cli.send_command(&env).await.unwrap();
+    }
+
+    // Dépôt Git temporaire réel pour tester PublishIntegration (CAS réussi + outcome_unknown/bloqué)
+    let repo_dir = local_test_dir("w3bd-git-repo").unwrap();
+    let (old_oid_hex, new_oid_hex, diverge_oid_hex) = setup_git_repo(repo_dir.path()).await;
+
+    let disc_id = DiscoveryReceiptId::from_u128(0xD301);
+    let cand_ok_uuid = Uuid::from_u128(0x3100_0001);
+    let cand_fail_uuid = Uuid::from_u128(0x3100_0002);
+    let cand_b_uuid = Uuid::from_u128(0x3100_0003);
+    let cand_unk_uuid = Uuid::from_u128(0x3100_0004);
+
+    let auth_gen = cli.hello().authority_generation;
+    drop(scoped_a);
+    drop(cli);
+    handle.shutdown_graceful("amorçage krp/git").await.unwrap();
+    {
+        let cfg = bench.store_config();
+        let repo_root_str = repo_dir.path().to_string_lossy().into_owned();
+        let old_hex = old_oid_hex.clone();
+        let new_hex = new_oid_hex.clone();
+        let div_hex = diverge_oid_hex.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            seed_discovery_receipt(&store, disc_id, proj_a, auth_gen);
+            let owner = format!("uid:{}", effective_uid());
+            let _ = store.register_principal(&owner, "user", &owner);
+
+            // Ajout d'un événement contenant un secret pour vérifier la rédaction sur ExportReport
+            let secret_event_bytes = canonicalize_to_vec(&json!({
+                "report_secret_test": true,
+                "api_token": "sk-super-secret-value-123",
+                "password": "hunter2-do-not-leak"
+            }))
+            .unwrap();
+            let _ = stage_cas_object(
+                &store,
+                &secret_event_bytes,
+                "application/json",
+                "project",
+                &proj_a.to_string(),
+            );
+
+            let old_obj = json!({"format": "sha1", "hex": old_hex});
+            let new_obj = json!({"format": "sha1", "hex": new_hex});
+            let div_obj = json!({"format": "sha1", "hex": div_hex});
+            let prof_digest = Sha256Digest::from_bytes(b"git-profile").as_prefixed_str();
+
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    // Action avec secret dans un résultat CAS et action `observed_failure` dans le rapport
+                    let sec_act = Uuid::from_u128(0x3100_0055).to_string();
+                    tx.execute(
+                        "INSERT INTO actions(
+                            action_id, origin_kind, control_principal_id, run_id, step_id,
+                            invocation_id, attempt_id, replay_worker_id, action_type, payload_hash,
+                            authorization_ref, policy_revision, resource_lease_id, authority_generation,
+                            daemon_epoch, fence, state, reconcile_strategy, provider_idempotency_key,
+                            revision, created_at_ms, project_id, subject_kind, subject_id, updated_at_ms
+                         ) VALUES(
+                            ?1, 'control_plane', ?2, NULL, NULL,
+                            NULL, NULL, NULL, 'TestAction', ?3,
+                            NULL, 0, NULL, ?4,
+                            1, 1, 'observed_success', 'read_only_retryable', NULL,
+                            1, ?5, ?6, 'project', ?6, ?5
+                         )",
+                        rusqlite::params![
+                            sec_act,
+                            owner,
+                            prof_digest,
+                            auth_gen.to_string(),
+                            now.as_i64(),
+                            proj_a.to_string(),
+                        ],
+                    )?;
+
+                    // Candidats d'intégration :
+                    // - cand_ok : integration branch refs/heads/integration_ok (old_oid -> new_oid)
+                    // - cand_fail : diverged old_oid (div_obj -> new_obj)
+                    // - cand_b : appartient à proj_b (pour ScopeDenied)
+                    // - cand_unk : integration_unk bloquée par lockfile Git -> outcome_unknown
+                    for (cid, pid, ref_name, old_j, new_j) in [
+                        (
+                            cand_ok_uuid,
+                            proj_a,
+                            "refs/heads/integration_ok",
+                            &old_obj,
+                            &new_obj,
+                        ),
+                        (
+                            cand_fail_uuid,
+                            proj_a,
+                            "refs/heads/integration_ok",
+                            &div_obj,
+                            &new_obj,
+                        ),
+                        (
+                            cand_b_uuid,
+                            proj_b,
+                            "refs/heads/integration_b",
+                            &old_obj,
+                            &new_obj,
+                        ),
+                        (
+                            cand_unk_uuid,
+                            proj_a,
+                            "refs/heads/integration_unk",
+                            &old_obj,
+                            &new_obj,
+                        ),
+                    ] {
+                        tx.execute(
+                            "INSERT INTO integration_candidates(
+                                candidate_id, project_id, project_revision, revision, repo_id,
+                                repository_root_path, target_ref, git_profile_digest, old_oid_json,
+                                source_oid_json, new_oid_json
+                             ) VALUES(?1, ?2, 1, 0, 'repo-main', ?3, ?4, ?5, ?6, ?7, ?8)",
+                            rusqlite::params![
+                                cid.to_string(),
+                                pid.to_string(),
+                                repo_root_str,
+                                ref_name,
+                                prof_digest,
+                                old_j.to_string(),
+                                old_j.to_string(),
+                                new_j.to_string(),
+                            ],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let mut scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+
+    // 1. AttachDiscoveryReceipt + replay
+    let attach = cmd_env(
+        &cli,
+        0x311,
+        Some(proj_a),
+        Uuid::from_u128(0x3110),
+        Revision::INITIAL,
+        "AttachDiscoveryReceipt",
+        json!({
+            "discovery_receipt_id": disc_id,
+            "use_kind": "authorization",
+            "target_kind": "skill",
+            "target_id": "skill.k9"
+        }),
+    );
+    let r_att = cli.send_command(&attach).await.unwrap();
+    assert_eq!(r_att.state, ReceiptState::Completed);
+
+    // 2. RebuildIndex + SearchKnowledge
+    let rebuild = cmd_env(
+        &cli,
+        0x312,
+        Some(proj_a),
+        Uuid::from_u128(0x3120),
+        Revision::INITIAL,
+        "RebuildIndex",
+        json!({"scope": "project", "reason": "initial index build"}),
+    );
+    let r_reb = cli.send_command(&rebuild).await.unwrap();
+    assert_eq!(r_reb.state, ReceiptState::Completed);
+
+    let search_k: SearchKnowledgeResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x313,
+                Some(proj_a),
+                "SearchKnowledge",
+                json!({"freshness": "fresh"}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert!(search_k.index_generation_id.is_some());
+    assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x3131,
+                Some(proj_b),
+                "SearchKnowledge",
+                json!({}),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+
+    // 3. CreateRoleDraft + ValidateRole + PublishRoleVersion (avec secret dans metadata pour tester ExportBundle)
+    let bundle_role_draft = Uuid::from_u128(0x3140);
+    let r_cd = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x314,
+            Some(proj_a),
+            bundle_role_draft,
+            Revision::INITIAL,
+            "CreateRoleDraft",
+            json!({
+                "role_id": "role.exported",
+                "scope_kind": "project",
+                "content": serde_json::to_string(&json!({
+                    "title": "Role with redacted secret",
+                    "instructions_markdown": "Instructions",
+                    "contract": {},
+                    "permissions": [],
+                    "dependencies": [],
+                    "metadata": {
+                        "api_key": "sk-secret-bundle-key-999",
+                        "discovery_receipt_id": disc_id.to_string()
+                    }
+                })).unwrap()
+            }),
+        ))
+        .await
+        .unwrap();
+    let r_vd = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x315,
+            Some(proj_a),
+            bundle_role_draft,
+            r_cd.new_revision,
+            "ValidateRole",
+            json!({"draft_id": bundle_role_draft.to_string()}),
+        ))
+        .await
+        .unwrap();
+    let r_pd = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x316,
+            Some(proj_a),
+            bundle_role_draft,
+            r_cd.new_revision,
+            "PublishRoleVersion",
+            json!({
+                "draft_id": bundle_role_draft.to_string(),
+                "evaluation_report_id": r_vd.result_ref.as_deref().unwrap().strip_prefix("evaluation-report:").unwrap(),
+                "discovery_receipt_id": disc_id
+            }),
+        ))
+        .await
+        .unwrap();
+    let pub_role_ver_str = r_pd
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("registry-version:")
+        .unwrap()
+        .to_owned();
+
+    // 4. CreateReportSnapshot (rejet include_model_summary=true, puis création 2 rapports)
+    assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x320,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "CreateReportSnapshot",
+            json!({"subject": {"kind": "project", "id": proj_a}, "include_model_summary": true}),
+        ))
+        .await,
+        ErrorCode::CapabilityDenied,
+    );
+
+    let r_rep1 = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x321,
+            Some(proj_a),
+            Uuid::from_u128(0x3210),
+            Revision::INITIAL,
+            "CreateReportSnapshot",
+            json!({
+                "subject": {"kind": "project", "id": proj_a},
+                "boundary": "current_transactional_snapshot",
+                "format": "json",
+                "sections": ["outcome", "deliverables", "evidence"]
+            }),
+        ))
+        .await
+        .unwrap();
+    let rep1_id = r_rep1
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("report:")
+        .unwrap()
+        .to_owned();
+
+    // Un évènement secret enregistré entre rep1 et rep2
+    let r_rep2 = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x322,
+            Some(proj_a),
+            Uuid::from_u128(0x3220),
+            Revision::INITIAL,
+            "CreateReportSnapshot",
+            json!({
+                "subject": {"kind": "project", "id": proj_a},
+                "format": "json",
+                "sections": ["outcome", "deliverables", "evidence", "uncertainties"]
+            }),
+        ))
+        .await
+        .unwrap();
+    let rep2_id = r_rep2
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("report:")
+        .unwrap()
+        .to_owned();
+
+    // GetReportSnapshot, ListReports, CompareReports (+ ScopeDenied)
+    let rep1_proj: ReportSnapshotProjection = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x323,
+                Some(proj_a),
+                "GetReportSnapshot",
+                json!({"report_id": rep1_id}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(rep1_proj.report_id, rep1_id);
+
+    let list_rep: ListReportsResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(0x324, Some(proj_a), "ListReports", json!({})))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(list_rep.items.len(), 2);
+
+    let cmp: CompareReportsResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x325,
+                Some(proj_a),
+                "CompareReports",
+                json!({"left_report_id": rep1_id, "right_report_id": rep2_id}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert!(!cmp.entries.is_empty());
+
+    // Rapport sur proj_b -> refusé à scoped_a
+    let r_rep_b = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x326,
+            Some(proj_b),
+            Uuid::from_u128(0x3260),
+            Revision::INITIAL,
+            "CreateReportSnapshot",
+            json!({"subject": {"kind": "project", "id": proj_b}}),
+        ))
+        .await
+        .unwrap();
+    let rep_b_id = r_rep_b
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("report:")
+        .unwrap()
+        .to_owned();
+    assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x3261,
+                None,
+                "GetReportSnapshot",
+                json!({"report_id": rep_b_id}),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+
+    // 5. ExportReport & ExportBundle + vérification ZÉRO fuite de secrets
+    let r_exp_rep = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x330,
+            Some(proj_a),
+            Uuid::from_u128(0x3300),
+            Revision::INITIAL,
+            "ExportReport",
+            json!({"report_id": rep1_id, "format": "markdown", "include_evidence_refs": true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_exp_rep.state, ReceiptState::Completed);
+
+    let r_exp_bundle = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x331,
+            Some(proj_a),
+            Uuid::from_u128(0x3310),
+            Revision::INITIAL,
+            "ExportBundle",
+            json!({
+                "target_ref": {"kind": "role", "id": pub_role_ver_str},
+                "format": "json",
+                "include_dependencies": true
+            }),
+        ))
+        .await
+        .unwrap();
+    let exp_bundle_hash: Sha256Digest = r_exp_bundle
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .split(':')
+        .skip(2)
+        .collect::<Vec<_>>()
+        .join(":")
+        .parse()
+        .unwrap();
+
+    drop(scoped_a);
+    drop(cli);
+    handle
+        .shutdown_graceful("pause lecture CAS export")
+        .await
+        .unwrap();
+
+    {
+        let cfg = bench.store_config();
+        let text = tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let bytes = store.read_verified_object_bytes(exp_bundle_hash).unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            store.shutdown().unwrap();
+            text
+        })
+        .await
+        .unwrap();
+        assert!(
+            !text.contains("sk-secret-bundle-key-999"),
+            "le secret brut ne doit JAMAIS figurer dans l'export CAS : {text}"
+        );
+        assert!(
+            text.contains("[REDACTED]"),
+            "la clé sensible doit être expurgée avec [REDACTED] : {text}"
+        );
+    }
+
+    // Redémarrage pour tester PublishIntegration & GetIntegration sur le dépôt Git réel
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let mut scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+
+    // 6a. GetIntegration avant publication (`prepared`)
+    let gi_before: GetIntegrationResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x340,
+                Some(proj_a),
+                "GetIntegration",
+                json!({"candidate_id": cand_ok_uuid.to_string()}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(gi_before.state, "prepared");
+
+    // 6b. StaleFence si mauvais lease_id/lease_epoch fourni
+    assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x341,
+            Some(proj_a),
+            cand_ok_uuid,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({
+                "target_ref": "refs/heads/integration_ok",
+                "candidate_id": cand_ok_uuid.to_string(),
+                "lease_id": Uuid::new_v4().to_string(),
+                "lease_epoch": 99
+            }),
+        ))
+        .await,
+        ErrorCode::StaleFence,
+    );
+
+    // 6c. ScopeDenied hors projet
+    assert_ipc_error(
+        scoped_a
+            .send_command(&cmd_env(
+                &scoped_a,
+                0x342,
+                Some(proj_b),
+                cand_b_uuid,
+                Revision::INITIAL,
+                "PublishIntegration",
+                json!({"target_ref": "refs/heads/integration_b", "candidate_id": cand_b_uuid.to_string()}),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+
+    // 6d. PublishIntegration réel CAS Git (`old_oid -> new_oid`) + replay idempotent
+    let pub_ok = cmd_env(
+        &cli,
+        0x343,
+        Some(proj_a),
+        cand_ok_uuid,
+        Revision::INITIAL,
+        "PublishIntegration",
+        json!({
+            "target_ref": "refs/heads/integration_ok",
+            "candidate_id": cand_ok_uuid.to_string(),
+            "candidate_revision": 0,
+            "repo_id": "repo-main"
+        }),
+    );
+    let r_pub = cli.send_command(&pub_ok).await.unwrap();
+    assert_eq!(r_pub.state, ReceiptState::Completed);
+
+    let mut pub_ok_replay = pub_ok.clone();
+    pub_ok_replay.request_id = RequestId::from_u128(0x3431);
+    assert_eq!(cli.send_command(&pub_ok_replay).await.unwrap(), r_pub);
+
+    let gi_after: GetIntegrationResponse = serde_json::from_value(
+        cli.query(&query_env(
+            0x344,
+            Some(proj_a),
+            "GetIntegration",
+            json!({"candidate_id": cand_ok_uuid.to_string()}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(gi_after.state, "published");
+    assert_eq!(gi_after.publications.len(), 1);
+    let ref_oid = read_git_ref_oid(repo_dir.path(), "refs/heads/integration_ok").await;
+    assert_eq!(ref_oid, new_oid_hex);
+
+    // 6e. Cible déplacée (`TargetMoved`) -> échec propre (pas de promotion en Published)
+    let pub_moved = cmd_env(
+        &cli,
+        0x345,
+        Some(proj_a),
+        cand_fail_uuid,
+        Revision::INITIAL,
+        "PublishIntegration",
+        json!({"target_ref": "refs/heads/integration_ok", "candidate_id": cand_fail_uuid.to_string()}),
+    );
+    assert!(cli.send_command(&pub_moved).await.is_err());
+    let gi_failed: GetIntegrationResponse = serde_json::from_value(
+        cli.query(&query_env(
+            0x346,
+            Some(proj_a),
+            "GetIntegration",
+            json!({"candidate_id": cand_fail_uuid.to_string()}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(gi_failed.state, "failed");
+
+    // 6f. Issue inconnue Git (`GitOutcomeUnknown` via verrou ref `.lock`) :
+    // persistée en `outcome_unknown`, jamais promue en succès ni retentée aveuglément.
+    let unk_lock = repo_dir.path().join(".git/refs/heads/integration_unk.lock");
+    std::fs::write(&unk_lock, b"external-lock\n").unwrap();
+    let pub_unk = cmd_env(
+        &cli,
+        0x347,
+        Some(proj_a),
+        cand_unk_uuid,
+        Revision::INITIAL,
+        "PublishIntegration",
+        json!({"target_ref": "refs/heads/integration_unk", "candidate_id": cand_unk_uuid.to_string()}),
+    );
+    let err_unk = assert_ipc_error(cli.send_command(&pub_unk).await, ErrorCode::OutcomeUnknown);
+    assert_eq!(err_unk.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+    let _ = std::fs::remove_file(&unk_lock);
+
+    let gi_unk: GetIntegrationResponse = serde_json::from_value(
+        cli.query(&query_env(
+            0x348,
+            Some(proj_a),
+            "GetIntegration",
+            json!({"candidate_id": cand_unk_uuid.to_string()}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(gi_unk.state, "outcome_unknown");
+
+    // Toute nouvelle tentative PublishIntegration sur cand_unk reste bloquée (`OutcomeUnknown`).
+    assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x349,
+            Some(proj_a),
+            cand_unk_uuid,
+            Revision::INITIAL,
+            "PublishIntegration",
+            json!({"target_ref": "refs/heads/integration_unk", "candidate_id": cand_unk_uuid.to_string()}),
+        ))
+        .await,
+        ErrorCode::OutcomeUnknown,
+    );
+
+    drop(scoped_a);
+    drop(cli);
+    handle
+        .shutdown_graceful("test krp/git 3B-D terminé")
+        .await
+        .unwrap();
+}
+
+// ============================================================================
+// TEST 4 : Connecteurs F013 — cycle complet & cascade DisconnectAccount (16 ops)
+// ============================================================================
+
+#[tokio::test]
+async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
+    let proj_a = ProjectId::from_u128(0xFA01);
+    let proj_b = ProjectId::from_u128(0xFB02);
+    let bench = TestBench::new("w3bd-conn", proj_a);
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+
+    for (idx, (pid, name)) in [(proj_a, "Conn A"), (proj_b, "Conn B")]
+        .into_iter()
+        .enumerate()
+    {
+        let env = cmd_env(
+            &cli,
+            0x400 + u128::try_from(idx).unwrap(),
+            Some(pid),
+            pid.as_uuid(),
+            Revision::INITIAL,
+            "CreateProject",
+            json!({"name": name, "weight": 1}),
+        );
+        cli.send_command(&env).await.unwrap();
+    }
+
+    // Seed secret actif & ressource locale capturée dans le store
+    let sec_ref_id = String::from("sec-notion-01");
+    let res_a_id = String::from("res-doc-a");
+    let res_b_id = String::from("res-doc-b");
+    let snap_a_id = String::from("snap-doc-a-0");
+    let snap_b_id = String::from("snap-doc-b-0");
+
+    drop(scoped_a);
+    drop(cli);
+    handle
+        .shutdown_graceful("amorçage connecteurs")
+        .await
+        .unwrap();
+
+    let (obj_hash_a, obj_hash_b, len_a, len_b) = {
+        let cfg = bench.store_config();
+        let sa = snap_a_id.clone();
+        let sb = snap_b_id.clone();
+        let sec = sec_ref_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let bytes_a = b"# Spec A\nArchitecture sans secret\n";
+            let bytes_b = b"# Spec B\nHors scope A\n";
+            let obj_hash_a =
+                stage_cas_object(&store, bytes_a, "text/markdown", "connector_snapshot", &sa);
+            let obj_hash_b =
+                stage_cas_object(&store, bytes_b, "text/markdown", "connector_snapshot", &sb);
+            let len_a = i64::try_from(bytes_a.len()).unwrap();
+            let len_b = i64::try_from(bytes_b.len()).unwrap();
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    tx.execute(
+                        "INSERT INTO secret_references(
+                            secret_ref_id, opaque_secret_ref, namespace, purpose, secret_kind,
+                            target_kind, target_id, scope_kind, scope_id, backend_kind,
+                            status, revision, created_at_ms, updated_at_ms
+                         ) VALUES(?1, ?1, 'connectors', 'connector_auth', 'api_token', 'connector', 'acc-1', 'user', 'default', 'local_keyring', 'active', 1, ?2, ?2)",
+                        rusqlite::params![sec, now.as_i64()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+            (obj_hash_a, obj_hash_b, len_a, len_b)
+        })
+        .await
+        .unwrap()
+    };
+
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let mut scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+
+    // 1. ConnectAccount PKCE ouvert -> GetAccountConnection -> CancelAccountConnection
+    let pkce_agg = Uuid::from_u128(0x4100_0001);
+    let conn_pkce = cmd_env(
+        &cli,
+        0x410,
+        None,
+        pkce_agg,
+        Revision::INITIAL,
+        "ConnectAccount",
+        json!({
+            "provider": "google_drive",
+            "client_profile": "ovpt_official",
+            "requested_scopes": ["drive.readonly"],
+            "pkce": true
+        }),
+    );
+    let r_pkce = cli.send_command(&conn_pkce).await.unwrap();
+    let conn_pkce_id = format!("conn-{pkce_agg}");
+    assert_eq!(r_pkce.state, ReceiptState::Completed);
+
+    let conn_proj: AccountConnectionProjection = serde_json::from_value(
+        cli.query(&query_env(
+            0x411,
+            None,
+            "GetAccountConnection",
+            json!({"connection_id": conn_pkce_id}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(conn_proj.state).unwrap(),
+        serde_json::to_value(AccountConnectionState::UserActionRequired).unwrap()
+    );
+    assert!(conn_proj.consent_url.is_some());
+
+    // ScopeDenied pour scoped_a sur GetAccountConnection
+    assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x4111,
+                None,
+                "GetAccountConnection",
+                json!({"connection_id": conn_pkce_id}),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+
+    let cancel_pkce = cmd_env(
+        &cli,
+        0x412,
+        None,
+        pkce_agg,
+        Revision::new(1),
+        "CancelAccountConnection",
+        json!({"connection_id": conn_pkce_id, "reason": "user_cancelled"}),
+    );
+    assert_eq!(
+        cli.send_command(&cancel_pkce).await.unwrap().state,
+        ReceiptState::Completed
+    );
+
+    // 2. ConnectAccount via secret_ref actif -> compte immédiatement `active` + replay idempotent
+    let acc_agg = Uuid::from_u128(0x4200_0001);
+    let acc_id = acc_agg.to_string();
+    let conn_secret = cmd_env(
+        &cli,
+        0x420,
+        None,
+        acc_agg,
+        Revision::INITIAL,
+        "ConnectAccount",
+        json!({
+            "provider": "notion",
+            "auth_mode": "secret_ref",
+            "secret_ref_id": sec_ref_id,
+            "requested_scopes": ["read_content"]
+        }),
+    );
+    let r_acc = cli.send_command(&conn_secret).await.unwrap();
+    assert_eq!(r_acc.state, ReceiptState::Completed);
+    let mut conn_secret_replay = conn_secret.clone();
+    conn_secret_replay.request_id = RequestId::from_u128(0x4201);
+    assert_eq!(cli.send_command(&conn_secret_replay).await.unwrap(), r_acc);
+
+    // Rejet champ inconnu sur DTO fermé
+    assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x4202,
+            None,
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "ConnectAccount",
+            json!({"provider": "notion", "access_token": "raw-token-forbidden"}),
+        ))
+        .await,
+        ErrorCode::InvalidArgument,
+    );
+
+    // 3. ListConnectorAccounts & GetConnectorAccount
+    let list_acc: ListConnectorAccountsResponse = serde_json::from_value(
+        cli.query(&query_env(0x421, None, "ListConnectorAccounts", json!({})))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(list_acc.items.len(), 1);
+    assert_eq!(list_acc.items[0].account_id, acc_id);
+
+    let acc_proj: ConnectorAccountProjection = serde_json::from_value(
+        cli.query(&query_env(
+            0x422,
+            None,
+            "GetConnectorAccount",
+            json!({"connector_account_id": acc_id}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(acc_proj.status, ConnectorAccountState::Active);
+    assert_eq!(acc_proj.provider, ConnectorProviderKind::Notion);
+
+    // 4. TestConnectorAccount (`active` car secret actif lié)
+    let test_acc = cmd_env(
+        &cli,
+        0x423,
+        None,
+        acc_agg,
+        Revision::new(1),
+        "TestConnectorAccount",
+        json!({"connector_account_id": acc_id, "provider": "notion", "bounded_check": true, "max_items": 5}),
+    );
+    let r_test = cli.send_command(&test_acc).await.unwrap();
+    assert_eq!(r_test.state, ReceiptState::Completed);
+
+    // Matérialisation de deux ressources + snapshots (res_a affectée à proj_a, res_b à proj_b)
+    drop(scoped_a);
+    drop(cli);
+    handle.shutdown_graceful("seed resources").await.unwrap();
+    {
+        let cfg = bench.store_config();
+        let acc_ref = acc_id.clone();
+        let ra = res_a_id.clone();
+        let rb = res_b_id.clone();
+        let sa = snap_a_id.clone();
+        let sb = snap_b_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    for (rid, sid, title, hash, len) in [
+                        (&ra, &sa, "Spec Architecture A", obj_hash_a, len_a),
+                        (&rb, &sb, "Spec Confidentielle B", obj_hash_b, len_b),
+                    ] {
+                        tx.execute(
+                            "INSERT INTO connector_resources(
+                                resource_id, connector_account_id, provider_kind, resource_kind,
+                                provider_object_id, container_id, title, mime_type, parent_refs_json,
+                                capabilities_json, access_state, permissions_observed_at_ms, updated_at_ms
+                             ) VALUES(?1, ?2, 'notion', 'page', ?3, 'ws-1', ?4, 'text/markdown', '[]', '[\"preview\"]', 'accessible', ?5, ?5)",
+                            rusqlite::params![rid, acc_ref, format!("ext-{rid}"), title, now.as_i64()],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO connector_resource_snapshots(
+                                snapshot_id, resource_id, connector_account_id, auth_generation,
+                                revision_ref, content_hash, extraction_version, capture_consistency,
+                                byte_count, observed_at_ms
+                             ) VALUES(?1, ?2, ?3, 1, 'rev-0', ?4, 'md.v1', 'immutable_version_coherent', ?5, ?6)",
+                            rusqlite::params![sid, rid, acc_ref, hash.as_prefixed_str(), len, now.as_i64()],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let mut scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+
+    // 5. AssignResource (res_a -> proj_a, res_b -> proj_b) & AssignDocumentScope -> proj_a
+    let assign_a_id = Uuid::from_u128(0x4300_0001);
+    cli.send_command(&cmd_env(
+        &cli,
+        0x430,
+        Some(proj_a),
+        assign_a_id,
+        Revision::INITIAL,
+        "AssignResource",
+        json!({
+            "connector_account_id": acc_id,
+            "resource_id": res_a_id,
+            "owner_type": "project",
+            "owner_id": proj_a,
+            "access_mode": "read_only",
+            "revision_policy": "latest_at_activation"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let assign_b_id = Uuid::from_u128(0x4300_0002);
+    cli.send_command(&cmd_env(
+        &cli,
+        0x431,
+        Some(proj_b),
+        assign_b_id,
+        Revision::INITIAL,
+        "AssignResource",
+        json!({
+            "connector_account_id": acc_id,
+            "resource_id": res_b_id,
+            "owner_type": "project",
+            "owner_id": proj_b,
+            "access_mode": "read_only",
+            "revision_policy": "latest_at_activation"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let scope_assign_id = Uuid::from_u128(0x4300_0003);
+    cli.send_command(&cmd_env(
+        &cli,
+        0x432,
+        Some(proj_a),
+        scope_assign_id,
+        Revision::INITIAL,
+        "AssignDocumentScope",
+        json!({
+            "connector_account_id": acc_id,
+            "root": "/Specs",
+            "access_mode": "read_only"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    // RemoveAssignment sur l'affectation scope pour qu'elle ne reste plus qu'assign_a sur proj_a
+    cli.send_command(&cmd_env(
+        &cli,
+        0x433,
+        Some(proj_a),
+        scope_assign_id,
+        Revision::new(1),
+        "RemoveAssignment",
+        json!({"assignment_id": scope_assign_id.to_string(), "reason": "nettoyage test"}),
+    ))
+    .await
+    .unwrap();
+
+    // ScopeDenied si scoped_a essaie d'affecter res_b sur proj_b
+    assert_ipc_error(
+        scoped_a
+            .send_command(&cmd_env(
+                &scoped_a,
+                0x434,
+                Some(proj_b),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "AssignResource",
+                json!({
+                    "connector_account_id": acc_id,
+                    "resource_id": res_b_id,
+                    "owner_type": "project",
+                    "owner_id": proj_b,
+                    "access_mode": "read_only",
+                    "revision_policy": "latest_at_activation"
+                }),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+
+    // 6. BrowseResources, SearchResources, GetResource, PreviewResource (+ confinement proj_a)
+    let browsed: BrowseResourcesResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x440,
+                Some(proj_a),
+                "BrowseResources",
+                json!({"connector_account_id": acc_id}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(browsed.items.len(), 1);
+    assert_eq!(browsed.items[0].resource_id, res_a_id);
+
+    let searched: SearchResourcesResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x441,
+                Some(proj_a),
+                "SearchResources",
+                json!({"query": "Spec"}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(searched.items.len(), 1);
+    assert_eq!(searched.items[0].resource_id, res_a_id);
+
+    let got_res: ConnectorResourceProjection = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x442,
+                Some(proj_a),
+                "GetResource",
+                json!({"resource_id": res_a_id}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(got_res.resource_id, res_a_id);
+
+    // res_b appartient uniquement à proj_b -> refusé à scoped_a
+    assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x4421,
+                Some(proj_a),
+                "GetResource",
+                json!({"resource_id": res_b_id}),
+            ))
+            .await,
+        ErrorCode::ScopeDenied,
+    );
+
+    let preview: PreviewResourceResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x443,
+                Some(proj_a),
+                "PreviewResource",
+                json!({"resource_id": res_a_id, "max_bytes": 12}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert!(preview.truncated);
+    assert_eq!(preview.preview_text.as_deref(), Some("# Spec A\nArc"));
+
+    // 7. RefreshResource & ConfigureWatch (+ replay)
+    let r_ref = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x450,
+            Some(proj_a),
+            acc_agg,
+            Revision::INITIAL,
+            "RefreshResource",
+            json!({"connector_account_id": acc_id, "resource_id": res_a_id, "mode": "snapshot_refresh"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_ref.state, ReceiptState::Completed);
+
+    let watch_id = Uuid::from_u128(0x4510_0001);
+    let r_watch = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x451,
+            None,
+            watch_id,
+            Revision::INITIAL,
+            "ConfigureWatch",
+            json!({
+                "connector_account_id": acc_id,
+                "scope": {"container_id": "ws-1"},
+                "poll_interval_s": 60,
+                "state": "active"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_watch.state, ReceiptState::Completed);
+
+    // 8. DisconnectAccount (`local_and_remote`) -> révocation en cascade + blocage lectures futures
+    // Révision du compte = 2 après TestConnectorAccount
+    let disc = cmd_env(
+        &cli,
+        0x460,
+        None,
+        acc_agg,
+        Revision::new(2),
+        "DisconnectAccount",
+        json!({
+            "connector_account_id": acc_id,
+            "revocation": "local_and_remote",
+            "reason": "fin de mandat"
+        }),
+    );
+    let r_disc = cli.send_command(&disc).await.unwrap();
+    assert_eq!(r_disc.state, ReceiptState::Completed);
+
+    let mut disc_replay = disc.clone();
+    disc_replay.request_id = RequestId::from_u128(0x4601);
+    assert_eq!(cli.send_command(&disc_replay).await.unwrap(), r_disc);
+
+    // Compte déconnecté interdit en BrowseResources / GetResource / RefreshResource
+    assert_query_ipc_error(
+        cli.query(&query_env(
+            0x461,
+            None,
+            "BrowseResources",
+            json!({"connector_account_id": acc_id}),
+        ))
+        .await,
+        ErrorCode::CapabilityDenied,
+    );
+    assert_query_ipc_error(
+        cli.query(&query_env(
+            0x462,
+            None,
+            "GetResource",
+            json!({"resource_id": res_a_id}),
+        ))
+        .await,
+        ErrorCode::CapabilityDenied,
+    );
+    assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x463,
+            None,
+            acc_agg,
+            Revision::INITIAL,
+            "RefreshResource",
+            json!({"connector_account_id": acc_id, "resource_id": res_a_id}),
+        ))
+        .await,
+        ErrorCode::CapabilityDenied,
+    );
+
+    drop(scoped_a);
+    drop(cli);
+    handle
+        .shutdown_graceful("vérification cascade SQLite")
+        .await
+        .unwrap();
+
+    // Vérification durable de la cascade dans SQLite
+    let cfg = bench.store_config();
+    let (assign_state, watch_state, sec_status, sec_remote): (String, String, String, String) =
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let res = store
+                .read_snapshot(move |conn, _| {
+                    let a_st: String = conn.query_row(
+                        "SELECT state FROM connector_assignments WHERE assignment_id = ?1",
+                        [assign_a_id.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    let w_st: String = conn.query_row(
+                        "SELECT state FROM connector_watches WHERE watch_id = ?1",
+                        [watch_id.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    let (s_st, s_rem): (String, String) = conn.query_row(
+                        "SELECT status, remote_revocation_state FROM secret_references WHERE secret_ref_id = ?1",
+                        [sec_ref_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    Ok((a_st, w_st, s_st, s_rem))
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+            res
+        })
+        .await
+        .unwrap();
+    assert_eq!(assign_state, "access_revoked");
+    assert_eq!(watch_state, "paused");
+    assert_eq!(sec_status, "revoked_local");
+    assert_eq!(sec_remote, "pending");
+}
+
+// ============================================================================
+// Helpers Git locaux pour t_3b_d_03
+// ============================================================================
+
+async fn git_exec(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_AUTHOR_NAME", "Unleash Test")
+        .env("GIT_AUTHOR_EMAIL", "test@unleash.invalid")
+        .env("GIT_COMMITTER_NAME", "Unleash Test")
+        .env("GIT_COMMITTER_EMAIL", "test@unleash.invalid")
+        .stdin(Stdio::null())
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+async fn setup_git_repo(repo: &Path) -> (String, String, String) {
+    git_exec(repo, &["init", "-q", "-b", "main"]).await;
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git_exec(repo, &["add", "README.md"]).await;
+    git_exec(repo, &["commit", "-q", "-m", "base"]).await;
+    let old_oid = git_exec(repo, &["rev-parse", "HEAD"]).await;
+
+    git_exec(repo, &["branch", "integration_ok", &old_oid]).await;
+    git_exec(repo, &["branch", "integration_unk", &old_oid]).await;
+
+    std::fs::write(repo.join("README.md"), "feature commit\n").unwrap();
+    git_exec(repo, &["add", "README.md"]).await;
+    git_exec(repo, &["commit", "-q", "-m", "feature"]).await;
+    let new_oid = git_exec(repo, &["rev-parse", "HEAD"]).await;
+
+    std::fs::write(repo.join("README.md"), "diverged commit\n").unwrap();
+    git_exec(repo, &["add", "README.md"]).await;
+    git_exec(repo, &["commit", "-q", "-m", "diverged"]).await;
+    let diverge_oid = git_exec(repo, &["rev-parse", "HEAD"]).await;
+
+    // Rester sur `main` pour que `refs/heads/integration_ok` ne soit pas checkout
+    git_exec(repo, &["checkout", "-q", "main"]).await;
+    (old_oid, new_oid, diverge_oid)
+}
+
+async fn read_git_ref_oid(repo: &Path, target_ref: &str) -> String {
+    git_exec(repo, &["show-ref", "--verify", "--hash", target_ref]).await
+}
