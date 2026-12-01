@@ -1070,12 +1070,18 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
             .iter()
             .all(|e| e.project_id == Some(PROJECT_A))
     );
-    let q_act_b = h.build_query(
-        "GetActivitySnapshot",
-        None,
-        json!({"mission_id": fx.mission_b}),
-    );
-    assert_not_found_or_hidden(h.scoped.query(&q_act_b).await);
+    let (_, act_b): (_, GetActivitySnapshotResponse) = h
+        .query_ok(
+            false,
+            "GetActivitySnapshot",
+            None,
+            json!({"mission_id": fx.mission_b}),
+        )
+        .await;
+    assert_eq!(act_b.active_runs, 0);
+    assert_eq!(act_b.active_terminals, 0);
+    assert_eq!(act_b.unknown_outcome_actions, 0);
+    assert!(act_b.recent_events.is_empty());
 
     // 4. ListAlerts
     let (_, alerts): (_, ListAlertsResponse) = h
@@ -1144,12 +1150,16 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         .await;
     assert_eq!(discovered_terms.items.len(), 1);
     assert_eq!(discovered_terms.items[0].terminal_id, term_a.to_string());
-    let q_term_b = h.build_query(
-        "DiscoverTerminals",
-        None,
-        json!({"mission_id": fx.mission_b}),
-    );
-    assert_not_found_or_hidden(h.scoped.query(&q_term_b).await);
+    let (_, discovered_b): (_, DiscoverTerminalsResponse) = h
+        .query_ok(
+            false,
+            "DiscoverTerminals",
+            None,
+            json!({"mission_id": fx.mission_b}),
+        )
+        .await;
+    assert!(discovered_b.items.is_empty());
+    assert!(discovered_b.next_cursor.is_none());
 
     // 9. GetWorktree
     let (_, wt_clean_r): (_, GetWorktreeResponse) = h

@@ -5,7 +5,8 @@ use serde_json::{Map, Value};
 use unleash_domain::{CommandId, ProjectId, RequestId};
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, CommandReceiptInspection, EventCursor, HelloResponse,
-    ProtocolVersion, QueryEnvelope, QueryResponse, SubscribeEventsRequest, from_json_str_strict,
+    IpcError, ProtocolVersion, QueryEnvelope, QueryResponse, SubscribeEventsRequest,
+    from_json_str_strict,
 };
 
 use crate::correlation::CommandCorrelationQueue;
@@ -115,9 +116,7 @@ impl UnleashClient {
                 Ok(receipt)
             }
             Err(ClientError::Remote(ipc_err)) => {
-                let observed = Some(self.conn.authority_generation());
-                queue.record_error(command_id, ipc_err.clone(), observed, now_ms)?;
-                Err(ClientError::Remote(ipc_err))
+                self.record_remote_error(queue, command_id, ipc_err, now_ms)
             }
             Err(other) => Err(other),
         }
@@ -151,14 +150,9 @@ impl UnleashClient {
 
         for seg in &segments {
             if let Err(err) = self.conn.send_json_frame(seg, "ClientUploadSegment").await {
-                if matches!(err, ClientError::Disconnected { .. })
-                    && let Some(ipc_err) = self.conn.try_read_trailing_ipc_error().await
-                {
-                    let observed = Some(self.conn.authority_generation());
-                    let _ = queue.record_error(command_id, ipc_err.clone(), observed, now_ms);
-                    return Err(ClientError::Remote(ipc_err));
-                }
-                return Err(err);
+                return self
+                    .recover_upload_disconnect(queue, command_id, err, now_ms)
+                    .await;
             }
         }
 
@@ -167,12 +161,43 @@ impl UnleashClient {
                 queue.record_receipt(command_id, receipt.clone(), now_ms)?;
                 Ok((summary, receipt))
             }
-            Err(ClientError::Remote(ipc_err)) => {
-                let observed = Some(self.conn.authority_generation());
-                queue.record_error(command_id, ipc_err.clone(), observed, now_ms)?;
-                Err(ClientError::Remote(ipc_err))
+            Err(err) => {
+                self.recover_upload_disconnect(queue, command_id, err, now_ms)
+                    .await
             }
-            Err(other) => Err(other),
+        }
+    }
+
+    fn record_remote_error<T>(
+        &self,
+        queue: &mut CommandCorrelationQueue,
+        command_id: CommandId,
+        ipc_err: IpcError,
+        now_ms: i64,
+    ) -> Result<T, ClientError> {
+        let observed = Some(self.conn.authority_generation());
+        queue.record_error(command_id, ipc_err.clone(), observed, now_ms)?;
+        Err(ClientError::Remote(ipc_err))
+    }
+
+    async fn recover_upload_disconnect<T>(
+        &mut self,
+        queue: &mut CommandCorrelationQueue,
+        command_id: CommandId,
+        err: ClientError,
+        now_ms: i64,
+    ) -> Result<T, ClientError> {
+        match err {
+            ClientError::Remote(ipc_err) => {
+                self.record_remote_error(queue, command_id, ipc_err, now_ms)
+            }
+            ClientError::Disconnected { .. } => {
+                if let Some(ipc_err) = self.conn.try_read_trailing_ipc_error().await {
+                    return self.record_remote_error(queue, command_id, ipc_err, now_ms);
+                }
+                Err(err)
+            }
+            other => Err(other),
         }
     }
 

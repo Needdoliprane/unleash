@@ -1284,8 +1284,8 @@ async fn assert_import_data_gates(
         ))
         .await;
     let uerr = remote_err(upload_err);
-    assert_eq!(uerr.code, ErrorCode::NotFoundOrHidden);
-    assert_eq!(uerr.reason_code, None);
+    assert_eq!(uerr.code, ErrorCode::InvalidArgument);
+    assert_eq!(uerr.reason_code, Some(ReasonCode::ClientUploadMismatch));
 
     let import_cmd = cmd_env(
         auth,
@@ -3453,7 +3453,8 @@ async fn t_3bc_search_pagination_multimode_client_upload_and_path_confinement() 
         );
     }
 
-    // E1: ClientUpload sur objet CAS d'un autre projet -> NotFoundOrHidden (zéro exfiltration CAS!)
+    // E1/E3: ClientUpload sur objet CAS d'un autre projet -> InvalidArgument / CLIENT_UPLOAD_MISMATCH
+    // (identique au cas absent : zéro exfiltration CAS ni oracle d'existence inter-projets!)
     let cas_foreign = admin
         .send_command(&cmd_env(
             auth,
@@ -3472,7 +3473,12 @@ async fn t_3bc_search_pagination_multimode_client_upload_and_path_confinement() 
             }),
         ))
         .await;
-    assert_eq!(remote_err(cas_foreign).code, ErrorCode::NotFoundOrHidden);
+    let cas_foreign_err = remote_err(cas_foreign);
+    assert_eq!(cas_foreign_err.code, ErrorCode::InvalidArgument);
+    assert_eq!(
+        cas_foreign_err.reason_code,
+        Some(ReasonCode::ClientUploadMismatch)
+    );
 
     admin
         .send_command(&cmd_env(

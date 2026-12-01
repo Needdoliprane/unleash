@@ -33,7 +33,7 @@ use unleash_store::{
 
 use super::common::{
     MAX_TEXT_REF_BYTES, ReplayCheckSpec, automation_mode_to_store, check_authority,
-    check_object_live_for_project_conn, check_query_resource_scope, check_replay_by_wire,
+    check_client_upload_live_for_project_conn, check_query_resource_scope, check_replay_by_wire,
     check_write_preconditions_tx, ensure_command_scope, ensure_project_exists_conn,
     ensure_project_fk_visible, hidden_resource_ipc, hidden_resource_store, invalid_cmd_err,
     persist_wire_record_blocking, reason_cmd_err, session_allows_project, validate_bounded_text,
@@ -42,8 +42,9 @@ use super::common::{
 use crate::auth::AuthenticatedSession;
 use crate::error::store_error_to_ipc_error;
 use crate::ipc::{
-    DaemonRuntimeState, decode_command_payload, decode_query_payload, internal_ipc_error,
-    invalid_projection, publish_command_events, query_projection_response,
+    ConnectionUploadSlot, DaemonRuntimeState, decode_command_payload, decode_query_payload,
+    internal_ipc_error, invalid_projection, publish_command_events, query_projection_response,
+    take_pending_connection_upload,
 };
 
 const MAX_PARENT_LINEAGE_DEPTH: u64 = 10_000;
@@ -233,6 +234,7 @@ pub(super) async fn cmd_import_automation_data(
         ..CsvParseProfile::default()
     };
     let (parsed_schema, schema_hash) = parse_schema_ref_spec(payload.schema_ref.as_deref(), cid)?;
+    let connection_upload = take_pending_connection_upload(&session.actor_id, cid);
 
     let store = Arc::clone(&state.store);
     let params_in = ImportParams {
@@ -246,6 +248,7 @@ pub(super) async fn cmd_import_automation_data(
         project_id,
         data_revision_id,
         source: payload.source,
+        connection_upload,
         sb_opt: payload.source_binding_id,
         parent_opt: payload.parent_data_revision_ref,
         corr_ref: payload.correction_provenance_ref,
@@ -408,6 +411,7 @@ struct ImportParams {
     project_id: ProjectId,
     data_revision_id: String,
     source: AutomationDataSource,
+    connection_upload: Option<ConnectionUploadSlot>,
     sb_opt: Option<String>,
     parent_opt: Option<String>,
     corr_ref: Option<String>,
@@ -417,9 +421,16 @@ struct ImportParams {
     parse_profile: CsvParseProfile,
 }
 
+struct ImportedSourceBytes {
+    bytes: Vec<u8>,
+    binding_kind: &'static str,
+    target_ref: String,
+    from_existing_live_cas: bool,
+}
+
 fn import_automation_data_blocking(
     store: &UnleashStore,
-    params_in: ImportParams,
+    mut params_in: ImportParams,
 ) -> Result<AutomationDataRevisionCommit, IpcError> {
     let cid = params_in.cid;
     // Vérifier d'abord le mode du daemon, le gel de portée, l'existence du projet,
@@ -429,10 +440,17 @@ fn import_automation_data_blocking(
         .get_project(params_in.project_id)
         .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
-    let (bytes, binding_kind, target_ref) =
-        read_import_source_bytes(store, &project, &params_in.source, cid)?;
+    let connection_upload = params_in.connection_upload.take();
+    let imported = read_import_source_bytes(
+        store,
+        &project,
+        &params_in.actor_id,
+        &params_in.source,
+        connection_upload,
+        cid,
+    )?;
     let csv_rev = import_csv_revision(
-        &bytes,
+        &imported.bytes,
         &params_in.parse_profile,
         params_in.parsed_schema.as_ref(),
         revision,
@@ -450,15 +468,19 @@ fn import_automation_data_blocking(
         (sb, None)
     } else {
         let id_digest = Sha256Digest::from_bytes(
-            format!("{}:{binding_kind}:{target_ref}", project.project_id).as_bytes(),
+            format!(
+                "{}:{}:{}",
+                project.project_id, imported.binding_kind, imported.target_ref
+            )
+            .as_bytes(),
         );
         let sb_id = format!("sb-{}", id_digest.hex());
         let inserted = insert_default_source_binding_if_absent(
             store,
             &sb_id,
             params_in.project_id,
-            binding_kind,
-            &target_ref,
+            imported.binding_kind,
+            &imported.target_ref,
             cid,
         )?;
         let created = if inserted { Some(sb_id.clone()) } else { None };
@@ -466,16 +488,15 @@ fn import_automation_data_blocking(
     };
 
     let parser_profile_hash = Sha256Digest::from_bytes(params_in.parser_profile_name.as_bytes());
-    let content = match params_in.source {
-        AutomationDataSource::ClientUpload { .. } | AutomationDataSource::ResourceRef { .. } => {
-            AutomationDataContent::ExistingLiveObject {
-                content_hash: csv_rev.source_digest,
-            }
+    let content = if imported.from_existing_live_cas {
+        AutomationDataContent::ExistingLiveObject {
+            content_hash: csv_rev.source_digest,
         }
-        _ => AutomationDataContent::RawBytes {
-            bytes,
+    } else {
+        AutomationDataContent::RawBytes {
+            bytes: imported.bytes,
             media_type: "text/csv".to_owned(),
-        },
+        }
     };
     let row_count = u64::try_from(csv_rev.rows.len()).unwrap_or(0);
     let actor_for_wire = params_in.actor_id.clone();
@@ -676,51 +697,35 @@ fn cleanup_orphan_source_binding(store: &UnleashStore, sb_id: String) {
 fn read_import_source_bytes(
     store: &UnleashStore,
     project: &ProjectRecord,
+    actor_id: &unleash_domain::ActorId,
     source: &AutomationDataSource,
+    connection_upload: Option<ConnectionUploadSlot>,
     cmd_id: CommandId,
-) -> Result<(Vec<u8>, &'static str, String), IpcError> {
+) -> Result<ImportedSourceBytes, IpcError> {
     match source {
         AutomationDataSource::ProjectFile { path } => {
             let rel = ValidatedResourcePath::new(path)
                 .map_err(|_| invalid_cmd_err(cmd_id, "Chemin relatif ProjectFile invalide"))?;
             let bytes = read_project_relative_file(project, rel.as_str(), cmd_id)?;
-            Ok((bytes, "project_file", rel.as_str().to_owned()))
+            Ok(ImportedSourceBytes {
+                bytes,
+                binding_kind: "project_file",
+                target_ref: rel.as_str().to_owned(),
+                from_existing_live_cas: false,
+            })
         }
         AutomationDataSource::ClientUpload {
             byte_length,
             sha256,
-        } => {
-            if *byte_length > MAX_CSV_BYTES as u64 {
-                return Err(invalid_cmd_err(
-                    cmd_id,
-                    "Taille de téléversement dépasse 10 MiB",
-                ));
-            }
-            let digest = *sha256;
-            let pid = project.project_id;
-            let (owned_by_project, is_live, actual_len) = store
-                .read_snapshot(move |conn, _| check_object_live_for_project_conn(conn, digest, pid))
-                .map_err(|e| store_error_to_ipc_error(&e, Some(cmd_id)))?;
-            if !owned_by_project {
-                // Jamais d'oracle d'existence CAS inter-projets (`E1`).
-                return Err(hidden_resource_ipc(Some(cmd_id)));
-            }
-            if !is_live || actual_len != *byte_length {
-                return Err(reason_cmd_err(
-                    cmd_id,
-                    ReasonCode::ClientUploadMismatch,
-                    "Longueur ou état de l'objet CAS téléversé divergent",
-                ));
-            }
-            let bytes = store.read_verified_object_bytes(digest).map_err(|_| {
-                reason_cmd_err(
-                    cmd_id,
-                    ReasonCode::ClientUploadMismatch,
-                    "Lecture vérifiée de l'objet téléversé échouée",
-                )
-            })?;
-            Ok((bytes, "client_upload", digest.as_prefixed_str()))
-        }
+        } => read_client_upload_source_bytes(
+            store,
+            project.project_id,
+            actor_id,
+            *byte_length,
+            *sha256,
+            connection_upload,
+            cmd_id,
+        ),
         AutomationDataSource::ResourceRef {
             resource_ref,
             snapshot_id,
@@ -741,10 +746,93 @@ fn read_import_source_bytes(
                     "Snapshot documentaire dépasse 10 MiB",
                 ));
             }
-            Ok((bytes, "connector_resource", resource_ref.clone()))
+            Ok(ImportedSourceBytes {
+                bytes,
+                binding_kind: "connector_resource",
+                target_ref: resource_ref.clone(),
+                from_existing_live_cas: true,
+            })
         }
         _ => Err(invalid_cmd_err(cmd_id, "Source d'import non supportée")),
     }
+}
+
+fn read_client_upload_source_bytes(
+    store: &UnleashStore,
+    project_id: ProjectId,
+    actor_id: &unleash_domain::ActorId,
+    byte_length: u64,
+    sha256: Sha256Digest,
+    connection_upload: Option<ConnectionUploadSlot>,
+    cmd_id: CommandId,
+) -> Result<ImportedSourceBytes, IpcError> {
+    if byte_length > MAX_CSV_BYTES as u64 {
+        return Err(invalid_cmd_err(
+            cmd_id,
+            "Taille de téléversement dépasse 10 MiB",
+        ));
+    }
+    if let Some(slot) = connection_upload {
+        return match slot {
+            ConnectionUploadSlot::Incomplete { .. } => Err(reason_cmd_err(
+                cmd_id,
+                ReasonCode::ClientUploadMismatch,
+                "Téléversement client segmenté incomplet pour cette commande",
+            )),
+            ConnectionUploadSlot::Complete {
+                actor_id: slot_actor,
+                command_id: slot_cmd,
+                bytes,
+                sha256: actual_sha,
+                _reservation: _,
+            } => {
+                let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                if slot_actor != *actor_id
+                    || slot_cmd != cmd_id
+                    || actual_len != byte_length
+                    || actual_sha != sha256
+                {
+                    return Err(reason_cmd_err(
+                        cmd_id,
+                        ReasonCode::ClientUploadMismatch,
+                        "Longueur ou empreinte SHA-256 du téléversement client divergente",
+                    ));
+                }
+                Ok(ImportedSourceBytes {
+                    bytes,
+                    binding_kind: "client_upload",
+                    target_ref: sha256.as_prefixed_str(),
+                    from_existing_live_cas: false,
+                })
+            }
+        };
+    }
+    let (owned_by_project, is_live, actual_len) = store
+        .read_snapshot(move |conn, _| {
+            check_client_upload_live_for_project_conn(conn, sha256, project_id)
+        })
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cmd_id)))?;
+    if !owned_by_project || !is_live || actual_len != byte_length {
+        // Jamais d'oracle d'existence CAS inter-projets ni de repli hors `client_upload` (`E3`, `INV-029`).
+        return Err(reason_cmd_err(
+            cmd_id,
+            ReasonCode::ClientUploadMismatch,
+            "Téléversement client manquant ou incompatible avec ce projet",
+        ));
+    }
+    let bytes = store.read_verified_object_bytes(sha256).map_err(|_| {
+        reason_cmd_err(
+            cmd_id,
+            ReasonCode::ClientUploadMismatch,
+            "Lecture vérifiée de l'objet téléversé échouée",
+        )
+    })?;
+    Ok(ImportedSourceBytes {
+        bytes,
+        binding_kind: "client_upload",
+        target_ref: sha256.as_prefixed_str(),
+        from_existing_live_cas: true,
+    })
 }
 
 /// Lit de façon confinée et sans TOCTOU un fichier relatif au projet.

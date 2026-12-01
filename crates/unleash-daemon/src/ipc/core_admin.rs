@@ -2640,27 +2640,6 @@ fn validate_activity_scope_conn(
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<Result<(), IpcError>, StoreError> {
-    if let Some(mid) = input.mission_id {
-        let mission_proj: Option<String> = conn
-            .query_row(
-                "SELECT project_id FROM missions WHERE mission_id = ?1",
-                [mid.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(p_s) = mission_proj {
-            let pid = parse_opt_project_id(Some(&p_s))?;
-            if let Err(ipc) = enforce_query_entity_project(
-                proj_filter,
-                allowed,
-                pid,
-                "Mission introuvable dans ce projet",
-            ) {
-                return Ok(Err(ipc));
-            }
-        }
-    }
-
     if let Some(rid) = input.run_id {
         let run_meta: Option<(String, String)> = conn
             .query_row(
@@ -2674,15 +2653,8 @@ fn validate_activity_scope_conn(
             .optional()?;
         if let Some((p_s, run_mission_s)) = run_meta {
             let pid = parse_opt_project_id(Some(&p_s))?;
-            if let Err(ipc) = enforce_query_entity_project(
-                proj_filter,
-                allowed,
-                pid,
-                "Run introuvable dans ce projet",
-            ) {
-                return Ok(Err(ipc));
-            }
-            if let Some(expected_mid) = input.mission_id
+            if project_row_visible(pid, proj_filter, allowed)
+                && let Some(expected_mid) = input.mission_id
                 && expected_mid.to_string() != run_mission_s
             {
                 return Ok(Err(not_found_projection(
@@ -3114,7 +3086,7 @@ fn read_operation_from_deletion_conn(
         proj_filter,
         allowed,
         project_id,
-        "Opération introuvable dans ce projet",
+        "Opération introuvable ou masquée",
     ) {
         return Ok(Err(ipc));
     }
@@ -3178,7 +3150,7 @@ fn read_operation_projection_conn(
             proj_filter,
             allowed,
             project_id,
-            "Opération introuvable dans ce projet",
+            "Opération introuvable ou masquée",
         ) {
             return Ok(Err(ipc));
         }
@@ -3335,7 +3307,7 @@ fn read_single_process_projection_conn(
         proj_filter,
         allowed,
         project_id,
-        "Processus introuvable dans ce projet",
+        "Processus introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -3419,45 +3391,6 @@ fn read_processes_page_conn(
     offset: usize,
     limit: usize,
 ) -> Result<Result<ListProcessesResponse, IpcError>, StoreError> {
-    if let Some(mid) = input.mission_id {
-        let mission_proj: Option<String> = conn
-            .query_row(
-                "SELECT project_id FROM missions WHERE mission_id = ?1",
-                [mid.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(p_s) = mission_proj
-            && let Err(ipc) = enforce_query_entity_project(
-                proj_filter,
-                allowed,
-                parse_opt_project_id(Some(&p_s))?,
-                "Mission introuvable dans ce projet",
-            )
-        {
-            return Ok(Err(ipc));
-        }
-    }
-    if let Some(ref wt_id) = input.worktree_id {
-        let wt_proj: Option<String> = conn
-            .query_row(
-                "SELECT project_id FROM worktrees WHERE worktree_id = ?1",
-                [wt_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(p_s) = wt_proj
-            && let Err(ipc) = enforce_query_entity_project(
-                proj_filter,
-                allowed,
-                parse_opt_project_id(Some(&p_s))?,
-                "Worktree introuvable dans ce projet",
-            )
-        {
-            return Ok(Err(ipc));
-        }
-    }
-
     let mission_str = input.mission_id.map(|id| id.to_string());
     let mut stmt = conn.prepare(
         "SELECT p.process_id, p.action_id, p.process_run_uuid, t.terminal_id,
@@ -3538,25 +3471,6 @@ fn read_discover_terminals_conn(
     offset: usize,
     limit: usize,
 ) -> Result<Result<DiscoverTerminalsResponse, IpcError>, StoreError> {
-    if let Some(mid) = input.mission_id {
-        let mission_proj: Option<String> = conn
-            .query_row(
-                "SELECT project_id FROM missions WHERE mission_id = ?1",
-                [mid.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(p_s) = mission_proj
-            && let Err(ipc) = enforce_query_entity_project(
-                proj_filter,
-                allowed,
-                parse_opt_project_id(Some(&p_s))?,
-                "Mission introuvable dans ce projet",
-            )
-        {
-            return Ok(Err(ipc));
-        }
-    }
     let include_exited_flag = i64::from(input.include_exited == Some(true));
     let mission_str = input.mission_id.map(|id| id.to_string());
     let mut stmt = conn.prepare(
@@ -3716,7 +3630,7 @@ fn read_worktree_meta_conn(
         proj_filter,
         allowed,
         Some(project_id),
-        "Worktree introuvable dans ce projet",
+        "Worktree introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -3885,7 +3799,7 @@ fn read_workspace_projection_conn(
         proj_filter,
         allowed,
         Some(projection.project_id),
-        "Espace de travail introuvable dans ce projet",
+        "Espace de travail introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -4141,17 +4055,9 @@ fn resolve_workspace_diff_context_conn(
         git_root = Some(PathBuf::from(wt.canonical_path));
     } else if let Some(ref repo_id) = input.repo_id {
         git_root = match resolve_repo_root_scoped_conn(conn, repo_id, proj_filter, allowed)? {
-            Ok(p) => p,
+            Ok(p) => Some(p),
             Err(ipc) => return Ok(Err(ipc)),
         };
-        if git_root.is_none()
-            && input.base_snapshot_id.is_none()
-            && input.target_snapshot_id.is_none()
-        {
-            return Ok(Err(not_found_projection(
-                "Dépôt introuvable ou hors périmètre",
-            )));
-        }
     }
 
     let base_snap = match input.base_snapshot_id.as_deref() {
@@ -4220,9 +4126,7 @@ fn resolve_repo_root_scoped_conn(
     repo_id: &str,
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
-) -> Result<Result<Option<PathBuf>, IpcError>, StoreError> {
-    let mut found_forbidden = false;
-
+) -> Result<Result<PathBuf, IpcError>, StoreError> {
     let mut wt_stmt = conn.prepare(
         "SELECT project_id, canonical_path
          FROM worktrees
@@ -4234,16 +4138,10 @@ fn resolve_repo_root_scoped_conn(
         let proj_s: String = r.get(0)?;
         let path_s: String = r.get(1)?;
         let pid = proj_s.parse::<ProjectId>()?;
-        if let Some(allowed_set) = allowed
-            && !allowed_set.contains(&pid)
-        {
-            found_forbidden = true;
+        if !project_row_visible(Some(pid), proj_filter, allowed) {
             continue;
         }
-        if proj_filter.is_some_and(|filter| filter != pid) {
-            continue;
-        }
-        return Ok(Ok(Some(PathBuf::from(path_s))));
+        return Ok(Ok(PathBuf::from(path_s)));
     }
     drop(wt_rows);
     drop(wt_stmt);
@@ -4269,24 +4167,13 @@ fn resolve_repo_root_scoped_conn(
         let Some(root_path) = matching_path else {
             continue;
         };
-        if let Some(allowed_set) = allowed
-            && !allowed_set.contains(&pid)
-        {
-            found_forbidden = true;
+        if !project_row_visible(Some(pid), proj_filter, allowed) {
             continue;
         }
-        if proj_filter.is_some_and(|filter| filter != pid) {
-            continue;
-        }
-        return Ok(Ok(Some(root_path)));
+        return Ok(Ok(root_path));
     }
 
-    if found_forbidden {
-        return Ok(Err(not_found_projection(
-            "Dépôt introuvable ou hors périmètre",
-        )));
-    }
-    Ok(Ok(None))
+    Ok(Err(not_found_projection("Dépôt introuvable ou masqué")))
 }
 
 async fn collect_readonly_git_diff(
@@ -4556,7 +4443,7 @@ fn read_snapshot_projection_conn(
         proj_filter,
         allowed,
         Some(project_id),
-        "Snapshot source introuvable dans ce projet",
+        "Snapshot source introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -4643,7 +4530,7 @@ fn resolve_target_manifest_id_conn(
             proj_filter,
             allowed,
             parse_opt_project_id(proj_opt.as_deref())?,
-            "Session introuvable dans ce projet",
+            "Session introuvable ou masquée",
         ) {
             return Ok(Err(ipc));
         }
@@ -4683,7 +4570,7 @@ fn resolve_target_manifest_id_conn(
             proj_filter,
             allowed,
             parse_opt_project_id(proj_opt.as_deref())?,
-            "Invocation introuvable dans ce projet",
+            "Invocation introuvable ou masquée",
         ) {
             return Ok(Err(ipc));
         }
@@ -4743,7 +4630,7 @@ fn build_manifest_projection_from_row(
         proj_filter,
         allowed,
         project_id,
-        "Manifeste introuvable dans ce projet",
+        "Manifeste de contexte introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -5026,7 +4913,7 @@ fn read_compare_contexts_conn(
         proj_filter,
         allowed,
         left.project_id,
-        "Manifeste de gauche introuvable dans ce projet",
+        "Manifeste de gauche introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -5040,7 +4927,7 @@ fn read_compare_contexts_conn(
         proj_filter,
         allowed,
         right.project_id,
-        "Manifeste de droite introuvable dans ce projet",
+        "Manifeste de droite introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -5832,13 +5719,13 @@ fn validate_compaction_session_conn(
         )
         .optional()?;
     let Some((proj_opt, sess_state, rev_i64)) = row else {
-        return Err(StoreError::NotFound(format!(
-            "session introuvable : {session_id}"
+        return Err(StoreError::NotFound(String::from(
+            "session introuvable ou masquée",
         )));
     };
     if parse_opt_project_id(proj_opt.as_deref())? != Some(cmd_project) {
-        return Err(StoreError::NotFound(format!(
-            "session introuvable ou masquée : {session_id}"
+        return Err(StoreError::NotFound(String::from(
+            "session introuvable ou masquée",
         )));
     }
     let scope_frozen: bool = conn.query_row(
