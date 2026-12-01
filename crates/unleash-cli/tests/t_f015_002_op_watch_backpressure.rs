@@ -92,10 +92,11 @@ fn check_backpressure(
 }
 
 fn observable_file_flags(stream: &UnixStream) -> io::Result<OFlags> {
-    // Sur macOS (XNU), le premier write(2) pose le bit interne FWRITTEN (0x10000) dans F_GETFL ;
-    // masquer par OFlags::all() conserve tous les drapeaux POSIX observables (NONBLOCK, APPEND,
-    // ACCMODE, etc.) sans dépendre de ce bit noyau.
-    Ok(fcntl_getfl(stream)? & OFlags::all())
+    // Sur macOS (XNU), le premier write(2) pose le bit interne FWRITTEN (0x10000) dans F_GETFL,
+    // que `OFlags::all()` retient dans rustix/bitflags. Masquer explicitement sur les drapeaux
+    // de statut POSIX observables (ACCMODE, NONBLOCK, APPEND, SYNC, DSYNC) exclut ce bit noyau.
+    let mask = OFlags::ACCMODE | OFlags::NONBLOCK | OFlags::APPEND | OFlags::SYNC | OFlags::DSYNC;
+    Ok(fcntl_getfl(stream)? & mask)
 }
 
 fn read_record(reader: &mut impl BufRead) -> io::Result<Value> {
