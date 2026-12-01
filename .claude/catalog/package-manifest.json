@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "cdb28a5d65653387e3169dab3e824f4766fcba08a317d72092c42345b4df9e7c",
+  "source_tree_digest": "1605782e0bee61cde81dbf0077a4d8ed70230e5c3961de7ecea8f06cce93dc79",
   "files": [
     {
       "path": "INDEX.md",
@@ -1848,8 +1848,8 @@
     },
     {
       "path": "features/F013-document-connectors/technical-design.md",
-      "sha256": "21f1808b7fcd0e4a6f11a9310fa37d4c5168731a092fce6abdd2fbdebfadb746",
-      "bytes": 5802,
+      "sha256": "fe45e7af2001e8445b5ce076275f54b53d71a2a21aefd1ddb916b5135c69c1a3",
+      "bytes": 5979,
       "media_type": "text/markdown"
     },
     {
@@ -2454,8 +2454,8 @@
     },
     {
       "path": "specs/connectors.md",
-      "sha256": "6a96799eb137f3dfd3f5ef486da2493c6efd403411980b8eb0438be275c842dd",
-      "bytes": 13757,
+      "sha256": "b4f291dccc42c24554464a78a39b10205bda9ce994299797c0b4981f8893258f",
+      "bytes": 13914,
       "media_type": "text/markdown"
     },
     {
