@@ -39,7 +39,7 @@ pub use backend::{BackendCommand, BackendUpdate, run_backend_io_worker};
 pub use editor::TuiEditor;
 pub use pty_view::{PtyAttachState, PtyPanel};
 pub use sanitize::{sanitize_single_line, sanitize_terminal_text};
-pub use spaces::Spaces;
+pub use spaces::{Spaces, WorkflowsSubView};
 pub use spaces::overview::{
     CommandOutcome, FollowedCommand, MissionAction, MissionEntry, OverviewPane, OverviewRead,
     OverviewState, ProjectEntry, UnreadableResponse,

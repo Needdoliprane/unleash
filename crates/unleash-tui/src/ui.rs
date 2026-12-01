@@ -137,10 +137,14 @@ fn draw_context_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 }
 
 fn draw_space_tabs(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let compact = area.width < 100;
     let titles: Vec<Line<'_>> = Space::ALL
         .iter()
         .enumerate()
-        .map(|(i, s)| Line::from(format!("{}:{}", (i + 1) % 10, s.label())))
+        .map(|(i, s)| {
+            let label = if compact { s.short_label() } else { s.label() };
+            Line::from(format!("{}:{}", (i + 1) % 10, label))
+        })
         .collect();
     let selected = Space::ALL
         .iter()
@@ -153,13 +157,9 @@ fn draw_space_tabs(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let tabs = Tabs::new(titles)
         .block(block)
         .select(selected)
-        .highlight_style(if state.capabilities.no_color {
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD)
-        });
+        .highlight_style(crate::spaces::theme::ovpt_accent_style(
+            state.capabilities.no_color,
+        ));
     frame.render_widget(tabs, area);
 }
 
@@ -169,7 +169,9 @@ fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         Line::from(connection_label(state)),
         Line::from(format!("Espace: {}", state.active_space.label())),
     ];
-    if state.fixture {
+    if state.mode == InputMode::Help {
+        lines.extend(help_text().lines().map(|l| Line::from(l.to_owned())));
+    } else if state.fixture {
         lines.extend(shell::linear_lines(state));
     } else {
         lines.extend(spaces::linear_lines(state, area));
@@ -189,6 +191,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         InputMode::Palette => "PALETTE",
         InputMode::Editing => "EDITION",
         InputMode::PtyAttached => "PTY-ATTACHE",
+        InputMode::SecretEntry => "SECRET-MASQUE",
         InputMode::Help => "AIDE",
     };
     let line1 = format!(
@@ -204,8 +207,8 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 }
 
 fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let width = area.width.min(68);
-    let height = area.height.min(16);
+    let width = area.width.min(76);
+    let height = area.height.min(18);
     let popup = Rect::new(
         area.x + (area.width.saturating_sub(width)) / 2,
         area.y + (area.height.saturating_sub(height)) / 2,
@@ -219,17 +222,28 @@ fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 fn draw_palette(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let filtered = state.filtered_palette_commands();
     let mut items = vec![ListItem::new(format!(
-        "Recherche : {}_",
+        "Recherche ({}/{}): {}_",
+        filtered.len(),
+        state.palette_commands.len(),
         sanitize_single_line(&state.palette_query)
     ))];
-    for (idx, cmd) in filtered.iter().enumerate() {
+    let max_rows = usize::from(area.height.saturating_sub(4)).max(1);
+    let start = state
+        .palette_selected
+        .saturating_add(1)
+        .saturating_sub(max_rows)
+        .min(filtered.len().saturating_sub(max_rows));
+    for (idx, cmd) in filtered.iter().enumerate().skip(start).take(max_rows) {
         let marker = if idx == state.palette_selected {
             ">"
         } else {
             " "
         };
+        let par_suffix = cmd
+            .par_group
+            .map_or_else(String::new, |par| format!(" [{par}]"));
         items.push(ListItem::new(format!(
-            "{marker} [{}] {} ({})",
+            "{marker} [{}] {} ({}){par_suffix}",
             cmd.shortcut,
             cmd.label,
             cmd.operation.as_str()
@@ -246,8 +260,18 @@ fn draw_palette(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     frame.render_widget(List::new(items).block(block), area);
 }
 
+const fn help_text() -> &'static str {
+    "1..0 : changer d'espace (10 espaces OVPT)\n\
+     h / l / Fleches : changer de panneau dans l'espace\n\
+     j / k / Haut / Bas : defiler / selectionner\n\
+     n / p / r : page / action contextuelle / actualiser daemon\n\
+     / : filtrer · Ctrl+P : palette de commandes (58 groupes PAR-*)\n\
+     e : editeur multiligne · v : Automations Q-20 / Onboarding\n\
+     i : ouvrir/fermer inspecteur · q : quitter sans arreter le daemon"
+}
+
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let width = area.width.min(70);
+    let width = area.width.min(72);
     let height = area.height.min(14);
     let popup = Rect::new(
         area.x + (area.width.saturating_sub(width)) / 2,
@@ -260,16 +284,8 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .borders(Borders::ALL)
         .border_set(border_set(state.capabilities.ascii_only))
         .title(" Aide clavier OVPT Unleash (Esc pour fermer) ");
-    let help = Paragraph::new(
-        "1..0 : changer d'espace (10 espaces)\n\
-         Tab / Shift+Tab : panneau suivant / precedent\n\
-         j / k / Haut / Bas : defiler / selectionner\n\
-         n / p : page suivante / precedente de l'activite\n\
-         / : filtrer agents et timeline · Ctrl+P : palette de commandes\n\
-         e : editeur multiligne\n\
-         i : ouvrir/fermer inspecteur · q : quitter sans arreter le daemon",
-    )
-    .block(block)
-    .wrap(Wrap { trim: false });
+    let help = Paragraph::new(help_text())
+        .block(block)
+        .wrap(Wrap { trim: false });
     frame.render_widget(help, popup);
 }

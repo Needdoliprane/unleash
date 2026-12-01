@@ -10,10 +10,10 @@ use futures_core::Stream;
 use ratatui::backend::Backend;
 use tokio::sync::mpsc;
 use unleash_client::ClientConfig;
-use unleash_protocol::OperationName;
+use unleash_protocol::{OperationKind, OperationName};
 
 pub use crate::backend::{BackendCommand, BackendUpdate, run_backend_io_worker};
-use crate::spaces::{self, KeyFlow};
+use crate::spaces::{self, KeyFlow, WorkflowsSubView, overview_panel::OverviewSubView};
 use crate::state::{
     ConnectionBanner, EVENT_PAGE_LIMIT, FocusPane, InputMode, MAX_NOTIFICATION_QUEUE, Space,
     TuiState,
@@ -43,6 +43,11 @@ pub fn handle_terminal_event(
                 state.load_event_page(0);
             } else if state.mode == InputMode::PtyAttached {
                 let _ = state.pty.queue_input(pasted.as_bytes());
+            } else if state.mode == InputMode::SecretEntry {
+                // Jamais conserver d'octets secrets dans l'état TUI : seul le masque est compté.
+                for _ in pasted.chars() {
+                    state.spaces.settings.push_masked_secret_char();
+                }
             }
         }
         Event::Resize(cols, rows) => {
@@ -54,6 +59,7 @@ pub fn handle_terminal_event(
     }
     if previous_space != Space::Workflows
         && state.active_space == Space::Workflows
+        && state.spaces.workflows_view == WorkflowsSubView::Runs
         && !state.fixture
     {
         state.workflows.enter(backend_tx);
@@ -103,6 +109,7 @@ fn handle_key_event(
             }
             _ => {}
         },
+        InputMode::SecretEntry => handle_secret_entry_key(state, key, backend_tx),
         InputMode::Palette => handle_palette_key(state, key, backend_tx),
         InputMode::Help => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
@@ -113,9 +120,36 @@ fn handle_key_event(
     }
 }
 
+fn handle_secret_entry_key(
+    state: &mut TuiState,
+    key: KeyEvent,
+    backend_tx: Option<&mpsc::Sender<BackendCommand>>,
+) {
+    match key.code {
+        KeyCode::Esc => {
+            state.spaces.settings.cancel_secret_import();
+            state.mode = InputMode::Navigation;
+            state.status_line = String::from("Import secret masqué annulé");
+        }
+        KeyCode::Enter => {
+            spaces::settings::SettingsState::submit_secret_import(state, backend_tx);
+            state.mode = InputMode::Navigation;
+        }
+        KeyCode::Backspace => state.spaces.settings.pop_masked_secret_char(),
+        KeyCode::Char(_) => state.spaces.settings.push_masked_secret_char(),
+        _ => {}
+    }
+}
+
 fn handle_editing_key(state: &mut TuiState, key: KeyEvent) {
     match key.code {
         KeyCode::Esc => {
+            let text = state.editor.text();
+            if state.active_space == Space::Skills {
+                state.spaces.studio.sync_draft_from_editor(text);
+            } else if state.active_space == Space::Conversations {
+                state.spaces.conversations.draft_message = text;
+            }
             state.mode = InputMode::Navigation;
             state.status_line = String::from("Retour en navigation (brouillon conservé)");
         }
@@ -160,15 +194,43 @@ fn handle_palette_key(
             let chosen = state
                 .filtered_palette_commands()
                 .get(state.palette_selected)
-                .map(|c| (c.space, c.operation, c.label));
-            if let Some((space, op, label)) = chosen {
+                .map(|c| (c.space, c.operation, c.label, c.par_group));
+            if let Some((space, op, label, par_group)) = chosen {
                 state.active_space = space;
                 state.mode = InputMode::Navigation;
+                if par_group.is_some_and(|g| g.starts_with("PAR-AUTOMATION-")) {
+                    state.spaces.workflows_view = WorkflowsSubView::Automations;
+                } else if space == Space::Workflows {
+                    state.spaces.workflows_view = WorkflowsSubView::Runs;
+                }
+                if par_group == Some("PAR-ONBOARDING-01") {
+                    state.spaces.overview_meta.sub_view = OverviewSubView::DashboardAndOnboarding;
+                }
+                if op == OperationName::BeginSecretImport {
+                    state
+                        .spaces
+                        .settings
+                        .open_secret_import("provider", "api_key", "default");
+                    state.mode = InputMode::SecretEntry;
+                    state.status_line = String::from(
+                        "Import secret masqué prêt (Entrée: BeginSecretImport · Esc: annuler)",
+                    );
+                    return;
+                }
                 state.status_line = format!("Palette : {label} ({})", op.as_str());
                 if let Some(tx) = backend_tx
+                    && op.kind() == OperationKind::Query
                     && (space != Space::Workflows || op != OperationName::ListProjects)
                 {
-                    let _ = tx.try_send(BackendCommand::ExecuteQuery { operation: op });
+                    if op == OperationName::GetOverview {
+                        let _ = tx.try_send(BackendCommand::ExecuteQuery { operation: op });
+                    } else {
+                        let _ = tx.try_send(BackendCommand::Query {
+                            operation: op,
+                            project_id: state.spaces.overview.selected_project,
+                            payload: serde_json::Map::new(),
+                        });
+                    }
                 }
             }
         }
@@ -336,6 +398,7 @@ pub fn apply_backend_update_with_transport(
         BackendUpdate::Connected { cursor } => {
             state.connection = ConnectionBanner::Connected { cursor };
             state.push_notification("Connexion IPC v2 établie avec le daemon");
+            spaces::apply_update(state, BackendUpdate::Connected { cursor }, backend_tx);
             if !state.fixture
                 && spaces::emit(
                     backend_tx,
@@ -358,6 +421,13 @@ pub fn apply_backend_update_with_transport(
         BackendUpdate::Disconnected { reason } => {
             state.authority_generation = None;
             state.workflows.disconnect(&reason);
+            spaces::apply_update(
+                state,
+                BackendUpdate::Disconnected {
+                    reason: reason.clone(),
+                },
+                backend_tx,
+            );
             state.connection = ConnectionBanner::Disconnected { reason };
             state.push_notification("Transport daemon interrompu (brouillons préservés)");
             None

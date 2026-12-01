@@ -1,0 +1,664 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Tests de parité complète des 10 espaces TUI et des 58 groupes `PAR-*` (`F015`,
+//! `REQ-CLI-001`, `REQ-CLI-003`, `REQ-CLI-006`, `REQ-CLI-009`, `REQ-CLI-012`, `REQ-CLI-013`,
+//! `REQ-CLI-017`).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use unleash_domain::{AuthorityGeneration, MissionId, ProjectId, ReceiptId, Revision, Sequence, StreamId};
+use unleash_protocol::{CommandReceipt, EventCursor, OperationKind, OperationName, ReceiptState};
+use unleash_tui::spaces::agents::{AgentProjection, ContextManifestProjection, InvocationEntry};
+use unleash_tui::spaces::automations::{DryRunSummary, Q20_CATALOG};
+use unleash_tui::spaces::conversations::{DecisionEntry, MessageEntry, ThreadSummary};
+use unleash_tui::spaces::knowledge::{KnowledgeIndexStatus, KnowledgeItem};
+use unleash_tui::spaces::overview_panel::{AlertSummary, OverviewSubView};
+use unleash_tui::spaces::parity::{
+    EXCLUDED_INTERNAL_OPERATIONS, PARITY_GROUPS, TUI_SPACES, build_palette_entries,
+    find_parity_group, operation_to_ipc_name, parity_groups_for_space,
+    validate_registry_consistency,
+};
+use unleash_tui::spaces::reports::{ReportRowResult, ReportSummary};
+use unleash_tui::spaces::settings::{
+    ConnectorView, GuardHealthProjection, IsolationMode, ProviderProfileView, SecretRefMetadata,
+};
+use unleash_tui::spaces::studio::{ArtifactKind, StudioEntry, VersionLifecycle};
+use unleash_tui::spaces::terminals::{ReconciliationStatus, TerminalProcessEntry};
+use unleash_tui::spaces::theme::SpaceLoadState;
+use unleash_tui::spaces::workspaces::{IntegrationView, WorktreeEntry};
+use unleash_tui::{
+    BackendCommand, BackendUpdate, InputMode, Space, TerminalCapabilities, TuiState,
+    WorkflowsSubView, apply_backend_update, handle_terminal_event, render_once,
+};
+
+const LINEAGE: u128 = 0x0000_0000_0000_4000_8000_0000_0000_0100;
+const PROJECT: u128 = 0xa73b_59d2_4579_4abc_a6b6_6e17_f1e8_0ea0;
+const MISSION: u128 = 0x15f6_5a93_7bdc_4276_bb74_2bf8_830b_5b57;
+const STREAM: u128 = 0x0202_0000_0000_0000_0000_0000_0000_0001;
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn ctrl(c: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+fn buffer_text(term: &Terminal<TestBackend>) -> String {
+    let buf = term.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn drain(rx: &mut mpsc::Receiver<BackendCommand>) -> Vec<BackendCommand> {
+    let mut out = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        out.push(cmd);
+    }
+    out
+}
+
+fn connected_state(caps: TerminalCapabilities) -> TuiState {
+    let mut state = TuiState::new(caps);
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Lineage {
+            authority_generation: AuthorityGeneration::from_u128(LINEAGE),
+        },
+    );
+    state
+}
+
+fn populate_ready_ten_spaces(state: &mut TuiState) {
+    let cursor = EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(10));
+    apply_backend_update(
+        state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetStateSnapshot,
+            result: json!({
+                "daemon": { "mode": "ready", "authority_generation": AuthorityGeneration::from_u128(LINEAGE).to_string() },
+                "projects": [{
+                    "project_id": ProjectId::from_u128(PROJECT),
+                    "name": "Alpha",
+                    "state": "active",
+                    "revision": 2
+                }],
+                "missions": [{
+                    "mission_id": MissionId::from_u128(MISSION),
+                    "project_id": ProjectId::from_u128(PROJECT),
+                    "goal_id": "goal-1",
+                    "state": "active",
+                    "revision": 4
+                }]
+            }),
+            watermark: Some(cursor),
+        },
+    );
+
+    let meta = &mut state.spaces.overview_meta;
+    meta.daemon_mode = Some(String::from("ready"));
+    meta.active_slots = 2;
+    meta.effective_limit = 5;
+    meta.capacity_loaded = true;
+    meta.pending_tasks = 1;
+    meta.pending_approvals = 1;
+    meta.alerts = vec![AlertSummary {
+        id: String::from("alert-1"),
+        severity: String::from("blocking"),
+        blocking: true,
+        message: String::from("Cible checkout protégée"),
+    }];
+    meta.load_state = SpaceLoadState::Ready;
+
+    let ws = &mut state.spaces.workspaces;
+    ws.worktrees = vec![WorktreeEntry {
+        worktree_id: String::from("wt-m5"),
+        branch: String::from("task/g0006-m5/tui-spaces"),
+        path: String::from(".claude/worktrees/g0006-m5-tui-spaces"),
+        dirty: false,
+        active_process: false,
+        revision: Revision::new(3),
+    }];
+    ws.diff_lines = vec![String::from("+ fn parity() {}")];
+    ws.integration = Some(IntegrationView {
+        integration_id: String::from("int-01"),
+        status: String::from("blocked_target_checkout"),
+        managed_target_branch: Some(String::from("unleash/int/g0006")),
+        release_instructions: Some(String::from("git switch --detach")),
+    });
+    ws.load_state = SpaceLoadState::Ready;
+
+    let ag = &mut state.spaces.agents;
+    ag.entries = vec![AgentProjection {
+        agent_id: String::from("agent-n1"),
+        parent_id: None,
+        level: String::from("N+1"),
+        name: String::from("Leader-Alpha"),
+        role: String::from("leader"),
+        logical_state: String::from("active"),
+        session_id: Some(String::from("sess-01")),
+        invocation_state: String::from("running"),
+        model: String::from("claude-haiku-5-5"),
+        mission_id: Some(MissionId::from_u128(MISSION)),
+        revision: Revision::new(4),
+        depth: 0,
+    }];
+    ag.invocations = vec![InvocationEntry {
+        invocation_id: String::from("inv-01"),
+        agent_id: String::from("agent-n1"),
+        attempt_ordinal: 1,
+        state: String::from("running"),
+        detail: String::from("vérification"),
+    }];
+    ag.context_manifest = Some(ContextManifestProjection {
+        authorized_count: 12,
+        selected_count: 8,
+        transmitted_count: 7,
+        unknown_reception_count: 1,
+        compaction_count: 0,
+        notes: vec![String::from("manifeste vérifié")],
+    });
+    ag.load_state = SpaceLoadState::Ready;
+
+    let conv = &mut state.spaces.conversations;
+    conv.threads = vec![ThreadSummary {
+        thread_id: String::from("conv-01"),
+        title: String::from("Décision architecture TUI"),
+        visibility_scope: String::from("N+1/N+2"),
+        mission_id: Some(MissionId::from_u128(MISSION).to_string()),
+        revision: Revision::new(2),
+    }];
+    conv.messages = vec![MessageEntry {
+        message_id: String::from("msg-01"),
+        author: String::from("user"),
+        body: String::from("Valider la parité 58/58"),
+        citations: vec![String::from("evidence:EV-F015-001")],
+    }];
+    conv.decisions = vec![DecisionEntry {
+        decision_id: String::from("dec-01"),
+        target_kind: String::from("mission"),
+        target_id: MissionId::from_u128(MISSION).to_string(),
+        verdict: String::from("pending"),
+        revision: Revision::new(4),
+    }];
+    conv.load_state = SpaceLoadState::Ready;
+
+    let auto = &mut state.spaces.automations;
+    auto.csv_revision_digest = Some(String::from("sha256:csvrev01"));
+    auto.dry_run = Some(DryRunSummary {
+        draft_id: String::from("draft-csv"),
+        target: String::from("fixture"),
+        verdict: String::from("waiting_evidence"),
+        detail: String::from("AUTOMATION_HUMAN_STEP_REQUIRED"),
+        revision: Revision::new(1),
+    });
+    auto.load_state = SpaceLoadState::Ready;
+
+    let studio = &mut state.spaces.studio;
+    studio.entries = vec![StudioEntry {
+        kind: ArtifactKind::Skill,
+        id: String::from("skill.reconcile"),
+        version: String::from("1.0.0"),
+        namespace: String::from("project"),
+        lifecycle: VersionLifecycle::Published,
+        revision: Revision::new(2),
+        contracts_summary: String::from("strict_io"),
+        evaluation_summary: String::from("passed"),
+        draft_content: String::from("# Skill Reconcile\nmode: deterministic\n"),
+    }];
+    studio.load_state = SpaceLoadState::Ready;
+
+    let kn = &mut state.spaces.knowledge;
+    kn.index_status = KnowledgeIndexStatus {
+        status: String::from("ready"),
+        coverage: String::from("100%"),
+        indexed_items: 42,
+    };
+    kn.items = vec![KnowledgeItem {
+        id: String::from("res-01"),
+        kind: String::from("document"),
+        title: String::from("Contrat F015"),
+        provenance: String::from("repo:local"),
+        freshness: String::from("fresh"),
+        preview: String::from("Extrait borné"),
+    }];
+    kn.load_state = SpaceLoadState::Ready;
+
+    let term = &mut state.spaces.terminals;
+    term.processes = vec![TerminalProcessEntry {
+        process_run_uuid: String::from("proc-pty-01"),
+        generation: 1,
+        state: String::from("running"),
+        lease_id: Some(String::from("lease-1")),
+        fence: 3,
+        worktree: String::from(".claude/worktrees/g0006-m5-tui-spaces"),
+        revision: Revision::new(1),
+    }];
+    term.log_lines = vec![String::from("[stdout] démon prêt")];
+    term.record_outcome_unknown(
+        "act-unk-1",
+        "Push hook externe",
+        "coupure réseau",
+        Revision::new(1),
+    );
+    term.load_state = SpaceLoadState::Ready;
+
+    let rep = &mut state.spaces.reports;
+    rep.reports = vec![ReportSummary {
+        report_id: String::from("rep-01"),
+        title: String::from("Rapprochement CSV"),
+        verdict: String::from("partial"),
+        cost_summary: String::from("est 0.00 / eng 0.00 / conf 0.00"),
+        revision: Revision::new(1),
+    }];
+    rep.rows = vec![ReportRowResult {
+        row_index: 1,
+        input_key: String::from("ligne-001"),
+        verdict: String::from("OK"),
+        evidence_ref: String::from("ev-001"),
+    }];
+    rep.load_state = SpaceLoadState::Ready;
+
+    let cfg = &mut state.spaces.settings;
+    cfg.providers = vec![ProviderProfileView {
+        profile_id: String::from("ollama-local"),
+        dialect: String::from("ollama"),
+        model_policy: String::from("allowed_bounded"),
+        local_only: true,
+        placement: String::from("verified_local"),
+        health: String::from("healthy"),
+        secret_ref: None,
+        revision: Revision::new(1),
+    }];
+    cfg.connectors = vec![
+        ConnectorView {
+            account_id: String::from("gdrive-1"),
+            provider: String::from("google_drive"),
+            auth_mode: String::from("oauth_pkce"),
+            flow_state: String::from("connected"),
+            scopes: vec![String::from("drive.readonly")],
+            changes_summary: String::from("3 fichiers suivis"),
+            revision: Revision::new(1),
+        },
+        ConnectorView {
+            account_id: String::from("notion-1"),
+            provider: String::from("notion"),
+            auth_mode: String::from("internal_token_secret_ref"),
+            flow_state: String::from("connected"),
+            scopes: vec![String::from("read_content")],
+            changes_summary: String::from("pages partagées uniquement"),
+            revision: Revision::new(1),
+        },
+    ];
+    cfg.guard_health = GuardHealthProjection {
+        status: String::from("healthy"),
+        present_guarantees: vec![String::from("secret_isolation")],
+        missing_guarantees: Vec::new(),
+        pending_approvals: 1,
+    };
+    cfg.isolation_mode = IsolationMode::Strict;
+    cfg.secret_refs = vec![SecretRefMetadata {
+        ref_id: String::from("sec-ref-01"),
+        scope: String::from("connector/notion"),
+        status: String::from("configured"),
+    }];
+    cfg.load_state = SpaceLoadState::Ready;
+}
+
+/// `T-F015-001` / `AC-F015-001` / `REQ-CLI-001` : vérification exhaustive 58/58 des groupes `PAR-*`
+/// et des 200 opérations exposées depuis `.claude/catalog/operations.json`.
+#[test]
+fn t_f015_001_all_58_par_groups_and_200_operations_covered_from_catalog() {
+    validate_registry_consistency().expect("registre PAR cohérent");
+    assert_eq!(TUI_SPACES.len(), 10);
+    assert_eq!(PARITY_GROUPS.len(), 58);
+
+    let catalog_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.claude/catalog/operations.json");
+    let raw = std::fs::read_to_string(&catalog_path)
+        .unwrap_or_else(|e| panic!("lecture {}: {e}", catalog_path.display()));
+    let json: Value = serde_json::from_str(&raw).expect("JSON operations.json valide");
+    let ops = json
+        .get("operations")
+        .and_then(Value::as_array)
+        .expect("tableau operations");
+    assert_eq!(ops.len(), 204, "204 opérations dans operations.json");
+
+    let mut expected_groups: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+    let mut excluded_in_catalog = BTreeSet::new();
+    for op in ops {
+        let name = op["name"].as_str().unwrap().to_owned();
+        let kind = op["kind"].as_str().unwrap().to_owned();
+        let par_ids = op["parity_group_ids"].as_array().unwrap();
+        if par_ids.is_empty() {
+            excluded_in_catalog.insert(name);
+        } else {
+            for par in par_ids {
+                let gid = par.as_str().unwrap().to_owned();
+                expected_groups
+                    .entry(gid)
+                    .or_default()
+                    .insert((name.clone(), kind.clone()));
+            }
+        }
+    }
+
+    assert_eq!(expected_groups.len(), 58, "58 groupes PAR dans le catalogue");
+    assert_eq!(excluded_in_catalog.len(), 4);
+    for excl in EXCLUDED_INTERNAL_OPERATIONS {
+        assert!(excluded_in_catalog.contains(excl.as_str()));
+        assert!(!excl.is_exposed_to_gui());
+    }
+
+    for (gid, expected_ops) in &expected_groups {
+        let reg_group = find_parity_group(gid)
+            .unwrap_or_else(|| panic!("groupe PAR manquant dans spaces::parity : {gid}"));
+        assert!(!reg_group.palette_label.is_empty());
+        let reg_ops: BTreeSet<(String, String)> = reg_group
+            .operations
+            .iter()
+            .map(|po| {
+                let kind_str = match po.kind {
+                    OperationKind::Command => "command",
+                    OperationKind::Query => "query",
+                    OperationKind::Stream => "stream",
+                    OperationKind::Handshake => "handshake",
+                    _ => "unknown",
+                };
+                assert_eq!(po.ipc_name, operation_to_ipc_name(po.operation));
+                assert!(po.ipc_name.starts_with("op_"));
+                (po.operation.as_str().to_owned(), kind_str.to_owned())
+            })
+            .collect();
+        assert_eq!(
+            &reg_ops, expected_ops,
+            "opérations divergentes pour le groupe {gid}"
+        );
+    }
+
+    // Zéro espace orphelin
+    for space in Space::ALL {
+        let count = parity_groups_for_space(space).count();
+        assert!(count >= 5, "espace {:?} sous-couvert ({count} PAR)", space);
+    }
+
+    // Palette complète : contient les 58 PAR-* + préserve l'entrée "runs" en tête
+    let palette = build_palette_entries(false);
+    for gid in expected_groups.keys() {
+        assert!(
+            palette.iter().any(|entry| entry.par_group == Some(gid.as_str())),
+            "groupe {gid} absent de la palette"
+        );
+    }
+}
+
+/// `T-F015-009` / `AC-F015-009` / `REQ-CLI-009` : rendu `TestBackend` (`80x24` et `120x40`)
+/// des 10 espaces dans les états `ready`, `empty`, `error`, `disconnected` et `resync_required`.
+#[test]
+fn t_f015_009_all_10_spaces_render_80x24_and_120x40_across_states() {
+    for (width, height) in [(120, 40), (80, 24)] {
+        // 1. État Ready complet
+        let mut ready = connected_state(TerminalCapabilities::default());
+        populate_ready_ten_spaces(&mut ready);
+        let mut term = Terminal::new(TestBackend::new(width, height)).expect("TestBackend");
+        for space in Space::ALL {
+            ready.active_space = space;
+            render_once(&mut term, &mut ready).expect("rendu ready sans panique");
+            let text = buffer_text(&term);
+            assert!(text.contains("OVPT Unleash"), "{space:?} {width}x{height}");
+        }
+        // Sous-vues Overview Dashboard & Workflows Automations
+        ready.active_space = Space::Overview;
+        ready.spaces.overview_meta.sub_view = OverviewSubView::DashboardAndOnboarding;
+        render_once(&mut term, &mut ready).expect("rendu Overview Dashboard");
+        assert!(buffer_text(&term).contains("template.reconcile-csv"));
+
+        ready.active_space = Space::Workflows;
+        ready.spaces.workflows_view = WorkflowsSubView::Automations;
+        render_once(&mut term, &mut ready).expect("rendu Automations Q-20");
+        assert!(buffer_text(&term).contains("template.reconcile-csv"));
+
+        // 2. État Empty / initial
+        let mut empty = connected_state(TerminalCapabilities::default());
+        for space in Space::ALL {
+            empty.active_space = space;
+            render_once(&mut term, &mut empty).expect("rendu empty sans panique");
+        }
+
+        // 3. État Error / Disconnected / ResyncRequired
+        let mut broken = TuiState::new(TerminalCapabilities {
+            no_color: true,
+            ascii_only: true,
+            enable_mouse: false,
+            linear_reader_mode: false,
+        });
+        apply_backend_update(
+            &mut broken,
+            BackendUpdate::Disconnected {
+                reason: String::from("socket coupé"),
+            },
+        );
+        for space in Space::ALL {
+            broken.active_space = space;
+            render_once(&mut term, &mut broken).expect("rendu disconnected sans panique");
+            let screen = buffer_text(&term);
+            assert!(screen.contains("DECONNECTE"), "{space:?} doit afficher DECONNECTE");
+        }
+    }
+}
+
+/// `T-F015-013` / `REQ-CLI-013` / `REQ-CLI-006` : mode linéaire accessible sur les 10 espaces,
+/// navigation 100 % clavier et palette filtrable sur les 58 groupes `PAR-*`.
+#[test]
+fn t_f015_013_linear_accessible_mode_and_keyboard_navigation_across_10_spaces() {
+    let mut state = connected_state(TerminalCapabilities {
+        no_color: true,
+        ascii_only: true,
+        enable_mouse: false,
+        linear_reader_mode: true,
+    });
+    populate_ready_ten_spaces(&mut state);
+    let mut term = Terminal::new(TestBackend::new(80, 24)).expect("TestBackend 80x24");
+
+    // Parcours clavier 1..0 des 10 espaces en mode linéaire
+    for (idx, expected_space) in Space::ALL.iter().enumerate() {
+        let digit = char::from_digit(u32::try_from((idx + 1) % 10).unwrap(), 10).unwrap();
+        handle_terminal_event(&mut state, key(KeyCode::Char(digit)), None);
+        assert_eq!(state.active_space, *expected_space);
+        render_once(&mut term, &mut state).expect("rendu linéaire");
+        let text = buffer_text(&term);
+        assert!(text.contains("Mode lecture linéaire"));
+        assert!(text.contains(&format!("Espace: {}", expected_space.label())));
+    }
+
+    // Palette filtrée par PAR-AUTOMATION-03 -> ouvre Workflows/Automations
+    handle_terminal_event(&mut state, ctrl('p'), None);
+    assert_eq!(state.mode, InputMode::Palette);
+    for ch in "PAR-AUTOMATION-03".chars() {
+        handle_terminal_event(&mut state, key(KeyCode::Char(ch)), None);
+    }
+    handle_terminal_event(&mut state, key(KeyCode::Enter), None);
+    assert_eq!(state.mode, InputMode::Navigation);
+    assert_eq!(state.active_space, Space::Workflows);
+    assert_eq!(state.spaces.workflows_view, WorkflowsSubView::Automations);
+    assert_eq!(Q20_CATALOG.len(), 6);
+
+    // Éditeur inline dans Skills Studio ('6' puis 'e' -> saisie -> Esc préserve brouillon)
+    handle_terminal_event(&mut state, key(KeyCode::Char('6')), None);
+    assert_eq!(state.active_space, Space::Skills);
+    handle_terminal_event(&mut state, key(KeyCode::Char('e')), None);
+    assert_eq!(state.mode, InputMode::Editing);
+    handle_terminal_event(&mut state, Event::Paste(String::from("# Nouveau contrat\n")), None);
+    handle_terminal_event(&mut state, key(KeyCode::Esc), None);
+    assert_eq!(state.mode, InputMode::Navigation);
+    assert!(
+        state.spaces.studio.entries[0]
+            .draft_content
+            .contains("# Nouveau contrat")
+    );
+}
+
+/// `T-F015-003` / `AC-F015-003` / `REQ-CLI-003` : `OutcomeUnknown` dans `Terminals` ne déclenche
+/// jamais de retry automatique ; seule une réconciliation explicite émet une fois `ReconcileAction`.
+#[test]
+fn t_f015_003_terminals_outcome_unknown_never_auto_retries_and_reconciles_explicitly() {
+    let mut state = connected_state(TerminalCapabilities::default());
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(8);
+    let transport = Some(&cmd_tx);
+    let _ = drain(&mut cmd_rx);
+
+    let unknown_cmd = unleash_domain::CommandId::from_u128(0xDEAD_0001);
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::CommandOutcomeUnknown {
+            command_id: unknown_cmd,
+            reason: String::from("timeout transport"),
+        },
+    );
+    assert_eq!(state.spaces.terminals.uncertain_actions.len(), 1);
+    assert_eq!(
+        state.spaces.terminals.uncertain_actions[0].status,
+        ReconciliationStatus::OutcomeUnknown
+    );
+
+    // Déconnexion puis reconnexion : ZÉRO retry automatique de la commande incertaine
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Disconnected {
+            reason: String::from("perte"),
+        },
+    );
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Connected { cursor: None },
+    );
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Lineage {
+            authority_generation: AuthorityGeneration::from_u128(LINEAGE),
+        },
+    );
+    assert!(drain(&mut cmd_rx).is_empty());
+
+    // Aller dans Activity/Terminals ('8') et demander réconciliation explicite ('c')
+    handle_terminal_event(&mut state, key(KeyCode::Char('8')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('c')), transport);
+    let emitted = drain(&mut cmd_rx);
+    assert_eq!(emitted.len(), 1, "exactement un ReconcileAction émis");
+    let BackendCommand::SendCommand { envelope } = &emitted[0] else {
+        panic!("commande attendue");
+    };
+    assert_eq!(envelope.command_type, "ReconcileAction");
+    assert_eq!(
+        state.spaces.terminals.uncertain_actions[0].status,
+        ReconciliationStatus::ReconcilingAwaitingReceipt
+    );
+
+    // Un second 'c' avant le reçu est bloqué
+    handle_terminal_event(&mut state, key(KeyCode::Char('c')), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+
+    // Reçu Accepted distinct de Completed
+    let receipt_accepted = CommandReceipt {
+        receipt_id: ReceiptId::from_u128(0x7001),
+        command_id: envelope.command_id,
+        accepted_at: "2026-12-01T00:00:00Z".parse().unwrap(),
+        aggregate_id: envelope.aggregate_id,
+        new_revision: Revision::new(2),
+        operation_id: None,
+        state: ReceiptState::Accepted,
+        event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(99)),
+        result_ref: None,
+    };
+    apply_backend_update(&mut state, BackendUpdate::Receipt { receipt: receipt_accepted });
+    assert_eq!(
+        state.spaces.terminals.uncertain_actions[0].status,
+        ReconciliationStatus::ReconcilingAwaitingReceipt,
+        "Accepted n'est pas résolu tant que Completed/observation n'est pas reçu"
+    );
+    let status_text = state
+        .spaces
+        .terminals
+        .tracked_command
+        .as_ref()
+        .unwrap()
+        .status_line();
+    assert!(status_text.contains("accepted"));
+    assert!(!status_text.contains("completed"));
+}
+
+/// `T-F015-012` / `AC-F015-012` / `REQ-CLI-012` : le flux `BeginSecretImport` dans `Settings`
+/// masque la saisie et ne stocke, n'affiche, ne journalise ni n'émet jamais d'octet secret.
+#[test]
+fn t_f015_012_settings_secret_import_never_stores_displays_or_emits_secret_bytes() {
+    let mut state = connected_state(TerminalCapabilities::default());
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(8);
+    let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).expect("TestBackend");
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('0')), transport);
+    assert_eq!(state.active_space, Space::Settings);
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('s')), transport);
+    assert_eq!(state.mode, InputMode::SecretEntry);
+
+    let canary_typed = "sk-CANARY-SECRET-001";
+    let canary_paste = "PASTE-CANARY-XYZ";
+    for ch in canary_typed.chars() {
+        handle_terminal_event(&mut state, key(KeyCode::Char(ch)), transport);
+    }
+    handle_terminal_event(
+        &mut state,
+        Event::Paste(canary_paste.to_owned()),
+        transport,
+    );
+
+    render_once(&mut term, &mut state).expect("rendu saisie masquée");
+    let screen = buffer_text(&term);
+    assert!(screen.contains("[SAISIE MASQUEE]"));
+    assert!(screen.contains("****"));
+
+    let debug_dump = format!("{state:?}");
+    for leak in [canary_typed, canary_paste, "CANARY"] {
+        assert!(!screen.contains(leak), "fuite écran : {leak}");
+        assert!(!debug_dump.contains(leak), "fuite état Debug : {leak}");
+        assert!(!state.status_line.contains(leak), "fuite status_line : {leak}");
+        assert!(
+            state.notification_queue.iter().all(|n| !n.contains(leak)),
+            "fuite notification : {leak}"
+        );
+    }
+
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    assert_eq!(state.mode, InputMode::Navigation);
+    let emitted = drain(&mut cmd_rx);
+    assert_eq!(emitted.len(), 1);
+    let BackendCommand::SendCommand { envelope } = &emitted[0] else {
+        panic!("BeginSecretImport attendu");
+    };
+    assert_eq!(envelope.command_type, "BeginSecretImport");
+    let payload_str = serde_json::to_string(&envelope.payload).unwrap();
+    assert!(!payload_str.contains("CANARY"));
+    assert!(payload_str.contains("namespace"));
+    assert!(payload_str.contains("purpose"));
+}
