@@ -5,7 +5,7 @@
 //! `SearchConversations`, `GetMessage`, `GetGoal`, `ListGoals`, `GetMission`, `ListMissions`
 //! et `ListAgents`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -21,8 +21,11 @@ use unleash_protocol::{
 use uuid::Uuid;
 
 use crate::commands::{ensure_command_write_mode, read_daemon_state_tx};
-use crate::config::{DEFAULT_RECEIPT_RETENTION_DAYS, StoreConfig, WriteCriticality};
-use crate::objects::{PrepareObjectRequest, PublishObjectReferenceRequest};
+use crate::config::{StoreConfig, WriteCriticality};
+use crate::objects::{
+    PrepareObjectRequest, PreparedObjectHandle, PublishObjectReferenceRequest,
+    tx_publish_object_reference, verify_object_file_before_publish,
+};
 use crate::{SnapshotProjection, StoreError, UnleashStore};
 
 const DEFAULT_PAGE_LIMIT: u32 = 50;
@@ -218,7 +221,12 @@ pub enum ReassignmentDrainPolicy {
 
 /// Cible typée d'une commande `RequestInterruption`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "id",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum InterruptionTarget {
     /// Interruption d'une invocation donnée.
     Invocation(InvocationId),
@@ -778,7 +786,7 @@ impl UnleashStore {
                 message: "SendHumanMessage exige body_text et subject_id non vides".to_owned(),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("SendHumanMessage", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_send_human_message(tx, &config, now_ms, &req, command_digest)
@@ -797,7 +805,7 @@ impl UnleashStore {
                 message: "ReviseGoal exige un reason non vide".to_owned(),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("ReviseGoal", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_revise_goal(tx, &config, now_ms, req, command_digest)
@@ -819,7 +827,7 @@ impl UnleashStore {
                 message: "ReviseMission exige un reason non vide".to_owned(),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("ReviseMission", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_revise_mission(tx, &config, now_ms, &req, command_digest)
@@ -841,7 +849,7 @@ impl UnleashStore {
                 message: "RequestAgentReassignment exige un reason non vide".to_owned(),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("RequestAgentReassignment", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_request_agent_reassignment(tx, &config, now_ms, &req, command_digest)
@@ -863,7 +871,7 @@ impl UnleashStore {
                 message: "RequestInterruption exige un reason non vide".to_owned(),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("RequestInterruption", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_request_interruption(tx, &config, now_ms, &req, command_digest)
@@ -1021,18 +1029,20 @@ fn tx_send_human_message(
         None
     };
 
-    let has_forbidden_run = if let Some(mission_id) = req.mission_id {
-        let mission_exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM missions WHERE mission_id = ?1)",
-            [mission_id.to_string()],
-            |row| row.get(0),
-        )?;
-        if !mission_exists {
-            return Err(StoreError::NotFound(format!(
-                "mission {mission_id} introuvable"
-            )));
+    let (has_forbidden_run, mission_project_id) = if let Some(mission_id) = req.mission_id {
+        let mission = read_mission_conn(tx, mission_id)?;
+        if let Some(req_proj) = req.project_id
+            && req_proj != mission.project_id
+        {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: format!(
+                    "project_id {req_proj} diverge du projet {} de la mission {mission_id}",
+                    mission.project_id
+                ),
+            });
         }
-        tx.query_row(
+        let forbidden: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1
                   FROM automation_runs ar
@@ -1043,17 +1053,33 @@ fn tx_send_human_message(
              )",
             [mission_id.to_string()],
             |row| row.get(0),
-        )?
+        )?;
+        (forbidden, Some(mission.project_id))
     } else {
-        false
+        (false, None)
     };
 
+    if has_forbidden_run && req.scheduled_invocation_id.is_some() {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::ModelCallsForbidden,
+            message: "impossible de programmer une invocation sur une mission sous run forbidden"
+                .to_owned(),
+        });
+    }
+
+    let effective_project_id = req.project_id.or(mission_project_id);
     let visible_to_n2 = req.visible_to_n2
         || req.audience == MessageAudience::N2Visible
         || recipient_level.as_deref() == Some("N+1");
     let needs_processing = req.needs_processing && !has_forbidden_run;
+    let scheduled_invocation_id = if has_forbidden_run {
+        None
+    } else {
+        req.scheduled_invocation_id
+    };
 
-    let (conversation_id, new_revision) = upsert_conversation_tx(tx, config, now_ms, req)?;
+    let (conversation_id, new_revision, persistent_project_id) =
+        upsert_conversation_tx(tx, config, now_ms, req, effective_project_id)?;
     let message_id = config.id_generator.new_uuid();
     let attachments_json = serde_json::to_string(&req.attachments)?;
 
@@ -1070,7 +1096,7 @@ fn tx_send_human_message(
             command_type: "SendHumanMessage",
             aggregate_type: "conversation",
             aggregate_id: conversation_id,
-            project_id: req.project_id,
+            project_id: persistent_project_id,
             new_revision,
             event_type: "HumanMessageSent",
             event_payload: json!({
@@ -1104,12 +1130,22 @@ fn tx_send_human_message(
             attachments_json,
             i64::from(visible_to_n2),
             i64::from(needs_processing),
-            req.scheduled_invocation_id.map(|id| id.to_string()),
+            scheduled_invocation_id.map(|id| id.to_string()),
             committed.event_id.to_string(),
             committed.receipt.receipt_id.to_string(),
             now_ms.as_i64(),
         ],
     )?;
+
+    if visible_to_n2 {
+        enqueue_n2_mailbox_items_tx(
+            tx,
+            config,
+            persistent_project_id,
+            committed.event_id,
+            needs_processing,
+        )?;
+    }
 
     let conversation = read_conversation_conn(tx, conversation_id)?;
     let message = read_message_conn(tx, message_id)?;
@@ -1121,20 +1157,65 @@ fn tx_send_human_message(
     })
 }
 
+fn enqueue_n2_mailbox_items_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    project_id: Option<ProjectId>,
+    event_id: Uuid,
+    needs_processing: bool,
+) -> Result<(), StoreError> {
+    let proj_str = project_id.map(|id| id.to_string());
+    let mut stmt = tx.prepare(
+        "SELECT agent_id FROM agents
+          WHERE level = 'N+2'
+            AND state != 'retired'
+            AND (?1 IS NULL OR project_id = ?1 OR project_id IS NULL)
+          ORDER BY agent_id ASC",
+    )?;
+    let n2_ids: Vec<String> = stmt
+        .query_map(params![proj_str], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let wake_rule = if needs_processing {
+        "wake_eligible"
+    } else {
+        "observe_only"
+    };
+    for recipient_id in n2_ids {
+        let item_id = config.id_generator.new_uuid();
+        tx.execute(
+            "INSERT OR IGNORE INTO mailbox_items(
+                mailbox_item_id, recipient_agent_id, event_id, visibility,
+                wake_rule, coalescing_key, state, revision
+             ) VALUES(?1, ?2, ?3, 'n2_visible', ?4, NULL, 'pending', 1)",
+            params![
+                item_id.to_string(),
+                recipient_id,
+                event_id.to_string(),
+                wake_rule
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn upsert_conversation_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
     req: &SendHumanMessageRequest,
-) -> Result<(Uuid, Revision), StoreError> {
+    effective_project_id: Option<ProjectId>,
+) -> Result<(Uuid, Revision, Option<ProjectId>), StoreError> {
     let conv_id = req
         .conversation_id
         .unwrap_or_else(|| config.id_generator.new_uuid());
-    let existing: Option<(String, String, i64)> = tx
+    let existing = tx
         .query_row(
-            "SELECT state, participants_json, revision FROM conversations WHERE conversation_id = ?1",
+            "SELECT conversation_id, project_id, mission_id, subject_kind, subject_id,
+                    title, participants_json, state, revision, created_at_ms, updated_at_ms
+               FROM conversations
+              WHERE conversation_id = ?1",
             [conv_id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            map_conversation_row,
         )
         .optional()?;
 
@@ -1144,16 +1225,35 @@ fn upsert_conversation_tx(
         participants.insert(recipient.to_string());
     }
 
-    if let Some((state, participants_json, rev)) = existing {
-        if state == "archived" {
+    if let Some(conv) = existing {
+        if conv.state == "archived" {
             return Err(StoreError::ContractViolation {
                 reason: Some(ReasonCode::TerminalImmutable),
                 message: format!("la conversation {conv_id} est archivée"),
             });
         }
-        let prior: Vec<String> = serde_json::from_str(&participants_json)?;
-        participants.extend(prior);
-        let next_rev = Revision::new(u64::try_from(rev).unwrap_or(0).saturating_add(1));
+        if effective_project_id.is_some() && conv.project_id != effective_project_id {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: format!("project_id incohérent avec la conversation existante {conv_id}"),
+            });
+        }
+        if req.mission_id.is_some() && conv.mission_id != req.mission_id {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: format!("mission_id incohérent avec la conversation existante {conv_id}"),
+            });
+        }
+        if conv.subject_kind != req.subject_kind || conv.subject_id != req.subject_id {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: format!(
+                    "subject_kind/subject_id incohérent avec la conversation existante {conv_id}"
+                ),
+            });
+        }
+        participants.extend(conv.participants);
+        let next_rev = Revision::new(conv.revision.as_u64().saturating_add(1));
         let updated_json = serde_json::to_string(&participants.into_iter().collect::<Vec<_>>())?;
         tx.execute(
             "UPDATE conversations
@@ -1166,7 +1266,7 @@ fn upsert_conversation_tx(
                 conv_id.to_string(),
             ],
         )?;
-        Ok((conv_id, next_rev))
+        Ok((conv_id, next_rev, conv.project_id))
     } else {
         let initial_json = serde_json::to_string(&participants.into_iter().collect::<Vec<_>>())?;
         let title = req.title.as_deref().unwrap_or("").to_owned();
@@ -1177,7 +1277,7 @@ fn upsert_conversation_tx(
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', 1, ?8, ?8)",
             params![
                 conv_id.to_string(),
-                req.project_id.map(|id| id.to_string()),
+                effective_project_id.map(|id| id.to_string()),
                 req.mission_id.map(|id| id.to_string()),
                 req.subject_kind.as_str(),
                 req.subject_id,
@@ -1186,7 +1286,7 @@ fn upsert_conversation_tx(
                 now_ms.as_i64(),
             ],
         )?;
-        Ok((conv_id, Revision::new(1)))
+        Ok((conv_id, Revision::new(1), effective_project_id))
     }
 }
 
@@ -1235,7 +1335,24 @@ fn tx_revise_goal(
         });
     }
     let next_policy = req.completion_policy.unwrap_or(current.completion_policy);
-    let next_state = req.state.map_or(current.state, |s| s.as_str().to_owned());
+    if next_policy == CompletionPolicy::OwnerAgent && current.owner_agent_id.is_none() {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: "completion_policy=owner_agent exige un owner_agent_id sur le goal".to_owned(),
+        });
+    }
+    let next_state = req
+        .state
+        .map_or_else(|| current.state.clone(), |s| s.as_str().to_owned());
+    if current.state != "draft" && next_state == "draft" {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!(
+                "transition de goal interdite : '{}' -> 'draft'",
+                current.state
+            ),
+        });
+    }
     let next_rev = Revision::new(current.revision.as_u64().saturating_add(1));
 
     tx.execute(
@@ -1330,6 +1447,13 @@ fn tx_revise_mission(
 
     let next_policy = req.completion_policy.unwrap_or(current.completion_policy);
     if next_policy == CompletionPolicy::OwnerAgent {
+        if current.owner_agent_id.is_none() {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: "completion_policy=owner_agent exige un owner_agent_id sur la mission"
+                    .to_owned(),
+            });
+        }
         let has_forbidden: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1
@@ -1346,6 +1470,19 @@ fn tx_revise_mission(
                 message:
                     "une mission avec run forbidden ne peut exiger completion_policy=owner_agent"
                         .to_owned(),
+            });
+        }
+    }
+
+    if let Some(new_goal_id) = req.goal_id {
+        let goal = read_goal_conn(tx, new_goal_id)?;
+        if goal.project_id != current.project_id {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: format!(
+                    "goal {new_goal_id} appartient au projet {} != {}",
+                    goal.project_id, current.project_id
+                ),
             });
         }
     }
@@ -1454,27 +1591,41 @@ fn tx_request_agent_reassignment(
     }
 
     if let Some(new_parent) = req.new_organization_parent_id {
-        if new_parent == req.agent_id {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: "un agent ne peut pas être son propre parent organisationnel".to_owned(),
-            });
-        }
-        let parent = read_agent_summary_conn(tx, new_parent)?;
-        if parent.state == "retired" {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::TerminalImmutable),
-                message: format!("parent organisationnel {new_parent} retiré"),
-            });
-        }
+        verify_reassignment_parent_tx(tx, req.agent_id, &current.level, new_parent)?;
     }
+
+    let next_parent = req
+        .new_organization_parent_id
+        .or(current.organization_parent_id);
+    let next_project = req.new_project_id.or(current.project_id);
 
     let reconciling_action_ids = list_in_flight_agent_actions_conn(tx, req.agent_id)?;
     let assignment_epoch = if let Some(target_mission_id) = req.target_mission_id {
-        let _ = read_mission_conn(tx, target_mission_id)?;
+        let mission = read_mission_conn(tx, target_mission_id)?;
+        if matches!(mission.state.as_str(), "succeeded" | "failed" | "cancelled") {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: format!(
+                    "impossible d'affecter vers la mission terminale {target_mission_id} ({})",
+                    mission.state
+                ),
+            });
+        }
+        if let Some(proj) = next_project
+            && proj != mission.project_id
+        {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: format!(
+                    "mission cible {target_mission_id} hors du projet {proj} de l'agent"
+                ),
+            });
+        }
         let prev_epoch: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(assignment_epoch), 0) FROM mission_assignments WHERE agent_id = ?1",
-            [req.agent_id.to_string()],
+            "SELECT COALESCE(MAX(assignment_epoch), 0)
+               FROM mission_assignments
+              WHERE agent_id = ?1 OR mission_id = ?2",
+            params![req.agent_id.to_string(), target_mission_id.to_string()],
             |row| row.get(0),
         )?;
         let next_epoch = prev_epoch.saturating_add(1);
@@ -1517,10 +1668,6 @@ fn tx_request_agent_reassignment(
         latest_assignment_epoch_conn(tx, req.agent_id)?
     };
 
-    let next_parent = req
-        .new_organization_parent_id
-        .or(current.organization_parent_id);
-    let next_project = req.new_project_id.or(current.project_id);
     let next_rev = Revision::new(current.revision.as_u64().saturating_add(1));
 
     tx.execute(
@@ -2496,9 +2643,10 @@ pub(crate) fn commit_event_and_receipt_tx(
         ReceiptState::Rejected => "rejected",
         _ => "completed",
     };
+    let retention_days = config.default_receipt_retention_days.max(1);
     let retained_until_ms = now_ms
         .as_i64()
-        .saturating_add(i64::from(DEFAULT_RECEIPT_RETENTION_DAYS).saturating_mul(86_400_000));
+        .saturating_add(i64::from(retention_days).saturating_mul(86_400_000));
 
     tx.execute(
         "INSERT INTO command_receipts(
@@ -2527,15 +2675,105 @@ pub(crate) fn commit_event_and_receipt_tx(
     Ok(CommittedEventReceipt { receipt, event_id })
 }
 
-/// Stocke durablement des octets dans le CAS (`object_records` + disque + `object_references`).
-pub(crate) fn store_cas_bytes(
+/// Vérifie la parenté hiérarchique (`N` < `N+1` < `N+2`) et l'absence de cycle transitif.
+fn verify_reassignment_parent_tx(
+    tx: &Transaction<'_>,
+    agent_id: AgentId,
+    agent_level: &str,
+    new_parent: AgentId,
+) -> Result<(), StoreError> {
+    if new_parent == agent_id {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DependencyCycle),
+            message: "un agent ne peut pas être son propre parent organisationnel".to_owned(),
+        });
+    }
+    let parent = read_agent_summary_conn(tx, new_parent)?;
+    if parent.state == "retired" {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: format!("parent organisationnel {new_parent} retiré"),
+        });
+    }
+    let mut visited = HashSet::new();
+    let mut cursor = parent.organization_parent_id;
+    while let Some(ancestor_id) = cursor {
+        if ancestor_id == agent_id {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DependencyCycle),
+                message: format!(
+                    "cycle transitif détecté dans la hiérarchie organisationnelle pour {agent_id}"
+                ),
+            });
+        }
+        if !visited.insert(ancestor_id) {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DependencyCycle),
+                message: "cycle préexistant détecté dans la chaîne organisationnelle".to_owned(),
+            });
+        }
+        let anc = read_agent_summary_conn(tx, ancestor_id)?;
+        cursor = anc.organization_parent_id;
+    }
+    let child_rank = agent_level_rank(agent_level)?;
+    let parent_rank = agent_level_rank(&parent.level)?;
+    if parent_rank <= child_rank {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: format!(
+                "hiérarchie invalide : parent '{}' ({}) doit être strictement supérieur à l'enfant '{}'",
+                new_parent, parent.level, agent_level
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn agent_level_rank(level: &str) -> Result<u8, StoreError> {
+    match level {
+        "N" => Ok(0),
+        "N+1" => Ok(1),
+        "N+2" => Ok(2),
+        other => Err(StoreError::InvariantViolation(format!(
+            "niveau d'agent inconnu : '{other}'"
+        ))),
+    }
+}
+
+/// Calcule le digest canonique d'idempotence d'une commande en incluant `command_type`
+/// et en excluant `request_id` (corrélation de transport propre à chaque tentative).
+pub(crate) fn compute_request_command_digest<T: Serialize>(
+    command_type: &str,
+    req: &T,
+) -> Result<Sha256Digest, StoreError> {
+    let mut val = serde_json::to_value(req)?;
+    if let Value::Object(ref mut map) = val {
+        map.remove("request_id");
+    }
+    Ok(canonical_sha256(&json!({
+        "command_type": command_type,
+        "request": val,
+    }))?)
+}
+
+/// Objet CAS préparé sur disque sous pin, en attente de publication atomique dans la transaction writer.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedCasObject {
+    pub(crate) handle: PreparedObjectHandle,
+    pub(crate) owner_kind: String,
+    pub(crate) owner_id: String,
+    pub(crate) source_field: String,
+}
+
+/// Prépare et écrit sur disque un objet CAS sous pin SANS publier `object_references` avant la tx writer.
+pub(crate) fn stage_cas_bytes(
     store: &UnleashStore,
     bytes: &[u8],
     media_type: &str,
     owner_kind: &str,
     owner_id: &str,
     source_field: &str,
-) -> Result<Sha256Digest, StoreError> {
+) -> Result<StagedCasObject, StoreError> {
     let object_hash = Sha256Digest::from_bytes(bytes);
     let handle = store.prepare_object(PrepareObjectRequest {
         object_hash,
@@ -2544,16 +2782,50 @@ pub(crate) fn store_cas_bytes(
         owner_kind: owner_kind.to_owned(),
         owner_id: owner_id.to_owned(),
     })?;
-    store.write_prepared_object_bytes(&handle, bytes)?;
-    store.publish_object_reference(PublishObjectReferenceRequest {
-        pin_id: handle.pin_id,
-        object_hash,
-        object_generation: handle.object_generation,
+    if let Err(err) = store.write_prepared_object_bytes(&handle, bytes) {
+        let _ = store.release_pin(&handle.pin_id);
+        return Err(err);
+    }
+    if let Err(err) =
+        verify_object_file_before_publish(store.config(), &handle.relative_path, handle.object_hash)
+    {
+        let _ = store.release_pin(&handle.pin_id);
+        return Err(err);
+    }
+    Ok(StagedCasObject {
+        handle,
         owner_kind: owner_kind.to_owned(),
         owner_id: owner_id.to_owned(),
         source_field: source_field.to_owned(),
-    })?;
-    Ok(object_hash)
+    })
+}
+
+/// Publie atomiquement l'objet CAS préparé à l'intérieur de la transaction writer.
+pub(crate) fn publish_staged_cas_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    staged: &StagedCasObject,
+) -> Result<Sha256Digest, StoreError> {
+    tx_publish_object_reference(
+        tx,
+        config.id_generator.as_ref(),
+        now_ms,
+        &PublishObjectReferenceRequest {
+            pin_id: staged.handle.pin_id.clone(),
+            object_hash: staged.handle.object_hash,
+            object_generation: staged.handle.object_generation,
+            owner_kind: staged.owner_kind.clone(),
+            owner_id: staged.owner_id.clone(),
+            source_field: staged.source_field.clone(),
+        },
+    )?;
+    Ok(staged.handle.object_hash)
+}
+
+/// Libère un pin de préparation CAS lorsque la transaction writer a échoué ou rejoué un reçu existant.
+pub(crate) fn release_staged_pin(store: &UnleashStore, staged: &StagedCasObject) {
+    let _ = store.release_pin(&staged.handle.pin_id);
 }
 
 /// Vérifie qu'un principal existe et est actif, puis retourne son `principal_kind`.

@@ -17,9 +17,10 @@ use uuid::Uuid;
 
 use crate::config::{StoreConfig, WriteCriticality};
 use crate::conversations::{
-    CompletionPolicy, TxCommandMeta, bounded_limit, check_command_replay_conn,
-    check_command_replay_tx, commit_event_and_receipt_tx, compute_next_offset, parse_prefixed_uuid,
-    parse_uuid, require_active_principal_tx, store_cas_bytes,
+    CompletionPolicy, StagedCasObject, TxCommandMeta, bounded_limit, check_command_replay_conn,
+    check_command_replay_tx, commit_event_and_receipt_tx, compute_next_offset,
+    compute_request_command_digest, parse_prefixed_uuid, parse_uuid, publish_staged_cas_tx,
+    release_staged_pin, require_active_principal_tx, stage_cas_bytes,
 };
 use crate::objects::read_verified_object_bytes_conn;
 use crate::{SnapshotProjection, StoreError, UnleashStore};
@@ -474,6 +475,7 @@ struct EnvFacts {
     has_active_provider: bool,
     has_registered_repo: bool,
     has_browser_runtime: bool,
+    requested_provider_profile_missing: Option<String>,
 }
 
 struct StaticTemplateSpec {
@@ -579,7 +581,7 @@ impl UnleashStore {
                 message: format!("template guidé inconnu : '{}'", req.template_version_id),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("CreateGuidedSetupDraft", &req)?;
         if let Some(replayed) = self.try_replay_guided_draft(
             &req.actor_id,
             req.command_id,
@@ -593,7 +595,7 @@ impl UnleashStore {
             .draft_id
             .unwrap_or_else(|| DraftId::from_uuid(self.config().id_generator.new_uuid()));
         let doc_bytes = unleash_protocol::canonicalize_to_vec(&req.document)?;
-        let content_hash = store_cas_bytes(
+        let staged = stage_cas_bytes(
             self,
             &doc_bytes,
             "application/json",
@@ -603,17 +605,23 @@ impl UnleashStore {
         )?;
 
         let config = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+        let staged_tx = staged.clone();
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_create_guided_setup_draft(
                 tx,
                 &config,
                 now_ms,
                 &req,
                 draft_id,
-                content_hash,
+                &staged_tx,
                 command_digest,
             )
-        })
+        });
+        match &outcome {
+            Ok(res) if !res.replayed => {}
+            _ => release_staged_pin(self, &staged),
+        }
+        outcome
     }
 
     /// Sauvegarde une nouvelle révision d'un brouillon guidé (`SaveGuidedSetupDraft`).
@@ -627,7 +635,7 @@ impl UnleashStore {
         &self,
         req: SaveGuidedSetupDraftRequest,
     ) -> Result<GuidedSetupDraftResult, StoreError> {
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("SaveGuidedSetupDraft", &req)?;
         if let Some(replayed) = self.try_replay_guided_draft(
             &req.actor_id,
             req.command_id,
@@ -653,7 +661,7 @@ impl UnleashStore {
         })?;
 
         let doc_bytes = unleash_protocol::canonicalize_to_vec(&req.document)?;
-        let content_hash = store_cas_bytes(
+        let staged = stage_cas_bytes(
             self,
             &doc_bytes,
             "application/json",
@@ -663,9 +671,15 @@ impl UnleashStore {
         )?;
 
         let config = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_save_guided_setup_draft(tx, &config, now_ms, req, content_hash, command_digest)
-        })
+        let staged_tx = staged.clone();
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+            tx_save_guided_setup_draft(tx, &config, now_ms, req, &staged_tx, command_digest)
+        });
+        match &outcome {
+            Ok(res) if !res.replayed => {}
+            _ => release_staged_pin(self, &staged),
+        }
+        outcome
     }
 
     /// Valide de manière déterministe un brouillon guidé et append `guided_setup_validations` (`ValidateGuidedSetup`).
@@ -676,7 +690,7 @@ impl UnleashStore {
         &self,
         req: ValidateGuidedSetupRequest,
     ) -> Result<GuidedSetupValidationResult, StoreError> {
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("ValidateGuidedSetup", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_validate_guided_setup(tx, &config, now_ms, &req, command_digest)
@@ -696,7 +710,7 @@ impl UnleashStore {
         &self,
         req: ApplyGuidedSetupRequest,
     ) -> Result<GuidedSetupApplicationResult, StoreError> {
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("ApplyGuidedSetup", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_apply_guided_setup(tx, &config, now_ms, &req, command_digest)
@@ -788,7 +802,7 @@ fn tx_create_guided_setup_draft(
     now_ms: TimestampMs,
     req: &CreateGuidedSetupDraftRequest,
     draft_id: DraftId,
-    content_hash: Sha256Digest,
+    staged: &StagedCasObject,
     command_digest: Sha256Digest,
 ) -> Result<GuidedSetupDraftResult, StoreError> {
     if let Some(receipt) = check_command_replay_tx(
@@ -825,7 +839,8 @@ fn tx_create_guided_setup_draft(
         }
     }
 
-    let env = read_env_facts_conn(tx)?;
+    let content_hash = publish_staged_cas_tx(tx, config, now_ms, staged)?;
+    let env = read_env_facts_for_doc_conn(tx, Some(&req.document))?;
     let preview = build_setup_preview(
         draft_id,
         Revision::new(1),
@@ -900,7 +915,7 @@ fn tx_save_guided_setup_draft(
     config: &StoreConfig,
     now_ms: TimestampMs,
     req: SaveGuidedSetupDraftRequest,
-    content_hash: Sha256Digest,
+    staged: &StagedCasObject,
     command_digest: Sha256Digest,
 ) -> Result<GuidedSetupDraftResult, StoreError> {
     if let Some(receipt) = check_command_replay_tx(
@@ -953,8 +968,9 @@ fn tx_save_guided_setup_draft(
         }
     }
 
+    let content_hash = publish_staged_cas_tx(tx, config, now_ms, staged)?;
     let next_rev = Revision::new(current.revision.as_u64().saturating_add(1));
-    let env = read_env_facts_conn(tx)?;
+    let env = read_env_facts_for_doc_conn(tx, Some(&req.document))?;
     let preview = build_setup_preview(
         req.draft_id,
         next_rev,
@@ -1055,7 +1071,7 @@ fn tx_validate_guided_setup(
     }
 
     let document = read_draft_document_conn(tx, config, draft.content_hash)?;
-    let env = read_env_facts_conn(tx)?;
+    let env = read_env_facts_for_doc_conn(tx, Some(&document))?;
     let preview = build_setup_preview(
         draft.draft_id,
         draft.revision,
@@ -1067,7 +1083,7 @@ fn tx_validate_guided_setup(
     )?;
 
     let mut diagnostics = Vec::new();
-    let mut missing_prereqs = preview.missing_prerequisites.clone();
+    let missing_prereqs = preview.missing_prerequisites.clone();
     if document.goal_title.trim().is_empty() {
         diagnostics.push(GuidedSetupDiagnostic {
             code: "GOAL_TITLE_REQUIRED".to_owned(),
@@ -1093,6 +1109,13 @@ fn tx_validate_guided_setup(
             severity: "error".to_owned(),
             message: "le mode forbidden interdit completion_policy=owner_agent".to_owned(),
         });
+    } else if document.completion_policy == CompletionPolicy::OwnerAgent {
+        diagnostics.push(GuidedSetupDiagnostic {
+            code: "OWNER_AGENT_REQUIRED".to_owned(),
+            path: "document.completion_policy".to_owned(),
+            severity: "error".to_owned(),
+            message: "la préparation guidée crée des objectifs/missions propriété utilisateur (sans owner_agent_id) et interdit completion_policy=owner_agent".to_owned(),
+        });
     }
     if document.universal_llm_judge_requested {
         diagnostics.push(GuidedSetupDiagnostic {
@@ -1102,20 +1125,6 @@ fn tx_validate_guided_setup(
             message: "un template ne peut ajouter un juge qualité LLM universel".to_owned(),
         });
     }
-    if document.model_policy == GuidedModelPolicy::AllowedBounded
-        && let Some(ref prof_ref) = document.provider_profile_ref
-    {
-        let prof_exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM provider_profiles WHERE profile_version_ref = ?1)",
-            [prof_ref.as_str()],
-            |r| r.get(0),
-        )?;
-        if !prof_exists {
-            missing_prereqs.push(format!("provider_profile:{prof_ref}"));
-        }
-    }
-    missing_prereqs.sort();
-    missing_prereqs.dedup();
 
     let has_errors = diagnostics.iter().any(|d| d.severity == "error");
     let status = if has_errors {
@@ -1230,6 +1239,7 @@ fn tx_apply_guided_setup(
     }
 
     let draft = read_draft_record_conn(tx, req.draft_id)?;
+    let _ = require_active_principal_tx(tx, &req.applied_by_principal_id)?;
 
     // Unicité métier `draft_id -> application_id` (F004 R6).
     if let Some(existing_app) = read_application_by_draft_conn(tx, req.draft_id)? {
@@ -1290,8 +1300,6 @@ fn tx_apply_guided_setup(
         });
     }
 
-    let _ = require_active_principal_tx(tx, &req.applied_by_principal_id)?;
-
     let validation = read_validation_conn(tx, req.validation_id)?;
     if validation.draft_id != draft.draft_id
         || validation.draft_revision != draft.revision
@@ -1308,7 +1316,7 @@ fn tx_apply_guided_setup(
     }
 
     let document = read_draft_document_conn(tx, config, draft.content_hash)?;
-    let env = read_env_facts_conn(tx)?;
+    let env = read_env_facts_for_doc_conn(tx, Some(&document))?;
     let recomputed = build_setup_preview(
         draft.draft_id,
         draft.revision,
@@ -1606,6 +1614,13 @@ fn find_template_spec(template_version_id: &str) -> Option<&'static StaticTempla
 }
 
 fn read_env_facts_conn(conn: &Connection) -> Result<EnvFacts, StoreError> {
+    read_env_facts_for_doc_conn(conn, None)
+}
+
+fn read_env_facts_for_doc_conn(
+    conn: &Connection,
+    doc: Option<&GuidedSetupDocument>,
+) -> Result<EnvFacts, StoreError> {
     let has_active_provider: bool =
         conn.query_row("SELECT EXISTS(SELECT 1 FROM provider_profiles)", [], |r| {
             r.get(0)
@@ -1630,10 +1645,28 @@ fn read_env_facts_conn(conn: &Connection) -> Result<EnvFacts, StoreError> {
         [],
         |r| r.get(0),
     )?;
+    let requested_provider_profile_missing = if let Some(d) = doc
+        && d.model_policy == GuidedModelPolicy::AllowedBounded
+        && let Some(ref prof_ref) = d.provider_profile_ref
+    {
+        let prof_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_profiles WHERE profile_version_ref = ?1)",
+            [prof_ref.as_str()],
+            |r| r.get(0),
+        )?;
+        if prof_exists {
+            None
+        } else {
+            Some(prof_ref.clone())
+        }
+    } else {
+        None
+    };
     Ok(EnvFacts {
         has_active_provider,
         has_registered_repo,
         has_browser_runtime,
+        requested_provider_profile_missing,
     })
 }
 
@@ -1667,12 +1700,17 @@ fn build_setup_preview(
     {
         missing_prerequisites.push("active_provider_profile".to_owned());
     }
+    if let Some(ref prof_ref) = env.requested_provider_profile_missing {
+        missing_prerequisites.push(format!("provider_profile:{prof_ref}"));
+    }
     if spec.requires_repository && !env.has_registered_repo {
         missing_prerequisites.push("registered_repository".to_owned());
     }
     if spec.requires_browser_runtime && !env.has_browser_runtime {
         missing_prerequisites.push("browser_runtime_prepared".to_owned());
     }
+    missing_prerequisites.sort();
+    missing_prerequisites.dedup();
 
     let post_apply_remaining_steps = vec![
         "create_run_from_published_source".to_owned(),
@@ -1717,7 +1755,7 @@ fn compute_setup_preview_conn(
 ) -> Result<SetupPreview, StoreError> {
     let draft = read_draft_record_conn(conn, draft_id)?;
     let document = read_draft_document_conn(conn, config, draft.content_hash)?;
-    let env = read_env_facts_conn(conn)?;
+    let env = read_env_facts_for_doc_conn(conn, Some(&document))?;
     build_setup_preview(
         draft.draft_id,
         draft.revision,

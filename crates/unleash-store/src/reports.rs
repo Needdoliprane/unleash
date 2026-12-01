@@ -21,9 +21,10 @@ use uuid::Uuid;
 use crate::commands::read_daemon_state_conn;
 use crate::config::{StoreConfig, WriteCriticality};
 use crate::conversations::{
-    TxCommandMeta, bounded_limit, check_command_replay_conn, check_command_replay_tx,
-    commit_event_and_receipt_tx, compute_next_offset, escape_like, parse_prefixed_uuid, parse_uuid,
-    require_active_principal_tx, store_cas_bytes,
+    StagedCasObject, TxCommandMeta, bounded_limit, check_command_replay_conn,
+    check_command_replay_tx, commit_event_and_receipt_tx, compute_next_offset,
+    compute_request_command_digest, escape_like, parse_prefixed_uuid, parse_uuid,
+    publish_staged_cas_tx, release_staged_pin, require_active_principal_tx, stage_cas_bytes,
 };
 use crate::objects::read_verified_object_bytes_conn;
 use crate::{SnapshotProjection, StoreError, UnleashStore};
@@ -243,7 +244,12 @@ pub struct ExportReportRequest {
 
 /// Cible exacte d'un export de bundle (`ExportBundle`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "id",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum ExportBundleTarget {
     /// Version exacte du registre (`registry_versions.registry_version_id`).
     RegistryVersion(String),
@@ -638,6 +644,10 @@ impl UnleashStore {
     /// # Errors
     /// Refuse toute frontière autre que `current_transactional_snapshot`, des champs vides,
     /// un principal inactif ou une lignée/idempotence invalide.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Convention uniforme des commandes UnleashStore prenant la requête par valeur"
+    )]
     pub fn create_report_snapshot(
         &self,
         req: CreateReportSnapshotRequest,
@@ -662,7 +672,7 @@ impl UnleashStore {
                         .to_owned(),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("CreateReportSnapshot", &req)?;
         if let Some(replayed) = self.read_snapshot(|conn, _| {
             let Some(receipt) = check_command_replay_conn(
                 conn,
@@ -686,30 +696,56 @@ impl UnleashStore {
         }
 
         let report_id = self.config().id_generator.new_uuid();
-        let captured =
-            self.read_snapshot(|conn, _| capture_report_snapshot_conn(conn, report_id, &req))?;
-        let content_hash = store_cas_bytes(
-            self,
-            &captured.rendered_bytes,
-            req.format.media_type(),
-            "report_snapshot",
-            &report_id.to_string(),
-            "content_hash",
-        )?;
-
         let config = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_insert_report_snapshot(
-                tx,
-                &config,
-                now_ms,
-                &req,
-                report_id,
-                content_hash,
-                &captured,
-                command_digest,
-            )
-        })
+        for _ in 0..4 {
+            let captured =
+                self.read_snapshot(|conn, _| capture_report_snapshot_conn(conn, report_id, &req))?;
+            let staged = stage_cas_bytes(
+                self,
+                &captured.rendered_bytes,
+                req.format.media_type(),
+                "report_snapshot",
+                &report_id.to_string(),
+                "content_hash",
+            )?;
+
+            let cfg_tx = config.clone();
+            let req_tx = req.clone();
+            let staged_tx = staged.clone();
+            let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+                tx_insert_report_snapshot(
+                    tx,
+                    &cfg_tx,
+                    now_ms,
+                    &req_tx,
+                    report_id,
+                    &staged_tx,
+                    &captured,
+                    command_digest,
+                )
+            });
+            match outcome {
+                Ok(Some(res)) => {
+                    if res.replayed {
+                        release_staged_pin(self, &staged);
+                    }
+                    return Ok(res);
+                }
+                Ok(None) => {
+                    // Le journal d'événements a avancé entre la capture lecture et la transaction
+                    // writer : on libère le pin staging et on recapture un snapshot synchronisé.
+                    release_staged_pin(self, &staged);
+                }
+                Err(err) => {
+                    release_staged_pin(self, &staged);
+                    return Err(err);
+                }
+            }
+        }
+        Err(StoreError::StorageBusy(
+            "impossible de sceller le rapport sur un watermark cohérent après plusieurs tentatives"
+                .to_owned(),
+        ))
     }
 
     /// Prépare un artefact d'export expurgé pour un rapport scellé (`ExportReport`).
@@ -719,7 +755,7 @@ impl UnleashStore {
     /// ou une lignée/idempotence invalide.
     #[expect(
         clippy::too_many_lines,
-        reason = "Orchestration complète CAS + manifeste expurgé + reçu atomique pour ExportReport"
+        reason = "Orchestration complète CAS + rédaction de secrets + conversion de format + reçu atomique pour ExportReport"
     )]
     pub fn export_report(
         &self,
@@ -734,7 +770,7 @@ impl UnleashStore {
                 ),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("ExportReport", &req)?;
         if let Some(replayed) = self.try_replay_export(
             &req.actor_id,
             req.command_id,
@@ -766,14 +802,16 @@ impl UnleashStore {
         let export_id = self.config().id_generator.new_uuid();
         let mut manifest_files = Vec::new();
         let report_payload_str = if let Some(raw_bytes) = content_bytes {
-            let sha = Sha256Digest::from_bytes(&raw_bytes);
+            let redacted_converted =
+                redact_and_convert_report_bytes(&report, &raw_bytes, req.format)?;
+            let sha = Sha256Digest::from_bytes(&redacted_converted);
             manifest_files.push(ExportManifestFile {
                 path: format!("report-{}.{}", report.report_id, req.format.as_str()),
                 media_type: req.format.media_type().to_owned(),
-                byte_length: u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX),
+                byte_length: u64::try_from(redacted_converted.len()).unwrap_or(u64::MAX),
                 sha256: sha,
             });
-            Some(String::from_utf8_lossy(&raw_bytes).into_owned())
+            Some(String::from_utf8_lossy(&redacted_converted).into_owned())
         } else {
             None
         };
@@ -795,7 +833,7 @@ impl UnleashStore {
             "report_content": report_payload_str,
         });
         let export_bytes = unleash_protocol::canonicalize_to_vec(&export_doc)?;
-        let artifact_hash = store_cas_bytes(
+        let staged = stage_cas_bytes(
             self,
             &export_bytes,
             "application/json",
@@ -806,58 +844,62 @@ impl UnleashStore {
 
         let byte_length = u64::try_from(export_bytes.len()).unwrap_or(u64::MAX);
         let project_id = report.project_id;
-        let result_ref = format!("export:{export_id}:{}", artifact_hash.as_prefixed_str());
-        let committed_receipt =
-            self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-                if let Some(replay) = check_command_replay_tx(
-                    tx,
-                    &req.actor_id,
-                    req.command_id,
-                    req.authority_generation,
-                    command_digest,
-                )? {
-                    return Ok(replay);
-                }
-                let committed = commit_event_and_receipt_tx(
-                    tx,
-                    &config,
-                    now_ms,
-                    command_digest,
-                    TxCommandMeta {
-                        actor_id: &req.actor_id,
-                        command_id: req.command_id,
-                        request_id: req.request_id,
-                        authority_generation: req.authority_generation,
-                        command_type: "ExportReport",
-                        aggregate_type: "artifact_export",
-                        aggregate_id: export_id,
-                        project_id,
-                        new_revision: Revision::new(1),
-                        event_type: "ReportExported",
-                        event_payload: json!({
-                            "export_id": export_id,
-                            "report_id": req.report_id,
-                            "artifact_hash": artifact_hash.as_prefixed_str(),
-                            "format": req.format.as_str(),
-                        }),
-                        sensitivity: Sensitivity::Project,
-                        receipt_state: ReceiptState::Completed,
-                        result_ref: Some(result_ref),
-                    },
-                )?;
-                Ok(committed.receipt)
-            })?;
-
-        Ok(ExportArtifactResult {
-            receipt: committed_receipt,
-            export_id,
-            artifact_hash,
-            byte_length,
-            manifest_files,
-            missing_sources,
-            secrets_redacted: true,
-            replayed: false,
-        })
+        let staged_tx = staged.clone();
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+            if let Some(replay) = check_command_replay_tx(
+                tx,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                command_digest,
+            )? {
+                return reconstruct_export_result_from_receipt_conn(tx, &config, replay);
+            }
+            let artifact_hash = publish_staged_cas_tx(tx, &config, now_ms, &staged_tx)?;
+            let result_ref = format!("export:{export_id}:{}", artifact_hash.as_prefixed_str());
+            let committed = commit_event_and_receipt_tx(
+                tx,
+                &config,
+                now_ms,
+                command_digest,
+                TxCommandMeta {
+                    actor_id: &req.actor_id,
+                    command_id: req.command_id,
+                    request_id: req.request_id,
+                    authority_generation: req.authority_generation,
+                    command_type: "ExportReport",
+                    aggregate_type: "artifact_export",
+                    aggregate_id: export_id,
+                    project_id,
+                    new_revision: Revision::new(1),
+                    event_type: "ReportExported",
+                    event_payload: json!({
+                        "export_id": export_id,
+                        "report_id": req.report_id,
+                        "artifact_hash": artifact_hash.as_prefixed_str(),
+                        "format": req.format.as_str(),
+                    }),
+                    sensitivity: Sensitivity::Project,
+                    receipt_state: ReceiptState::Completed,
+                    result_ref: Some(result_ref),
+                },
+            )?;
+            Ok(ExportArtifactResult {
+                receipt: committed.receipt,
+                export_id,
+                artifact_hash,
+                byte_length,
+                manifest_files,
+                missing_sources,
+                secrets_redacted: true,
+                replayed: false,
+            })
+        });
+        match &outcome {
+            Ok(res) if !res.replayed => {}
+            _ => release_staged_pin(self, &staged),
+        }
+        outcome
     }
 
     /// Prépare un artefact d'export expurgé pour une version exacte de registre ou de workflow (`ExportBundle`).
@@ -881,7 +923,7 @@ impl UnleashStore {
                 ),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("ExportBundle", &req)?;
         if let Some(replayed) = self.try_replay_export(
             &req.actor_id,
             req.command_id,
@@ -898,16 +940,19 @@ impl UnleashStore {
         let export_id = self.config().id_generator.new_uuid();
         let mut manifest_files = Vec::new();
         let bundle_content_json = if let Some(raw) = target_bytes {
-            let sha = Sha256Digest::from_bytes(&raw);
+            let parsed: Value = serde_json::from_slice(&raw)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()));
+            let redacted = redact_secrets_in_json(parsed);
+            // Empreinte et taille calculées APRÈS rédaction des secrets (F016 E3).
+            let redacted_bytes = unleash_protocol::canonicalize_to_vec(&redacted)?;
+            let sha = Sha256Digest::from_bytes(&redacted_bytes);
             manifest_files.push(ExportManifestFile {
                 path: "bundle.json".to_owned(),
                 media_type: "application/json".to_owned(),
-                byte_length: u64::try_from(raw.len()).unwrap_or(u64::MAX),
+                byte_length: u64::try_from(redacted_bytes.len()).unwrap_or(u64::MAX),
                 sha256: sha,
             });
-            let parsed: Value = serde_json::from_slice(&raw)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()));
-            Some(redact_secrets_in_json(parsed))
+            Some(redacted)
         } else {
             missing_sources.push(MissingSourceEntry {
                 kind: "bundle_content".to_owned(),
@@ -928,7 +973,7 @@ impl UnleashStore {
             "bundle_content": bundle_content_json,
         });
         let export_bytes = unleash_protocol::canonicalize_to_vec(&export_doc)?;
-        let artifact_hash = store_cas_bytes(
+        let staged = stage_cas_bytes(
             self,
             &export_bytes,
             "application/json",
@@ -938,58 +983,62 @@ impl UnleashStore {
         )?;
 
         let byte_length = u64::try_from(export_bytes.len()).unwrap_or(u64::MAX);
-        let result_ref = format!("export:{export_id}:{}", artifact_hash.as_prefixed_str());
         let project_id = req.project_id;
-        let committed_receipt =
-            self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-                if let Some(replay) = check_command_replay_tx(
-                    tx,
-                    &req.actor_id,
-                    req.command_id,
-                    req.authority_generation,
-                    command_digest,
-                )? {
-                    return Ok(replay);
-                }
-                let committed = commit_event_and_receipt_tx(
-                    tx,
-                    &config,
-                    now_ms,
-                    command_digest,
-                    TxCommandMeta {
-                        actor_id: &req.actor_id,
-                        command_id: req.command_id,
-                        request_id: req.request_id,
-                        authority_generation: req.authority_generation,
-                        command_type: "ExportBundle",
-                        aggregate_type: "artifact_export",
-                        aggregate_id: export_id,
-                        project_id,
-                        new_revision: Revision::new(1),
-                        event_type: "BundleExported",
-                        event_payload: json!({
-                            "export_id": export_id,
-                            "target": req.target,
-                            "artifact_hash": artifact_hash.as_prefixed_str(),
-                        }),
-                        sensitivity: Sensitivity::Project,
-                        receipt_state: ReceiptState::Completed,
-                        result_ref: Some(result_ref),
-                    },
-                )?;
-                Ok(committed.receipt)
-            })?;
-
-        Ok(ExportArtifactResult {
-            receipt: committed_receipt,
-            export_id,
-            artifact_hash,
-            byte_length,
-            manifest_files,
-            missing_sources,
-            secrets_redacted: true,
-            replayed: false,
-        })
+        let staged_tx = staged.clone();
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+            if let Some(replay) = check_command_replay_tx(
+                tx,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                command_digest,
+            )? {
+                return reconstruct_export_result_from_receipt_conn(tx, &config, replay);
+            }
+            let artifact_hash = publish_staged_cas_tx(tx, &config, now_ms, &staged_tx)?;
+            let result_ref = format!("export:{export_id}:{}", artifact_hash.as_prefixed_str());
+            let committed = commit_event_and_receipt_tx(
+                tx,
+                &config,
+                now_ms,
+                command_digest,
+                TxCommandMeta {
+                    actor_id: &req.actor_id,
+                    command_id: req.command_id,
+                    request_id: req.request_id,
+                    authority_generation: req.authority_generation,
+                    command_type: "ExportBundle",
+                    aggregate_type: "artifact_export",
+                    aggregate_id: export_id,
+                    project_id,
+                    new_revision: Revision::new(1),
+                    event_type: "BundleExported",
+                    event_payload: json!({
+                        "export_id": export_id,
+                        "target": req.target,
+                        "artifact_hash": artifact_hash.as_prefixed_str(),
+                    }),
+                    sensitivity: Sensitivity::Project,
+                    receipt_state: ReceiptState::Completed,
+                    result_ref: Some(result_ref),
+                },
+            )?;
+            Ok(ExportArtifactResult {
+                receipt: committed.receipt,
+                export_id,
+                artifact_hash,
+                byte_length,
+                manifest_files,
+                missing_sources,
+                secrets_redacted: true,
+                replayed: false,
+            })
+        });
+        match &outcome {
+            Ok(res) if !res.replayed => {}
+            _ => release_staged_pin(self, &staged),
+        }
+        outcome
     }
 
     /// Relit un rapport déjà scellé (`GetReportSnapshot`).
@@ -1082,45 +1131,68 @@ impl UnleashStore {
             else {
                 return Ok(None);
             };
-            let result_ref = receipt.result_ref.as_deref().ok_or_else(|| {
-                StoreError::InvariantViolation("result_ref absent sur reçu d'export".to_owned())
-            })?;
-            let rest = result_ref.strip_prefix("export:").ok_or_else(|| {
-                StoreError::InvariantViolation(format!(
-                    "result_ref d'export invalide : '{result_ref}'"
-                ))
-            })?;
-            let (id_part, hash_part) = rest.split_once(':').ok_or_else(|| {
-                StoreError::InvariantViolation(format!(
-                    "format result_ref d'export invalide : '{result_ref}'"
-                ))
-            })?;
-            let export_id = parse_uuid(id_part)?;
-            let artifact_hash: Sha256Digest = hash_part.parse()?;
-            let bytes = read_verified_object_bytes_conn(conn, &config, artifact_hash)?;
-            let parsed: Value = serde_json::from_slice(&bytes)?;
-            let manifest_files: Vec<ExportManifestFile> =
-                serde_json::from_value(parsed.get("manifest_files").cloned().unwrap_or(json!([])))?;
-            let missing_sources: Vec<MissingSourceEntry> = serde_json::from_value(
-                parsed.get("missing_sources").cloned().unwrap_or(json!([])),
-            )?;
-            Ok(Some(ExportArtifactResult {
-                receipt,
-                export_id,
-                artifact_hash,
-                byte_length: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                manifest_files,
-                missing_sources,
-                secrets_redacted: true,
-                replayed: true,
-            }))
+            reconstruct_export_result_from_receipt_conn(conn, &config, receipt).map(Some)
         })
     }
 }
 
+fn reconstruct_export_result_from_receipt_conn(
+    conn: &Connection,
+    config: &StoreConfig,
+    receipt: CommandReceipt,
+) -> Result<ExportArtifactResult, StoreError> {
+    let result_ref = receipt.result_ref.as_deref().ok_or_else(|| {
+        StoreError::InvariantViolation("result_ref absent sur reçu d'export".to_owned())
+    })?;
+    let rest = result_ref.strip_prefix("export:").ok_or_else(|| {
+        StoreError::InvariantViolation(format!("result_ref d'export invalide : '{result_ref}'"))
+    })?;
+    let (id_part, hash_part) = rest.split_once(':').ok_or_else(|| {
+        StoreError::InvariantViolation(format!(
+            "format result_ref d'export invalide : '{result_ref}'"
+        ))
+    })?;
+    let export_id = parse_uuid(id_part)?;
+    let artifact_hash: Sha256Digest = hash_part.parse()?;
+    let bytes = read_verified_object_bytes_conn(conn, config, artifact_hash)?;
+    let parsed: Value = serde_json::from_slice(&bytes)?;
+    let manifest_files: Vec<ExportManifestFile> =
+        serde_json::from_value(parsed.get("manifest_files").cloned().unwrap_or(json!([])))?;
+    let missing_sources: Vec<MissingSourceEntry> =
+        serde_json::from_value(parsed.get("missing_sources").cloned().unwrap_or(json!([])))?;
+    Ok(ExportArtifactResult {
+        receipt,
+        export_id,
+        artifact_hash,
+        byte_length: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        manifest_files,
+        missing_sources,
+        secrets_redacted: true,
+        replayed: true,
+    })
+}
+
+const EVIDENCE_SCOPE_JOIN_AND_WHERE: &str = "
+    FROM evidence e
+    LEFT JOIN workflow_runs r ON r.run_id = e.run_id
+    LEFT JOIN missions m ON m.mission_id = r.mission_id
+    LEFT JOIN actions a ON a.action_id = e.action_id
+    LEFT JOIN workflow_runs ar ON ar.run_id = a.run_id
+    LEFT JOIN missions am ON am.mission_id = ar.mission_id
+   WHERE (?1 IS NULL OR COALESCE(m.project_id, a.project_id, am.project_id) = ?1)
+     AND (
+           (?2 = 'run' AND COALESCE(e.run_id, a.run_id) = ?3)
+        OR (?2 = 'mission' AND COALESCE(r.mission_id, ar.mission_id) = ?3)
+        OR (?2 = 'goal' AND COALESCE(m.goal_id, am.goal_id) = ?3)
+        OR (?2 = 'project' AND COALESCE(m.project_id, a.project_id, am.project_id) = ?3)
+        OR (?2 = 'action' AND e.action_id = ?3)
+        OR (?2 NOT IN ('run', 'mission', 'goal', 'project', 'action')
+            AND a.subject_kind = ?2 AND a.subject_id = ?3)
+     )";
+
 #[expect(
     clippy::too_many_lines,
-    reason = "Capture cohérente du snapshot transactionnel et rendu JSON/Markdown/HTML"
+    reason = "Capture cohérente du snapshot transactionnel scopé par projet/sujet et rendu JSON/Markdown/HTML"
 )]
 fn capture_report_snapshot_conn(
     conn: &Connection,
@@ -1143,28 +1215,34 @@ fn capture_report_snapshot_conn(
     let access_policy_revision = Revision::new(u64::try_from(policy_rev).unwrap_or(0));
 
     let proj = req.project_id.map(|id| id.to_string());
+    let count_sql = format!(
+        "SELECT COUNT(*) {EVIDENCE_SCOPE_JOIN_AND_WHERE} AND e.kind = ?4 AND e.availability = 'available'"
+    );
     let obs_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM evidence WHERE kind = 'observation' AND availability = 'available'",
-        [],
+        &count_sql,
+        params![proj, req.subject_kind, req.subject_id, "observation"],
         |r| r.get(0),
     )?;
     let claim_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM evidence WHERE kind = 'claim' AND availability = 'available'",
-        [],
+        &count_sql,
+        params![proj, req.subject_kind, req.subject_id, "claim"],
         |r| r.get(0),
     )?;
     let judgment_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM evidence WHERE kind = 'judgment' AND availability = 'available'",
-        [],
+        &count_sql,
+        params![proj, req.subject_kind, req.subject_id, "judgment"],
         |r| r.get(0),
     )?;
 
     let mut missing_sources = Vec::new();
-    let mut missing_stmt = conn.prepare(
-        "SELECT evidence_id, availability FROM evidence WHERE availability != 'available' ORDER BY evidence_id ASC LIMIT 50",
-    )?;
+    let missing_sql = format!(
+        "SELECT e.evidence_id, e.availability {EVIDENCE_SCOPE_JOIN_AND_WHERE} AND e.availability != 'available' ORDER BY e.evidence_id ASC LIMIT 50"
+    );
+    let mut missing_stmt = conn.prepare(&missing_sql)?;
     let missing_rows = missing_stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map(params![proj, req.subject_kind, req.subject_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     for (ev_id, avail) in missing_rows {
         missing_sources.push(MissingSourceEntry {
@@ -1240,13 +1318,19 @@ fn capture_report_snapshot_conn(
             }
             md.into_bytes()
         }
-        ReportFormat::Html => format!(
-            "<!doctype html><html><body><h1>Rapport {report_id}</h1><p>{}:{}</p><p>seq={}</p></body></html>",
-            req.subject_kind,
-            req.subject_id,
-            as_of_sequence.as_u64()
-        )
-        .into_bytes(),
+        ReportFormat::Html => {
+            let mut html = format!(
+                "<!doctype html><html><body><h1>Rapport {report_id}</h1><p>{}:{}</p><p>seq={}</p>",
+                escape_html(&req.subject_kind),
+                escape_html(&req.subject_id),
+                as_of_sequence.as_u64()
+            );
+            for sec in &req.sections {
+                let _ = write!(html, "<h2>{}</h2>", escape_html(sec));
+            }
+            html.push_str("</body></html>");
+            html.into_bytes()
+        }
     };
 
     Ok(CapturedReportData {
@@ -1260,7 +1344,7 @@ fn capture_report_snapshot_conn(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Insertion atomique de report_snapshots reliant CAS, watermark et reçu de commande"
+    reason = "Insertion atomique de report_snapshots reliant CAS stagé, watermark vérifié et reçu de commande"
 )]
 fn tx_insert_report_snapshot(
     tx: &Transaction<'_>,
@@ -1268,10 +1352,10 @@ fn tx_insert_report_snapshot(
     now_ms: TimestampMs,
     req: &CreateReportSnapshotRequest,
     report_id: Uuid,
-    content_hash: Sha256Digest,
+    staged: &StagedCasObject,
     captured: &CapturedReportData,
     command_digest: Sha256Digest,
-) -> Result<ReportSnapshotResult, StoreError> {
+) -> Result<Option<ReportSnapshotResult>, StoreError> {
     if let Some(receipt) = check_command_replay_tx(
         tx,
         &req.actor_id,
@@ -1281,14 +1365,29 @@ fn tx_insert_report_snapshot(
     )? {
         let id = parse_prefixed_uuid(receipt.result_ref.as_deref(), "report:")?;
         let report = read_report_record_conn(tx, id)?;
-        return Ok(ReportSnapshotResult {
+        return Ok(Some(ReportSnapshotResult {
             receipt,
             report,
             replayed: true,
-        });
+        }));
     }
 
     let _ = require_active_principal_tx(tx, &req.created_by_principal_id)?;
+
+    // Vérifie la cohérence exacte entre le snapshot capturé et le watermark writer courant.
+    let daemon = read_daemon_state_conn(tx)?;
+    let current_max_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
+        [daemon.stream_id.to_string()],
+        |r| r.get(0),
+    )?;
+    if daemon.stream_id != captured.as_of_stream_id
+        || Sequence::new(u64::try_from(current_max_seq).unwrap_or(0)) != captured.as_of_sequence
+    {
+        return Ok(None);
+    }
+
+    let content_hash = publish_staged_cas_tx(tx, config, now_ms, staged)?;
 
     let committed = commit_event_and_receipt_tx(
         tx,
@@ -1348,11 +1447,11 @@ fn tx_insert_report_snapshot(
     )?;
 
     let report = read_report_record_conn(tx, report_id)?;
-    Ok(ReportSnapshotResult {
+    Ok(Some(ReportSnapshotResult {
         receipt: committed.receipt,
         report,
         replayed: false,
-    })
+    }))
 }
 
 fn read_export_bundle_source_conn(
@@ -1437,17 +1536,245 @@ fn read_export_bundle_source_conn(
     }
 }
 
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    const PATTERNS: [&str; 15] = [
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "api-key",
+        "authorization",
+        "credential",
+        "private_key",
+        "private-key",
+        "access_key",
+        "access-key",
+        "bearer",
+        "cookie",
+    ];
+    let lower = key.to_ascii_lowercase();
+    PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin_pos) = rest.find("-----BEGIN ") {
+        let Some(head_tail) = rest.get(begin_pos..) else {
+            break;
+        };
+        let Some(header_end) = head_tail.find("-----").and_then(|_| {
+            head_tail
+                .get(11..)
+                .and_then(|after_begin| after_begin.find("-----"))
+                .map(|idx| 11 + idx + 5)
+        }) else {
+            out.push_str(rest);
+            return out;
+        };
+        let header = head_tail.get(..header_end).unwrap_or("");
+        if !header.to_ascii_uppercase().contains("PRIVATE KEY") {
+            let step = begin_pos + header_end;
+            out.push_str(rest.get(..step).unwrap_or(""));
+            rest = rest.get(step..).unwrap_or("");
+            continue;
+        }
+        out.push_str(rest.get(..begin_pos).unwrap_or(""));
+        out.push_str("[REDACTED_PRIVATE_KEY]");
+        let after_header = head_tail.get(header_end..).unwrap_or("");
+        if let Some(end_marker) = after_header.find("-----END ") {
+            let after_end_marker = after_header.get(end_marker + 9..).unwrap_or("");
+            if let Some(close_dashes) = after_end_marker.find("-----") {
+                rest = after_end_marker.get(close_dashes + 5..).unwrap_or("");
+                continue;
+            }
+        }
+        return out;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(rest.get(..after_scheme).unwrap_or(""));
+        rest = rest.get(after_scheme..).unwrap_or("");
+        let authority_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .unwrap_or(rest.len());
+        let authority = rest.get(..authority_end).unwrap_or("");
+        if let Some(at_pos) = authority.rfind('@')
+            && authority.get(..at_pos).is_some_and(|u| u.contains(':'))
+        {
+            out.push_str("[REDACTED]@");
+            out.push_str(authority.get(at_pos + 1..).unwrap_or(""));
+            rest = rest.get(authority_end..).unwrap_or("");
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '+' | '/' | '=')
+}
+
+fn redact_prefixed_tokens(input: &str) -> String {
+    const PREFIXES: [&str; 10] = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while let Some(slice) = input.get(i..) {
+        if slice.is_empty() {
+            break;
+        }
+        // `Bearer <token>` (insensible à la casse)
+        if slice.len() >= 7
+            && slice
+                .get(..7)
+                .is_some_and(|h| h.eq_ignore_ascii_case("bearer "))
+        {
+            let after = slice.get(7..).unwrap_or("");
+            let tok_len = after
+                .char_indices()
+                .take_while(|(_, c)| is_token_char(*c))
+                .last()
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            if tok_len >= 4 {
+                out.push_str("Bearer [REDACTED]");
+                i += 7 + tok_len;
+                continue;
+            }
+        }
+        if let Some(prefix) = PREFIXES.iter().find(|p| slice.starts_with(*p)) {
+            let prev_ok = i == 0
+                || input
+                    .get(..i)
+                    .and_then(|head| head.chars().next_back())
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if prev_ok {
+                let after = slice.get(prefix.len()..).unwrap_or("");
+                let tok_len = after
+                    .char_indices()
+                    .take_while(|(_, c)| is_token_char(*c))
+                    .last()
+                    .map_or(0, |(idx, c)| idx + c.len_utf8());
+                if tok_len >= 4 {
+                    out.push_str("[REDACTED]");
+                    i += prefix.len() + tok_len;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = slice.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_inline_kv_secrets(input: &str) -> String {
+    const KEYS: [&str; 10] = [
+        "api_key=",
+        "apikey=",
+        "api-key=",
+        "token=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "access_key=",
+        "private_key=",
+        "authorization=",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while let Some(slice) = input.get(i..) {
+        if slice.is_empty() {
+            break;
+        }
+        let matched = KEYS.iter().find(|k| {
+            slice
+                .get(..k.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(k))
+        });
+        if let Some(key_eq) = matched {
+            let prev_ok = i == 0
+                || input
+                    .get(..i)
+                    .and_then(|head| head.chars().next_back())
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            if prev_ok {
+                let original_key = slice.get(..key_eq.len()).unwrap_or(key_eq);
+                let after = slice.get(key_eq.len()..).unwrap_or("");
+                let val_len = after
+                    .char_indices()
+                    .take_while(|(_, c)| {
+                        !c.is_whitespace() && !matches!(*c, '&' | ';' | '"' | '\'' | ',' | ')')
+                    })
+                    .last()
+                    .map_or(0, |(idx, c)| idx + c.len_utf8());
+                out.push_str(original_key);
+                out.push_str("[REDACTED]");
+                i += key_eq.len() + val_len;
+                continue;
+            }
+        }
+        if let Some(ch) = slice.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_secrets_in_text(input: &str) -> String {
+    let step1 = redact_pem_blocks(input);
+    let step2 = redact_url_credentials(&step1);
+    let step3 = redact_prefixed_tokens(&step2);
+    redact_inline_kv_secrets(&step3)
+}
+
 fn redact_secrets_in_json(value: Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                let lower = k.to_ascii_lowercase();
-                if lower.contains("secret")
-                    || lower.contains("token")
-                    || lower.contains("password")
-                    || lower.contains("api_key")
-                {
+                if is_sensitive_key(&k) {
                     out.insert(k, Value::String("[REDACTED]".to_owned()));
                 } else {
                     out.insert(k, redact_secrets_in_json(v));
@@ -1458,7 +1785,74 @@ fn redact_secrets_in_json(value: Value) -> Value {
         Value::Array(items) => {
             Value::Array(items.into_iter().map(redact_secrets_in_json).collect())
         }
+        Value::String(s) => Value::String(redact_secrets_in_text(&s)),
         other => other,
+    }
+}
+
+fn redact_and_convert_report_bytes(
+    report: &ReportSnapshotRecord,
+    raw_bytes: &[u8],
+    target_format: ReportFormat,
+) -> Result<Vec<u8>, StoreError> {
+    if let Ok(parsed) = serde_json::from_slice::<Value>(raw_bytes) {
+        let redacted_val = redact_secrets_in_json(parsed);
+        return match target_format {
+            ReportFormat::Json => Ok(unleash_protocol::canonicalize_to_vec(&redacted_val)?),
+            ReportFormat::Markdown => {
+                let pretty = serde_json::to_string_pretty(&redacted_val)?;
+                let mut md = format!(
+                    "# Rapport {}\n\n- Sujet : `{}` `{}`\n- Stream : `{}` @ `{}`\n",
+                    report.report_id,
+                    redact_secrets_in_text(&report.subject_kind),
+                    redact_secrets_in_text(&report.subject_id),
+                    report.as_of_stream_id,
+                    report.as_of_sequence.as_u64(),
+                );
+                let _ = write!(md, "\n```json\n{pretty}\n```\n");
+                Ok(md.into_bytes())
+            }
+            ReportFormat::Html => {
+                let pretty = serde_json::to_string_pretty(&redacted_val)?;
+                let html = format!(
+                    "<!doctype html><html><body><h1>Rapport {}</h1><p>{}:{}</p><p>seq={}</p><pre>{}</pre></body></html>",
+                    report.report_id,
+                    escape_html(&redact_secrets_in_text(&report.subject_kind)),
+                    escape_html(&redact_secrets_in_text(&report.subject_id)),
+                    report.as_of_sequence.as_u64(),
+                    escape_html(&pretty),
+                );
+                Ok(html.into_bytes())
+            }
+        };
+    }
+
+    let redacted_text = redact_secrets_in_text(&String::from_utf8_lossy(raw_bytes));
+    match target_format {
+        ReportFormat::Json => Ok(unleash_protocol::canonicalize_to_vec(&json!({
+            "report_id": report.report_id,
+            "source_format": report.format.as_str(),
+            "subject_kind": redact_secrets_in_text(&report.subject_kind),
+            "subject_id": redact_secrets_in_text(&report.subject_id),
+            "as_of_stream_id": report.as_of_stream_id,
+            "as_of_sequence": report.as_of_sequence,
+            "body": redacted_text,
+        }))?),
+        ReportFormat::Markdown => Ok(redacted_text.into_bytes()),
+        ReportFormat::Html => {
+            if report.format == ReportFormat::Html {
+                Ok(redacted_text.into_bytes())
+            } else {
+                let html = format!(
+                    "<!doctype html><html><body><h1>Rapport {}</h1><p>{}:{}</p><pre>{}</pre></body></html>",
+                    report.report_id,
+                    escape_html(&redact_secrets_in_text(&report.subject_kind)),
+                    escape_html(&redact_secrets_in_text(&report.subject_id)),
+                    escape_html(&redacted_text),
+                );
+                Ok(html.into_bytes())
+            }
+        }
     }
 }
 

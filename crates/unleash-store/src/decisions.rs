@@ -10,14 +10,15 @@ use unleash_domain::{
     ActionId, ActorId, AuthorityGeneration, CommandId, GoalId, MissionId, ProjectId, ReceiptId,
     RequestId, Revision, Sha256Digest, TimestampMs,
 };
-use unleash_protocol::{CommandReceipt, ReasonCode, ReceiptState, Sensitivity, canonical_sha256};
+use unleash_protocol::{CommandReceipt, ReasonCode, ReceiptState, Sensitivity};
 use uuid::Uuid;
 
 use crate::config::{StoreConfig, WriteCriticality};
 use crate::conversations::{
     CompletionPolicy, TxCommandMeta, bounded_limit, check_command_replay_tx,
-    commit_event_and_receipt_tx, compute_next_offset, parse_prefixed_uuid, parse_uuid,
-    read_goal_conn, read_mission_conn, require_active_principal_tx,
+    commit_event_and_receipt_tx, compute_next_offset, compute_request_command_digest,
+    parse_prefixed_uuid, parse_uuid, read_goal_conn, read_mission_conn,
+    require_active_principal_tx,
 };
 use crate::{SnapshotProjection, StoreError, UnleashStore};
 
@@ -333,7 +334,7 @@ impl UnleashStore {
                 message: "RecordGoalDecision exige un reason non vide".to_owned(),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("RecordGoalDecision", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_record_goal_decision(tx, &config, now_ms, &req, command_digest)
@@ -356,7 +357,7 @@ impl UnleashStore {
                 message: "RecordMissionDecision exige un reason non vide".to_owned(),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("RecordMissionDecision", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_record_mission_decision(tx, &config, now_ms, &req, command_digest)
@@ -387,7 +388,8 @@ impl UnleashStore {
                     .to_owned(),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest =
+            compute_request_command_digest("RecordDeclassificationDecision", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_record_declassification_decision(tx, &config, now_ms, &req, command_digest)
@@ -437,11 +439,15 @@ fn tx_record_goal_decision(
     )? {
         let decision_id = parse_prefixed_uuid(receipt.result_ref.as_deref(), "decision:")?;
         let decision = read_decision_conn(tx, decision_id)?;
-        let goal = read_goal_conn(tx, req.goal_id)?;
+        let resulting_subject_state = decision
+            .payload_json
+            .get("resulting_state")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         return Ok(DomainDecisionResult {
             receipt,
             decision,
-            resulting_subject_state: Some(goal.state),
+            resulting_subject_state,
             replayed: true,
         });
     }
@@ -480,6 +486,7 @@ fn tx_record_goal_decision(
 
     if req.verdict == ClosureVerdict::Accept {
         ensure_no_unresolved_goal_actions_tx(tx, req.goal_id)?;
+        ensure_goal_quiescent_tx(tx, req.goal_id)?;
         if !req.criteria_satisfied {
             return Err(StoreError::ContractViolation {
                 reason: Some(ReasonCode::DoneNotMet),
@@ -596,11 +603,15 @@ fn tx_record_mission_decision(
     )? {
         let decision_id = parse_prefixed_uuid(receipt.result_ref.as_deref(), "decision:")?;
         let decision = read_decision_conn(tx, decision_id)?;
-        let mission = read_mission_conn(tx, req.mission_id)?;
+        let resulting_subject_state = decision
+            .payload_json
+            .get("resulting_state")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         return Ok(DomainDecisionResult {
             receipt,
             decision,
-            resulting_subject_state: Some(mission.state),
+            resulting_subject_state,
             replayed: true,
         });
     }
@@ -623,19 +634,27 @@ fn tx_record_mission_decision(
         });
     }
 
-    let current_epoch: Option<i64> = tx.query_row(
+    let active_epoch: Option<i64> = tx.query_row(
         "SELECT MAX(assignment_epoch) FROM mission_assignments
           WHERE mission_id = ?1 AND state = 'active'",
         [req.mission_id.to_string()],
         |r| r.get(0),
     )?;
-    if let Some(active_epoch) = current_epoch
-        && u64::try_from(active_epoch).unwrap_or(0) != req.owner_epoch
-    {
+    let expected_epoch_i64: i64 = match active_epoch {
+        Some(ep) => ep,
+        None => tx.query_row(
+            "SELECT COALESCE(MAX(assignment_epoch), 0) FROM mission_assignments
+              WHERE mission_id = ?1",
+            [req.mission_id.to_string()],
+            |r| r.get(0),
+        )?,
+    };
+    let expected_epoch = u64::try_from(expected_epoch_i64).unwrap_or(0);
+    if expected_epoch != req.owner_epoch {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::OwnerEpochChanged),
             message: format!(
-                "owner_epoch périmé pour mission {} : attendu {}, courant {active_epoch}",
+                "owner_epoch périmé pour mission {} : attendu {}, courant {expected_epoch}",
                 req.mission_id, req.owner_epoch
             ),
         });
@@ -649,17 +668,18 @@ fn tx_record_mission_decision(
         req.human_override,
     )?;
 
-    if req.verdict == ClosureVerdict::Accept {
+    if matches!(req.verdict, ClosureVerdict::Accept | ClosureVerdict::Fail) {
         ensure_no_unresolved_mission_actions_tx(tx, req.mission_id)?;
-        if !req.criteria_satisfied {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::DoneNotMet),
-                message: format!(
-                    "critères de fin non satisfaits pour mission {}",
-                    req.mission_id
-                ),
-            });
-        }
+        ensure_mission_quiescent_tx(tx, req.mission_id)?;
+    }
+    if req.verdict == ClosureVerdict::Accept && !req.criteria_satisfied {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DoneNotMet),
+            message: format!(
+                "critères de fin non satisfaits pour mission {}",
+                req.mission_id
+            ),
+        });
     }
 
     let next_state = match req.verdict {
@@ -883,7 +903,8 @@ fn verify_closure_authority_tx(
                 true
             } else if principal_kind == "agent" {
                 owner_agent_id.is_some_and(|owner| {
-                    decided_by_principal_id == owner || decided_by_principal_id.ends_with(owner)
+                    decided_by_principal_id == owner
+                        || decided_by_principal_id == format!("agent:{owner}")
                 })
             } else {
                 false
@@ -925,6 +946,67 @@ fn ensure_no_unresolved_goal_actions_tx(
             detail: format!(
                 "action en état outcome_unknown bloque l'acceptation du goal {goal_id}"
             ),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_goal_quiescent_tx(tx: &Transaction<'_>, goal_id: GoalId) -> Result<(), StoreError> {
+    let active_mission: Option<String> = tx
+        .query_row(
+            "SELECT mission_id FROM missions
+              WHERE goal_id = ?1
+                AND state NOT IN ('succeeded', 'failed', 'cancelled')
+              LIMIT 1",
+            [goal_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(mid) = active_mission {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DoneNotMet),
+            message: format!("goal {goal_id} non quiescent : mission {mid} encore non terminale"),
+        });
+    }
+    let active_run: Option<String> = tx
+        .query_row(
+            "SELECT r.run_id
+               FROM workflow_runs r
+               JOIN missions m ON m.mission_id = r.mission_id
+              WHERE m.goal_id = ?1
+                AND r.state NOT IN ('succeeded', 'failed', 'cancelled')
+              LIMIT 1",
+            [goal_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(rid) = active_run {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DoneNotMet),
+            message: format!("goal {goal_id} non quiescent : run {rid} encore non terminal"),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_mission_quiescent_tx(
+    tx: &Transaction<'_>,
+    mission_id: MissionId,
+) -> Result<(), StoreError> {
+    let active_run: Option<String> = tx
+        .query_row(
+            "SELECT run_id FROM workflow_runs
+              WHERE mission_id = ?1
+                AND state NOT IN ('succeeded', 'failed', 'cancelled')
+              LIMIT 1",
+            [mission_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(rid) = active_run {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DoneNotMet),
+            message: format!("mission {mission_id} non quiescente : run {rid} encore non terminal"),
         });
     }
     Ok(())

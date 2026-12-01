@@ -23,11 +23,13 @@ use unleash_domain::{
 use unleash_protocol::{CommandReceipt, ReasonCode, ReceiptState, Sensitivity, canonical_sha256};
 use uuid::Uuid;
 
+use crate::commands::read_daemon_state_conn;
 use crate::config::{StoreConfig, WriteCriticality};
 use crate::conversations::{
-    TxCommandMeta, bounded_limit, check_command_replay_conn, check_command_replay_tx,
-    commit_event_and_receipt_tx, compute_next_offset, escape_like, parse_uuid,
-    require_active_principal_tx, store_cas_bytes,
+    StagedCasObject, TxCommandMeta, bounded_limit, check_command_replay_conn,
+    check_command_replay_tx, commit_event_and_receipt_tx, compute_next_offset,
+    compute_request_command_digest, escape_like, parse_uuid, publish_staged_cas_tx,
+    release_staged_pin, require_active_principal_tx, stage_cas_bytes,
 };
 use crate::objects::read_verified_object_bytes_conn;
 use crate::{SnapshotProjection, StoreError, UnleashStore};
@@ -814,7 +816,7 @@ impl UnleashStore {
                 message: "RequestSkillEvaluation exige exactement draft_id ou registry_version_id, required_checks non vide, judge_policy et result valide".to_owned(),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest("RequestSkillEvaluation", &req)?;
         if let Some(replayed) = self.try_replay_evaluation_report(
             &req.actor_id,
             req.command_id,
@@ -854,7 +856,7 @@ impl UnleashStore {
             "judgment": req.judgment,
         });
         let report_bytes = unleash_protocol::canonicalize_to_vec(&report_doc)?;
-        let content_hash = store_cas_bytes(
+        let staged = stage_cas_bytes(
             self,
             &report_bytes,
             "application/json",
@@ -864,7 +866,8 @@ impl UnleashStore {
         )?;
 
         let config = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+        let staged_tx = staged.clone();
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             if let Some(receipt) = check_command_replay_tx(
                 tx,
                 &req.actor_id,
@@ -881,6 +884,7 @@ impl UnleashStore {
                 });
             }
 
+            let content_hash = publish_staged_cas_tx(tx, &config, now_ms, &staged_tx)?;
             let committed = commit_event_and_receipt_tx(
                 tx,
                 &config,
@@ -931,7 +935,12 @@ impl UnleashStore {
                 report,
                 replayed: false,
             })
-        })
+        });
+        match &outcome {
+            Ok(res) if !res.replayed => {}
+            _ => release_staged_pin(self, &staged),
+        }
+        outcome
     }
 
     /// Lit un brouillon de rôle exact (`GetRoleDraft`).
@@ -1071,7 +1080,7 @@ impl UnleashStore {
         req: CreateRegistryDraftRequest,
     ) -> Result<RegistryDraftResult, StoreError> {
         validate_scope_and_entry(req.scope_kind, &req.scope_owner_key, &req.entry_id)?;
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest(command_type, &req)?;
         if let Some(replayed) = self.try_replay_studio_draft(
             kind,
             &req.actor_id,
@@ -1086,7 +1095,7 @@ impl UnleashStore {
             .draft_id
             .unwrap_or_else(|| DraftId::from_uuid(self.config().id_generator.new_uuid()));
         let doc_bytes = unleash_protocol::canonicalize_to_vec(&req.document)?;
-        let content_hash = store_cas_bytes(
+        let staged = stage_cas_bytes(
             self,
             &doc_bytes,
             "application/json",
@@ -1096,7 +1105,8 @@ impl UnleashStore {
         )?;
 
         let config = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+        let staged_tx = staged.clone();
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_create_studio_draft(
                 tx,
                 &config,
@@ -1106,10 +1116,15 @@ impl UnleashStore {
                 event_type,
                 &req,
                 draft_id,
-                content_hash,
+                &staged_tx,
                 command_digest,
             )
-        })
+        });
+        match &outcome {
+            Ok(res) if !res.replayed => {}
+            _ => release_staged_pin(self, &staged),
+        }
+        outcome
     }
 
     fn save_studio_draft(
@@ -1119,7 +1134,7 @@ impl UnleashStore {
         event_type: &'static str,
         req: SaveRegistryDraftRequest,
     ) -> Result<RegistryDraftResult, StoreError> {
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest(command_type, &req)?;
         if let Some(replayed) = self.try_replay_studio_draft(
             kind,
             &req.actor_id,
@@ -1131,7 +1146,7 @@ impl UnleashStore {
         }
 
         let doc_bytes = unleash_protocol::canonicalize_to_vec(&req.document)?;
-        let content_hash = store_cas_bytes(
+        let staged = stage_cas_bytes(
             self,
             &doc_bytes,
             "application/json",
@@ -1141,7 +1156,8 @@ impl UnleashStore {
         )?;
 
         let config = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+        let staged_tx = staged.clone();
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_save_studio_draft(
                 tx,
                 &config,
@@ -1150,10 +1166,15 @@ impl UnleashStore {
                 command_type,
                 event_type,
                 &req,
-                content_hash,
+                &staged_tx,
                 command_digest,
             )
-        })
+        });
+        match &outcome {
+            Ok(res) if !res.replayed => {}
+            _ => release_staged_pin(self, &staged),
+        }
+        outcome
     }
 
     #[expect(
@@ -1167,7 +1188,7 @@ impl UnleashStore {
         event_type: &'static str,
         req: ValidateRegistryDraftRequest,
     ) -> Result<EvaluationReportResult, StoreError> {
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest(command_type, &req)?;
         if let Some(replayed) = self.try_replay_evaluation_report(
             &req.actor_id,
             req.command_id,
@@ -1216,7 +1237,7 @@ impl UnleashStore {
             },
         });
         let report_bytes = unleash_protocol::canonicalize_to_vec(&report_doc)?;
-        let report_hash = store_cas_bytes(
+        let staged = stage_cas_bytes(
             self,
             &report_bytes,
             "application/json",
@@ -1226,7 +1247,8 @@ impl UnleashStore {
         )?;
 
         let cfg = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+        let staged_tx = staged.clone();
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             if let Some(receipt) = check_command_replay_tx(
                 tx,
                 &req.actor_id,
@@ -1252,6 +1274,7 @@ impl UnleashStore {
                 });
             }
 
+            let report_hash = publish_staged_cas_tx(tx, &cfg, now_ms, &staged_tx)?;
             let committed = commit_event_and_receipt_tx(
                 tx,
                 &cfg,
@@ -1307,7 +1330,12 @@ impl UnleashStore {
                 report,
                 replayed: false,
             })
-        })
+        });
+        match &outcome {
+            Ok(res) if !res.replayed => {}
+            _ => release_staged_pin(self, &staged),
+        }
+        outcome
     }
 
     fn publish_studio_version(
@@ -1317,7 +1345,7 @@ impl UnleashStore {
         event_type: &'static str,
         req: PublishRegistryVersionRequest,
     ) -> Result<RegistryVersionResult, StoreError> {
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest(command_type, &req)?;
         if let Some(replayed) = self.try_replay_studio_version(
             kind,
             &req.actor_id,
@@ -1344,9 +1372,10 @@ impl UnleashStore {
             draft.entry_id,
             next_version
         );
-        // Publie la référence CAS exacte `owner_kind = 'registry_version'` pour compatibilité
-        // directe avec `workflow_validation_registry.rs`.
-        let published_hash = store_cas_bytes(
+        // Prépare le CAS sans publier de référence tant que la transaction writer n'a pas validé
+        // toutes les préconditions (`owner_kind = 'registry_version'` pour compatibilité
+        // directe avec `workflow_validation_registry.rs`).
+        let staged = stage_cas_bytes(
             self,
             &bundle_bytes,
             "application/json",
@@ -1356,7 +1385,8 @@ impl UnleashStore {
         )?;
 
         let cfg = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+        let staged_tx = staged.clone();
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             tx_publish_studio_version(
                 tx,
                 &cfg,
@@ -1366,12 +1396,21 @@ impl UnleashStore {
                 event_type,
                 &req,
                 &registry_version_id,
-                published_hash,
+                &staged_tx,
                 command_digest,
             )
-        })
+        });
+        match &outcome {
+            Ok(res) if !res.replayed => {}
+            _ => release_staged_pin(self, &staged),
+        }
+        outcome
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Transaction atomique Deprecate/Revoke : gardes d'état, révision monotone et reçu"
+    )]
     fn change_studio_version_state(
         &self,
         kind: StudioEntryKind,
@@ -1386,7 +1425,7 @@ impl UnleashStore {
                 message: format!("{command_type} exige registry_version_id et reason non vides"),
             });
         }
-        let command_digest = canonical_sha256(&req)?;
+        let command_digest = compute_request_command_digest(command_type, &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             if let Some(receipt) = check_command_replay_tx(
@@ -1440,11 +1479,18 @@ impl UnleashStore {
             )?;
 
             let agg_uuid = deterministic_version_uuid(&req.registry_version_id);
-            let next_rev = Revision::new(if target_state == PublicationState::Revoked {
-                3
-            } else {
-                2
-            });
+            let current_agg_rev: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(aggregate_revision), 1)
+                   FROM events
+                  WHERE aggregate_type = 'registry_version' AND aggregate_id = ?1",
+                [agg_uuid.to_string()],
+                |r| r.get(0),
+            )?;
+            let next_rev = Revision::new(
+                u64::try_from(current_agg_rev)
+                    .unwrap_or(1)
+                    .saturating_add(1),
+            );
 
             let committed = commit_event_and_receipt_tx(
                 tx,
@@ -1599,7 +1645,7 @@ fn tx_create_studio_draft(
     event_type: &str,
     req: &CreateRegistryDraftRequest,
     draft_id: DraftId,
-    content_hash: Sha256Digest,
+    staged: &StagedCasObject,
     command_digest: Sha256Digest,
 ) -> Result<RegistryDraftResult, StoreError> {
     if let Some(receipt) = check_command_replay_tx(
@@ -1623,6 +1669,8 @@ fn tx_create_studio_draft(
             replayed: true,
         });
     }
+
+    let content_hash = publish_staged_cas_tx(tx, config, now_ms, staged)?;
 
     tx.execute(
         "INSERT INTO registry_entries(entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
@@ -1701,7 +1749,7 @@ fn tx_save_studio_draft(
     command_type: &str,
     event_type: &str,
     req: &SaveRegistryDraftRequest,
-    content_hash: Sha256Digest,
+    staged: &StagedCasObject,
     command_digest: Sha256Digest,
 ) -> Result<RegistryDraftResult, StoreError> {
     if let Some(receipt) = check_command_replay_tx(
@@ -1727,6 +1775,7 @@ fn tx_save_studio_draft(
             command_id: Some(req.command_id),
         });
     }
+    let content_hash = publish_staged_cas_tx(tx, config, now_ms, staged)?;
     let next_rev = Revision::new(current.revision.as_u64().saturating_add(1));
 
     let committed = commit_event_and_receipt_tx(
@@ -1790,7 +1839,7 @@ fn tx_publish_studio_version(
     event_type: &str,
     req: &PublishRegistryVersionRequest,
     registry_version_id: &str,
-    published_hash: Sha256Digest,
+    staged: &StagedCasObject,
     command_digest: Sha256Digest,
 ) -> Result<RegistryVersionResult, StoreError> {
     if let Some(receipt) = check_command_replay_tx(
@@ -1823,7 +1872,9 @@ fn tx_publish_studio_version(
             command_id: Some(req.command_id),
         });
     }
-    if draft.content_hash != req.expected_content_hash || published_hash != draft.content_hash {
+    if draft.content_hash != req.expected_content_hash
+        || staged.handle.object_hash != draft.content_hash
+    {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::PublicationConflict),
             message: "le content_hash du brouillon ne correspond pas au digest attendu".to_owned(),
@@ -1832,18 +1883,29 @@ fn tx_publish_studio_version(
 
     let _ = require_active_principal_tx(tx, &req.author_principal_id)?;
 
-    let disc_exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM discovery_receipts WHERE discovery_receipt_id = ?1)",
-        [req.discovery_receipt_id.to_string()],
-        |r| r.get(0),
-    )?;
-    if !disc_exists {
+    let daemon = read_daemon_state_conn(tx)?;
+    let disc_gen_raw: Option<String> = tx
+        .query_row(
+            "SELECT authority_generation FROM discovery_receipts WHERE discovery_receipt_id = ?1",
+            [req.discovery_receipt_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(disc_gen_str) = disc_gen_raw else {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::DiscoveryRequired),
             message: format!(
                 "reçu de découverte F009 {} absent pour publication",
                 req.discovery_receipt_id
             ),
+        });
+    };
+    let disc_gen: AuthorityGeneration = disc_gen_str.parse()?;
+    if disc_gen != daemon.authority_generation {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: daemon.authority_generation,
+            actual: disc_gen,
+            command_id: Some(req.command_id),
         });
     }
 
@@ -1920,35 +1982,45 @@ fn tx_publish_studio_version(
         }
     }
 
-    // Contrôle anti-élargissement des permissions par rapport à la version précédente (F007).
+    // Contrôle anti-élargissement des permissions par rapport à la dernière version non révoquée (F007 M2).
     if current_max_u64 > 0 && !req.allow_permission_expansion {
-        let prev_hash_str: String = tx.query_row(
-            "SELECT content_hash FROM registry_versions
-              WHERE entry_kind = ?1 AND scope_kind = ?2 AND scope_owner_key = ?3
-                AND entry_id = ?4 AND version = ?5",
-            params![
-                kind.as_str(),
-                draft.scope_kind.as_str(),
-                draft.scope_owner_key,
-                draft.entry_id,
-                current_max_ver,
-            ],
-            |r| r.get(0),
-        )?;
-        let prev_doc = read_bundle_doc_conn(tx, config, prev_hash_str.parse()?)?;
-        let prev_perms: BTreeSet<&str> = prev_doc.permissions.iter().map(String::as_str).collect();
-        for perm in &doc.permissions {
-            if !prev_perms.contains(perm.as_str()) {
-                return Err(StoreError::CapabilityDenied {
-                    reason: ReasonCode::PermissionExpansionDenied,
-                    message: format!(
-                        "la publication de '{}' tente d'élargir la permission '{perm}' sans mandat",
-                        draft.entry_id
-                    ),
-                });
+        let prev_hash_opt: Option<String> = tx
+            .query_row(
+                "SELECT content_hash FROM registry_versions
+                  WHERE entry_kind = ?1 AND scope_kind = ?2 AND scope_owner_key = ?3
+                    AND entry_id = ?4 AND version <= ?5 AND publication_state != 'revoked'
+                  ORDER BY version DESC
+                  LIMIT 1",
+                params![
+                    kind.as_str(),
+                    draft.scope_kind.as_str(),
+                    draft.scope_owner_key,
+                    draft.entry_id,
+                    current_max_ver,
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(prev_hash_str) = prev_hash_opt {
+            let prev_doc = read_bundle_doc_conn(tx, config, prev_hash_str.parse()?)?;
+            let prev_perms: BTreeSet<&str> =
+                prev_doc.permissions.iter().map(String::as_str).collect();
+            for perm in &doc.permissions {
+                if !prev_perms.contains(perm.as_str()) {
+                    return Err(StoreError::CapabilityDenied {
+                        reason: ReasonCode::PermissionExpansionDenied,
+                        message: format!(
+                            "la publication de '{}' tente d'élargir la permission '{perm}' sans mandat",
+                            draft.entry_id
+                        ),
+                    });
+                }
             }
         }
     }
+
+    // Toutes les préconditions ont réussi : on publie maintenant la référence CAS atomiquement dans la tx.
+    let published_hash = publish_staged_cas_tx(tx, config, now_ms, staged)?;
 
     let next_version = current_max_u64.saturating_add(1);
     let agg_uuid = deterministic_version_uuid(registry_version_id);
@@ -2394,10 +2466,8 @@ fn read_evaluation_report_conn(
     let content_hash: Sha256Digest = hash_str.parse()?;
     let required_checks: Vec<String> =
         serde_json::from_str(&checks_json).unwrap_or_else(|_| vec![checks_json]);
-    let doc: Value = read_verified_object_bytes_conn(conn, config, content_hash)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(Value::Null);
+    let bytes = read_verified_object_bytes_conn(conn, config, content_hash)?;
+    let doc: Value = serde_json::from_slice(&bytes)?;
 
     Ok(EvaluationReportRecord {
         evaluation_report_id,
