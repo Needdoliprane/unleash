@@ -16,14 +16,25 @@ use serde_json::{Value, json};
 use unleash_domain::{ModelPolicy, ReconcileOutcome, Sha256Digest};
 use unleash_harness::ast::decode;
 use unleash_harness::compiler::{validate_local_references, validate_result_visibility};
+use unleash_harness::contract::VerdictStatus;
 use unleash_harness::engine::automation::csv::{
     ColumnType, CsvColumnSchema, CsvParseProfile, CsvSchema, import_csv_revision,
     neutralize_spreadsheet_cell,
+};
+use unleash_harness::engine::automation::evaluator::{
+    AutomationEvaluationRequest, EvaluationClaimCheck, EvaluationSampleData,
+    evaluate_automation_draft,
 };
 use unleash_harness::engine::automation::replay::{
     ActionInvocationOutcome, AdmissionPool, AdmissionUnitKind, EffectBarrierRegistry, EffectStatus,
     ReplayActionPort, ReplayExecutionBudget, ReconcileCsvConfig, ReconciliationDiscrepancy,
     TargetObservation, authorize_action_grants, execute_for_each_replay, execute_reconcile_csv,
+};
+use unleash_harness::engine::automation::supervision::{
+    ApprovalDecision, ApprovalGatePolicy, ArtifactRegistryStatus, BlockSpec, CheckpointPolicy,
+    EffectState, HumanChallenge, HumanReobservation, ObservationOutcome, ObservationReport,
+    RepairJobSpec, RepairMandate, SupervisionBudget, SupervisionCheckpoint, SupervisionSession,
+    SupervisionState, SupervisorDecision, authorize_repair_job, check_artifact_eligibility,
 };
 use unleash_harness::engine::automation::{
     AutomationError, ExecutionMode, IsolationGuarantee, ModelCallOutcome, ModelCallPort,
@@ -583,10 +594,12 @@ fn t_f019_005_csv_reconcile_nominal_discrepancies_duplicates_malformed_and_bound
     // 3. Doublons : rejetés sous DuplicateKeyPolicy::Block, consignés sous DuplicateKeyPolicy::Report
     let left_dup = b"invoice_id,amount_minor\n0012,100\n0012,200\n";
     let right_ok = b"invoice_id,amount_minor\n0012,100\n";
-    let dup_blocked = execute_reconcile_csv(left_dup, right_ok, &cfg_comma, &mut gate);
+    let mut cfg_dup = cfg_comma.clone();
+    cfg_dup.compare_columns = Vec::new();
+    let dup_blocked = execute_reconcile_csv(left_dup, right_ok, &cfg_dup, &mut gate);
     assert!(matches!(dup_blocked, Err(AutomationError::InputInvalid { .. })));
 
-    let mut cfg_report_dup = cfg_comma.clone();
+    let mut cfg_report_dup = cfg_dup.clone();
     cfg_report_dup.duplicate_policy = DuplicateKeyPolicy::Report;
     let dup_report = execute_reconcile_csv(left_dup, right_ok, &cfg_report_dup, &mut gate)
         .expect("doublon consigné sous DuplicateKeyPolicy::Report");
@@ -596,7 +609,7 @@ fn t_f019_005_csv_reconcile_nominal_discrepancies_duplicates_malformed_and_bound
     // 4. Erreur tardive à la dernière ligne, quote non fermée, quantité négative, dépassement max_items/max_bytes
     let late_col_mismatch = b"invoice_id,amount_minor\n0001,100\n0002\n";
     assert!(matches!(
-        execute_reconcile_csv(late_col_mismatch, right_ok, &cfg_comma, &mut gate),
+        execute_reconcile_csv(late_col_mismatch, right_ok, &cfg_dup, &mut gate),
         Err(AutomationError::InputInvalid { .. })
     ));
 
@@ -844,6 +857,7 @@ fn t_f019_007_replay_worker_admission_pool_and_distinct_counters() {
     let def_10k = compile_replay_rows(10_000, 100);
     let items_101: Vec<Value> = (0..101).map(|i| json!({"row_id": i})).collect();
     let mut port_101 = ScriptedReplayPort::uniform_success(101);
+    let mut barrier_101 = EffectBarrierRegistry::default();
     let res_101 = execute_for_each_replay(
         &def_10k,
         &items_101,
@@ -855,7 +869,7 @@ fn t_f019_007_replay_worker_admission_pool_and_distinct_counters() {
         },
         &mut port_101,
         &mut gate,
-        &mut barrier,
+        &mut barrier_101,
     )
     .expect("101 éléments");
     assert_eq!(res_101.batch_count, 2);
@@ -1050,4 +1064,759 @@ fn t_f019_014_isolation_unavailable_refuses_unqualified_zero_model_attestation()
     let err2 = validate_workflow_for_mode(&def, ExecutionMode::DeterministicReplay, &opaque_unbounded)
         .expect_err("script non confiné ne peut être attesté zéro modèle");
     assert_eq!(err2.reason_code(), "AUTOMATION_PROFILE_UNAVAILABLE");
+}
+
+struct DecisionReplayPort {
+    decisions: Vec<Value>,
+    cursor: usize,
+    requests: Vec<ModelCallRequest>,
+}
+
+impl DecisionReplayPort {
+    fn new(decisions: Vec<Value>) -> Self {
+        Self {
+            decisions,
+            cursor: 0,
+            requests: Vec::new(),
+        }
+    }
+}
+
+impl ModelCallPort for DecisionReplayPort {
+    fn invoke(&mut self, request: &ModelCallRequest) -> Result<ModelCallOutcome, AutomationError> {
+        self.requests.push(request.clone());
+        let payload = self
+            .decisions
+            .get(self.cursor)
+            .cloned()
+            .unwrap_or_else(|| json!({"decision": "escalate", "reason": "épuisé", "evidence_bundle_id": "eb-0", "observed_revision": 1}));
+        self.cursor += 1;
+        Ok(ModelCallOutcome {
+            payload,
+            cost_microusd: request.estimated_cost_microusd,
+            output_tokens: 32,
+        })
+    }
+}
+
+fn observed_ok(step_id: &str, rev: u64, action_refs: Vec<String>) -> ObservationReport {
+    ObservationReport {
+        schema_version: "unleash.automation-observation.v1".to_owned(),
+        run_id: "run-sup-1".to_owned(),
+        step_activation_id: step_id.to_owned(),
+        observed_revision: rev,
+        outcome: ObservationOutcome::Observed,
+        safe_to_continue: true,
+        effect_state: EffectState::None,
+        reason: "bloc observé".to_owned(),
+        action_refs,
+        assertion_refs: vec!["assert-ok".to_owned()],
+        log_refs: Vec::new(),
+        capture_limits: Vec::new(),
+        mandatory_assertions_passed: true,
+    }
+}
+
+fn three_blocks_of_four() -> Vec<BlockSpec> {
+    (0..3)
+        .map(|i| BlockSpec {
+            block_id: format!("block-{i}"),
+            action_count: 4,
+            checkpoint_policy: CheckpointPolicy::LeaderReview,
+            approval_gate: ApprovalGatePolicy::None,
+            declared_corrective_branches: vec!["branch-retry-safe".to_owned()],
+            declared_exception_routes: vec!["STOCK_LIMITED".to_owned()],
+        })
+        .collect()
+}
+
+// T-F019-001 / AC-F019-001 / REQ-AUTO-001 — Séparation replay vs supervision par blocs (12 actions / 3 blocs)
+#[test]
+fn t_f019_001_replay_vs_supervised_block_frequency_and_decisions() {
+    let wf_digest = Sha256Digest::from_bytes(b"wf-supervised-v1");
+    let data_digest = Sha256Digest::from_bytes(b"data-rev-1");
+
+    // 1. Interdit de créer une session de supervision sous DeterministicReplay ou ModelPolicy::Forbidden
+    assert!(matches!(
+        SupervisionSession::new(
+            ExecutionMode::DeterministicReplay,
+            ModelPolicy::Forbidden,
+            "demo.supervised.report".to_owned(),
+            1,
+            wf_digest,
+            data_digest,
+            three_blocks_of_four(),
+            SupervisionBudget {
+                max_iterations: 10,
+                max_supervisor_calls: 3,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+        ),
+        Err(AutomationError::ModePolicyMismatch { .. })
+    ));
+
+    // 2. 12 actions mécaniques en 3 blocs => au plus 3 appels superviseur (jamais 12 appels par clic)
+    let mut port = DecisionReplayPort::new(vec![
+        json!({
+            "decision": "continue",
+            "reason": "lot 1 conforme",
+            "evidence_bundle_id": "block-0:1",
+            "observed_revision": 1
+        }),
+        json!({
+            "decision": "correct",
+            "reason": "appliquer la branche corrective publiée",
+            "evidence_bundle_id": "block-1:2",
+            "observed_revision": 2,
+            "corrective_branch_id": "branch-retry-safe"
+        }),
+        json!({
+            "decision": "continue",
+            "reason": "lot 3 conforme",
+            "evidence_bundle_id": "block-2:3",
+            "observed_revision": 3
+        }),
+    ]);
+    let mut gate =
+        ModelDispatchGate::bounded(ExecutionMode::SupervisedBlocks, 3, 1_000_000, &mut port)
+            .expect("gate supervisé");
+
+    let mut session = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_digest,
+        data_digest,
+        three_blocks_of_four(),
+        SupervisionBudget {
+            max_iterations: 6,
+            max_supervisor_calls: 3,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session supervisée valide");
+
+    for (idx, rev) in [(0, 1_u64), (1, 2_u64), (2, 3_u64)] {
+        let fence = session.fence();
+        let obs = observed_ok(&format!("act-{idx}"), rev, vec![]);
+        session.step_block(fence, obs).expect("bloc exécuté");
+        let decision = session
+            .invoke_supervisor(
+                fence,
+                &mut gate,
+                &ModelCallRequest {
+                    kind: ModelRequestKind::TextGeneration,
+                    caller_step: format!("block-{idx}"),
+                    request_ref: format!("rev-{rev}"),
+                    estimated_cost_microusd: 100_000,
+                },
+            )
+            .expect("décision leader autorisée");
+        assert!(matches!(
+            decision,
+            SupervisorDecision::Continue { .. } | SupervisorDecision::Correct { .. }
+        ));
+    }
+
+    assert!(matches!(
+        session.state(),
+        SupervisionState::Completed {
+            blocks_executed: 3,
+            total_actions_executed: 12
+        }
+    ));
+    assert_eq!(gate.dispatch_count(), 3);
+
+    // 3. Un 4e appel superviseur au-delà du plafond est refusé SupervisionBudgetExhausted.
+    let mut port_budget = DecisionReplayPort::new(vec![
+        json!({"decision": "continue", "reason": "ok", "evidence_bundle_id": "b0:1", "observed_revision": 1}),
+    ]);
+    let mut gate_4 =
+        ModelDispatchGate::bounded(ExecutionMode::SupervisedBlocks, 10, 1_000_000, &mut port_budget)
+            .expect("gate");
+    let mut blocks4 = three_blocks_of_four();
+    blocks4.push(blocks4[0].clone());
+    let mut ses4 = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_digest,
+        data_digest,
+        blocks4,
+        SupervisionBudget {
+            max_iterations: 10,
+            max_supervisor_calls: 1,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session");
+    let f = ses4.fence();
+    ses4.step_block(f, observed_ok("b0", 1, vec![])).expect("b0");
+    ses4.invoke_supervisor(
+        f,
+        &mut gate_4,
+        &ModelCallRequest {
+            kind: ModelRequestKind::TextGeneration,
+            caller_step: "b0".to_owned(),
+            request_ref: "1".to_owned(),
+            estimated_cost_microusd: 100,
+        },
+    )
+    .expect("1er appel OK");
+    ses4.step_block(f, observed_ok("b1", 2, vec![])).expect("b1");
+    let over = ses4.invoke_supervisor(
+        f,
+        &mut gate_4,
+        &ModelCallRequest {
+            kind: ModelRequestKind::TextGeneration,
+            caller_step: "b1".to_owned(),
+            request_ref: "2".to_owned(),
+            estimated_cost_microusd: 100,
+        },
+    );
+    assert!(matches!(over, Err(AutomationError::SupervisionBudgetExhausted { .. })));
+
+    // 4. Décision `continue` contredisant une assertion métier ou `correct` sur une branche inédite => refusés.
+    let mut bad_obs = observed_ok("b0", 1, vec!["act-1".to_owned()]);
+    bad_obs.mandatory_assertions_passed = false;
+    bad_obs.safe_to_continue = false;
+    let mut ses_bad = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_digest,
+        data_digest,
+        three_blocks_of_four(),
+        SupervisionBudget {
+            max_iterations: 6,
+            max_supervisor_calls: 3,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session");
+    let f2 = ses_bad.fence();
+    ses_bad.step_block(f2, bad_obs).expect("collecte terminée");
+    let override_err = ses_bad.apply_supervisor_decision(
+        f2,
+        SupervisorDecision::Continue {
+            reason: "ignorer échec assertion".to_owned(),
+            evidence_bundle_id: "block-0:1".to_owned(),
+            observed_revision: 1,
+        },
+    );
+    assert!(matches!(override_err, Err(AutomationError::ContractViolation { .. })));
+
+    let unlisted_branch_err = ses_bad.apply_supervisor_decision(
+        f2,
+        SupervisorDecision::Correct {
+            reason: "patch sauvage".to_owned(),
+            evidence_bundle_id: "block-0:1".to_owned(),
+            observed_revision: 1,
+            corrective_branch_id: "unlisted-hotpatch".to_owned(),
+        },
+    );
+    assert!(matches!(
+        unlisted_branch_err,
+        Err(AutomationError::ContractViolation { .. })
+    ));
+
+    // 5. Exception sans route déclarée => SuspendedFailure (aucun catch implicite)
+    let mut no_route_blocks = three_blocks_of_four();
+    no_route_blocks[0].declared_exception_routes.clear();
+    let mut ses_unhandled = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_digest,
+        data_digest,
+        no_route_blocks,
+        SupervisionBudget {
+            max_iterations: 6,
+            max_supervisor_calls: 3,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session");
+    let f3 = ses_unhandled.fence();
+    let fail_obs = ObservationReport {
+        schema_version: "unleash.automation-observation.v1".to_owned(),
+        run_id: "run-sup-1".to_owned(),
+        step_activation_id: "act-fail".to_owned(),
+        observed_revision: 1,
+        outcome: ObservationOutcome::ExpectedFailure,
+        safe_to_continue: false,
+        effect_state: EffectState::Known,
+        reason: "échec métier non routé".to_owned(),
+        action_refs: vec!["act-fail".to_owned()],
+        assertion_refs: Vec::new(),
+        log_refs: Vec::new(),
+        capture_limits: Vec::new(),
+        mandatory_assertions_passed: false,
+    };
+    let res_fail = ses_unhandled.step_block(f3, fail_obs);
+    assert!(matches!(
+        res_fail,
+        Err(AutomationError::BusinessPostconditionFailed { .. })
+    ));
+    assert!(matches!(
+        ses_unhandled.state(),
+        SupervisionState::SuspendedFailure { block_index: 0, .. }
+    ));
+}
+
+// T-F019-002 (suite) & T-F019-016 / T-F019-015 — evaluate_automation_draft dry-run sans effet externe
+#[test]
+fn t_f019_016_dry_run_evaluation_report_digest_and_contradiction_gate() {
+    let valid_params = json!({
+        "left_source": "/exports/left.csv",
+        "right_source": "/exports/right.csv",
+        "join_key": "invoice_id",
+        "compare_columns": ["account"],
+        "amount_columns": ["amount_minor"],
+        "separator": "comma",
+        "duplicate_policy": "block",
+        "max_items": 100,
+        "max_bytes": 65536
+    });
+
+    // 1. Évaluation dry-run nominale (zéro effet externe, zéro appel modèle, empreinte déterministe)
+    let nominal_req = AutomationEvaluationRequest {
+        draft_id: "draft-reconcile-01".to_owned(),
+        draft_revision: 1,
+        template_id: GuidedTemplateId::ReconcileCsv,
+        parameters: valid_params.clone(),
+        requested_mode: ExecutionMode::DeterministicReplay,
+        requested_model_policy: ModelPolicy::Forbidden,
+        expected_compiled_digest: None,
+        sample_data: EvaluationSampleData::ReconcileCsv {
+            left_csv: b"invoice_id,account,amount_minor\n0012,ACC-1,500\n".to_vec(),
+            right_csv: b"invoice_id,account,amount_minor\n0012,ACC-1,500\n".to_vec(),
+        },
+        claim_check: Some(EvaluationClaimCheck {
+            claimed_success: true,
+            expected_all_matched: Some(true),
+            evaluated_candidate_digest: None,
+        }),
+    };
+
+    let rep_a = evaluate_automation_draft(&nominal_req).expect("évaluation dry-run");
+    let rep_b = evaluate_automation_draft(&nominal_req).expect("évaluation idempotente");
+    assert_eq!(rep_a.overall_verdict, VerdictStatus::Pass);
+    assert!(rep_a.publish_eligible);
+    assert!(rep_a.qualification_only);
+    assert_eq!(rep_a.external_effects_count, 0);
+    assert_eq!(rep_a.model_dispatch_count, 0);
+    assert_eq!(rep_a.compiled_workflow_profile, "unleash.workflow.v1.2");
+    assert!(rep_a.verify_digest());
+    assert_eq!(rep_a.report_digest, rep_b.report_digest);
+
+    // 2. Contradiction oracle vs claim du générateur -> publication bloquée (T-F019-002)
+    let contradicted_req = AutomationEvaluationRequest {
+        draft_id: "draft-reconcile-01".to_owned(),
+        draft_revision: 2,
+        template_id: GuidedTemplateId::ReconcileCsv,
+        parameters: valid_params.clone(),
+        requested_mode: ExecutionMode::DeterministicReplay,
+        requested_model_policy: ModelPolicy::Forbidden,
+        expected_compiled_digest: rep_a.compiled_workflow_digest,
+        sample_data: EvaluationSampleData::ReconcileCsv {
+            left_csv: b"invoice_id,account,amount_minor\n0012,ACC-1,500\n".to_vec(),
+            right_csv: b"invoice_id,account,amount_minor\n0012,ACC-1,999\n".to_vec(),
+        },
+        claim_check: Some(EvaluationClaimCheck {
+            claimed_success: true,
+            expected_all_matched: Some(true),
+            evaluated_candidate_digest: Some(Sha256Digest::from_bytes(b"old-digest-from-other-draft")),
+        }),
+    };
+    let contradicted_rep =
+        evaluate_automation_draft(&contradicted_req).expect("rapport de contradiction");
+    assert_eq!(contradicted_rep.overall_verdict, VerdictStatus::Fail);
+    assert!(!contradicted_rep.publish_eligible);
+    assert_eq!(contradicted_rep.external_effects_count, 0);
+    assert!(!contradicted_rep.contradictions.is_empty());
+
+    // 3. Garde de non-dérive sur v1.2 : un digest attendu différent bloque l'évaluation
+    let drift_req = AutomationEvaluationRequest {
+        expected_compiled_digest: Some(Sha256Digest::from_bytes(b"tampered-v1.2-digest")),
+        ..nominal_req
+    };
+    let drift_rep = evaluate_automation_draft(&drift_req).expect("détection de dérive");
+    assert_eq!(drift_rep.overall_verdict, VerdictStatus::Fail);
+    assert!(!drift_rep.publish_eligible);
+}
+
+// T-F019-004 & T-F019-012 / REQ-AUTO-004, REQ-AUTO-012 — Reprise sur checkpoint sérialisable,
+// non-réexécution des blocs validés, nouveau fence, refus substitution v2/CSV
+#[test]
+fn t_f019_012_checkpoint_resume_without_reexecuting_blocks_and_new_fence() {
+    let wf_v1 = Sha256Digest::from_bytes(b"workflow-v1-pinned");
+    let wf_v2 = Sha256Digest::from_bytes(b"workflow-v2-newer");
+    let csv_v1 = Sha256Digest::from_bytes(b"csv-rev-1");
+    let csv_v2 = Sha256Digest::from_bytes(b"csv-rev-2");
+
+    let mut session = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_v1,
+        csv_v1,
+        three_blocks_of_four(),
+        SupervisionBudget {
+            max_iterations: 6,
+            max_supervisor_calls: 3,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session");
+
+    let old_fence = session.fence();
+    // Exécuter bloc 0 et bloc 1 puis checkpoint avant crash
+    for (idx, rev) in [(0, 1_u64), (1, 2_u64)] {
+        session
+            .step_block(old_fence, observed_ok(&format!("act-{idx}"), rev, vec![]))
+            .expect("bloc exécuté");
+        session
+            .apply_supervisor_decision(
+                old_fence,
+                SupervisorDecision::Continue {
+                    reason: "ok".to_owned(),
+                    evidence_bundle_id: format!("block-{idx}:{rev}"),
+                    observed_revision: rev,
+                },
+            )
+            .expect("décision appliquée");
+    }
+
+    let checkpoint = session.to_checkpoint().expect("checkpoint sérialisable");
+    let serialized = serde_json::to_vec(&checkpoint).expect("sérialisation checkpoint");
+    let restored_cp: SupervisionCheckpoint =
+        serde_json::from_slice(&serialized).expect("désérialisation fermée checkpoint");
+    assert_eq!(restored_cp.next_block_index, 2);
+    assert_eq!(restored_cp.completed_blocks.len(), 2);
+
+    // T-F019-004 : reprise avec v2 ou nouveau CSV refusée (aucune substitution en vol)
+    assert!(matches!(
+        SupervisionSession::resume_from_checkpoint(
+            restored_cp.clone(),
+            three_blocks_of_four(),
+            SupervisionBudget {
+                max_iterations: 6,
+                max_supervisor_calls: 3,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+            wf_v2,
+            csv_v1,
+        ),
+        Err(AutomationError::StaleEvidence { .. })
+    ));
+    assert!(matches!(
+        SupervisionSession::resume_from_checkpoint(
+            restored_cp.clone(),
+            three_blocks_of_four(),
+            SupervisionBudget {
+                max_iterations: 6,
+                max_supervisor_calls: 3,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+            wf_v1,
+            csv_v2,
+        ),
+        Err(AutomationError::StaleEvidence { .. })
+    ));
+
+    // Reprise conforme sur v1/csv_v1 : nouveau fence, bloc 2 exécuté sans rejouer 0 ni 1.
+    let mut resumed = SupervisionSession::resume_from_checkpoint(
+        restored_cp,
+        three_blocks_of_four(),
+        SupervisionBudget {
+            max_iterations: 6,
+            max_supervisor_calls: 3,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+        wf_v1,
+        csv_v1,
+    )
+    .expect("reprise conforme");
+    let new_fence = resumed.fence();
+    assert!(new_fence > old_fence);
+
+    // L'ancien worker au vieux fence est rejeté.
+    assert!(matches!(
+        resumed.step_block(old_fence, observed_ok("stale", 3, vec![])),
+        Err(AutomationError::StaleEvidence { .. })
+    ));
+
+    resumed
+        .step_block(new_fence, observed_ok("act-2", 3, vec![]))
+        .expect("seul le bloc 2 est exécuté");
+    resumed
+        .apply_supervisor_decision(
+            new_fence,
+            SupervisorDecision::Continue {
+                reason: "ok".to_owned(),
+                evidence_bundle_id: "block-2:3".to_owned(),
+                observed_revision: 3,
+            },
+        )
+        .expect("bloc 2 clos");
+    assert!(matches!(
+        resumed.state(),
+        SupervisionState::Completed {
+            blocks_executed: 3,
+            total_actions_executed: 12
+        }
+    ));
+}
+
+// T-F019-004 (digest pinning) — Empreintes exactes et absence de substitution silencieux
+#[test]
+fn t_f019_004_pinned_versions_digests_and_non_drift_on_resume() {
+    let wf_v1 = Sha256Digest::from_bytes(b"wf-pinned-1");
+    let data_v1 = Sha256Digest::from_bytes(b"data-pinned-1");
+    let session = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_v1,
+        data_v1,
+        three_blocks_of_four(),
+        SupervisionBudget {
+            max_iterations: 6,
+            max_supervisor_calls: 3,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session");
+
+    let mut tampered = session.to_checkpoint().expect("cp");
+    tampered.next_block_index = 2;
+    assert!(!tampered.verify_integrity());
+    assert!(matches!(
+        SupervisionSession::resume_from_checkpoint(
+            tampered,
+            three_blocks_of_four(),
+            SupervisionBudget {
+                max_iterations: 6,
+                max_supervisor_calls: 3,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+            wf_v1,
+            data_v1,
+        ),
+        Err(AutomationError::StaleEvidence { .. })
+    ));
+}
+
+// T-F019-013 / AC-F019-013 / REQ-AUTO-013 — Réparation séparée sous mandat, v1 intact
+#[test]
+fn t_f019_013_repair_mandate_isolation_keeps_pinned_v1_run_immutable() {
+    let v1_digest = Sha256Digest::from_bytes(b"artifact-v1");
+    let no_mandate = RepairJobSpec {
+        source_workflow_id: "demo.supervised.report".to_owned(),
+        source_version: 1,
+        source_digest: v1_digest,
+        incident_ref: "inc-drift-1".to_owned(),
+        repair_draft_id: "draft-repair-1".to_owned(),
+        new_cost_microusd: 500_000,
+        mandate: RepairMandate::None,
+    };
+    assert!(matches!(
+        authorize_repair_job(&no_mandate),
+        Err(AutomationError::PermissionDenied { .. })
+    ));
+
+    let preauthorized = RepairJobSpec {
+        mandate: RepairMandate::PreauthorizedBounded {
+            policy_id: "policy.repair.v1".to_owned(),
+            max_cost_microusd: 1_000_000,
+        },
+        ..no_mandate.clone()
+    };
+    let plan = authorize_repair_job(&preauthorized).expect("réparation préautorisée");
+    assert_eq!(plan.source_version, 1);
+    assert_eq!(plan.target_draft_version, 2);
+    assert_eq!(plan.source_digest, v1_digest);
+
+    let over_budget = RepairJobSpec {
+        new_cost_microusd: 2_000_000,
+        ..preauthorized
+    };
+    assert!(matches!(
+        authorize_repair_job(&over_budget),
+        Err(AutomationError::SupervisionBudgetExhausted { .. })
+    ));
+}
+
+// T-F019-015 / AC-F019-015 / REQ-AUTO-015 — Rapport déterministe sans rédacteur LLM
+#[test]
+fn t_f019_015_deterministic_report_and_evaluation_digest_without_llm_writer() {
+    let mut spy = SpyModelPort::new();
+    let mut gate = ModelDispatchGate::forbidden(&mut spy);
+    let left = b"invoice_id,amount_minor\n0001,100\n0002,200\n";
+    let right = b"invoice_id,amount_minor\n0001,100\n0002,250\n";
+    let cfg = ReconcileCsvConfig {
+        left_profile: CsvParseProfile::default(),
+        right_profile: CsvParseProfile::default(),
+        join_key: "invoice_id".to_owned(),
+        compare_columns: Vec::new(),
+        amount_columns: vec!["amount_minor".to_owned()],
+        duplicate_policy: DuplicateKeyPolicy::Block,
+        max_items: 100,
+        max_bytes: 65536,
+        max_steps: 1000,
+    };
+    let report = execute_reconcile_csv(left, right, &cfg, &mut gate).expect("rapport");
+    let rebuilt = execute_reconcile_csv(left, right, &cfg, &mut gate).expect("reconstruction");
+    assert_eq!(report.report_digest, rebuilt.report_digest);
+    assert!(report.verify_digest());
+    assert_eq!(gate.dispatch_count(), 0);
+    assert!(spy.calls.is_empty());
+}
+
+// T-F019-017 / AC-F019-017 / REQ-AUTO-017 — Challenge humain, AcceptStep et réobservation identité
+#[test]
+fn t_f019_017_human_intervention_wait_and_identity_reobservation_before_resume() {
+    let wf_digest = Sha256Digest::from_bytes(b"wf-auth");
+    let data_digest = Sha256Digest::from_bytes(b"data-auth");
+    let mut blocks = three_blocks_of_four();
+    blocks[0].approval_gate = ApprovalGatePolicy::RequiredBeforeBlock {
+        gate_id: "gate-confirm-0".to_owned(),
+        reason: "confirmation initiale requise".to_owned(),
+    };
+    let mut session = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_digest,
+        data_digest,
+        blocks,
+        SupervisionBudget {
+            max_iterations: 6,
+            max_supervisor_calls: 3,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session");
+    let fence = session.fence();
+
+    // Garde ApprovalGate bloque avant exécution du bloc 0
+    assert!(matches!(
+        session.step_block(fence, observed_ok("b0", 1, vec![])),
+        Err(AutomationError::HumanStepRequired { .. })
+    ));
+    session
+        .grant_approval(ApprovalDecision {
+            gate_id: "gate-confirm-0".to_owned(),
+            actor_id: "user-1".to_owned(),
+            approved: true,
+            reason: "mandat confirmé".to_owned(),
+        })
+        .expect("approbation enregistrée");
+
+    // Expiration session / MFA en cours de route -> WaitingHumanEvidence
+    session
+        .raise_human_challenge(HumanChallenge {
+            reason: "MFA expirée".to_owned(),
+            expected_account: "acct@fixture.test".to_owned(),
+        })
+        .expect("challenge enregistré");
+    assert!(matches!(
+        session.state(),
+        SupervisionState::WaitingHumanEvidence {
+            intervention_declared_done: false,
+            ..
+        }
+    ));
+
+    // AcceptStep seul déclare la fin d'intervention sans lever le blocage !
+    session
+        .accept_step_intervention_done()
+        .expect("AcceptStep enregistré");
+    assert!(matches!(
+        session.state(),
+        SupervisionState::WaitingHumanEvidence {
+            intervention_declared_done: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        session.step_block(fence, observed_ok("b0", 1, vec![])),
+        Err(AutomationError::HumanStepRequired { .. })
+    ));
+
+    // Réobservation avec un autre compte => AccountMismatch, toujours bloqué
+    let wrong_acct = session.complete_human_reobservation(HumanReobservation {
+        observed_account: "other@fixture.test".to_owned(),
+        mandate_valid: true,
+        preconditions_met: true,
+    });
+    assert!(matches!(wrong_acct, Err(AutomationError::AccountMismatch { .. })));
+
+    // Réobservation conforme => Ready, le bloc 0 peut s'exécuter
+    session
+        .complete_human_reobservation(HumanReobservation {
+            observed_account: "acct@fixture.test".to_owned(),
+            mandate_valid: true,
+            preconditions_met: true,
+        })
+        .expect("réobservation conforme");
+    session
+        .step_block(fence, observed_ok("b0", 1, vec![]))
+        .expect("bloc 0 débloqué après réobservation");
+}
+
+// T-F019-018 / AC-F019-018 / REQ-AUTO-018 — Dépréciation, révocation, purge sans repli latest
+#[test]
+fn t_f019_018_deprecated_and_revoked_version_blocks_without_latest_fallback() {
+    check_artifact_eligibility(&ArtifactRegistryStatus::Published, true).expect("publié OK");
+    check_artifact_eligibility(&ArtifactRegistryStatus::Published, false).expect("publié reprise OK");
+
+    let dep = ArtifactRegistryStatus::Deprecated {
+        reason: "remplacée par v2".to_owned(),
+    };
+    assert!(matches!(
+        check_artifact_eligibility(&dep, true),
+        Err(AutomationError::VersionRevokedOrDeprecated { .. })
+    ));
+    check_artifact_eligibility(&dep, false).expect("run épinglé continue sur version dépréciée");
+
+    let rev = ArtifactRegistryStatus::Revoked {
+        reason: "faille de sécurité".to_owned(),
+    };
+    assert!(matches!(
+        check_artifact_eligibility(&rev, true),
+        Err(AutomationError::VersionRevokedOrDeprecated { .. })
+    ));
+    assert!(matches!(
+        check_artifact_eligibility(&rev, false),
+        Err(AutomationError::VersionRevokedOrDeprecated { .. })
+    ));
+
+    let purged = ArtifactRegistryStatus::Purged {
+        missing_object_ref: "sha256:0000".to_owned(),
+    };
+    assert!(matches!(
+        check_artifact_eligibility(&purged, false),
+        Err(AutomationError::BundleUnavailable { .. })
+    ));
 }
