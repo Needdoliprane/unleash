@@ -337,7 +337,7 @@ pub fn workflow_definition() -> Value {
             "code": "DEVSEED_STOP",
             "message": "Fin locale déterministe du workflow de développement."
         },
-        "completion": { "success_when": { "op": "exists", "path": "/facts/done" } }
+        "completion": { "success_when": { "op": "exists", "path": "/results/stop/status" } }
     })
 }
 
