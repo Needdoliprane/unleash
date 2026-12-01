@@ -1542,21 +1542,21 @@ fn t_f019_016_dry_run_evaluation_report_digest_and_contradiction_gate() {
             )),
         }),
     };
-    let contradicted_rep =
+    let contradiction_report =
         evaluate_automation_draft(&contradicted_req).expect("rapport de contradiction");
-    assert_eq!(contradicted_rep.overall_verdict, VerdictStatus::Fail);
-    assert!(!contradicted_rep.publish_eligible);
-    assert_eq!(contradicted_rep.external_effects_count, 0);
-    assert!(!contradicted_rep.contradictions.is_empty());
+    assert_eq!(contradiction_report.overall_verdict, VerdictStatus::Fail);
+    assert!(!contradiction_report.publish_eligible);
+    assert_eq!(contradiction_report.external_effects_count, 0);
+    assert!(!contradiction_report.contradictions.is_empty());
 
     // 3. Garde de non-dérive sur v1.2 : un digest attendu différent bloque l'évaluation
     let drift_req = AutomationEvaluationRequest {
         expected_compiled_digest: Some(Sha256Digest::from_bytes(b"tampered-v1.2-digest")),
         ..nominal_req
     };
-    let drift_rep = evaluate_automation_draft(&drift_req).expect("détection de dérive");
-    assert_eq!(drift_rep.overall_verdict, VerdictStatus::Fail);
-    assert!(!drift_rep.publish_eligible);
+    let drift_report = evaluate_automation_draft(&drift_req).expect("détection de dérive");
+    assert_eq!(drift_report.overall_verdict, VerdictStatus::Fail);
+    assert!(!drift_report.publish_eligible);
 
     // 4. Dry-run v1.2 ReplayRows sans effet externe
     let replay_eval = evaluate_automation_draft(&AutomationEvaluationRequest {
