@@ -2,14 +2,16 @@
 //! - Automatisations réutilisables et points de contrôle de supervision (F019) ;
 //! - Décisions d'étapes, contrôle de run, normalisation et simulations de workflow (F005/F006) ;
 //! - Import de secrets, évaluations d'autorisation, reprise, contexte, opérations,
-//!   vue d'ensemble, terminaux et processus (F017/F018/F003/F011).
+//!   vue d'ensemble, terminaux et processus (F017/F018/F003/F011) ;
+//! - Invariants adverses : lignée d'autorité avant lookup (`REQ-REC-005`/`007`), digest
+//!   canonique sans `request_id`, atomicité CAS, `outcome_unknown`, gels `recovery_scope_freezes`.
 
 use rusqlite::params;
 use serde_json::json;
 use unleash_domain::{
     ActionId, ActorId, AgentId, AuthorityGeneration, CommandId, InvocationId, ManifestId,
-    MissionId, ProcessId, ProcessRunUuid, ProjectId, RequestId, Revision, RunId, RunState,
-    SessionId, Sha256Digest, StepId, StepState, TerminalId, TimestampMs,
+    MissionId, ProcessId, ProcessRunUuid, ProjectId, ReceiptId, RequestId, Revision, RunId,
+    RunState, SessionId, Sha256Digest, StepId, StepState, TerminalId, TimestampMs,
 };
 use unleash_protocol::ReasonCode;
 use unleash_store::automations::{
@@ -35,7 +37,9 @@ use unleash_store::workflow_simulations::{
     NormalizeWorkflowDraftRequest, PauseRunRequest, RequestCorrectionRequest, ResumeRunRequest,
     SimulateWorkflowRequest, WorkflowSimulationStatus, WorkflowSimulationTarget,
 };
-use unleash_store::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
+use unleash_store::{
+    ReceiptInspectionOutcome, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 
@@ -74,6 +78,81 @@ fn seed_live_object(
     Ok(())
 }
 
+fn seed_scope_freeze(
+    store: &UnleashStore,
+    fx: &CoreFixture,
+    restore_id: &str,
+    scope_id: &str,
+    global_freeze: bool,
+) -> TestResult {
+    let rest_id = restore_id.to_owned();
+    let sc_id = scope_id.to_owned();
+    let target_auth = fx.authority.to_string();
+    let source_auth = AuthorityGeneration::from_uuid(Uuid::from_u128(0xDEAD_BEEF)).to_string();
+    let cap_hash = fx.obj_hash_1.as_prefixed_str();
+    let g_flag = i64::from(global_freeze);
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        tx.execute(
+            "INSERT OR IGNORE INTO restore_imports
+             (restore_id, command_receipt_id, backup_id, source_authority_generation,
+              target_authority_generation, capsule_object_hash, coverage, state,
+              frozen_scopes_json, revision)
+             VALUES (?1, 'rcpt-restore-seed', 'bkp-seed', ?2, ?3, ?4, 'partial', 'activated', '[]', 1)",
+            params![rest_id, source_auth, target_auth, cap_hash],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO recovery_scope_freezes
+             (scope_id, restore_id, reason, global_freeze, state, created_at_ms)
+             VALUES (?1, ?2, 'gel de test 2F', ?3, 'frozen', ?4)",
+            params![sc_id, rest_id, g_flag, now.as_i64()],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn dispose_scope_freeze(store: &UnleashStore, scope_id: &str) -> TestResult {
+    let sc_id = scope_id.to_owned();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        tx.execute(
+            "UPDATE recovery_scope_freezes
+             SET state = 'disposed', disposed_at_ms = ?1
+             WHERE scope_id = ?2",
+            params![now.as_i64(), sc_id],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn seed_workflow_validation_report(
+    store: &UnleashStore,
+    project_id: ProjectId,
+    report_id: &str,
+    report_json: &serde_json::Value,
+) -> TestResult {
+    let proj_str = project_id.to_string();
+    let rep_id = report_id.to_owned();
+    let rep_str = serde_json::to_string(report_json)?;
+    let cat_digest = sha_fill('c')?.as_prefixed_str();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+        tx.execute(
+            "INSERT OR IGNORE INTO workflow_validation_catalogues
+             (project_id, catalogue_digest, manifest_jcs)
+             VALUES (?1, ?2, X'7B7D')",
+            params![proj_str, cat_digest],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO workflow_validation_reports
+             (validation_report_id, project_id, catalogue_digest, report_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![rep_id, proj_str, cat_digest, rep_str],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 struct CoreFixture {
     project_id: ProjectId,
     mission_id: MissionId,
@@ -82,6 +161,8 @@ struct CoreFixture {
     manifest_id: ManifestId,
     run_id: RunId,
     eval_run_id: RunId,
+    eval_run_id_2: RunId,
+    eval_run_id_3: RunId,
     step_id: StepId,
     eval_step_id: StepId,
     invocation_id: InvocationId,
@@ -114,6 +195,8 @@ fn seed_core_fixture(store: &UnleashStore) -> Result<CoreFixture, Box<dyn std::e
     let manifest_id = ManifestId::from_uuid(Uuid::from_u128(0x0500));
     let run_id = RunId::from_uuid(Uuid::from_u128(0x0600));
     let eval_run_id = RunId::from_uuid(Uuid::from_u128(0x0601));
+    let eval_run_id_2 = RunId::from_uuid(Uuid::from_u128(0x0602));
+    let eval_run_id_3 = RunId::from_uuid(Uuid::from_u128(0x0603));
     let step_id = StepId::from_uuid(Uuid::from_u128(0x0700));
     let eval_step_id = StepId::from_uuid(Uuid::from_u128(0x0701));
     let invocation_id = InvocationId::from_uuid(Uuid::from_u128(0x0800));
@@ -144,6 +227,8 @@ fn seed_core_fixture(store: &UnleashStore) -> Result<CoreFixture, Box<dyn std::e
     let man_id = manifest_id.to_string();
     let r_id = run_id.to_string();
     let er_id = eval_run_id.to_string();
+    let er_id_2 = eval_run_id_2.to_string();
+    let er_id_3 = eval_run_id_3.to_string();
     let step_str = step_id.to_string();
     let est_id = eval_step_id.to_string();
     let inv_id = invocation_id.to_string();
@@ -212,11 +297,15 @@ fn seed_core_fixture(store: &UnleashStore) -> Result<CoreFixture, Box<dyn std::e
             "INSERT INTO workflow_runs
              (run_id, mission_id, workflow_version_id, purpose, selection_reason, effective_bundle_hash,
               state, revision, started_at_ms)
-             VALUES (?1, ?3, ?4, 'operational', 'run nominal', ?6, 'running', 1, ?7),
-                    (?2, ?3, ?5, 'evaluation', 'run qualification', ?6, 'running', 1, ?7)",
+             VALUES (?1, ?5, ?6, 'operational', 'run nominal', ?8, 'running', 1, ?9),
+                    (?2, ?5, ?7, 'evaluation', 'run qualification 1', ?8, 'running', 1, ?9),
+                    (?3, ?5, ?7, 'evaluation', 'run qualification 2', ?8, 'running', 1, ?9),
+                    (?4, ?5, ?7, 'evaluation', 'run qualification 3', ?8, 'running', 1, ?9)",
             params![
                 r_id,
                 er_id,
+                er_id_2,
+                er_id_3,
                 m_id,
                 wf_id,
                 qwf_id,
@@ -333,6 +422,8 @@ fn seed_core_fixture(store: &UnleashStore) -> Result<CoreFixture, Box<dyn std::e
         manifest_id,
         run_id,
         eval_run_id,
+        eval_run_id_2,
+        eval_run_id_3,
         step_id,
         eval_step_id,
         invocation_id,
@@ -364,17 +455,18 @@ fn req_id(n: u128) -> RequestId {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "Scénario complet bout-en-bout F019 du brouillon à la révocation"
+    reason = "Scénario complet bout-en-bout F019 du brouillon à la révocation avec preuves adverses"
 )]
 fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
     let (_dir, store) = open_test_store("store-2f-f019-lifecycle")?;
     let fx = seed_core_fixture(&store)?;
 
-    // 1. CreateAutomationDraft + idempotent replay + GetAutomationDraft
+    // 1. CreateAutomationDraft + idempotent replay with NEW request_id + inspect_command_receipt
     let create_req = CreateAutomationDraftRequest {
         command_id: cmd_id(1),
         request_id: req_id(1),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "ad-invoice-1".to_owned(),
         project_id: fx.project_id,
         entry_id: "invoice-reconcile".to_owned(),
@@ -392,9 +484,17 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
     assert_eq!(created.draft.revision, Revision::new(1));
     assert_eq!(created.draft.state, AutomationDraftState::Draft);
 
-    let replayed = store.create_automation_draft(create_req)?;
+    // Retry IPC avec un NOUVEAU request_id -> rejeu idempotent valide (B1/E2)
+    let mut retry_req = create_req;
+    retry_req.request_id = req_id(10_001);
+    let replayed = store.create_automation_draft(retry_req)?;
     assert!(replayed.replayed);
     assert_eq!(replayed.receipt.receipt_id, created.receipt.receipt_id);
+
+    let inspected = store.inspect_command_receipt(&fx.actor_id, cmd_id(1))?;
+    assert!(
+        matches!(inspected, ReceiptInspectionOutcome::Full(ref info) if info.receipt.receipt_id == created.receipt.receipt_id)
+    );
 
     let fetched = store.get_automation_draft("ad-invoice-1")?;
     assert_eq!(fetched.value.entry_id, "invoice-reconcile");
@@ -405,6 +505,7 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
         command_id: cmd_id(2),
         request_id: req_id(2),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "ad-invoice-1".to_owned(),
         expected_revision: Revision::new(99),
         content_hash: fx.obj_hash_2,
@@ -419,6 +520,7 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
         command_id: cmd_id(3),
         request_id: req_id(3),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "ad-invoice-1".to_owned(),
         expected_revision: Revision::new(1),
         content_hash: fx.obj_hash_2,
@@ -432,6 +534,7 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
         command_id: cmd_id(4),
         request_id: req_id(4),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "ad-learn-1".to_owned(),
         project_id: fx.project_id,
         entry_id: "invoice-reconcile".to_owned(),
@@ -449,6 +552,7 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
         command_id: cmd_id(5),
         request_id: req_id(5),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "ad-invoice-1".to_owned(),
         expected_draft_revision: Revision::new(2),
         automation_version_id: "auto-ver-1".to_owned(),
@@ -472,11 +576,31 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
         Err(StoreError::ContractViolation { .. })
     ));
 
-    // 5. ValidateAutomationDraft -> inserts evaluation_reports & binds validation_report_id
+    // 5. ValidateAutomationDraft: incohérence passed=true vs result="failed" refusée (E3)
+    let inconsistent_val = store.validate_automation_draft(ValidateAutomationDraftRequest {
+        command_id: cmd_id(501),
+        request_id: req_id(501),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        draft_id: "ad-invoice-1".to_owned(),
+        expected_draft_revision: Revision::new(2),
+        evaluation_report_id: "eval-rep-inconsistent".to_owned(),
+        required_checks: json!(["schema"]),
+        judge_policy: "deterministic.v1".to_owned(),
+        result: "failed".to_owned(),
+        passed: true,
+        report_content_hash: fx.obj_hash_2,
+    });
+    assert!(matches!(
+        inconsistent_val,
+        Err(StoreError::InvalidArgument { .. })
+    ));
+
     let validated = store.validate_automation_draft(ValidateAutomationDraftRequest {
         command_id: cmd_id(6),
         request_id: req_id(6),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "ad-invoice-1".to_owned(),
         expected_draft_revision: Revision::new(2),
         evaluation_report_id: "eval-rep-draft-1".to_owned(),
@@ -493,11 +617,99 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
     );
     assert_eq!(validated.draft.revision, Revision::new(3));
 
-    // 6. EvaluateAutomationDraft (negative: replay with model_dispatch_count > 0 refused)
+    // 6. PublishAutomationVersion sans évaluation `passed` refusée (E3)
+    let no_eval_pub = store.publish_automation_version(PublishAutomationVersionRequest {
+        command_id: cmd_id(601),
+        request_id: req_id(601),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        draft_id: "ad-invoice-1".to_owned(),
+        expected_draft_revision: Revision::new(3),
+        automation_version_id: "auto-ver-no-eval".to_owned(),
+        registry_version_id: "reg-ver-no-eval".to_owned(),
+        scope_kind: "project".to_owned(),
+        scope_owner_key: fx.project_id.to_string(),
+        expected_previous_version: 0,
+        parameter_schema_hash: fx.obj_hash_1,
+        author_principal_id: fx.principal_id.clone(),
+        discovery_receipt_id: fx.discovery_receipt_id.clone(),
+        modes: vec![AutomationModePublicationSpec {
+            automation_mode: "replay".to_owned(),
+            workflow_version_id: fx.workflow_version_id.clone(),
+            model_policy: "forbidden".to_owned(),
+            driver_manifest_hash: fx.obj_hash_1,
+            contract_manifest_hash: fx.obj_hash_2,
+        }],
+    });
+    assert!(matches!(
+        no_eval_pub,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceUnavailable),
+            ..
+        })
+    ));
+
+    // Évaluation en échec ne suffit pas pour publier (E3)
+    store.evaluate_automation_draft(EvaluateAutomationDraftRequest {
+        command_id: cmd_id(602),
+        request_id: req_id(602),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        evaluation_id: "aeval-failed-1".to_owned(),
+        draft_id: "ad-invoice-1".to_owned(),
+        draft_revision: Revision::new(3),
+        candidate_content_hash: fx.obj_hash_2,
+        qualification_workflow_version_id: fx.qual_workflow_version_id.clone(),
+        evaluation_run_id: fx.eval_run_id_3,
+        data_revision_id: None,
+        automation_mode: AutomationMode::Replay,
+        model_policy: AutomationModelPolicy::Forbidden,
+        target_category: AutomationTargetCategory::Fixture,
+        target_ref: "fixture://invoices-v1".to_owned(),
+        evaluation_report_id: Some("eval-rep-draft-1".to_owned()),
+        model_dispatch_count: 0,
+        model_denied_attempt_count: 0,
+        state: AutomationEvaluationState::Failed,
+        limitations: vec![],
+        completed_at_ms: None,
+    })?;
+    let failed_eval_pub = store.publish_automation_version(PublishAutomationVersionRequest {
+        command_id: cmd_id(603),
+        request_id: req_id(603),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        draft_id: "ad-invoice-1".to_owned(),
+        expected_draft_revision: Revision::new(3),
+        automation_version_id: "auto-ver-failed-eval".to_owned(),
+        registry_version_id: "reg-ver-failed-eval".to_owned(),
+        scope_kind: "project".to_owned(),
+        scope_owner_key: fx.project_id.to_string(),
+        expected_previous_version: 0,
+        parameter_schema_hash: fx.obj_hash_1,
+        author_principal_id: fx.principal_id.clone(),
+        discovery_receipt_id: fx.discovery_receipt_id.clone(),
+        modes: vec![AutomationModePublicationSpec {
+            automation_mode: "replay".to_owned(),
+            workflow_version_id: fx.workflow_version_id.clone(),
+            model_policy: "forbidden".to_owned(),
+            driver_manifest_hash: fx.obj_hash_1,
+            contract_manifest_hash: fx.obj_hash_2,
+        }],
+    });
+    assert!(matches!(
+        failed_eval_pub,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceUnavailable),
+            ..
+        })
+    ));
+
+    // EvaluateAutomationDraft (negative: replay with model_dispatch_count > 0 refused)
     let bad_eval = store.evaluate_automation_draft(EvaluateAutomationDraftRequest {
         command_id: cmd_id(7),
         request_id: req_id(7),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         evaluation_id: "aeval-bad-1".to_owned(),
         draft_id: "ad-invoice-1".to_owned(),
         draft_revision: Revision::new(3),
@@ -526,11 +738,12 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
         })
     ));
 
-    // Valid evaluation in replay mode with 0 dispatches and 2 denied attempts recorded
+    // Valid evaluations in replay AND supervised modes
     let evaluated = store.evaluate_automation_draft(EvaluateAutomationDraftRequest {
         command_id: cmd_id(8),
         request_id: req_id(8),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         evaluation_id: "aeval-1".to_owned(),
         draft_id: "ad-invoice-1".to_owned(),
         draft_revision: Revision::new(3),
@@ -552,15 +765,40 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
     assert_eq!(evaluated.evaluation.model_dispatch_count, 0);
     assert_eq!(evaluated.evaluation.model_denied_attempt_count, 2);
 
+    store.evaluate_automation_draft(EvaluateAutomationDraftRequest {
+        command_id: cmd_id(802),
+        request_id: req_id(802),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        evaluation_id: "aeval-sup-1".to_owned(),
+        draft_id: "ad-invoice-1".to_owned(),
+        draft_revision: Revision::new(3),
+        candidate_content_hash: fx.obj_hash_2,
+        qualification_workflow_version_id: fx.qual_workflow_version_id.clone(),
+        evaluation_run_id: fx.eval_run_id_2,
+        data_revision_id: None,
+        automation_mode: AutomationMode::Supervised,
+        model_policy: AutomationModelPolicy::AllowedBounded,
+        target_category: AutomationTargetCategory::Fixture,
+        target_ref: "fixture://invoices-v1".to_owned(),
+        evaluation_report_id: Some("eval-rep-draft-1".to_owned()),
+        model_dispatch_count: 1,
+        model_denied_attempt_count: 0,
+        state: AutomationEvaluationState::Passed,
+        limitations: vec![],
+        completed_at_ms: None,
+    })?;
+
     let got_eval = store.get_automation_evaluation("aeval-1")?;
     assert_eq!(got_eval.value.state, AutomationEvaluationState::Passed);
     assert_eq!(got_eval.value.model_denied_attempt_count, 2);
 
-    // 7. PublishAutomationVersion refuses non-publishable mode (`learn`)
+    // 7. PublishAutomationVersion refuses non-publishable mode (`learn`) & `qualification_only` workflow
     let bad_mode_pub = store.publish_automation_version(PublishAutomationVersionRequest {
         command_id: cmd_id(9),
         request_id: req_id(9),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "ad-invoice-1".to_owned(),
         expected_draft_revision: Revision::new(3),
         automation_version_id: "auto-ver-bad".to_owned(),
@@ -587,11 +825,43 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
         })
     ));
 
+    let qual_only_pub = store.publish_automation_version(PublishAutomationVersionRequest {
+        command_id: cmd_id(901),
+        request_id: req_id(901),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        draft_id: "ad-invoice-1".to_owned(),
+        expected_draft_revision: Revision::new(3),
+        automation_version_id: "auto-ver-qual".to_owned(),
+        registry_version_id: "reg-ver-qual".to_owned(),
+        scope_kind: "project".to_owned(),
+        scope_owner_key: fx.project_id.to_string(),
+        expected_previous_version: 0,
+        parameter_schema_hash: fx.obj_hash_1,
+        author_principal_id: fx.principal_id.clone(),
+        discovery_receipt_id: fx.discovery_receipt_id.clone(),
+        modes: vec![AutomationModePublicationSpec {
+            automation_mode: "replay".to_owned(),
+            workflow_version_id: fx.qual_workflow_version_id.clone(),
+            model_policy: "forbidden".to_owned(),
+            driver_manifest_hash: fx.obj_hash_1,
+            contract_manifest_hash: fx.obj_hash_2,
+        }],
+    });
+    assert!(matches!(
+        qual_only_pub,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            ..
+        })
+    ));
+
     // Valid publication with replay + supervised
     let published = store.publish_automation_version(PublishAutomationVersionRequest {
         command_id: cmd_id(10),
         request_id: req_id(10),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "ad-invoice-1".to_owned(),
         expected_draft_revision: Revision::new(3),
         automation_version_id: "auto-ver-1".to_owned(),
@@ -622,7 +892,7 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
     assert_eq!(published.version.modes.len(), 2);
     assert_eq!(published.version.publication_state, "published");
 
-    // GetAutomationVersion + SearchAutomations
+    // GetAutomationVersion + SearchAutomations (including LIKE wildcard escaping S3)
     let got_ver = store.get_automation_version("auto-ver-1")?;
     assert_eq!(got_ver.value.version, 1);
     assert_eq!(got_ver.value.modes.len(), 2);
@@ -644,11 +914,22 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
         Some("auto-ver-1")
     );
 
+    let wildcard_search = store.search_automations(SearchAutomationsQuery {
+        scope_kind: Some("project".to_owned()),
+        scope_owner_key: Some(fx.project_id.to_string()),
+        mode: None,
+        publication_state: None,
+        text_query: Some("%".to_owned()),
+        limit: Some(10),
+    })?;
+    assert!(wildcard_search.value.is_empty());
+
     // Published draft cannot be mutated
     let mutate_published_draft = store.save_automation_draft(SaveAutomationDraftRequest {
         command_id: cmd_id(11),
         request_id: req_id(11),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "ad-invoice-1".to_owned(),
         expected_revision: Revision::new(4),
         content_hash: fx.obj_hash_1,
@@ -662,11 +943,35 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
         })
     ));
 
-    // 8. RepairAutomation creates a new draft (`origin_kind = 'repair'`) without mutating published version
+    // 8. RepairAutomation refuses mismatched entry_id (M1), succeeds on match without mutating version
+    let bad_repair = store.repair_automation(RepairAutomationRequest {
+        command_id: cmd_id(1201),
+        request_id: req_id(1201),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        draft_id: "ad-repair-bad".to_owned(),
+        project_id: fx.project_id,
+        entry_id: "wrong-entry".to_owned(),
+        source_automation_version_id: "auto-ver-1".to_owned(),
+        source_run_id: Some(fx.run_id),
+        design_invocation_id: Some(fx.invocation_id),
+        content_hash: fx.obj_hash_1,
+        supported_modes: vec!["replay".to_owned()],
+        created_by_principal_id: fx.principal_id.clone(),
+    });
+    assert!(matches!(
+        bad_repair,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            ..
+        })
+    ));
+
     let repaired = store.repair_automation(RepairAutomationRequest {
         command_id: cmd_id(12),
         request_id: req_id(12),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "ad-repair-1".to_owned(),
         project_id: fx.project_id,
         entry_id: "invoice-reconcile".to_owned(),
@@ -686,11 +991,12 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
     assert_eq!(ver_after_repair.value.content_hash, fx.obj_hash_2);
     assert_eq!(ver_after_repair.value.publication_state, "published");
 
-    // 9. DeprecateAutomationVersion -> RevokeAutomationVersion -> deprecate after revoke refused
+    // 9. DeprecateAutomationVersion -> cross-command conflict with Revoke (B1/E2) -> Revoke -> deprecate after revoke refused
     let dep = store.deprecate_automation_version(DeprecateAutomationVersionRequest {
         command_id: cmd_id(13),
         request_id: req_id(13),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         automation_version_id: "auto-ver-1".to_owned(),
         expected_registry_revision: Revision::new(1),
         reason: "remplacée par v2".to_owned(),
@@ -698,10 +1004,26 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
     assert_eq!(dep.publication_state, "deprecated");
     assert_eq!(dep.registry_revision, Revision::new(2));
 
+    // Réutiliser le même command_id sur RevokeAutomationVersion avec les mêmes champs métier -> IdempotencyConflict !
+    let cross_cmd_conflict = store.revoke_automation_version(RevokeAutomationVersionRequest {
+        command_id: cmd_id(13),
+        request_id: req_id(13_002),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        automation_version_id: "auto-ver-1".to_owned(),
+        expected_registry_revision: Revision::new(1),
+        reason: "remplacée par v2".to_owned(),
+    });
+    assert!(matches!(
+        cross_cmd_conflict,
+        Err(StoreError::IdempotencyConflict { .. })
+    ));
+
     let rev = store.revoke_automation_version(RevokeAutomationVersionRequest {
         command_id: cmd_id(14),
         request_id: req_id(14),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         automation_version_id: "auto-ver-1".to_owned(),
         expected_registry_revision: Revision::new(2),
         reason: "faille de sélecteur DOM".to_owned(),
@@ -713,6 +1035,7 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
         command_id: cmd_id(15),
         request_id: req_id(15),
         actor_id: fx.actor_id,
+        authority_generation: fx.authority,
         automation_version_id: "auto-ver-1".to_owned(),
         expected_registry_revision: Revision::new(3),
         reason: "tentative de rétrogradation".to_owned(),
@@ -732,17 +1055,55 @@ fn t_f019_automations_full_lifecycle_and_invariants() -> TestResult {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "Scénario complet révisions de données immuables et points de contrôle de supervision"
+    reason = "Scénario complet révisions de données immuables (atomicité CAS) et points de contrôle de supervision"
 )]
 fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult {
     let (_dir, store) = open_test_store("store-2f-f019-data-cp")?;
     let fx = seed_core_fixture(&store)?;
 
-    // ImportAutomationData with CAS RawBytes -> object_records live + immutable revision
-    let imported = store.import_automation_data(ImportAutomationDataRequest {
+    // Atomicité CAS (B3/E4) : un échec de source_binding_id ne publie aucune référence live et libère le pin
+    let failed_bytes = b"orphan,payload\n9,999\n".to_vec();
+    let failed_hash = Sha256Digest::from_bytes(&failed_bytes);
+    let failed_import = store.import_automation_data(ImportAutomationDataRequest {
+        command_id: cmd_id(19),
+        request_id: req_id(19),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        data_revision_id: "data-rev-fail".to_owned(),
+        source_binding_id: "sb-absent".to_owned(),
+        parent_data_revision_id: None,
+        correction_provenance_ref: None,
+        schema_hash: fx.obj_hash_1,
+        parser_profile_hash: fx.obj_hash_2,
+        content: AutomationDataContent::RawBytes {
+            bytes: failed_bytes,
+            media_type: "text/csv".to_owned(),
+        },
+        row_count: 1,
+    });
+    assert!(matches!(failed_import, Err(StoreError::NotFound(_))));
+    let (live_refs, active_pins): (i64, i64) = store.read_snapshot(|conn, _| {
+        let refs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM object_references WHERE object_hash = ?1",
+            [failed_hash.as_prefixed_str()],
+            |r| r.get(0),
+        )?;
+        let pins: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM object_pins WHERE object_hash = ?1 AND state = 'active'",
+            [failed_hash.as_prefixed_str()],
+            |r| r.get(0),
+        )?;
+        Ok((refs, pins))
+    })?;
+    assert_eq!(live_refs, 0);
+    assert_eq!(active_pins, 0);
+
+    // ImportAutomationData with CAS RawBytes -> atomic publish + idempotent replay with NEW request_id
+    let import_req = ImportAutomationDataRequest {
         command_id: cmd_id(20),
         request_id: req_id(20),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         data_revision_id: "data-rev-1".to_owned(),
         source_binding_id: fx.source_binding_id.clone(),
         parent_data_revision_id: None,
@@ -754,15 +1115,26 @@ fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult 
             media_type: "text/csv".to_owned(),
         },
         row_count: 2,
-    })?;
+    };
+    let imported = store.import_automation_data(import_req.clone())?;
     assert_eq!(imported.revision.row_count, 2);
     assert!(imported.revision.validation_report_id.is_none());
+
+    let mut import_retry = import_req;
+    import_retry.request_id = req_id(20_001);
+    let import_replayed = store.import_automation_data(import_retry)?;
+    assert!(import_replayed.replayed);
+    assert_eq!(
+        import_replayed.receipt.receipt_id,
+        imported.receipt.receipt_id
+    );
 
     // ValidateAutomationData attaches validation_report_id ONCE
     let val_data = store.validate_automation_data(ValidateAutomationDataRequest {
         command_id: cmd_id(21),
         request_id: req_id(21),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         data_revision_id: "data-rev-1".to_owned(),
         evaluation_report_id: "eval-rep-data-1".to_owned(),
         required_checks: json!(["csv_schema", "row_limits"]),
@@ -780,6 +1152,7 @@ fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult 
         command_id: cmd_id(22),
         request_id: req_id(22),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         data_revision_id: "data-rev-1".to_owned(),
         evaluation_report_id: "eval-rep-data-2".to_owned(),
         required_checks: json!(["csv_schema"]),
@@ -800,6 +1173,7 @@ fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult 
         command_id: cmd_id(23),
         request_id: req_id(23),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         data_revision_id: "data-rev-2".to_owned(),
         source_binding_id: fx.source_binding_id,
         parent_data_revision_id: Some("data-rev-1".to_owned()),
@@ -826,6 +1200,7 @@ fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult 
         command_id: cmd_id(24),
         request_id: req_id(24),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         checkpoint_id: "cp-bad-1".to_owned(),
         run_id: fx.run_id,
         step_id: fx.step_id,
@@ -844,6 +1219,7 @@ fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult 
         command_id: cmd_id(25),
         request_id: req_id(25),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         checkpoint_id: "cp-op-1".to_owned(),
         run_id: fx.run_id,
         step_id: fx.step_id,
@@ -862,6 +1238,7 @@ fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult 
         command_id: cmd_id(26),
         request_id: req_id(26),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         checkpoint_id: "cp-op-1".to_owned(),
         expected_revision: Revision::new(1),
         decision: SupervisionDecision::Continue,
@@ -874,11 +1251,12 @@ fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult 
         Err(StoreError::ContractViolation { .. })
     ));
 
-    // Escalate on unknown succeeds -> blocked
+    // Escalate on unknown succeeds -> blocked, then overwriting Escalate MUST fail (M4)
     let escalated = store.decide_supervision_checkpoint(DecideSupervisionCheckpointRequest {
         command_id: cmd_id(27),
         request_id: req_id(27),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         checkpoint_id: "cp-op-1".to_owned(),
         expected_revision: Revision::new(1),
         decision: SupervisionDecision::Escalate,
@@ -891,11 +1269,154 @@ fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult 
         SupervisionCheckpointState::Blocked
     );
 
+    let overwrite_escalate =
+        store.decide_supervision_checkpoint(DecideSupervisionCheckpointRequest {
+            command_id: cmd_id(27_001),
+            request_id: req_id(27_001),
+            actor_id: fx.actor_id.clone(),
+            authority_generation: fx.authority,
+            checkpoint_id: "cp-op-1".to_owned(),
+            expected_revision: Revision::new(2),
+            decision: SupervisionDecision::Reconcile,
+            decision_reason: "écrasement interdit".to_owned(),
+            decision_evidence_bundle_id: None,
+            supervisor_invocation_id: Some(fx.invocation_id),
+        });
+    assert!(matches!(
+        overwrite_escalate,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            ..
+        })
+    ));
+
+    // Replay-mode run with supervisor_invocation_id: Some(...) MUST be refused (M3)
+    let replay_run_id = RunId::from_uuid(Uuid::from_u128(0x0699));
+    let replay_step_id = StepId::from_uuid(Uuid::from_u128(0x0799));
+    let replay_run_str = replay_run_id.to_string();
+    let replay_step_str = replay_step_id.to_string();
+    let m_str = fx.mission_id.to_string();
+    let qwf_str = fx.qual_workflow_version_id.clone();
+    let b_str = fx.bundle_hash.as_prefixed_str();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        tx.execute(
+            "INSERT INTO workflow_runs
+             (run_id, mission_id, workflow_version_id, purpose, selection_reason,
+              effective_bundle_hash, state, revision, started_at_ms)
+             VALUES (?1, ?2, ?3, 'evaluation', 'run replay', ?4, 'running', 1, ?5)",
+            params![replay_run_str, m_str, qwf_str, b_str, now.as_i64()],
+        )?;
+        tx.execute(
+            "INSERT INTO step_instances
+             (step_id, run_id, definition_node_id, iteration_vector, step_attempt, state, revision)
+             VALUES (?1, ?2, 'node-replay', '[]', 1, 'running', 1)",
+            params![replay_step_str, replay_run_str],
+        )?;
+        Ok(())
+    })?;
+    store.create_automation_draft(CreateAutomationDraftRequest {
+        command_id: cmd_id(27_010),
+        request_id: req_id(27_010),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        draft_id: "ad-replay-cp".to_owned(),
+        project_id: fx.project_id,
+        entry_id: "entry-replay-cp".to_owned(),
+        origin_kind: AutomationOriginKind::Manual,
+        source_automation_version_id: None,
+        source_run_id: None,
+        discovery_receipt_id: None,
+        design_invocation_id: None,
+        content_hash: fx.obj_hash_1,
+        supported_modes: vec!["replay".to_owned()],
+        created_by_principal_id: fx.principal_id,
+    })?;
+    store.evaluate_automation_draft(EvaluateAutomationDraftRequest {
+        command_id: cmd_id(27_011),
+        request_id: req_id(27_011),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        evaluation_id: "aeval-replay-cp".to_owned(),
+        draft_id: "ad-replay-cp".to_owned(),
+        draft_revision: Revision::new(1),
+        candidate_content_hash: fx.obj_hash_1,
+        qualification_workflow_version_id: fx.qual_workflow_version_id,
+        evaluation_run_id: replay_run_id,
+        data_revision_id: None,
+        automation_mode: AutomationMode::Replay,
+        model_policy: AutomationModelPolicy::Forbidden,
+        target_category: AutomationTargetCategory::Fixture,
+        target_ref: "fixture://replay-cp".to_owned(),
+        evaluation_report_id: None,
+        model_dispatch_count: 0,
+        model_denied_attempt_count: 0,
+        state: AutomationEvaluationState::Running,
+        limitations: vec![],
+        completed_at_ms: None,
+    })?;
+    let replay_sup_cp = store.record_supervision_checkpoint(RecordSupervisionCheckpointRequest {
+        command_id: cmd_id(27_002),
+        request_id: req_id(27_002),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        checkpoint_id: "cp-replay-sup-bad".to_owned(),
+        run_id: replay_run_id,
+        step_id: replay_step_id,
+        checkpoint_name: "replay-check".to_owned(),
+        ordinal: 1,
+        observation_status: SupervisionObservationStatus::Observed,
+        safe_to_continue: true,
+        effect_state: "observed_success".to_owned(),
+        observation_evidence_id: None,
+        supervisor_invocation_id: Some(fx.invocation_id),
+    });
+    assert!(matches!(
+        replay_sup_cp,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ModelCallsForbidden),
+            ..
+        })
+    ));
+
+    // Terminal run/step MUST refuse new checkpoint (M3)
+    let rr_term = replay_run_id.to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        tx.execute(
+            "UPDATE workflow_runs SET state = 'succeeded', ended_at_ms = ?1 WHERE run_id = ?2",
+            params![now.as_i64(), rr_term],
+        )?;
+        Ok(())
+    })?;
+    let term_cp = store.record_supervision_checkpoint(RecordSupervisionCheckpointRequest {
+        command_id: cmd_id(27_003),
+        request_id: req_id(27_003),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        checkpoint_id: "cp-term-bad".to_owned(),
+        run_id: replay_run_id,
+        step_id: replay_step_id,
+        checkpoint_name: "term-check".to_owned(),
+        ordinal: 2,
+        observation_status: SupervisionObservationStatus::Observed,
+        safe_to_continue: true,
+        effect_state: "observed_success".to_owned(),
+        observation_evidence_id: None,
+        supervisor_invocation_id: None,
+    });
+    assert!(matches!(
+        term_cp,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            ..
+        })
+    ));
+
     // Evaluation run checkpoint (purpose='evaluation') with observed + safe_to_continue=true -> Continue
     let eval_cp = store.record_supervision_checkpoint(RecordSupervisionCheckpointRequest {
         command_id: cmd_id(28),
         request_id: req_id(28),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         checkpoint_id: "cp-eval-1".to_owned(),
         run_id: fx.eval_run_id,
         step_id: fx.eval_step_id,
@@ -913,6 +1434,7 @@ fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult 
         command_id: cmd_id(29),
         request_id: req_id(29),
         actor_id: fx.actor_id,
+        authority_generation: fx.authority,
         checkpoint_id: "cp-eval-1".to_owned(),
         expected_revision: Revision::new(1),
         decision: SupervisionDecision::Continue,
@@ -932,17 +1454,42 @@ fn t_f019_automation_data_revisions_and_supervision_checkpoints() -> TestResult 
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "Scénario complet F005/F006 : décisions d'étape, contrôle de run, normalisation et simulations"
+    reason = "Scénario complet F005/F006 : décisions d'étape, contrôle de run, normalisation et simulations avec cas adverses"
 )]
 fn t_f005_f006_decisions_run_control_drafts_and_simulations() -> TestResult {
     let (_dir, store) = open_test_store("store-2f-f005-f006")?;
     let fx = seed_core_fixture(&store)?;
 
-    // 1. AcceptStep -> domain_decisions + advances step awaiting_decision -> running
-    let accepted = store.accept_step(AcceptStepRequest {
+    // 1. AcceptStep refuses contradictory advance_to (M6)
+    let bad_accept = store.accept_step(AcceptStepRequest {
+        command_id: cmd_id(299),
+        request_id: req_id(299),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        decision_id: "dec-accept-bad".to_owned(),
+        step_id: fx.step_id,
+        expected_step_revision: Revision::new(1),
+        decided_by_principal_id: fx.principal_id.clone(),
+        owner_epoch: Some(0),
+        evidence_bundle_id: None,
+        reason: "contradictoire".to_owned(),
+        payload: json!({}),
+        advance_to: Some(StepState::Failed),
+    });
+    assert!(matches!(
+        bad_accept,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            ..
+        })
+    ));
+
+    // AcceptStep -> domain_decisions + advances step awaiting_decision -> running + replay with NEW request_id
+    let accept_req = AcceptStepRequest {
         command_id: cmd_id(30),
         request_id: req_id(30),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         decision_id: "dec-accept-1".to_owned(),
         step_id: fx.step_id,
         expected_step_revision: Revision::new(1),
@@ -952,33 +1499,32 @@ fn t_f005_f006_decisions_run_control_drafts_and_simulations() -> TestResult {
         reason: "sortie vérifiée".to_owned(),
         payload: json!({"note": "ok"}),
         advance_to: Some(StepState::Running),
-    })?;
+    };
+    let accepted = store.accept_step(accept_req.clone())?;
     assert_eq!(accepted.decision.decision_kind, "accept_step");
     assert_eq!(accepted.step_state, StepState::Running);
     assert_eq!(accepted.step_revision, Revision::new(2));
 
-    // Idempotent replay of AcceptStep
-    let accepted_replay = store.accept_step(AcceptStepRequest {
-        command_id: cmd_id(30),
-        request_id: req_id(30),
-        actor_id: fx.actor_id.clone(),
-        decision_id: "dec-accept-1".to_owned(),
-        step_id: fx.step_id,
-        expected_step_revision: Revision::new(1),
-        decided_by_principal_id: fx.principal_id.clone(),
-        owner_epoch: Some(0),
-        evidence_bundle_id: Some("ev-bundle-1".to_owned()),
-        reason: "sortie vérifiée".to_owned(),
-        payload: json!({"note": "ok"}),
-        advance_to: Some(StepState::Running),
-    })?;
+    let mut accept_retry = accept_req;
+    accept_retry.request_id = req_id(30_001);
+    let accepted_replay = store.accept_step(accept_retry)?;
     assert!(accepted_replay.replayed);
+    assert_eq!(
+        accepted_replay.receipt.receipt_id,
+        accepted.receipt.receipt_id
+    );
+
+    let inspected = store.inspect_command_receipt(&fx.actor_id, cmd_id(30))?;
+    assert!(
+        matches!(inspected, ReceiptInspectionOutcome::Full(ref info) if info.receipt.receipt_id == accepted.receipt.receipt_id)
+    );
 
     // 2. RequestCorrection -> domain_decisions + step -> blocked
     let corr = store.request_correction(RequestCorrectionRequest {
         command_id: cmd_id(31),
         request_id: req_id(31),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         decision_id: "dec-corr-1".to_owned(),
         step_id: fx.step_id,
         expected_step_revision: Revision::new(2),
@@ -992,11 +1538,12 @@ fn t_f005_f006_decisions_run_control_drafts_and_simulations() -> TestResult {
     assert_eq!(corr.step_state, StepState::Blocked);
     assert_eq!(corr.step_revision, Revision::new(3));
 
-    // 3. PauseRun -> ResumeRun -> CancelRun (strict transitions + RevisionConflict)
+    // 3. PauseRun (E6): while in_flight action exists, activities_reconciled=true MUST force Blocked!
     let stale_pause = store.pause_run(PauseRunRequest {
         command_id: cmd_id(32),
         request_id: req_id(32),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         run_id: fx.run_id,
         expected_revision: Revision::new(99),
         activities_reconciled: true,
@@ -1007,11 +1554,55 @@ fn t_f005_f006_decisions_run_control_drafts_and_simulations() -> TestResult {
         Err(StoreError::RevisionConflict { .. })
     ));
 
+    let blocked_pause = store.pause_run(PauseRunRequest {
+        command_id: cmd_id(321),
+        request_id: req_id(321),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        run_id: fx.run_id,
+        expected_revision: Revision::new(1),
+        activities_reconciled: true,
+        reason: "pause avec action in_flight".to_owned(),
+    })?;
+    assert_eq!(blocked_pause.state, RunState::Blocked);
+    assert_eq!(
+        blocked_pause.pending_reconciliation_action_ids,
+        vec![fx.action_id]
+    );
+
+    // CancelRun(reconcile_immediately=true) while action is cancel_requested MUST stay Cancelling (E6)
+    let act_str = fx.action_id.to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+        tx.execute(
+            "UPDATE actions SET state = 'cancel_requested' WHERE action_id = ?1",
+            [act_str],
+        )?;
+        Ok(())
+    })?;
+    let cancelling = store.cancel_run(CancelRunRequest {
+        command_id: cmd_id(35),
+        request_id: req_id(35),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        run_id: fx.run_id,
+        expected_revision: Revision::new(2),
+        reconcile_immediately: true,
+        reason: "annulation avec action cancel_requested".to_owned(),
+    })?;
+    assert_eq!(cancelling.state, RunState::Cancelling);
+    assert!(cancelling.ended_at_ms.is_none());
+    assert_eq!(
+        cancelling.pending_reconciliation_action_ids,
+        vec![fx.action_id]
+    );
+
+    // Clean run (no active actions / invocations / workers): Pause -> Paused -> Resume -> Running -> Cancel(immediate) -> Cancelled
     let paused = store.pause_run(PauseRunRequest {
         command_id: cmd_id(33),
         request_id: req_id(33),
         actor_id: fx.actor_id.clone(),
-        run_id: fx.run_id,
+        authority_generation: fx.authority,
+        run_id: fx.eval_run_id,
         expected_revision: Revision::new(1),
         activities_reconciled: true,
         reason: "maintenance".to_owned(),
@@ -1023,28 +1614,26 @@ fn t_f005_f006_decisions_run_control_drafts_and_simulations() -> TestResult {
         command_id: cmd_id(34),
         request_id: req_id(34),
         actor_id: fx.actor_id.clone(),
-        run_id: fx.run_id,
+        authority_generation: fx.authority,
+        run_id: fx.eval_run_id,
         expected_revision: Revision::new(2),
         reason: "reprise".to_owned(),
     })?;
     assert_eq!(resumed.state, RunState::Running);
     assert_eq!(resumed.revision, Revision::new(3));
 
-    let cancelled = store.cancel_run(CancelRunRequest {
-        command_id: cmd_id(35),
-        request_id: req_id(35),
+    let cancelled_clean = store.cancel_run(CancelRunRequest {
+        command_id: cmd_id(351),
+        request_id: req_id(351),
         actor_id: fx.actor_id.clone(),
-        run_id: fx.run_id,
+        authority_generation: fx.authority,
+        run_id: fx.eval_run_id,
         expected_revision: Revision::new(3),
-        reconcile_immediately: false,
-        reason: "annulation opérateur".to_owned(),
+        reconcile_immediately: true,
+        reason: "annulation immédiate sans activité".to_owned(),
     })?;
-    assert_eq!(cancelled.state, RunState::Cancelling);
-    assert_eq!(cancelled.revision, Revision::new(4));
-    assert_eq!(
-        cancelled.pending_reconciliation_action_ids,
-        vec![fx.action_id]
-    );
+    assert_eq!(cancelled_clean.state, RunState::Cancelled);
+    assert!(cancelled_clean.ended_at_ms.is_some());
 
     // 4. GetBinding + GetWorkflowVersion + ListWorkflows
     let binding = store.get_binding(fx.run_id, "slot-dev")?;
@@ -1060,12 +1649,13 @@ fn t_f005_f006_decisions_run_control_drafts_and_simulations() -> TestResult {
     })?;
     assert_eq!(wf_list.value.len(), 1);
 
-    // 5. DraftWorkflowFromIntent + NormalizeWorkflowDraft
+    // 5. DraftWorkflowFromIntent + NormalizeWorkflowDraft (replay preserves exact committed metadata B4/M5!)
     let raw_json = r#"{ "z": 1,   "a": [3, 2, 1] }"#;
     let draft_commit = store.draft_workflow_from_intent(DraftWorkflowFromIntentRequest {
         command_id: cmd_id(36),
         request_id: req_id(36),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "wf-draft-intent-1".to_owned(),
         project_id: fx.project_id,
         intent_text: "Exécuter tests puis publier rapport".to_owned(),
@@ -1075,22 +1665,53 @@ fn t_f005_f006_decisions_run_control_drafts_and_simulations() -> TestResult {
     })?;
     assert_eq!(draft_commit.draft.revision, Revision::new(1));
 
-    let normalized = store.normalize_workflow_draft(NormalizeWorkflowDraftRequest {
+    let norm_req = NormalizeWorkflowDraftRequest {
         command_id: cmd_id(37),
         request_id: req_id(37),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         draft_id: "wf-draft-intent-1".to_owned(),
         expected_revision: Revision::new(1),
-    })?;
+    };
+    let normalized = store.normalize_workflow_draft(norm_req.clone())?;
     assert!(normalized.changed);
     assert_eq!(normalized.normalized_text, r#"{"a":[3,2,1],"z":1}"#);
+    assert_eq!(normalized.previous_byte_length, raw_json.len());
+    assert_eq!(
+        normalized.normalized_byte_length,
+        normalized.normalized_text.len()
+    );
+    assert_ne!(normalized.previous_hash, normalized.normalized_hash);
     assert_eq!(normalized.draft.revision, Revision::new(2));
 
-    // 6. SimulateWorkflow: explored > max_paths refused; valid draft & version simulations succeed
+    // Rejeu idempotent avec NOUVEAU request_id : DOIT préserver changed=true, previous_hash, longueurs !
+    let mut norm_retry = norm_req;
+    norm_retry.request_id = req_id(37_001);
+    let norm_replayed = store.normalize_workflow_draft(norm_retry)?;
+    assert!(norm_replayed.replayed);
+    assert!(norm_replayed.changed);
+    assert_eq!(norm_replayed.previous_hash, normalized.previous_hash);
+    assert_eq!(norm_replayed.normalized_hash, normalized.normalized_hash);
+    assert_eq!(
+        norm_replayed.previous_byte_length,
+        normalized.previous_byte_length
+    );
+    assert_eq!(
+        norm_replayed.normalized_byte_length,
+        normalized.normalized_byte_length
+    );
+
+    // 6. SimulateWorkflow (E7):
+    // - explored > max_paths refused
+    // - Draft without validation_report_id refused
+    // - Draft with invalid report refused
+    // - Draft with digest mismatch refused
+    // - PublishedVersion cross-project refused
     let bad_sim = store.simulate_workflow(SimulateWorkflowRequest {
         command_id: cmd_id(38),
         request_id: req_id(38),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         simulation_id: "sim-over".to_owned(),
         project_id: fx.project_id,
         target: WorkflowSimulationTarget::Draft {
@@ -1111,16 +1732,131 @@ fn t_f005_f006_decisions_run_control_drafts_and_simulations() -> TestResult {
     });
     assert!(matches!(bad_sim, Err(StoreError::InvalidArgument { .. })));
 
-    let sim_draft = store.simulate_workflow(SimulateWorkflowRequest {
-        command_id: cmd_id(39),
-        request_id: req_id(39),
+    let missing_report_sim = store.simulate_workflow(SimulateWorkflowRequest {
+        command_id: cmd_id(381),
+        request_id: req_id(381),
         actor_id: fx.actor_id.clone(),
-        simulation_id: "sim-draft-1".to_owned(),
+        authority_generation: fx.authority,
+        simulation_id: "sim-no-report".to_owned(),
         project_id: fx.project_id,
         target: WorkflowSimulationTarget::Draft {
             draft_id: "wf-draft-intent-1".to_owned(),
         },
         validation_report_id: None,
+        source_digest: normalized.draft.text_hash,
+        scenario_name: "no-report".to_owned(),
+        fixture_seed: 7,
+        max_paths: 4,
+        explored_paths_count: 1,
+        unexplored_branches: vec![],
+        assumptions: json!({}),
+        trace: json!([]),
+        limitations: vec![],
+        result_status: WorkflowSimulationStatus::Completed,
+        content_hash: None,
+    });
+    assert!(matches!(
+        missing_report_sim,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceUnavailable),
+            ..
+        })
+    ));
+
+    seed_workflow_validation_report(
+        &store,
+        fx.project_id,
+        "wvr-invalid-1",
+        &json!({
+            "status": "invalid",
+            "draft_id": "wf-draft-intent-1",
+            "draft_digest": normalized.draft.text_hash.as_prefixed_str(),
+        }),
+    )?;
+    let invalid_report_sim = store.simulate_workflow(SimulateWorkflowRequest {
+        command_id: cmd_id(382),
+        request_id: req_id(382),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        simulation_id: "sim-invalid-report".to_owned(),
+        project_id: fx.project_id,
+        target: WorkflowSimulationTarget::Draft {
+            draft_id: "wf-draft-intent-1".to_owned(),
+        },
+        validation_report_id: Some("wvr-invalid-1".to_owned()),
+        source_digest: normalized.draft.text_hash,
+        scenario_name: "invalid-report".to_owned(),
+        fixture_seed: 7,
+        max_paths: 4,
+        explored_paths_count: 1,
+        unexplored_branches: vec![],
+        assumptions: json!({}),
+        trace: json!([]),
+        limitations: vec![],
+        result_status: WorkflowSimulationStatus::Completed,
+        content_hash: None,
+    });
+    assert!(matches!(
+        invalid_report_sim,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            ..
+        })
+    ));
+
+    seed_workflow_validation_report(
+        &store,
+        fx.project_id,
+        "wvr-valid-1",
+        &json!({
+            "status": "valid",
+            "draft_id": "wf-draft-intent-1",
+            "draft_digest": normalized.draft.text_hash.as_prefixed_str(),
+        }),
+    )?;
+
+    let mismatch_digest_sim = store.simulate_workflow(SimulateWorkflowRequest {
+        command_id: cmd_id(383),
+        request_id: req_id(383),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        simulation_id: "sim-bad-digest".to_owned(),
+        project_id: fx.project_id,
+        target: WorkflowSimulationTarget::Draft {
+            draft_id: "wf-draft-intent-1".to_owned(),
+        },
+        validation_report_id: Some("wvr-valid-1".to_owned()),
+        source_digest: fx.obj_hash_2,
+        scenario_name: "bad-digest".to_owned(),
+        fixture_seed: 7,
+        max_paths: 4,
+        explored_paths_count: 1,
+        unexplored_branches: vec![],
+        assumptions: json!({}),
+        trace: json!([]),
+        limitations: vec![],
+        result_status: WorkflowSimulationStatus::Completed,
+        content_hash: None,
+    });
+    assert!(matches!(
+        mismatch_digest_sim,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+            ..
+        })
+    ));
+
+    let sim_draft = store.simulate_workflow(SimulateWorkflowRequest {
+        command_id: cmd_id(39),
+        request_id: req_id(39),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        simulation_id: "sim-draft-1".to_owned(),
+        project_id: fx.project_id,
+        target: WorkflowSimulationTarget::Draft {
+            draft_id: "wf-draft-intent-1".to_owned(),
+        },
+        validation_report_id: Some("wvr-valid-1".to_owned()),
         source_digest: normalized.draft.text_hash,
         scenario_name: "nominal".to_owned(),
         fixture_seed: 42,
@@ -1139,10 +1875,50 @@ fn t_f005_f006_decisions_run_control_drafts_and_simulations() -> TestResult {
     );
     assert!(sim_draft.simulation.workflow_version_id.is_none());
 
+    // Cross-project PublishedVersion simulation MUST fail (ScopeDenied)
+    let other_project_id = ProjectId::from_uuid(Uuid::from_u128(0x0199));
+    let other_proj_str = other_project_id.to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        tx.execute(
+            "INSERT INTO projects (project_id, name, weight, state, revision, created_at_ms, updated_at_ms)
+             VALUES (?1, 'Autre Projet', 5, 'active', 1, ?2, ?2)",
+            params![other_proj_str, now.as_i64()],
+        )?;
+        Ok(())
+    })?;
+    let cross_proj_sim = store.simulate_workflow(SimulateWorkflowRequest {
+        command_id: cmd_id(399),
+        request_id: req_id(399),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        simulation_id: "sim-cross-proj".to_owned(),
+        project_id: other_project_id,
+        target: WorkflowSimulationTarget::PublishedVersion {
+            workflow_version_id: fx.workflow_version_id.clone(),
+        },
+        validation_report_id: None,
+        source_digest: fx.obj_hash_1,
+        scenario_name: "cross".to_owned(),
+        fixture_seed: 1,
+        max_paths: 4,
+        explored_paths_count: 1,
+        unexplored_branches: vec![],
+        assumptions: json!({}),
+        trace: json!([]),
+        limitations: vec![],
+        result_status: WorkflowSimulationStatus::Completed,
+        content_hash: None,
+    });
+    assert!(matches!(
+        cross_proj_sim,
+        Err(StoreError::ScopeDenied { .. })
+    ));
+
     let sim_ver = store.simulate_workflow(SimulateWorkflowRequest {
         command_id: cmd_id(40),
         request_id: req_id(40),
         actor_id: fx.actor_id,
+        authority_generation: fx.authority,
         simulation_id: "sim-ver-1".to_owned(),
         project_id: fx.project_id,
         target: WorkflowSimulationTarget::PublishedVersion {
@@ -1181,17 +1957,37 @@ fn t_f005_f006_decisions_run_control_drafts_and_simulations() -> TestResult {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "Scénario complet F017/F018/F003/F011 : secrets, autorisation, reprise, contexte, vue d'ensemble et processus"
+    reason = "Scénario complet F017/F018/F003/F011 avec tous les contrôles adverses E8–E11, B2, M7"
 )]
 fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
     let (_dir, store) = open_test_store("store-2f-sec-rec-ctx-proc")?;
     let fx = seed_core_fixture(&store)?;
 
-    // 1. BeginSecretImport rejects unknown secret fields via deny_unknown_fields
+    // 0. Aller-retour Serde JSON complet pour les 3 variantes d'OperationLookupKey (B2)
+    let keys = [
+        OperationLookupKey::ReceiptId {
+            receipt_id: ReceiptId::from_uuid(Uuid::from_u128(0xABCD)),
+        },
+        OperationLookupKey::ActorCommand {
+            actor_id: fx.actor_id.clone(),
+            command_id: cmd_id(50),
+        },
+        OperationLookupKey::RequestId {
+            request_id: req_id(50),
+        },
+    ];
+    for key in &keys {
+        let encoded = serde_json::to_string(key)?;
+        let decoded: OperationLookupKey = serde_json::from_str(&encoded)?;
+        assert_eq!(&decoded, key);
+    }
+
+    // 1. BeginSecretImport rejects unknown secret fields via deny_unknown_fields + replay with NEW request_id
     let injected_secret_json = json!({
         "command_id": cmd_id(50),
         "request_id": req_id(50),
         "actor_id": fx.actor_id,
+        "authority_generation": fx.authority,
         "import_session_id": "sis-bad",
         "namespace": "providers",
         "purpose": "api_key",
@@ -1206,10 +2002,11 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
     });
     assert!(serde_json::from_value::<BeginSecretImportRequest>(injected_secret_json).is_err());
 
-    let started_import = store.begin_secret_import(BeginSecretImportRequest {
+    let begin_req = BeginSecretImportRequest {
         command_id: cmd_id(50),
         request_id: req_id(50),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         import_session_id: "sis-1".to_owned(),
         namespace: "providers".to_owned(),
         purpose: "api_key".to_owned(),
@@ -1220,30 +2017,123 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         scope_id: "default".to_owned(),
         client_kind: SecretImportClientKind::Cli,
         ttl_ms: 60_000,
-    })?;
+    };
+    let started_import = store.begin_secret_import(begin_req.clone())?;
     assert_eq!(
         started_import.session.state,
         SecretImportSessionState::Pending
     );
     assert!(started_import.session.secret_ref_id.is_none());
 
-    // Seed secret_references row then complete_secret_import
+    let mut begin_retry = begin_req;
+    begin_retry.request_id = req_id(50_001);
+    let begin_replayed = store.begin_secret_import(begin_retry)?;
+    assert!(begin_replayed.replayed);
+    assert_eq!(
+        begin_replayed.receipt.receipt_id,
+        started_import.receipt.receipt_id
+    );
+
+    // Seed secret_references: inactive, scope-divergent, and valid active (E8)
     store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
         tx.execute(
             "INSERT INTO secret_references
              (secret_ref_id, opaque_secret_ref, namespace, purpose, secret_kind, target_kind, target_id,
               scope_kind, scope_id, backend_kind, status, revision, created_at_ms, updated_at_ms)
-             VALUES ('sec-ref-1', 'keychain://unleash/sec-ref-1', 'providers', 'api_key', 'api_key',
-                     'provider_profile', 'prof-1', 'user', 'default', 'os_keychain', 'active', 1, ?1, ?1)",
+             VALUES
+             ('sec-ref-pending', 'keychain://unleash/p', 'providers', 'api_key', 'api_key',
+              'provider_profile', 'prof-1', 'user', 'default', 'os_keychain', 'pending_import', 1, ?1, ?1),
+             ('sec-ref-bad-scope', 'keychain://unleash/bs', 'providers', 'api_key', 'api_key',
+              'provider_profile', 'prof-1', 'project', 'other-scope', 'os_keychain', 'active', 1, ?1, ?1),
+             ('sec-ref-1', 'keychain://unleash/sec-ref-1', 'providers', 'api_key', 'api_key',
+              'provider_profile', 'prof-1', 'user', 'default', 'os_keychain', 'active', 1, ?1, ?1)",
             params![now.as_i64()],
         )?;
         Ok(())
     })?;
 
+    // Status != active refused (E8)
+    let inactive_ref = store.complete_secret_import(CompleteSecretImportRequest {
+        command_id: cmd_id(501),
+        request_id: req_id(501),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        import_session_id: "sis-1".to_owned(),
+        expected_revision: Revision::new(1),
+        secret_ref_id: "sec-ref-pending".to_owned(),
+    });
+    assert!(matches!(
+        inactive_ref,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            ..
+        })
+    ));
+
+    // Scope divergent refused (E8)
+    let bad_scope_ref = store.complete_secret_import(CompleteSecretImportRequest {
+        command_id: cmd_id(502),
+        request_id: req_id(502),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        import_session_id: "sis-1".to_owned(),
+        expected_revision: Revision::new(1),
+        secret_ref_id: "sec-ref-bad-scope".to_owned(),
+    });
+    assert!(matches!(
+        bad_scope_ref,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            ..
+        })
+    ));
+
+    // Expired session (now >= expires_at_ms) refused (E8)
+    store.begin_secret_import(BeginSecretImportRequest {
+        command_id: cmd_id(503),
+        request_id: req_id(503),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        import_session_id: "sis-expired".to_owned(),
+        namespace: "providers".to_owned(),
+        purpose: "api_key".to_owned(),
+        secret_kind: "api_key".to_owned(),
+        target_kind: "provider_profile".to_owned(),
+        target_id: "prof-1".to_owned(),
+        scope_kind: "user".to_owned(),
+        scope_id: "default".to_owned(),
+        client_kind: SecretImportClientKind::Cli,
+        ttl_ms: 1,
+    })?;
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        tx.execute(
+            "UPDATE secret_import_sessions SET expires_at_ms = ?1 WHERE import_session_id = 'sis-expired'",
+            params![now.as_i64()],
+        )?;
+        Ok(())
+    })?;
+    let expired_complete = store.complete_secret_import(CompleteSecretImportRequest {
+        command_id: cmd_id(504),
+        request_id: req_id(504),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        import_session_id: "sis-expired".to_owned(),
+        expected_revision: Revision::new(1),
+        secret_ref_id: "sec-ref-1".to_owned(),
+    });
+    assert!(matches!(
+        expired_complete,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ReceiptValidationExpired),
+            ..
+        })
+    ));
+
     let completed_import = store.complete_secret_import(CompleteSecretImportRequest {
         command_id: cmd_id(51),
         request_id: req_id(51),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         import_session_id: "sis-1".to_owned(),
         expected_revision: Revision::new(1),
         secret_ref_id: "sec-ref-1".to_owned(),
@@ -1257,11 +2147,12 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         Some("sec-ref-1")
     );
 
-    // 2. RecordAuthorizationEvaluation: self-predecessor refused; linear chain succeeds
+    // 2. RecordAuthorizationEvaluation: self-predecessor & second root (None) refused (E11)
     let self_pred = store.record_authorization_evaluation(RecordAuthorizationEvaluationRequest {
         command_id: cmd_id(52),
         request_id: req_id(52),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         authorization_evaluation_id: "ae-self".to_owned(),
         action_id: fx.action_id,
         predecessor_id: Some("ae-self".to_owned()),
@@ -1276,6 +2167,7 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         command_id: cmd_id(53),
         request_id: req_id(53),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         authorization_evaluation_id: "ae-1".to_owned(),
         action_id: fx.action_id,
         predecessor_id: None,
@@ -1286,10 +2178,33 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
     })?;
     assert_eq!(ae1.evaluation.revision, Revision::new(1));
 
+    // Seconde racine (predecessor_id: None) sur la même action -> refusée (E11)
+    let second_root = store.record_authorization_evaluation(RecordAuthorizationEvaluationRequest {
+        command_id: cmd_id(531),
+        request_id: req_id(531),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        authorization_evaluation_id: "ae-root-2".to_owned(),
+        action_id: fx.action_id,
+        predecessor_id: None,
+        intent_digest: fx.obj_hash_1,
+        state: AuthorizationEvaluationState::Authorized,
+        outcome: None,
+        backoff_until_ms: None,
+    });
+    assert!(matches!(
+        second_root,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            ..
+        })
+    ));
+
     let ae2 = store.record_authorization_evaluation(RecordAuthorizationEvaluationRequest {
         command_id: cmd_id(54),
         request_id: req_id(54),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         authorization_evaluation_id: "ae-2".to_owned(),
         action_id: fx.action_id,
         predecessor_id: Some("ae-1".to_owned()),
@@ -1306,6 +2221,7 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         command_id: cmd_id(55),
         request_id: req_id(55),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         recovery_id: "rec-report-1".to_owned(),
         expected_revision: None,
         restore_id: None,
@@ -1322,7 +2238,7 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
     })?;
     assert_eq!(rec_report.report.state, RecoveryReportState::Completed);
 
-    // 4. ResumeRecoveredInvocation: blocked while active attempt exists; succeeds once fenced
+    // 4. ResumeRecoveredInvocation: blocked by active attempt AND by real recovery_scope_freezes on run_id (E9)
     let inv_str = fx.invocation_id.to_string();
     let auth_str = fx.authority.to_string();
     store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
@@ -1338,6 +2254,7 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         command_id: cmd_id(56),
         request_id: req_id(56),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         invocation_id: fx.invocation_id,
         expected_revision: Revision::new(1),
         reason: "reprise trop tôt".to_owned(),
@@ -1347,7 +2264,7 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         Err(StoreError::RecoveryInProgress(_))
     ));
 
-    // Mark attempt fenced -> resume succeeds
+    // Neutralise attempt, then freeze run_id in recovery_scope_freezes -> resume MUST be blocked (E9)
     store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
         tx.execute(
             "UPDATE invocation_attempts SET state = 'fenced', ended_at_ms = ?1 WHERE attempt_id = 'att-active-1'",
@@ -1355,10 +2272,46 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         )?;
         Ok(())
     })?;
+    let run_scope = fx.run_id.to_string();
+    seed_scope_freeze(&store, &fx, "rest-run-freeze", &run_scope, false)?;
+
+    // Also test GetOverview(Some(project_id)) filters recovery_scope_freezes by project (M7)
+    let other_proj = ProjectId::from_uuid(Uuid::from_u128(0x0188));
+    seed_scope_freeze(
+        &store,
+        &fx,
+        "rest-other-proj",
+        &other_proj.to_string(),
+        false,
+    )?;
+    let overview_proj = store.get_overview(Some(fx.project_id))?;
+    assert_eq!(overview_proj.value.recovery.frozen_scopes_count, 1);
+    let overview_global = store.get_overview(None)?;
+    assert_eq!(overview_global.value.recovery.frozen_scopes_count, 2);
+
+    let frozen_run_resume = store.resume_recovered_invocation(ResumeRecoveredInvocationRequest {
+        command_id: cmd_id(561),
+        request_id: req_id(561),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        invocation_id: fx.invocation_id,
+        expected_revision: Revision::new(1),
+        reason: "gel run actif".to_owned(),
+    });
+    assert!(matches!(
+        frozen_run_resume,
+        Err(StoreError::RecoveryInProgress(_))
+    ));
+
+    // Dispose freezes -> resume succeeds
+    dispose_scope_freeze(&store, &run_scope)?;
+    dispose_scope_freeze(&store, &other_proj.to_string())?;
+
     let resumed_inv = store.resume_recovered_invocation(ResumeRecoveredInvocationRequest {
         command_id: cmd_id(57),
         request_id: req_id(57),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         invocation_id: fx.invocation_id,
         expected_revision: Revision::new(1),
         reason: "ancien exécuteur neutralisé".to_owned(),
@@ -1372,6 +2325,7 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         command_id: cmd_id(58),
         request_id: req_id(58),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         session_id: fx.session_id,
         expected_session_revision: Revision::new(1),
         new_manifest_id,
@@ -1407,9 +2361,11 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
     })?;
     assert_eq!(inv_list.value.len(), 1);
 
-    // 6. GetOperation (by ReceiptId & by ActorCommand)
+    // 6. GetOperation (by ReceiptId, ActorCommand, RequestId) + inspect_command_receipt
     let op_by_receipt = store.get_operation(GetOperationQuery {
-        lookup: OperationLookupKey::ReceiptId(compacted.receipt.receipt_id),
+        lookup: OperationLookupKey::ReceiptId {
+            receipt_id: compacted.receipt.receipt_id,
+        },
     })?;
     assert_eq!(op_by_receipt.value.command_type, "RequestContextCompaction");
     assert_eq!(
@@ -1425,14 +2381,29 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
     })?;
     assert_eq!(op_by_cmd.value.receipt_id, compacted.receipt.receipt_id);
 
+    let op_by_req = store.get_operation(GetOperationQuery {
+        lookup: OperationLookupKey::RequestId {
+            request_id: req_id(58),
+        },
+    })?;
+    assert_eq!(op_by_req.value.receipt_id, compacted.receipt.receipt_id);
+
+    let inspected = store.inspect_command_receipt(&fx.actor_id, cmd_id(58))?;
+    assert!(
+        matches!(inspected, ReceiptInspectionOutcome::Full(ref info) if info.receipt.receipt_id == compacted.receipt.receipt_id)
+    );
+
     // 7. GetOverview
     let overview = store.get_overview(Some(fx.project_id))?;
     assert_eq!(overview.value.projects_active, 1);
     assert_eq!(overview.value.missions_active, 1);
-    assert_eq!(overview.value.runs_running, 2);
-    assert!(overview.value.recovery.latest_recovery_id.as_deref() == Some("rec-report-1"));
+    assert_eq!(overview.value.runs_running, 4);
+    assert_eq!(
+        overview.value.recovery.latest_recovery_id.as_deref(),
+        Some("rec-report-1")
+    );
 
-    // 8. DiscoverTerminals + GetProcess + ListProcesses + StopProcess
+    // 8. DiscoverTerminals + GetProcess + ListProcesses + StopProcess (E10)
     let terminals = store.discover_terminals(DiscoverTerminalsQuery {
         project_id: Some(fx.project_id),
         mission_id: Some(fx.mission_id),
@@ -1459,10 +2430,100 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
     })?;
     assert_eq!(proc_list.value.len(), 1);
 
+    // Process in identity_mismatch MUST fail with IdentityUnverified (E10)
+    let proc_id_str = fx.process_id.to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+        tx.execute(
+            "UPDATE processes SET state = 'identity_mismatch' WHERE process_id = ?1",
+            [proc_id_str],
+        )?;
+        Ok(())
+    })?;
+    let mismatch_stop = store.stop_process(StopProcessRequest {
+        command_id: cmd_id(589),
+        request_id: req_id(589),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        process_id: fx.process_id,
+        process_run_uuid: fx.process_run_uuid,
+        expected_revision: Revision::new(1),
+        reason: "PID potentiellement réutilisé".to_owned(),
+    });
+    assert!(matches!(
+        mismatch_stop,
+        Err(StoreError::IdentityUnverified(_))
+    ));
+
+    // Restore live; test outcome_unknown owning action -> ActionOutcomeUnknown (E10)
+    let proc_id_str2 = fx.process_id.to_string();
+    let act_id_str = fx.action_id.to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+        tx.execute(
+            "UPDATE processes SET state = 'live' WHERE process_id = ?1",
+            [proc_id_str2],
+        )?;
+        tx.execute(
+            "UPDATE actions SET state = 'outcome_unknown' WHERE action_id = ?1",
+            [act_id_str],
+        )?;
+        Ok(())
+    })?;
+    let unknown_action_stop = store.stop_process(StopProcessRequest {
+        command_id: cmd_id(590),
+        request_id: req_id(590),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        process_id: fx.process_id,
+        process_run_uuid: fx.process_run_uuid,
+        expected_revision: Revision::new(1),
+        reason: "action inconnue".to_owned(),
+    });
+    assert!(matches!(
+        unknown_action_stop,
+        Err(StoreError::ActionOutcomeUnknown { .. })
+    ));
+
+    // Terminal owning action -> TerminalImmutable (E10)
+    let act_id_str2 = fx.action_id.to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+        tx.execute(
+            "UPDATE actions SET state = 'observed_success' WHERE action_id = ?1",
+            [act_id_str2],
+        )?;
+        Ok(())
+    })?;
+    let terminal_action_stop = store.stop_process(StopProcessRequest {
+        command_id: cmd_id(591),
+        request_id: req_id(591),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        process_id: fx.process_id,
+        process_run_uuid: fx.process_run_uuid,
+        expected_revision: Revision::new(1),
+        reason: "action terminale".to_owned(),
+    });
+    assert!(matches!(
+        terminal_action_stop,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            ..
+        })
+    ));
+
+    // Restore in_flight -> stale revision refused -> valid stop succeeds
+    let act_id_str3 = fx.action_id.to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+        tx.execute(
+            "UPDATE actions SET state = 'in_flight' WHERE action_id = ?1",
+            [act_id_str3],
+        )?;
+        Ok(())
+    })?;
     let stale_stop = store.stop_process(StopProcessRequest {
         command_id: cmd_id(59),
         request_id: req_id(59),
         actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
         process_id: fx.process_id,
         process_run_uuid: fx.process_run_uuid,
         expected_revision: Revision::new(99),
@@ -1477,6 +2538,7 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         command_id: cmd_id(60),
         request_id: req_id(60),
         actor_id: fx.actor_id,
+        authority_generation: fx.authority,
         process_id: fx.process_id,
         process_run_uuid: fx.process_run_uuid,
         expected_revision: Revision::new(1),
@@ -1487,11 +2549,12 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
     // Process state stays `live` until OS observes actual exit (F011 invariant!)
     assert_eq!(stopped.process.state, "live");
 
-    // 9. Negative invariants: IdempotencyConflict, terminal invocation, frozen scope, exited process
+    // 9. Negative invariants: IdempotencyConflict, terminal invocation, exited process
     let conflict = store.begin_secret_import(BeginSecretImportRequest {
         command_id: cmd_id(50),
-        request_id: req_id(50),
+        request_id: req_id(50_999),
         actor_id: ActorId::new("uid:1000")?,
+        authority_generation: fx.authority,
         import_session_id: "sis-conflict".to_owned(),
         namespace: "other".to_owned(),
         purpose: "api_key".to_owned(),
@@ -1525,6 +2588,7 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         command_id: cmd_id(61),
         request_id: req_id(61),
         actor_id: ActorId::new("uid:1000")?,
+        authority_generation: fx.authority,
         invocation_id: fx.invocation_id,
         expected_revision: Revision::new(2),
         reason: "reprise interdite sur invocation terminale".to_owned(),
@@ -1541,6 +2605,7 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
         command_id: cmd_id(62),
         request_id: req_id(62),
         actor_id: ActorId::new("uid:1000")?,
+        authority_generation: fx.authority,
         process_id: fx.process_id,
         process_run_uuid: fx.process_run_uuid,
         expected_revision: Revision::new(2),
@@ -1552,6 +2617,309 @@ fn t_f017_f018_f003_f011_security_recovery_context_and_ops() -> TestResult {
             reason: Some(ReasonCode::TerminalImmutable),
             ..
         })
+    ));
+
+    store.shutdown()?;
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests adverses transverses : StaleAuthorityGeneration avant lookup, outcome_unknown sur AcceptStep/RequestCorrection/PauseRun et gels réels"
+)]
+fn t_wave2f_authority_lineage_unknown_outcomes_and_scope_freezes() -> TestResult {
+    let (_dir, store) = open_test_store("store-2f-adverse-transverse")?;
+    let fx = seed_core_fixture(&store)?;
+    let stale_auth = AuthorityGeneration::from_uuid(Uuid::from_u128(0xBAD0_0001));
+
+    // 1. Commit one command per module, then re-send the SAME command_id with stale authority ->
+    // MUST return StaleAuthorityGeneration BEFORE command_receipts lookup (B1/E1, REQ-REC-005/007)!
+    let draft_req = CreateAutomationDraftRequest {
+        command_id: cmd_id(700),
+        request_id: req_id(700),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        draft_id: "ad-stale-test".to_owned(),
+        project_id: fx.project_id,
+        entry_id: "entry-stale".to_owned(),
+        origin_kind: AutomationOriginKind::Manual,
+        source_automation_version_id: None,
+        source_run_id: None,
+        discovery_receipt_id: None,
+        design_invocation_id: None,
+        content_hash: fx.obj_hash_1,
+        supported_modes: vec!["replay".to_owned()],
+        created_by_principal_id: fx.principal_id.clone(),
+    };
+    store.create_automation_draft(draft_req.clone())?;
+    let mut stale_draft = draft_req;
+    stale_draft.authority_generation = stale_auth;
+    assert!(matches!(
+        store.create_automation_draft(stale_draft),
+        Err(StoreError::StaleAuthorityGeneration { .. })
+    ));
+
+    let intent_req = DraftWorkflowFromIntentRequest {
+        command_id: cmd_id(701),
+        request_id: req_id(701),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        draft_id: "wf-stale-test".to_owned(),
+        project_id: fx.project_id,
+        intent_text: "test stale".to_owned(),
+        initial_text_utf8: "{}".to_owned(),
+        assumptions: vec![],
+        open_questions: vec![],
+    };
+    store.draft_workflow_from_intent(intent_req.clone())?;
+    let mut stale_intent = intent_req;
+    stale_intent.authority_generation = stale_auth;
+    assert!(matches!(
+        store.draft_workflow_from_intent(stale_intent),
+        Err(StoreError::StaleAuthorityGeneration { .. })
+    ));
+
+    let sec_req = BeginSecretImportRequest {
+        command_id: cmd_id(702),
+        request_id: req_id(702),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        import_session_id: "sis-stale-test".to_owned(),
+        namespace: "providers".to_owned(),
+        purpose: "api_key".to_owned(),
+        secret_kind: "api_key".to_owned(),
+        target_kind: "provider_profile".to_owned(),
+        target_id: "prof-1".to_owned(),
+        scope_kind: "user".to_owned(),
+        scope_id: "default".to_owned(),
+        client_kind: SecretImportClientKind::Cli,
+        ttl_ms: 60_000,
+    };
+    store.begin_secret_import(sec_req.clone())?;
+    let mut stale_sec = sec_req;
+    stale_sec.authority_generation = stale_auth;
+    assert!(matches!(
+        store.begin_secret_import(stale_sec),
+        Err(StoreError::StaleAuthorityGeneration { .. })
+    ));
+
+    // 2. outcome_unknown on step blocks BOTH AcceptStep (even advance_to=None/Running!) AND RequestCorrection (E5)
+    let act_str = fx.action_id.to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+        tx.execute(
+            "UPDATE actions SET state = 'outcome_unknown' WHERE action_id = ?1",
+            [act_str],
+        )?;
+        Ok(())
+    })?;
+
+    let accept_with_unknown = store.accept_step(AcceptStepRequest {
+        command_id: cmd_id(710),
+        request_id: req_id(710),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        decision_id: "dec-unk-acc".to_owned(),
+        step_id: fx.step_id,
+        expected_step_revision: Revision::new(1),
+        decided_by_principal_id: fx.principal_id.clone(),
+        owner_epoch: None,
+        evidence_bundle_id: None,
+        reason: "ne doit pas passer".to_owned(),
+        payload: json!({}),
+        advance_to: Some(StepState::Running),
+    });
+    assert!(matches!(
+        accept_with_unknown,
+        Err(StoreError::ActionOutcomeUnknown { .. })
+    ));
+
+    let corr_with_unknown = store.request_correction(RequestCorrectionRequest {
+        command_id: cmd_id(711),
+        request_id: req_id(711),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        decision_id: "dec-unk-corr".to_owned(),
+        step_id: fx.step_id,
+        expected_step_revision: Revision::new(1),
+        decided_by_principal_id: fx.principal_id.clone(),
+        owner_epoch: None,
+        evidence_bundle_id: None,
+        reason: "ne doit pas passer non plus".to_owned(),
+        payload: json!({}),
+    });
+    assert!(matches!(
+        corr_with_unknown,
+        Err(StoreError::ActionOutcomeUnknown { .. })
+    ));
+
+    // PauseRun with outcome_unknown forces Blocked (E6)
+    let pause_unk = store.pause_run(PauseRunRequest {
+        command_id: cmd_id(712),
+        request_id: req_id(712),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        run_id: fx.run_id,
+        expected_revision: Revision::new(1),
+        activities_reconciled: true,
+        reason: "pause sur outcome_unknown".to_owned(),
+    })?;
+    assert_eq!(pause_unk.state, RunState::Blocked);
+
+    // 3. AcceptStep & RequestCorrection refused when run is cancelling or terminal (E5/M6)
+    let act_str2 = fx.action_id.to_string();
+    let run_str = fx.run_id.to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+        tx.execute(
+            "UPDATE actions SET state = 'observed_success' WHERE action_id = ?1",
+            [act_str2],
+        )?;
+        tx.execute(
+            "UPDATE workflow_runs SET state = 'cancelling' WHERE run_id = ?1",
+            [run_str],
+        )?;
+        Ok(())
+    })?;
+    let accept_cancelling = store.accept_step(AcceptStepRequest {
+        command_id: cmd_id(713),
+        request_id: req_id(713),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        decision_id: "dec-cancelling".to_owned(),
+        step_id: fx.step_id,
+        expected_step_revision: Revision::new(1),
+        decided_by_principal_id: fx.principal_id.clone(),
+        owner_epoch: None,
+        evidence_bundle_id: None,
+        reason: "run cancelling".to_owned(),
+        payload: json!({}),
+        advance_to: None,
+    });
+    assert!(matches!(
+        accept_cancelling,
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            ..
+        })
+    ));
+
+    // 4. Real recovery_scope_freezes on project_id blocks mutations across all 3 Wave 2F modules!
+    let proj_scope = fx.project_id.to_string();
+    seed_scope_freeze(&store, &fx, "rest-proj-freeze", &proj_scope, false)?;
+
+    let frozen_auto = store.create_automation_draft(CreateAutomationDraftRequest {
+        command_id: cmd_id(720),
+        request_id: req_id(720),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        draft_id: "ad-frozen".to_owned(),
+        project_id: fx.project_id,
+        entry_id: "entry-frozen".to_owned(),
+        origin_kind: AutomationOriginKind::Manual,
+        source_automation_version_id: None,
+        source_run_id: None,
+        discovery_receipt_id: None,
+        design_invocation_id: None,
+        content_hash: fx.obj_hash_1,
+        supported_modes: vec!["replay".to_owned()],
+        created_by_principal_id: fx.principal_id,
+    });
+    assert!(matches!(
+        frozen_auto,
+        Err(StoreError::RecoveryInProgress(_))
+    ));
+
+    let frozen_cancel = store.cancel_run(CancelRunRequest {
+        command_id: cmd_id(721),
+        request_id: req_id(721),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        run_id: fx.eval_run_id,
+        expected_revision: Revision::new(1),
+        reconcile_immediately: false,
+        reason: "cancel sous gel".to_owned(),
+    });
+    assert!(matches!(
+        frozen_cancel,
+        Err(StoreError::RecoveryInProgress(_))
+    ));
+
+    let frozen_sim = store.simulate_workflow(SimulateWorkflowRequest {
+        command_id: cmd_id(722),
+        request_id: req_id(722),
+        actor_id: fx.actor_id.clone(),
+        authority_generation: fx.authority,
+        simulation_id: "sim-frozen".to_owned(),
+        project_id: fx.project_id,
+        target: WorkflowSimulationTarget::PublishedVersion {
+            workflow_version_id: fx.workflow_version_id,
+        },
+        validation_report_id: None,
+        source_digest: fx.obj_hash_1,
+        scenario_name: "frozen".to_owned(),
+        fixture_seed: 1,
+        max_paths: 2,
+        explored_paths_count: 1,
+        unexplored_branches: vec![],
+        assumptions: json!({}),
+        trace: json!([]),
+        limitations: vec![],
+        result_status: WorkflowSimulationStatus::Completed,
+        content_hash: None,
+    });
+    assert!(matches!(frozen_sim, Err(StoreError::RecoveryInProgress(_))));
+
+    // Global agent (project_id IS NULL) running on a run whose project is frozen MUST be blocked (E9)!
+    let global_agent = AgentId::from_uuid(Uuid::from_u128(0x0399));
+    let global_sess = SessionId::from_uuid(Uuid::from_u128(0x0499));
+    let global_inv = InvocationId::from_uuid(Uuid::from_u128(0x0899));
+    let agent_id_str = global_agent.to_string();
+    let session_id_str = global_sess.to_string();
+    let invocation_id_str = global_inv.to_string();
+    let eval_run_str = fx.eval_run_id.to_string();
+    let manifest_str = fx.manifest_id.to_string();
+    let bundle_str = fx.bundle_hash.as_prefixed_str();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        tx.execute(
+            "INSERT INTO agents (agent_id, level, project_id, state, revision)
+             VALUES (?1, 'N+2', NULL, 'active', 1)",
+            [&agent_id_str],
+        )?;
+        tx.execute(
+            "INSERT INTO sessions (session_id, agent_id, head_manifest_id, revision, state, created_at_ms)
+             VALUES (?1, ?2, ?3, 1, 'open', ?4)",
+            params![session_id_str, agent_id_str, manifest_str, now.as_i64()],
+        )?;
+        tx.execute(
+            "INSERT INTO invocations
+             (invocation_id, agent_id, session_id, trigger_event_id, run_id, effective_bundle_hash,
+              context_manifest_id, state, admission_class, revision, created_at_ms)
+             VALUES (?1, ?2, ?3, 'evt-seed-1', ?4, ?5, ?6, 'reconciling', 'work', 1, ?7)",
+            params![
+                invocation_id_str,
+                agent_id_str,
+                session_id_str,
+                eval_run_str,
+                bundle_str,
+                manifest_str,
+                now.as_i64()
+            ],
+        )?;
+        Ok(())
+    })?;
+
+    let frozen_global_inv = store.resume_recovered_invocation(ResumeRecoveredInvocationRequest {
+        command_id: cmd_id(723),
+        request_id: req_id(723),
+        actor_id: fx.actor_id,
+        authority_generation: fx.authority,
+        invocation_id: global_inv,
+        expected_revision: Revision::new(1),
+        reason: "agent global sur run de projet gelé".to_owned(),
+    });
+    assert!(matches!(
+        frozen_global_inv,
+        Err(StoreError::RecoveryInProgress(_))
     ));
 
     store.shutdown()?;

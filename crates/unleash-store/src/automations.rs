@@ -1,5 +1,8 @@
 //! Persistance transactionnelle F019 : automatisations réutilisables, révisions de données
 //! immuables adressées par contenu et points de contrôle de supervision bornée.
+//!
+//! Fournit également les helpers `pub(crate)` partagés d'idempotence, de contrôle de lignée
+//! d'autorité (`REQ-REC-005`/`007`) et d'écriture d'événements/reçus pour les modules Wave 2F.
 
 use std::collections::BTreeSet;
 
@@ -7,18 +10,22 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unleash_domain::{
-    ActorId, CommandId, InvocationId, ProjectId, ReceiptId, RequestId, Revision, RunId, Sequence,
-    Sha256Digest, StepId, TimestampMs,
+    ActorId, AuthorityGeneration, CommandId, InvocationId, ProjectId, ReceiptId, RequestId,
+    Revision, RunId, Sequence, Sha256Digest, StepId, TimestampMs,
 };
 use unleash_protocol::{CommandReceipt, EventCursor, ReasonCode, ReceiptState, canonical_sha256};
 use uuid::Uuid;
 
 use crate::commands::{
-    AggregateKind, ensure_command_write_mode, ensure_scope_not_frozen_tx, read_daemon_state_tx,
+    AggregateKind, DaemonStateRow, ensure_command_write_mode, ensure_scope_not_frozen_tx,
+    read_daemon_state_tx,
 };
 use crate::config::{StoreConfig, WriteCriticality};
 use crate::error::StoreError;
-use crate::objects::{PrepareObjectRequest, PublishObjectReferenceRequest};
+use crate::objects::{
+    PrepareObjectRequest, PreparedObjectHandle, PublishObjectReferenceRequest,
+    tx_publish_object_reference, tx_release_pin, verify_object_file_before_publish,
+};
 use crate::store::{SnapshotProjection, UnleashStore};
 
 const MAX_AUTOMATION_DATA_BYTES: usize = 10 * 1024 * 1024;
@@ -370,7 +377,7 @@ pub enum AutomationDataContent {
         /// Empreinte SHA-256 de l'objet `live`.
         content_hash: Sha256Digest,
     },
-    /// Octets bruts bornés (<= 10 Mio) préparés, écrits et publiés dans le CAS `object_records`.
+    /// Octets bruts bornés (<= 10 Mio) préparés hors transaction et publiés atomiquement dans le CAS.
     RawBytes {
         /// Contenu brut importé.
         bytes: Vec<u8>,
@@ -401,8 +408,10 @@ pub struct AutomationModePublicationSpec {
 pub struct CreateAutomationDraftRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée par la commande (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Identifiant du nouveau brouillon.
@@ -435,8 +444,10 @@ pub struct CreateAutomationDraftRequest {
 pub struct SaveAutomationDraftRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Brouillon ciblé.
@@ -455,8 +466,10 @@ pub struct SaveAutomationDraftRequest {
 pub struct LearnAutomationRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Identifiant du nouveau brouillon issu de l'apprentissage.
@@ -485,8 +498,10 @@ pub struct LearnAutomationRequest {
 pub struct RepairAutomationRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Identifiant du nouveau brouillon de réparation.
@@ -515,8 +530,10 @@ pub struct RepairAutomationRequest {
 pub struct ValidateAutomationDraftRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Brouillon validé.
@@ -529,7 +546,7 @@ pub struct ValidateAutomationDraftRequest {
     pub required_checks: Value,
     /// Politique de juge déterministe appliquée.
     pub judge_policy: String,
-    /// Résultat synthétique (`passed`, `failed`, etc.).
+    /// Résultat synthétique (`passed`/`valid` si `passed = true`, autre sinon).
     pub result: String,
     /// Indique si le brouillon passe à l'état `validated`.
     pub passed: bool,
@@ -543,8 +560,10 @@ pub struct ValidateAutomationDraftRequest {
 pub struct EvaluateAutomationDraftRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Identifiant unique de l'évaluation.
@@ -589,11 +608,13 @@ pub struct EvaluateAutomationDraftRequest {
 pub struct PublishAutomationVersionRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
-    /// Brouillon validé à publier.
+    /// Brouillon validé et évalué à publier.
     pub draft_id: String,
     /// Révision exacte attendue du brouillon.
     pub expected_draft_revision: Revision,
@@ -623,8 +644,10 @@ pub struct PublishAutomationVersionRequest {
 pub struct ImportAutomationDataRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Identifiant unique de la révision de données immuable.
@@ -651,8 +674,10 @@ pub struct ImportAutomationDataRequest {
 pub struct ValidateAutomationDataRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Révision de données immuable cible (`validation_report_id` doit être `NULL`).
@@ -675,8 +700,10 @@ pub struct ValidateAutomationDataRequest {
 pub struct DeprecateAutomationVersionRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Version d'automatisation ciblée.
@@ -693,8 +720,10 @@ pub struct DeprecateAutomationVersionRequest {
 pub struct RevokeAutomationVersionRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Version d'automatisation ciblée.
@@ -711,8 +740,10 @@ pub struct RevokeAutomationVersionRequest {
 pub struct RecordSupervisionCheckpointRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Identifiant unique du checkpoint.
@@ -733,7 +764,7 @@ pub struct RecordSupervisionCheckpointRequest {
     pub effect_state: String,
     /// Preuve d'observation éventuelle dans `evidence`.
     pub observation_evidence_id: Option<String>,
-    /// Invocation de supervision associée éventuellement.
+    /// Invocation de supervision associée éventuellement (interdite en mode `replay`).
     pub supervisor_invocation_id: Option<InvocationId>,
 }
 
@@ -743,8 +774,10 @@ pub struct RecordSupervisionCheckpointRequest {
 pub struct DecideSupervisionCheckpointRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
+    /// Lignée d'autorité épinglée.
+    pub authority_generation: AuthorityGeneration,
     /// Acteur authentifié.
     pub actor_id: ActorId,
     /// Identifiant du checkpoint ciblé.
@@ -773,7 +806,7 @@ pub struct SearchAutomationsQuery {
     pub mode: Option<AutomationMode>,
     /// Filtre optionnel sur `publication_state` (`published`, `deprecated`, `revoked`).
     pub publication_state: Option<String>,
-    /// Sous-chaîne optionnelle sur `entry_id` ou `automation_version_id`.
+    /// Sous-chaîne optionnelle sur `entry_id` ou `automation_version_id` (métacaractères échappés).
     pub text_query: Option<String>,
     /// Borne maximale de résultats (`1..=200`, défaut `50`).
     pub limit: Option<u32>,
@@ -1133,8 +1166,8 @@ impl UnleashStore {
     /// Crée un nouveau brouillon d'automatisation (`CreateAutomationDraft`).
     ///
     /// # Errors
-    /// Refuse les champs vides, un principal inactif, un objet `content_hash` non `live`,
-    /// un conflit d'idempotence ou un mode `read_only_recovery`.
+    /// Refuse les champs vides, une lignée obsolète (`StaleAuthorityGeneration`), un principal
+    /// inactif, un objet `content_hash` non `live`, un conflit d'idempotence ou `read_only_recovery`.
     pub fn create_automation_draft(
         &self,
         req: CreateAutomationDraftRequest,
@@ -1142,7 +1175,11 @@ impl UnleashStore {
         require_non_empty(&req.draft_id, "draft_id")?;
         require_non_empty(&req.entry_id, "entry_id")?;
         require_non_empty(&req.created_by_principal_id, "created_by_principal_id")?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "CreateAutomationDraft",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             create_draft_tx(
@@ -1153,6 +1190,7 @@ impl UnleashStore {
                 digest,
                 "CreateAutomationDraft",
                 "AutomationDraftCreated",
+                false,
             )
         })
     }
@@ -1162,21 +1200,29 @@ impl UnleashStore {
     /// Ne modifie jamais un brouillon publié/archivé ni une version publiée.
     ///
     /// # Errors
-    /// Retourne [`StoreError::RevisionConflict`] en cas de révision obsolète,
+    /// Retourne [`StoreError::StaleAuthorityGeneration`], [`StoreError::RevisionConflict`],
     /// [`StoreError::ContractViolation`] si le brouillon est figé, ou [`StoreError::NotFound`].
     pub fn save_automation_draft(
         &self,
         req: SaveAutomationDraftRequest,
     ) -> Result<AutomationDraftCommit, StoreError> {
         require_non_empty(&req.draft_id, "draft_id")?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "SaveAutomationDraft",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let draft = read_automation_draft_conn(tx, &req.draft_id)?;
                 return Ok(AutomationDraftCommit {
                     draft,
@@ -1184,6 +1230,7 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
+            ensure_command_write_mode(&daemon)?;
             let current = read_automation_draft_conn(tx, &req.draft_id)?;
             ensure_scope_not_frozen_tx(tx, Some(current.project_id), None, None)?;
             if current.revision != req.expected_revision {
@@ -1258,7 +1305,8 @@ impl UnleashStore {
     /// Crée un brouillon d'automatisation issu d'un apprentissage (`LearnAutomation`, `origin_kind = 'learn'`).
     ///
     /// # Errors
-    /// Refuse les champs vides, un principal inactif, un objet non `live` ou un conflit d'idempotence.
+    /// Refuse les champs vides, une lignée obsolète, un principal inactif, un objet non `live`
+    /// ou un conflit d'idempotence.
     pub fn learn_automation(
         &self,
         req: LearnAutomationRequest,
@@ -1266,6 +1314,7 @@ impl UnleashStore {
         let create_req = CreateAutomationDraftRequest {
             command_id: req.command_id,
             request_id: req.request_id,
+            authority_generation: req.authority_generation,
             actor_id: req.actor_id,
             draft_id: req.draft_id,
             project_id: req.project_id,
@@ -1285,7 +1334,11 @@ impl UnleashStore {
             &create_req.created_by_principal_id,
             "created_by_principal_id",
         )?;
-        let digest = canonical_sha256(&create_req)?;
+        let digest = compute_idempotent_command_digest(
+            "LearnAutomation",
+            create_req.authority_generation,
+            &create_req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             create_draft_tx(
@@ -1296,6 +1349,7 @@ impl UnleashStore {
                 digest,
                 "LearnAutomation",
                 "AutomationLearningStarted",
+                false,
             )
         })
     }
@@ -1304,8 +1358,9 @@ impl UnleashStore {
     /// sans jamais muter la version publiée source.
     ///
     /// # Errors
-    /// Retourne [`StoreError::NotFound`] si `source_automation_version_id` est absente,
-    /// ou refuse un principal inactif / objet non `live`.
+    /// Retourne [`StoreError::StaleAuthorityGeneration`], [`StoreError::NotFound`] si
+    /// `source_automation_version_id` est absente, ou [`StoreError::ContractViolation`] en cas
+    /// de divergence de projet/`entry_id` avec la version source.
     pub fn repair_automation(
         &self,
         req: RepairAutomationRequest,
@@ -1317,6 +1372,7 @@ impl UnleashStore {
         let create_req = CreateAutomationDraftRequest {
             command_id: req.command_id,
             request_id: req.request_id,
+            authority_generation: req.authority_generation,
             actor_id: req.actor_id,
             draft_id: req.draft_id,
             project_id: req.project_id,
@@ -1336,21 +1392,13 @@ impl UnleashStore {
             &create_req.created_by_principal_id,
             "created_by_principal_id",
         )?;
-        let digest = canonical_sha256(&create_req)?;
+        let digest = compute_idempotent_command_digest(
+            "RepairAutomation",
+            create_req.authority_generation,
+            &create_req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            if let Some(ref src_ver) = create_req.source_automation_version_id {
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM automation_versions WHERE automation_version_id = ?1)",
-                    [src_ver],
-                    |r| r.get(0),
-                )?;
-                if !exists {
-                    return Err(StoreError::NotFound(format!(
-                        "version d'automatisation source introuvable : '{src_ver}'"
-                    )));
-                }
-            }
             create_draft_tx(
                 tx,
                 &cfg,
@@ -1359,6 +1407,7 @@ impl UnleashStore {
                 digest,
                 "RepairAutomation",
                 "AutomationRepairRequested",
+                true,
             )
         })
     }
@@ -1367,8 +1416,8 @@ impl UnleashStore {
     /// enregistre un rapport dans `evaluation_reports` et lie `validation_report_id`.
     ///
     /// # Errors
-    /// Retourne [`StoreError::RevisionConflict`] si la révision diverge, [`StoreError::ContractViolation`]
-    /// si le brouillon est figé, ou [`StoreError::NotFound`].
+    /// Refuse une incohérence `passed`/`result`, une lignée obsolète, une révision divergente
+    /// (`RevisionConflict`), un brouillon figé ou absent.
     pub fn validate_automation_draft(
         &self,
         req: ValidateAutomationDraftRequest,
@@ -1377,99 +1426,15 @@ impl UnleashStore {
         require_non_empty(&req.evaluation_report_id, "evaluation_report_id")?;
         require_non_empty(&req.judge_policy, "judge_policy")?;
         require_non_empty(&req.result, "result")?;
-        let digest = canonical_sha256(&req)?;
+        validate_passed_result_coherence(req.passed, &req.result)?;
+        let digest = compute_idempotent_command_digest(
+            "ValidateAutomationDraft",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
-                let draft = read_automation_draft_conn(tx, &req.draft_id)?;
-                let report = read_evaluation_report_conn(tx, &req.evaluation_report_id)?;
-                return Ok(AutomationValidationCommit {
-                    draft,
-                    report,
-                    receipt,
-                    replayed: true,
-                });
-            }
-            let current = read_automation_draft_conn(tx, &req.draft_id)?;
-            ensure_scope_not_frozen_tx(tx, Some(current.project_id), None, None)?;
-            if current.revision != req.expected_draft_revision {
-                return Err(StoreError::RevisionConflict {
-                    current_revision: current.revision,
-                    expected_revision: req.expected_draft_revision,
-                    command_id: Some(req.command_id),
-                });
-            }
-            if matches!(
-                current.state,
-                AutomationDraftState::Published | AutomationDraftState::Archived
-            ) {
-                return Err(contract_err(
-                    ReasonCode::TerminalImmutable,
-                    format!("le brouillon '{}' ne peut plus être validé", req.draft_id),
-                ));
-            }
-            let checks_json = serde_json::to_string(&req.required_checks)?;
-            let new_rev = current.revision.next();
-            let next_state = if req.passed { "validated" } else { "draft" };
-            let receipt = record_event_and_receipt(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                ReceiptCommandMeta {
-                    actor_id: &req.actor_id,
-                    command_id: req.command_id,
-                    request_id: req.request_id,
-                    command_type: "ValidateAutomationDraft",
-                    command_digest: digest,
-                    aggregate_kind: AggregateKind::AutomationDraft,
-                    aggregate_id: &req.draft_id,
-                    new_revision: new_rev,
-                    project_id: Some(current.project_id),
-                    event_type: "AutomationValidationCompleted",
-                    payload: json!({
-                        "draft_id": req.draft_id,
-                        "evaluation_report_id": req.evaluation_report_id,
-                        "passed": req.passed,
-                    }),
-                    result_ref: Some(format!("evaluation-report:{}", req.evaluation_report_id)),
-                },
-            )?;
-            insert_evaluation_report_tx(
-                tx,
-                &req.evaluation_report_id,
-                "automation_draft",
-                &req.draft_id,
-                &checks_json,
-                &req.judge_policy,
-                &req.result,
-                req.report_content_hash,
-                now,
-            )?;
-            tx.execute(
-                "UPDATE automation_drafts
-                 SET validation_report_id = ?1, state = ?2, revision = ?3, updated_at_ms = ?4
-                 WHERE draft_id = ?5",
-                params![
-                    req.evaluation_report_id,
-                    next_state,
-                    rev_to_i64(new_rev)?,
-                    now.as_i64(),
-                    req.draft_id
-                ],
-            )?;
-            let draft = read_automation_draft_conn(tx, &req.draft_id)?;
-            let report = read_evaluation_report_conn(tx, &req.evaluation_report_id)?;
-            Ok(AutomationValidationCommit {
-                draft,
-                report,
-                receipt,
-                replayed: false,
-            })
+            validate_automation_draft_tx(tx, &cfg, now, &req, digest)
         })
     }
 
@@ -1479,8 +1444,8 @@ impl UnleashStore {
     /// `supervised => model_policy = allowed_bounded` et un run `purpose = 'evaluation'`.
     ///
     /// # Errors
-    /// Refuse toute incohérence mode/politique ou appel modèle en `replay`, un run non
-    /// `evaluation`, une révision divergente ou un objet non `live`.
+    /// Refuse toute incohérence mode/politique ou appel modèle en `replay`, une lignée obsolète,
+    /// un run non `evaluation`, une révision divergente ou un objet non `live`.
     pub fn evaluate_automation_draft(
         &self,
         req: EvaluateAutomationDraftRequest,
@@ -1499,99 +1464,26 @@ impl UnleashStore {
                 "une évaluation en mode replay interdit tout dispatch modèle (model_dispatch_count > 0)",
             ));
         }
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "EvaluateAutomationDraft",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
-                let evaluation = read_automation_evaluation_conn(tx, &req.evaluation_id)?;
-                return Ok(AutomationEvaluationCommit {
-                    evaluation,
-                    receipt,
-                    replayed: true,
-                });
-            }
-            let draft = verify_evaluation_preconditions_tx(tx, now, &req)?;
-            let limitations_json = serde_json::to_string(&req.limitations)?;
-            let receipt = record_event_and_receipt(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                ReceiptCommandMeta {
-                    actor_id: &req.actor_id,
-                    command_id: req.command_id,
-                    request_id: req.request_id,
-                    command_type: "EvaluateAutomationDraft",
-                    command_digest: digest,
-                    aggregate_kind: AggregateKind::AutomationEvaluation,
-                    aggregate_id: &req.evaluation_id,
-                    new_revision: Revision::new(1),
-                    project_id: Some(draft.project_id),
-                    event_type: "AutomationEvaluationCompleted",
-                    payload: json!({
-                        "evaluation_id": req.evaluation_id,
-                        "draft_id": req.draft_id,
-                        "automation_mode": req.automation_mode.as_str(),
-                        "model_dispatch_count": req.model_dispatch_count,
-                        "model_denied_attempt_count": req.model_denied_attempt_count,
-                        "state": req.state.as_str(),
-                    }),
-                    result_ref: Some(format!("automation-evaluation:{}", req.evaluation_id)),
-                },
-            )?;
-            tx.execute(
-                "INSERT INTO automation_evaluations
-                 (evaluation_id, draft_id, draft_revision, candidate_content_hash,
-                  qualification_workflow_version_id, evaluation_run_id, data_revision_id,
-                  automation_mode, model_policy, target_category, target_ref, evaluation_report_id,
-                  model_dispatch_count, model_denied_attempt_count, state, limitations_json,
-                  command_receipt_id, revision, created_at_ms, completed_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1, ?18, ?19)",
-                params![
-                    req.evaluation_id,
-                    req.draft_id,
-                    rev_to_i64(req.draft_revision)?,
-                    req.candidate_content_hash.as_prefixed_str(),
-                    req.qualification_workflow_version_id,
-                    req.evaluation_run_id.to_string(),
-                    req.data_revision_id,
-                    req.automation_mode.as_str(),
-                    req.model_policy.as_str(),
-                    req.target_category.as_str(),
-                    req.target_ref,
-                    req.evaluation_report_id,
-                    u64_to_i64(req.model_dispatch_count, "model_dispatch_count")?,
-                    u64_to_i64(req.model_denied_attempt_count, "model_denied_attempt_count")?,
-                    req.state.as_str(),
-                    limitations_json,
-                    receipt.receipt_id.to_string(),
-                    now.as_i64(),
-                    req.completed_at_ms.map(|ts| ts.as_i64()),
-                ],
-            )?;
-            let evaluation = read_automation_evaluation_conn(tx, &req.evaluation_id)?;
-            Ok(AutomationEvaluationCommit {
-                evaluation,
-                receipt,
-                replayed: false,
-            })
+            evaluate_automation_draft_tx(tx, &cfg, now, &req, digest)
         })
     }
 
     /// Publie une version immuable d'automatisation (`PublishAutomationVersion`) avec
-    /// uniquement des modes publiables (`replay` et/ou `supervised`).
+    /// uniquement des modes publiables (`replay` et/ou `supervised`), après vérification
+    /// d'un rapport de validation réussi, d'une évaluation `passed` par mode publié et
+    /// d'une visibilité opérationnelle des `workflow_versions` référencées (`E3`).
     ///
     /// # Errors
-    /// Refuse un brouillon non validé, tout mode non publiable (`learn`, `repair`, etc.),
-    /// un conflit de version ou de révision, ou un objet/workflow manquant.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Publication atomique multi-tables (registry_entries, registry_versions, automation_versions, automation_version_modes, automation_drafts)"
-    )]
+    /// Refuse un brouillon non validé, l'absence d'évaluation `passed` correspondante,
+    /// tout mode non publiable, une `workflow_version` `revoked`/`qualification_only`,
+    /// une lignée obsolète ou un conflit de version/révision.
     pub fn publish_automation_version(
         &self,
         req: PublishAutomationVersionRequest,
@@ -1610,201 +1502,24 @@ impl UnleashStore {
             });
         }
         let validated_modes = validate_publication_modes(&req.modes)?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "PublishAutomationVersion",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
-                let version = read_automation_version_conn(tx, &req.automation_version_id)?;
-                return Ok(AutomationVersionCommit {
-                    version,
-                    receipt,
-                    replayed: true,
-                });
-            }
-            let draft = read_automation_draft_conn(tx, &req.draft_id)?;
-            ensure_scope_not_frozen_tx(tx, Some(draft.project_id), None, None)?;
-            if draft.revision != req.expected_draft_revision {
-                return Err(StoreError::RevisionConflict {
-                    current_revision: draft.revision,
-                    expected_revision: req.expected_draft_revision,
-                    command_id: Some(req.command_id),
-                });
-            }
-            if draft.state != AutomationDraftState::Validated {
-                return Err(contract_err(
-                    ReasonCode::ContractRejected,
-                    format!(
-                        "le brouillon '{}' doit être dans l'état 'validated' avant publication (actuel: '{}')",
-                        req.draft_id,
-                        draft.state.as_str()
-                    ),
-                ));
-            }
-            let Some(eval_report_id) = draft.validation_report_id.clone() else {
-                return Err(contract_err(
-                    ReasonCode::EvidenceUnavailable,
-                    "validation_report_id manquant sur le brouillon",
-                ));
-            };
-            require_active_principal_tx(tx, &req.author_principal_id)?;
-            require_live_object_tx(tx, draft.content_hash)?;
-            for (mode, _, spec) in &validated_modes {
-                require_live_object_tx(tx, spec.driver_manifest_hash)?;
-                require_live_object_tx(tx, spec.contract_manifest_hash)?;
-                let wf_exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM workflow_versions WHERE workflow_version_id = ?1)",
-                    [&spec.workflow_version_id],
-                    |r| r.get(0),
-                )?;
-                if !wf_exists {
-                    return Err(StoreError::NotFound(format!(
-                        "workflow_version '{}' introuvable pour le mode '{}'",
-                        spec.workflow_version_id,
-                        mode.as_str()
-                    )));
-                }
-            }
-
-            let max_ver: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM registry_versions
-                 WHERE entry_kind = 'automation' AND scope_kind = ?1
-                   AND scope_owner_key = ?2 AND entry_id = ?3",
-                params![req.scope_kind, req.scope_owner_key, draft.entry_id],
-                |r| r.get(0),
-            )?;
-            let expected_prev = i64::from(req.expected_previous_version);
-            if max_ver != expected_prev {
-                return Err(StoreError::RevisionConflict {
-                    current_revision: Revision::new(u64::try_from(max_ver).unwrap_or(0)),
-                    expected_revision: Revision::new(u64::from(req.expected_previous_version)),
-                    command_id: Some(req.command_id),
-                });
-            }
-            let next_version = expected_prev + 1;
-            let entry_rev: Option<i64> = tx
-                .query_row(
-                    "SELECT revision FROM registry_entries
-                     WHERE entry_kind = 'automation' AND scope_kind = ?1
-                       AND scope_owner_key = ?2 AND entry_id = ?3",
-                    params![req.scope_kind, req.scope_owner_key, draft.entry_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let new_entry_rev = entry_rev.map_or(1, |r| r + 1);
-            let receipt = record_event_and_receipt(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                ReceiptCommandMeta {
-                    actor_id: &req.actor_id,
-                    command_id: req.command_id,
-                    request_id: req.request_id,
-                    command_type: "PublishAutomationVersion",
-                    command_digest: digest,
-                    aggregate_kind: AggregateKind::AutomationVersion,
-                    aggregate_id: &req.automation_version_id,
-                    new_revision: Revision::new(u64::try_from(next_version).unwrap_or(1)),
-                    project_id: Some(draft.project_id),
-                    event_type: "AutomationVersionPublished",
-                    payload: json!({
-                        "automation_version_id": req.automation_version_id,
-                        "registry_version_id": req.registry_version_id,
-                        "draft_id": req.draft_id,
-                        "version": next_version,
-                    }),
-                    result_ref: Some(format!("automation-version:{}", req.automation_version_id)),
-                },
-            )?;
-
-            if entry_rev.is_some() {
-                tx.execute(
-                    "UPDATE registry_entries SET state = 'active', revision = ?1
-                     WHERE entry_kind = 'automation' AND scope_kind = ?2
-                       AND scope_owner_key = ?3 AND entry_id = ?4",
-                    params![new_entry_rev, req.scope_kind, req.scope_owner_key, draft.entry_id],
-                )?;
-            } else {
-                tx.execute(
-                    "INSERT INTO registry_entries
-                     (entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
-                     VALUES ('automation', ?1, ?2, ?3, 'active', 1)",
-                    params![req.scope_kind, req.scope_owner_key, draft.entry_id],
-                )?;
-            }
-
-            tx.execute(
-                "INSERT INTO registry_versions
-                 (registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id, version,
-                  schema_version, content_hash, publication_state, author_principal_id,
-                  discovery_receipt_id, evaluation_report_id, published_at_ms)
-                 VALUES (?1, 'automation', ?2, ?3, ?4, ?5, 1, ?6, 'published', ?7, ?8, ?9, ?10)",
-                params![
-                    req.registry_version_id,
-                    req.scope_kind,
-                    req.scope_owner_key,
-                    draft.entry_id,
-                    next_version,
-                    draft.content_hash.as_prefixed_str(),
-                    req.author_principal_id,
-                    req.discovery_receipt_id,
-                    eval_report_id,
-                    now.as_i64(),
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO automation_versions
-                 (automation_version_id, registry_version_id, parameter_schema_hash, content_hash)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    req.automation_version_id,
-                    req.registry_version_id,
-                    req.parameter_schema_hash.as_prefixed_str(),
-                    draft.content_hash.as_prefixed_str(),
-                ],
-            )?;
-            for (mode, policy, spec) in &validated_modes {
-                tx.execute(
-                    "INSERT INTO automation_version_modes
-                     (automation_version_id, automation_mode, workflow_version_id, model_policy,
-                      driver_manifest_hash, contract_manifest_hash)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        req.automation_version_id,
-                        mode.as_str(),
-                        spec.workflow_version_id,
-                        policy.as_str(),
-                        spec.driver_manifest_hash.as_prefixed_str(),
-                        spec.contract_manifest_hash.as_prefixed_str(),
-                    ],
-                )?;
-            }
-            let new_draft_rev = draft.revision.next();
-            tx.execute(
-                "UPDATE automation_drafts SET state = 'published', revision = ?1, updated_at_ms = ?2
-                 WHERE draft_id = ?3",
-                params![rev_to_i64(new_draft_rev)?, now.as_i64(), req.draft_id],
-            )?;
-
-            let version = read_automation_version_conn(tx, &req.automation_version_id)?;
-            Ok(AutomationVersionCommit {
-                version,
-                receipt,
-                replayed: false,
-            })
+            publish_automation_version_tx(tx, &cfg, now, &req, &validated_modes, digest)
         })
     }
 
     /// Importe une révision immuable de données (`ImportAutomationData`) dans
-    /// `automation_data_revisions` avec stockage CAS dans `object_records`.
+    /// `automation_data_revisions` avec publication atomique de l'objet CAS `object_records`
+    /// dans la même transaction writer (`B3`/`E4`).
     ///
     /// # Errors
-    /// Refuse un dépassement de 10 Mio, un parent auto-référentiel ou absent, une liaison
-    /// `source_bindings` absente ou un conflit d'idempotence.
+    /// Refuse un dépassement de 10 Mio, une lignée obsolète, un parent auto-référentiel ou absent,
+    /// une liaison `source_bindings` absente, un gel de scope ou un conflit d'idempotence.
     pub fn import_automation_data(
         &self,
         req: ImportAutomationDataRequest,
@@ -1818,32 +1533,53 @@ impl UnleashStore {
                     .to_owned(),
             });
         }
-        let content_hash =
-            stage_automation_data_content(self, &req.data_revision_id, &req.content)?;
-        let digest = canonical_sha256(&json!({
-            "command_id": req.command_id,
-            "request_id": req.request_id,
-            "actor_id": req.actor_id,
-            "data_revision_id": req.data_revision_id,
-            "source_binding_id": req.source_binding_id,
-            "parent_data_revision_id": req.parent_data_revision_id,
-            "correction_provenance_ref": req.correction_provenance_ref,
-            "schema_hash": req.schema_hash,
-            "parser_profile_hash": req.parser_profile_hash,
-            "content_hash": content_hash,
-            "row_count": req.row_count,
-        }))?;
+        let (content_hash, staged_handle) = prepare_automation_data_content(self, &req)?;
+        let digest = compute_idempotent_command_digest(
+            "ImportAutomationData",
+            req.authority_generation,
+            &json!({
+                "command_id": req.command_id,
+                "authority_generation": req.authority_generation,
+                "actor_id": req.actor_id,
+                "data_revision_id": req.data_revision_id,
+                "source_binding_id": req.source_binding_id,
+                "parent_data_revision_id": req.parent_data_revision_id,
+                "correction_provenance_ref": req.correction_provenance_ref,
+                "schema_hash": req.schema_hash,
+                "parser_profile_hash": req.parser_profile_hash,
+                "content_hash": content_hash,
+                "row_count": req.row_count,
+            }),
+        )?;
+        let cleanup_pin = staged_handle.as_ref().map(|h| h.pin_id.clone());
         let cfg = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            import_automation_data_tx(tx, &cfg, now, &req, content_hash, digest)
-        })
+        let outcome = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            import_automation_data_tx(
+                tx,
+                &cfg,
+                now,
+                &req,
+                content_hash,
+                staged_handle.as_ref(),
+                digest,
+            )
+        });
+        if outcome.is_err()
+            && let Some(pin_id) = cleanup_pin
+        {
+            let _ = self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                tx_release_pin(tx, now, &pin_id)
+            });
+        }
+        outcome
     }
 
     /// Attache une unique fois `validation_report_id` (depuis `NULL`) sur une révision de données
     /// immuable (`ValidateAutomationData`).
     ///
     /// # Errors
-    /// Refuse toute seconde attache (`ContractViolation/TerminalImmutable`) ou une révision absente.
+    /// Refuse toute seconde attache (`ContractViolation/TerminalImmutable`), une lignée obsolète,
+    /// un scope gelé ou une révision absente.
     pub fn validate_automation_data(
         &self,
         req: ValidateAutomationDataRequest,
@@ -1852,14 +1588,22 @@ impl UnleashStore {
         require_non_empty(&req.evaluation_report_id, "evaluation_report_id")?;
         require_non_empty(&req.judge_policy, "judge_policy")?;
         require_non_empty(&req.result, "result")?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "ValidateAutomationData",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let revision = read_automation_data_revision_conn(tx, &req.data_revision_id)?;
                 let report = read_evaluation_report_conn(tx, &req.evaluation_report_id)?;
                 return Ok(AutomationDataValidationCommit {
@@ -1869,7 +1613,10 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
+            ensure_command_write_mode(&daemon)?;
             let current = read_automation_data_revision_conn(tx, &req.data_revision_id)?;
+            let project_id = load_source_binding_project_tx(tx, &current.source_binding_id)?;
+            ensure_scope_not_frozen_tx(tx, project_id, None, None)?;
             if current.validation_report_id.is_some() {
                 return Err(contract_err(
                     ReasonCode::TerminalImmutable,
@@ -1894,7 +1641,7 @@ impl UnleashStore {
                     aggregate_kind: AggregateKind::AutomationDataRevision,
                     aggregate_id: &req.data_revision_id,
                     new_revision: Revision::new(2),
-                    project_id: None,
+                    project_id,
                     event_type: "AutomationDataValidated",
                     payload: json!({
                         "data_revision_id": req.data_revision_id,
@@ -1904,20 +1651,16 @@ impl UnleashStore {
                     result_ref: Some(format!("evaluation-report:{}", req.evaluation_report_id)),
                 },
             )?;
-            tx.execute(
-                "INSERT INTO evaluation_reports
-                 (evaluation_report_id, subject_kind, subject_id, required_checks, judge_policy,
-                  result, content_hash, created_at_ms)
-                 VALUES (?1, 'automation_data_revision', ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    req.evaluation_report_id,
-                    req.data_revision_id,
-                    checks_json,
-                    req.judge_policy,
-                    req.result,
-                    req.report_content_hash.as_prefixed_str(),
-                    now.as_i64(),
-                ],
+            insert_evaluation_report_tx(
+                tx,
+                &req.evaluation_report_id,
+                "automation_data_revision",
+                &req.data_revision_id,
+                &checks_json,
+                &req.judge_policy,
+                &req.result,
+                req.report_content_hash,
+                now,
             )?;
             tx.execute(
                 "UPDATE automation_data_revisions
@@ -1939,14 +1682,19 @@ impl UnleashStore {
     /// Déprécie une version d'automatisation publiée (`DeprecateAutomationVersion`).
     ///
     /// # Errors
-    /// Refuse une version déjà `revoked`, une révision de registre obsolète ou une version absente.
+    /// Refuse une version déjà `revoked`, une lignée obsolète, un scope gelé, une révision de
+    /// registre obsolète ou une version absente.
     pub fn deprecate_automation_version(
         &self,
         req: DeprecateAutomationVersionRequest,
     ) -> Result<AutomationVersionLifecycleCommit, StoreError> {
         require_non_empty(&req.automation_version_id, "automation_version_id")?;
         require_non_empty(&req.reason, "reason")?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "DeprecateAutomationVersion",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             transition_version_publication_state_tx(
@@ -1957,6 +1705,7 @@ impl UnleashStore {
                     actor_id: &req.actor_id,
                     command_id: req.command_id,
                     request_id: req.request_id,
+                    authority_generation: req.authority_generation,
                     automation_version_id: &req.automation_version_id,
                     expected_registry_revision: req.expected_registry_revision,
                     reason: &req.reason,
@@ -1972,14 +1721,18 @@ impl UnleashStore {
     /// Révoque une version d'automatisation (`RevokeAutomationVersion`) sans effacer son historique.
     ///
     /// # Errors
-    /// Refuse une révision de registre obsolète ou une version absente.
+    /// Refuse une lignée obsolète, un scope gelé, une révision de registre obsolète ou une version absente.
     pub fn revoke_automation_version(
         &self,
         req: RevokeAutomationVersionRequest,
     ) -> Result<AutomationVersionLifecycleCommit, StoreError> {
         require_non_empty(&req.automation_version_id, "automation_version_id")?;
         require_non_empty(&req.reason, "reason")?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "RevokeAutomationVersion",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             transition_version_publication_state_tx(
@@ -1990,6 +1743,7 @@ impl UnleashStore {
                     actor_id: &req.actor_id,
                     command_id: req.command_id,
                     request_id: req.request_id,
+                    authority_generation: req.authority_generation,
                     automation_version_id: &req.automation_version_id,
                     expected_registry_revision: req.expected_registry_revision,
                     reason: &req.reason,
@@ -2003,11 +1757,13 @@ impl UnleashStore {
     }
 
     /// Enregistre un point de contrôle de supervision (`supervision_checkpoints`), compatible
-    /// avec les runs `operational` et `evaluation`, en imposant `unknown => safe_to_continue = false`.
+    /// avec les runs `operational` et `evaluation`, en imposant `unknown => safe_to_continue = false`,
+    /// en refusant les runs/étapes terminaux et toute invocation de supervision en mode `replay`.
     ///
     /// # Errors
     /// Refuse `observation_status = unknown` avec `safe_to_continue = true`, un ordinal nul,
-    /// ou un run/étape absent ou incohérent.
+    /// une lignée obsolète, un scope gelé, un run/étape terminal ou `supervisor_invocation_id`
+    /// en mode `replay`.
     pub fn record_supervision_checkpoint(
         &self,
         req: RecordSupervisionCheckpointRequest,
@@ -2027,14 +1783,22 @@ impl UnleashStore {
                 "observation_status='unknown' interdit safe_to_continue=true",
             ));
         }
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "RecordSupervisionCheckpoint",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let checkpoint = read_supervision_checkpoint_conn(tx, &req.checkpoint_id)?;
                 return Ok(SupervisionCheckpointCommit {
                     checkpoint,
@@ -2042,17 +1806,13 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
-            let step_matches: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM step_instances WHERE step_id = ?1 AND run_id = ?2)",
-                params![req.step_id.to_string(), req.run_id.to_string()],
-                |r| r.get(0),
+            ensure_command_write_mode(&daemon)?;
+            let project_id = verify_checkpoint_run_step_tx(
+                tx,
+                req.run_id,
+                req.step_id,
+                req.supervisor_invocation_id.is_some(),
             )?;
-            if !step_matches {
-                return Err(StoreError::NotFound(format!(
-                    "step {} introuvable sur le run {}",
-                    req.step_id, req.run_id
-                )));
-            }
             let receipt = record_event_and_receipt(
                 tx,
                 &cfg,
@@ -2067,7 +1827,7 @@ impl UnleashStore {
                     aggregate_kind: AggregateKind::SupervisionCheckpoint,
                     aggregate_id: &req.checkpoint_id,
                     new_revision: Revision::new(1),
-                    project_id: None,
+                    project_id,
                     event_type: "SupervisionCheckpointRecorded",
                     payload: json!({
                         "checkpoint_id": req.checkpoint_id,
@@ -2113,108 +1873,22 @@ impl UnleashStore {
     ///
     /// # Errors
     /// Refuse `decision = continue` si `safe_to_continue = false` ou `observation_status = unknown`,
-    /// un checkpoint déjà clôturé/décidé ou une révision obsolète.
+    /// d'écraser une décision existante (y compris `Escalate`/`blocked`), une lignée obsolète,
+    /// un scope gelé ou une révision obsolète.
     pub fn decide_supervision_checkpoint(
         &self,
         req: DecideSupervisionCheckpointRequest,
     ) -> Result<SupervisionCheckpointCommit, StoreError> {
         require_non_empty(&req.checkpoint_id, "checkpoint_id")?;
         require_non_empty(&req.decision_reason, "decision_reason")?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "DecideSupervisionCheckpoint",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
-                let checkpoint = read_supervision_checkpoint_conn(tx, &req.checkpoint_id)?;
-                return Ok(SupervisionCheckpointCommit {
-                    checkpoint,
-                    receipt,
-                    replayed: true,
-                });
-            }
-            let current = read_supervision_checkpoint_conn(tx, &req.checkpoint_id)?;
-            if current.revision != req.expected_revision {
-                return Err(StoreError::RevisionConflict {
-                    current_revision: current.revision,
-                    expected_revision: req.expected_revision,
-                    command_id: Some(req.command_id),
-                });
-            }
-            if matches!(
-                current.state,
-                SupervisionCheckpointState::Decided | SupervisionCheckpointState::Closed
-            ) {
-                return Err(contract_err(
-                    ReasonCode::TerminalImmutable,
-                    format!("le checkpoint '{}' est déjà tranché", req.checkpoint_id),
-                ));
-            }
-            if req.decision == SupervisionDecision::Continue
-                && (!current.safe_to_continue
-                    || current.observation_status == SupervisionObservationStatus::Unknown)
-            {
-                return Err(contract_err(
-                    ReasonCode::ContractRejected,
-                    "décision 'continue' interdite lorsque safe_to_continue=false ou observation_status='unknown'",
-                ));
-            }
-            let next_state = match req.decision {
-                SupervisionDecision::Escalate => SupervisionCheckpointState::Blocked,
-                SupervisionDecision::Continue
-                | SupervisionDecision::Reconcile
-                | SupervisionDecision::Correct => SupervisionCheckpointState::Decided,
-            };
-            let new_rev = current.revision.next();
-            let receipt = record_event_and_receipt(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                ReceiptCommandMeta {
-                    actor_id: &req.actor_id,
-                    command_id: req.command_id,
-                    request_id: req.request_id,
-                    command_type: "DecideSupervisionCheckpoint",
-                    command_digest: digest,
-                    aggregate_kind: AggregateKind::SupervisionCheckpoint,
-                    aggregate_id: &req.checkpoint_id,
-                    new_revision: new_rev,
-                    project_id: None,
-                    event_type: "SupervisionCheckpointDecided",
-                    payload: json!({
-                        "checkpoint_id": req.checkpoint_id,
-                        "decision": req.decision.as_str(),
-                        "state": next_state.as_str(),
-                    }),
-                    result_ref: Some(format!("supervision-checkpoint:{}", req.checkpoint_id)),
-                },
-            )?;
-            tx.execute(
-                "UPDATE supervision_checkpoints
-                 SET decision = ?1, decision_reason = ?2, decision_evidence_bundle_id = ?3,
-                     supervisor_invocation_id = COALESCE(?4, supervisor_invocation_id),
-                     state = ?5, revision = ?6, decided_at_ms = ?7
-                 WHERE checkpoint_id = ?8",
-                params![
-                    req.decision.as_str(),
-                    req.decision_reason,
-                    req.decision_evidence_bundle_id,
-                    req.supervisor_invocation_id.map(|id| id.to_string()),
-                    next_state.as_str(),
-                    rev_to_i64(new_rev)?,
-                    now.as_i64(),
-                    req.checkpoint_id,
-                ],
-            )?;
-            let checkpoint = read_supervision_checkpoint_conn(tx, &req.checkpoint_id)?;
-            Ok(SupervisionCheckpointCommit {
-                checkpoint,
-                receipt,
-                replayed: false,
-            })
+            decide_supervision_checkpoint_tx(tx, &cfg, now, &req, digest)
         })
     }
 
@@ -2297,25 +1971,27 @@ impl UnleashStore {
     }
 }
 
-struct ReceiptCommandMeta<'a> {
-    actor_id: &'a ActorId,
-    command_id: CommandId,
-    request_id: RequestId,
-    command_type: &'a str,
-    command_digest: Sha256Digest,
-    aggregate_kind: AggregateKind,
-    aggregate_id: &'a str,
-    new_revision: Revision,
-    project_id: Option<ProjectId>,
-    event_type: &'a str,
-    payload: Value,
-    result_ref: Option<String>,
+/// Métadonnées partagées pour l'écriture atomique d'un événement et d'un `CommandReceipt`.
+pub(crate) struct ReceiptCommandMeta<'a> {
+    pub(crate) actor_id: &'a ActorId,
+    pub(crate) command_id: CommandId,
+    pub(crate) request_id: RequestId,
+    pub(crate) command_type: &'a str,
+    pub(crate) command_digest: Sha256Digest,
+    pub(crate) aggregate_kind: AggregateKind,
+    pub(crate) aggregate_id: &'a str,
+    pub(crate) new_revision: Revision,
+    pub(crate) project_id: Option<ProjectId>,
+    pub(crate) event_type: &'a str,
+    pub(crate) payload: Value,
+    pub(crate) result_ref: Option<String>,
 }
 
 struct VersionLifecycleParams<'a> {
     actor_id: &'a ActorId,
     command_id: CommandId,
     request_id: RequestId,
+    authority_generation: AuthorityGeneration,
     automation_version_id: &'a str,
     expected_registry_revision: Revision,
     reason: &'a str,
@@ -2325,6 +2001,27 @@ struct VersionLifecycleParams<'a> {
     digest: Sha256Digest,
 }
 
+fn validate_passed_result_coherence(passed: bool, result: &str) -> Result<(), StoreError> {
+    let is_success_label = matches!(result, "passed" | "valid");
+    if passed && !is_success_label {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: format!("passed=true exige result in ('passed', 'valid'), reçu '{result}'"),
+        });
+    }
+    if !passed && is_success_label {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: format!("passed=false est incohérent avec result='{result}'"),
+        });
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Création unifiée de brouillon (manual/learn/repair) sous la même transaction writer"
+)]
 fn create_draft_tx(
     tx: &Transaction<'_>,
     cfg: &StoreConfig,
@@ -2333,10 +2030,17 @@ fn create_draft_tx(
     digest: Sha256Digest,
     command_type: &str,
     event_type: &str,
+    verify_repair_source: bool,
 ) -> Result<AutomationDraftCommit, StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
-    ensure_command_write_mode(&daemon)?;
-    if let Some(receipt) = lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)? {
+    if let Some(receipt) = check_lineage_and_idempotency_tx(
+        tx,
+        &daemon,
+        &req.actor_id,
+        req.command_id,
+        req.authority_generation,
+        digest,
+    )? {
         let draft = read_automation_draft_conn(tx, &req.draft_id)?;
         return Ok(AutomationDraftCommit {
             draft,
@@ -2344,7 +2048,11 @@ fn create_draft_tx(
             replayed: true,
         });
     }
+    ensure_command_write_mode(&daemon)?;
     ensure_scope_not_frozen_tx(tx, Some(req.project_id), None, None)?;
+    if verify_repair_source && let Some(ref src_ver) = req.source_automation_version_id {
+        verify_repair_source_version_tx(tx, src_ver, req.project_id, &req.entry_id)?;
+    }
     require_active_principal_tx(tx, &req.created_by_principal_id)?;
     require_live_object_tx(tx, req.content_hash)?;
     let modes_json = serde_json::to_string(&req.supported_modes)?;
@@ -2402,6 +2110,46 @@ fn create_draft_tx(
     })
 }
 
+fn verify_repair_source_version_tx(
+    tx: &Transaction<'_>,
+    source_automation_version_id: &str,
+    project_id: ProjectId,
+    entry_id: &str,
+) -> Result<(), StoreError> {
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT rv.entry_id, rv.scope_kind, rv.scope_owner_key
+             FROM automation_versions av
+             JOIN registry_versions rv ON rv.registry_version_id = av.registry_version_id
+             WHERE av.automation_version_id = ?1",
+            [source_automation_version_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((src_entry, src_scope_kind, src_scope_owner)) = row else {
+        return Err(StoreError::NotFound(format!(
+            "version d'automatisation source introuvable : '{source_automation_version_id}'"
+        )));
+    };
+    if src_entry != entry_id {
+        return Err(contract_err(
+            ReasonCode::ContractRejected,
+            format!(
+                "entry_id '{entry_id}' diffère de la version source '{source_automation_version_id}' ('{src_entry}')"
+            ),
+        ));
+    }
+    if src_scope_kind == "project" && src_scope_owner != project_id.to_string() {
+        return Err(StoreError::ScopeDenied {
+            reason: Some(ReasonCode::AccessDenied),
+            message: format!(
+                "version source '{source_automation_version_id}' appartient à un autre projet"
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Colonnes exactes de la table evaluation_reports"
@@ -2436,13 +2184,336 @@ fn insert_evaluation_report_tx(
     Ok(())
 }
 
+fn validate_automation_draft_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    req: &ValidateAutomationDraftRequest,
+    digest: Sha256Digest,
+) -> Result<AutomationValidationCommit, StoreError> {
+    let daemon = read_daemon_state_tx(tx)?;
+    if let Some(receipt) = check_lineage_and_idempotency_tx(
+        tx,
+        &daemon,
+        &req.actor_id,
+        req.command_id,
+        req.authority_generation,
+        digest,
+    )? {
+        let draft = read_automation_draft_conn(tx, &req.draft_id)?;
+        let report = read_evaluation_report_conn(tx, &req.evaluation_report_id)?;
+        return Ok(AutomationValidationCommit {
+            draft,
+            report,
+            receipt,
+            replayed: true,
+        });
+    }
+    ensure_command_write_mode(&daemon)?;
+    let current = read_automation_draft_conn(tx, &req.draft_id)?;
+    ensure_scope_not_frozen_tx(tx, Some(current.project_id), None, None)?;
+    if current.revision != req.expected_draft_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision: current.revision,
+            expected_revision: req.expected_draft_revision,
+            command_id: Some(req.command_id),
+        });
+    }
+    if matches!(
+        current.state,
+        AutomationDraftState::Published | AutomationDraftState::Archived
+    ) {
+        return Err(contract_err(
+            ReasonCode::TerminalImmutable,
+            format!("le brouillon '{}' ne peut plus être validé", req.draft_id),
+        ));
+    }
+    let checks_json = serde_json::to_string(&req.required_checks)?;
+    let new_rev = current.revision.next();
+    let next_state = if req.passed { "validated" } else { "draft" };
+    let receipt = record_event_and_receipt(
+        tx,
+        cfg,
+        &daemon,
+        now,
+        ReceiptCommandMeta {
+            actor_id: &req.actor_id,
+            command_id: req.command_id,
+            request_id: req.request_id,
+            command_type: "ValidateAutomationDraft",
+            command_digest: digest,
+            aggregate_kind: AggregateKind::AutomationDraft,
+            aggregate_id: &req.draft_id,
+            new_revision: new_rev,
+            project_id: Some(current.project_id),
+            event_type: "AutomationValidationCompleted",
+            payload: json!({
+                "draft_id": req.draft_id,
+                "evaluation_report_id": req.evaluation_report_id,
+                "passed": req.passed,
+                "result": req.result,
+            }),
+            result_ref: Some(format!("evaluation-report:{}", req.evaluation_report_id)),
+        },
+    )?;
+    insert_evaluation_report_tx(
+        tx,
+        &req.evaluation_report_id,
+        "automation_draft",
+        &req.draft_id,
+        &checks_json,
+        &req.judge_policy,
+        &req.result,
+        req.report_content_hash,
+        now,
+    )?;
+    tx.execute(
+        "UPDATE automation_drafts
+         SET validation_report_id = ?1, state = ?2, revision = ?3, updated_at_ms = ?4
+         WHERE draft_id = ?5",
+        params![
+            req.evaluation_report_id,
+            next_state,
+            rev_to_i64(new_rev)?,
+            now.as_i64(),
+            req.draft_id
+        ],
+    )?;
+    let draft = read_automation_draft_conn(tx, &req.draft_id)?;
+    let report = read_evaluation_report_conn(tx, &req.evaluation_report_id)?;
+    Ok(AutomationValidationCommit {
+        draft,
+        report,
+        receipt,
+        replayed: false,
+    })
+}
+
+fn evaluate_automation_draft_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    req: &EvaluateAutomationDraftRequest,
+    digest: Sha256Digest,
+) -> Result<AutomationEvaluationCommit, StoreError> {
+    let daemon = read_daemon_state_tx(tx)?;
+    if let Some(receipt) = check_lineage_and_idempotency_tx(
+        tx,
+        &daemon,
+        &req.actor_id,
+        req.command_id,
+        req.authority_generation,
+        digest,
+    )? {
+        let evaluation = read_automation_evaluation_conn(tx, &req.evaluation_id)?;
+        return Ok(AutomationEvaluationCommit {
+            evaluation,
+            receipt,
+            replayed: true,
+        });
+    }
+    ensure_command_write_mode(&daemon)?;
+    let draft = verify_evaluation_preconditions_tx(tx, now, req)?;
+    let limitations_json = serde_json::to_string(&req.limitations)?;
+    let receipt = record_event_and_receipt(
+        tx,
+        cfg,
+        &daemon,
+        now,
+        ReceiptCommandMeta {
+            actor_id: &req.actor_id,
+            command_id: req.command_id,
+            request_id: req.request_id,
+            command_type: "EvaluateAutomationDraft",
+            command_digest: digest,
+            aggregate_kind: AggregateKind::AutomationEvaluation,
+            aggregate_id: &req.evaluation_id,
+            new_revision: Revision::new(1),
+            project_id: Some(draft.project_id),
+            event_type: "AutomationEvaluationCompleted",
+            payload: json!({
+                "evaluation_id": req.evaluation_id,
+                "draft_id": req.draft_id,
+                "automation_mode": req.automation_mode.as_str(),
+                "model_dispatch_count": req.model_dispatch_count,
+                "model_denied_attempt_count": req.model_denied_attempt_count,
+                "state": req.state.as_str(),
+            }),
+            result_ref: Some(format!("automation-evaluation:{}", req.evaluation_id)),
+        },
+    )?;
+    tx.execute(
+        "INSERT INTO automation_evaluations
+         (evaluation_id, draft_id, draft_revision, candidate_content_hash,
+          qualification_workflow_version_id, evaluation_run_id, data_revision_id,
+          automation_mode, model_policy, target_category, target_ref, evaluation_report_id,
+          model_dispatch_count, model_denied_attempt_count, state, limitations_json,
+          command_receipt_id, revision, created_at_ms, completed_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1, ?18, ?19)",
+        params![
+            req.evaluation_id,
+            req.draft_id,
+            rev_to_i64(req.draft_revision)?,
+            req.candidate_content_hash.as_prefixed_str(),
+            req.qualification_workflow_version_id,
+            req.evaluation_run_id.to_string(),
+            req.data_revision_id,
+            req.automation_mode.as_str(),
+            req.model_policy.as_str(),
+            req.target_category.as_str(),
+            req.target_ref,
+            req.evaluation_report_id,
+            u64_to_i64(req.model_dispatch_count, "model_dispatch_count")?,
+            u64_to_i64(req.model_denied_attempt_count, "model_denied_attempt_count")?,
+            req.state.as_str(),
+            limitations_json,
+            receipt.receipt_id.to_string(),
+            now.as_i64(),
+            req.completed_at_ms.map(|ts| ts.as_i64()),
+        ],
+    )?;
+    let evaluation = read_automation_evaluation_conn(tx, &req.evaluation_id)?;
+    Ok(AutomationEvaluationCommit {
+        evaluation,
+        receipt,
+        replayed: false,
+    })
+}
+
+fn verify_checkpoint_decidable(
+    current: &SupervisionCheckpointRecord,
+    req: &DecideSupervisionCheckpointRequest,
+) -> Result<SupervisionCheckpointState, StoreError> {
+    if current.revision != req.expected_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision: current.revision,
+            expected_revision: req.expected_revision,
+            command_id: Some(req.command_id),
+        });
+    }
+    if current.decision.is_some()
+        || matches!(
+            current.state,
+            SupervisionCheckpointState::Decided
+                | SupervisionCheckpointState::Blocked
+                | SupervisionCheckpointState::Closed
+        )
+    {
+        return Err(contract_err(
+            ReasonCode::TerminalImmutable,
+            format!(
+                "le checkpoint '{}' est déjà tranché ou bloqué ({})",
+                req.checkpoint_id,
+                current.state.as_str()
+            ),
+        ));
+    }
+    if req.decision == SupervisionDecision::Continue
+        && (!current.safe_to_continue
+            || current.observation_status == SupervisionObservationStatus::Unknown)
+    {
+        return Err(contract_err(
+            ReasonCode::ContractRejected,
+            "décision 'continue' interdite lorsque safe_to_continue=false ou observation_status='unknown'",
+        ));
+    }
+    Ok(match req.decision {
+        SupervisionDecision::Escalate => SupervisionCheckpointState::Blocked,
+        SupervisionDecision::Continue
+        | SupervisionDecision::Reconcile
+        | SupervisionDecision::Correct => SupervisionCheckpointState::Decided,
+    })
+}
+
+fn decide_supervision_checkpoint_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    req: &DecideSupervisionCheckpointRequest,
+    digest: Sha256Digest,
+) -> Result<SupervisionCheckpointCommit, StoreError> {
+    let daemon = read_daemon_state_tx(tx)?;
+    if let Some(receipt) = check_lineage_and_idempotency_tx(
+        tx,
+        &daemon,
+        &req.actor_id,
+        req.command_id,
+        req.authority_generation,
+        digest,
+    )? {
+        let checkpoint = read_supervision_checkpoint_conn(tx, &req.checkpoint_id)?;
+        return Ok(SupervisionCheckpointCommit {
+            checkpoint,
+            receipt,
+            replayed: true,
+        });
+    }
+    ensure_command_write_mode(&daemon)?;
+    let current = read_supervision_checkpoint_conn(tx, &req.checkpoint_id)?;
+    ensure_scope_not_frozen_tx(tx, None, None, Some(current.run_id))?;
+    let next_state = verify_checkpoint_decidable(&current, req)?;
+    let new_rev = current.revision.next();
+    let receipt = record_event_and_receipt(
+        tx,
+        cfg,
+        &daemon,
+        now,
+        ReceiptCommandMeta {
+            actor_id: &req.actor_id,
+            command_id: req.command_id,
+            request_id: req.request_id,
+            command_type: "DecideSupervisionCheckpoint",
+            command_digest: digest,
+            aggregate_kind: AggregateKind::SupervisionCheckpoint,
+            aggregate_id: &req.checkpoint_id,
+            new_revision: new_rev,
+            project_id: None,
+            event_type: "SupervisionCheckpointDecided",
+            payload: json!({
+                "checkpoint_id": req.checkpoint_id,
+                "decision": req.decision.as_str(),
+                "state": next_state.as_str(),
+            }),
+            result_ref: Some(format!("supervision-checkpoint:{}", req.checkpoint_id)),
+        },
+    )?;
+    tx.execute(
+        "UPDATE supervision_checkpoints
+         SET decision = ?1, decision_reason = ?2, decision_evidence_bundle_id = ?3,
+             supervisor_invocation_id = COALESCE(?4, supervisor_invocation_id),
+             state = ?5, revision = ?6, decided_at_ms = ?7
+         WHERE checkpoint_id = ?8",
+        params![
+            req.decision.as_str(),
+            req.decision_reason,
+            req.decision_evidence_bundle_id,
+            req.supervisor_invocation_id.map(|id| id.to_string()),
+            next_state.as_str(),
+            rev_to_i64(new_rev)?,
+            now.as_i64(),
+            req.checkpoint_id,
+        ],
+    )?;
+    let checkpoint = read_supervision_checkpoint_conn(tx, &req.checkpoint_id)?;
+    Ok(SupervisionCheckpointCommit {
+        checkpoint,
+        receipt,
+        replayed: false,
+    })
+}
+
 fn verify_evaluation_preconditions_tx(
     tx: &Transaction<'_>,
     now: TimestampMs,
     req: &EvaluateAutomationDraftRequest,
 ) -> Result<AutomationDraftRecord, StoreError> {
     let draft = read_automation_draft_conn(tx, &req.draft_id)?;
-    ensure_scope_not_frozen_tx(tx, Some(draft.project_id), None, None)?;
+    ensure_scope_not_frozen_tx(
+        tx,
+        Some(draft.project_id),
+        None,
+        Some(req.evaluation_run_id),
+    )?;
     if draft.revision != req.draft_revision {
         return Err(StoreError::RevisionConflict {
             current_revision: draft.revision,
@@ -2490,13 +2561,337 @@ fn verify_evaluation_preconditions_tx(
     Ok(draft)
 }
 
-fn stage_automation_data_content(
+fn verify_publication_prerequisites_tx(
+    tx: &Transaction<'_>,
+    req: &PublishAutomationVersionRequest,
+    draft: &AutomationDraftRecord,
+    validated_modes: &[(
+        AutomationMode,
+        AutomationModelPolicy,
+        AutomationModePublicationSpec,
+    )],
+) -> Result<String, StoreError> {
+    if draft.revision != req.expected_draft_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision: draft.revision,
+            expected_revision: req.expected_draft_revision,
+            command_id: Some(req.command_id),
+        });
+    }
+    if draft.state != AutomationDraftState::Validated {
+        return Err(contract_err(
+            ReasonCode::ContractRejected,
+            format!(
+                "le brouillon '{}' doit être dans l'état 'validated' avant publication (actuel: '{}')",
+                req.draft_id,
+                draft.state.as_str()
+            ),
+        ));
+    }
+    let Some(eval_report_id) = draft.validation_report_id.clone() else {
+        return Err(contract_err(
+            ReasonCode::EvidenceUnavailable,
+            "validation_report_id manquant sur le brouillon",
+        ));
+    };
+    let report = read_evaluation_report_conn(tx, &eval_report_id)?;
+    if report.subject_kind != "automation_draft"
+        || report.subject_id != draft.draft_id
+        || !matches!(report.result.as_str(), "passed" | "valid")
+    {
+        return Err(contract_err(
+            ReasonCode::ContractRejected,
+            format!("le rapport de validation '{eval_report_id}' n'est pas réussi"),
+        ));
+    }
+    require_active_principal_tx(tx, &req.author_principal_id)?;
+    require_live_object_tx(tx, draft.content_hash)?;
+    for (mode, _, spec) in validated_modes {
+        require_live_object_tx(tx, spec.driver_manifest_hash)?;
+        require_live_object_tx(tx, spec.contract_manifest_hash)?;
+        verify_publishable_workflow_version_tx(tx, &spec.workflow_version_id, *mode)?;
+        verify_passed_evaluation_for_mode_tx(tx, &draft.draft_id, draft.content_hash, *mode)?;
+    }
+    Ok(eval_report_id)
+}
+
+fn verify_publishable_workflow_version_tx(
+    tx: &Transaction<'_>,
+    workflow_version_id: &str,
+    mode: AutomationMode,
+) -> Result<(), StoreError> {
+    let visibility: Option<String> = tx
+        .query_row(
+            "SELECT visibility FROM workflow_versions WHERE workflow_version_id = ?1",
+            [workflow_version_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match visibility.as_deref() {
+        Some("published" | "deprecated") => Ok(()),
+        Some("revoked") => Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::DefinitionRevoked,
+            message: format!(
+                "workflow_version '{workflow_version_id}' révoquée pour le mode '{}'",
+                mode.as_str()
+            ),
+        }),
+        Some("qualification_only") => Err(contract_err(
+            ReasonCode::ContractRejected,
+            format!(
+                "workflow_version '{workflow_version_id}' est qualification_only et non publiable"
+            ),
+        )),
+        Some(other) => Err(StoreError::InvariantViolation(format!(
+            "visibilité workflow_versions inconnue : '{other}'"
+        ))),
+        None => Err(StoreError::NotFound(format!(
+            "workflow_version '{workflow_version_id}' introuvable pour le mode '{}'",
+            mode.as_str()
+        ))),
+    }
+}
+
+fn verify_passed_evaluation_for_mode_tx(
+    tx: &Transaction<'_>,
+    draft_id: &str,
+    candidate_content_hash: Sha256Digest,
+    mode: AutomationMode,
+) -> Result<(), StoreError> {
+    let passed: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM automation_evaluations
+             WHERE draft_id = ?1
+               AND candidate_content_hash = ?2
+               AND automation_mode = ?3
+               AND state = 'passed'
+               AND (?3 != 'replay' OR model_dispatch_count = 0)
+         )",
+        params![
+            draft_id,
+            candidate_content_hash.as_prefixed_str(),
+            mode.as_str()
+        ],
+        |r| r.get(0),
+    )?;
+    if !passed {
+        return Err(contract_err(
+            ReasonCode::EvidenceUnavailable,
+            format!(
+                "aucune évaluation 'passed' pour le brouillon '{draft_id}', digest {} et mode '{}'",
+                candidate_content_hash.as_prefixed_str(),
+                mode.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn publish_automation_version_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    req: &PublishAutomationVersionRequest,
+    validated_modes: &[(
+        AutomationMode,
+        AutomationModelPolicy,
+        AutomationModePublicationSpec,
+    )],
+    digest: Sha256Digest,
+) -> Result<AutomationVersionCommit, StoreError> {
+    let daemon = read_daemon_state_tx(tx)?;
+    if let Some(receipt) = check_lineage_and_idempotency_tx(
+        tx,
+        &daemon,
+        &req.actor_id,
+        req.command_id,
+        req.authority_generation,
+        digest,
+    )? {
+        let version = read_automation_version_conn(tx, &req.automation_version_id)?;
+        return Ok(AutomationVersionCommit {
+            version,
+            receipt,
+            replayed: true,
+        });
+    }
+    ensure_command_write_mode(&daemon)?;
+    let draft = read_automation_draft_conn(tx, &req.draft_id)?;
+    ensure_scope_not_frozen_tx(tx, Some(draft.project_id), Some(&req.scope_owner_key), None)?;
+    let eval_report_id = verify_publication_prerequisites_tx(tx, req, &draft, validated_modes)?;
+
+    let max_ver: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM registry_versions
+         WHERE entry_kind = 'automation' AND scope_kind = ?1
+           AND scope_owner_key = ?2 AND entry_id = ?3",
+        params![req.scope_kind, req.scope_owner_key, draft.entry_id],
+        |r| r.get(0),
+    )?;
+    let expected_prev = i64::from(req.expected_previous_version);
+    if max_ver != expected_prev {
+        return Err(StoreError::RevisionConflict {
+            current_revision: Revision::new(u64::try_from(max_ver).unwrap_or(0)),
+            expected_revision: Revision::new(u64::from(req.expected_previous_version)),
+            command_id: Some(req.command_id),
+        });
+    }
+    let next_version = expected_prev + 1;
+    let entry_rev: Option<i64> = tx
+        .query_row(
+            "SELECT revision FROM registry_entries
+             WHERE entry_kind = 'automation' AND scope_kind = ?1
+               AND scope_owner_key = ?2 AND entry_id = ?3",
+            params![req.scope_kind, req.scope_owner_key, draft.entry_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let new_entry_rev = entry_rev.map_or(1, |r| r + 1);
+    let receipt = record_event_and_receipt(
+        tx,
+        cfg,
+        &daemon,
+        now,
+        ReceiptCommandMeta {
+            actor_id: &req.actor_id,
+            command_id: req.command_id,
+            request_id: req.request_id,
+            command_type: "PublishAutomationVersion",
+            command_digest: digest,
+            aggregate_kind: AggregateKind::AutomationVersion,
+            aggregate_id: &req.automation_version_id,
+            new_revision: Revision::new(u64::try_from(next_version).unwrap_or(1)),
+            project_id: Some(draft.project_id),
+            event_type: "AutomationVersionPublished",
+            payload: json!({
+                "automation_version_id": req.automation_version_id,
+                "registry_version_id": req.registry_version_id,
+                "draft_id": req.draft_id,
+                "version": next_version,
+            }),
+            result_ref: Some(format!("automation-version:{}", req.automation_version_id)),
+        },
+    )?;
+
+    insert_published_automation_rows_tx(
+        tx,
+        now,
+        req,
+        &draft,
+        &eval_report_id,
+        validated_modes,
+        entry_rev.is_some(),
+        new_entry_rev,
+        next_version,
+    )?;
+
+    let version = read_automation_version_conn(tx, &req.automation_version_id)?;
+    Ok(AutomationVersionCommit {
+        version,
+        receipt,
+        replayed: false,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Écriture atomique groupée dans registry_entries, registry_versions, automation_versions, automation_version_modes et automation_drafts"
+)]
+fn insert_published_automation_rows_tx(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    req: &PublishAutomationVersionRequest,
+    draft: &AutomationDraftRecord,
+    eval_report_id: &str,
+    validated_modes: &[(
+        AutomationMode,
+        AutomationModelPolicy,
+        AutomationModePublicationSpec,
+    )],
+    entry_exists: bool,
+    new_entry_rev: i64,
+    next_version: i64,
+) -> Result<(), StoreError> {
+    if entry_exists {
+        tx.execute(
+            "UPDATE registry_entries SET state = 'active', revision = ?1
+             WHERE entry_kind = 'automation' AND scope_kind = ?2
+               AND scope_owner_key = ?3 AND entry_id = ?4",
+            params![
+                new_entry_rev,
+                req.scope_kind,
+                req.scope_owner_key,
+                draft.entry_id
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO registry_entries
+             (entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
+             VALUES ('automation', ?1, ?2, ?3, 'active', 1)",
+            params![req.scope_kind, req.scope_owner_key, draft.entry_id],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO registry_versions
+         (registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id, version,
+          schema_version, content_hash, publication_state, author_principal_id,
+          discovery_receipt_id, evaluation_report_id, published_at_ms)
+         VALUES (?1, 'automation', ?2, ?3, ?4, ?5, 1, ?6, 'published', ?7, ?8, ?9, ?10)",
+        params![
+            req.registry_version_id,
+            req.scope_kind,
+            req.scope_owner_key,
+            draft.entry_id,
+            next_version,
+            draft.content_hash.as_prefixed_str(),
+            req.author_principal_id,
+            req.discovery_receipt_id,
+            eval_report_id,
+            now.as_i64(),
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO automation_versions
+         (automation_version_id, registry_version_id, parameter_schema_hash, content_hash)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            req.automation_version_id,
+            req.registry_version_id,
+            req.parameter_schema_hash.as_prefixed_str(),
+            draft.content_hash.as_prefixed_str(),
+        ],
+    )?;
+    for (mode, policy, spec) in validated_modes {
+        tx.execute(
+            "INSERT INTO automation_version_modes
+             (automation_version_id, automation_mode, workflow_version_id, model_policy,
+              driver_manifest_hash, contract_manifest_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                req.automation_version_id,
+                mode.as_str(),
+                spec.workflow_version_id,
+                policy.as_str(),
+                spec.driver_manifest_hash.as_prefixed_str(),
+                spec.contract_manifest_hash.as_prefixed_str(),
+            ],
+        )?;
+    }
+    let new_draft_rev = draft.revision.next();
+    tx.execute(
+        "UPDATE automation_drafts SET state = 'published', revision = ?1, updated_at_ms = ?2
+         WHERE draft_id = ?3",
+        params![rev_to_i64(new_draft_rev)?, now.as_i64(), req.draft_id],
+    )?;
+    Ok(())
+}
+
+fn prepare_automation_data_content(
     store: &UnleashStore,
-    data_revision_id: &str,
-    content: &AutomationDataContent,
-) -> Result<Sha256Digest, StoreError> {
-    match content {
-        AutomationDataContent::ExistingLiveObject { content_hash } => Ok(*content_hash),
+    req: &ImportAutomationDataRequest,
+) -> Result<(Sha256Digest, Option<PreparedObjectHandle>), StoreError> {
+    match &req.content {
+        AutomationDataContent::ExistingLiveObject { content_hash } => Ok((*content_hash, None)),
         AutomationDataContent::RawBytes { bytes, media_type } => {
             require_non_empty(media_type, "media_type")?;
             if bytes.len() > MAX_AUTOMATION_DATA_BYTES {
@@ -2508,26 +2903,28 @@ fn stage_automation_data_content(
                     ),
                 });
             }
+            let daemon = store.daemon_state()?;
+            if req.authority_generation != daemon.authority_generation {
+                return Err(StoreError::StaleAuthorityGeneration {
+                    expected: daemon.authority_generation,
+                    actual: req.authority_generation,
+                    command_id: Some(req.command_id),
+                });
+            }
+            ensure_command_write_mode(&daemon)?;
             let hash = Sha256Digest::from_bytes(bytes);
             let handle = store.prepare_object(PrepareObjectRequest {
                 object_hash: hash,
                 byte_length: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                 media_type: media_type.clone(),
                 owner_kind: "automation_data_revision".to_owned(),
-                owner_id: data_revision_id.to_owned(),
+                owner_id: req.data_revision_id.clone(),
             })?;
             if !handle.already_live && handle.is_physical_writer {
                 store.write_prepared_object_bytes(&handle, bytes)?;
             }
-            store.publish_object_reference(PublishObjectReferenceRequest {
-                pin_id: handle.pin_id,
-                object_hash: handle.object_hash,
-                object_generation: handle.object_generation,
-                owner_kind: "automation_data_revision".to_owned(),
-                owner_id: data_revision_id.to_owned(),
-                source_field: "content_hash".to_owned(),
-            })?;
-            Ok(hash)
+            verify_object_file_before_publish(store.config(), &handle.relative_path, hash)?;
+            Ok((hash, Some(handle)))
         }
     }
 }
@@ -2538,11 +2935,21 @@ fn import_automation_data_tx(
     now: TimestampMs,
     req: &ImportAutomationDataRequest,
     content_hash: Sha256Digest,
+    staged_handle: Option<&PreparedObjectHandle>,
     digest: Sha256Digest,
 ) -> Result<AutomationDataRevisionCommit, StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
-    ensure_command_write_mode(&daemon)?;
-    if let Some(receipt) = lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)? {
+    if let Some(receipt) = check_lineage_and_idempotency_tx(
+        tx,
+        &daemon,
+        &req.actor_id,
+        req.command_id,
+        req.authority_generation,
+        digest,
+    )? {
+        if let Some(handle) = staged_handle {
+            tx_release_pin(tx, now, &handle.pin_id)?;
+        }
         let revision = read_automation_data_revision_conn(tx, &req.data_revision_id)?;
         return Ok(AutomationDataRevisionCommit {
             revision,
@@ -2550,20 +2957,8 @@ fn import_automation_data_tx(
             replayed: true,
         });
     }
-    let binding_project: Option<String> = tx
-        .query_row(
-            "SELECT project_id FROM source_bindings WHERE source_binding_id = ?1",
-            [&req.source_binding_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(proj_str) = binding_project else {
-        return Err(StoreError::NotFound(format!(
-            "source_binding introuvable : '{}'",
-            req.source_binding_id
-        )));
-    };
-    let project_id: Option<ProjectId> = proj_str.parse().ok();
+    ensure_command_write_mode(&daemon)?;
+    let project_id = load_source_binding_project_tx(tx, &req.source_binding_id)?;
     ensure_scope_not_frozen_tx(tx, project_id, None, None)?;
     if let Some(ref parent_id) = req.parent_data_revision_id {
         let parent_exists: bool = tx.query_row(
@@ -2576,6 +2971,21 @@ fn import_automation_data_tx(
                 "révision de données parente introuvable : '{parent_id}'"
             )));
         }
+    }
+    if let Some(handle) = staged_handle {
+        tx_publish_object_reference(
+            tx,
+            cfg.id_generator.as_ref(),
+            now,
+            &PublishObjectReferenceRequest {
+                pin_id: handle.pin_id.clone(),
+                object_hash: handle.object_hash,
+                object_generation: handle.object_generation,
+                owner_kind: "automation_data_revision".to_owned(),
+                owner_id: req.data_revision_id.clone(),
+                source_field: "content_hash".to_owned(),
+            },
+        )?;
     }
     require_live_object_tx(tx, content_hash)?;
     let receipt = record_event_and_receipt(
@@ -2628,6 +3038,81 @@ fn import_automation_data_tx(
         receipt,
         replayed: false,
     })
+}
+
+fn load_source_binding_project_tx(
+    tx: &Transaction<'_>,
+    source_binding_id: &str,
+) -> Result<Option<ProjectId>, StoreError> {
+    let binding_project: Option<String> = tx
+        .query_row(
+            "SELECT project_id FROM source_bindings WHERE source_binding_id = ?1",
+            [source_binding_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(proj_str) = binding_project else {
+        return Err(StoreError::NotFound(format!(
+            "source_binding introuvable : '{source_binding_id}'"
+        )));
+    };
+    Ok(proj_str.parse().ok())
+}
+
+fn verify_checkpoint_run_step_tx(
+    tx: &Transaction<'_>,
+    run_id: RunId,
+    step_id: StepId,
+    has_supervisor_invocation: bool,
+) -> Result<Option<ProjectId>, StoreError> {
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT r.state, s.state, m.project_id
+             FROM step_instances s
+             JOIN workflow_runs r ON r.run_id = s.run_id
+             JOIN missions m ON m.mission_id = r.mission_id
+             WHERE s.step_id = ?1 AND s.run_id = ?2",
+            params![step_id.to_string(), run_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((run_state, step_state, proj_str)) = row else {
+        return Err(StoreError::NotFound(format!(
+            "step {step_id} introuvable sur le run {run_id}"
+        )));
+    };
+    let project_id: Option<ProjectId> = proj_str.parse().ok();
+    ensure_scope_not_frozen_tx(tx, project_id, None, Some(run_id))?;
+    if matches!(run_state.as_str(), "succeeded" | "failed" | "cancelled") {
+        return Err(contract_err(
+            ReasonCode::TerminalImmutable,
+            format!("le run {run_id} est terminal ('{run_state}')"),
+        ));
+    }
+    if matches!(step_state.as_str(), "succeeded" | "failed" | "cancelled") {
+        return Err(contract_err(
+            ReasonCode::TerminalImmutable,
+            format!("l'étape {step_id} est terminale ('{step_state}')"),
+        ));
+    }
+    if has_supervisor_invocation {
+        let is_replay_run: bool = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM automation_runs WHERE run_id = ?1 AND automation_mode = 'replay'
+             ) OR EXISTS(
+                 SELECT 1 FROM automation_evaluations WHERE evaluation_run_id = ?1 AND automation_mode = 'replay'
+             )",
+            [run_id.to_string()],
+            |r| r.get(0),
+        )?;
+        if is_replay_run {
+            return Err(contract_err(
+                ReasonCode::ModelCallsForbidden,
+                "supervisor_invocation_id interdit sur un run d'automatisation en mode replay",
+            ));
+        }
+    }
+    Ok(project_id)
 }
 
 struct VersionRegistryTarget {
@@ -2691,11 +3176,12 @@ fn transition_version_publication_state_tx(
     params_in: &VersionLifecycleParams<'_>,
 ) -> Result<AutomationVersionLifecycleCommit, StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
-    ensure_command_write_mode(&daemon)?;
-    if let Some(receipt) = lookup_idempotent_receipt(
+    if let Some(receipt) = check_lineage_and_idempotency_tx(
         tx,
+        &daemon,
         params_in.actor_id,
         params_in.command_id,
+        params_in.authority_generation,
         params_in.digest,
     )? {
         let (reg_ver_id, pub_state, reg_rev) =
@@ -2709,7 +3195,14 @@ fn transition_version_publication_state_tx(
             replayed: true,
         });
     }
+    ensure_command_write_mode(&daemon)?;
     let target = load_version_registry_target_tx(tx, params_in.automation_version_id)?;
+    let scope_project = if target.scope_kind == "project" {
+        target.scope_owner_key.parse().ok()
+    } else {
+        None
+    };
+    ensure_scope_not_frozen_tx(tx, scope_project, Some(&target.scope_owner_key), None)?;
     if target.current_rev != params_in.expected_registry_revision {
         return Err(StoreError::RevisionConflict {
             current_revision: target.current_rev,
@@ -2741,7 +3234,7 @@ fn transition_version_publication_state_tx(
             aggregate_kind: AggregateKind::AutomationVersion,
             aggregate_id: params_in.automation_version_id,
             new_revision: new_rev,
-            project_id: None,
+            project_id: scope_project,
             event_type: params_in.event_type,
             payload: json!({
                 "automation_version_id": params_in.automation_version_id,
@@ -3285,13 +3778,26 @@ fn parse_checkpoint_row(
     Ok(parsed)
 }
 
+fn escape_sql_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 fn search_automations_conn(
     conn: &Connection,
     query: &SearchAutomationsQuery,
     limit: i64,
 ) -> Result<Vec<AutomationSummary>, StoreError> {
     let mode_filter = query.mode.map(|m| m.as_str().to_owned());
-    let text_like = query.text_query.as_ref().map(|t| format!("%{t}%"));
+    let text_like = query.text_query.as_deref().map(escape_sql_like);
     let mut stmt = conn.prepare(
         "SELECT av.automation_version_id, rv.entry_id, rv.scope_kind, rv.scope_owner_key,
                 rv.version, rv.publication_state, av.content_hash, rv.published_at_ms
@@ -3300,7 +3806,7 @@ fn search_automations_conn(
          WHERE (?1 IS NULL OR rv.scope_kind = ?1)
            AND (?2 IS NULL OR rv.scope_owner_key = ?2)
            AND (?3 IS NULL OR rv.publication_state = ?3)
-           AND (?4 IS NULL OR rv.entry_id LIKE ?4 OR av.automation_version_id LIKE ?4)
+           AND (?4 IS NULL OR rv.entry_id LIKE ?4 ESCAPE '\\' OR av.automation_version_id LIKE ?4 ESCAPE '\\')
            AND (?5 IS NULL OR EXISTS(
                SELECT 1 FROM automation_version_modes m
                WHERE m.automation_version_id = av.automation_version_id
@@ -3362,25 +3868,57 @@ fn search_automations_conn(
     Ok(out)
 }
 
-fn lookup_idempotent_receipt(
+/// Calcule le digest canonique d'idempotence incluant `command_type` et `authority_generation`
+/// tout en excluant rigoureusement `request_id` (`B1`/`E1`/`E2`).
+pub(crate) fn compute_idempotent_command_digest<T: Serialize>(
+    command_type: &str,
+    authority_generation: AuthorityGeneration,
+    req: &T,
+) -> Result<Sha256Digest, StoreError> {
+    let mut payload = serde_json::to_value(req)?;
+    if let Some(map) = payload.as_object_mut() {
+        map.remove("request_id");
+    }
+    Ok(canonical_sha256(&json!({
+        "command_type": command_type,
+        "authority_generation": authority_generation,
+        "payload": payload,
+    }))?)
+}
+
+/// Vérifie d'abord la lignée d'autorité (`REQ-REC-005`/`007`) AVANT tout lookup dans
+/// `command_receipts`, puis vérifie la concordance de lignée et de digest canonique.
+pub(crate) fn check_lineage_and_idempotency_tx(
     tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
     actor_id: &ActorId,
     command_id: CommandId,
+    req_authority: AuthorityGeneration,
     digest: Sha256Digest,
 ) -> Result<Option<CommandReceipt>, StoreError> {
-    let row: Option<(String, String, String, Option<String>)> = tx
+    if req_authority != daemon.authority_generation {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: daemon.authority_generation,
+            actual: req_authority,
+            command_id: Some(command_id),
+        });
+    }
+    let row: Option<(String, String, String, String, Option<String>)> = tx
         .query_row(
-            "SELECT receipt_id, command_digest, response_state, response_json
+            "SELECT receipt_id, authority_generation, command_digest, response_state, response_json
              FROM command_receipts
              WHERE actor_id = ?1 AND command_id = ?2",
             params![actor_id.as_str(), command_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((receipt_id_str, stored_digest, response_state, response_json)) = row else {
+    let Some((receipt_id_str, stored_auth, stored_digest, response_state, response_json)) = row
+    else {
         return Ok(None);
     };
-    if stored_digest != digest.as_prefixed_str() {
+    if stored_auth != daemon.authority_generation.to_string()
+        || stored_digest != digest.as_prefixed_str()
+    {
         return Err(StoreError::IdempotencyConflict { command_id });
     }
     if response_state == "tombstone" {
@@ -3394,10 +3932,11 @@ fn lookup_idempotent_receipt(
     Ok(Some(serde_json::from_str(&json_str)?))
 }
 
-fn record_event_and_receipt(
+/// Insère atomiquement l'événement dans `events` et le reçu dans `command_receipts`.
+pub(crate) fn record_event_and_receipt(
     tx: &Transaction<'_>,
     cfg: &StoreConfig,
-    daemon: &crate::commands::DaemonStateRow,
+    daemon: &DaemonStateRow,
     now: TimestampMs,
     meta: ReceiptCommandMeta<'_>,
 ) -> Result<CommandReceipt, StoreError> {
@@ -3484,7 +4023,10 @@ fn record_event_and_receipt(
     Ok(receipt)
 }
 
-fn require_active_principal_tx(tx: &Transaction<'_>, principal_id: &str) -> Result<(), StoreError> {
+pub(crate) fn require_active_principal_tx(
+    tx: &Transaction<'_>,
+    principal_id: &str,
+) -> Result<(), StoreError> {
     let active: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM principals WHERE principal_id = ?1 AND state = 'active')",
         [principal_id],
@@ -3498,7 +4040,10 @@ fn require_active_principal_tx(tx: &Transaction<'_>, principal_id: &str) -> Resu
     Ok(())
 }
 
-fn require_live_object_tx(tx: &Transaction<'_>, hash: Sha256Digest) -> Result<(), StoreError> {
+pub(crate) fn require_live_object_tx(
+    tx: &Transaction<'_>,
+    hash: Sha256Digest,
+) -> Result<(), StoreError> {
     let live: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM object_records WHERE object_hash = ?1 AND state = 'live')",
         [hash.as_prefixed_str()],
@@ -3512,7 +4057,7 @@ fn require_live_object_tx(tx: &Transaction<'_>, hash: Sha256Digest) -> Result<()
     Ok(())
 }
 
-fn require_non_empty(value: &str, field: &str) -> Result<(), StoreError> {
+pub(crate) fn require_non_empty(value: &str, field: &str) -> Result<(), StoreError> {
     if value.trim().is_empty() {
         return Err(StoreError::InvalidArgument {
             reason: None,
@@ -3522,21 +4067,21 @@ fn require_non_empty(value: &str, field: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn rev_to_i64(rev: Revision) -> Result<i64, StoreError> {
+pub(crate) fn rev_to_i64(rev: Revision) -> Result<i64, StoreError> {
     i64::try_from(rev.as_u64()).map_err(|_| StoreError::InvalidArgument {
         reason: None,
         message: "révision hors plage SQLite".to_owned(),
     })
 }
 
-fn u64_to_i64(value: u64, field: &str) -> Result<i64, StoreError> {
+pub(crate) fn u64_to_i64(value: u64, field: &str) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::InvalidArgument {
         reason: None,
         message: format!("valeur '{field}' hors plage SQLite"),
     })
 }
 
-fn aggregate_uuid(id: &str) -> Uuid {
+pub(crate) fn aggregate_uuid(id: &str) -> Uuid {
     if let Ok(uuid) = Uuid::parse_str(id) {
         return uuid;
     }
@@ -3548,7 +4093,7 @@ fn aggregate_uuid(id: &str) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
-fn contract_err(reason: ReasonCode, message: impl Into<String>) -> StoreError {
+pub(crate) fn contract_err(reason: ReasonCode, message: impl Into<String>) -> StoreError {
     StoreError::ContractViolation {
         reason: Some(reason),
         message: message.into(),

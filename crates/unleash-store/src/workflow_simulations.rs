@@ -6,15 +6,17 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unleash_domain::{
-    ActionId, ActorId, CommandId, ProjectId, ReceiptId, RequestId, Revision, RunEvent, RunId,
-    RunState, Sequence, Sha256Digest, StepId, StepState, TimestampMs, transition_run,
+    ActionId, ActorId, AuthorityGeneration, CommandId, ProjectId, ReceiptId, RequestId, Revision,
+    RunEvent, RunId, RunState, Sha256Digest, StepId, StepState, TimestampMs, transition_run,
     transition_step,
 };
-use unleash_protocol::{
-    CommandReceipt, EventCursor, ReceiptState, canonical_sha256, canonicalize_to_string,
-};
-use uuid::Uuid;
+use unleash_protocol::{CommandReceipt, ReasonCode, canonicalize_to_string};
 
+use crate::automations::{
+    ReceiptCommandMeta, check_lineage_and_idempotency_tx, compute_idempotent_command_digest,
+    contract_err, record_event_and_receipt, require_active_principal_tx, require_live_object_tx,
+    require_non_empty, rev_to_i64, u64_to_i64,
+};
 use crate::commands::{
     AggregateKind, ensure_command_write_mode, ensure_scope_not_frozen_tx, parse_run_state,
     read_daemon_state_tx,
@@ -83,10 +85,12 @@ impl WorkflowSimulationStatus {
 pub struct AcceptStepRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Identifiant unique attribué à l'entrée immuable `domain_decisions`.
     pub decision_id: String,
     /// Étape ciblée dans `step_instances`.
@@ -103,7 +107,7 @@ pub struct AcceptStepRequest {
     pub reason: String,
     /// Détails typés enregistrés dans `domain_decisions.payload_json`.
     pub payload: Value,
-    /// État cible optionnel de `step_instances` (validé par `transition_step`).
+    /// État cible optionnel de `step_instances` (validé par `transition_step`, hors états d'échec).
     pub advance_to: Option<StepState>,
 }
 
@@ -113,10 +117,12 @@ pub struct AcceptStepRequest {
 pub struct RequestCorrectionRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Identifiant unique attribué à l'entrée immuable `domain_decisions`.
     pub decision_id: String,
     /// Étape ciblée dans `step_instances`.
@@ -141,15 +147,18 @@ pub struct RequestCorrectionRequest {
 pub struct PauseRunRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Run ciblé.
     pub run_id: RunId,
     /// Révision attendue pour concurrence optimiste.
     pub expected_revision: Revision,
-    /// Indique si les activités en vol sont déjà réconciliées (`paused` vs `blocked`).
+    /// Indique si l'appelant demande une pause directe ; forcé à `blocked` tant que des actions
+    /// en vol / `outcome_unknown` / `cancel_requested` ou activités actives subsistent.
     pub activities_reconciled: bool,
     /// Motif de mise en pause.
     pub reason: String,
@@ -161,10 +170,12 @@ pub struct PauseRunRequest {
 pub struct ResumeRunRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Run ciblé.
     pub run_id: RunId,
     /// Révision attendue pour concurrence optimiste.
@@ -179,15 +190,17 @@ pub struct ResumeRunRequest {
 pub struct CancelRunRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Run ciblé.
     pub run_id: RunId,
     /// Révision attendue pour concurrence optimiste.
     pub expected_revision: Revision,
-    /// Si vrai et qu'aucune action n'attend réconciliation, clôt directement en `cancelled`.
+    /// Si vrai et qu'aucune action en attente ni activité active ne subsiste, clôt en `cancelled`.
     pub reconcile_immediately: bool,
     /// Motif d'annulation.
     pub reason: String,
@@ -199,10 +212,12 @@ pub struct CancelRunRequest {
 pub struct DraftWorkflowFromIntentRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Identifiant du nouveau brouillon dans `workflow_drafts`.
     pub draft_id: String,
     /// Projet propriétaire.
@@ -223,10 +238,12 @@ pub struct DraftWorkflowFromIntentRequest {
 pub struct NormalizeWorkflowDraftRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Brouillon à normaliser.
     pub draft_id: String,
     /// Révision attendue du brouillon.
@@ -239,19 +256,21 @@ pub struct NormalizeWorkflowDraftRequest {
 pub struct SimulateWorkflowRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Identifiant unique de la simulation.
     pub simulation_id: String,
     /// Projet propriétaire.
     pub project_id: ProjectId,
     /// Cible exclusive : brouillon OU version publiée.
     pub target: WorkflowSimulationTarget,
-    /// Rapport de validation éventuel dans `workflow_validation_reports`.
+    /// Rapport de validation (obligatoire et `valid` pour un brouillon).
     pub validation_report_id: Option<String>,
-    /// Empreinte du document simulé.
+    /// Empreinte exacte du document simulé (vérifiée contre le brouillon ou la version).
     pub source_digest: Sha256Digest,
     /// Nom du scénario simulé.
     pub scenario_name: String,
@@ -351,7 +370,7 @@ pub struct RunControlCommit {
     pub revision: Revision,
     /// Horodatage de fin si le run est désormais terminal.
     pub ended_at_ms: Option<TimestampMs>,
-    /// Actions encore en vol ou en issue inconnue nécessitant réconciliation.
+    /// Actions encore en vol, en annulation demandée ou en issue inconnue nécessitant réconciliation.
     pub pending_reconciliation_action_ids: Vec<ActionId>,
     /// Reçu canonique de commande.
     pub receipt: CommandReceipt,
@@ -524,20 +543,27 @@ impl UnleashStore {
     /// et fait avancer `step_instances` conformément à la machine d'état `StepState`.
     ///
     /// # Errors
-    /// Refuse un principal inactif, une révision obsolète (`RevisionConflict`), une étape
-    /// terminale, une transition illégale ou un effet externe `outcome_unknown` sur l'étape.
+    /// Refuse une lignée obsolète (`StaleAuthorityGeneration`), un principal inactif, une
+    /// révision obsolète (`RevisionConflict`), un run terminal ou en cours d'annulation, une
+    /// étape terminale, une cible `advance_to` contradictoire (`Failed`/`Cancelled`/`Blocked`)
+    /// ou un effet externe `outcome_unknown` sur l'étape (quel que soit `advance_to`).
     pub fn accept_step(&self, req: AcceptStepRequest) -> Result<StepDecisionCommit, StoreError> {
         require_non_empty(&req.decision_id, "decision_id")?;
         require_non_empty(&req.decided_by_principal_id, "decided_by_principal_id")?;
         require_non_empty(&req.reason, "reason")?;
-        let digest = canonical_sha256(&req)?;
+        let digest =
+            compute_idempotent_command_digest("AcceptStep", req.authority_generation, &req)?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let decision = read_domain_decision_conn(tx, &req.decision_id)?;
                 let (state, rev) = read_step_state_and_rev(tx, req.step_id)?;
                 return Ok(StepDecisionCommit {
@@ -549,9 +575,11 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
+            ensure_command_write_mode(&daemon)?;
             require_active_principal_tx(tx, &req.decided_by_principal_id)?;
             let step_ctx = load_step_context_tx(tx, req.step_id)?;
             ensure_scope_not_frozen_tx(tx, Some(step_ctx.project_id), None, Some(step_ctx.run_id))?;
+            ensure_run_allows_step_decision(step_ctx.run_id, step_ctx.run_state)?;
             if step_ctx.revision != req.expected_step_revision {
                 return Err(StoreError::RevisionConflict {
                     current_revision: step_ctx.revision,
@@ -559,10 +587,8 @@ impl UnleashStore {
                     command_id: Some(req.command_id),
                 });
             }
+            ensure_no_unknown_actions_for_step_tx(tx, req.step_id)?;
             let target_state = resolve_accept_step_target(step_ctx.state, req.advance_to)?;
-            if target_state == StepState::Succeeded {
-                ensure_no_unknown_actions_for_step_tx(tx, req.step_id)?;
-            }
             persist_step_decision_tx(
                 tx,
                 &cfg,
@@ -596,7 +622,9 @@ impl UnleashStore {
     /// et bascule l'étape vers `blocked` (si non déjà bloquée).
     ///
     /// # Errors
-    /// Refuse un principal inactif, une révision obsolète (`RevisionConflict`) ou une étape terminale.
+    /// Refuse une lignée obsolète (`StaleAuthorityGeneration`), un principal inactif, une
+    /// révision obsolète (`RevisionConflict`), un run terminal ou en cours d'annulation, une
+    /// étape terminale ou un effet externe `outcome_unknown` sur l'étape.
     pub fn request_correction(
         &self,
         req: RequestCorrectionRequest,
@@ -604,14 +632,19 @@ impl UnleashStore {
         require_non_empty(&req.decision_id, "decision_id")?;
         require_non_empty(&req.decided_by_principal_id, "decided_by_principal_id")?;
         require_non_empty(&req.reason, "reason")?;
-        let digest = canonical_sha256(&req)?;
+        let digest =
+            compute_idempotent_command_digest("RequestCorrection", req.authority_generation, &req)?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let decision = read_domain_decision_conn(tx, &req.decision_id)?;
                 let (state, rev) = read_step_state_and_rev(tx, req.step_id)?;
                 return Ok(StepDecisionCommit {
@@ -623,9 +656,11 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
+            ensure_command_write_mode(&daemon)?;
             require_active_principal_tx(tx, &req.decided_by_principal_id)?;
             let step_ctx = load_step_context_tx(tx, req.step_id)?;
             ensure_scope_not_frozen_tx(tx, Some(step_ctx.project_id), None, Some(step_ctx.run_id))?;
+            ensure_run_allows_step_decision(step_ctx.run_id, step_ctx.run_state)?;
             if step_ctx.revision != req.expected_step_revision {
                 return Err(StoreError::RevisionConflict {
                     current_revision: step_ctx.revision,
@@ -633,6 +668,7 @@ impl UnleashStore {
                     command_id: Some(req.command_id),
                 });
             }
+            ensure_no_unknown_actions_for_step_tx(tx, req.step_id)?;
             let target_state = if step_ctx.state == StepState::Blocked {
                 StepState::Blocked
             } else {
@@ -669,21 +705,29 @@ impl UnleashStore {
 
     /// Met en pause un run actif (`PauseRun`) avec révision optimiste et reçu idempotent.
     ///
+    /// Ne bascule en `paused` que si aucune action en vol / `outcome_unknown` / `cancel_requested`
+    /// ni invocation ou worker de replay actif ne subsiste ; bascule sinon en `blocked`.
+    ///
     /// # Errors
-    /// Retourne [`StoreError::RevisionConflict`], [`StoreError::Domain`] pour transition illégale
-    /// ou état terminal, ou [`StoreError::NotFound`].
+    /// Retourne [`StoreError::StaleAuthorityGeneration`], [`StoreError::RevisionConflict`],
+    /// [`StoreError::Domain`] pour transition illégale ou état terminal, ou [`StoreError::NotFound`].
     pub fn pause_run(&self, req: PauseRunRequest) -> Result<RunControlCommit, StoreError> {
         require_non_empty(&req.reason, "reason")?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest("PauseRun", req.authority_generation, &req)?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 return read_run_control_replay(tx, req.run_id, receipt);
             }
+            ensure_command_write_mode(&daemon)?;
             let ctx = load_run_context_tx(tx, req.run_id)?;
             ensure_scope_not_frozen_tx(tx, Some(ctx.project_id), None, Some(req.run_id))?;
             if ctx.revision != req.expected_revision {
@@ -693,14 +737,17 @@ impl UnleashStore {
                     command_id: Some(req.command_id),
                 });
             }
+            let pending_actions = list_pending_reconciliation_actions(tx, req.run_id)?;
+            let has_active_activities = has_active_run_activities_tx(tx, req.run_id)?;
+            let effective_reconciled =
+                req.activities_reconciled && pending_actions.is_empty() && !has_active_activities;
             let next_state = transition_run(
                 ctx.state,
                 RunEvent::PauseRun {
-                    activities_reconciled: req.activities_reconciled,
+                    activities_reconciled: effective_reconciled,
                 },
             )?;
             let new_rev = ctx.revision.next();
-            let pending_actions = list_pending_reconciliation_actions(tx, req.run_id)?;
             let run_id_str = req.run_id.to_string();
             let event_type = if next_state == RunState::Paused {
                 "RunPaused"
@@ -726,6 +773,8 @@ impl UnleashStore {
                     payload: json!({
                         "run_id": run_id_str,
                         "state": next_state.to_string(),
+                        "pending_reconciliation_count": pending_actions.len(),
+                        "has_active_activities": has_active_activities,
                         "reason": req.reason,
                     }),
                     result_ref: Some(format!("workflow-run:{run_id_str}")),
@@ -750,20 +799,26 @@ impl UnleashStore {
     /// Reprend un run en pause (`ResumeRun`) si aucun gel ni effet `outcome_unknown` ne le bloque.
     ///
     /// # Errors
-    /// Retourne [`StoreError::RevisionConflict`], [`StoreError::ActionOutcomeUnknown`],
-    /// [`StoreError::RecoveryInProgress`] si gelé, ou [`StoreError::Domain`].
+    /// Retourne [`StoreError::StaleAuthorityGeneration`], [`StoreError::RevisionConflict`],
+    /// [`StoreError::ActionOutcomeUnknown`], [`StoreError::RecoveryInProgress`] si gelé, ou [`StoreError::Domain`].
     pub fn resume_run(&self, req: ResumeRunRequest) -> Result<RunControlCommit, StoreError> {
         require_non_empty(&req.reason, "reason")?;
-        let digest = canonical_sha256(&req)?;
+        let digest =
+            compute_idempotent_command_digest("ResumeRun", req.authority_generation, &req)?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 return read_run_control_replay(tx, req.run_id, receipt);
             }
+            ensure_command_write_mode(&daemon)?;
             let ctx = load_run_context_tx(tx, req.run_id)?;
             ensure_scope_not_frozen_tx(tx, Some(ctx.project_id), None, Some(req.run_id))?;
             if ctx.revision != req.expected_revision {
@@ -819,24 +874,33 @@ impl UnleashStore {
     }
 
     /// Demande l'annulation d'un run (`CancelRun`), retourne les actions restant en réconciliation
-    /// et clôt `ended_at_ms` uniquement lorsque l'état terminal `cancelled` est atteint.
+    /// et clôt `ended_at_ms` uniquement lorsque l'état terminal `cancelled` est atteint sans
+    /// aucune action en attente ni activité active.
     ///
     /// # Errors
-    /// Retourne [`StoreError::RevisionConflict`], [`StoreError::Domain`] si le run est déjà
-    /// terminal ou en `cancelling`, ou [`StoreError::NotFound`].
+    /// Retourne [`StoreError::StaleAuthorityGeneration`], [`StoreError::RevisionConflict`],
+    /// [`StoreError::RecoveryInProgress`] si la portée est gelée, [`StoreError::Domain`] si le
+    /// run est déjà terminal ou en `cancelling`, ou [`StoreError::NotFound`].
     pub fn cancel_run(&self, req: CancelRunRequest) -> Result<RunControlCommit, StoreError> {
         require_non_empty(&req.reason, "reason")?;
-        let digest = canonical_sha256(&req)?;
+        let digest =
+            compute_idempotent_command_digest("CancelRun", req.authority_generation, &req)?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 return read_run_control_replay(tx, req.run_id, receipt);
             }
+            ensure_command_write_mode(&daemon)?;
             let ctx = load_run_context_tx(tx, req.run_id)?;
+            ensure_scope_not_frozen_tx(tx, Some(ctx.project_id), None, Some(req.run_id))?;
             if ctx.revision != req.expected_revision {
                 return Err(StoreError::RevisionConflict {
                     current_revision: ctx.revision,
@@ -846,9 +910,11 @@ impl UnleashStore {
             }
             let mut next_state = transition_run(ctx.state, RunEvent::CancelRun)?;
             let pending_actions = list_pending_reconciliation_actions(tx, req.run_id)?;
+            let has_active_activities = has_active_run_activities_tx(tx, req.run_id)?;
             if next_state == RunState::Cancelling
                 && req.reconcile_immediately
                 && pending_actions.is_empty()
+                && !has_active_activities
             {
                 next_state = transition_run(next_state, RunEvent::CancellationReconciled)?;
             }
@@ -884,6 +950,7 @@ impl UnleashStore {
                         "run_id": run_id_str,
                         "state": next_state.to_string(),
                         "pending_reconciliation_count": pending_actions.len(),
+                        "has_active_activities": has_active_activities,
                         "reason": req.reason,
                     }),
                     result_ref: Some(format!("workflow-run:{run_id_str}")),
@@ -913,7 +980,8 @@ impl UnleashStore {
     /// Crée un brouillon de workflow depuis une intention (`DraftWorkflowFromIntent`).
     ///
     /// # Errors
-    /// Refuse une intention vide, un texte > 1 Mio UTF-8, un projet absent ou un conflit d'idempotence.
+    /// Refuse une lignée obsolète, une intention vide, un texte > 1 Mio UTF-8, un projet absent,
+    /// une portée gelée ou un conflit d'idempotence.
     pub fn draft_workflow_from_intent(
         &self,
         req: DraftWorkflowFromIntentRequest,
@@ -929,14 +997,22 @@ impl UnleashStore {
                 ),
             });
         }
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "DraftWorkflowFromIntent",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let draft = read_workflow_draft_conn(tx, &req.draft_id)?;
                 return Ok(WorkflowDraftCommit {
                     draft,
@@ -946,6 +1022,7 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
+            ensure_command_write_mode(&daemon)?;
             ensure_scope_not_frozen_tx(tx, Some(req.project_id), None, None)?;
             let text_bytes = req.initial_text_utf8.as_bytes();
             let text_hash = Sha256Digest::from_bytes(text_bytes);
@@ -1002,38 +1079,36 @@ impl UnleashStore {
 
     /// Normalise canoniquement (RFC 8785) un brouillon JSON de workflow (`NormalizeWorkflowDraft`).
     ///
+    /// Sur rejeu idempotent, restitue les métadonnées exactement engagées lors du commit initial
+    /// (`changed`, `previous_hash`, `normalized_hash`, longueurs) depuis le journal d'événements.
+    ///
     /// # Errors
-    /// Refuse une révision obsolète (`RevisionConflict`), un contenu non JSON (`InvalidArgument`)
-    /// ou un brouillon absent (`NotFound`).
+    /// Refuse une lignée obsolète, une révision obsolète (`RevisionConflict`), un contenu non JSON
+    /// (`InvalidArgument`), une portée gelée ou un brouillon absent (`NotFound`).
     pub fn normalize_workflow_draft(
         &self,
         req: NormalizeWorkflowDraftRequest,
     ) -> Result<NormalizeWorkflowDraftCommit, StoreError> {
         require_non_empty(&req.draft_id, "draft_id")?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "NormalizeWorkflowDraft",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
-                let draft = read_workflow_draft_conn(tx, &req.draft_id)?;
-                let len = draft.text_utf8.len();
-                let hash = draft.text_hash;
-                let text = draft.text_utf8.clone();
-                return Ok(NormalizeWorkflowDraftCommit {
-                    draft,
-                    previous_hash: hash,
-                    normalized_hash: hash,
-                    normalized_text: text,
-                    changed: false,
-                    previous_byte_length: len,
-                    normalized_byte_length: len,
-                    receipt,
-                    replayed: true,
-                });
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
+                return read_normalize_draft_replay_tx(tx, &req.draft_id, receipt);
             }
+            ensure_command_write_mode(&daemon)?;
             let current = read_workflow_draft_conn(tx, &req.draft_id)?;
             ensure_scope_not_frozen_tx(tx, Some(current.project_id), None, None)?;
             if current.revision != req.expected_revision {
@@ -1047,6 +1122,8 @@ impl UnleashStore {
                 canonicalize_workflow_draft_text(&current.text_utf8)?;
             let normalized_bytes = normalized_text.as_bytes();
             let changed = normalized_text != current.text_utf8;
+            let previous_byte_length = current.text_utf8.len();
+            let normalized_byte_length = normalized_text.len();
             let new_rev = current.revision.next();
             let receipt = record_event_and_receipt(
                 tx,
@@ -1069,6 +1146,8 @@ impl UnleashStore {
                         "previous_hash": current.text_hash.as_prefixed_str(),
                         "normalized_hash": normalized_hash.as_prefixed_str(),
                         "changed": changed,
+                        "previous_byte_length": previous_byte_length,
+                        "normalized_byte_length": normalized_byte_length,
                     }),
                     result_ref: Some(format!("workflow-draft:{}", req.draft_id)),
                 },
@@ -1090,8 +1169,8 @@ impl UnleashStore {
                 draft,
                 previous_hash: current.text_hash,
                 normalized_hash,
-                previous_byte_length: current.text_utf8.len(),
-                normalized_byte_length: normalized_text.len(),
+                previous_byte_length,
+                normalized_byte_length,
                 normalized_text,
                 changed,
                 receipt,
@@ -1101,11 +1180,13 @@ impl UnleashStore {
     }
 
     /// Enregistre en mode append-only une simulation de workflow (`SimulateWorkflow`),
-    /// en imposant le XOR strict `draft_id` vs `workflow_version_id` et `explored_paths_count <= max_paths`.
+    /// en imposant le XOR strict `draft_id` vs `workflow_version_id`, `explored_paths_count <= max_paths`,
+    /// la concordance d'empreinte `source_digest` et la validité du rapport de validation.
     ///
     /// # Errors
-    /// Refuse `max_paths == 0`, `explored_paths_count > max_paths`, une cible/rapport absent
-    /// ou un objet CAS non `live`.
+    /// Refuse une lignée obsolète, `max_paths == 0`, `explored_paths_count > max_paths`, un
+    /// brouillon sans rapport de validation `"valid"`, une version révoquée ou d'un autre projet,
+    /// une empreinte `source_digest` divergente ou un objet CAS non `live`.
     pub fn simulate_workflow(
         &self,
         req: SimulateWorkflowRequest,
@@ -1139,7 +1220,8 @@ impl UnleashStore {
                 (None, Some(workflow_version_id.clone()))
             }
         };
-        let digest = canonical_sha256(&req)?;
+        let digest =
+            compute_idempotent_command_digest("SimulateWorkflow", req.authority_generation, &req)?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             simulate_workflow_tx(
@@ -1212,6 +1294,7 @@ impl UnleashStore {
 
 struct StepContext {
     run_id: RunId,
+    run_state: RunState,
     project_id: ProjectId,
     state: StepState,
     revision: Revision,
@@ -1222,21 +1305,6 @@ struct RunContext {
     state: RunState,
     revision: Revision,
     ended_at_ms: Option<TimestampMs>,
-}
-
-struct ReceiptCommandMeta<'a> {
-    actor_id: &'a ActorId,
-    command_id: CommandId,
-    request_id: RequestId,
-    command_type: &'a str,
-    command_digest: Sha256Digest,
-    aggregate_kind: AggregateKind,
-    aggregate_id: &'a str,
-    new_revision: Revision,
-    project_id: Option<ProjectId>,
-    event_type: &'a str,
-    payload: Value,
-    result_ref: Option<String>,
 }
 
 struct StepDecisionWrite<'a> {
@@ -1260,11 +1328,31 @@ struct StepDecisionWrite<'a> {
     command_digest: Sha256Digest,
 }
 
+fn ensure_run_allows_step_decision(run_id: RunId, run_state: RunState) -> Result<(), StoreError> {
+    if run_state.is_terminal() {
+        return Err(contract_err(
+            ReasonCode::TerminalImmutable,
+            format!("le run {run_id} est terminal ('{run_state}') : décision d'étape refusée"),
+        ));
+    }
+    if run_state == RunState::Cancelling {
+        return Err(contract_err(
+            ReasonCode::ContractRejected,
+            format!("le run {run_id} est en cours d'annulation : décision d'étape refusée"),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_accept_step_target(
     current: StepState,
     advance_to: Option<StepState>,
 ) -> Result<StepState, StoreError> {
     match advance_to {
+        Some(StepState::Failed | StepState::Cancelled | StepState::Blocked) => Err(contract_err(
+            ReasonCode::ContractRejected,
+            "AcceptStep interdit advance_to vers failed, cancelled ou blocked",
+        )),
         Some(explicit) => Ok(transition_step(current, explicit)?),
         None => match current {
             StepState::AwaitingDecision | StepState::WaitingEvidence | StepState::Blocked => {
@@ -1361,6 +1449,73 @@ fn persist_step_decision_tx(
     })
 }
 
+fn read_normalize_draft_replay_tx(
+    tx: &Transaction<'_>,
+    draft_id: &str,
+    receipt: CommandReceipt,
+) -> Result<NormalizeWorkflowDraftCommit, StoreError> {
+    let draft = read_workflow_draft_conn(tx, draft_id)?;
+    let event_payload_json: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM events WHERE causation_receipt_id = ?1 LIMIT 1",
+            [receipt.receipt_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let payload: Value = event_payload_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .ok_or_else(|| {
+            StoreError::InvariantViolation(format!(
+                "événement WorkflowDraftNormalized introuvable pour le reçu {}",
+                receipt.receipt_id
+            ))
+        })?;
+    let previous_hash: Sha256Digest = payload
+        .get("previous_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            StoreError::InvariantViolation("previous_hash manquant dans l'événement".to_owned())
+        })?
+        .parse()?;
+    let normalized_hash: Sha256Digest = payload
+        .get("normalized_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            StoreError::InvariantViolation("normalized_hash manquant dans l'événement".to_owned())
+        })?
+        .parse()?;
+    let changed = payload
+        .get("changed")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            StoreError::InvariantViolation("changed manquant dans l'événement".to_owned())
+        })?;
+    let previous_byte_length = payload
+        .get("previous_byte_length")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(draft.text_utf8.len());
+    let normalized_byte_length = payload
+        .get("normalized_byte_length")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(draft.text_utf8.len());
+    let normalized_text = draft.text_utf8.clone();
+    Ok(NormalizeWorkflowDraftCommit {
+        draft,
+        previous_hash,
+        normalized_hash,
+        normalized_text,
+        changed,
+        previous_byte_length,
+        normalized_byte_length,
+        receipt,
+        replayed: true,
+    })
+}
+
 fn canonicalize_workflow_draft_text(raw: &str) -> Result<(String, Sha256Digest), StoreError> {
     let parsed: Value = serde_json::from_str(raw).map_err(|err| StoreError::InvalidArgument {
         reason: None,
@@ -1387,8 +1542,14 @@ fn simulate_workflow_tx(
     digest: Sha256Digest,
 ) -> Result<WorkflowSimulationCommit, StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
-    ensure_command_write_mode(&daemon)?;
-    if let Some(receipt) = lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)? {
+    if let Some(receipt) = check_lineage_and_idempotency_tx(
+        tx,
+        &daemon,
+        &req.actor_id,
+        req.command_id,
+        req.authority_generation,
+        digest,
+    )? {
         let simulation = read_workflow_simulation_conn(tx, &req.simulation_id)?;
         return Ok(WorkflowSimulationCommit {
             simulation,
@@ -1396,14 +1557,9 @@ fn simulate_workflow_tx(
             replayed: true,
         });
     }
-    verify_simulation_refs_tx(
-        tx,
-        req.project_id,
-        draft_id,
-        workflow_version_id,
-        req.validation_report_id.as_deref(),
-        req.content_hash,
-    )?;
+    ensure_command_write_mode(&daemon)?;
+    ensure_scope_not_frozen_tx(tx, Some(req.project_id), None, None)?;
+    verify_simulation_refs_tx(tx, req, draft_id, workflow_version_id)?;
     let unexplored_json = serde_json::to_string(&req.unexplored_branches)?;
     let assumptions_json = serde_json::to_string(&req.assumptions)?;
     let trace_json = serde_json::to_string(&req.trace)?;
@@ -1474,74 +1630,226 @@ fn simulate_workflow_tx(
 
 fn verify_simulation_refs_tx(
     tx: &Transaction<'_>,
-    project_id: ProjectId,
+    req: &SimulateWorkflowRequest,
     draft_id: Option<&str>,
     workflow_version_id: Option<&str>,
-    validation_report_id: Option<&str>,
-    content_hash: Option<Sha256Digest>,
 ) -> Result<(), StoreError> {
     if let Some(did) = draft_id {
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workflow_drafts WHERE draft_id = ?1 AND project_id = ?2)",
-            params![did, project_id.to_string()],
-            |r| r.get(0),
+        verify_draft_simulation_target_tx(
+            tx,
+            req.project_id,
+            did,
+            req.source_digest,
+            req.validation_report_id.as_deref(),
         )?;
-        if !exists {
-            return Err(StoreError::NotFound(format!(
-                "brouillon de workflow introuvable dans ce projet : '{did}'"
-            )));
-        }
     }
     if let Some(wvid) = workflow_version_id {
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workflow_versions WHERE workflow_version_id = ?1)",
-            [wvid],
-            |r| r.get(0),
+        verify_version_simulation_target_tx(
+            tx,
+            req.project_id,
+            wvid,
+            req.source_digest,
+            req.validation_report_id.as_deref(),
         )?;
-        if !exists {
-            return Err(StoreError::NotFound(format!(
-                "version de workflow introuvable : '{wvid}'"
-            )));
-        }
     }
-    if let Some(report_id) = validation_report_id {
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workflow_validation_reports
-             WHERE validation_report_id = ?1 AND project_id = ?2)",
-            params![report_id, project_id.to_string()],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return Err(StoreError::NotFound(format!(
-                "rapport de validation introuvable : '{report_id}'"
-            )));
-        }
-    }
-    if let Some(hash) = content_hash {
+    if let Some(hash) = req.content_hash {
         require_live_object_tx(tx, hash)?;
     }
     Ok(())
 }
 
-fn load_step_context_tx(tx: &Transaction<'_>, step_id: StepId) -> Result<StepContext, StoreError> {
-    let row: Option<(String, String, String, i64)> = tx
+fn verify_draft_simulation_target_tx(
+    tx: &Transaction<'_>,
+    project_id: ProjectId,
+    draft_id: &str,
+    source_digest: Sha256Digest,
+    validation_report_id: Option<&str>,
+) -> Result<(), StoreError> {
+    let draft_hash_str: Option<String> = tx
         .query_row(
-            "SELECT s.run_id, m.project_id, s.state, s.revision
+            "SELECT text_hash FROM workflow_drafts WHERE draft_id = ?1 AND project_id = ?2",
+            params![draft_id, project_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(actual_hash_str) = draft_hash_str else {
+        return Err(StoreError::NotFound(format!(
+            "brouillon de workflow introuvable dans ce projet : '{draft_id}'"
+        )));
+    };
+    let actual_hash: Sha256Digest = actual_hash_str.parse()?;
+    if source_digest != actual_hash {
+        return Err(contract_err(
+            ReasonCode::EvidenceSnapshotMismatch,
+            format!(
+                "source_digest ne correspond pas au text_hash du brouillon '{draft_id}' ({actual_hash})"
+            ),
+        ));
+    }
+    let Some(report_id) = validation_report_id else {
+        return Err(contract_err(
+            ReasonCode::EvidenceUnavailable,
+            format!("validation_report_id obligatoire pour simuler le brouillon '{draft_id}'"),
+        ));
+    };
+    verify_workflow_validation_report_tx(
+        tx,
+        project_id,
+        report_id,
+        Some(draft_id),
+        Some(actual_hash),
+        None,
+    )
+}
+
+fn verify_version_simulation_target_tx(
+    tx: &Transaction<'_>,
+    project_id: ProjectId,
+    workflow_version_id: &str,
+    source_digest: Sha256Digest,
+    validation_report_id: Option<&str>,
+) -> Result<(), StoreError> {
+    let row: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT visibility, content_hash, publication_project_id
+             FROM workflow_versions
+             WHERE workflow_version_id = ?1",
+            [workflow_version_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((visibility, actual_hash_str, pub_proj_str)) = row else {
+        return Err(StoreError::NotFound(format!(
+            "version de workflow introuvable : '{workflow_version_id}'"
+        )));
+    };
+    if visibility == "revoked" {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::DefinitionRevoked,
+            message: format!("version de workflow révoquée : '{workflow_version_id}'"),
+        });
+    }
+    if let Some(pub_proj) = pub_proj_str
+        && pub_proj != project_id.to_string()
+    {
+        return Err(StoreError::ScopeDenied {
+            reason: Some(ReasonCode::AccessDenied),
+            message: format!(
+                "version de workflow '{workflow_version_id}' rattachée à un autre projet"
+            ),
+        });
+    }
+    let actual_hash: Sha256Digest = actual_hash_str.parse()?;
+    if source_digest != actual_hash {
+        return Err(contract_err(
+            ReasonCode::EvidenceSnapshotMismatch,
+            format!(
+                "source_digest ne correspond pas au content_hash de '{workflow_version_id}' ({actual_hash})"
+            ),
+        ));
+    }
+    if let Some(report_id) = validation_report_id {
+        verify_workflow_validation_report_tx(
+            tx,
+            project_id,
+            report_id,
+            None,
+            None,
+            Some(workflow_version_id),
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_workflow_validation_report_tx(
+    tx: &Transaction<'_>,
+    project_id: ProjectId,
+    report_id: &str,
+    expected_draft_id: Option<&str>,
+    expected_draft_digest: Option<Sha256Digest>,
+    expected_workflow_version_id: Option<&str>,
+) -> Result<(), StoreError> {
+    let report_json: Option<String> = tx
+        .query_row(
+            "SELECT report_json FROM workflow_validation_reports
+             WHERE validation_report_id = ?1 AND project_id = ?2",
+            params![report_id, project_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw_json) = report_json else {
+        return Err(StoreError::NotFound(format!(
+            "rapport de validation introuvable dans ce projet : '{report_id}'"
+        )));
+    };
+    let report: Value = serde_json::from_str(&raw_json)?;
+    let status = report.get("status").and_then(Value::as_str);
+    if status != Some("valid") {
+        return Err(contract_err(
+            ReasonCode::ContractRejected,
+            format!("rapport de validation '{report_id}' non valide (status={status:?})"),
+        ));
+    }
+    if let Some(draft_id) = expected_draft_id
+        && let Some(rep_draft_id) = report.get("draft_id").and_then(Value::as_str)
+        && rep_draft_id != draft_id
+    {
+        return Err(contract_err(
+            ReasonCode::EvidenceSnapshotMismatch,
+            format!(
+                "rapport de validation '{report_id}' référence le brouillon '{rep_draft_id}' au lieu de '{draft_id}'"
+            ),
+        ));
+    }
+    if let Some(expected_digest) = expected_draft_digest {
+        let expected_str = expected_digest.as_prefixed_str();
+        for key in ["draft_digest", "text_hash", "source_digest"] {
+            if let Some(rep_digest) = report.get(key).and_then(Value::as_str)
+                && rep_digest != expected_str
+            {
+                return Err(contract_err(
+                    ReasonCode::EvidenceSnapshotMismatch,
+                    format!(
+                        "rapport de validation '{report_id}' ({key}) ne correspond pas au digest du brouillon"
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(wvid) = expected_workflow_version_id
+        && let Some(rep_wvid) = report.get("workflow_version_id").and_then(Value::as_str)
+        && rep_wvid != wvid
+    {
+        return Err(contract_err(
+            ReasonCode::EvidenceSnapshotMismatch,
+            format!(
+                "rapport de validation '{report_id}' référence la version '{rep_wvid}' au lieu de '{wvid}'"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn load_step_context_tx(tx: &Transaction<'_>, step_id: StepId) -> Result<StepContext, StoreError> {
+    let row: Option<(String, String, String, String, i64)> = tx
+        .query_row(
+            "SELECT s.run_id, r.state, m.project_id, s.state, s.revision
              FROM step_instances s
              JOIN workflow_runs r ON r.run_id = s.run_id
              JOIN missions m ON m.mission_id = r.mission_id
              WHERE s.step_id = ?1",
             [step_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((run_str, proj_str, state_str, rev_i64)) = row else {
+    let Some((run_str, run_state_str, proj_str, state_str, rev_i64)) = row else {
         return Err(StoreError::NotFound(format!(
             "étape introuvable : {step_id}"
         )));
     };
     Ok(StepContext {
         run_id: run_str.parse()?,
+        run_state: parse_run_state(&run_state_str)?,
         project_id: proj_str.parse()?,
         state: parse_step_state(&state_str)?,
         revision: Revision::new(u64::try_from(rev_i64).unwrap_or(0)),
@@ -1616,7 +1924,8 @@ fn list_pending_reconciliation_actions(
 ) -> Result<Vec<ActionId>, StoreError> {
     let mut stmt = tx.prepare(
         "SELECT action_id FROM actions
-         WHERE run_id = ?1 AND state IN ('dispatching', 'in_flight', 'outcome_unknown')
+         WHERE run_id = ?1
+           AND state IN ('dispatching', 'in_flight', 'outcome_unknown', 'cancel_requested')
          ORDER BY created_at_ms ASC, action_id ASC",
     )?;
     let rows = stmt.query_map([run_id.to_string()], |r| r.get::<_, String>(0))?;
@@ -1626,6 +1935,32 @@ fn list_pending_reconciliation_actions(
         out.push(id_str.parse()?);
     }
     Ok(out)
+}
+
+fn has_active_run_activities_tx(tx: &Transaction<'_>, run_id: RunId) -> Result<bool, StoreError> {
+    let run_str = run_id.to_string();
+    let has_inv: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM invocations
+            WHERE run_id = ?1
+              AND state IN ('admitted', 'running', 'checkpointing', 'reconciling')
+        )",
+        [&run_str],
+        |r| r.get(0),
+    )?;
+    if has_inv {
+        return Ok(true);
+    }
+    let has_worker: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM replay_workers
+            WHERE run_id = ?1
+              AND state IN ('admitted', 'running', 'checkpointing', 'reconciling')
+        )",
+        [&run_str],
+        |r| r.get(0),
+    )?;
+    Ok(has_worker)
 }
 
 fn ensure_no_unknown_actions_for_step_tx(
@@ -1642,7 +1977,7 @@ fn ensure_no_unknown_actions_for_step_tx(
     if let Some(action_str) = unknown {
         return Err(StoreError::ActionOutcomeUnknown {
             action_id: action_str.parse()?,
-            detail: "une action en issue inconnue empêche la clôture de l'étape".to_owned(),
+            detail: "une action en issue inconnue bloque toute décision sur l'étape".to_owned(),
         });
     }
     Ok(())
@@ -1985,190 +2320,4 @@ fn parse_step_state(raw: &str) -> Result<StepState, StoreError> {
             "état step_instances inconnu : '{other}'"
         ))),
     }
-}
-
-fn lookup_idempotent_receipt(
-    tx: &Transaction<'_>,
-    actor_id: &ActorId,
-    command_id: CommandId,
-    digest: Sha256Digest,
-) -> Result<Option<CommandReceipt>, StoreError> {
-    let row: Option<(String, String, String, Option<String>)> = tx
-        .query_row(
-            "SELECT receipt_id, command_digest, response_state, response_json
-             FROM command_receipts
-             WHERE actor_id = ?1 AND command_id = ?2",
-            params![actor_id.as_str(), command_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((receipt_id_str, stored_digest, response_state, response_json)) = row else {
-        return Ok(None);
-    };
-    if stored_digest != digest.as_prefixed_str() {
-        return Err(StoreError::IdempotencyConflict { command_id });
-    }
-    if response_state == "tombstone" {
-        return Err(StoreError::IdempotencyWindowExpired {
-            command_id,
-            receipt_id: receipt_id_str.parse()?,
-        });
-    }
-    let json_str = response_json
-        .ok_or_else(|| StoreError::InvariantViolation("reçu full sans response_json".to_owned()))?;
-    Ok(Some(serde_json::from_str(&json_str)?))
-}
-
-fn record_event_and_receipt(
-    tx: &Transaction<'_>,
-    cfg: &StoreConfig,
-    daemon: &crate::commands::DaemonStateRow,
-    now: TimestampMs,
-    meta: ReceiptCommandMeta<'_>,
-) -> Result<CommandReceipt, StoreError> {
-    let receipt_id = ReceiptId::from_uuid(cfg.id_generator.new_uuid());
-    let event_id = cfg.id_generator.new_uuid();
-    let agg_type = meta.aggregate_kind.as_str();
-    let event_rev: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(aggregate_revision), 0) + 1 FROM events
-         WHERE aggregate_type = ?1 AND aggregate_id = ?2",
-        params![agg_type, meta.aggregate_id],
-        |r| r.get(0),
-    )?;
-    let payload_json = serde_json::to_string(&meta.payload)?;
-    let payload_hash = canonical_sha256(&meta.payload)?;
-    let receipt_id_str = receipt_id.to_string();
-    let cmd_str = meta.command_id.to_string();
-    tx.execute(
-        "INSERT INTO events
-         (event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
-          event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms,
-          recorded_at_ms, payload_json, payload_state, payload_hash, sensitivity,
-          command_actor_id, command_id, causation_kind, causation_id, causation_receipt_id,
-          correlation_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 1, ?7, ?8, ?8, ?9, ?9, ?10, 'full', ?11, 'project',
-                 ?8, ?12, 'command', ?13, ?13, ?4)",
-        params![
-            event_id.to_string(),
-            daemon.stream_id.to_string(),
-            agg_type,
-            meta.aggregate_id,
-            event_rev,
-            meta.event_type,
-            meta.project_id.map(|id| id.to_string()),
-            meta.actor_id.as_str(),
-            now.as_i64(),
-            payload_json,
-            payload_hash.as_prefixed_str(),
-            cmd_str,
-            receipt_id_str,
-        ],
-    )?;
-    let seq = tx.last_insert_rowid();
-    let accepted_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now.as_i64())
-        .unwrap_or(chrono::DateTime::UNIX_EPOCH);
-    let receipt = CommandReceipt {
-        receipt_id,
-        command_id: meta.command_id,
-        accepted_at,
-        aggregate_id: aggregate_uuid(meta.aggregate_id),
-        new_revision: meta.new_revision,
-        operation_id: None,
-        state: ReceiptState::Completed,
-        event_cursor: EventCursor::new(
-            daemon.stream_id,
-            Sequence::new(u64::try_from(seq).unwrap_or(0)),
-        ),
-        result_ref: meta.result_ref,
-    };
-    let receipt_json = serde_json::to_string(&receipt)?;
-    let retained_until_ms = now
-        .as_i64()
-        .saturating_add(i64::from(cfg.default_receipt_retention_days).saturating_mul(86_400_000));
-    tx.execute(
-        "INSERT INTO command_receipts
-         (actor_id, command_id, authority_generation, receipt_id, request_id, command_type,
-          command_digest, aggregate_id, state, response_state, response_json,
-          response_retained_until_ms, first_event_seq, last_event_seq, committed_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'completed', 'full', ?9, ?10, ?11, ?11, ?12)",
-        params![
-            meta.actor_id.as_str(),
-            cmd_str,
-            daemon.authority_generation.to_string(),
-            receipt_id_str,
-            meta.request_id.to_string(),
-            meta.command_type,
-            meta.command_digest.as_prefixed_str(),
-            meta.aggregate_id,
-            receipt_json,
-            retained_until_ms,
-            seq,
-            now.as_i64(),
-        ],
-    )?;
-    Ok(receipt)
-}
-
-fn require_active_principal_tx(tx: &Transaction<'_>, principal_id: &str) -> Result<(), StoreError> {
-    let active: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM principals WHERE principal_id = ?1 AND state = 'active')",
-        [principal_id],
-        |r| r.get(0),
-    )?;
-    if !active {
-        return Err(StoreError::Unauthorized(format!(
-            "principal '{principal_id}' absent ou inactif"
-        )));
-    }
-    Ok(())
-}
-
-fn require_live_object_tx(tx: &Transaction<'_>, hash: Sha256Digest) -> Result<(), StoreError> {
-    let live: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM object_records WHERE object_hash = ?1 AND state = 'live')",
-        [hash.as_prefixed_str()],
-        |r| r.get(0),
-    )?;
-    if !live {
-        return Err(StoreError::EvidenceUnavailable(format!(
-            "objet CAS {hash} absent ou non live"
-        )));
-    }
-    Ok(())
-}
-
-fn require_non_empty(value: &str, field: &str) -> Result<(), StoreError> {
-    if value.trim().is_empty() {
-        return Err(StoreError::InvalidArgument {
-            reason: None,
-            message: format!("champ '{field}' vide"),
-        });
-    }
-    Ok(())
-}
-
-fn rev_to_i64(rev: Revision) -> Result<i64, StoreError> {
-    i64::try_from(rev.as_u64()).map_err(|_| StoreError::InvalidArgument {
-        reason: None,
-        message: "révision hors plage SQLite".to_owned(),
-    })
-}
-
-fn u64_to_i64(value: u64, field: &str) -> Result<i64, StoreError> {
-    i64::try_from(value).map_err(|_| StoreError::InvalidArgument {
-        reason: None,
-        message: format!("valeur '{field}' hors plage SQLite"),
-    })
-}
-
-fn aggregate_uuid(id: &str) -> Uuid {
-    if let Ok(uuid) = Uuid::parse_str(id) {
-        return uuid;
-    }
-    let digest = Sha256Digest::from_bytes(id.as_bytes());
-    let mut bytes = [0_u8; 16];
-    for (dst, src) in bytes.iter_mut().zip(digest.as_raw_bytes().iter()) {
-        *dst = *src;
-    }
-    Uuid::from_bytes(bytes)
 }

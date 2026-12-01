@@ -11,12 +11,16 @@ use serde_json::{Value, json};
 use unleash_domain::{
     ActionId, ActorId, AgentId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonMode,
     InvocationId, ManifestId, MissionId, ProcessId, ProcessRunUuid, ProjectId, ReceiptId,
-    RequestId, RestoreId, Revision, RunId, Sequence, SessionId, Sha256Digest, TerminalId,
-    TimestampMs, WorktreeId,
+    RequestId, RestoreId, Revision, RunId, SessionId, Sha256Digest, TerminalId, TimestampMs,
+    WorktreeId,
 };
-use unleash_protocol::{CommandReceipt, EventCursor, ReasonCode, ReceiptState, canonical_sha256};
-use uuid::Uuid;
+use unleash_protocol::{CommandReceipt, ReasonCode};
 
+use crate::automations::{
+    ReceiptCommandMeta, check_lineage_and_idempotency_tx, compute_idempotent_command_digest,
+    contract_err, record_event_and_receipt, require_live_object_tx, require_non_empty, rev_to_i64,
+    u64_to_i64,
+};
 use crate::commands::{
     AggregateKind, ensure_command_write_mode, ensure_scope_not_frozen_tx, read_daemon_state_conn,
     read_daemon_state_tx,
@@ -253,7 +257,10 @@ pub enum OperationLineageStatus {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperationLookupKey {
     /// Recherche par `receipt_id`.
-    ReceiptId(ReceiptId),
+    ReceiptId {
+        /// Identifiant de reçu recherché.
+        receipt_id: ReceiptId,
+    },
     /// Recherche par clé primaire d'idempotence `(actor_id, command_id)`.
     ActorCommand {
         /// Acteur émetteur.
@@ -262,7 +269,10 @@ pub enum OperationLookupKey {
         command_id: CommandId,
     },
     /// Recherche par `request_id`.
-    RequestId(RequestId),
+    RequestId {
+        /// Identifiant de requête recherché.
+        request_id: RequestId,
+    },
 }
 
 /// Requête `BeginSecretImport` (métadonnées uniquement, aucun octet secret toléré).
@@ -271,10 +281,12 @@ pub enum OperationLookupKey {
 pub struct BeginSecretImportRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Identifiant unique de la session d'import.
     pub import_session_id: String,
     /// Espace de noms logique du secret.
@@ -303,15 +315,17 @@ pub struct BeginSecretImportRequest {
 pub struct CompleteSecretImportRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Session d'import ciblée.
     pub import_session_id: String,
     /// Révision attendue pour concurrence optimiste.
     pub expected_revision: Revision,
-    /// Référence opaque déjà persistée dans `secret_references`.
+    /// Référence opaque déjà persistée et `active` dans `secret_references`.
     pub secret_ref_id: String,
 }
 
@@ -321,15 +335,17 @@ pub struct CompleteSecretImportRequest {
 pub struct RecordAuthorizationEvaluationRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Identifiant unique de l'évaluation.
     pub authorization_evaluation_id: String,
     /// Action broker évaluée.
     pub action_id: ActionId,
-    /// Évaluation prédécesseur éventuelle (non auto-référentielle, même action).
+    /// Évaluation prédécesseur éventuelle (non auto-référentielle, même action, racine unique).
     pub predecessor_id: Option<String>,
     /// Empreinte canonique de l'intention évaluée.
     pub intent_digest: Sha256Digest,
@@ -347,10 +363,12 @@ pub struct RecordAuthorizationEvaluationRequest {
 pub struct RecordRecoveryReportRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Identifiant du rapport de reprise.
     pub recovery_id: String,
     /// `None` pour création, `Some(rev)` pour mise à jour optimiste.
@@ -385,10 +403,12 @@ pub struct RecordRecoveryReportRequest {
 pub struct ResumeRecoveredInvocationRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Invocation récupérable (`waiting_durable` ou `reconciling`).
     pub invocation_id: InvocationId,
     /// Révision attendue de `invocations`.
@@ -403,10 +423,12 @@ pub struct ResumeRecoveredInvocationRequest {
 pub struct RequestContextCompactionRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Session ouverte ciblée.
     pub session_id: SessionId,
     /// Révision attendue de `sessions`.
@@ -427,10 +449,12 @@ pub struct RequestContextCompactionRequest {
 pub struct StopProcessRequest {
     /// Identifiant d'idempotence de commande.
     pub command_id: CommandId,
-    /// Identifiant de requête corrélée.
+    /// Identifiant de requête corrélée (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Acteur authentifié.
     pub actor_id: ActorId,
+    /// Lignée d'autorité attendue (`REQ-REC-005`/`007`).
+    pub authority_generation: AuthorityGeneration,
     /// Identifiant logique du processus supervisé.
     pub process_id: ProcessId,
     /// Identité d'incarnation complète (jamais le PID seul).
@@ -825,7 +849,7 @@ pub struct OverviewExecutionPoolSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverviewRecoverySummary {
-    /// Nombre de scopes actuellement gelés.
+    /// Nombre de scopes actuellement gelés dans la portée demandée.
     pub frozen_scopes_count: u64,
     /// Vrai si un gel global de restauration est actif.
     pub global_freeze_active: bool,
@@ -972,7 +996,8 @@ impl UnleashStore {
     /// sans jamais persister d'octets secrets.
     ///
     /// # Errors
-    /// Refuse les champs vides, `ttl_ms == 0`, un conflit d'idempotence ou `read_only_recovery`.
+    /// Refuse une lignée obsolète, les champs vides, `ttl_ms == 0`, une portée gelée,
+    /// un conflit d'idempotence ou `read_only_recovery`.
     pub fn begin_secret_import(
         &self,
         req: BeginSecretImportRequest,
@@ -992,14 +1017,19 @@ impl UnleashStore {
             });
         }
         let ttl_i64 = u64_to_i64(req.ttl_ms, "ttl_ms")?;
-        let digest = canonical_sha256(&req)?;
+        let digest =
+            compute_idempotent_command_digest("BeginSecretImport", req.authority_generation, &req)?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let session = read_secret_import_session_conn(tx, &req.import_session_id)?;
                 return Ok(SecretImportSessionCommit {
                     session,
@@ -1007,6 +1037,13 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
+            ensure_command_write_mode(&daemon)?;
+            let scope_project = if req.scope_kind == "project" {
+                req.scope_id.parse::<ProjectId>().ok()
+            } else {
+                None
+            };
+            ensure_scope_not_frozen_tx(tx, scope_project, Some(&req.scope_id), None)?;
             let expires_at_ms = now.as_i64().saturating_add(ttl_i64);
             let receipt = record_event_and_receipt(
                 tx,
@@ -1022,7 +1059,7 @@ impl UnleashStore {
                     aggregate_kind: AggregateKind::SecretImportSession,
                     aggregate_id: &req.import_session_id,
                     new_revision: Revision::new(1),
-                    project_id: None,
+                    project_id: scope_project,
                     event_type: "SecretImportSessionStarted",
                     payload: json!({
                         "import_session_id": req.import_session_id,
@@ -1068,25 +1105,34 @@ impl UnleashStore {
     }
 
     /// Clôture une session d'import de secret (`CompleteSecretImport`) en la liant à un
-    /// `secret_ref_id` opaque existant dans `secret_references`.
+    /// `secret_ref_id` opaque `active` et strictement concordant dans `secret_references`.
     ///
     /// # Errors
-    /// Refuse une session absente, expirée, déjà close, une révision obsolète ou un
-    /// `secret_ref_id` absent/incohérent.
+    /// Refuse une lignée obsolète, une session absente, expirée (`now >= expires_at_ms`),
+    /// déjà close, une portée gelée, une révision obsolète ou un `secret_ref_id` absent,
+    /// non `active` ou divergent sur l'un quelconque des 7 champs de portée/cible.
     pub fn complete_secret_import(
         &self,
         req: CompleteSecretImportRequest,
     ) -> Result<SecretImportSessionCommit, StoreError> {
         require_non_empty(&req.import_session_id, "import_session_id")?;
         require_non_empty(&req.secret_ref_id, "secret_ref_id")?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "CompleteSecretImport",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let session = read_secret_import_session_conn(tx, &req.import_session_id)?;
                 return Ok(SecretImportSessionCommit {
                     session,
@@ -1094,7 +1140,14 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
+            ensure_command_write_mode(&daemon)?;
             let current = read_secret_import_session_conn(tx, &req.import_session_id)?;
+            let scope_project = if current.scope_kind == "project" {
+                current.scope_id.parse::<ProjectId>().ok()
+            } else {
+                None
+            };
+            ensure_scope_not_frozen_tx(tx, scope_project, Some(&current.scope_id), None)?;
             verify_secret_ref_matches_session_tx(
                 tx,
                 now,
@@ -1118,7 +1171,7 @@ impl UnleashStore {
                     aggregate_kind: AggregateKind::SecretImportSession,
                     aggregate_id: &req.import_session_id,
                     new_revision: new_rev,
-                    project_id: None,
+                    project_id: scope_project,
                     event_type: "SecretImportSessionCompleted",
                     payload: json!({
                         "import_session_id": req.import_session_id,
@@ -1150,8 +1203,9 @@ impl UnleashStore {
     /// Enregistre une évaluation d'autorisation dans la chaîne linéaire `authorization_evaluations`.
     ///
     /// # Errors
-    /// Refuse une chaîne auto-référentielle (`predecessor_id == authorization_evaluation_id`),
-    /// un prédécesseur absent ou lié à une autre action, un successeur déjà présent ou une action absente.
+    /// Refuse une lignée obsolète, une chaîne auto-référentielle, une seconde racine
+    /// (`predecessor_id: None` alors qu'une évaluation existe déjà pour `action_id`), un
+    /// prédécesseur absent ou lié à une autre action, un successeur déjà présent ou une action absente.
     pub fn record_authorization_evaluation(
         &self,
         req: RecordAuthorizationEvaluationRequest,
@@ -1167,14 +1221,22 @@ impl UnleashStore {
                     .to_owned(),
             });
         }
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "RecordAuthorizationEvaluation",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let evaluation =
                     read_authorization_evaluation_conn(tx, &req.authorization_evaluation_id)?;
                 return Ok(AuthorizationEvaluationCommit {
@@ -1183,8 +1245,9 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
+            ensure_command_write_mode(&daemon)?;
             let action_str = req.action_id.to_string();
-            let next_rev =
+            let (next_rev, project_id) =
                 resolve_auth_eval_revision_tx(tx, &action_str, req.predecessor_id.as_deref())?;
             let receipt = record_event_and_receipt(
                 tx,
@@ -1200,7 +1263,7 @@ impl UnleashStore {
                     aggregate_kind: AggregateKind::Action,
                     aggregate_id: &action_str,
                     new_revision: next_rev,
-                    project_id: None,
+                    project_id,
                     event_type: "AuthorizationEvaluationRecorded",
                     payload: json!({
                         "authorization_evaluation_id": req.authorization_evaluation_id,
@@ -1245,8 +1308,8 @@ impl UnleashStore {
     /// Enregistre ou met à jour durablement un rapport de reprise dans `recovery_reports`.
     ///
     /// # Errors
-    /// Refuse `completed_at_ms < started_at_ms`, un objet `content_hash` non `live`, une
-    /// révision obsolète ou un daemon arrêté (`stopped`).
+    /// Refuse une lignée obsolète, `completed_at_ms < started_at_ms`, un objet `content_hash`
+    /// non `live`, une révision obsolète ou un daemon arrêté (`stopped`).
     pub fn record_recovery_report(
         &self,
         req: RecordRecoveryReportRequest,
@@ -1260,24 +1323,33 @@ impl UnleashStore {
                 message: "completed_at_ms ne peut précéder started_at_ms".to_owned(),
             });
         }
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "RecordRecoveryReport",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            if daemon.mode == DaemonMode::Stopped {
-                return Err(StoreError::RecoveryInProgress(
-                    "daemon arrêté : écriture recovery_reports impossible".to_owned(),
-                ));
-            }
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let report = read_recovery_report_conn(tx, &req.recovery_id)?;
                 return Ok(RecoveryReportCommit {
                     report,
                     receipt,
                     replayed: true,
                 });
+            }
+            if daemon.mode == DaemonMode::Stopped {
+                return Err(StoreError::RecoveryInProgress(
+                    "daemon arrêté : écriture recovery_reports impossible".to_owned(),
+                ));
             }
             if let Some(hash) = req.content_hash {
                 require_live_object_tx(tx, hash)?;
@@ -1324,26 +1396,34 @@ impl UnleashStore {
     }
 
     /// Remet en file (`queued`) une invocation récupérable (`waiting_durable` ou `reconciling`)
-    /// après vérification que sa portée n'est pas gelée et que l'ancien exécuteur est neutralisé
-    /// (`ResumeRecoveredInvocation`).
+    /// après vérification qu'aucune portée (projet, run, projet du run ou gel global) n'est gelée
+    /// et que l'ancien exécuteur est neutralisé (`ResumeRecoveredInvocation`).
     ///
     /// # Errors
-    /// Refuse toute invocation terminale (`completed`/`failed`/`cancelled`), une portée gelée,
-    /// une tentative encore active, une action `outcome_unknown` ou une révision obsolète.
+    /// Refuse une lignée obsolète, toute invocation terminale (`completed`/`failed`/`cancelled`),
+    /// une portée gelée, une tentative encore active, une action `outcome_unknown` ou une révision obsolète.
     pub fn resume_recovered_invocation(
         &self,
         req: ResumeRecoveredInvocationRequest,
     ) -> Result<RecoveredInvocationCommit, StoreError> {
         require_non_empty(&req.reason, "reason")?;
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "ResumeRecoveredInvocation",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
             let inv_str = req.invocation_id.to_string();
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let (state, rev_i64): (String, i64) = tx.query_row(
                     "SELECT state, revision FROM invocations WHERE invocation_id = ?1",
                     [&inv_str],
@@ -1357,6 +1437,7 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
+            ensure_command_write_mode(&daemon)?;
             let (state, current_rev, project_id) = verify_invocation_resumable_tx(
                 tx,
                 req.invocation_id,
@@ -1411,8 +1492,8 @@ impl UnleashStore {
     /// créant un nouveau manifeste enfant dans `context_manifests` et avançant `sessions.head_manifest_id`.
     ///
     /// # Errors
-    /// Refuse une session close/retirée, une révision obsolète, `schema_version == 0` ou un
-    /// objet CAS non `live`.
+    /// Refuse une lignée obsolète, une session close/retirée, une portée gelée, une révision
+    /// obsolète, `schema_version == 0` ou un objet CAS non `live`.
     pub fn request_context_compaction(
         &self,
         req: RequestContextCompactionRequest,
@@ -1424,111 +1505,45 @@ impl UnleashStore {
                 message: "schema_version doit être >= 1".to_owned(),
             });
         }
-        let digest = canonical_sha256(&req)?;
+        let digest = compute_idempotent_command_digest(
+            "RequestContextCompaction",
+            req.authority_generation,
+            &req,
+        )?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
-            let sess_str = req.session_id.to_string();
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
-                let manifest = read_context_manifest_conn(tx, req.new_manifest_id)?;
-                let rev_i64: i64 = tx.query_row(
-                    "SELECT revision FROM sessions WHERE session_id = ?1",
-                    [&sess_str],
-                    |r| r.get(0),
-                )?;
-                return Ok(ContextCompactionCommit {
-                    manifest,
-                    session_revision: Revision::new(u64::try_from(rev_i64).unwrap_or(0)),
-                    receipt,
-                    replayed: true,
-                });
-            }
-            let (parent_manifest_id, current_rev) = verify_open_session_for_compaction_tx(
-                tx,
-                req.session_id,
-                req.expected_session_revision,
-                req.command_id,
-                req.content_hash,
-            )?;
-            let new_rev = current_rev.next();
-            let new_manifest_str = req.new_manifest_id.to_string();
-            let receipt = record_event_and_receipt(
-                tx,
-                &cfg,
-                &daemon,
-                now,
-                ReceiptCommandMeta {
-                    actor_id: &req.actor_id,
-                    command_id: req.command_id,
-                    request_id: req.request_id,
-                    command_type: "RequestContextCompaction",
-                    command_digest: digest,
-                    aggregate_kind: AggregateKind::Session,
-                    aggregate_id: &sess_str,
-                    new_revision: new_rev,
-                    project_id: None,
-                    event_type: "ContextCompactionCommitted",
-                    payload: json!({
-                        "session_id": sess_str,
-                        "parent_manifest_id": parent_manifest_id,
-                        "new_manifest_id": new_manifest_str,
-                        "content_hash": req.content_hash.as_prefixed_str(),
-                        "reason": req.reason,
-                    }),
-                    result_ref: Some(format!("context-manifest:{new_manifest_str}")),
-                },
-            )?;
-            tx.execute(
-                "INSERT INTO context_manifests
-                 (manifest_id, session_id, parent_manifest_id, base_session_revision,
-                  content_hash, schema_version, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    new_manifest_str,
-                    sess_str,
-                    parent_manifest_id,
-                    rev_to_i64(current_rev)?,
-                    req.content_hash.as_prefixed_str(),
-                    i64::from(req.schema_version),
-                    now.as_i64(),
-                ],
-            )?;
-            tx.execute(
-                "UPDATE sessions SET head_manifest_id = ?1, revision = ?2 WHERE session_id = ?3",
-                params![new_manifest_str, rev_to_i64(new_rev)?, sess_str],
-            )?;
-            let manifest = read_context_manifest_conn(tx, req.new_manifest_id)?;
-            Ok(ContextCompactionCommit {
-                manifest,
-                session_revision: new_rev,
-                receipt,
-                replayed: false,
-            })
+            request_context_compaction_tx(tx, &cfg, now, &req, digest)
         })
     }
 
     /// Enregistre une demande d'arrêt de processus (`StopProcess`) avec contrôle d'incarnation
-    /// (`process_run_uuid` + lignée) et concurrence optimiste (`expected_revision` sur l'action).
+    /// (`process_run_uuid` + lignée + état d'identité) et concurrence optimiste sur l'action.
     ///
-    /// Ne fabrique jamais un état `exited` avant observation réelle de l'OS.
+    /// Ne fabrique jamais un état `exited` avant observation réelle de l'OS et refuse tout arrêt
+    /// si l'identité du processus n'est pas prouvée (`identity_mismatch`/`suspect`/`unknown`) ou
+    /// si l'action propriétaire est déjà terminale ou `outcome_unknown`.
     ///
     /// # Errors
-    /// Refuse une divergence d'incarnation/lignée (`StaleFence`), une révision obsolète
-    /// (`RevisionConflict`), un processus déjà terminal (`exited`/`lost`) ou absent.
+    /// Refuse une lignée obsolète (`StaleAuthorityGeneration`), une divergence d'incarnation
+    /// (`StaleFence`), une identité non prouvée (`IdentityUnverified`), une révision obsolète
+    /// (`RevisionConflict`), un processus terminal, une action terminale ou `outcome_unknown`,
+    /// une portée gelée ou un processus absent.
     pub fn stop_process(&self, req: StopProcessRequest) -> Result<StopProcessCommit, StoreError> {
         require_non_empty(&req.reason, "reason")?;
-        let digest = canonical_sha256(&req)?;
+        let digest =
+            compute_idempotent_command_digest("StopProcess", req.authority_generation, &req)?;
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
-            ensure_command_write_mode(&daemon)?;
             let proc_str = req.process_id.to_string();
-            if let Some(receipt) =
-                lookup_idempotent_receipt(tx, &req.actor_id, req.command_id, digest)?
-            {
+            if let Some(receipt) = check_lineage_and_idempotency_tx(
+                tx,
+                &daemon,
+                &req.actor_id,
+                req.command_id,
+                req.authority_generation,
+                digest,
+            )? {
                 let process = read_process_conn(tx, req.process_id)?;
                 let action_state: String = tx.query_row(
                     "SELECT state FROM actions WHERE action_id = ?1",
@@ -1544,7 +1559,9 @@ impl UnleashStore {
                     replayed: true,
                 });
             }
-            let (current, next_action_state) = verify_process_stoppable_tx(tx, &daemon, &req)?;
+            ensure_command_write_mode(&daemon)?;
+            let (current, next_action_state, project_id) =
+                verify_process_stoppable_tx(tx, &daemon, &req)?;
             let action_str = current.action_id.to_string();
             let new_action_rev = current.action_revision.next();
             let receipt = record_event_and_receipt(
@@ -1561,7 +1578,7 @@ impl UnleashStore {
                     aggregate_kind: AggregateKind::Process,
                     aggregate_id: &proc_str,
                     new_revision: new_action_rev,
-                    project_id: None,
+                    project_id,
                     event_type: "ProcessStopRequested",
                     payload: json!({
                         "process_id": proc_str,
@@ -1726,21 +1743,6 @@ impl UnleashStore {
     }
 }
 
-struct ReceiptCommandMeta<'a> {
-    actor_id: &'a ActorId,
-    command_id: CommandId,
-    request_id: RequestId,
-    command_type: &'a str,
-    command_digest: Sha256Digest,
-    aggregate_kind: AggregateKind,
-    aggregate_id: &'a str,
-    new_revision: Revision,
-    project_id: Option<ProjectId>,
-    event_type: &'a str,
-    payload: Value,
-    result_ref: Option<String>,
-}
-
 fn verify_secret_ref_matches_session_tx(
     tx: &Transaction<'_>,
     now: TimestampMs,
@@ -1769,30 +1771,74 @@ fn verify_secret_ref_matches_session_tx(
             ),
         ));
     }
-    if now.as_i64() > current.expires_at_ms.as_i64() {
+    if now.as_i64() >= current.expires_at_ms.as_i64() {
         return Err(contract_err(
             ReasonCode::ReceiptValidationExpired,
             format!("session d'import '{}' expirée", current.import_session_id),
         ));
     }
-    let ref_meta: Option<(String, String, String)> = tx
+    let ref_meta: Option<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )> = tx
         .query_row(
-            "SELECT namespace, target_kind, target_id FROM secret_references
+            "SELECT namespace, purpose, secret_kind, target_kind, target_id,
+                    scope_kind, scope_id, status
+             FROM secret_references
              WHERE secret_ref_id = ?1",
             [secret_ref_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((ref_ns, ref_tk, ref_tid)) = ref_meta else {
+    let Some((
+        ref_ns,
+        ref_purpose,
+        ref_secret_kind,
+        ref_target_kind,
+        ref_target_id,
+        ref_scope_kind,
+        ref_scope_id,
+        ref_status,
+    )) = ref_meta
+    else {
         return Err(StoreError::NotFound(format!(
             "secret_ref_id introuvable : '{secret_ref_id}'"
         )));
     };
-    if ref_ns != current.namespace || ref_tk != current.target_kind || ref_tid != current.target_id
+    if ref_status != "active" {
+        return Err(contract_err(
+            ReasonCode::ContractRejected,
+            format!("secret_ref_id '{secret_ref_id}' n'est pas actif (status='{ref_status}')"),
+        ));
+    }
+    if ref_ns != current.namespace
+        || ref_purpose != current.purpose
+        || ref_secret_kind != current.secret_kind
+        || ref_target_kind != current.target_kind
+        || ref_target_id != current.target_id
+        || ref_scope_kind != current.scope_kind
+        || ref_scope_id != current.scope_id
     {
         return Err(contract_err(
             ReasonCode::ContractRejected,
-            "secret_ref_id ne correspond pas à la cible de la session d'import",
+            "secret_ref_id ne concorde pas avec les métadonnées de la session d'import",
         ));
     }
     Ok(())
@@ -1802,19 +1848,37 @@ fn resolve_auth_eval_revision_tx(
     tx: &Transaction<'_>,
     action_str: &str,
     predecessor_id: Option<&str>,
-) -> Result<Revision, StoreError> {
-    let action_exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM actions WHERE action_id = ?1)",
-        [action_str],
-        |r| r.get(0),
-    )?;
-    if !action_exists {
+) -> Result<(Revision, Option<ProjectId>), StoreError> {
+    let action_meta: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT project_id, run_id FROM actions WHERE action_id = ?1",
+            [action_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((proj_str, run_str)) = action_meta else {
         return Err(StoreError::NotFound(format!(
             "action introuvable : {action_str}"
         )));
-    }
+    };
+    let project_id: Option<ProjectId> = proj_str.map(|s| s.parse()).transpose()?;
+    let run_id: Option<RunId> = run_str.map(|s| s.parse()).transpose()?;
+    ensure_scope_not_frozen_tx(tx, project_id, None, run_id)?;
     let Some(pred_id) = predecessor_id else {
-        return Ok(Revision::new(1));
+        let already_has_eval: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM authorization_evaluations WHERE action_id = ?1)",
+            [action_str],
+            |r| r.get(0),
+        )?;
+        if already_has_eval {
+            return Err(contract_err(
+                ReasonCode::ContractRejected,
+                format!(
+                    "une chaîne d'évaluation existe déjà pour l'action {action_str} : predecessor_id obligatoire"
+                ),
+            ));
+        }
+        return Ok((Revision::new(1), project_id));
     };
     let pred: Option<(String, i64)> = tx
         .query_row(
@@ -1846,8 +1910,9 @@ fn resolve_auth_eval_revision_tx(
             format!("predecessor_id '{pred_id}' possède déjà un successeur"),
         ));
     }
-    Ok(Revision::new(
-        u64::try_from(pred_rev).unwrap_or(0).saturating_add(1),
+    Ok((
+        Revision::new(u64::try_from(pred_rev).unwrap_or(0).saturating_add(1)),
+        project_id,
     ))
 }
 
@@ -1963,17 +2028,17 @@ fn verify_invocation_resumable_tx(
     command_id: CommandId,
 ) -> Result<(String, Revision, Option<ProjectId>), StoreError> {
     let inv_str = invocation_id.to_string();
-    let row: Option<(String, i64, Option<String>)> = tx
+    let row: Option<(String, i64, Option<String>, Option<String>)> = tx
         .query_row(
-            "SELECT i.state, i.revision, a.project_id
+            "SELECT i.state, i.revision, a.project_id, i.run_id
              FROM invocations i
              JOIN agents a ON a.agent_id = i.agent_id
              WHERE i.invocation_id = ?1",
             [&inv_str],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((state, rev_i64, proj_str)) = row else {
+    let Some((state, rev_i64, proj_str, run_str)) = row else {
         return Err(StoreError::NotFound(format!(
             "invocation introuvable : {invocation_id}"
         )));
@@ -1987,7 +2052,8 @@ fn verify_invocation_resumable_tx(
         });
     }
     let project_id: Option<ProjectId> = proj_str.map(|s| s.parse()).transpose()?;
-    ensure_scope_not_frozen_tx(tx, project_id, None, None)?;
+    let run_id: Option<RunId> = run_str.map(|s| s.parse()).transpose()?;
+    ensure_scope_not_frozen_tx(tx, project_id, None, run_id)?;
     match state.as_str() {
         "waiting_durable" | "reconciling" => {}
         "completed" | "failed" | "cancelled" => {
@@ -2038,26 +2104,125 @@ fn verify_invocation_resumable_tx(
     Ok((state, current_rev, project_id))
 }
 
+fn request_context_compaction_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    req: &RequestContextCompactionRequest,
+    digest: Sha256Digest,
+) -> Result<ContextCompactionCommit, StoreError> {
+    let daemon = read_daemon_state_tx(tx)?;
+    let sess_str = req.session_id.to_string();
+    if let Some(receipt) = check_lineage_and_idempotency_tx(
+        tx,
+        &daemon,
+        &req.actor_id,
+        req.command_id,
+        req.authority_generation,
+        digest,
+    )? {
+        let manifest = read_context_manifest_conn(tx, req.new_manifest_id)?;
+        let rev_i64: i64 = tx.query_row(
+            "SELECT revision FROM sessions WHERE session_id = ?1",
+            [&sess_str],
+            |r| r.get(0),
+        )?;
+        return Ok(ContextCompactionCommit {
+            manifest,
+            session_revision: Revision::new(u64::try_from(rev_i64).unwrap_or(0)),
+            receipt,
+            replayed: true,
+        });
+    }
+    ensure_command_write_mode(&daemon)?;
+    let (parent_manifest_id, current_rev, project_id) = verify_open_session_for_compaction_tx(
+        tx,
+        req.session_id,
+        req.expected_session_revision,
+        req.command_id,
+        req.content_hash,
+    )?;
+    let new_rev = current_rev.next();
+    let new_manifest_str = req.new_manifest_id.to_string();
+    let receipt = record_event_and_receipt(
+        tx,
+        cfg,
+        &daemon,
+        now,
+        ReceiptCommandMeta {
+            actor_id: &req.actor_id,
+            command_id: req.command_id,
+            request_id: req.request_id,
+            command_type: "RequestContextCompaction",
+            command_digest: digest,
+            aggregate_kind: AggregateKind::Session,
+            aggregate_id: &sess_str,
+            new_revision: new_rev,
+            project_id,
+            event_type: "ContextCompactionCommitted",
+            payload: json!({
+                "session_id": sess_str,
+                "parent_manifest_id": parent_manifest_id,
+                "new_manifest_id": new_manifest_str,
+                "content_hash": req.content_hash.as_prefixed_str(),
+                "reason": req.reason,
+            }),
+            result_ref: Some(format!("context-manifest:{new_manifest_str}")),
+        },
+    )?;
+    tx.execute(
+        "INSERT INTO context_manifests
+         (manifest_id, session_id, parent_manifest_id, base_session_revision,
+          content_hash, schema_version, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            new_manifest_str,
+            sess_str,
+            parent_manifest_id,
+            rev_to_i64(current_rev)?,
+            req.content_hash.as_prefixed_str(),
+            i64::from(req.schema_version),
+            now.as_i64(),
+        ],
+    )?;
+    tx.execute(
+        "UPDATE sessions SET head_manifest_id = ?1, revision = ?2 WHERE session_id = ?3",
+        params![new_manifest_str, rev_to_i64(new_rev)?, sess_str],
+    )?;
+    let manifest = read_context_manifest_conn(tx, req.new_manifest_id)?;
+    Ok(ContextCompactionCommit {
+        manifest,
+        session_revision: new_rev,
+        receipt,
+        replayed: false,
+    })
+}
+
 fn verify_open_session_for_compaction_tx(
     tx: &Transaction<'_>,
     session_id: SessionId,
     expected_revision: Revision,
     command_id: CommandId,
     content_hash: Sha256Digest,
-) -> Result<(Option<String>, Revision), StoreError> {
+) -> Result<(Option<String>, Revision, Option<ProjectId>), StoreError> {
     let sess_str = session_id.to_string();
-    let row: Option<(Option<String>, i64, String)> = tx
+    let row: Option<(Option<String>, i64, String, Option<String>)> = tx
         .query_row(
-            "SELECT head_manifest_id, revision, state FROM sessions WHERE session_id = ?1",
+            "SELECT s.head_manifest_id, s.revision, s.state, a.project_id
+             FROM sessions s
+             JOIN agents a ON a.agent_id = s.agent_id
+             WHERE s.session_id = ?1",
             [&sess_str],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((parent_manifest_id, rev_i64, state)) = row else {
+    let Some((parent_manifest_id, rev_i64, state, proj_str)) = row else {
         return Err(StoreError::NotFound(format!(
             "session introuvable : {session_id}"
         )));
     };
+    let project_id: Option<ProjectId> = proj_str.map(|s| s.parse()).transpose()?;
+    ensure_scope_not_frozen_tx(tx, project_id, None, None)?;
     let current_rev = Revision::new(u64::try_from(rev_i64).unwrap_or(0));
     if current_rev != expected_revision {
         return Err(StoreError::RevisionConflict {
@@ -2073,14 +2238,14 @@ fn verify_open_session_for_compaction_tx(
         ));
     }
     require_live_object_tx(tx, content_hash)?;
-    Ok((parent_manifest_id, current_rev))
+    Ok((parent_manifest_id, current_rev, project_id))
 }
 
 fn verify_process_stoppable_tx(
     tx: &Transaction<'_>,
     daemon: &crate::commands::DaemonStateRow,
     req: &StopProcessRequest,
-) -> Result<(ProcessRecord, String), StoreError> {
+) -> Result<(ProcessRecord, String, Option<ProjectId>), StoreError> {
     let current = read_process_conn(tx, req.process_id)?;
     if current.process_run_uuid != req.process_run_uuid {
         return Err(StoreError::StaleFence {
@@ -2097,6 +2262,15 @@ fn verify_process_stoppable_tx(
             command_id: Some(req.command_id),
         });
     }
+    if matches!(
+        current.state.as_str(),
+        "identity_mismatch" | "suspect" | "unknown"
+    ) {
+        return Err(StoreError::IdentityUnverified(format!(
+            "identité du processus {} non prouvée ('{}') : arrêt refusé",
+            req.process_id, current.state
+        )));
+    }
     if matches!(current.state.as_str(), "exited" | "lost") {
         return Err(contract_err(
             ReasonCode::TerminalImmutable,
@@ -2106,6 +2280,15 @@ fn verify_process_stoppable_tx(
             ),
         ));
     }
+    let (current_action_state, proj_str, run_str): (String, Option<String>, Option<String>) = tx
+        .query_row(
+            "SELECT state, project_id, run_id FROM actions WHERE action_id = ?1",
+            [current.action_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    let project_id: Option<ProjectId> = proj_str.map(|s| s.parse()).transpose()?;
+    let run_id: Option<RunId> = run_str.map(|s| s.parse()).transpose()?;
+    ensure_scope_not_frozen_tx(tx, project_id, None, run_id)?;
     if current.action_revision != req.expected_revision {
         return Err(StoreError::RevisionConflict {
             current_revision: current.action_revision,
@@ -2113,16 +2296,31 @@ fn verify_process_stoppable_tx(
             command_id: Some(req.command_id),
         });
     }
-    let current_action_state: String = tx.query_row(
-        "SELECT state FROM actions WHERE action_id = ?1",
-        [current.action_id.to_string()],
-        |r| r.get(0),
-    )?;
+    if current_action_state == "outcome_unknown" {
+        return Err(StoreError::ActionOutcomeUnknown {
+            action_id: current.action_id,
+            detail:
+                "action propriétaire en issue inconnue : réconciliation requise avant StopProcess"
+                    .to_owned(),
+        });
+    }
+    if matches!(
+        current_action_state.as_str(),
+        "observed_success" | "observed_failure" | "denied" | "cancelled"
+    ) {
+        return Err(contract_err(
+            ReasonCode::TerminalImmutable,
+            format!(
+                "action propriétaire {} déjà terminale ('{current_action_state}')",
+                current.action_id
+            ),
+        ));
+    }
     let next_action_state = match current_action_state.as_str() {
         "dispatching" | "in_flight" => "cancel_requested".to_owned(),
         other => other.to_owned(),
     };
-    Ok((current, next_action_state))
+    Ok((current, next_action_state, project_id))
 }
 
 fn read_secret_import_session_conn(
@@ -2610,7 +2808,7 @@ fn read_operation_conn(
 ) -> Result<OperationStatusRecord, StoreError> {
     let daemon = read_daemon_state_conn(conn)?;
     let row = match &query.lookup {
-        OperationLookupKey::ReceiptId(receipt_id) => conn
+        OperationLookupKey::ReceiptId { receipt_id } => conn
             .query_row(
                 "SELECT receipt_id, command_id, request_id, actor_id, authority_generation,
                         command_type, aggregate_id, state, response_state, response_json,
@@ -2635,7 +2833,7 @@ fn read_operation_conn(
                 parse_operation_row,
             )
             .optional()?,
-        OperationLookupKey::RequestId(request_id) => conn
+        OperationLookupKey::RequestId { request_id } => conn
             .query_row(
                 "SELECT receipt_id, command_id, request_id, actor_id, authority_generation,
                         command_type, aggregate_id, state, response_state, response_json,
@@ -2812,8 +3010,19 @@ fn read_recovery_overview(
     let (frozen_scopes_count, global_freeze_cnt): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN global_freeze = 1 THEN 1 ELSE 0 END), 0)
          FROM recovery_scope_freezes
-         WHERE state = 'frozen'",
-        [],
+         WHERE state = 'frozen'
+           AND (
+               ?1 IS NULL
+               OR global_freeze = 1
+               OR scope_id = ?1
+               OR scope_id IN (
+                   SELECT r.run_id
+                   FROM workflow_runs r
+                   JOIN missions m ON m.mission_id = r.mission_id
+                   WHERE m.project_id = ?1
+               )
+           )",
+        [proj_str],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let unresolved_actions_count: i64 = conn.query_row(
@@ -3031,183 +3240,4 @@ fn parse_process_row(row: &Row<'_>) -> Result<Result<ProcessRecord, StoreError>,
         })
     })();
     Ok(parsed)
-}
-
-fn lookup_idempotent_receipt(
-    tx: &Transaction<'_>,
-    actor_id: &ActorId,
-    command_id: CommandId,
-    digest: Sha256Digest,
-) -> Result<Option<CommandReceipt>, StoreError> {
-    let row: Option<(String, String, String, Option<String>)> = tx
-        .query_row(
-            "SELECT receipt_id, command_digest, response_state, response_json
-             FROM command_receipts
-             WHERE actor_id = ?1 AND command_id = ?2",
-            params![actor_id.as_str(), command_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((receipt_id_str, stored_digest, response_state, response_json)) = row else {
-        return Ok(None);
-    };
-    if stored_digest != digest.as_prefixed_str() {
-        return Err(StoreError::IdempotencyConflict { command_id });
-    }
-    if response_state == "tombstone" {
-        return Err(StoreError::IdempotencyWindowExpired {
-            command_id,
-            receipt_id: receipt_id_str.parse()?,
-        });
-    }
-    let json_str = response_json
-        .ok_or_else(|| StoreError::InvariantViolation("reçu full sans response_json".to_owned()))?;
-    Ok(Some(serde_json::from_str(&json_str)?))
-}
-
-fn record_event_and_receipt(
-    tx: &Transaction<'_>,
-    cfg: &StoreConfig,
-    daemon: &crate::commands::DaemonStateRow,
-    now: TimestampMs,
-    meta: ReceiptCommandMeta<'_>,
-) -> Result<CommandReceipt, StoreError> {
-    let receipt_id = ReceiptId::from_uuid(cfg.id_generator.new_uuid());
-    let event_id = cfg.id_generator.new_uuid();
-    let agg_type = meta.aggregate_kind.as_str();
-    let event_rev: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(aggregate_revision), 0) + 1 FROM events
-         WHERE aggregate_type = ?1 AND aggregate_id = ?2",
-        params![agg_type, meta.aggregate_id],
-        |r| r.get(0),
-    )?;
-    let payload_json = serde_json::to_string(&meta.payload)?;
-    let payload_hash = canonical_sha256(&meta.payload)?;
-    let receipt_id_str = receipt_id.to_string();
-    let cmd_str = meta.command_id.to_string();
-    tx.execute(
-        "INSERT INTO events
-         (event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
-          event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms,
-          recorded_at_ms, payload_json, payload_state, payload_hash, sensitivity,
-          command_actor_id, command_id, causation_kind, causation_id, causation_receipt_id,
-          correlation_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 1, ?7, ?8, ?8, ?9, ?9, ?10, 'full', ?11, 'project',
-                 ?8, ?12, 'command', ?13, ?13, ?4)",
-        params![
-            event_id.to_string(),
-            daemon.stream_id.to_string(),
-            agg_type,
-            meta.aggregate_id,
-            event_rev,
-            meta.event_type,
-            meta.project_id.map(|id| id.to_string()),
-            meta.actor_id.as_str(),
-            now.as_i64(),
-            payload_json,
-            payload_hash.as_prefixed_str(),
-            cmd_str,
-            receipt_id_str,
-        ],
-    )?;
-    let seq = tx.last_insert_rowid();
-    let accepted_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now.as_i64())
-        .unwrap_or(chrono::DateTime::UNIX_EPOCH);
-    let receipt = CommandReceipt {
-        receipt_id,
-        command_id: meta.command_id,
-        accepted_at,
-        aggregate_id: aggregate_uuid(meta.aggregate_id),
-        new_revision: meta.new_revision,
-        operation_id: None,
-        state: ReceiptState::Completed,
-        event_cursor: EventCursor::new(
-            daemon.stream_id,
-            Sequence::new(u64::try_from(seq).unwrap_or(0)),
-        ),
-        result_ref: meta.result_ref,
-    };
-    let receipt_json = serde_json::to_string(&receipt)?;
-    let retained_until_ms = now
-        .as_i64()
-        .saturating_add(i64::from(cfg.default_receipt_retention_days).saturating_mul(86_400_000));
-    tx.execute(
-        "INSERT INTO command_receipts
-         (actor_id, command_id, authority_generation, receipt_id, request_id, command_type,
-          command_digest, aggregate_id, state, response_state, response_json,
-          response_retained_until_ms, first_event_seq, last_event_seq, committed_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'completed', 'full', ?9, ?10, ?11, ?11, ?12)",
-        params![
-            meta.actor_id.as_str(),
-            cmd_str,
-            daemon.authority_generation.to_string(),
-            receipt_id_str,
-            meta.request_id.to_string(),
-            meta.command_type,
-            meta.command_digest.as_prefixed_str(),
-            meta.aggregate_id,
-            receipt_json,
-            retained_until_ms,
-            seq,
-            now.as_i64(),
-        ],
-    )?;
-    Ok(receipt)
-}
-
-fn require_live_object_tx(tx: &Transaction<'_>, hash: Sha256Digest) -> Result<(), StoreError> {
-    let live: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM object_records WHERE object_hash = ?1 AND state = 'live')",
-        [hash.as_prefixed_str()],
-        |r| r.get(0),
-    )?;
-    if !live {
-        return Err(StoreError::EvidenceUnavailable(format!(
-            "objet CAS {hash} absent ou non live"
-        )));
-    }
-    Ok(())
-}
-
-fn require_non_empty(value: &str, field: &str) -> Result<(), StoreError> {
-    if value.trim().is_empty() {
-        return Err(StoreError::InvalidArgument {
-            reason: None,
-            message: format!("champ '{field}' vide"),
-        });
-    }
-    Ok(())
-}
-
-fn rev_to_i64(rev: Revision) -> Result<i64, StoreError> {
-    i64::try_from(rev.as_u64()).map_err(|_| StoreError::InvalidArgument {
-        reason: None,
-        message: "révision hors plage SQLite".to_owned(),
-    })
-}
-
-fn u64_to_i64(value: u64, field: &str) -> Result<i64, StoreError> {
-    i64::try_from(value).map_err(|_| StoreError::InvalidArgument {
-        reason: None,
-        message: format!("valeur '{field}' hors plage SQLite"),
-    })
-}
-
-fn aggregate_uuid(id: &str) -> Uuid {
-    if let Ok(uuid) = Uuid::parse_str(id) {
-        return uuid;
-    }
-    let digest = Sha256Digest::from_bytes(id.as_bytes());
-    let mut bytes = [0_u8; 16];
-    for (dst, src) in bytes.iter_mut().zip(digest.as_raw_bytes().iter()) {
-        *dst = *src;
-    }
-    Uuid::from_bytes(bytes)
-}
-
-fn contract_err(reason: ReasonCode, message: impl Into<String>) -> StoreError {
-    StoreError::ContractViolation {
-        reason: Some(reason),
-        message: message.into(),
-    }
 }
