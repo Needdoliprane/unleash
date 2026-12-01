@@ -128,10 +128,9 @@ struct DaemonHarness {
 }
 
 impl DaemonHarness {
-    async fn start_with_seed<F>(prefix: &str, seed_fn: F) -> (Self, F::Output)
+    async fn start_with_seed<F>(prefix: &str, seed_fn: F) -> (Self, ())
     where
         F: FnOnce(&Path) + Send + 'static,
-        F::Output: Send + 'static,
     {
         let rdv = local_test_dir(&format!("{prefix}-rdv")).unwrap();
         std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -650,9 +649,9 @@ fn seed_core_admin_fixtures_offline(data_root: &Path) -> CoreFixtureIds {
     let wt_clean_c = wt_clean_dir.clone();
     let wt_dirty_c = wt_dirty_dir.clone();
     let wt_b_c = wt_b_dir.clone();
-    let snap_a1_c = snapshot_alpha1.clone();
-    let snap_a2_c = snapshot_alpha2.clone();
-    let snap_b1_c = snapshot_beta1.clone();
+    let alpha_snap1 = snapshot_alpha1.clone();
+    let alpha_snap2 = snapshot_alpha2.clone();
+    let beta_snap1 = snapshot_beta1.clone();
 
     store
         .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
@@ -808,9 +807,9 @@ fn seed_core_admin_fixtures_offline(data_root: &Path) -> CoreFixtureIds {
             }
 
             for (sid, pid, digest, rev) in [
-                (&snap_a1_c, PROJECT_A, &d1, 1),
-                (&snap_a2_c, PROJECT_A, &d2, 2),
-                (&snap_b1_c, PROJECT_B, &d1, 1),
+                (&alpha_snap1, PROJECT_A, &d1, 1),
+                (&alpha_snap2, PROJECT_A, &d2, 2),
+                (&beta_snap1, PROJECT_B, &d1, 1),
             ] {
                 tx.execute(
                     "INSERT INTO source_snapshots(snapshot_id, project_id, source_kind, source_ref, content_digest, generation, consistency, manifest_object_hash, policy_revision, revision, observed_at_ms, state)
@@ -822,12 +821,12 @@ fn seed_core_admin_fixtures_offline(data_root: &Path) -> CoreFixtureIds {
             tx.execute(
                 "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms)
                  VALUES('ws-clean', ?1, 'git_worktree', ?2, ?3, ?4, 'active', 1, ?5, ?5)",
-                params![PROJECT_A.to_string(), wt_clean.to_string(), wt_clean_c.to_string_lossy().as_ref(), snap_a1_c, now_ms],
+                params![PROJECT_A.to_string(), wt_clean.to_string(), wt_clean_c.to_string_lossy().as_ref(), alpha_snap1, now_ms],
             )?;
             tx.execute(
                 "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms)
                  VALUES('ws-b', ?1, 'git_worktree', ?2, ?3, ?4, 'active', 1, ?5, ?5)",
-                params![PROJECT_B.to_string(), wt_b.to_string(), wt_b_c.to_string_lossy().as_ref(), snap_b1_c, now_ms],
+                params![PROJECT_B.to_string(), wt_b.to_string(), wt_b_c.to_string_lossy().as_ref(), beta_snap1, now_ms],
             )?;
 
             // Actions et processus non-live (identity_mismatch + outcome_unknown) préservés au boot
@@ -960,14 +959,14 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     h.configure_terminal_runtime().await;
     let term_a = TerminalId::from_u128(0x3ba2_0092);
     let term_b = TerminalId::from_u128(0x3ba2_0093);
-    let proc_a_proj = h
+    let alpha_proc_proj = h
         .acquire_live_terminal(PROJECT_A, fx.mission_a, term_a, 2, "shell-a")
         .await;
-    let proc_b_proj = h
+    let beta_proc_proj = h
         .acquire_live_terminal(PROJECT_B, fx.mission_b, term_b, 2, "shell-b")
         .await;
-    let proc_live: ProcessId = proc_a_proj.process_id.parse().unwrap();
-    let proc_b: ProcessId = proc_b_proj.process_id.parse().unwrap();
+    let proc_live: ProcessId = alpha_proc_proj.process_id.parse().unwrap();
+    let proc_b: ProcessId = beta_proc_proj.process_id.parse().unwrap();
 
     // 1. GetClientCapabilities
     let (r, caps): (_, GetClientCapabilitiesResponse) = h
@@ -1087,11 +1086,11 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     assert_eq!(procs_a.items[0].process_id, proc_live.to_string());
 
     // 8. DiscoverTerminals (+ NotFoundOrHidden cross-mission)
-    let (_, terms_a): (_, DiscoverTerminalsResponse) = h
+    let (_, discovered_terms): (_, DiscoverTerminalsResponse) = h
         .query_ok(false, "DiscoverTerminals", None, json!({}))
         .await;
-    assert_eq!(terms_a.items.len(), 1);
-    assert_eq!(terms_a.items[0].terminal_id, term_a.to_string());
+    assert_eq!(discovered_terms.items.len(), 1);
+    assert_eq!(discovered_terms.items[0].terminal_id, term_a.to_string());
     let q_term_b = h.build_query(
         "DiscoverTerminals",
         None,
@@ -1277,7 +1276,7 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         "StopProcess",
         Some(PROJECT_B),
         proc_b.as_uuid(),
-        Revision::new(proc_b_proj.revision),
+        Revision::new(beta_proc_proj.revision),
         json!({"process_id": proc_b, "reason": "cross project"}),
     );
     assert_scope_denied(h.scoped.send_command(&cmd_stop_b).await);
@@ -1390,7 +1389,7 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         "StopProcess",
         Some(PROJECT_B),
         term_b.as_uuid(),
-        Revision::new(proc_b_proj.revision),
+        Revision::new(beta_proc_proj.revision),
         json!({"terminal_id": term_b, "grace_timeout_ms": 0, "reason": "cleanup"}),
     );
     h.admin.send_command(&cmd_stop_b_ok).await.unwrap();
@@ -2860,7 +2859,7 @@ async fn adversarial_lineage_first_cross_evidence_and_resume_guards_ipc() {
     );
     assert!(h.admin.send_command(&cross_rec).await.is_err());
 
-    let cross_res = h.build_cmd(
+    let cross_outcome_cmd = h.build_cmd(
         "ResolveActionOutcome",
         Some(PROJECT_A),
         fx.act_a.as_uuid(),
@@ -2872,7 +2871,7 @@ async fn adversarial_lineage_first_cross_evidence_and_resume_guards_ipc() {
             "reason": "preuve projet B interdite"
         }),
     );
-    assert!(h.admin.send_command(&cross_res).await.is_err());
+    assert!(h.admin.send_command(&cross_outcome_cmd).await.is_err());
 
     let ok_res = h.build_cmd(
         "ResolveActionOutcome",
@@ -2968,10 +2967,10 @@ async fn adversarial_lineage_first_cross_evidence_and_resume_guards_ipc() {
     mut_bver.payload.remove("budget_verified");
     assert_idempotency_conflict(h.admin.send_command(&mut_bver).await);
 
-    let mut mut_rev = cmd_res_b.clone();
-    mut_rev.request_id = RequestId::from_u128(h.alloc_id());
-    mut_rev.expected_revision = Revision::new(9);
-    assert_idempotency_conflict(h.admin.send_command(&mut_rev).await);
+    let mut mut_expected_rev = cmd_res_b.clone();
+    mut_expected_rev.request_id = RequestId::from_u128(h.alloc_id());
+    mut_expected_rev.expected_revision = Revision::new(9);
+    assert_idempotency_conflict(h.admin.send_command(&mut_expected_rev).await);
 
     let mut mut_proj = cmd_res_b.clone();
     mut_proj.request_id = RequestId::from_u128(h.alloc_id());
