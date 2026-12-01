@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Adaptateur Microsoft `OneDrive` via Microsoft Graph v1.0 (`REQ-DOC-001`..`011`).
+
+use serde::Deserialize;
+use unleash_domain::{Sha256Digest, TimestampMs};
+use url::Url;
+
+use crate::policy::validate_remote_id;
+use crate::providers::{
+    BoxFuture, ConnectorConfig, DocumentConnector, ValidatedConnectorBase, WriteDispatch,
+    WriteResultParams, build_payload, build_provenance, build_write_result, ensure_item_in_root,
+    filter_items_in_root, is_item_in_root, is_supported_content_mime, resolve_download_consistency,
+    url_without_query, validate_text_payload_utf8, verify_expected_revision,
+};
+use crate::types::{
+    ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider, DocumentChangesPage,
+    DocumentListPage, DocumentMetadata, DocumentPayload, DocumentTargetRequest, ListChangesRequest,
+    ListDocumentsRequest, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
+};
+
+/// Adaptateur du connecteur documentaire `OneDrive` (Microsoft Graph v1.0).
+#[derive(Debug, Clone)]
+pub struct OneDriveConnector {
+    base: ValidatedConnectorBase,
+}
+
+impl OneDriveConnector {
+    /// Construit un adaptateur `OneDrive` validé selon la politique réseau configurée.
+    ///
+    /// # Errors
+    /// Retourne [`ConnectorError::InvalidConfiguration`] ou [`ConnectorError::ScopeDenied`]
+    /// si les URLs sont invalides selon la politique réseau.
+    pub fn new(config: ConnectorConfig) -> Result<Self, ConnectorError> {
+        let base = ValidatedConnectorBase::new(ConnectorProvider::OneDrive, config)?;
+        Ok(Self { base })
+    }
+
+    fn drive_prefix(container_id: Option<&str>) -> String {
+        match container_id {
+            Some(drive_id) => format!("drives/{drive_id}"),
+            None => "me/drive".to_owned(),
+        }
+    }
+
+    fn normalize_item(
+        &self,
+        grant: &ConnectorGrant,
+        raw: RawGraphItem,
+        fallback_url: &Url,
+    ) -> DocumentMetadata {
+        let mime_type = raw.file.as_ref().and_then(|file| file.mime_type.clone());
+        let (supported_content, unsupported_reason) =
+            is_supported_content_mime(mime_type.as_deref());
+        let (container_id, parent_ids) = match raw.parent_reference {
+            Some(parent) => (
+                parent.drive_id,
+                parent.id.into_iter().collect::<Vec<String>>(),
+            ),
+            None => (None, Vec::new()),
+        };
+        let clean_fallback = url_without_query(fallback_url);
+        let source_uri = Some(
+            self.base
+                .redact_uri(raw.web_url.as_deref(), &clean_fallback),
+        );
+        let mut capabilities = vec![ConnectorCapability::Read];
+        if !grant.is_read_only() {
+            capabilities.push(ConnectorCapability::Write);
+        }
+
+        DocumentMetadata {
+            provider: ConnectorProvider::OneDrive,
+            account_id: grant.account_id().to_owned(),
+            remote_id: raw.id,
+            container_id,
+            parent_ids,
+            title: raw.name.unwrap_or_else(|| "untitled".to_owned()),
+            mime_type,
+            remote_revision_or_etag: raw.e_tag,
+            byte_len: raw.size,
+            modified_at: raw.last_modified_date_time,
+            source_uri,
+            capabilities,
+            supported_content,
+            unsupported_reason,
+        }
+    }
+
+    fn validate_cursor_url(&self, cursor: &str) -> Result<Url, ConnectorError> {
+        let parsed = self.base.security_policy.validate_url(cursor)?;
+        let base_path = self.base.base_url.path().trim_end_matches('/');
+        let path_matches =
+            parsed.path() == base_path || parsed.path().starts_with(&format!("{base_path}/"));
+        if parsed.scheme() != self.base.base_url.scheme()
+            || parsed.host_str() != self.base.base_url.host_str()
+            || parsed.port() != self.base.base_url.port()
+            || !path_matches
+        {
+            return Err(ConnectorError::ScopeDenied {
+                reason: "nextLink OneDrive hors origine ou préfixe API configuré".to_owned(),
+            });
+        }
+        Ok(parsed)
+    }
+
+    fn build_list_url(&self, request: &ListDocumentsRequest) -> Result<Url, ConnectorError> {
+        if let Some(cursor) = &request.cursor
+            && (cursor.starts_with("http://") || cursor.starts_with("https://"))
+        {
+            return self.validate_cursor_url(cursor);
+        }
+        let prefix = Self::drive_prefix(request.container_id.as_deref());
+        let mut url = if let Some(term) = request
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut u = self
+                .base
+                .endpoint_url(false, &format!("{prefix}/items/{}", request.root_id))?;
+            let segment = format!("search(q='{}')", term.replace('\'', "''"));
+            u.path_segments_mut()
+                .map_err(|()| ConnectorError::InvalidConfiguration {
+                    reason: "URL de recherche OneDrive invalide".to_owned(),
+                })?
+                .push(&segment);
+            u
+        } else {
+            self.base.endpoint_url(
+                false,
+                &format!("{prefix}/items/{}/children", request.root_id),
+            )?
+        };
+        if let Some(cursor) = &request.cursor {
+            url.query_pairs_mut().append_pair("$skiptoken", cursor);
+        }
+        Ok(url)
+    }
+
+    fn build_delta_url(&self, request: &ListChangesRequest) -> Result<Url, ConnectorError> {
+        if let Some(cursor) = &request.cursor
+            && (cursor.starts_with("http://") || cursor.starts_with("https://"))
+        {
+            return self.validate_cursor_url(cursor);
+        }
+        let prefix = Self::drive_prefix(request.container_id.as_deref());
+        let mut url = self
+            .base
+            .endpoint_url(false, &format!("{prefix}/items/{}/delta", request.root_id))?;
+        if let Some(cursor) = &request.cursor {
+            url.query_pairs_mut().append_pair("token", cursor);
+        }
+        Ok(url)
+    }
+
+    async fn fetch_metadata(
+        &self,
+        grant: &ConnectorGrant,
+        request: &DocumentTargetRequest,
+    ) -> Result<(DocumentMetadata, Url), ConnectorError> {
+        let prefix = Self::drive_prefix(request.container_id.as_deref());
+        let url = self
+            .base
+            .endpoint_url(false, &format!("{prefix}/items/{}", request.document_id))?;
+        let raw: RawGraphItem = self
+            .base
+            .get_json(grant, url.clone(), &[], &request.document_id, false)
+            .await?;
+        let meta = self.normalize_item(grant, raw, &url);
+        ensure_item_in_root(
+            grant,
+            &request.root_id,
+            request.container_id.as_deref(),
+            &meta,
+        )?;
+        Ok((meta, url))
+    }
+
+    fn partition_delta_items(
+        &self,
+        grant: &ConnectorGrant,
+        root_id: &str,
+        raw_items: Vec<RawGraphItem>,
+        fallback_url: &Url,
+    ) -> (Vec<DocumentMetadata>, Vec<String>, usize) {
+        let mut changes = Vec::new();
+        let mut tombstones = Vec::new();
+        let mut filtered = 0_usize;
+
+        for raw in raw_items {
+            let is_removed = raw.deleted.is_some();
+            if is_removed {
+                let parent_ids: Vec<String> = raw
+                    .parent_reference
+                    .as_ref()
+                    .and_then(|p| p.id.clone())
+                    .into_iter()
+                    .collect();
+                if parent_ids.is_empty() || is_item_in_root(grant, root_id, &raw.id, &parent_ids) {
+                    tombstones.push(raw.id);
+                } else {
+                    filtered = filtered.saturating_add(1);
+                }
+                continue;
+            }
+            let meta = self.normalize_item(grant, raw, fallback_url);
+            if is_item_in_root(grant, root_id, &meta.remote_id, &meta.parent_ids) {
+                changes.push(meta);
+            } else {
+                filtered = filtered.saturating_add(1);
+            }
+        }
+
+        (changes, tombstones, filtered)
+    }
+}
+
+impl DocumentConnector for OneDriveConnector {
+    fn provider(&self) -> ConnectorProvider {
+        ConnectorProvider::OneDrive
+    }
+
+    fn list_documents<'a>(
+        &'a self,
+        grant: &'a ConnectorGrant,
+        request: ListDocumentsRequest,
+    ) -> BoxFuture<'a, Result<DocumentListPage, ConnectorError>> {
+        Box::pin(async move {
+            let observed_at_ms = self.base.validate_list(grant, &request)?;
+            let url = self.build_list_url(&request)?;
+
+            let raw: RawGraphList = self
+                .base
+                .get_json(
+                    grant,
+                    url.clone(),
+                    &[],
+                    &request.root_id,
+                    request.cursor.is_some(),
+                )
+                .await?;
+            let normalized: Vec<DocumentMetadata> = raw
+                .value
+                .into_iter()
+                .map(|item| self.normalize_item(grant, item, &url))
+                .collect();
+            let (items, filtered_out_of_scope_count) =
+                filter_items_in_root(grant, &request.root_id, normalized);
+            let has_more = raw.next_link.is_some();
+
+            Ok(DocumentListPage {
+                items,
+                next_cursor: raw.next_link,
+                has_more,
+                observed_at_ms,
+                filtered_out_of_scope_count,
+            })
+        })
+    }
+
+    fn list_changes<'a>(
+        &'a self,
+        grant: &'a ConnectorGrant,
+        request: ListChangesRequest,
+    ) -> BoxFuture<'a, Result<DocumentChangesPage, ConnectorError>> {
+        Box::pin(async move {
+            let observed_at_ms = self.base.validate_changes(grant, &request)?;
+            let url = self.build_delta_url(&request)?;
+
+            let raw: RawGraphDeltaList = self
+                .base
+                .get_json(
+                    grant,
+                    url.clone(),
+                    &[],
+                    &request.root_id,
+                    request.cursor.is_some(),
+                )
+                .await?;
+            let (changes, tombstones, filtered_out_of_scope_count) =
+                self.partition_delta_items(grant, &request.root_id, raw.value, &url);
+            let has_more = raw.next_link.is_some();
+            let next_cursor = raw.next_link.or(raw.delta_link);
+
+            Ok(DocumentChangesPage {
+                changes,
+                tombstones,
+                next_cursor,
+                has_more,
+                observed_at_ms,
+                filtered_out_of_scope_count,
+            })
+        })
+    }
+
+    fn get_metadata<'a>(
+        &'a self,
+        grant: &'a ConnectorGrant,
+        request: DocumentTargetRequest,
+    ) -> BoxFuture<'a, Result<DocumentMetadata, ConnectorError>> {
+        Box::pin(async move {
+            let _ = self.base.validate_target(grant, &request)?;
+            let (meta, _) = self.fetch_metadata(grant, &request).await?;
+            Ok(meta)
+        })
+    }
+
+    fn read_document<'a>(
+        &'a self,
+        grant: &'a ConnectorGrant,
+        request: ReadDocumentRequest,
+    ) -> BoxFuture<'a, Result<DocumentPayload, ConnectorError>> {
+        Box::pin(async move {
+            let retrieved_at_ms: TimestampMs = self.base.validate_read(grant, &request)?;
+            let target_req = DocumentTargetRequest {
+                root_id: request.root_id.clone(),
+                document_id: request.document_id.clone(),
+                container_id: request.container_id.clone(),
+            };
+            let (meta, meta_url) = self.fetch_metadata(grant, &target_req).await?;
+            if !meta.supported_content {
+                return Err(ConnectorError::UnsupportedFormat {
+                    reason: meta
+                        .unsupported_reason
+                        .clone()
+                        .unwrap_or_else(|| "contenu binaire non pris en charge".to_owned()),
+                });
+            }
+            verify_expected_revision(
+                request.expected_revision.as_deref(),
+                meta.remote_revision_or_etag.as_deref(),
+            )?;
+
+            let prefix = Self::drive_prefix(request.container_id.as_deref());
+            let content_url = self.base.endpoint_url(
+                false,
+                &format!("{prefix}/items/{}/content", request.document_id),
+            )?;
+
+            let (bytes, sha256, download_headers) = self
+                .base
+                .download_bounded(
+                    grant,
+                    content_url,
+                    &[],
+                    &request.document_id,
+                    request.max_bytes,
+                )
+                .await?;
+            validate_text_payload_utf8(meta.mime_type.as_deref(), &bytes)?;
+
+            let mut warnings = Vec::new();
+            let consistency = resolve_download_consistency(
+                &meta,
+                &download_headers,
+                request.expected_revision.as_deref(),
+                &mut warnings,
+            )?;
+
+            let clean_meta_fallback = url_without_query(&meta_url);
+            let source_uri = meta
+                .source_uri
+                .clone()
+                .unwrap_or_else(|| self.base.redact_uri(None, &clean_meta_fallback));
+            let provenance = build_provenance(
+                &meta,
+                grant,
+                sha256,
+                bytes.len(),
+                retrieved_at_ms,
+                source_uri,
+                consistency,
+            );
+            Ok(build_payload(meta, provenance, bytes, warnings))
+        })
+    }
+
+    fn write_document<'a>(
+        &'a self,
+        grant: &'a ConnectorGrant,
+        request: WriteDocumentRequest,
+    ) -> BoxFuture<'a, Result<WriteDocumentResult, ConnectorError>> {
+        Box::pin(async move {
+            let written_at_ms = self.base.validate_write(grant, &request)?;
+            if let Some(target_id) = &request.target_id {
+                let target_req = DocumentTargetRequest {
+                    root_id: request.root_id.clone(),
+                    document_id: target_id.clone(),
+                    container_id: request.container_id.clone(),
+                };
+                let _ = self.fetch_metadata(grant, &target_req).await?;
+            }
+
+            let operation = if request.target_id.is_some() {
+                "write_update"
+            } else {
+                "write_create"
+            };
+            let prefix = Self::drive_prefix(request.container_id.as_deref());
+            let rel_path = if let Some(item_id) = &request.target_id {
+                format!("{prefix}/items/{item_id}/content")
+            } else {
+                let filename = request
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| ConnectorError::InvalidConfiguration {
+                        reason: "titre/nom de fichier requis pour création OneDrive".to_owned(),
+                    })?;
+                validate_remote_id(filename)?;
+                format!("{prefix}/items/{}:/{filename}:/content", request.root_id)
+            };
+            let url = self.base.endpoint_url(false, &rel_path)?;
+
+            let content_sha256 = Sha256Digest::from_bytes(&request.body);
+            let byte_len = request.body.len();
+            let WriteDocumentRequest {
+                root_id,
+                target_id,
+                content_type,
+                body,
+                expected_revision,
+                idempotency_key,
+                ..
+            } = request;
+
+            let resource_hint = target_id.as_deref().unwrap_or(root_id.as_str());
+            let (resp_bytes, _) = self
+                .base
+                .dispatch_write(
+                    grant,
+                    WriteDispatch {
+                        method: reqwest::Method::PUT,
+                        url: url.clone(),
+                        body_bytes: body,
+                        content_type: &content_type,
+                        operation,
+                        resource_hint,
+                        idempotency_key: &idempotency_key,
+                        expected_revision: expected_revision.as_deref(),
+                        extra_headers: &[],
+                    },
+                )
+                .await?;
+
+            let parsed: RawGraphWriteResponse =
+                serde_json::from_slice(&resp_bytes).map_err(|_| {
+                    ConnectorError::OutcomeUnknown {
+                        operation: operation.to_owned(),
+                        reason: "réponse JSON écriture OneDrive illisible après dispatch"
+                            .to_owned(),
+                    }
+                })?;
+            let remote_id = parsed
+                .id
+                .filter(|id| !id.trim().is_empty())
+                .or(target_id)
+                .ok_or_else(|| ConnectorError::OutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: "identifiant absent de la réponse d'écriture OneDrive après dispatch"
+                        .to_owned(),
+                })?;
+            let clean_fallback = url_without_query(&url);
+            let source_uri = self
+                .base
+                .redact_uri(parsed.web_url.as_deref(), &clean_fallback);
+
+            Ok(build_write_result(
+                ConnectorProvider::OneDrive,
+                grant,
+                WriteResultParams {
+                    remote_id,
+                    remote_revision_or_etag: parsed.e_tag,
+                    content_sha256,
+                    byte_len,
+                    written_at_ms,
+                    source_uri,
+                    idempotency_key,
+                },
+            ))
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct RawGraphList {
+    #[serde(default)]
+    value: Vec<RawGraphItem>,
+    #[serde(rename = "@odata.nextLink")]
+    next_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawGraphDeltaList {
+    #[serde(default)]
+    value: Vec<RawGraphItem>,
+    #[serde(rename = "@odata.nextLink")]
+    next_link: Option<String>,
+    #[serde(rename = "@odata.deltaLink")]
+    delta_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGraphItem {
+    id: String,
+    name: Option<String>,
+    size: Option<u64>,
+    e_tag: Option<String>,
+    web_url: Option<String>,
+    last_modified_date_time: Option<String>,
+    file: Option<RawGraphFileFacet>,
+    parent_reference: Option<RawGraphParentRef>,
+    #[serde(rename = "@removed")]
+    deleted: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGraphFileFacet {
+    mime_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGraphParentRef {
+    drive_id: Option<String>,
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGraphWriteResponse {
+    id: Option<String>,
+    e_tag: Option<String>,
+    web_url: Option<String>,
+}

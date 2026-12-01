@@ -1,0 +1,30 @@
+[package]
+name = "unleash-connectors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "OVPT Unleash — Adaptateurs documentaires F013 (Google Drive, OneDrive, Notion), OAuth 2.0 PKCE S256 (RFC 8252), OIDC JWKS, provenance et garde fail-closed"
+
+[lints]
+workspace = true
+
+[dependencies]
+unleash-domain.workspace = true
+unleash-protocol.workspace = true
+base64 = "0.23.1"
+getrandom.workspace = true
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+ring.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle = "2.6"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
