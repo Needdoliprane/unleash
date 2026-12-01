@@ -275,12 +275,13 @@ fn seed_workflow_store(data: &Path, single_seat_pool: bool) -> SeededWorkflow {
     );
     let project_id = create.project_id.unwrap();
     let ids = std::sync::Arc::clone(&fixture.store.config().id_generator);
-    let pool_id = fixture
+    fixture
         .store
         .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
             unleash_store::ensure_global_execution_pool_tx(tx, ids.as_ref())
         })
         .unwrap();
+    let pool_id = fixture.store.global_execution_pool_id().unwrap();
     if single_seat_pool {
         fixture
             .store
