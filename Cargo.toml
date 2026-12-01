@@ -8,6 +8,7 @@ members = [
     "crates/unleash-store",
     "crates/unleash-harness",
     "crates/unleash-action-broker",
+    "crates/unleash-guard-adapter",
     "crates/unleash-scheduler",
     "crates/unleash-agent-worker",
     "crates/unleash-testkit",
@@ -63,6 +64,7 @@ unleash-client = { version = "0.1.0", path = "crates/unleash-client" }
 unleash-store = { version = "0.1.0", path = "crates/unleash-store" }
 unleash-harness = { version = "0.1.0", path = "crates/unleash-harness" }
 unleash-action-broker = { version = "0.1.0", path = "crates/unleash-action-broker" }
+unleash-guard-adapter = { version = "0.1.0", path = "crates/unleash-guard-adapter" }
 unleash-scheduler = { version = "0.1.0", path = "crates/unleash-scheduler" }
 unleash-agent-worker = { version = "0.1.0", path = "crates/unleash-agent-worker" }
 unleash-testkit = { version = "0.1.0", path = "crates/unleash-testkit" }
