@@ -405,7 +405,7 @@ fn t_f015_001_all_58_par_groups_and_200_operations_covered_from_catalog() {
     // Zéro espace orphelin
     for space in Space::ALL {
         let count = parity_groups_for_space(space).count();
-        assert!(count >= 5, "espace {:?} sous-couvert ({count} PAR)", space);
+        assert!(count >= 5, "espace {space:?} sous-couvert ({count} PAR)");
     }
 
     // Palette complète : contient les 58 PAR-* + préserve l'entrée "runs" en tête
