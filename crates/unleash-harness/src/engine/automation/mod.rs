@@ -722,8 +722,8 @@ fn check_replay_capability(
         }
     }
     match cap.isolation {
-        IsolationGuarantee::MediatedPure => Ok(()),
-        IsolationGuarantee::Confined {
+        IsolationGuarantee::MediatedPure
+        | IsolationGuarantee::Confined {
             backend_available: true,
         } => Ok(()),
         IsolationGuarantee::Confined {

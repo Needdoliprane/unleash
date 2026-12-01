@@ -132,6 +132,10 @@ pub struct TemplateFieldSpec {
 }
 
 /// Contexte minimal utilisé par la recommandation déterministe sans modèle (Q-20).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Quatre indicateurs booléens orthogonaux de disponibilité de prérequis Q-20"
+)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecommendationContext {
@@ -229,7 +233,7 @@ impl GuidedTemplateCatalog {
             .enumerate()
             .map(|(canon_idx, id)| {
                 let spec = Self::get(id);
-                let missing = missing_prerequisites(&spec, context);
+                let missing = missing_prerequisites(&spec, *context);
                 let ready = missing.is_empty();
                 let is_dev = matches!(
                     id,
@@ -286,7 +290,7 @@ impl GuidedTemplateCatalog {
 
 fn missing_prerequisites(
     spec: &GuidedTemplateSpec,
-    context: &RecommendationContext,
+    context: RecommendationContext,
 ) -> Vec<TemplatePrerequisite> {
     spec.prerequisites
         .iter()

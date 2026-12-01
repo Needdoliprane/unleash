@@ -602,6 +602,44 @@ fn build_dev_merge_only(p: &DevMergeOnlyParams) -> Value {
     })
 }
 
+fn build_dev_feature_branches(p: &DevFeatureParams) -> Value {
+    json!({
+        "id": "build",
+        "kind": "parallel",
+        "join": "all",
+        "branches": [
+            {
+                "id": "develop-api",
+                "kind": "task",
+                "binding": "developer",
+                "task_type": "execute_skill",
+                "scope_key": "api",
+                "inputs": {
+                    "repository_id": p.repository_id.as_str(),
+                    "change_request": p.api_change_request,
+                    "base_snapshot": p.base_snapshot
+                },
+                "timeout_seconds": 1800,
+                "max_attempts": 2
+            },
+            {
+                "id": "develop-ui",
+                "kind": "task",
+                "binding": "developer",
+                "task_type": "execute_skill",
+                "scope_key": "ui",
+                "inputs": {
+                    "repository_id": p.repository_id.as_str(),
+                    "change_request": p.ui_change_request,
+                    "base_snapshot": p.base_snapshot
+                },
+                "timeout_seconds": 1800,
+                "max_attempts": 2
+            }
+        ]
+    })
+}
+
 fn build_dev_feature(p: &DevFeatureParams) -> Value {
     json!({
         "schema_version": "unleash.workflow.v1.2",
@@ -639,41 +677,7 @@ fn build_dev_feature(p: &DevFeatureParams) -> Value {
             "id": "delivery",
             "kind": "sequence",
             "steps": [
-                {
-                    "id": "build",
-                    "kind": "parallel",
-                    "join": "all",
-                    "branches": [
-                        {
-                            "id": "develop-api",
-                            "kind": "task",
-                            "binding": "developer",
-                            "task_type": "execute_skill",
-                            "scope_key": "api",
-                            "inputs": {
-                                "repository_id": p.repository_id.as_str(),
-                                "change_request": p.api_change_request,
-                                "base_snapshot": p.base_snapshot
-                            },
-                            "timeout_seconds": 1800,
-                            "max_attempts": 2
-                        },
-                        {
-                            "id": "develop-ui",
-                            "kind": "task",
-                            "binding": "developer",
-                            "task_type": "execute_skill",
-                            "scope_key": "ui",
-                            "inputs": {
-                                "repository_id": p.repository_id.as_str(),
-                                "change_request": p.ui_change_request,
-                                "base_snapshot": p.base_snapshot
-                            },
-                            "timeout_seconds": 1800,
-                            "max_attempts": 2
-                        }
-                    ]
-                },
+                build_dev_feature_branches(p),
                 {
                     "id": "leader-check",
                     "kind": "task",
