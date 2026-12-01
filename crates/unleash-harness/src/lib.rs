@@ -12,6 +12,7 @@
 //! `.claude/` n'est lu que par les tests : le produit ne le lit jamais à l'exécution.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 pub mod ast;
 pub mod compiler;
@@ -19,4 +20,5 @@ pub mod contract;
 pub mod engine;
 pub mod orchestration;
 pub mod profile;
+pub mod templates;
 pub mod values;
