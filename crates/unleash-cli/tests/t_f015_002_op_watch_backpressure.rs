@@ -172,7 +172,7 @@ fn t_f015_002_op_watch_interrupts_under_output_backpressure() -> Result<(), Box<
             .code(),
         Some(0)
     );
-    assert_eq!(fcntl_getfl(&writer)?, writer_flags);
+    assert_eq!(observable_file_flags(&writer)?, writer_flags);
     let mut diagnostic = String::new();
     diagnostics.read_to_string(&mut diagnostic)?;
     assert_eq!(
@@ -246,6 +246,7 @@ fn t_f015_002_op_watch_resumes_nonblocking_stdout() -> Result<(), Box<dyn Error>
         "la ligne reprise doit porter les octets de l'événement d'origine"
     );
 
+    diagnostics.set_read_timeout(Some(OUTPUT_WAIT))?;
     drop(output);
     daemon.emit_event("WatchFixture", json!({"text": "sortie fermée"}));
     assert_eq!(
@@ -255,7 +256,6 @@ fn t_f015_002_op_watch_resumes_nonblocking_stdout() -> Result<(), Box<dyn Error>
         Some(0)
     );
     assert_eq!(observable_file_flags(&writer)?, writer_flags);
-    diagnostics.set_read_timeout(Some(OUTPUT_WAIT))?;
     let mut diagnostic = String::new();
     diagnostics.read_to_string(&mut diagnostic)?;
     assert!(diagnostic.is_empty(), "BrokenPipe doit rester silencieux");
