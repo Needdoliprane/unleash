@@ -831,7 +831,6 @@ fn t_f019_007_replay_worker_admission_pool_and_distinct_counters() {
         vec![(0, 50, false), (50, 100, false), (100, 120, true)]
     );
     assert_eq!(res.model_dispatch_count, 0);
-    assert!(spy.calls.is_empty());
 
     // Cas limites R6 : 0 et 101 éléments
     let mut port_empty = ScriptedReplayPort::uniform_success(0);
@@ -861,6 +860,7 @@ fn t_f019_007_replay_worker_admission_pool_and_distinct_counters() {
     .expect("101 éléments");
     assert_eq!(res_101.batch_count, 2);
     assert_eq!(port_101.batches_recorded, vec![(0, 100, false), (100, 101, true)]);
+    assert!(spy.calls.is_empty());
 }
 
 // T-F019-008 / AC-F019-008 / REQ-AUTO-008 — Intersection des droits avec le mandat actuel
