@@ -15,7 +15,7 @@ use unleash_agent_worker::{
     WorkerPermit, WorkerReply, WorkerReplyKind, WorkerSkillDigests, WorkerSkillEntryKey,
     WorkerSkillPermit, WorkerSkillVersionKey, WorkerTask, WorkerTaskPermit, WorkerWireVersion,
 };
-use unleash_domain::Sha256Digest;
+use unleash_domain::{Sha256Digest, StreamId};
 use unleash_harness::contract::{
     CompletionDecision, OnUnknown, RuleResult, RuleSeverity, SchemaCheck, SchemaRuleError,
     SchemaVerdict, VerdictStatus, evaluate_completion, evaluate_schema_rule,
@@ -221,6 +221,7 @@ impl PendingInvocationWorker {
             acknowledgement,
             start_cursor,
             store: Arc::downgrade(&store),
+            event_sink: None,
         })
     }
 
@@ -273,12 +274,132 @@ impl PendingInvocationWorker {
     }
 }
 
+/// Puits léger de publication d'événements et de réveil ordonnanceur pour un worker détenu.
+///
+/// Ne retient aucune référence forte vers `DaemonRuntimeState` afin d'éviter tout cycle
+/// empêchant la fermeture exclusive du Store lors du drainage.
+#[derive(Clone)]
+pub(crate) struct WorkerEventSink {
+    subscriptions: Arc<crate::subscriptions::SubscriptionHub>,
+    last_published_seq: Arc<tokio::sync::Mutex<Option<(StreamId, u64)>>>,
+    wake_scheduler: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl WorkerEventSink {
+    pub(crate) fn new(
+        subscriptions: Arc<crate::subscriptions::SubscriptionHub>,
+        last_published_seq: Arc<tokio::sync::Mutex<Option<(StreamId, u64)>>>,
+        wake_scheduler: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            subscriptions,
+            last_published_seq,
+            wake_scheduler: Some(Arc::new(wake_scheduler)),
+        }
+    }
+
+    pub(crate) async fn publish_cursor(
+        &self,
+        store: &Arc<UnleashStore>,
+        cursor: EventCursor,
+        num_events_hint: usize,
+    ) {
+        crate::ipc::publish_committed_events_ordered_with(
+            store,
+            &self.subscriptions,
+            &self.last_published_seq,
+            cursor.stream_id,
+            cursor.sequence.as_u64(),
+            num_events_hint,
+            &[],
+        )
+        .await;
+    }
+
+    pub(crate) async fn publish_admitted_step(
+        &self,
+        store: &Arc<UnleashStore>,
+        admission_cursor: EventCursor,
+        start: Result<EventCursor, &WorkerLaunchError>,
+    ) {
+        let cursor = resolve_admitted_cursor(store, admission_cursor, start).await;
+        self.publish_cursor(store, cursor, event_hint_span(admission_cursor, cursor))
+            .await;
+    }
+
+    pub(crate) fn wake_scheduler(&self) {
+        if let Some(wake) = &self.wake_scheduler {
+            wake();
+        }
+    }
+}
+
+pub(crate) async fn resolve_admitted_cursor(
+    store: &Arc<UnleashStore>,
+    admission_cursor: EventCursor,
+    start: Result<EventCursor, &WorkerLaunchError>,
+) -> EventCursor {
+    let min_cursor = match start {
+        Ok(cursor) => cursor,
+        Err(
+            WorkerLaunchError::ContinuationUnknown { start_cursor }
+            | WorkerLaunchError::ContinuationNotRecorded { start_cursor },
+        ) => *start_cursor,
+        Err(_) => admission_cursor,
+    };
+    if matches!(
+        start,
+        Ok(_)
+            | Err(WorkerLaunchError::ContinuationUnknown { .. }
+                | WorkerLaunchError::ContinuationNotRecorded { .. }
+                | WorkerLaunchError::ProcessExitUnconfirmed)
+    ) {
+        latest_event_cursor_or(store, min_cursor).await
+    } else {
+        min_cursor
+    }
+}
+
+pub(crate) async fn latest_event_cursor_or(
+    store: &Arc<UnleashStore>,
+    floor: EventCursor,
+) -> EventCursor {
+    let read_store = Arc::clone(store);
+    let latest = tokio::task::spawn_blocking(move || read_store.latest_event_cursor())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    match latest {
+        Some(latest)
+            if latest.stream_id == floor.stream_id && latest.sequence >= floor.sequence =>
+        {
+            latest
+        }
+        _ => floor,
+    }
+}
+
+pub(crate) fn event_hint_span(from: EventCursor, to: EventCursor) -> usize {
+    if from.stream_id == to.stream_id {
+        usize::try_from(
+            to.sequence
+                .as_u64()
+                .saturating_sub(from.sequence.as_u64())
+                .saturating_add(1),
+        )
+        .unwrap_or(1)
+    } else {
+        1
+    }
+}
+
 /// The owned child has acknowledged its permit after a durable start.
 pub struct RunningInvocationWorker {
     pending: PendingInvocationWorker,
     acknowledgement: WorkerReply,
     start_cursor: EventCursor,
     store: Weak<UnleashStore>,
+    event_sink: Option<WorkerEventSink>,
 }
 
 impl RunningInvocationWorker {
@@ -290,6 +411,10 @@ impl RunningInvocationWorker {
     /// Durable start event, before the permit was sent.
     pub const fn start_cursor(&self) -> EventCursor {
         self.start_cursor
+    }
+
+    pub(crate) fn attach_event_sink(&mut self, sink: Option<WorkerEventSink>) {
+        self.event_sink = sink;
     }
 
     /// Retain one candidate from the activated child and evaluate its pinned completion rules.
@@ -319,47 +444,18 @@ impl RunningInvocationWorker {
             shutdown,
         )
         .await?;
-        if let Some(digest) = candidate
-            && matches!(
-                self.acknowledgement.wire_version,
-                WorkerWireVersion::V3 | WorkerWireVersion::V4
-            )
-        {
-            let preparation = self.pending.preparation.clone();
-            let attempt_id = preparation.attempt_id;
-            let start = self.start_cursor;
-            let sequence = self.acknowledgement.wire_version == WorkerWireVersion::V4
-                && preparation
-                    .workflow_task()
-                    .is_some_and(|task| task.native_sequence_definition().is_some());
-            let verdict = tokio::task::spawn_blocking(move || {
-                store.record_invocation_output_contract_verdict(
-                    &preparation,
-                    (start, identity),
-                    digest,
-                    |candidate, skill, pin, profile| {
-                        let evaluated =
-                            evaluate_worker_output(&preparation, candidate, skill, pin, profile)?;
-                        match evaluated.shape {
-                            Ok(verdict) => {
-                                tracing::info!(%attempt_id, ?verdict, "Worker output shape evaluated");
-                            }
-                            Err(error) => {
-                                tracing::warn!(%attempt_id, %error, "Worker output shape unavailable");
-                            }
-                        }
-                        Ok(evaluated.completion)
-                    },
-                )
-            })
-            .await
-            .map_err(|_| WorkerLaunchError::OutputPersistence)?
-            .map_err(WorkerLaunchError::OutputContractEvidence)?;
-            if sequence {
-                return Ok(verdict.map(|cursor| (cursor, digest)));
-            }
-        }
-        Ok(None)
+        let Some(digest) = candidate else {
+            return Ok(None);
+        };
+        record_output_contract_verdict(
+            &store,
+            &self.pending.preparation,
+            (self.start_cursor, identity),
+            self.acknowledgement.wire_version,
+            digest,
+            self.event_sink.as_ref(),
+        )
+        .await
     }
 
     /// Close the current worker's controller and journal reconciliation for the
@@ -381,6 +477,7 @@ impl RunningInvocationWorker {
             mut pending,
             start_cursor,
             store,
+            event_sink,
             ..
         } = self;
         let identity = pending.process_observation();
@@ -396,12 +493,12 @@ impl RunningInvocationWorker {
             && status.success()
         {
             let exit = *status;
-            let store = Arc::clone(&store);
+            let commit_store = Arc::clone(&store);
             let preparation = preparation.clone();
             let attempt_id = preparation.attempt_id;
             let identity = identity.clone();
             let committed = tokio::task::spawn_blocking(move || {
-                store.finish_native_sequence(
+                commit_store.finish_native_sequence(
                     preparation,
                     (start_cursor, identity),
                     completion,
@@ -411,7 +508,13 @@ impl RunningInvocationWorker {
             })
             .await;
             match committed {
-                Ok(Ok(_)) => return Ok(()),
+                Ok(Ok(finish_cursor)) => {
+                    if let Some(sink) = event_sink.as_ref() {
+                        sink.publish_cursor(&store, finish_cursor, 3).await;
+                        sink.wake_scheduler();
+                    }
+                    return Ok(());
+                }
                 Ok(Err(error)) => tracing::warn!(
                     %attempt_id,
                     code = %error.error_code(),
@@ -426,8 +529,9 @@ impl RunningInvocationWorker {
             }
         }
         let process_exit_observed = exit.is_ok();
+        let reconcile_store = Arc::clone(&store);
         let written = tokio::task::spawn_blocking(move || {
-            let result = store.record_invocation_worker_channel_closed(
+            let result = reconcile_store.record_invocation_worker_channel_closed(
                 preparation,
                 start_cursor,
                 identity,
@@ -439,14 +543,70 @@ impl RunningInvocationWorker {
             result
         })
         .await;
-        if !matches!(written, Ok(Ok(_))) {
+        let Ok(Ok(reconcile_cursor)) = written else {
             return Err(WorkerLaunchError::ContinuationNotRecorded { start_cursor });
+        };
+        if let Some(sink) = event_sink.as_ref() {
+            sink.publish_cursor(&store, reconcile_cursor, 1).await;
         }
         if exit?.success() {
             Ok(())
         } else {
             Err(WorkerLaunchError::NativeProcess)
         }
+    }
+}
+
+async fn record_output_contract_verdict(
+    store: &Arc<UnleashStore>,
+    preparation: &WorkerLaunchPreparation,
+    (start, identity): (EventCursor, WorkerProcessObservation),
+    wire_version: WorkerWireVersion,
+    digest: Sha256Digest,
+    event_sink: Option<&WorkerEventSink>,
+) -> Result<Option<(EventCursor, Sha256Digest)>, WorkerLaunchError> {
+    if !matches!(wire_version, WorkerWireVersion::V3 | WorkerWireVersion::V4) {
+        return Ok(None);
+    }
+    let preparation = preparation.clone();
+    let attempt_id = preparation.attempt_id;
+    let sequence = wire_version == WorkerWireVersion::V4
+        && preparation
+            .workflow_task()
+            .is_some_and(|task| task.native_sequence_definition().is_some());
+    let verdict_store = Arc::clone(store);
+    let verdict = tokio::task::spawn_blocking(move || {
+        verdict_store.record_invocation_output_contract_verdict(
+            &preparation,
+            (start, identity),
+            digest,
+            |candidate, skill, pin, profile| {
+                let evaluated =
+                    evaluate_worker_output(&preparation, candidate, skill, pin, profile)?;
+                match evaluated.shape {
+                    Ok(verdict) => {
+                        tracing::info!(%attempt_id, ?verdict, "Worker output shape evaluated");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%attempt_id, %error, "Worker output shape unavailable");
+                    }
+                }
+                Ok(evaluated.completion)
+            },
+        )
+    })
+    .await
+    .map_err(|_| WorkerLaunchError::OutputPersistence)?
+    .map_err(WorkerLaunchError::OutputContractEvidence)?;
+    if let Some(cursor) = verdict
+        && let Some(sink) = event_sink
+    {
+        sink.publish_cursor(store, cursor, 1).await;
+    }
+    if sequence {
+        Ok(verdict.map(|cursor| (cursor, digest)))
+    } else {
+        Ok(None)
     }
 }
 
@@ -550,7 +710,7 @@ async fn reap_child(child: &mut Child) -> Result<std::process::ExitStatus, Worke
         .map_err(|_| WorkerLaunchError::NativeProcess)
 }
 
-fn prepare_frame(
+pub(crate) fn prepare_frame(
     store: &UnleashStore,
     admission: AdmissionCommit,
 ) -> Result<(WorkerLaunchPreparation, WorkerBootstrap, Vec<u8>), WorkerLaunchError> {
@@ -903,6 +1063,57 @@ fn parse_worker_output_document(bytes: &[u8]) -> Result<Value, StoreError> {
 
 fn output_contract_unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("pinned worker output contract unavailable".into())
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_paused_shell_pending_worker(
+    preparation: WorkerLaunchPreparation,
+    bootstrap: WorkerBootstrap,
+) -> Result<PendingInvocationWorker, WorkerLaunchError> {
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("read _unused; exit 0")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| WorkerLaunchError::NativeProcess)?;
+    let pid = child.id().ok_or(WorkerLaunchError::NativeProcess)?;
+    let identity = inspect_process_identity(pid).map_err(|_| WorkerLaunchError::NativeProcess)?;
+    let ready = WorkerReply {
+        wire_version: bootstrap.wire_version,
+        kind: WorkerReplyKind::Ready,
+        pid,
+        binding: bootstrap.binding,
+    };
+    Ok(PendingInvocationWorker {
+        child,
+        identity,
+        ready,
+        preparation,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn running_worker_from_pending(
+    pending: PendingInvocationWorker,
+    start_cursor: EventCursor,
+    store: &Arc<UnleashStore>,
+    event_sink: Option<WorkerEventSink>,
+) -> RunningInvocationWorker {
+    let acknowledgement = WorkerReply {
+        kind: WorkerReplyKind::Activated,
+        ..pending.ready.clone()
+    };
+    RunningInvocationWorker {
+        pending,
+        acknowledgement,
+        start_cursor,
+        store: Arc::downgrade(store),
+        event_sink,
+    }
 }
 
 #[cfg(test)]

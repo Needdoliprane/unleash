@@ -504,24 +504,7 @@ async fn execute_turn_loop(
         match step {
             Ok(InvocationWorkerStep::Admitted { admission, start }) => {
                 admissions += 1;
-                let cursor = match &start {
-                    Ok((cursor, _)) => *cursor,
-                    Err(
-                        WorkerLaunchError::ContinuationUnknown { start_cursor }
-                        | WorkerLaunchError::ContinuationNotRecorded { start_cursor },
-                    ) => *start_cursor,
-                    Err(_) => admission.event_cursor,
-                };
-                crate::ipc::publish_committed_events_ordered_with(
-                    &task.store,
-                    &task.subscriptions,
-                    &task.last_published_seq,
-                    cursor.stream_id,
-                    cursor.sequence.as_u64(),
-                    1,
-                    &[],
-                )
-                .await;
+                publish_admitted_step_events(task, admission.event_cursor, &start).await;
                 if let Err(error) = start {
                     tracing::warn!(
                         unit = %admission.unit.id(),
@@ -555,6 +538,36 @@ async fn execute_turn_loop(
         retry_needed = true;
     }
     retry_needed
+}
+
+async fn publish_admitted_step_events(
+    task: &SchedulerTask,
+    admission_cursor: unleash_protocol::EventCursor,
+    start: &Result<
+        (
+            unleash_protocol::EventCursor,
+            unleash_platform::OsProcessIdentity,
+        ),
+        WorkerLaunchError,
+    >,
+) {
+    let cursor = crate::worker_launch::resolve_admitted_cursor(
+        &task.store,
+        admission_cursor,
+        start.as_ref().map(|(cursor, _)| *cursor),
+    )
+    .await;
+    let hint = crate::worker_launch::event_hint_span(admission_cursor, cursor);
+    crate::ipc::publish_committed_events_ordered_with(
+        &task.store,
+        &task.subscriptions,
+        &task.last_published_seq,
+        cursor.stream_id,
+        cursor.sequence.as_u64(),
+        hint,
+        &[],
+    )
+    .await;
 }
 
 /// Prépare les comptes durables de chaque affectation en file et renouvelle les attestations.
@@ -643,5 +656,246 @@ fn log_refusal(error: &WorkerLaunchError, candidats: &[uuid::Uuid]) {
             candidats = ?candidats,
             "Tour automatique arrêté ; aucun worker démarré"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, RwLock};
+    use std::time::Duration;
+
+    use tokio::sync::{Mutex as AsyncMutex, watch};
+    use unleash_domain::DaemonMode;
+    use unleash_platform::{current_boot_identity, effective_uid};
+    use unleash_protocol::EventEnvelope;
+    use unleash_store::{
+        AdmissionOutcome, StoreConfig, UnleashStore, WorkerProcessObservation, WriteCriticality,
+    };
+    use unleash_testkit::local_test_dir;
+
+    use super::{SchedulerTask, publish_admitted_step_events};
+    use crate::admission_fixture::{POOL, observe, unit};
+    use crate::broker_activity::BrokerActivity;
+    use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_execution};
+    use crate::subscriptions::{InternalEventSubscription, SubscriptionHub};
+    use crate::worker_launch::{
+        WorkerLaunchError, prepare_frame, spawn_paused_shell_pending_worker,
+    };
+    use crate::worker_shutdown_tests::worker_admission_fixture::admit_worker_fixture;
+
+    async fn blocking<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> T {
+        tokio::task::spawn_blocking(task).await.unwrap()
+    }
+
+    async fn collect_until(
+        sub: &mut InternalEventSubscription,
+        target_seq: u64,
+    ) -> Vec<EventEnvelope> {
+        let mut received = Vec::new();
+        loop {
+            let batch = tokio::time::timeout(Duration::from_secs(5), sub.next_events())
+                .await
+                .unwrap()
+                .unwrap();
+            received.extend(batch);
+            if received
+                .last()
+                .is_some_and(|ev| ev.sequence.as_u64() >= target_seq)
+            {
+                return received;
+            }
+        }
+    }
+
+    async fn open_e1_test_store(
+        path: std::path::PathBuf,
+    ) -> (
+        Arc<UnleashStore>,
+        unleash_store::AdmissionCommit,
+        unleash_domain::Sha256Digest,
+    ) {
+        blocking(move || {
+            let observed_boot = current_boot_identity().unwrap().to_string();
+            let mut config = StoreConfig::new(&path);
+            config.owner_uid = effective_uid();
+            config.boot_identity = observed_boot.clone();
+            let store = Arc::new(UnleashStore::open(config).unwrap());
+            store
+                .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+                    assert_eq!(
+                        tx.execute(
+                            "UPDATE daemon_state SET boot_identity=?1 WHERE singleton=1",
+                            [&observed_boot],
+                        )?,
+                        1
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            let (admission, object) = admit_worker_fixture(&store);
+            (store, admission, object)
+        })
+        .await
+    }
+
+    async fn verify_continuation_unknown_case(
+        store: &Arc<UnleashStore>,
+        task: &SchedulerTask,
+        sub: &mut InternalEventSubscription,
+        last_published_seq: &AsyncMutex<Option<(unleash_domain::StreamId, u64)>>,
+        admission_1: unleash_store::AdmissionCommit,
+    ) {
+        let (prep_1, header_1) = blocking({
+            let store = Arc::clone(store);
+            let admission = admission_1.clone();
+            move || {
+                let (prep, header, _) = prepare_frame(&store, admission).unwrap();
+                (prep, header)
+            }
+        })
+        .await;
+        let pending_1 = spawn_paused_shell_pending_worker(prep_1, header_1).unwrap();
+        let err_1 = match pending_1
+            .activate_until_shutdown(Arc::clone(store), std::future::ready(()))
+            .await
+        {
+            Err(error @ WorkerLaunchError::ContinuationUnknown { .. }) => error,
+            Err(other) => unreachable!("ContinuationUnknown attendu : {other:?}"),
+            Ok(_) => unreachable!("ContinuationUnknown attendu, worker démarré"),
+        };
+        let reconcile_1 = blocking({
+            let store = Arc::clone(store);
+            move || store.latest_event_cursor().unwrap()
+        })
+        .await;
+        publish_admitted_step_events(task, admission_1.event_cursor, &Err(err_1)).await;
+
+        let batch_1 = collect_until(sub, reconcile_1.sequence.as_u64()).await;
+        let types_1: Vec<_> = batch_1
+            .iter()
+            .filter(|ev| ev.aggregate_id == admission_1.unit.id())
+            .map(|ev| ev.event_type.as_str())
+            .collect();
+        assert_eq!(
+            types_1,
+            [
+                "InvocationAdmitted",
+                "InvocationWorkerLaunchPrepared",
+                "InvocationStarted",
+                "InvocationReconciling",
+            ]
+        );
+        assert_eq!(
+            *last_published_seq.lock().await,
+            Some((reconcile_1.stream_id, reconcile_1.sequence.as_u64()))
+        );
+    }
+
+    async fn verify_unconfirmed_exit_case(
+        store: &Arc<UnleashStore>,
+        task: &SchedulerTask,
+        sub: &mut InternalEventSubscription,
+        last_published_seq: &AsyncMutex<Option<(unleash_domain::StreamId, u64)>>,
+        object: unleash_domain::Sha256Digest,
+    ) {
+        let (admission_2, reconcile_2) = blocking({
+            let store = Arc::clone(store);
+            move || {
+                observe(&store, object);
+                let snap = store.execution_admission_snapshot(POOL).unwrap();
+                let mut inputs = ExecutionSchedulingInputs::default();
+                inputs.budgets.insert(unit(2), Vec::new());
+                let (AdmissionOutcome::Admitted(admission_2), _) =
+                    schedule_execution(&store, POOL, snap.token, inputs).unwrap()
+                else {
+                    unreachable!("unit(2) doit être admise");
+                };
+                let (prep_2, _) = store
+                    .claim_invocation_worker((*admission_2).clone())
+                    .unwrap();
+                let daemon = store.daemon_state().unwrap();
+                let obs_2 = WorkerProcessObservation {
+                    pid: std::process::id(),
+                    owner_uid: effective_uid(),
+                    boot_identity: daemon.boot_identity,
+                    start_identity: "e1-unconfirmed-exit".to_owned(),
+                };
+                let start_2 = store
+                    .commit_invocation_worker_running(prep_2.clone(), obs_2.clone())
+                    .unwrap();
+                let reconcile_2 = store
+                    .record_invocation_worker_continuation_lost(prep_2, start_2, obs_2, false)
+                    .unwrap();
+                (admission_2, reconcile_2)
+            }
+        })
+        .await;
+        publish_admitted_step_events(
+            task,
+            admission_2.event_cursor,
+            &Err(WorkerLaunchError::ProcessExitUnconfirmed),
+        )
+        .await;
+
+        let batch_2 = collect_until(sub, reconcile_2.sequence.as_u64()).await;
+        let rec_2: Vec<_> = batch_2
+            .iter()
+            .filter(|ev| ev.aggregate_id == admission_2.unit.id())
+            .collect();
+        assert_eq!(
+            rec_2
+                .iter()
+                .map(|ev| ev.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "InvocationAdmitted",
+                "InvocationWorkerLaunchPrepared",
+                "InvocationStarted",
+                "InvocationReconciling",
+            ]
+        );
+        assert_eq!(
+            rec_2.last().unwrap().payload.get("process_exit_observed"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            *last_published_seq.lock().await,
+            Some((reconcile_2.stream_id, reconcile_2.sequence.as_u64()))
+        );
+    }
+
+    #[tokio::test]
+    async fn t_e1_post_start_continuation_lost_publishes_invocation_reconciling() {
+        let dir = local_test_dir("e1-continuation-lost-publish").unwrap();
+        let (store, admission_1, object) = open_e1_test_store(dir.path().to_path_buf()).await;
+        let floor = admission_1.event_cursor.sequence.as_u64().saturating_sub(1);
+
+        let subscriptions = SubscriptionHub::new(32);
+        let mut sub = subscriptions.observe_internal();
+        let last_published_seq = Arc::new(AsyncMutex::new(Some((
+            admission_1.event_cursor.stream_id,
+            floor,
+        ))));
+        let (_drain_tx, draining) = watch::channel(false);
+        let task = SchedulerTask {
+            store: Arc::clone(&store),
+            subscriptions: Arc::clone(&subscriptions),
+            last_published_seq: Arc::clone(&last_published_seq),
+            activity: BrokerActivity::new(),
+            draining,
+            mode: Arc::new(RwLock::new(DaemonMode::Ready)),
+            unusable_reported: None,
+        };
+
+        verify_continuation_unknown_case(&store, &task, &mut sub, &last_published_seq, admission_1)
+            .await;
+        verify_unconfirmed_exit_case(&store, &task, &mut sub, &last_published_seq, object).await;
+
+        drop(task);
+        drop(sub);
+        blocking(move || {
+            Arc::try_unwrap(store).ok().unwrap().shutdown().unwrap();
+        })
+        .await;
     }
 }

@@ -1569,3 +1569,666 @@ fn read_attempt_state(store: &UnleashStore, binding: &WorkerBinding) -> AttemptS
         })
         .unwrap()
 }
+
+async fn blocking<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(task).await.unwrap()
+}
+
+fn build_test_runtime_state(
+    store: Arc<UnleashStore>,
+    daemon: &unleash_store::DaemonStateRow,
+    rendezvous_dir: &Path,
+    last_published: EventCursor,
+) -> Arc<crate::ipc::DaemonRuntimeState> {
+    use std::sync::{Mutex, RwLock};
+    use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+
+    let config = crate::DaemonConfig::default();
+    let (drain_started_tx, _) = watch::channel(false);
+    let (stop_tx, _) = mpsc::channel(1);
+    let subscriptions = crate::subscriptions::SubscriptionHub::new(64);
+    let last_published_seq = Arc::new(AsyncMutex::new(Some((
+        last_published.stream_id,
+        last_published.sequence.as_u64(),
+    ))));
+    let state = Arc::new(crate::ipc::DaemonRuntimeState {
+        rendezvous_dir: rendezvous_dir.to_path_buf(),
+        terminal_children: Mutex::new(Vec::new()),
+        terminal_host_launcher: config.terminal_host_launcher,
+        broker_activity: crate::broker_activity::BrokerActivity::new(),
+        invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+        provider_service_hosts:
+            crate::provider_service_evaluation::ManagedProviderServiceHosts::new(
+                rendezvous_dir.to_path_buf(),
+            ),
+        provider_transport:
+            crate::provider_probe_generation_service::RemoteProbeEnvironment::default(),
+        store,
+        worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
+        authority_generation: daemon.authority_generation,
+        daemon_epoch: daemon.daemon_epoch,
+        daemon_instance_id: daemon.daemon_instance_id,
+        stream_id: daemon.stream_id,
+        mode: Arc::new(RwLock::new(daemon.mode)),
+        browser_search_paths: unleash_browser::LocalInventorySearchPaths::default(),
+        access: crate::ipc::SocketAccess::new(config.auth_verifier, 1),
+        post_commit_hook: None,
+        subscriptions: Arc::clone(&subscriptions),
+        last_published_seq: Arc::clone(&last_published_seq),
+        subscriber_write_timeout: config.subscriber_write_timeout,
+        in_flight_mutations: Arc::new(Semaphore::new(1)),
+        drain_started_tx,
+        stop_tx,
+    });
+    let weak_state = Arc::downgrade(&state);
+    state
+        .invocation_workers
+        .bind_event_sink(super::WorkerEventSink::new(
+            subscriptions,
+            last_published_seq,
+            move || {
+                if let Some(state) = weak_state.upgrade() {
+                    state.wake_scheduler();
+                }
+            },
+        ));
+    state
+}
+
+fn start_second_waiting_run(
+    fixture: &Fixture,
+    caller: &CallerAuthority,
+    project: ProjectId,
+    actor: &ActorId,
+) -> (unleash_domain::MissionId, RunId) {
+    use unleash_domain::{CompletionPolicy, MissionId, MissionState};
+
+    let mission_2 = MissionId::from_u128(0xe102);
+    let run_2 = RunId::from_u128(0xe103);
+    let mut create_mission = fixture.envelope(
+        0xe110,
+        mission_2.as_uuid(),
+        Revision::INITIAL,
+        "CreateMission",
+    );
+    create_mission.actor_ref = Some(actor.to_string());
+    let outcome = fixture
+        .store
+        .commit_command(CommitCommandRequest {
+            actor_id: actor.clone(),
+            envelope: create_mission,
+            target_aggregate: AggregateKind::Mission,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::CreateMission {
+                mission_id: mission_2,
+                goal_id: None,
+                project_id: project,
+                owner_principal_id: Some(actor.to_string()),
+                owner_agent_id: None,
+                completion_policy: CompletionPolicy::Mechanical,
+                state: MissionState::Ready,
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+
+    let scope_document = json!({
+        "schema_version": 1,
+        "mission_id": mission_2,
+        "mission_revision": 1,
+        "scopes": {"implementation": {"scope_id": project, "scope_revision": 1}},
+    });
+    let scope_bytes = canonicalize_to_vec(&scope_document).unwrap();
+    let scope_hash = Sha256Digest::from_bytes(&scope_bytes);
+    fixture.retain_object(
+        &scope_bytes,
+        "mission",
+        &mission_2.to_string(),
+        "scope_manifest:1",
+    );
+
+    let mut create_run = fixture.envelope(0xe111, run_2.as_uuid(), Revision::INITIAL, "CreateRun");
+    create_run.payload = serde_json::from_value(json!({
+        "mission_id": mission_2,
+        "mission_revision": 1,
+        "workflow_version_id": workflow_run::PUBLISHED,
+        "scope_manifest_hash": scope_hash,
+        "predecessor_run_id": null,
+        "selection_reason": "second queued run for E1 wakeup fixture",
+    }))
+    .unwrap();
+    fixture
+        .store
+        .create_prepared_workflow_run(create_run, caller.clone())
+        .unwrap();
+    let _ = fixture
+        .store
+        .start_prepared_workflow_run_with_contract(
+            fixture.envelope(0xe112, run_2.as_uuid(), Revision::new(1), "StartRun"),
+            caller.clone(),
+            evaluate_fixture_entry_contract,
+        )
+        .unwrap();
+    (mission_2, run_2)
+}
+
+fn seed_waiting_task_on_single_seat_pool(fixture: &Fixture) -> InvocationId {
+    use unleash_domain::TaskId;
+    use unleash_store::CallerRole;
+
+    let agent = Uuid::from_u128(0xe106);
+    let manifest_id = Uuid::from_u128(0xe108);
+    let actor = ActorId::new(SKILL_OPERATOR).unwrap();
+    let caller = CallerAuthority {
+        actor_id: actor.clone(),
+        role: CallerRole::HumanOperator,
+    };
+    let project = fixture
+        .envelope(0xe10f, Uuid::nil(), Revision::INITIAL, "CreateMission")
+        .project_id
+        .unwrap();
+    let (mission_2, run_2) = start_second_waiting_run(fixture, &caller, project, &actor);
+
+    let store = &fixture.store;
+    let (task, step, scope, trigger): (String, String, String, String) = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT t.task_id,t.step_id,t.scope_id,e.event_id
+                   FROM tasks t JOIN events e ON e.aggregate_id=t.run_id
+                    AND e.event_type='NodeActivated'
+                    AND json_extract(e.payload_json,'$.task_id')=t.task_id
+                  WHERE t.run_id=?1",
+                [run_2.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    let task_id: TaskId = task.parse().unwrap();
+    let mut create_agent = fixture.envelope(0xe113, agent, Revision::INITIAL, "CreateAgent");
+    create_agent.payload = serde_json::from_value(json!({
+        "mission_id": mission_2,
+        "mission_revision": 1,
+        "task_id": task_id,
+        "task_revision": 1,
+    }))
+    .unwrap();
+    store
+        .create_agent_from_task(create_agent, caller.clone())
+        .unwrap();
+    let (assignment, session): (String, String) = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT a.assignment_id,s.session_id
+                   FROM mission_assignments a JOIN sessions s ON s.agent_id=a.agent_id
+                  WHERE a.mission_id=?1 AND a.agent_id=?2 AND a.role_version_id='role-v1'",
+                rusqlite::params![mission_2.to_string(), agent.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+
+    assign_and_observe_waiting_task(
+        fixture,
+        &caller,
+        project,
+        (mission_2, run_2),
+        (task_id, step, scope, trigger),
+        (agent, assignment, session, manifest_id),
+    )
+}
+
+fn assign_and_observe_waiting_task(
+    fixture: &Fixture,
+    caller: &CallerAuthority,
+    project: ProjectId,
+    (mission_2, run_2): (unleash_domain::MissionId, RunId),
+    (task_id, step, scope, trigger): (unleash_domain::TaskId, String, String, String),
+    (agent, assignment, session, manifest_id): (Uuid, String, String, Uuid),
+) -> InvocationId {
+    use unleash_store::ExecutionPoolParams;
+
+    use crate::workflow_run::workflow_task::fixture_model_policy;
+
+    let store = &fixture.store;
+    let (profile, policy) = fixture_model_policy(store, project, Uuid::from_u128(0x5104));
+    let (mut context_plan, context) = initial_context_fixture(store, &session, &[]);
+    context_plan.manifest_id = manifest_id;
+    store
+        .publish_initial_context(context_plan, &context, vec![])
+        .unwrap();
+    let mut assign = fixture.envelope(0xe114, task_id.as_uuid(), Revision::new(1), "AssignTask");
+    let bundle = json!({
+        "schema_version": 1, "agent_id": agent, "session_id": session, "trigger_event_id": trigger,
+        "mission_id": mission_2, "run_id": run_2, "step_id": step, "task_id": task_id,
+        "role_version_id": "role-v1", "workflow_version_id": workflow_run::PUBLISHED,
+        "contract_version_ids": ["contract-v1"],
+        "requested_model_profile_version_id": profile.profile_version_ref,
+        "requested_model_profile_digest": profile.configuration_digest,
+        "allowed_model_policy_hash": canonical_sha256(&policy).unwrap(),
+        "limits": policy.get("limits").unwrap(),
+        "role_model_policy": policy.get("role_model_policy").unwrap(),
+        "effective_model_policy": policy,
+        "model_selection_binding": {
+            "skill_ref": {"skill_id": "skill.fixture", "skill_version": 1,
+                "skill_scope": {"kind": "project", "owner_id": project}}
+        },
+        "scope_id": scope, "scope_revision": 1, "initial_context_manifest_id": context_plan.manifest_id,
+    });
+    let preparation = PreparedTaskAssignment {
+        daemon_epoch: context_plan.daemon_epoch,
+        assignment_id: assignment.parse().unwrap(),
+        assignment_epoch: 1,
+        assignment_revision: Revision::new(1),
+        trigger_event_id: trigger.parse().unwrap(),
+        effective_bundle_hash: canonical_sha256(&bundle).unwrap(),
+        invocation_id: InvocationId::from_u128(0xe101),
+    };
+    assign.payload.insert("agent_id".to_owned(), json!(agent));
+    store
+        .publish_effective_task_bundle(assign.clone(), caller.clone(), preparation, &bundle)
+        .unwrap();
+    let assigned = store.assign_published_task(assign, caller.clone()).unwrap();
+    assert!(matches!(assigned, CommitOutcome::Committed(_)));
+    let waiting_inv: InvocationId = assigned
+        .receipt()
+        .result_ref
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("invocation:"))
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    store
+        .configure_execution_pool(ExecutionPoolParams {
+            pool_id: POOL,
+            requested_limit: 1,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    let attested = store
+        .observe_invocation_admission_eligibility(waiting_inv)
+        .unwrap();
+    assert!(
+        attested.is_some(),
+        "l'affectation en attente doit produire un inventaire d'effets attesté"
+    );
+    waiting_inv
+}
+
+async fn setup_single_seat_wakeup_runtime(
+    store: &Arc<UnleashStore>,
+    directory: &Path,
+    admission: &AdmissionCommit,
+    waiting_inv: InvocationId,
+) -> (Arc<crate::ipc::DaemonRuntimeState>, u64) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    use unleash_domain::DaemonMode;
+
+    let script = directory.join("noop-worker.sh");
+    std::fs::write(&script, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let daemon = blocking({
+        let store = Arc::clone(store);
+        move || store.daemon_state().unwrap()
+    })
+    .await;
+    let state = build_test_runtime_state(
+        Arc::clone(store),
+        &daemon,
+        directory,
+        admission.event_cursor,
+    );
+    state
+        .invocation_workers
+        .wakeup()
+        .select_packaged_worker(script);
+    state.set_mode(DaemonMode::Ready);
+    // Absorber le réveil initial de passage en `ready` (pool encore plein 1/1 -> attente).
+    let (sent_initial, mut done_rx) = state.scheduler_progress();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        done_rx.wait_for(|done| *done >= sent_initial),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let waiting_before: String = blocking({
+        let store = Arc::clone(store);
+        move || {
+            store
+                .read_snapshot(|conn, _| {
+                    conn.query_row(
+                        "SELECT state FROM invocations WHERE invocation_id = ?1",
+                        [waiting_inv.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(Into::into)
+                })
+                .unwrap()
+        }
+    })
+    .await;
+    assert_eq!(waiting_before, "queued");
+    (state, sent_initial)
+}
+
+async fn assert_wakeup_events_and_settled_state(
+    sub: &mut crate::subscriptions::InternalEventSubscription,
+    state: &crate::ipc::DaemonRuntimeState,
+    store: &Arc<UnleashStore>,
+    waiting_inv: InvocationId,
+    sent_after_verdict: u64,
+) {
+    use std::time::Duration;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut published = Vec::new();
+    let mut saw_waiting_admitted = false;
+    while !saw_waiting_admitted {
+        let batch = tokio::time::timeout_at(deadline, sub.next_events())
+            .await
+            .unwrap()
+            .unwrap();
+        saw_waiting_admitted = batch.iter().any(|ev| {
+            ev.event_type == "InvocationAdmitted" && ev.aggregate_id == waiting_inv.as_uuid()
+        });
+        published.extend(batch);
+    }
+
+    let event_types: Vec<_> = published.iter().map(|ev| ev.event_type.as_str()).collect();
+    for expected in [
+        "InvocationStarted",
+        "TaskStarted",
+        "ContractEvaluated",
+        "InvocationCompleted",
+        "TaskCompleted",
+        "RunTerminated",
+        "InvocationAdmitted",
+    ] {
+        assert!(
+            event_types.contains(&expected),
+            "événement attendu absent de SubscriptionHub : {expected} dans {event_types:?}"
+        );
+    }
+
+    let (sent_final, mut done_final) = state.scheduler_progress();
+    assert!(
+        sent_final > sent_after_verdict,
+        "finish_native_sequence doit réveiller l'ordonnanceur"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        done_final.wait_for(|done| *done >= sent_final),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let (sent_quiescent, done_quiescent) = state.scheduler_progress();
+    assert_eq!(sent_quiescent, sent_final);
+    assert_eq!(*done_quiescent.borrow(), sent_final);
+
+    let (occupation, waiting_after) = blocking({
+        let store = Arc::clone(store);
+        move || {
+            let occupation = store.execution_pool_state(POOL).unwrap().current_occupation;
+            let waiting_after: String = store
+                .read_snapshot(|conn, _| {
+                    conn.query_row(
+                        "SELECT state FROM invocations WHERE invocation_id = ?1",
+                        [waiting_inv.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(Into::into)
+                })
+                .unwrap();
+            (occupation, waiting_after)
+        }
+    })
+    .await;
+    assert_eq!(occupation, 1);
+    assert_eq!(waiting_after, "admitted");
+}
+
+async fn drain_and_shutdown_runtime(
+    state: Arc<crate::ipc::DaemonRuntimeState>,
+    store: Arc<UnleashStore>,
+) {
+    use std::time::Duration;
+
+    state.mark_draining();
+    assert!(state.invocation_workers.close_and_wait().await);
+    for _ in 0..100 {
+        if Arc::strong_count(&state) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Zéro cycle `Arc<DaemonRuntimeState>` : `try_unwrap` libère l'état et le Store.
+    let owned_state = Arc::try_unwrap(state)
+        .unwrap_or_else(|_| panic!("aucun cycle Arc<DaemonRuntimeState> ne doit subsister"));
+    drop(owned_state);
+    for _ in 0..100 {
+        if Arc::strong_count(&store) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    blocking(move || {
+        Arc::try_unwrap(store).ok().unwrap().shutdown().unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn t_e1_native_sequence_completion_publishes_events_and_wakes_waiting_queue() {
+    use std::collections::BTreeSet;
+
+    let directory = local_test_dir("e1-native-sequence-wakeup").unwrap();
+    let path = directory.path().to_path_buf();
+    let (store, admission, waiting_inv, prep_frame, header_frame) = blocking(move || {
+        let (fixture, admission) = prepare_native_sequence_admission(&path);
+        let waiting_inv = seed_waiting_task_on_single_seat_pool(&fixture);
+        let store = Arc::new(fixture.store);
+        assert_eq!(
+            store.execution_pool_state(POOL).unwrap().current_occupation,
+            1
+        );
+        assert_eq!(
+            store.queued_task_assignments().unwrap(),
+            BTreeSet::from([waiting_inv])
+        );
+        let (prep_frame, header_frame, _) = prepare_frame(&store, admission.clone()).unwrap();
+        (store, admission, waiting_inv, prep_frame, header_frame)
+    })
+    .await;
+
+    let pending = super::spawn_paused_shell_pending_worker(prep_frame, header_frame).unwrap();
+    let preparation = pending.preparation().clone();
+    let wire_version = pending.ready().wire_version;
+    let observation = pending.process_observation();
+    let start_cursor = blocking({
+        let store = Arc::clone(&store);
+        let preparation = preparation.clone();
+        let observation = observation.clone();
+        move || {
+            store
+                .commit_invocation_worker_running(preparation, observation)
+                .unwrap()
+        }
+    })
+    .await;
+
+    let (state, sent_initial) =
+        setup_single_seat_wakeup_runtime(&store, directory.path(), &admission, waiting_inv).await;
+    let mut sub = state.subscriptions.observe_internal();
+    let sink = super::WorkerEventSink::new(
+        Arc::clone(&state.subscriptions),
+        Arc::clone(&state.last_published_seq),
+        {
+            let weak_state = Arc::downgrade(&state);
+            move || {
+                if let Some(state) = weak_state.upgrade() {
+                    state.wake_scheduler();
+                }
+            }
+        },
+    );
+    sink.publish_admitted_step(&store, admission.event_cursor, Ok(start_cursor))
+        .await;
+
+    let expected_sha = canonical_sha256(preparation.workflow_task().unwrap().inputs()).unwrap();
+    let output_json = json!({ "sha256": expected_sha }).to_string();
+    let digest = blocking({
+        let store = Arc::clone(&store);
+        let preparation = preparation.clone();
+        let observation = observation.clone();
+        move || {
+            store
+                .record_invocation_output_candidate(
+                    preparation,
+                    start_cursor,
+                    observation,
+                    output_json.as_bytes(),
+                )
+                .unwrap()
+        }
+    })
+    .await;
+    let completion = super::record_output_contract_verdict(
+        &store,
+        &preparation,
+        (start_cursor, observation),
+        wire_version,
+        digest,
+        Some(&sink),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (sent_after_verdict, _) = state.scheduler_progress();
+    assert_eq!(
+        sent_after_verdict, sent_initial,
+        "le verdict de sortie seul ne réveille pas l'ordonnanceur"
+    );
+
+    let worker = super::running_worker_from_pending(pending, start_cursor, &store, Some(sink));
+    worker
+        .close_with_completion(Some(completion))
+        .await
+        .unwrap();
+
+    assert_wakeup_events_and_settled_state(
+        &mut sub,
+        &state,
+        &store,
+        waiting_inv,
+        sent_after_verdict,
+    )
+    .await;
+    drop(sub);
+    drain_and_shutdown_runtime(state, store).await;
+}
+
+#[tokio::test]
+async fn t_e1_channel_closed_publishes_reconciling_without_waking_scheduler() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    let directory = local_test_dir("e1-channel-closed-publish").unwrap();
+    let path = directory.path().to_path_buf();
+    let (store, admission, prep_frame, header_frame) = blocking(move || {
+        let (fixture, admission) = prepare_native_sequence_admission(&path);
+        let store = Arc::new(fixture.store);
+        let (prep_frame, header_frame, _) = prepare_frame(&store, admission.clone()).unwrap();
+        (store, admission, prep_frame, header_frame)
+    })
+    .await;
+    let pending = super::spawn_paused_shell_pending_worker(prep_frame, header_frame).unwrap();
+    let preparation = pending.preparation().clone();
+    let observation = pending.process_observation();
+    let start_cursor = blocking({
+        let store = Arc::clone(&store);
+        move || {
+            store
+                .commit_invocation_worker_running(preparation, observation)
+                .unwrap()
+        }
+    })
+    .await;
+
+    let subscriptions = crate::subscriptions::SubscriptionHub::new(32);
+    let mut sub = subscriptions.observe_internal();
+    let last_published_seq = Arc::new(AsyncMutex::new(Some((
+        start_cursor.stream_id,
+        start_cursor.sequence.as_u64().saturating_sub(1),
+    ))));
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let sink = super::WorkerEventSink::new(
+        Arc::clone(&subscriptions),
+        Arc::clone(&last_published_seq),
+        {
+            let wake_count = Arc::clone(&wake_count);
+            move || {
+                wake_count.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+    );
+    sink.publish_admitted_step(&store, admission.event_cursor, Ok(start_cursor))
+        .await;
+    let start_batch = tokio::time::timeout(Duration::from_secs(5), sub.next_events())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        start_batch
+            .iter()
+            .map(|ev| ev.event_type.as_str())
+            .collect::<Vec<_>>(),
+        ["InvocationStarted", "TaskStarted"]
+    );
+
+    let worker = super::running_worker_from_pending(pending, start_cursor, &store, Some(sink));
+    worker.close_with_completion(None).await.unwrap();
+
+    let batch = tokio::time::timeout(Duration::from_secs(5), sub.next_events())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(
+        batch.first().map(|ev| ev.event_type.as_str()),
+        Some("InvocationReconciling")
+    );
+    assert_eq!(
+        batch.first().map(|ev| ev.aggregate_id),
+        Some(admission.unit.id())
+    );
+    assert_eq!(
+        *last_published_seq.lock().await,
+        batch.first().map(|ev| (ev.stream_id, ev.sequence.as_u64()))
+    );
+    assert_eq!(wake_count.load(Ordering::SeqCst), 0);
+    let occupation = blocking({
+        let store = Arc::clone(&store);
+        move || store.execution_pool_state(POOL).unwrap().current_occupation
+    })
+    .await;
+    assert_eq!(occupation, 1);
+
+    drop(sub);
+    blocking(move || {
+        Arc::try_unwrap(store).ok().unwrap().shutdown().unwrap();
+    })
+    .await;
+}

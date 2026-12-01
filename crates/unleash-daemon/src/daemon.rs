@@ -904,6 +904,18 @@ impl UnleashDaemon {
             drain_started_tx,
             stop_tx: stop_tx.clone(),
         });
+        let weak_state = Arc::downgrade(&state);
+        state
+            .invocation_workers
+            .bind_event_sink(crate::worker_launch::WorkerEventSink::new(
+                Arc::clone(&subscriptions),
+                Arc::clone(&state.last_published_seq),
+                move || {
+                    if let Some(state) = weak_state.upgrade() {
+                        state.wake_scheduler();
+                    }
+                },
+            ));
         // REQ-SEC-003 : nature du coffre fournisseur et validation TLS des sondes distantes ;
         // aucune valeur secrète n'est lue ici.
         tracing::debug!(

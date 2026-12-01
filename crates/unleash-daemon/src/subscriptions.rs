@@ -165,6 +165,18 @@ impl InternalEventSubscription {
             events=self.receiver.recv()=>events.map(|_|()).ok_or(()),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) async fn next_events(&mut self) -> Option<Vec<EventEnvelope>> {
+        if self.receiver.is_closed() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = self.aborted.notified() => None,
+            events = self.receiver.recv() => events,
+        }
+    }
 }
 
 impl Drop for InternalEventSubscription {

@@ -1124,6 +1124,15 @@ impl UnleashStore {
         })
     }
 
+    /// Lit le curseur du dernier événement engagé sur le flux courant du Store.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la lecture `SQLite` échoue.
+    pub fn latest_event_cursor(&self) -> Result<unleash_protocol::EventCursor, StoreError> {
+        self.project_snapshot(|_| Ok(()))
+            .map(|projection| projection.cursor)
+    }
+
     /// Loue le prochain lot ordonné d'entrées `outbox` admissibles (1 en vol par `(destination, aggregate_id)`,
     /// parallélisme global <= 32, exclusion des scopes gelés après restore).
     ///

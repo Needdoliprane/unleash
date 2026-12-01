@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use std::time::Duration;
 
@@ -17,7 +17,9 @@ use unleash_store::{
 
 use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
 use crate::scheduler_wakeup::SchedulerWakeup;
-use crate::worker_launch::{InvocationWorkerStep, WorkerLaunchError, prepare_invocation_worker};
+use crate::worker_launch::{
+    InvocationWorkerStep, WorkerEventSink, WorkerLaunchError, prepare_invocation_worker,
+};
 use unleash_scheduler::Decision;
 
 /// Contrôleur des workers d'invocation d'une incarnation du daemon.
@@ -31,6 +33,7 @@ pub(crate) struct ManagedWorkers(Arc<WorkerSet>);
 struct WorkerSet {
     tasks: Mutex<WorkerTasks>,
     wakeup: SchedulerWakeup,
+    event_sink: OnceLock<WorkerEventSink>,
 }
 
 #[derive(Default)]
@@ -80,6 +83,15 @@ impl ManagedWorkers {
         &self.0.wakeup
     }
 
+    /// Lie le puits de publication d'événements et de réveil ordonnanceur.
+    pub(crate) fn bind_event_sink(&self, sink: WorkerEventSink) {
+        let _ = self.0.event_sink.set(sink);
+    }
+
+    fn event_sink(&self) -> Option<WorkerEventSink> {
+        self.0.event_sink.get().cloned()
+    }
+
     pub(crate) async fn start(
         &self,
         store: Arc<UnleashStore>,
@@ -89,10 +101,18 @@ impl ManagedWorkers {
     ) -> Result<Started, WorkerLaunchError> {
         let gate = draining.clone();
         let executable = executable.to_path_buf();
+        let event_sink = self.event_sink();
         self.track(&gate, move |reply| {
-            run_worker(store, admission, executable, draining, move |start| {
-                let _ = reply.send(start);
-            })
+            run_worker(
+                store,
+                admission,
+                executable,
+                draining,
+                event_sink,
+                move |start| {
+                    let _ = reply.send(start);
+                },
+            )
         })
         .await?
     }
@@ -136,6 +156,7 @@ impl ManagedWorkers {
         } = request;
         let gate = draining.clone();
         let executable = executable.to_path_buf();
+        let event_sink = self.event_sink();
         self.track(&gate, move |reply| async move {
             if *draining.borrow() {
                 let _ = reply.send(Err(WorkerLaunchError::Draining));
@@ -165,6 +186,7 @@ impl ManagedWorkers {
                 (*admission).clone(),
                 executable,
                 draining,
+                event_sink,
                 move |start| {
                     let _ = reply.send(Ok(InvocationWorkerStep::Admitted { admission, start }));
                 },
@@ -215,12 +237,14 @@ async fn run_worker(
     admission: AdmissionCommit,
     executable: PathBuf,
     mut draining: watch::Receiver<bool>,
+    event_sink: Option<WorkerEventSink>,
     report: impl FnOnce(Result<Started, WorkerLaunchError>),
 ) -> Result<(), WorkerLaunchError> {
     if *draining.borrow() {
         report(Err(WorkerLaunchError::Draining));
         return Ok(());
     }
+    let admission_cursor = admission.event_cursor;
     let pending = match prepare_invocation_worker(Arc::clone(&store), admission, &executable).await
     {
         Ok(pending) => pending,
@@ -236,9 +260,28 @@ async fn run_worker(
         .await
     {
         Ok(worker) => worker,
-        Err(error) => return report_start_error(report, error),
+        Err(error) => {
+            if let Some(sink) = event_sink.as_ref()
+                && matches!(
+                    error,
+                    WorkerLaunchError::ContinuationUnknown { .. }
+                        | WorkerLaunchError::ContinuationNotRecorded { .. }
+                        | WorkerLaunchError::ProcessExitUnconfirmed
+                )
+            {
+                sink.publish_admitted_step(&store, admission_cursor, Err(&error))
+                    .await;
+            }
+            return report_start_error(report, error);
+        }
     };
-    report(Ok((worker.start_cursor(), identity)));
+    let start_cursor = worker.start_cursor();
+    if let Some(sink) = event_sink.as_ref() {
+        sink.publish_admitted_step(&store, admission_cursor, Ok(start_cursor))
+            .await;
+    }
+    worker.attach_event_sink(event_sink);
+    report(Ok((start_cursor, identity)));
     let completion = match worker
         .collect_output_until_shutdown(wait_for_drain(&mut draining))
         .await
