@@ -48,7 +48,8 @@ use unleash_store::security_recovery_ext::{
 use unleash_store::{
     AggregateKind, AlertSeverity, CallerAuthority, CallerRole, CommandMutation, EventAppendSpec,
     NewAlertSpec, ObjectState, PolicyIsolationMode, PrepareObjectRequest,
-    PublishObjectReferenceRequest, SnapshotProjection, StoreError, UnleashStore,
+    PublishObjectReferenceRequest, ReceiptInspectionOutcome, SnapshotProjection, StoreError,
+    UnleashStore,
 };
 use uuid::Uuid;
 
@@ -1650,10 +1651,10 @@ fn wire_sidecar_path(
     command_id: CommandId,
 ) -> PathBuf {
     let actor_hash = Sha256Digest::from_bytes(actor_id.as_str().as_bytes());
-    let actor_hex = actor_hash
-        .as_prefixed_str()
+    let actor_prefixed = actor_hash.as_prefixed_str();
+    let actor_hex = actor_prefixed
         .strip_prefix("sha256:")
-        .unwrap_or_else(|| actor_hash.as_prefixed_str());
+        .unwrap_or(&actor_prefixed);
     data_root
         .join("ipc-wire-digests")
         .join(actor_hex)
@@ -1715,7 +1716,8 @@ pub(super) fn write_wire_sidecar(
         wire_digest,
     };
     let bytes = serde_json::to_vec(&record)?;
-    unleash_platform::write_private_file_atomic(&path, &bytes).map_err(StoreError::Io)?;
+    unleash_platform::write_private_file_atomic(&path, &bytes)
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
     Ok(())
 }
 
@@ -5457,9 +5459,10 @@ async fn signal_process_host_stop_if_present(
             })
             .map_err(|e| format!("appel Stop hôte '{host_id}': {e}"))?;
         match response {
-            unleash_process_host::HostResponse::Error { code, message } => {
-                Err(format!("rejet hôte '{host_id}' ({code:?}): {message}"))
-            }
+            unleash_process_host::HostResponse::Error { error } => Err(format!(
+                "rejet hôte '{host_id}' ({:?}): {}",
+                error.code, error.message
+            )),
             _ => Ok(()),
         }
     })
@@ -5723,7 +5726,7 @@ fn validate_compaction_session_conn(
     match daemon.mode {
         DaemonMode::Ready | DaemonMode::Degraded => {}
         DaemonMode::ReadOnlyRecovery => {
-            return Err(StoreError::ReadOnlyRecovery(
+            return Err(StoreError::RecoveryInProgress(
                 "daemon en mode read_only_recovery".to_owned(),
             ));
         }

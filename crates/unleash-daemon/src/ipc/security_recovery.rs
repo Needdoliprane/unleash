@@ -29,7 +29,6 @@ use unleash_protocol::dto::{
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, QueryEnvelope,
     QueryResponse, ReasonCode, ReceiptState, RetryClass, canonical_sha256,
-    compute_command_digest_v2,
 };
 use unleash_store::decisions::{DeclassificationVerdict, RecordDeclassificationDecisionRequest};
 use unleash_store::security_recovery_ext::{
