@@ -90,6 +90,22 @@ impl AuthVerifierPort for TestAuthVerifier {
                 allowed_projects: Some(allowed),
             });
         }
+        if hello.capabilities.iter().any(|c| c == "scope:other") {
+            let mut caps = HashSet::new();
+            caps.insert(Capability::QueryState);
+            caps.insert(Capability::ManageProjects);
+            caps.insert(Capability::ManageMissions);
+            let mut allowed = HashSet::new();
+            allowed.insert(ProjectId::from_u128(0xBAD1));
+            return Ok(AuthenticatedSession {
+                peer_creds: peer,
+                client_kind: hello.client_kind,
+                actor_ref: format!("scoped-other:uid:{}", peer.uid),
+                actor_id: ActorId::new(format!("scoped-other:uid:{}", peer.uid)).unwrap(),
+                capabilities: caps,
+                allowed_projects: Some(allowed),
+            });
+        }
         if hello.client_kind == ClientKind::Worker
             && hello.capabilities.iter().any(|c| c == "harness:service")
         {
@@ -101,6 +117,23 @@ impl AuthVerifierPort for TestAuthVerifier {
                 client_kind: ClientKind::Worker,
                 actor_ref: String::from(HARNESS_SERVICE_PRINCIPAL),
                 actor_id: ActorId::new(HARNESS_SERVICE_PRINCIPAL).unwrap(),
+                capabilities: caps,
+                allowed_projects: None,
+            });
+        }
+        if let Some(agent_cap) = hello
+            .capabilities
+            .iter()
+            .find(|c| c.starts_with("worker:agent:"))
+            && hello.client_kind == ClientKind::Worker
+        {
+            let mut caps = HashSet::new();
+            caps.insert(Capability::WorkerReport);
+            return Ok(AuthenticatedSession {
+                peer_creds: peer,
+                client_kind: ClientKind::Worker,
+                actor_ref: agent_cap.clone(),
+                actor_id: ActorId::new(agent_cap).unwrap(),
                 capabilities: caps,
                 allowed_projects: None,
             });
@@ -845,7 +878,7 @@ async fn t_3b_d_01_studio_roles_skills_evals_diff_usages_and_replay() {
         0x129,
         Some(proj_a),
         role_uuid.as_uuid(),
-        Revision::new(1),
+        Revision::new(2),
         "RevokeRoleVersion",
         json!({"registry_version_id": role_uuid, "reason": "révocation test"}),
     );
@@ -1218,7 +1251,7 @@ async fn t_3b_d_02_late_binding_and_worker_claim_observation_judgment() {
                     "INSERT INTO invocation_attempts(
                         attempt_id, invocation_id, ordinal, authority_generation, daemon_epoch,
                         fence, process_id, state, started_at_ms
-                     ) VALUES(?1, ?2, 1, ?3, 1, 1, 'pid:1', 'running', ?4)",
+                     ) VALUES(?1, ?2, 1, ?3, 1, 1, NULL, 'running', ?4)",
                     rusqlite::params![attempt_id.to_string(), inv_id.to_string(), auth_gen, now.as_i64()],
                 )?;
                 for (aid, state) in [
@@ -1251,6 +1284,31 @@ async fn t_3b_d_02_late_binding_and_worker_claim_observation_judgment() {
                         ],
                     )?;
                 }
+                let proc_id = String::from("proc-worker-1");
+                tx.execute(
+                    "INSERT INTO processes(
+                        process_id, action_id, process_run_uuid, authority_generation, host_id,
+                        pid, pgid, boot_identity, start_identity, identity_backend, owner_uid,
+                        cwd_ref, worktree_id, state, last_observed_at_ms
+                     ) VALUES(
+                        ?1, ?2, ?3, ?4, 'local',
+                        ?5, ?5, NULL, NULL, 'procfs', ?6,
+                        '/tmp', NULL, 'live', ?7
+                     )",
+                    rusqlite::params![
+                        proc_id,
+                        inv_action_ok.to_string(),
+                        Uuid::from_u128(0x2020_0030).to_string(),
+                        auth_gen,
+                        i64::from(std::process::id()),
+                        i64::from(effective_uid()),
+                        now.as_i64(),
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE invocation_attempts SET process_id = ?1 WHERE attempt_id = ?2",
+                    rusqlite::params![proc_id, attempt_id.to_string()],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -1297,8 +1355,14 @@ async fn t_3b_d_02_late_binding_and_worker_claim_observation_judgment() {
     .unwrap();
     let forbidden_proj = ProjectId::from_u128(0xBAD1);
     let mut scoped_other = UnleashClient::connect(
-        ClientConfig::new(sock, ClientKind::Cli, "test")
+        ClientConfig::new(sock.clone(), ClientKind::Cli, "test")
             .with_capabilities(vec![String::from("scope:a")]),
+    )
+    .await
+    .unwrap();
+    let mut scoped_forbidden = UnleashClient::connect(
+        ClientConfig::new(sock, ClientKind::Cli, "test")
+            .with_capabilities(vec![String::from("scope:other")]),
     )
     .await
     .unwrap();
@@ -1493,6 +1557,59 @@ async fn t_3b_d_02_late_binding_and_worker_claim_observation_judgment() {
             .await,
         ErrorCode::CapabilityDenied,
     );
+
+    // Tentative post-récupération ('reconciling'/'suspect') refusée tant que le worker n'est pas actif
+    assert_ipc_error(
+        worker
+            .send_command(&cmd_env(
+                &worker,
+                0x2403,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordClaim",
+                valid_claim_payload.clone(),
+            ))
+            .await,
+        ErrorCode::CapabilityDenied,
+    );
+
+    // Enregistrer la tentative active et le processus worker vivant pour l'époque courante du daemon
+    {
+        let db_path = data.path().join("unleash-authority.db");
+        let auth_now = handle.authority_generation().to_string();
+        let epoch_now = i64::try_from(handle.daemon_epoch().as_u64()).unwrap();
+        let inv_str = inv_id.to_string();
+        let att_str = attempt_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            tx.execute(
+                "UPDATE invocations SET state = 'running' WHERE invocation_id = ?1",
+                [&inv_str],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE invocation_attempts
+                    SET state = 'running', authority_generation = ?1, daemon_epoch = ?2
+                  WHERE attempt_id = ?3",
+                rusqlite::params![auth_now, epoch_now, att_str],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE processes
+                    SET state = 'live', authority_generation = ?1
+                  WHERE process_id = 'proc-worker-1'",
+                [&auth_now],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     // 3. RecordClaim valide depuis Worker authentifié + replay idempotent
     let claim_cmd = cmd_env(
@@ -1706,13 +1823,258 @@ async fn t_3b_d_02_late_binding_and_worker_claim_observation_judgment() {
             .await,
         ErrorCode::ScopeDenied,
     );
+    assert_query_ipc_error(
+        scoped_forbidden
+            .query(&query_env(
+                0x2811,
+                None,
+                "ReadEvidence",
+                json!({"evidence_id": claim_ev_id}),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    assert_query_ipc_error(
+        scoped_forbidden
+            .query(&query_env(
+                0x2812,
+                None,
+                "GetBinding",
+                json!({"run_id": RUN, "slot_id": "future"}),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
 
+    // 7. M1 Durcissement Worker & RecordJudgment tous verdicts + tous claims/observations
+    let sock_m1 = handle.socket_path().to_path_buf();
+    let mut worker_bad_agent = UnleashClient::connect(
+        ClientConfig::new(sock_m1, ClientKind::Worker, "spoof").with_capabilities(vec![format!(
+            "worker:agent:{}",
+            Uuid::from_u128(0xDEAD_0001)
+        )]),
+    )
+    .await
+    .unwrap();
+    assert_ipc_error(
+        worker_bad_agent
+            .send_command(&cmd_env(
+                &worker_bad_agent,
+                0x2901,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordClaim",
+                valid_claim_payload.clone(),
+            ))
+            .await,
+        ErrorCode::CapabilityDenied,
+    );
+
+    let err_contract = assert_ipc_error(
+        harness
+            .send_command(&cmd_env(
+                &harness,
+                0x2902,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordJudgment",
+                json!({
+                    "contract_ref": {"kind": "contract", "id": "contract.unknown", "version": "1"},
+                    "subject": valid_claim_payload["subject"],
+                    "verdict": "violated",
+                    "observation_ids": [obs_ev_id],
+                    "claim_ids": [claim_ev_id],
+                    "reason": "must still validate contract_ref on violated",
+                    "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+                    "run_id": RUN
+                }),
+            ))
+            .await,
+        ErrorCode::ContractViolation,
+    );
+    assert_eq!(err_contract.reason_code, Some(ReasonCode::ContractRejected));
+
+    let err_claim_missing = assert_ipc_error(
+        harness
+            .send_command(&cmd_env(
+                &harness,
+                0x2903,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordJudgment",
+                json!({
+                    "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+                    "subject": valid_claim_payload["subject"],
+                    "verdict": "unknown",
+                    "observation_ids": [obs_ev_id],
+                    "claim_ids": [claim_ev_id, Uuid::new_v4()],
+                    "reason": "must check ALL claim_ids not just first",
+                    "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+                    "run_id": RUN
+                }),
+            ))
+            .await,
+        ErrorCode::ContractViolation,
+    );
+    assert_eq!(
+        err_claim_missing.reason_code,
+        Some(ReasonCode::EvidenceUnavailable)
+    );
+
+    let err_obs_missing = assert_ipc_error(
+        harness
+            .send_command(&cmd_env(
+                &harness,
+                0x2904,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordJudgment",
+                json!({
+                    "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+                    "subject": valid_claim_payload["subject"],
+                    "verdict": "violated",
+                    "observation_ids": [obs_ev_id, Uuid::new_v4()],
+                    "claim_ids": [claim_ev_id],
+                    "reason": "must validate ALL observation_ids on non-satisfied",
+                    "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+                    "run_id": RUN
+                }),
+            ))
+            .await,
+        ErrorCode::ContractViolation,
+    );
+    assert_eq!(
+        err_obs_missing.reason_code,
+        Some(ReasonCode::EvidenceUnavailable)
+    );
+
+    drop(worker_bad_agent);
+    drop(scoped_forbidden);
     drop(scoped_other);
     drop(harness);
     drop(worker);
     drop(gui);
     drop(tui);
     drop(cli);
+    handle
+        .shutdown_graceful("pause propagation StorageCorrupt M1")
+        .await
+        .unwrap();
+
+    // Injecter un claim CAS non-JSON et vérifier que RecordJudgment propage `StorageCorrupt` (sans masquer via `if let Ok`)
+    let corrupt_claim_id = EvidenceId::from_u128(0x2999_0001);
+    {
+        let mut sc = StoreConfig::new(data.path());
+        sc.owner_uid = effective_uid();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(sc).unwrap();
+            let raw_hash = stage_cas_object(
+                &store,
+                b"not-valid-json{{{",
+                "application/json",
+                "evidence",
+                &corrupt_claim_id.to_string(),
+            );
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    tx.execute(
+                        "INSERT INTO evidence(
+                            evidence_id, kind, action_id, run_id, snapshot_ref, object_hash,
+                            producer_id, observed_at_ms, schema_version, supersedes_id, availability
+                         ) VALUES(?1, 'claim', ?2, ?3, ?4, ?5, ?6, ?7, 1, NULL, 'available')",
+                        rusqlite::params![
+                            corrupt_claim_id.to_string(),
+                            inv_action_ok.to_string(),
+                            RUN.to_string(),
+                            snap_id,
+                            raw_hash.as_prefixed_str(),
+                            format!("worker:uid:{}", effective_uid()),
+                            now.as_i64(),
+                        ],
+                    )?;
+                    // Fermer aussi la tentative d'invocation pour prouver le refus sur tentative terminée
+                    tx.execute(
+                        "UPDATE invocation_attempts SET state = 'ended' WHERE attempt_id = ?1",
+                        [attempt_id.to_string()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        auth_verifier: Arc::new(TestAuthVerifier {
+            allowed_project: proj_a,
+        }),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon attendu redémarré");
+    };
+    let sock2 = handle.socket_path().to_path_buf();
+    let mut harness2 = UnleashClient::connect(
+        ClientConfig::new(sock2.clone(), ClientKind::Worker, "test")
+            .with_capabilities(vec![String::from("harness:service")]),
+    )
+    .await
+    .unwrap();
+    let mut worker2 = UnleashClient::connect(ClientConfig::new(sock2, ClientKind::Worker, "test"))
+        .await
+        .unwrap();
+
+    let corrupt_err = assert_ipc_error(
+        harness2
+            .send_command(&cmd_env(
+                &harness2,
+                0x2905,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordJudgment",
+                json!({
+                    "contract_ref": {"kind": "contract", "id": "contract.fixture", "version": "1"},
+                    "subject": valid_claim_payload["subject"],
+                    "verdict": "unknown",
+                    "observation_ids": [obs_ev_id],
+                    "claim_ids": [corrupt_claim_id],
+                    "reason": "must propagate StorageCorrupt",
+                    "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+                    "run_id": RUN
+                }),
+            ))
+            .await,
+        ErrorCode::InternalFailure,
+    );
+    assert_eq!(corrupt_err.reason_code, Some(ReasonCode::StorageCorrupt));
+
+    assert_ipc_error(
+        worker2
+            .send_command(&cmd_env(
+                &worker2,
+                0x2906,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "RecordClaim",
+                valid_claim_payload,
+            ))
+            .await,
+        ErrorCode::CapabilityDenied,
+    );
+
+    drop(worker2);
+    drop(harness2);
     handle
         .shutdown_graceful("test worker 3B-D terminé")
         .await
@@ -2147,7 +2509,7 @@ async fn t_3b_d_03_knowledge_reports_redaction_and_git_integration() {
                 json!({"report_id": rep_b_id}),
             ))
             .await,
-        ErrorCode::ScopeDenied,
+        ErrorCode::NotFoundOrHidden,
     );
 
     // 5. ExportReport & ExportBundle + vérification ZÉRO fuite de secrets
@@ -2328,7 +2690,11 @@ async fn t_3b_d_03_knowledge_reports_redaction_and_git_integration() {
         "PublishIntegration",
         json!({"target_ref": "refs/heads/integration_ok", "candidate_id": cand_fail_uuid.to_string()}),
     );
-    assert!(cli.send_command(&pub_moved).await.is_err());
+    let err_moved = assert_ipc_error(
+        cli.send_command(&pub_moved).await,
+        ErrorCode::RevisionConflict,
+    );
+    assert_eq!(err_moved.reason_code, Some(ReasonCode::TargetMoved));
     let gi_failed: GetIntegrationResponse = serde_json::from_value(
         cli.query(&query_env(
             0x346,
@@ -2442,11 +2808,14 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
         .await
         .unwrap();
 
+    let acc_agg = Uuid::from_u128(0x4200_0001);
+    let acc_id = acc_agg.to_string();
     let (obj_hash_a, obj_hash_b, len_a, len_b) = {
         let cfg = bench.store_config();
         let sa = snap_a_id.clone();
         let sb = snap_b_id.clone();
         let sec = sec_ref_id.clone();
+        let acc_target = acc_id.clone();
         tokio::task::spawn_blocking(move || {
             let store = UnleashStore::open(cfg).unwrap();
             let bytes_a = b"# Spec A\nArchitecture sans secret\n";
@@ -2464,8 +2833,8 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
                             secret_ref_id, opaque_secret_ref, namespace, purpose, secret_kind,
                             target_kind, target_id, scope_kind, scope_id, backend_kind,
                             status, revision, created_at_ms, updated_at_ms
-                         ) VALUES(?1, ?1, 'connectors', 'connector_auth', 'api_token', 'connector', 'acc-1', 'user', 'default', 'local_keyring', 'active', 1, ?2, ?2)",
-                        rusqlite::params![sec, now.as_i64()],
+                         ) VALUES(?1, ?1, 'connectors', 'connector_auth', 'api_token', 'connector', ?2, 'user', 'default', 'local_keyring', 'active', 1, ?3, ?3)",
+                        rusqlite::params![sec, acc_target, now.as_i64()],
                     )?;
                     Ok(())
                 })
@@ -2519,7 +2888,13 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
         serde_json::to_value(conn_proj.state).unwrap(),
         serde_json::to_value(AccountConnectionState::UserActionRequired).unwrap()
     );
-    assert!(conn_proj.consent_url.is_some());
+    let consent_url = conn_proj.consent_url.as_deref().unwrap();
+    assert!(consent_url.starts_with("https://accounts.google.com/"));
+    assert!(consent_url.contains("code_challenge="));
+    assert!(consent_url.contains("code_challenge_method=S256"));
+    assert!(consent_url.contains("redirect_uri=http%3A%2F%2F127.0.0.1"));
+    assert!(consent_url.contains("state="));
+    assert!(!consent_url.contains("code_verifier"));
 
     // ScopeDenied pour scoped_a sur GetAccountConnection
     assert_query_ipc_error(
@@ -2818,7 +3193,7 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
     .unwrap();
     assert_eq!(got_res.resource_id, res_a_id);
 
-    // res_b appartient uniquement à proj_b -> refusé à scoped_a
+    // res_b appartient uniquement à proj_b -> refusé à scoped_a sans fuite d'oracle
     assert_query_ipc_error(
         scoped_a
             .query(&query_env(
@@ -2828,7 +3203,7 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
                 json!({"resource_id": res_b_id}),
             ))
             .await,
-        ErrorCode::ScopeDenied,
+        ErrorCode::NotFoundOrHidden,
     );
 
     let preview: PreviewResourceResponse = serde_json::from_value(
@@ -2980,6 +3355,1042 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
     assert_eq!(watch_state, "paused");
     assert_eq!(sec_status, "revoked_local");
     assert_eq!(sec_remote, "pending");
+
+    let cfg = bench.store_config();
+    let replay_leak: i64 = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(cfg).unwrap();
+        let cnt: i64 = store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM object_references WHERE owner_kind = 'ipc_wire_replay'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        store.shutdown().unwrap();
+        cnt
+    })
+    .await
+    .unwrap();
+    assert_eq!(replay_leak, 0, "aucun hack ipc_wire_replay ne doit exister");
+}
+
+// ============================================================================
+// TEST 5 : Durcissements revue (E4, B1, B3, B4, M1, E1, M4, S2 non-oracle)
+// ============================================================================
+
+#[tokio::test]
+async fn t_3b_d_05_review_guards_scopes_exports_and_redaction() {
+    let proj_a = ProjectId::from_u128(0x50A1);
+    let proj_b = ProjectId::from_u128(0x50B2);
+    let bench = TestBench::new("w3bd-rev5", proj_a);
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+
+    for (idx, pid) in [proj_a, proj_b].into_iter().enumerate() {
+        let env = cmd_env(
+            &cli,
+            0x5000 + u128::try_from(idx).unwrap(),
+            Some(pid),
+            pid.as_uuid(),
+            Revision::INITIAL,
+            "CreateProject",
+            json!({"name": format!("RevProj-{idx}"), "weight": 1}),
+        );
+        cli.send_command(&env).await.unwrap();
+    }
+
+    let auth_gen = cli.hello().authority_generation;
+    let disc_a = DiscoveryReceiptId::from_u128(0x50D1);
+    let disc_b = DiscoveryReceiptId::from_u128(0x50D2);
+    drop(cli);
+    handle.shutdown_graceful("seed rev5").await.unwrap();
+
+    {
+        let cfg = bench.store_config();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            seed_discovery_receipt(&store, disc_a, proj_a, auth_gen);
+            seed_discovery_receipt(&store, disc_b, proj_b, auth_gen);
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let mut scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+
+    // 1. E4 : StaleAuthorityGeneration DOIT primer sur aggregate_id nul et champs invalides
+    let mut stale_nil_cmd = cmd_env(
+        &cli,
+        0x5101,
+        Some(proj_a),
+        Uuid::nil(),
+        Revision::INITIAL,
+        "CreateRoleDraft",
+        json!({}),
+    );
+    stale_nil_cmd.authority_generation =
+        unleash_domain::AuthorityGeneration::from_u128(0xDEAD_BEEF);
+    let e1 = assert_ipc_error(
+        cli.send_command(&stale_nil_cmd).await,
+        ErrorCode::StaleFence,
+    );
+    assert_eq!(e1.reason_code, Some(ReasonCode::StaleAuthorityGeneration));
+
+    let mut stale_conn_cmd = cmd_env(
+        &cli,
+        0x5102,
+        None,
+        Uuid::nil(),
+        Revision::INITIAL,
+        "ConnectAccount",
+        json!({}),
+    );
+    stale_conn_cmd.authority_generation =
+        unleash_domain::AuthorityGeneration::from_u128(0xDEAD_BEEF);
+    let e2 = assert_ipc_error(
+        cli.send_command(&stale_conn_cmd).await,
+        ErrorCode::StaleFence,
+    );
+    assert_eq!(e2.reason_code, Some(ReasonCode::StaleAuthorityGeneration));
+
+    let mut stale_watch_cmd = cmd_env(
+        &cli,
+        0x5103,
+        None,
+        Uuid::new_v4(),
+        Revision::INITIAL,
+        "ConfigureWatch",
+        json!({"connector_account_id": "", "scope": {}, "poll_interval_s": 1}),
+    );
+    stale_watch_cmd.authority_generation =
+        unleash_domain::AuthorityGeneration::from_u128(0xDEAD_BEEF);
+    let e3 = assert_ipc_error(
+        cli.send_command(&stale_watch_cmd).await,
+        ErrorCode::StaleFence,
+    );
+    assert_eq!(e3.reason_code, Some(ReasonCode::StaleAuthorityGeneration));
+
+    // 2. B4 : Aucun écho de chaîne client non bornée dans les erreurs
+    let sentinel = "DO_NOT_ECHO_CLIENT_SENTINEL_999";
+    let echo_err = assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x5104,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "ExportBundle",
+            json!({
+                "target_ref": {"kind": sentinel, "id": sentinel},
+                "format": "json"
+            }),
+        ))
+        .await,
+        ErrorCode::InvalidArgument,
+    );
+    assert!(!echo_err.message.contains(sentinel));
+
+    let q_echo_err = assert_query_ipc_error(
+        cli.query(&query_env(
+            0x5105,
+            Some(proj_a),
+            "GetIntegration",
+            json!({"candidate_id": sentinel}),
+        ))
+        .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    assert!(!q_echo_err.message.contains(sentinel));
+
+    // 3. E4 Strict expected_revision sur PublishRoleVersion & DeprecateRoleVersion
+    let skill_dep_draft = Uuid::from_u128(0x5201);
+    cli.send_command(&cmd_env(
+        &cli,
+        0x5201,
+        Some(proj_a),
+        skill_dep_draft,
+        Revision::INITIAL,
+        "CreateSkillDraft",
+        json!({
+            "skill_id": "skill.dep",
+            "scope_kind": "project",
+            "content": serde_json::to_string(&json!({
+                "title": "Dep Skill",
+                "instructions_markdown": "Instructions dep",
+                "contract": {},
+                "permissions": [],
+                "dependencies": [],
+                "metadata": {"token": "Bearer secret-dep-token-1234"}
+            })).unwrap()
+        }),
+    ))
+    .await
+    .unwrap();
+    let val_dep = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5202,
+            Some(proj_a),
+            skill_dep_draft,
+            Revision::new(1),
+            "ValidateSkill",
+            json!({"draft_id": skill_dep_draft.to_string()}),
+        ))
+        .await
+        .unwrap();
+    let eval_dep = val_dep
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evaluation-report:")
+        .unwrap()
+        .to_owned();
+    let pub_skill_res = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5203,
+            Some(proj_a),
+            skill_dep_draft,
+            val_dep.new_revision,
+            "PublishSkillVersion",
+            json!({
+                "draft_id": skill_dep_draft.to_string(),
+                "evaluation_report_id": eval_dep,
+                "discovery_receipt_id": disc_a,
+                "reason": "dep pub"
+            }),
+        ))
+        .await
+        .unwrap();
+    let skill_dep_ver = pub_skill_res
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("registry-version:")
+        .unwrap()
+        .to_owned();
+
+    let role_draft_id = Uuid::from_u128(0x5210);
+    cli.send_command(&cmd_env(
+        &cli,
+        0x5210,
+        Some(proj_a),
+        role_draft_id,
+        Revision::INITIAL,
+        "CreateRoleDraft",
+        json!({
+            "role_id": "role.bundle.parent",
+            "scope_kind": "project",
+            "skills": [skill_dep_ver],
+            "content": serde_json::to_string(&json!({
+                "title": "Parent Role",
+                "instructions_markdown": "Parent instructions\n-----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----",
+                "contract": {},
+                "permissions": [],
+                "dependencies": [skill_dep_ver],
+                "metadata": {"private_key": "Bearer sk-pem-test"}
+            })).unwrap()
+        }),
+    ))
+    .await
+    .unwrap();
+    let val_role = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5211,
+            Some(proj_a),
+            role_draft_id,
+            Revision::new(1),
+            "ValidateRole",
+            json!({"draft_id": role_draft_id.to_string()}),
+        ))
+        .await
+        .unwrap();
+    let eval_role = val_role
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evaluation-report:")
+        .unwrap()
+        .to_owned();
+
+    // expected_revision obsolète (0 au lieu de 1) -> RevisionConflict
+    assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x5212,
+            Some(proj_a),
+            role_draft_id,
+            Revision::INITIAL,
+            "PublishRoleVersion",
+            json!({
+                "draft_id": role_draft_id.to_string(),
+                "evaluation_report_id": eval_role,
+                "discovery_receipt_id": disc_a,
+                "reason": "stale rev"
+            }),
+        ))
+        .await,
+        ErrorCode::RevisionConflict,
+    );
+
+    let r_pub_role = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5213,
+            Some(proj_a),
+            role_draft_id,
+            val_role.new_revision,
+            "PublishRoleVersion",
+            json!({
+                "draft_id": role_draft_id.to_string(),
+                "evaluation_report_id": eval_role,
+                "discovery_receipt_id": disc_a,
+                "reason": "good publish"
+            }),
+        ))
+        .await
+        .unwrap();
+    let role_ver_str = r_pub_role
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("registry-version:")
+        .unwrap()
+        .to_owned();
+    let role_ver_proj: RegistryVersionProjection = serde_json::from_value(
+        cli.query(&query_env(
+            0x5214,
+            Some(proj_a),
+            "GetRoleVersion",
+            json!({"registry_version_id": r_pub_role.aggregate_id}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+
+    // 4. Brouillon & version en proj_b : non-oracle `NotFoundOrHidden` pour scoped_a
+    let draft_b = Uuid::from_u128(0x5220);
+    cli.send_command(&cmd_env(
+        &cli,
+        0x5220,
+        Some(proj_b),
+        draft_b,
+        Revision::INITIAL,
+        "CreateRoleDraft",
+        json!({"role_id": "role.b.secret", "scope_kind": "project", "content": "B"}),
+    ))
+    .await
+    .unwrap();
+    let val_b = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5221,
+            Some(proj_b),
+            draft_b,
+            Revision::new(1),
+            "ValidateRole",
+            json!({"draft_id": draft_b.to_string()}),
+        ))
+        .await
+        .unwrap();
+    let eval_b = val_b
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evaluation-report:")
+        .unwrap()
+        .to_owned();
+
+    assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x5222,
+                None,
+                "GetRoleDraft",
+                json!({"draft_id": draft_b.to_string()}),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+    assert_query_ipc_error(
+        scoped_a
+            .query(&query_env(
+                0x5223,
+                None,
+                "GetEvaluationReport",
+                json!({"evaluation_report_id": eval_b}),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+
+    // 5. E1 ExportBundle : version/digest/scope_kind/include_dependencies + formats markdown & html + rédaction
+    let ver_mismatch = assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x5301,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "ExportBundle",
+            json!({
+                "target_ref": {
+                    "kind": "role",
+                    "id": role_ver_str,
+                    "version": "99",
+                    "digest": role_ver_proj.content_hash
+                },
+                "format": "json"
+            }),
+        ))
+        .await,
+        ErrorCode::RevisionConflict,
+    );
+    assert_eq!(
+        ver_mismatch.reason_code,
+        Some(ReasonCode::PublicationConflict)
+    );
+
+    let r_bnd_md = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5302,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "ExportBundle",
+            json!({
+                "target_ref": {
+                    "kind": "role",
+                    "id": role_ver_str,
+                    "version": "1",
+                    "digest": role_ver_proj.content_hash
+                },
+                "format": "markdown",
+                "scope_kind": "project",
+                "include_dependencies": true
+            }),
+        ))
+        .await
+        .unwrap();
+    let md_hash: Sha256Digest = r_bnd_md
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .split(':')
+        .skip(2)
+        .collect::<Vec<_>>()
+        .join(":")
+        .parse()
+        .unwrap();
+
+    let r_bnd_no_deps = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5303,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "ExportBundle",
+            json!({
+                "target_ref": {"kind": "role", "id": role_ver_str},
+                "format": "html",
+                "include_dependencies": false
+            }),
+        ))
+        .await
+        .unwrap();
+    let html_hash: Sha256Digest = r_bnd_no_deps
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .split(':')
+        .skip(2)
+        .collect::<Vec<_>>()
+        .join(":")
+        .parse()
+        .unwrap();
+
+    // 6. ExportReport : include_evidence_refs=false vs true + ListReports pagination post-ACL
+    let rep_a1 = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5310,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "CreateReportSnapshot",
+            json!({"subject": {"kind": "project", "id": proj_a}, "format": "json"}),
+        ))
+        .await
+        .unwrap()
+        .result_ref
+        .unwrap()
+        .strip_prefix("report:")
+        .unwrap()
+        .to_owned();
+    let rep_b = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5311,
+            Some(proj_b),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "CreateReportSnapshot",
+            json!({"subject": {"kind": "project", "id": proj_b}, "format": "json"}),
+        ))
+        .await
+        .unwrap()
+        .result_ref
+        .unwrap()
+        .strip_prefix("report:")
+        .unwrap()
+        .to_owned();
+    let rep_a2 = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5312,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "CreateReportSnapshot",
+            json!({"subject": {"kind": "project", "id": proj_a}, "format": "json"}),
+        ))
+        .await
+        .unwrap()
+        .result_ref
+        .unwrap()
+        .strip_prefix("report:")
+        .unwrap()
+        .to_owned();
+
+    // Non-oracle ExportReport cross-project
+    assert_ipc_error(
+        scoped_a
+            .send_command(&cmd_env(
+                &scoped_a,
+                0x5313,
+                Some(proj_a),
+                Uuid::new_v4(),
+                Revision::INITIAL,
+                "ExportReport",
+                json!({"report_id": rep_b, "format": "json"}),
+            ))
+            .await,
+        ErrorCode::NotFoundOrHidden,
+    );
+
+    let r_exp_no_refs = cli
+        .send_command(&cmd_env(
+            &cli,
+            0x5314,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "ExportReport",
+            json!({"report_id": rep_a1, "format": "json", "include_evidence_refs": false}),
+        ))
+        .await
+        .unwrap();
+    let exp_no_refs_hash: Sha256Digest = r_exp_no_refs
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .split(':')
+        .skip(2)
+        .collect::<Vec<_>>()
+        .join(":")
+        .parse()
+        .unwrap();
+
+    // Pagination post-ACL ListReports (proj_b au milieu ignoré)
+    let page1: ListReportsResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x5315,
+                None,
+                "ListReports",
+                json!({"page_size": 1}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(page1.items.len(), 1);
+    assert!(page1.next_cursor.is_some());
+    let page2: ListReportsResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x5316,
+                None,
+                "ListReports",
+                json!({"page_size": 1, "opaque_cursor": page1.next_cursor}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(page2.items.len(), 1);
+    assert!(page2.next_cursor.is_none());
+    let returned_ids: HashSet<String> = [
+        page1.items[0].report_id.clone(),
+        page2.items[0].report_id.clone(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(returned_ids, HashSet::from([rep_a1, rep_a2]));
+
+    drop(scoped_a);
+    drop(cli);
+    handle
+        .shutdown_graceful("verify exports rev5")
+        .await
+        .unwrap();
+
+    let cfg = bench.store_config();
+    let (md_text, html_text, exp_no_refs_text) = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(cfg).unwrap();
+        let md_text =
+            String::from_utf8(store.read_verified_object_bytes(md_hash).unwrap()).unwrap();
+        let html_text =
+            String::from_utf8(store.read_verified_object_bytes(html_hash).unwrap()).unwrap();
+        let exp_no_refs_text =
+            String::from_utf8(store.read_verified_object_bytes(exp_no_refs_hash).unwrap()).unwrap();
+        store.shutdown().unwrap();
+        (md_text, html_text, exp_no_refs_text)
+    })
+    .await
+    .unwrap();
+
+    // Vérifier rédaction + formats ExportBundle et include_evidence_refs=false
+    assert!(!md_text.contains("secret-dep-token-1234"));
+    assert!(!md_text.contains("BEGIN RSA PRIVATE KEY"));
+    assert!(md_text.contains("[REDACTED]"));
+    assert!(md_text.contains("REDACTED_PRIVATE_KEY"));
+    assert!(
+        md_text.contains("Dep Skill"),
+        "dépendance transitive résolue requise dans bundle"
+    );
+    let md_env: Value = serde_json::from_str(&md_text).unwrap();
+    assert_eq!(md_env["dependencies"].as_array().unwrap().len(), 1);
+    assert!(
+        md_env["bundle_content"]
+            .as_str()
+            .unwrap()
+            .contains("```json")
+    );
+
+    let html_env: Value = serde_json::from_str(&html_text).unwrap();
+    assert_eq!(
+        html_env["dependencies"].as_array().unwrap().len(),
+        0,
+        "include_dependencies=false doit exclure les deps résolues"
+    );
+    assert!(
+        html_env["bundle_content"]
+            .as_str()
+            .unwrap()
+            .contains("<!doctype html>")
+    );
+    assert!(
+        !html_text.contains("Dep Skill"),
+        "include_dependencies=false ne doit pas Embarquer le document de dep"
+    );
+
+    let exp_doc: Value = serde_json::from_str(&exp_no_refs_text).unwrap();
+    assert_eq!(exp_doc["include_evidence_refs"], false);
+    assert_eq!(exp_doc["evidence_refs"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn t_3b_d_06_connector_pkce_scopes_pagination_and_freezes() {
+    let proj_a = ProjectId::from_u128(0x60A1);
+    let proj_b = ProjectId::from_u128(0x60B2);
+    let bench = TestBench::new("w3bd-conn6", proj_a);
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+
+    for (idx, pid) in [proj_a, proj_b].into_iter().enumerate() {
+        cli.send_command(&cmd_env(
+            &cli,
+            0x6000 + u128::try_from(idx).unwrap(),
+            Some(pid),
+            pid.as_uuid(),
+            Revision::INITIAL,
+            "CreateProject",
+            json!({"name": format!("ConnProj-{idx}"), "weight": 1}),
+        ))
+        .await
+        .unwrap();
+    }
+
+    let acc_mcp_uuid = Uuid::from_u128(0x6100_0001);
+    let acc_mcp_id = acc_mcp_uuid.to_string();
+    let sec_mcp = String::from("sec-mcp-01");
+    let sec_wrong = String::from("sec-wrong-target");
+    let watch_id = Uuid::from_u128(0x6200_0001);
+
+    drop(cli);
+    handle.shutdown_graceful("seed conn6").await.unwrap();
+
+    // Seed secrets + ressources /ws-1 (markdown) et /ws-2 (plain) + 1 connexion ouverte sur acc_mcp
+    {
+        let cfg = bench.store_config();
+        let acc_ref = acc_mcp_id.clone();
+        let sec_m = sec_mcp.clone();
+        let sec_w = sec_wrong.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let h1 = stage_cas_object(&store, b"# WS1 Spec", "text/markdown", "snap", "s1");
+            let h2 = stage_cas_object(&store, b"WS2 Note", "text/plain", "snap", "s2");
+            let h3 = stage_cas_object(&store, b"# WS1 Spec 2", "text/markdown", "snap", "s3");
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    tx.execute(
+                        "INSERT INTO secret_references(
+                            secret_ref_id, opaque_secret_ref, namespace, purpose, secret_kind,
+                            target_kind, target_id, scope_kind, scope_id, backend_kind,
+                            status, revision, created_at_ms, updated_at_ms
+                         ) VALUES(?1, ?1, 'connectors', 'connector_auth', 'api_token', 'connector', ?2, 'user', 'default', 'local_keyring', 'active', 1, ?3, ?3)",
+                        rusqlite::params![sec_m, acc_ref, now.as_i64()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO secret_references(
+                            secret_ref_id, opaque_secret_ref, namespace, purpose, secret_kind,
+                            target_kind, target_id, scope_kind, scope_id, backend_kind,
+                            status, revision, created_at_ms, updated_at_ms
+                         ) VALUES(?1, ?1, 'connectors', 'connector_auth', 'api_token', 'connector', 'other-account', 'user', 'default', 'local_keyring', 'active', 1, ?2, ?2)",
+                        rusqlite::params![sec_w, now.as_i64()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            // Après ConnectAccount on insère les ressources ; on retourne store clean
+            let _ = (h1, h2, h3);
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+
+    // 1. Secret bound to wrong target_id -> CapabilityDenied (aucun secret orphelin)
+    assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x6101,
+            None,
+            acc_mcp_uuid,
+            Revision::INITIAL,
+            "ConnectAccount",
+            json!({
+                "provider": "mcp",
+                "auth_mode": "secret_ref",
+                "secret_ref_id": sec_wrong
+            }),
+        ))
+        .await,
+        ErrorCode::CapabilityDenied,
+    );
+
+    // 2. ConnectAccount MCP valide + expected_revision strict sur ConfigureWatch
+    cli.send_command(&cmd_env(
+        &cli,
+        0x6102,
+        None,
+        acc_mcp_uuid,
+        Revision::INITIAL,
+        "ConnectAccount",
+        json!({
+            "provider": "mcp",
+            "auth_mode": "secret_ref",
+            "secret_ref_id": sec_mcp
+        }),
+    ))
+    .await
+    .unwrap();
+
+    assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x6103,
+            None,
+            watch_id,
+            Revision::new(1),
+            "ConfigureWatch",
+            json!({
+                "connector_account_id": acc_mcp_id,
+                "scope": {"container_id": "ws-1"},
+                "poll_interval_s": 60
+            }),
+        ))
+        .await,
+        ErrorCode::RevisionConflict,
+    );
+    cli.send_command(&cmd_env(
+        &cli,
+        0x6104,
+        None,
+        watch_id,
+        Revision::INITIAL,
+        "ConfigureWatch",
+        json!({
+            "connector_account_id": acc_mcp_id,
+            "scope": {"container_id": "ws-1"},
+            "poll_interval_s": 60
+        }),
+    ))
+    .await
+    .unwrap();
+
+    drop(cli);
+    handle.shutdown_graceful("seed res conn6").await.unwrap();
+
+    {
+        let cfg = bench.store_config();
+        let acc_ref = acc_mcp_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let h1 = stage_cas_object(&store, b"# WS1 Spec 1", "text/markdown", "snap", "s1");
+            let h2 = stage_cas_object(&store, b"WS2 Note", "text/markdown", "snap", "s2");
+            let h3 = stage_cas_object(&store, b"# WS1 Spec 2", "text/markdown", "snap", "s3");
+            let h4 = stage_cas_object(&store, b"WS1 Text", "text/plain", "snap", "s4");
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    for (rid, sid, cont, title, mime, hash) in [
+                        ("r-ws1-a", "s-ws1-a", "ws-1", "DocA", "text/markdown", h1),
+                        ("r-ws2-b", "s-ws2-b", "ws-2", "DocB", "text/markdown", h2),
+                        ("r-ws1-c", "s-ws1-c", "ws-1", "DocC", "text/markdown", h3),
+                        ("r-ws1-d", "s-ws1-d", "ws-1", "DocD", "text/plain", h4),
+                    ] {
+                        tx.execute(
+                            "INSERT INTO connector_resources(
+                                resource_id, connector_account_id, provider_kind, resource_kind,
+                                provider_object_id, container_id, title, mime_type, parent_refs_json,
+                                capabilities_json, access_state, permissions_observed_at_ms, updated_at_ms
+                             ) VALUES(?1, ?2, 'mcp', 'page', ?3, ?4, ?5, ?6, '[]', '[\"preview\"]', 'accessible', ?7, ?7)",
+                            rusqlite::params![rid, acc_ref, format!("ext-{rid}"), cont, title, mime, now.as_i64()],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO connector_resource_snapshots(
+                                snapshot_id, resource_id, connector_account_id, auth_generation,
+                                revision_ref, content_hash, extraction_version, capture_consistency,
+                                byte_count, observed_at_ms
+                             ) VALUES(?1, ?2, ?3, 1, 'r1', ?4, 'md.v1', 'immutable_version_coherent', 10, ?5)",
+                            rusqlite::params![sid, rid, acc_ref, hash.as_prefixed_str(), now.as_i64()],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let mut scoped_a = bench
+        .connect_caps(&handle, ClientKind::Cli, vec!["scope:a"])
+        .await;
+
+    // 3. AssignDocumentScope avec root="/ws-1" et filters={"mime_types": ["text/markdown"]}
+    // -> ne doit matcher QUE r-ws1-a et r-ws1-c (exclut r-ws2-b hors root ET r-ws1-d mauvais mime_type !)
+    let scope_id = Uuid::from_u128(0x6300_0001);
+    cli.send_command(&cmd_env(
+        &cli,
+        0x6301,
+        Some(proj_a),
+        scope_id,
+        Revision::INITIAL,
+        "AssignDocumentScope",
+        json!({
+            "connector_account_id": acc_mcp_id,
+            "root": "/ws-1",
+            "filters": {"mime_types": ["text/markdown"]},
+            "access_mode": "read_only"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    // AssignResource sur r-ws2-b -> proj_b (pour tester pagination post-ACL sans trou)
+    cli.send_command(&cmd_env(
+        &cli,
+        0x6302,
+        Some(proj_b),
+        Uuid::from_u128(0x6300_0002),
+        Revision::INITIAL,
+        "AssignResource",
+        json!({
+            "connector_account_id": acc_mcp_id,
+            "resource_id": "r-ws2-b",
+            "owner_type": "project",
+            "owner_id": proj_b,
+            "access_mode": "read_only",
+            "revision_policy": "latest_at_activation"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    // Pagination post-ACL page_size=1 sur BrowseResources : r-ws1-a puis r-ws1-c uniquement
+    let br_p1: BrowseResourcesResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x6310,
+                Some(proj_a),
+                "BrowseResources",
+                json!({"connector_account_id": acc_mcp_id, "page_size": 1}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(br_p1.items.len(), 1);
+    assert_eq!(br_p1.items[0].resource_id, "r-ws1-a");
+    assert!(br_p1.next_cursor.is_some());
+
+    let br_p2: BrowseResourcesResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                0x6311,
+                Some(proj_a),
+                "BrowseResources",
+                json!({
+                    "connector_account_id": acc_mcp_id,
+                    "page_size": 1,
+                    "opaque_cursor": br_p1.next_cursor
+                }),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(br_p2.items.len(), 1);
+    assert_eq!(br_p2.items[0].resource_id, "r-ws1-c");
+    assert!(br_p2.next_cursor.is_none());
+
+    // GetResource sur r-ws2-b et r-ws1-d refusé sans oracle (NotFoundOrHidden) à scoped_a
+    for (qidx, hidden_rid) in ["r-ws2-b", "r-ws1-d"].into_iter().enumerate() {
+        assert_query_ipc_error(
+            scoped_a
+                .query(&query_env(
+                    0x6320 + u128::try_from(qidx).unwrap(),
+                    Some(proj_a),
+                    "GetResource",
+                    json!({"resource_id": hidden_rid}),
+                ))
+                .await,
+            ErrorCode::NotFoundOrHidden,
+        );
+    }
+
+    // 4. DisconnectAccount Mcp avec local_and_remote -> remote_revocation_state = 'unsupported'
+    cli.send_command(&cmd_env(
+        &cli,
+        0x6401,
+        None,
+        acc_mcp_uuid,
+        Revision::new(1),
+        "DisconnectAccount",
+        json!({
+            "connector_account_id": acc_mcp_id,
+            "revocation": "local_and_remote"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    // 5. recovery_scope_freezes sur proj_a -> commandes refusées avec ResourceBusy/RecoveryInProgress
+    drop(scoped_a);
+    drop(cli);
+    handle.shutdown_graceful("freeze test").await.unwrap();
+
+    {
+        let cfg = bench.store_config();
+        let sec_m = sec_mcp.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(cfg).unwrap();
+            let cap_hash = stage_cas_object(&store, b"{}", "application/json", "restore", "r1");
+            let sec_remote: String = store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT remote_revocation_state FROM secret_references WHERE secret_ref_id = ?1",
+                        [&sec_m],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(sec_remote, "unsupported", "Mcp doit marquer remote_revocation_state='unsupported'");
+
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    let restore_id = Uuid::from_u128(0x6500_0001).to_string();
+                    tx.execute(
+                        "INSERT INTO restore_imports(
+                            restore_id, command_receipt_id, backup_id,
+                            source_authority_generation, target_authority_generation,
+                            capsule_object_hash, coverage, state, frozen_scopes_json, revision
+                         ) VALUES(?1, 'rcpt-rst-1', 'bkp-1', 'gen-old', 'gen-new', ?2, 'partial', 'activated', ?3, 1)",
+                        rusqlite::params![
+                            restore_id,
+                            cap_hash.as_prefixed_str(),
+                            json!([proj_a.to_string()]).to_string(),
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO recovery_scope_freezes(
+                            scope_id, restore_id, reason, global_freeze, state, created_at_ms
+                         ) VALUES(?1, ?2, 'test_freeze', 0, 'frozen', ?3)",
+                        rusqlite::params![proj_a.to_string(), restore_id, now.as_i64()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, ClientKind::Cli).await;
+    let freeze_err = assert_ipc_error(
+        cli.send_command(&cmd_env(
+            &cli,
+            0x6502,
+            Some(proj_a),
+            Uuid::new_v4(),
+            Revision::INITIAL,
+            "CreateRoleDraft",
+            json!({"role_id": "role.frozen", "scope_kind": "project", "content": "x"}),
+        ))
+        .await,
+        ErrorCode::ResourceBusy,
+    );
+    assert_eq!(freeze_err.reason_code, Some(ReasonCode::RecoveryInProgress));
+
+    drop(cli);
+    handle.shutdown_graceful("conn6 done").await.unwrap();
 }
 
 // ============================================================================
