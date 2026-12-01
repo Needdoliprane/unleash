@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Schéma SQLite courant (REQ-PERSIST-005, schéma 32, ADR-23) : union des catalogues des lignées M2, M3 et M4.
--- Inclut `backup_requests` (5 motifs de blocage), `workflow_versions.publication_project_id`,
--- `terminal_release_dispositions`, les tables de découverte F009, `integration_candidates` et `integration_preparations` (F010).
+-- Schéma SQLite courant (REQ-PERSIST-005, schéma 33, ADR-23) : catalogue V1 complet (136 tables STRICT).
+-- Inclut le socle M2/M3/M4, les tables V1 F004/F006/F008/F009/F010/F013/F016/F017/F018/F019
+-- et les enrichissements ADR-23 de `guided_setup_drafts` et `automation_data_revisions`.
 
 CREATE TABLE action_dispatches (
     dispatch_id TEXT PRIMARY KEY,
@@ -99,11 +99,16 @@ CREATE TABLE approval_resolutions (
 CREATE TABLE automation_data_revisions (
     data_revision_id TEXT PRIMARY KEY,
     source_binding_id TEXT NOT NULL REFERENCES source_bindings(source_binding_id),
+    parent_data_revision_id TEXT REFERENCES automation_data_revisions(data_revision_id),
+    correction_provenance_ref TEXT,
     schema_hash TEXT NOT NULL,
     parser_profile_hash TEXT NOT NULL,
     content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
     row_count INTEGER NOT NULL CHECK (row_count >= 0),
-    validation_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id)
+    validation_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id),
+    validation_report_id TEXT REFERENCES evaluation_reports(evaluation_report_id),
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    CHECK (parent_data_revision_id IS NULL OR parent_data_revision_id != data_revision_id)
 ) STRICT;
 
 CREATE TABLE automation_runs (
@@ -522,12 +527,18 @@ CREATE TABLE guard_configs (
 
 CREATE TABLE guided_setup_drafts (
     draft_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    project_id TEXT REFERENCES projects(project_id),
     template_version_id TEXT NOT NULL,
     content_hash TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'draft' CHECK (state IN ('draft', 'applied')),
     revision INTEGER NOT NULL CHECK (revision >= 0),
     validation_receipt_id TEXT REFERENCES command_receipts(receipt_id),
     preview_hash TEXT,
-    applied_receipt_id TEXT REFERENCES command_receipts(receipt_id)
+    applied_receipt_id TEXT REFERENCES command_receipts(receipt_id),
+    created_by_actor TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    saved_at_ms INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE inbox (
@@ -1629,6 +1640,458 @@ CREATE TABLE integration_preparations (
     observation_json TEXT CHECK (observation_json IS NULL OR json_type(observation_json) = 'object'),
     UNIQUE (actor_id, command_id)
 ) STRICT;
+
+-- ============================================================================
+-- Catalogue V1 complet (schéma 33, ADR-23) : 25 tables STRICT complémentaires
+-- ============================================================================
+
+-- A. Autorisation, découverte, snapshots, index, dépendances & espaces de travail (6 tables)
+
+CREATE TABLE authorization_evaluations (
+    authorization_evaluation_id TEXT PRIMARY KEY,
+    action_id TEXT NOT NULL REFERENCES actions(action_id),
+    predecessor_id TEXT UNIQUE REFERENCES authorization_evaluations(authorization_evaluation_id),
+    authority_generation TEXT NOT NULL,
+    intent_digest TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('authorizing', 'authorized', 'approval_required', 'denied', 'retryable')),
+    outcome TEXT,
+    backoff_until_ms INTEGER,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE discovery_uses (
+    use_id TEXT PRIMARY KEY,
+    discovery_receipt_id TEXT NOT NULL REFERENCES discovery_receipts(discovery_receipt_id),
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    use_kind TEXT NOT NULL CHECK (use_kind IN ('authorization', 'creation_observation', 'completion_revalidation')),
+    predecessor_use_id TEXT REFERENCES discovery_uses(use_id),
+    action_id TEXT REFERENCES actions(action_id),
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    target_version TEXT,
+    target_digest TEXT,
+    before_cursor_json TEXT CHECK (before_cursor_json IS NULL OR json_valid(before_cursor_json)),
+    after_cursor_json TEXT CHECK (after_cursor_json IS NULL OR json_valid(after_cursor_json)),
+    command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    recorded_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE source_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('git_snapshot', 'resource_snapshot', 'file_snapshot', 'registry_version')),
+    source_ref TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    consistency TEXT NOT NULL CHECK (consistency IN ('verified', 'unverified', 'inconsistent', 'partial')),
+    manifest_object_hash TEXT REFERENCES object_records(object_hash),
+    policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0),
+    observed_at_ms INTEGER NOT NULL,
+    retained_until_ms INTEGER,
+    state TEXT NOT NULL CHECK (state IN ('live', 'tombstone'))
+) STRICT;
+
+CREATE TABLE index_generations (
+    generation_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    snapshot_id TEXT NOT NULL REFERENCES source_snapshots(snapshot_id),
+    index_db_relpath TEXT NOT NULL,
+    analyzer_profile_json TEXT NOT NULL CHECK (json_valid(analyzer_profile_json)),
+    watermark_stream_id TEXT NOT NULL,
+    watermark_sequence INTEGER NOT NULL CHECK (watermark_sequence >= 0),
+    state TEXT NOT NULL CHECK (state IN ('building', 'active', 'previous', 'obsolete', 'failed')),
+    created_at_ms INTEGER NOT NULL,
+    activated_at_ms INTEGER
+) STRICT;
+
+CREATE TABLE dependency_edges (
+    dependency_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    producer_mission_id TEXT NOT NULL REFERENCES missions(mission_id),
+    consumer_mission_id TEXT NOT NULL REFERENCES missions(mission_id),
+    expected_resource_ref TEXT NOT NULL,
+    condition_json TEXT NOT NULL CHECK (json_valid(condition_json)),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'satisfied', 'blocked', 'cancelled')),
+    satisfied_evidence_id TEXT REFERENCES evidence(evidence_id),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK (producer_mission_id != consumer_mission_id)
+) STRICT;
+
+CREATE TABLE workspaces (
+    workspace_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    kind TEXT NOT NULL CHECK (kind IN ('git_worktree', 'directory', 'document_scope')),
+    worktree_id TEXT REFERENCES worktrees(worktree_id),
+    root_path TEXT NOT NULL,
+    active_snapshot_id TEXT REFERENCES source_snapshots(snapshot_id),
+    state TEXT NOT NULL CHECK (state IN ('active', 'stale', 'retired')),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+-- B. Connecteurs documentaires F013 (6 tables)
+
+CREATE TABLE connector_accounts (
+    connector_account_id TEXT PRIMARY KEY,
+    provider_kind TEXT NOT NULL CHECK (provider_kind IN ('google_drive', 'microsoft_graph', 'notion', 'mcp')),
+    client_profile TEXT NOT NULL CHECK (client_profile IN ('ovpt_official', 'bring_your_own', 'internal_token')),
+    profile_ref TEXT,
+    principal_issuer TEXT NOT NULL,
+    principal_subject_type TEXT NOT NULL CHECK (principal_subject_type IN ('user', 'integration', 'service')),
+    principal_subject_id TEXT NOT NULL,
+    tenant_or_workspace_id TEXT,
+    binding_digest TEXT NOT NULL,
+    auth_generation INTEGER NOT NULL CHECK (auth_generation >= 1),
+    secret_ref_id TEXT REFERENCES secret_references(secret_ref_id),
+    consented_scopes_json TEXT NOT NULL CHECK (json_valid(consented_scopes_json)),
+    state TEXT NOT NULL CHECK (state IN ('active', 'auth_required', 'access_revoked', 'access_unverified', 'identity_mismatch', 'disconnected')),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE connector_account_connections (
+    connection_id TEXT PRIMARY KEY,
+    connector_account_id TEXT REFERENCES connector_accounts(connector_account_id),
+    provider_kind TEXT NOT NULL CHECK (provider_kind IN ('google_drive', 'microsoft_graph', 'notion', 'mcp')),
+    client_profile TEXT NOT NULL CHECK (client_profile IN ('ovpt_official', 'bring_your_own', 'internal_token')),
+    requested_scopes_json TEXT NOT NULL CHECK (json_valid(requested_scopes_json)),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'authorized', 'completed', 'cancelled', 'expired', 'failed')),
+    failure_reason_code TEXT,
+    expires_at_ms INTEGER NOT NULL,
+    created_by_actor TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE connector_resources (
+    resource_id TEXT PRIMARY KEY,
+    connector_account_id TEXT NOT NULL REFERENCES connector_accounts(connector_account_id),
+    provider_kind TEXT NOT NULL CHECK (provider_kind IN ('google_drive', 'microsoft_graph', 'notion', 'mcp')),
+    resource_kind TEXT NOT NULL,
+    provider_object_id TEXT NOT NULL,
+    container_id TEXT,
+    title TEXT NOT NULL,
+    mime_type TEXT,
+    parent_refs_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(parent_refs_json)),
+    display_url TEXT,
+    revision_hint TEXT,
+    capabilities_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(capabilities_json)),
+    access_state TEXT NOT NULL CHECK (access_state IN ('accessible', 'revoked', 'unverified', 'missing_or_hidden')),
+    permissions_observed_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE (connector_account_id, provider_object_id)
+) STRICT;
+
+CREATE TABLE connector_resource_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    resource_id TEXT NOT NULL REFERENCES connector_resources(resource_id),
+    connector_account_id TEXT NOT NULL REFERENCES connector_accounts(connector_account_id),
+    auth_generation INTEGER NOT NULL CHECK (auth_generation >= 1),
+    revision_ref TEXT NOT NULL,
+    content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    extraction_version TEXT NOT NULL,
+    capture_consistency TEXT NOT NULL CHECK (capture_consistency IN ('verified', 'unverified', 'partial', 'inconsistent')),
+    byte_count INTEGER NOT NULL CHECK (byte_count >= 0),
+    evidence_ref TEXT REFERENCES evidence(evidence_id),
+    observed_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE connector_assignments (
+    assignment_id TEXT PRIMARY KEY,
+    connector_account_id TEXT NOT NULL REFERENCES connector_accounts(connector_account_id),
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('resource', 'document_scope')),
+    resource_id TEXT REFERENCES connector_resources(resource_id),
+    scope_descriptor_json TEXT CHECK (scope_descriptor_json IS NULL OR json_valid(scope_descriptor_json)),
+    owner_type TEXT NOT NULL CHECK (owner_type IN ('project', 'mission', 'agent', 'run')),
+    owner_id TEXT NOT NULL,
+    access_mode TEXT NOT NULL CHECK (access_mode IN ('read_only', 'read_snapshot_pinned')),
+    revision_policy TEXT NOT NULL CHECK (revision_policy IN ('latest_authorized', 'pinned_snapshot')),
+    pinned_snapshot_id TEXT REFERENCES connector_resource_snapshots(snapshot_id),
+    state TEXT NOT NULL CHECK (state IN ('active', 'removed', 'access_revoked')),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK ((target_kind = 'resource' AND resource_id IS NOT NULL)
+        OR (target_kind = 'document_scope' AND scope_descriptor_json IS NOT NULL))
+) STRICT;
+
+CREATE TABLE connector_watches (
+    watch_id TEXT PRIMARY KEY,
+    connector_account_id TEXT NOT NULL REFERENCES connector_accounts(connector_account_id),
+    scope_json TEXT NOT NULL CHECK (json_valid(scope_json)),
+    provider_cursor TEXT,
+    poll_interval_s INTEGER NOT NULL CHECK (poll_interval_s BETWEEN 30 AND 86400),
+    state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'resync_required', 'error')),
+    last_poll_at_ms INTEGER,
+    last_error_code TEXT,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+-- C. Conversations, décisions, rapports & préparation guidée F004/F016 (6 tables)
+
+CREATE TABLE conversations (
+    conversation_id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(project_id),
+    mission_id TEXT REFERENCES missions(mission_id),
+    subject_kind TEXT NOT NULL CHECK (subject_kind IN ('project', 'mission', 'agent', 'goal', 'global')),
+    subject_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    participants_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(participants_json)),
+    state TEXT NOT NULL CHECK (state IN ('open', 'archived')),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE conversation_messages (
+    message_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
+    sender_principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    recipient_agent_id TEXT REFERENCES agents(agent_id),
+    audience TEXT NOT NULL CHECK (audience IN ('direct', 'mission', 'n2_visible', 'project')),
+    body_text TEXT NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(attachments_json)),
+    visible_to_n2 INTEGER NOT NULL DEFAULT 1 CHECK (visible_to_n2 IN (0, 1)),
+    needs_processing INTEGER NOT NULL DEFAULT 0 CHECK (needs_processing IN (0, 1)),
+    scheduled_invocation_id TEXT REFERENCES invocations(invocation_id),
+    causation_event_id TEXT REFERENCES events(event_id),
+    command_receipt_id TEXT REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE domain_decisions (
+    decision_id TEXT PRIMARY KEY,
+    decision_kind TEXT NOT NULL CHECK (decision_kind IN ('goal_decision', 'mission_decision', 'accept_step', 'request_correction', 'declassification')),
+    project_id TEXT REFERENCES projects(project_id),
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    owner_epoch INTEGER CHECK (owner_epoch IS NULL OR owner_epoch >= 0),
+    reviewed_revision INTEGER NOT NULL CHECK (reviewed_revision >= 0),
+    evidence_bundle_id TEXT,
+    reason TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+    decided_by_principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE report_snapshots (
+    report_id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(project_id),
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+    boundary TEXT NOT NULL CHECK (boundary = 'current_transactional_snapshot'),
+    as_of_stream_id TEXT NOT NULL,
+    as_of_sequence INTEGER NOT NULL CHECK (as_of_sequence >= 0),
+    access_policy_revision INTEGER NOT NULL CHECK (access_policy_revision >= 0),
+    format TEXT NOT NULL CHECK (format IN ('json', 'markdown', 'html')),
+    sections_json TEXT NOT NULL CHECK (json_valid(sections_json)),
+    missing_sources_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(missing_sources_json)),
+    content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    created_by_principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE guided_setup_validations (
+    validation_id TEXT PRIMARY KEY,
+    draft_id TEXT NOT NULL REFERENCES guided_setup_drafts(draft_id),
+    draft_revision INTEGER NOT NULL CHECK (draft_revision >= 0),
+    content_hash TEXT NOT NULL,
+    template_version_id TEXT NOT NULL,
+    catalogue_digest TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('valid', 'invalid', 'needs_prerequisites')),
+    diagnostics_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(diagnostics_json)),
+    missing_prerequisites_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(missing_prerequisites_json)),
+    preview_digest TEXT NOT NULL,
+    command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    validated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE guided_setup_applications (
+    application_id TEXT PRIMARY KEY,
+    draft_id TEXT NOT NULL UNIQUE REFERENCES guided_setup_drafts(draft_id),
+    draft_revision INTEGER NOT NULL CHECK (draft_revision >= 0),
+    content_hash TEXT NOT NULL,
+    validation_id TEXT NOT NULL REFERENCES guided_setup_validations(validation_id),
+    preview_digest TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(project_id),
+    goal_id TEXT REFERENCES goals(goal_id),
+    mission_id TEXT REFERENCES missions(mission_id),
+    prepared_run_id TEXT REFERENCES workflow_runs(run_id),
+    created_refs_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(created_refs_json)),
+    reused_refs_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(reused_refs_json)),
+    remaining_steps_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(remaining_steps_json)),
+    applied_by_principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    applied_at_ms INTEGER NOT NULL
+) STRICT;
+
+-- D. Simulations F006, publications Git F010, sécurité/reprise F017/F018 & automatisations F019 (7 tables)
+
+CREATE TABLE workflow_simulations (
+    simulation_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    draft_id TEXT REFERENCES workflow_drafts(draft_id),
+    workflow_version_id TEXT REFERENCES workflow_versions(workflow_version_id),
+    source_digest TEXT NOT NULL,
+    scenario_name TEXT NOT NULL,
+    fixture_seed INTEGER NOT NULL,
+    max_paths INTEGER NOT NULL CHECK (max_paths >= 1),
+    explored_paths_count INTEGER NOT NULL CHECK (explored_paths_count >= 0),
+    unexplored_branches_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(unexplored_branches_json)),
+    assumptions_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(assumptions_json)),
+    trace_json TEXT NOT NULL CHECK (json_valid(trace_json)),
+    limitations_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(limitations_json)),
+    result_status TEXT NOT NULL CHECK (result_status IN ('completed', 'bounded_partial', 'failed')),
+    content_hash TEXT REFERENCES object_records(object_hash),
+    command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    created_by_actor TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    CHECK ((draft_id IS NOT NULL) OR (workflow_version_id IS NOT NULL))
+) STRICT;
+
+CREATE TABLE integration_publications (
+    publication_id TEXT PRIMARY KEY,
+    candidate_id TEXT NOT NULL REFERENCES integration_candidates(candidate_id),
+    candidate_revision INTEGER NOT NULL CHECK (candidate_revision >= 0),
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    repo_id TEXT NOT NULL CHECK (length(repo_id) > 0),
+    target_ref TEXT NOT NULL CHECK (length(target_ref) > 0),
+    action_id TEXT NOT NULL UNIQUE REFERENCES actions(action_id),
+    lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
+    lease_epoch INTEGER NOT NULL CHECK (lease_epoch >= 0),
+    scope_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('intended', 'in_flight', 'published', 'failed', 'outcome_unknown', 'reconciled')),
+    reconciliation_status TEXT CHECK (reconciliation_status IS NULL OR reconciliation_status IN ('effect_observed', 'desired_state_present', 'candidate_included', 'target_diverged', 'observation_unavailable', 'outcome_unknown')),
+    observed_old_oid_json TEXT CHECK (observed_old_oid_json IS NULL OR json_valid(observed_old_oid_json)),
+    observed_new_oid_json TEXT CHECK (observed_new_oid_json IS NULL OR json_valid(observed_new_oid_json)),
+    evidence_id TEXT REFERENCES evidence(evidence_id),
+    command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE secret_import_sessions (
+    import_session_id TEXT PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    secret_kind TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    scope_kind TEXT NOT NULL DEFAULT 'user',
+    scope_id TEXT NOT NULL DEFAULT 'default',
+    client_kind TEXT NOT NULL CHECK (client_kind IN ('gui_native', 'tui', 'cli')),
+    secret_ref_id TEXT REFERENCES secret_references(secret_ref_id),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'awaiting_input', 'completed', 'cancelled', 'expired', 'failed')),
+    failure_reason_code TEXT,
+    expires_at_ms INTEGER NOT NULL,
+    requested_by_actor TEXT NOT NULL,
+    command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK (state != 'completed' OR secret_ref_id IS NOT NULL)
+) STRICT;
+
+CREATE TABLE recovery_reports (
+    recovery_id TEXT PRIMARY KEY,
+    authority_generation TEXT NOT NULL,
+    daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 0),
+    restore_id TEXT REFERENCES restore_imports(restore_id),
+    state TEXT NOT NULL CHECK (state IN ('in_progress', 'degraded', 'blocked', 'completed')),
+    inventory_coverage TEXT NOT NULL CHECK (inventory_coverage IN ('complete', 'partial', 'unknown')),
+    unresolved_count INTEGER NOT NULL CHECK (unresolved_count >= 0),
+    items_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(items_json)),
+    frozen_scopes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(frozen_scopes_json)),
+    ready_scopes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(ready_scopes_json)),
+    capsule_ref TEXT,
+    content_hash TEXT REFERENCES object_records(object_hash),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    started_at_ms INTEGER NOT NULL,
+    completed_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK (completed_at_ms IS NULL OR completed_at_ms >= started_at_ms)
+) STRICT;
+
+CREATE TABLE automation_drafts (
+    draft_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    entry_id TEXT NOT NULL,
+    origin_kind TEXT NOT NULL CHECK (origin_kind IN ('manual', 'learn', 'repair', 'derived')),
+    source_automation_version_id TEXT REFERENCES automation_versions(automation_version_id),
+    source_run_id TEXT REFERENCES workflow_runs(run_id),
+    discovery_receipt_id TEXT REFERENCES discovery_receipts(discovery_receipt_id),
+    design_invocation_id TEXT REFERENCES invocations(invocation_id),
+    content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    supported_modes_json TEXT NOT NULL DEFAULT '["replay"]' CHECK (json_valid(supported_modes_json)),
+    validation_report_id TEXT REFERENCES evaluation_reports(evaluation_report_id),
+    state TEXT NOT NULL CHECK (state IN ('draft', 'validated', 'published', 'archived')),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_by_principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE automation_evaluations (
+    evaluation_id TEXT PRIMARY KEY,
+    draft_id TEXT NOT NULL REFERENCES automation_drafts(draft_id),
+    draft_revision INTEGER NOT NULL CHECK (draft_revision >= 0),
+    candidate_content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    qualification_workflow_version_id TEXT NOT NULL REFERENCES workflow_versions(workflow_version_id),
+    evaluation_run_id TEXT NOT NULL UNIQUE REFERENCES workflow_runs(run_id),
+    data_revision_id TEXT REFERENCES automation_data_revisions(data_revision_id),
+    automation_mode TEXT NOT NULL CHECK (automation_mode IN ('replay', 'supervised')),
+    model_policy TEXT NOT NULL CHECK (model_policy IN ('forbidden', 'allowed_bounded')),
+    target_category TEXT NOT NULL CHECK (target_category IN ('simulation', 'fixture', 'test_service', 'live')),
+    target_ref TEXT NOT NULL,
+    evaluation_report_id TEXT REFERENCES evaluation_reports(evaluation_report_id),
+    model_dispatch_count INTEGER NOT NULL DEFAULT 0 CHECK (model_dispatch_count >= 0),
+    model_denied_attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (model_denied_attempt_count >= 0),
+    state TEXT NOT NULL CHECK (state IN ('prepared', 'running', 'passed', 'failed', 'inconclusive', 'cancelled')),
+    limitations_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(limitations_json)),
+    command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    completed_at_ms INTEGER,
+    CHECK ((automation_mode = 'replay' AND model_policy = 'forbidden')
+        OR (automation_mode = 'supervised' AND model_policy = 'allowed_bounded')),
+    CHECK (automation_mode != 'replay' OR model_dispatch_count = 0),
+    CHECK (completed_at_ms IS NULL OR completed_at_ms >= created_at_ms)
+) STRICT;
+
+CREATE TABLE supervision_checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES automation_runs(run_id),
+    step_id TEXT NOT NULL REFERENCES step_instances(step_id),
+    checkpoint_name TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+    observation_status TEXT NOT NULL CHECK (observation_status IN ('observed', 'unknown', 'expected_failure')),
+    safe_to_continue INTEGER NOT NULL CHECK (safe_to_continue IN (0, 1)),
+    effect_state TEXT NOT NULL,
+    observation_evidence_id TEXT REFERENCES evidence(evidence_id),
+    supervisor_invocation_id TEXT REFERENCES invocations(invocation_id),
+    decision TEXT CHECK (decision IS NULL OR decision IN ('continue', 'reconcile', 'correct', 'escalate')),
+    decision_reason TEXT,
+    decision_evidence_bundle_id TEXT,
+    state TEXT NOT NULL CHECK (state IN ('open', 'awaiting_supervision', 'decided', 'blocked', 'closed')),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    decided_at_ms INTEGER,
+    UNIQUE (run_id, step_id, ordinal),
+    CHECK (decided_at_ms IS NULL OR decided_at_ms >= created_at_ms),
+    CHECK (decision != 'continue' OR safe_to_continue = 1)
+) STRICT;
 CREATE UNIQUE INDEX configured_provider_profile_receipt ON provider_profiles(receipt_id);
 
 CREATE UNIQUE INDEX configured_provider_profile_version ON provider_profiles(profile_id,profile_version);
@@ -1712,6 +2175,84 @@ CREATE UNIQUE INDEX terminal_renewal_refusal_event ON terminal_renewal_intents(r
  WHERE refusal_event_id IS NOT NULL;
 
 CREATE INDEX workflow_drafts_project ON workflow_drafts(project_id, draft_id);
+
+-- Index V1 (schéma 33)
+CREATE INDEX idx_auth_eval_action ON authorization_evaluations(action_id, revision);
+
+CREATE INDEX idx_discovery_uses_receipt ON discovery_uses(discovery_receipt_id, recorded_at_ms);
+
+CREATE INDEX idx_discovery_uses_target ON discovery_uses(target_kind, target_id);
+
+CREATE INDEX idx_source_snapshots_project ON source_snapshots(project_id, source_kind, observed_at_ms DESC);
+
+CREATE UNIQUE INDEX idx_index_generations_one_active
+ON index_generations(project_id) WHERE state = 'active';
+
+CREATE INDEX idx_dep_edges_consumer ON dependency_edges(consumer_mission_id, state);
+
+CREATE INDEX idx_dep_edges_producer ON dependency_edges(producer_mission_id, state);
+
+CREATE INDEX idx_workspaces_project ON workspaces(project_id, state);
+
+CREATE INDEX idx_connector_accounts_provider ON connector_accounts(provider_kind, state);
+
+CREATE INDEX idx_connector_connections_state ON connector_account_connections(state, expires_at_ms);
+
+CREATE INDEX idx_connector_resources_account ON connector_resources(connector_account_id, access_state);
+
+CREATE INDEX idx_connector_snapshots_resource ON connector_resource_snapshots(resource_id, observed_at_ms DESC);
+
+CREATE INDEX idx_connector_assignments_owner ON connector_assignments(owner_type, owner_id, state);
+
+CREATE INDEX idx_connector_watches_account ON connector_watches(connector_account_id, state);
+
+CREATE INDEX idx_conversations_project ON conversations(project_id, updated_at_ms DESC);
+
+CREATE INDEX idx_conversations_mission ON conversations(mission_id);
+
+CREATE INDEX idx_conv_messages_conv ON conversation_messages(conversation_id, created_at_ms);
+
+CREATE INDEX idx_conv_messages_recipient ON conversation_messages(recipient_agent_id, needs_processing);
+
+CREATE INDEX idx_domain_decisions_subject ON domain_decisions(subject_kind, subject_id, created_at_ms DESC);
+
+CREATE INDEX idx_domain_decisions_project ON domain_decisions(project_id, decision_kind, created_at_ms DESC);
+
+CREATE INDEX idx_report_snapshots_subject ON report_snapshots(subject_kind, subject_id, created_at_ms DESC);
+
+CREATE INDEX idx_report_snapshots_project ON report_snapshots(project_id, created_at_ms DESC);
+
+CREATE INDEX idx_guided_setup_drafts_project ON guided_setup_drafts(project_id, state, saved_at_ms DESC);
+
+CREATE INDEX idx_guided_setup_validations_draft ON guided_setup_validations(draft_id, draft_revision, validated_at_ms DESC);
+
+CREATE INDEX idx_guided_setup_applications_project ON guided_setup_applications(project_id, applied_at_ms DESC);
+
+CREATE INDEX idx_workflow_simulations_project ON workflow_simulations(project_id, created_at_ms DESC);
+
+CREATE INDEX idx_workflow_simulations_draft ON workflow_simulations(draft_id, created_at_ms DESC);
+
+CREATE INDEX idx_integration_publications_candidate ON integration_publications(candidate_id, created_at_ms DESC);
+
+CREATE INDEX idx_integration_publications_project ON integration_publications(project_id, state);
+
+CREATE INDEX idx_secret_import_sessions_state ON secret_import_sessions(state, expires_at_ms);
+
+CREATE INDEX idx_recovery_reports_lineage ON recovery_reports(authority_generation, daemon_epoch DESC);
+
+CREATE INDEX idx_automation_data_revisions_source ON automation_data_revisions(source_binding_id, created_at_ms DESC);
+
+CREATE INDEX idx_automation_drafts_project ON automation_drafts(project_id, state, updated_at_ms DESC);
+
+CREATE INDEX idx_automation_drafts_entry ON automation_drafts(project_id, entry_id);
+
+CREATE INDEX idx_automation_evaluations_draft ON automation_evaluations(draft_id, draft_revision, created_at_ms DESC);
+
+CREATE INDEX idx_automation_evaluations_state ON automation_evaluations(state, created_at_ms DESC);
+
+CREATE INDEX idx_supervision_checkpoints_run ON supervision_checkpoints(run_id, ordinal);
+
+CREATE INDEX idx_supervision_checkpoints_state ON supervision_checkpoints(state, created_at_ms DESC);
 
 CREATE TRIGGER trg_command_receipts_immutable_fields
 BEFORE UPDATE ON command_receipts
@@ -2576,6 +3117,118 @@ WHEN EXISTS (
 BEGIN
     SELECT RAISE(ABORT, 'discovery receipt immutable');
 END;
+
+-- Déclencheurs V1 (schéma 33) : immuabilité et append-only
+
+CREATE TRIGGER trg_discovery_uses_no_update
+BEFORE UPDATE ON discovery_uses
+BEGIN
+    SELECT RAISE(ABORT, 'discovery_uses rows are immutable');
+END;
+
+CREATE TRIGGER trg_discovery_uses_no_delete
+BEFORE DELETE ON discovery_uses
+BEGIN
+    SELECT RAISE(ABORT, 'discovery_uses rows must never be deleted');
+END;
+
+CREATE TRIGGER trg_connector_accounts_immutable_principal_binding
+BEFORE UPDATE ON connector_accounts
+FOR EACH ROW
+WHEN NEW.provider_kind IS NOT OLD.provider_kind
+  OR NEW.principal_issuer IS NOT OLD.principal_issuer
+  OR NEW.principal_subject_id IS NOT OLD.principal_subject_id
+  OR NEW.binding_digest IS NOT OLD.binding_digest
+BEGIN
+    SELECT RAISE(ABORT, 'connector_accounts principal binding is immutable');
+END;
+
+CREATE TRIGGER trg_conversation_messages_immutable_content
+BEFORE UPDATE ON conversation_messages
+FOR EACH ROW
+WHEN NEW.message_id IS NOT OLD.message_id
+  OR NEW.conversation_id IS NOT OLD.conversation_id
+  OR NEW.sender_principal_id IS NOT OLD.sender_principal_id
+  OR NEW.body_text IS NOT OLD.body_text
+  OR NEW.created_at_ms IS NOT OLD.created_at_ms
+BEGIN
+    SELECT RAISE(ABORT, 'conversation_messages content and provenance are immutable');
+END;
+
+CREATE TRIGGER trg_conversation_messages_no_delete
+BEFORE DELETE ON conversation_messages
+BEGIN
+    SELECT RAISE(ABORT, 'conversation_messages rows must never be deleted');
+END;
+
+CREATE TRIGGER trg_domain_decisions_no_update
+BEFORE UPDATE ON domain_decisions
+BEGIN
+    SELECT RAISE(ABORT, 'domain_decisions rows are immutable');
+END;
+
+CREATE TRIGGER trg_domain_decisions_no_delete
+BEFORE DELETE ON domain_decisions
+BEGIN
+    SELECT RAISE(ABORT, 'domain_decisions rows must never be deleted');
+END;
+
+CREATE TRIGGER trg_report_snapshots_no_update
+BEFORE UPDATE ON report_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'report_snapshots rows are immutable');
+END;
+
+CREATE TRIGGER trg_report_snapshots_no_delete
+BEFORE DELETE ON report_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'report_snapshots rows must never be deleted');
+END;
+
+CREATE TRIGGER trg_guided_setup_drafts_applied_immutable
+BEFORE UPDATE ON guided_setup_drafts
+FOR EACH ROW
+WHEN OLD.state = 'applied'
+BEGIN
+    SELECT RAISE(ABORT, 'applied guided_setup_draft is immutable');
+END;
+
+CREATE TRIGGER trg_guided_setup_validations_no_update
+BEFORE UPDATE ON guided_setup_validations
+BEGIN
+    SELECT RAISE(ABORT, 'guided_setup_validations rows are immutable');
+END;
+
+CREATE TRIGGER trg_guided_setup_validations_no_delete
+BEFORE DELETE ON guided_setup_validations
+BEGIN
+    SELECT RAISE(ABORT, 'guided_setup_validations rows must never be deleted');
+END;
+
+CREATE TRIGGER trg_guided_setup_applications_no_update
+BEFORE UPDATE ON guided_setup_applications
+BEGIN
+    SELECT RAISE(ABORT, 'guided_setup_applications rows are immutable');
+END;
+
+CREATE TRIGGER trg_guided_setup_applications_no_delete
+BEFORE DELETE ON guided_setup_applications
+BEGIN
+    SELECT RAISE(ABORT, 'guided_setup_applications rows must never be deleted');
+END;
+
+CREATE TRIGGER trg_workflow_simulations_no_update
+BEFORE UPDATE ON workflow_simulations
+BEGIN
+    SELECT RAISE(ABORT, 'workflow_simulations rows are immutable');
+END;
+
+CREATE TRIGGER trg_workflow_simulations_no_delete
+BEFORE DELETE ON workflow_simulations
+BEGIN
+    SELECT RAISE(ABORT, 'workflow_simulations rows must never be deleted');
+END;
+
 -- Horloges de la preuve d’admission sur une base neuve.
 INSERT INTO admission_source_clock (singleton, revision) VALUES (1, 0);
 INSERT INTO admission_observation_clock (singleton, revision) VALUES (1, 0);
