@@ -228,9 +228,7 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
                   <li key={conv.id} className="space-list-row-col">
                     <div className="space-list-row">
                       <strong>{conv.title}</strong>
-                      <span className="badge">
-                        N+2 : {conv.visibility.replaceAll("_", " ")}
-                      </span>
+                      <span className="badge">N+2 : {conv.visibility.replaceAll("_", " ")}</span>
                     </div>
                     {conv.messages.map((msg) => (
                       <div key={msg.id} className="space-message-item">
@@ -286,7 +284,11 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
         </section>
       </div>
 
-      <section className="space-subcard" aria-label="Décisions et approbations" style={{ marginTop: "12px" }}>
+      <section
+        className="space-subcard"
+        aria-label="Décisions et approbations"
+        style={{ marginTop: "12px" }}
+      >
         <h3>Décisions &amp; approbations (confirmation explicite requise)</h3>
         <QueryStateView
           reading={decisionsRead}

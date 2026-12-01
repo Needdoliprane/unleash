@@ -4,7 +4,12 @@ import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
-import type { DiffDocument, GuiQueryInput, MarkdownDocumentAst, TransportAdapter } from "../ipc/types";
+import type {
+  DiffDocument,
+  GuiQueryInput,
+  MarkdownDocumentAst,
+  TransportAdapter,
+} from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import {
@@ -58,10 +63,7 @@ export function WorkspacesSpace({
   const effectiveDiff = providedDiff ?? fallbackDiff;
   const effectiveAst = providedAst ?? fallbackAst;
 
-  const req = useMemo<GuiQueryInput>(
-    () => ({ project_id: DEFAULT_PROJECT_UUID, payload: {} }),
-    [],
-  );
+  const req = useMemo<GuiQueryInput>(() => ({ project_id: DEFAULT_PROJECT_UUID, payload: {} }), []);
   const workspacesRead = useIpcRead(transport, "ListWorkspaces", req, decodeWorkspaces, attempt);
   const worktreesRead = useIpcRead(transport, "ListWorktrees", req, decodeWorktrees, attempt);
 

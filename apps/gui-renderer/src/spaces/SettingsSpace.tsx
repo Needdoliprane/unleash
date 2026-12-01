@@ -453,7 +453,13 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
 function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
   const [attempt, setAttempt] = useState(0);
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
-  const statusRead = useIpcRead(transport, "GetDaemonStatus", emptyReq, (v) => asRecord(v), attempt);
+  const statusRead = useIpcRead(
+    transport,
+    "GetDaemonStatus",
+    emptyReq,
+    (v) => asRecord(v),
+    attempt,
+  );
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
@@ -463,8 +469,7 @@ function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
     statusRead.state === "ready"
       ? readString(statusRead.data, "authority_generation", DEFAULT_AGGREGATE_UUID)
       : DEFAULT_AGGREGATE_UUID;
-  const daemonRev =
-    statusRead.state === "ready" ? readNumber(statusRead.data, "revision", 1) : 1;
+  const daemonRev = statusRead.state === "ready" ? readNumber(statusRead.data, "revision", 1) : 1;
 
   return (
     <section className="panel-card space-panel" aria-label="Maintenance, rétention et daemon">
@@ -519,7 +524,10 @@ function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
               projectId: null,
               aggregateId: generation,
               expectedRevision: daemonRev,
-              payload: { reason: "Arrêt explicite demandé depuis Settings", drain_timeout_ms: 5000 },
+              payload: {
+                reason: "Arrêt explicite demandé depuis Settings",
+                drain_timeout_ms: 5000,
+              },
             });
           }}
         >

@@ -85,7 +85,13 @@ export function AgentsSpace({
     () => ({ project_id: DEFAULT_PROJECT_UUID, payload: {} }),
     [],
   );
-  const agentsBackendRead = useIpcRead(transport, "ListAgents", emptyReq, decodeAgentCount, attempt);
+  const agentsBackendRead = useIpcRead(
+    transport,
+    "ListAgents",
+    emptyReq,
+    decodeAgentCount,
+    attempt,
+  );
   const invocationsRead = useIpcRead(
     transport,
     "ListInvocations",
@@ -107,9 +113,7 @@ export function AgentsSpace({
   const cmd = useSpaceCommand(transport, refresh);
 
   const firstInvocation =
-    invocationsRead.state === "ready" && invocationsRead.data[0]
-      ? invocationsRead.data[0]
-      : null;
+    invocationsRead.state === "ready" && invocationsRead.data[0] ? invocationsRead.data[0] : null;
 
   return (
     <div className="space-stack" aria-labelledby={headingId}>
@@ -120,8 +124,8 @@ export function AgentsSpace({
               Agents, Sessions, Invocations &amp; Contexte
             </h2>
             <p className="space-subtitle">
-              Séparation stricte entre agent logique, session durable, invocation en file,
-              tentative et état de transmission du contexte.
+              Séparation stricte entre agent logique, session durable, invocation en file, tentative
+              et état de transmission du contexte.
             </p>
           </div>
           <div className="header-meta">

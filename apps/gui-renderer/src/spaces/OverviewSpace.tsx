@@ -33,8 +33,16 @@ export type DaemonStatusSummary = {
 
 type OverviewSummary = {
   readonly projectsCount: number;
-  readonly pendingTasks: Array<{ readonly id: string; readonly title: string; readonly state: string }>;
-  readonly alerts: Array<{ readonly id: string; readonly severity: string; readonly message: string }>;
+  readonly pendingTasks: Array<{
+    readonly id: string;
+    readonly title: string;
+    readonly state: string;
+  }>;
+  readonly alerts: Array<{
+    readonly id: string;
+    readonly severity: string;
+    readonly message: string;
+  }>;
 };
 
 export function decodeDaemonStatusSummary(value: unknown): DaemonStatusSummary {
@@ -47,7 +55,9 @@ export function decodeDaemonStatusSummary(value: unknown): DaemonStatusSummary {
   return {
     mode,
     authorityGeneration: readString(obj, "authority_generation", DEFAULT_AGGREGATE_UUID),
-    activeSlots: poolObj ? readNumber(poolObj, "active_slots", 0) : readNumber(obj, "active_slots", 0),
+    activeSlots: poolObj
+      ? readNumber(poolObj, "active_slots", 0)
+      : readNumber(obj, "active_slots", 0),
     configuredLimit: poolObj
       ? readNumber(poolObj, "configured_limit", 5)
       : readNumber(obj, "configured_limit", 5),

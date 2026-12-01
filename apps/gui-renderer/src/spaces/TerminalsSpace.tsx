@@ -111,9 +111,21 @@ export function TerminalsSpace({
   );
   const recoveryReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
 
-  const processesRead = useIpcRead(transport, "ListProcesses", processReq, decodeProcesses, attempt);
+  const processesRead = useIpcRead(
+    transport,
+    "ListProcesses",
+    processReq,
+    decodeProcesses,
+    attempt,
+  );
   const logRead = useIpcRead(transport, "ReadTerminalLog", logReq, decodeTerminalLog, attempt);
-  const recoveryRead = useIpcRead(transport, "InspectRecovery", recoveryReq, decodeRecovery, attempt);
+  const recoveryRead = useIpcRead(
+    transport,
+    "InspectRecovery",
+    recoveryReq,
+    decodeRecovery,
+    attempt,
+  );
 
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
@@ -144,7 +156,8 @@ export function TerminalsSpace({
             </h2>
             <p className="space-subtitle">
               Pool de processus F011 sous bail/fence, lecture paginée, sauvegardes F018 et
-              réconciliation manuelle des actions <code>OutcomeUnknown</code> sans retry automatique.
+              réconciliation manuelle des actions <code>OutcomeUnknown</code> sans retry
+              automatique.
             </p>
           </div>
           <Button className="control-button" onPress={refresh}>
@@ -353,10 +366,7 @@ export function TerminalsSpace({
         </div>
 
         <div className="space-grid" style={{ marginTop: "12px" }}>
-          <section
-            className="space-subcard"
-            aria-label="Réconciliation des actions OutcomeUnknown"
-          >
+          <section className="space-subcard" aria-label="Réconciliation des actions OutcomeUnknown">
             <h3>Réconciliation des actions OutcomeUnknown (zéro retry auto)</h3>
             <QueryStateView
               reading={recoveryRead}

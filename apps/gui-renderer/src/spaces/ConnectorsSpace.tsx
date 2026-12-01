@@ -116,8 +116,8 @@ export function ConnectorsSpace({
             Connecteurs documentaires &amp; OAuth PKCE
           </h2>
           <p className="space-subtitle">
-            Google Drive, OneDrive et Notion via flux OAuth PKCE (navigateur externe, aucun
-            secret dans la WebView), portées autorisées et synchronisation delta.
+            Google Drive, OneDrive et Notion via flux OAuth PKCE (navigateur externe, aucun secret
+            dans la WebView), portées autorisées et synchronisation delta.
           </p>
         </div>
         <Button className="control-button" onPress={refresh}>

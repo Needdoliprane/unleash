@@ -4,7 +4,12 @@ import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
-import type { DiffDocument, GuiQueryInput, MarkdownDocumentAst, TransportAdapter } from "../ipc/types";
+import type {
+  DiffDocument,
+  GuiQueryInput,
+  MarkdownDocumentAst,
+  TransportAdapter,
+} from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import {
@@ -83,7 +88,13 @@ export function KnowledgeSpace({
     [],
   );
 
-  const knowledgeRead = useIpcRead(transport, "SearchKnowledge", searchReq, decodeKnowledge, attempt);
+  const knowledgeRead = useIpcRead(
+    transport,
+    "SearchKnowledge",
+    searchReq,
+    decodeKnowledge,
+    attempt,
+  );
   const worktreesRead = useIpcRead(transport, "ListWorktrees", emptyReq, decodeWorktrees, attempt);
   const resourcesRead = useIpcRead(
     transport,

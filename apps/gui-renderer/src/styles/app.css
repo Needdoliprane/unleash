@@ -306,13 +306,13 @@ body,
 }
 
 .workspace-grid:is(
-    [data-space="workspaces"],
-    [data-space="workflows"],
-    [data-space="skills"],
-    [data-space="knowledge"],
-    [data-space="reports"],
-    [data-space="settings"]
-  ) {
+  [data-space="workspaces"],
+  [data-space="workflows"],
+  [data-space="skills"],
+  [data-space="knowledge"],
+  [data-space="reports"],
+  [data-space="settings"]
+) {
   grid-template-columns: 240px minmax(0, 1fr);
   width: 100%;
   max-width: 1800px;
@@ -726,13 +726,13 @@ body,
     grid-template-columns: 200px minmax(0, 1fr);
   }
   .workspace-grid:is(
-      [data-space="workspaces"],
-      [data-space="workflows"],
-      [data-space="skills"],
-      [data-space="knowledge"],
-      [data-space="reports"],
-      [data-space="settings"]
-    ) {
+    [data-space="workspaces"],
+    [data-space="workflows"],
+    [data-space="skills"],
+    [data-space="knowledge"],
+    [data-space="reports"],
+    [data-space="settings"]
+  ) {
     grid-template-columns: 200px minmax(0, 1fr);
   }
   .inspector-card {
@@ -752,13 +752,13 @@ body,
     padding: var(--space-3);
   }
   .workspace-grid:is(
-      [data-space="workspaces"],
-      [data-space="workflows"],
-      [data-space="skills"],
-      [data-space="knowledge"],
-      [data-space="reports"],
-      [data-space="settings"]
-    ) {
+    [data-space="workspaces"],
+    [data-space="workflows"],
+    [data-space="skills"],
+    [data-space="knowledge"],
+    [data-space="reports"],
+    [data-space="settings"]
+  ) {
     grid-template-columns: minmax(0, 1fr);
   }
   .nav-list {

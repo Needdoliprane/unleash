@@ -5,7 +5,12 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import operationsCatalog from "../../../../.claude/catalog/operations.json";
 import { App } from "../App";
-import { buildAgentTree, buildTenThousandLineDiff, buildInitialReportAst, M0_TERMINAL_INITIAL } from "../data/m0Fixtures";
+import {
+  buildAgentTree,
+  buildTenThousandLineDiff,
+  buildInitialReportAst,
+  M0_TERMINAL_INITIAL,
+} from "../data/m0Fixtures";
 import { operationToTauriCommand } from "../ipc/tauriBridge";
 import type { CommandReceipt, OperationName, QueryResponse } from "../ipc/types";
 import { AgentsSpace } from "../spaces/AgentsSpace";
@@ -166,7 +171,9 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
 
     fireEvent.keyDown(tabs[1] as HTMLElement, { key: "End" });
     expect(tabs[9]).toHaveAttribute("aria-selected", "true");
-    expect(await banner.findByText(/IPC unleash\.ipc\.v2 · connected/)).toHaveClass("badge-success");
+    expect(await banner.findByText(/IPC unleash\.ipc\.v2 · connected/)).toHaveClass(
+      "badge-success",
+    );
 
     fireEvent.keyDown(tabs[9] as HTMLElement, { key: "Home" });
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
@@ -203,16 +210,21 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         }),
         GetOverview: okQuery({
           projects: [{ project_id: PROJECT_ID, name: "Atlas", state: "active", revision: 1 }],
-          pending_tasks: [{ task_id: "task-1", title: "Valider lot M5", state: "pending_approval" }],
+          pending_tasks: [
+            { task_id: "task-1", title: "Valider lot M5", state: "pending_approval" },
+          ],
           alerts: [{ alert_id: "alert-1", severity: "attention", message: "Index stale 2h" }],
           guided_setup_drafts: [],
         }),
-        ListAlerts: okQuery([{ alert_id: "alert-1", severity: "attention", message: "Index stale 2h" }]),
+        ListAlerts: okQuery([
+          { alert_id: "alert-1", severity: "attention", message: "Index stale 2h" },
+        ]),
         ListDecisions: okQuery([]),
         ListGuidedTemplates: okQuery([]),
       },
       commands: {
-        CreateProject: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 1),
+        CreateProject: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 1),
       },
     });
 
@@ -271,8 +283,10 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         ListAlerts: okQuery([]),
       },
       commands: {
-        SendHumanMessage: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "accepted", 4),
-        RecordMissionDecision: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 4),
+        SendHumanMessage: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 4),
+        RecordMissionDecision: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 4),
       },
     });
 
@@ -305,13 +319,17 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         }),
       },
       commands: {
-        CreateWorkflowDraft: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "accepted", 1),
-        ValidateWorkflowDraft: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 2),
+        CreateWorkflowDraft: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 1),
+        ValidateWorkflowDraft: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 2),
       },
     });
 
     render(<WorkflowsSpace transport={transport} />);
-    expect(await screen.findByRole("heading", { name: "Exécutions de workflow" })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Exécutions de workflow" }),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Brouillons & Validation/i }));
     expect(await screen.findByText(/wf\.demo/)).toBeInTheDocument();
@@ -328,10 +346,30 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         ListGuidedTemplates: okQuery([
           { template_id: "template.reconcile-csv", version: 1, mode: "forbidden", status: "ready" },
           { template_id: "template.replay-rows", version: 1, mode: "forbidden", status: "ready" },
-          { template_id: "template.supervised-report", version: 1, mode: "allowed_bounded", status: "missing_provider" },
-          { template_id: "template.learn-browser", version: 1, mode: "allowed_bounded", status: "missing_provider" },
-          { template_id: "template.dev-merge-only", version: 1, mode: "allowed_bounded", status: "missing_repo" },
-          { template_id: "template.dev-feature", version: 1, mode: "allowed_bounded", status: "missing_repo" },
+          {
+            template_id: "template.supervised-report",
+            version: 1,
+            mode: "allowed_bounded",
+            status: "missing_provider",
+          },
+          {
+            template_id: "template.learn-browser",
+            version: 1,
+            mode: "allowed_bounded",
+            status: "missing_provider",
+          },
+          {
+            template_id: "template.dev-merge-only",
+            version: 1,
+            mode: "allowed_bounded",
+            status: "missing_repo",
+          },
+          {
+            template_id: "template.dev-feature",
+            version: 1,
+            mode: "allowed_bounded",
+            status: "missing_repo",
+          },
         ]),
         SearchAutomations: okQuery([
           {
@@ -349,9 +387,12 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         ]),
       },
       commands: {
-        CreateGuidedSetupDraft: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 1),
-        EvaluateAutomationDraft: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "accepted", 2),
-        AcceptStep: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 3),
+        CreateGuidedSetupDraft: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 1),
+        EvaluateAutomationDraft: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 2),
+        AcceptStep: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 3),
       },
     });
 
@@ -392,8 +433,10 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         }),
       },
       commands: {
-        PauseMission: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "accepted", 2),
-        RequestInterruption: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 3),
+        PauseMission: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 2),
+        RequestInterruption: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 3),
       },
     });
 
@@ -401,7 +444,13 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
       <AgentsSpace
         transport={transport}
         agents={agents}
-        pool={{ activeSlots: 2, configuredLimit: 5, hardMaxLimit: 50, controlReserve: 1, queuedCount: 1 }}
+        pool={{
+          activeSlots: 2,
+          configuredLimit: 5,
+          hardMaxLimit: 50,
+          controlReserve: 1,
+          queuedCount: 1,
+        }}
         selectedAgentId={agents[0]?.id ?? null}
         onSelectAgent={() => {}}
       />,
@@ -429,10 +478,14 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         ]),
       },
       commands: {
-        CreateSkillDraft: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "accepted", 1),
-        ValidateSkill: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 2),
-        PublishSkillVersion: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 3),
-        RevokeSkillVersion: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 4),
+        CreateSkillDraft: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 1),
+        ValidateSkill: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 2),
+        PublishSkillVersion: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 3),
+        RevokeSkillVersion: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 4),
       },
     });
 
@@ -461,7 +514,9 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
           { entry_id: "doc-adr-09", title: "ADR-09 Worktrees", freshness: "stale", kind: "adr" },
         ]),
         ListWorktrees: okQuery({
-          items: [{ path: ".claude/worktrees/g0006", branch_ref: "refs/heads/task/gui", dirty: "clean" }],
+          items: [
+            { path: ".claude/worktrees/g0006", branch_ref: "refs/heads/task/gui", dirty: "clean" },
+          ],
           coverage: { status: "complete" },
           next_cursor: null,
         }),
@@ -470,15 +525,19 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         BrowseResources: okQuery([]),
       },
       commands: {
-        DiscoverResources: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "accepted", 1),
-        PrepareIntegration: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "blocked", 2),
+        DiscoverResources: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 1),
+        PrepareIntegration: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "blocked", 2),
       },
     });
 
     const diff = buildTenThousandLineDiff(10);
     const ast = buildInitialReportAst();
 
-    const { unmount } = render(<KnowledgeSpace transport={transport} diff={diff} reportAst={ast} />);
+    const { unmount } = render(
+      <KnowledgeSpace transport={transport} diff={diff} reportAst={ast} />,
+    );
     expect(await screen.findByText(/ADR-09 Worktrees/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Lancer découverte/i }));
     expect(transport.commands("DiscoverResources")).toHaveLength(1);
@@ -521,7 +580,8 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         }),
       },
       commands: {
-        AcquireTerminal: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 8),
+        AcquireTerminal: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 8),
         SendTerminalInput: () =>
           Promise.reject(
             Object.assign(new Error("Coupure après envoi au PTY"), {
@@ -529,7 +589,8 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
               retry_class: "after_reconciliation",
             }),
           ),
-        ReconcileAction: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 9),
+        ReconcileAction: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 9),
       },
     });
 
@@ -559,15 +620,34 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     const transport = new FixtureTransport({
       queries: {
         ListConnectorAccounts: okQuery([
-          { account_id: AGGREGATE_ID, provider: "google_drive", status: "connected", scope: "drive.readonly" },
-          { account_id: "00000000-0000-4000-8000-000000000202", provider: "onedrive", status: "user_action_required", scope: "Files.Read" },
-          { account_id: "00000000-0000-4000-8000-000000000203", provider: "notion", status: "pending", scope: "read_content" },
+          {
+            account_id: AGGREGATE_ID,
+            provider: "google_drive",
+            status: "connected",
+            scope: "drive.readonly",
+          },
+          {
+            account_id: "00000000-0000-4000-8000-000000000202",
+            provider: "onedrive",
+            status: "user_action_required",
+            scope: "Files.Read",
+          },
+          {
+            account_id: "00000000-0000-4000-8000-000000000203",
+            provider: "notion",
+            status: "pending",
+            scope: "read_content",
+          },
         ]),
-        ListAssignments: okQuery([{ assignment_id: "asg-1", root: "/Specs", access_mode: "read_only" }]),
+        ListAssignments: okQuery([
+          { assignment_id: "asg-1", root: "/Specs", access_mode: "read_only" },
+        ]),
       },
       commands: {
-        ConnectAccount: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "accepted", 1),
-        RefreshResource: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 2),
+        ConnectAccount: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 1),
+        RefreshResource: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 2),
       },
     });
 
@@ -591,12 +671,19 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     const transport = new FixtureTransport({
       queries: {
         ListReports: okQuery([
-          { report_id: AGGREGATE_ID, title: "Rapport M5", status: "partial_unknown", scope: PROJECT_ID },
+          {
+            report_id: AGGREGATE_ID,
+            title: "Rapport M5",
+            status: "partial_unknown",
+            scope: PROJECT_ID,
+          },
         ]),
       },
       commands: {
-        CreateReportSnapshot: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 2),
-        RepairAutomation: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "accepted", 1),
+        CreateReportSnapshot: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 2),
+        RepairAutomation: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 1),
       },
     });
 
@@ -631,15 +718,26 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
           provider_probe_mandates: [],
         }),
         ReadSettings: okQuery({
-          execution_pool: { max_active_executions: 5, control_reserve_mode: "soft", control_reserved_units: 1 },
+          execution_pool: {
+            max_active_executions: 5,
+            control_reserve_mode: "soft",
+            control_reserved_units: 1,
+          },
           retention_policy: { policy_version: "unleash.retention.default.v1" },
         }),
-        GetSecretReferenceStatus: okQuery({ references: [{ ref_id: "sec-openai", status: "configured" }] }),
-        GetClientCapabilities: okQuery({ protocol_version: "unleash.ipc.v2", operations_count: 200 }),
+        GetSecretReferenceStatus: okQuery({
+          references: [{ ref_id: "sec-openai", status: "configured" }],
+        }),
+        GetClientCapabilities: okQuery({
+          protocol_version: "unleash.ipc.v2",
+          operations_count: 200,
+        }),
       },
       commands: {
-        BeginSecretImport: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "accepted", 1),
-        SetPolicy: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, "completed", 2),
+        BeginSecretImport: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 1),
+        SetPolicy: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 2),
       },
     });
 
@@ -661,7 +759,9 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     // Onglet Secrets natifs : déclencheur BeginSecretImport uniquement
     await user.click(screen.getByRole("button", { name: /Secrets natifs/i }));
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
-    await user.click(screen.getByRole("button", { name: /Ouvrir saisie native OS \(BeginSecretImport\)/i }));
+    await user.click(
+      screen.getByRole("button", { name: /Ouvrir saisie native OS \(BeginSecretImport\)/i }),
+    );
     expect(transport.commands("BeginSecretImport")).toHaveLength(1);
     expect(await screen.findByTestId("settings-command-feedback")).toHaveTextContent(/accepted/);
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
@@ -703,7 +803,13 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
 
     const disconnectedTransport = new FixtureTransport({});
     disconnectedTransport.connectionState = "disconnected";
-    render(<ReportsSpace transport={disconnectedTransport} diff={buildTenThousandLineDiff(4)} reportAst={buildInitialReportAst()} />);
+    render(
+      <ReportsSpace
+        transport={disconnectedTransport}
+        diff={buildTenThousandLineDiff(4)}
+        reportAst={buildInitialReportAst()}
+      />,
+    );
     expect(await screen.findByRole("alert")).toBeInTheDocument();
   });
 });

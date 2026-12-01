@@ -54,7 +54,8 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
         <div>
           <h3 className="panel-title">Brouillons, normalisation, validation &amp; publication</h3>
           <p className="space-subtitle">
-            Les brouillons restent non exécutables jusqu&apos;à validation et publication versionnée.
+            Les brouillons restent non exécutables jusqu&apos;à validation et publication
+            versionnée.
           </p>
         </div>
         <Button className="control-button" onPress={refresh}>

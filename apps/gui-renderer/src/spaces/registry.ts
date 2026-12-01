@@ -913,8 +913,7 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
     contractId: "UI-AGENTS",
     label: "Agents",
     groupCountLabel: "5 PAR",
-    description:
-      "Arbre hiérarchique N+2/N+1/N, file d'invocations, contexte transmis et contrôles",
+    description: "Arbre hiérarchique N+2/N+1/N, file d'invocations, contexte transmis et contrôles",
     shortcut: "2",
     primaryComponent: "AgentsSpace",
     parityGroupIds: [
