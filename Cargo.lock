@@ -6209,6 +6209,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "unleash-guard-adapter"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "unleash-action-broker",
+ "unleash-domain",
+ "unleash-protocol",
+ "unleash-testkit",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "unleash-gui"
 version = "0.1.0"
 dependencies = [
