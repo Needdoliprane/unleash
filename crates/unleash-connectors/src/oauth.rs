@@ -1343,8 +1343,12 @@ fn validate_oidc_claims(
     })?;
 
     match config.provider {
-        ConnectorProvider::GoogleDrive => validate_google_oidc_claims(claims, issuer, exp, config),
-        ConnectorProvider::OneDrive => validate_onedrive_oidc_claims(claims, issuer, exp, config),
+        ConnectorProvider::GoogleDrive => {
+            validate_google_oidc_claims(claims.sub, issuer, exp, config)
+        }
+        ConnectorProvider::OneDrive => {
+            validate_onedrive_oidc_claims(claims.tid, claims.oid, issuer, exp, config)
+        }
         ConnectorProvider::Notion => Err(ConnectorError::InvalidConfiguration {
             reason: "Notion n'utilise pas de jeton OIDC".to_owned(),
         }),
@@ -1352,7 +1356,7 @@ fn validate_oidc_claims(
 }
 
 fn validate_google_oidc_claims(
-    claims: OidcClaims,
+    raw_sub: Option<String>,
     issuer: String,
     exp: u64,
     config: &OidcValidationConfig,
@@ -1366,7 +1370,7 @@ fn validate_google_oidc_claims(
             reason: format!("émetteur Google OIDC invalide : {issuer}"),
         });
     }
-    let sub = claims.sub.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+    let sub = raw_sub.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
         ConnectorError::Unauthorized {
             reason: "claim Google OIDC 'sub' absent".to_owned(),
         }
@@ -1388,17 +1392,18 @@ fn validate_google_oidc_claims(
 }
 
 fn validate_onedrive_oidc_claims(
-    claims: OidcClaims,
+    raw_tid: Option<String>,
+    raw_oid: Option<String>,
     issuer: String,
     exp: u64,
     config: &OidcValidationConfig,
 ) -> Result<ValidatedOidcIdentity, ConnectorError> {
-    let tid = claims.tid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+    let tid = raw_tid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
         ConnectorError::Unauthorized {
             reason: "claim Microsoft OIDC 'tid' absent".to_owned(),
         }
     })?;
-    let oid = claims.oid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+    let oid = raw_oid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
         ConnectorError::Unauthorized {
             reason: "claim Microsoft OIDC 'oid' absent".to_owned(),
         }
