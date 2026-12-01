@@ -1974,7 +1974,7 @@ struct RestoreHandoverRowArgs<'a> {
     command_digest: Sha256Digest,
     actor_id: &'a unleash_domain::ActorId,
     actor_ref: &'a str,
-    ids: &'a unleash_domain::IdGenerator,
+    event_id: Uuid,
     retention_days: u32,
     now_ms: TimestampMs,
 }
@@ -2002,7 +2002,7 @@ fn persist_restore_handover_conn(
         tx,
         args.daemon,
         &BackupRestoreEvent {
-            event_id: args.ids.new_uuid(),
+            event_id: args.event_id,
             now_ms: args.now_ms,
             aggregate_type: AggregateKind::RestoreRequest,
             aggregate_id: &restore_id_str,
@@ -2117,7 +2117,7 @@ fn commit_restore_activated_atomic_tx(
                 command_digest,
                 actor_id: &actor_owned,
                 actor_ref: &actor_ref_owned,
-                ids: &ids,
+                event_id: ids.new_uuid(),
                 retention_days,
                 now_ms,
             },
