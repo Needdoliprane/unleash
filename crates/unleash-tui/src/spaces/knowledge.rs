@@ -467,7 +467,14 @@ fn draw_narrow(
             draw_text_panel(frame, body, " Preview & Provenance ", preview, true, caps);
         }
         KnowledgePane::ScopesAndDiscovery => {
-            draw_text_panel(frame, body, " Scopes & DiscoveryReceipt ", scopes, true, caps);
+            draw_text_panel(
+                frame,
+                body,
+                " Scopes & DiscoveryReceipt ",
+                scopes,
+                true,
+                caps,
+            );
         }
     }
 }

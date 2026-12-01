@@ -446,7 +446,14 @@ fn draw_narrow(
             caps,
         ),
         ReportsPane::EvidenceAndRepair => {
-            draw_text_panel(frame, body, " Preuves, Export & Réparation ", ev_lines, true, caps);
+            draw_text_panel(
+                frame,
+                body,
+                " Preuves, Export & Réparation ",
+                ev_lines,
+                true,
+                caps,
+            );
         }
     }
 }

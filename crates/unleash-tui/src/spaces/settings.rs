@@ -505,10 +505,9 @@ impl SettingsState {
                 let auth_mode = if provider == "notion" {
                     String::from("internal_token_secret_ref")
                 } else {
-                    item.get("auth_mode").and_then(Value::as_str).map_or_else(
-                        || String::from("oauth_pkce"),
-                        sanitize_single_line,
-                    )
+                    item.get("auth_mode")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| String::from("oauth_pkce"), sanitize_single_line)
                 };
                 ConnectorView {
                     account_id: item
@@ -797,7 +796,14 @@ fn draw_narrow(
             caps,
         ),
         SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery => {
-            draw_text_panel(frame, body, " AI-Guard, Isolation & Secrets ", guard_lines, true, caps);
+            draw_text_panel(
+                frame,
+                body,
+                " AI-Guard, Isolation & Secrets ",
+                guard_lines,
+                true,
+                caps,
+            );
         }
     }
 }

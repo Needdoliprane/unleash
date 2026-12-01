@@ -629,7 +629,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
 fn paginated_log_lines(term: &TerminalsState) -> Vec<Line<'static>> {
     if term.log_lines.is_empty() {
-        return vec![Line::from("Aucun journal PTY chargé (séquences ANSI neutralisées).")];
+        return vec![Line::from(
+            "Aucun journal PTY chargé (séquences ANSI neutralisées).",
+        )];
     }
     term.log_lines
         .iter()

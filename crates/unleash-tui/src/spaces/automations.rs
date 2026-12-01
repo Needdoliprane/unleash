@@ -547,10 +547,24 @@ fn draw_narrow(
             caps,
         ),
         AutomationsPane::DraftsAndCsv => {
-            draw_text_panel(frame, body, " Données CSV & Catalogue ", csv_lines, true, caps);
+            draw_text_panel(
+                frame,
+                body,
+                " Données CSV & Catalogue ",
+                csv_lines,
+                true,
+                caps,
+            );
         }
         AutomationsPane::DryRunAndCheckpoints => {
-            draw_text_panel(frame, body, " Dry-Run & Checkpoints ", eval_lines, true, caps);
+            draw_text_panel(
+                frame,
+                body,
+                " Dry-Run & Checkpoints ",
+                eval_lines,
+                true,
+                caps,
+            );
         }
     }
 }

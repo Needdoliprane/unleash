@@ -598,7 +598,14 @@ fn draw_narrow(
         ),
         StudioPane::Editor => draw_studio_editor(frame, body, state, true),
         StudioPane::ContractsAndDiff => {
-            draw_text_panel(frame, body, " Contrats, Évals & Diff ", contract_lines, true, &caps);
+            draw_text_panel(
+                frame,
+                body,
+                " Contrats, Évals & Diff ",
+                contract_lines,
+                true,
+                &caps,
+            );
         }
     }
 }
