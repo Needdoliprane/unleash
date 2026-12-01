@@ -221,9 +221,13 @@ impl SeedDaemon {
     }
 
     async fn request_stop(&mut self) -> Result<(), DevSeedError> {
-        let status = self
-            .query(OperationName::GetDaemonStatus, None, Map::new())
-            .await?;
+        let status = Self::query(
+            &mut self.client,
+            OperationName::GetDaemonStatus,
+            None,
+            Map::new(),
+        )
+        .await?;
         let revision = status
             .get("revision")
             .and_then(Value::as_u64)

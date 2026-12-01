@@ -290,7 +290,11 @@ fn prepare_binding(
             owner_id: request.role_scope_owner_id.clone(),
         }),
     };
-    let resolved = workflow_run_plan::resolve_role(conn, config, header.project_id, &role_ref)?;
+    let resolve_version = |kind: &str, reference: &VersionRef| {
+        workflow_run_plan::registry_version(conn, header.project_id, kind, reference)
+    };
+    let resolved =
+        workflow_run_plan::resolve_role(conn, config, &role_ref, &resolve_version, false)?;
     let RunBinding::Bound {
         role,
         entry_skill,

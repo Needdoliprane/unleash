@@ -1500,11 +1500,8 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                     state.broker_activity.close_and_wait().await;
                 }
                 let remaining = effective_drain_timeout.saturating_sub(drain_started_at.elapsed());
-                let workers_closed = if let Ok(closed) = tokio::time::timeout(
-                    remaining,
-                    state.invocation_workers.close_and_wait(),
-                )
-                .await
+                let workers_closed = if let Ok(closed) =
+                    tokio::time::timeout(remaining, state.invocation_workers.close_and_wait()).await
                 {
                     closed
                 } else {

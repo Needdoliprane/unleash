@@ -755,15 +755,17 @@ async fn seeded_facts(client: &mut UnleashClient, base: &Path) -> Value {
     let matches_listed_version = runs_page["items"].as_array().is_some_and(|items| {
         items.len() == 1
             && items[0]["workflow_version_id"] == run_alpha["workflow_version_id"]
-            && !run_alpha["workflow_version_id"].as_str().unwrap_or("").is_empty()
+            && !run_alpha["workflow_version_id"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
     });
     let plan_matches_run = run_alpha["plan"].as_object().is_some_and(|plan| {
         plan["workflow_version_id"] == run_alpha["workflow_version_id"]
             && plan["definition_hash"] == run_alpha["definition_hash"]
             && plan["mission_id"] == json!(MISSION_ALPHA)
             && plan["mission_revision"] == json!(1)
-            && plan["scopes"]["implementation"]
-                == json!({"scope_id": ALPHA, "scope_revision": 2})
+            && plan["scopes"]["implementation"] == json!({"scope_id": ALPHA, "scope_revision": 2})
     });
     json!({
         "projects": projects,
@@ -1052,7 +1054,10 @@ fn assert_seeded_facts(facts: &Value) {
     );
     assert_eq!(validation["draft_id"], json!(WORKFLOW_DRAFT_ALPHA));
     assert_eq!(validation["draft_revision"], json!(1));
-    assert_eq!(validation["workflow_profile"], json!("unleash.workflow.v1.1"));
+    assert_eq!(
+        validation["workflow_profile"],
+        json!("unleash.workflow.v1.1")
+    );
     assert_eq!(validation["status"], json!("valid"));
     assert_eq!(
         validation["bounds"],
