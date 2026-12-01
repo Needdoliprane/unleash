@@ -3180,19 +3180,31 @@ async fn m6_audit_06_strict_os_isolation_and_ai_guard_fail_closed() {
     ));
 
     // 6c. ProcessHostServer::start en mode StrictServiceV1 sans backend -> fail-closed sans repli Standard
-    let host_rt = dir.path().join("host-rt");
-    std::fs::create_dir_all(&host_rt).unwrap();
-    std::fs::set_permissions(&host_rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host_rt_raw = dir.path().join("host-rt");
+    std::fs::create_dir_all(&host_rt_raw).unwrap();
+    std::fs::set_permissions(&host_rt_raw, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host_rt = host_rt_raw.canonicalize().unwrap();
     let ctrl_secret_path = host_rt.join(CONTROL_SECRET_FILENAME);
     let ctrl_secret = HostControlSecret::generate().unwrap();
     store_control_secret(&ctrl_secret_path, &ctrl_secret).unwrap();
 
-    let child_tmp = host_rt.join("child-tmp");
+    let service_cwd_raw = dir.path().join("service-cwd");
+    std::fs::create_dir_all(&service_cwd_raw).unwrap();
+    std::fs::set_permissions(&service_cwd_raw, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let service_cwd = service_cwd_raw.canonicalize().unwrap();
+
+    let child_tmp = service_cwd.join("child-tmp");
     std::fs::create_dir_all(&child_tmp).unwrap();
     std::fs::set_permissions(&child_tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
     let explicit_env = BTreeMap::from([(String::from("LANG"), String::from("C.UTF-8"))]);
     let eff_env = explicit_environment_v1(&explicit_env, &child_tmp).unwrap();
     let eff_digest = effective_environment_digest_v1(&eff_env).unwrap();
+    let canon_program = std::path::Path::new("/usr/bin/true")
+        .canonicalize()
+        .or_else(|_| std::path::Path::new("/bin/true").canonicalize())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
     let strict_bootstrap = HostBootstrapSpec {
         protocol_version: FencingGate::PROTOCOL_VERSION,
@@ -3211,15 +3223,15 @@ async fn m6_audit_06_strict_os_isolation_and_ai_guard_fail_closed() {
         mission_id: None,
         owner_agent_id: None,
         worktree_id: None,
-        cwd: work_dir.canonicalize().unwrap(),
-        program: String::from("/bin/true"),
+        cwd: service_cwd.clone(),
+        program: canon_program,
         arguments: vec![],
         explicit_env,
         resource_kind: ResourceKind::Service,
         isolation_mode: HostIsolationMode::Strict,
         strict_spec: Some(StrictIsolationSpec {
             profile_kind: IsolationProfileKind::LocalManagedService,
-            assigned_write_roots: vec![work_dir.canonicalize().unwrap(), child_tmp],
+            assigned_write_roots: vec![service_cwd, child_tmp],
             data_root: data_dir.canonicalize().unwrap(),
             socket_dir: sock_dir.canonicalize().unwrap(),
             keychain_paths: vec![],
