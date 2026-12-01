@@ -1,0 +1,1521 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Exécuteur déterministe de replay sans modèle (`INV-059`, `INV-060`), itération bornée
+//! `for_each` (`workflow-data-iteration.md`) et rapprochement `template.reconcile-csv`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, Write};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use unleash_domain::{ActionState, ModelPolicy, ReconcileOutcome, Sha256Digest};
+
+use crate::ast::{Definition, NodeKind};
+use crate::profile::Profile;
+use crate::templates::{DuplicateKeyPolicy, MAX_TEMPLATE_ITEMS, compute_activation_bound};
+
+use super::csv::{
+    AutomationDataRevision, ColumnType, CsvColumnSchema, CsvDataRow, CsvParseProfile, CsvSchema,
+    import_csv_revision,
+};
+use super::{
+    AutomationError, ExecutionMode, ModelCallPort, ModelDispatchGate, OperationCapability,
+    builtin_replay_capabilities, canonical_jcs_digest, validate_workflow_for_mode,
+};
+
+/// Capacité globale par défaut du pool partagé d'admission (`INV-012`, `Q-15`).
+pub const DEFAULT_GLOBAL_ADMISSION_LIMIT: usize = 5;
+/// Plafond absolu du pool global d'admission (`INV-012`, `Q-15`).
+pub const MAX_GLOBAL_ADMISSION_LIMIT: usize = 50;
+/// Limite par défaut de contextes navigateur simultanés (`ADR-16`).
+pub const DEFAULT_BROWSER_CONTEXT_LIMIT: usize = 2;
+
+/// Budget d'exécution bornée pour une itération `for_each` en mode replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayExecutionBudget {
+    /// Plafond d'éléments traités (`<= 10_000`).
+    pub max_items: usize,
+    /// Plafond d'octets JSON sérialisés pour la collection d'entrée.
+    pub max_bytes: usize,
+    /// Plafond d'activations cumulatives autorisées.
+    pub max_steps: u64,
+    /// Plafond de workers de replay simultanés (`<= 50`).
+    pub max_concurrent_workers: usize,
+}
+
+impl Default for ReplayExecutionBudget {
+    fn default() -> Self {
+        Self {
+            max_items: usize::try_from(MAX_TEMPLATE_ITEMS).unwrap_or(10_000),
+            max_bytes: 10 * 1024 * 1024,
+            max_steps: 100_000,
+            max_concurrent_workers: 1,
+        }
+    }
+}
+
+/// Résumé d'un lot clos lors de l'exécution `for_each` v1.2 (`workflow-data-iteration.md`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchSummary {
+    /// Index de début du lot (inclusif).
+    pub start_index: usize,
+    /// Index de fin du lot (exclusif).
+    pub end_exclusive: usize,
+    /// Nombre d'éléments achevés dans ce lot.
+    pub completed_count: usize,
+    /// Indique s'il s'agit du dernier lot de la collection.
+    pub is_last: bool,
+    /// Empreinte SHA-256 des résultats de ce lot.
+    pub item_results_digest: Sha256Digest,
+}
+
+/// Résultat global d'un bloc `for_each` en mode replay sans modèle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForEachExecutionResult {
+    /// Nombre total d'éléments de la collection immuable.
+    pub item_count: usize,
+    /// Nombre d'éléments ayant achevé leur contrat avant clôture/arrêt.
+    pub completed_count: usize,
+    /// Nombre de lots `after_batch` clos.
+    pub batch_count: usize,
+    /// `true` uniquement si tous les éléments ont réussi leur contrat.
+    pub all_items_completed: bool,
+    /// Lots exécutés dans l'ordre déterministe.
+    pub batches: Vec<BatchSummary>,
+    /// Nombre d'appels modèle réellement émis (`0` garanti sous `forbidden`).
+    pub model_dispatch_count: u64,
+    /// Nombre de tentatives d'appel modèle refusées.
+    pub model_denied_attempt_count: u64,
+}
+
+/// Observation de résolution d'une cible avant mutation (`REQ-AUTO-009`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TargetObservation {
+    /// Cible unique conforme à l'identité métier attendue.
+    UniqueMatch {
+        /// Identifiant technique ou sélecteur résolu.
+        target_id: String,
+        /// Identité métier observée (ex. SKU, numéro de compte).
+        business_identity: String,
+    },
+    /// Aucune cible trouvée.
+    Missing,
+    /// Plusieurs candidats trouvés : sélection arbitraire interdite.
+    Ambiguous {
+        /// Nombre de candidats détectés.
+        candidate_count: usize,
+    },
+    /// Cible unique mais portée métier divergente (dérive).
+    IdentityDrift {
+        /// Identité métier attendue.
+        expected: String,
+        /// Identité métier observée sur la cible.
+        observed: String,
+    },
+}
+
+/// Issue métier observée indépendamment du code de retour technique (`REQ-AUTO-010`, `REQ-AUTO-011`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EffectStatus {
+    /// Postcondition métier vérifiée vraie.
+    Succeeded,
+    /// Geste/transport accepté mais résultat métier faux.
+    BusinessMismatch {
+        /// Description de l'écart métier.
+        detail: String,
+    },
+    /// Issue externe inconnue (coupure, receipt perdu) — réconciliation requise.
+    Unknown {
+        /// Clé logique d'effet durable à verrouiller.
+        effect_key: String,
+    },
+}
+
+/// Résultat renvoyé par le port d'exécution mécanique pour un élément `for_each`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionInvocationOutcome {
+    /// Résolution et contrôle d'identité de la cible.
+    pub target: TargetObservation,
+    /// Issue métier observée de l'effet.
+    pub effect: EffectStatus,
+    /// Nombre de mutations externes effectivement envoyées (`0` si bloqué avant effet).
+    pub mutation_count: u64,
+}
+
+/// Port pur abstrait d'exécution des feuilles `action` d'un replay `for_each`.
+pub trait ReplayActionPort {
+    /// Exécute le corps mécanique pour un élément donné à `index`.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si le port échoue à observer ou exécuter l'élément.
+    fn execute_item(
+        &mut self,
+        step_id: &str,
+        index: usize,
+        item: &Value,
+        scope_key: &str,
+    ) -> Result<ActionInvocationOutcome, AutomationError>;
+
+    /// Exécute l'action `after_batch` à la clôture d'un lot complet.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si l'action de lot échoue.
+    fn execute_batch_hook(
+        &mut self,
+        step_id: &str,
+        batch: &BatchSummary,
+    ) -> Result<(), AutomationError>;
+}
+
+/// Registre des barrières d'effets logiques empêchant tout retry aveugle sur `OutcomeUnknown`
+/// (`REQ-AUTO-011`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectBarrierRegistry {
+    effects: BTreeMap<String, ActionState>,
+    #[serde(default)]
+    aliases: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    logical_aliases: BTreeMap<String, String>,
+}
+
+impl EffectBarrierRegistry {
+    /// Vérifie qu'une clé logique d'effet peut être dispatchée individuellement.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError::UnresolvedEffect`] si l'effet est `OutcomeUnknown` ou `InFlight`,
+    /// ou [`AutomationError::ContractViolation`] s'il a déjà abouti à `ObservedSuccess`.
+    pub fn ensure_dispatchable(&self, effect_key: &str) -> Result<(), AutomationError> {
+        match self.effects.get(effect_key) {
+            Some(
+                ActionState::Dispatching
+                | ActionState::InFlight
+                | ActionState::OutcomeUnknown
+                | ActionState::CancelRequested,
+            ) => Err(AutomationError::UnresolvedEffect {
+                effect_key: self.preferred_reconcile_key(effect_key),
+            }),
+            Some(ActionState::ObservedSuccess) => Err(AutomationError::ContractViolation {
+                reason: format!("effet `{effect_key}` déjà confirmé réussi ; répétition interdite"),
+            }),
+            Some(ActionState::Denied) => Err(AutomationError::PermissionDenied {
+                reason: format!("effet `{effect_key}` formellement refusé"),
+            }),
+            None
+            | Some(
+                ActionState::Prepared
+                | ActionState::Authorizing
+                | ActionState::ApprovalRequired
+                | ActionState::Authorized
+                | ActionState::ObservedFailure
+                | ActionState::Cancelled,
+            ) => Ok(()),
+        }
+    }
+
+    /// Lie bidirectionnellement deux clés d'effet (par exemple une clé d'item et un alias logique)
+    /// afin que `reconcile` mette à jour toutes les clés corrélées.
+    pub fn link_alias(&mut self, key_a: &str, key_b: &str) {
+        if key_a == key_b {
+            return;
+        }
+        let _ = self
+            .aliases
+            .entry(key_a.to_owned())
+            .or_default()
+            .insert(key_b.to_owned());
+        let _ = self
+            .aliases
+            .entry(key_b.to_owned())
+            .or_default()
+            .insert(key_a.to_owned());
+    }
+
+    /// Marque un effet comme `OutcomeUnknown` jusqu'à réconciliation explicite.
+    pub fn mark_unknown(&mut self, effect_key: impl Into<String>) {
+        let _ = self
+            .effects
+            .insert(effect_key.into(), ActionState::OutcomeUnknown);
+    }
+
+    /// Marque simultanément une clé d'item et son alias logique comme `OutcomeUnknown` en les liant.
+    pub fn mark_unknown_with_alias(
+        &mut self,
+        item_key: impl Into<String>,
+        logical_key: impl Into<String>,
+    ) {
+        let item_key = item_key.into();
+        let logical_key = logical_key.into();
+        let _ = self
+            .effects
+            .insert(item_key.clone(), ActionState::OutcomeUnknown);
+        let _ = self
+            .effects
+            .insert(logical_key.clone(), ActionState::OutcomeUnknown);
+        if item_key != logical_key {
+            self.link_alias(&item_key, &logical_key);
+            let _ = self.logical_aliases.insert(item_key, logical_key);
+        }
+    }
+
+    /// Marque un effet comme observé réussi.
+    pub fn mark_succeeded(&mut self, effect_key: impl Into<String>) {
+        let _ = self
+            .effects
+            .insert(effect_key.into(), ActionState::ObservedSuccess);
+    }
+
+    /// Retourne la clé logique préférée (ou la clé d'item à défaut) pour guider la réconciliation.
+    #[must_use]
+    pub fn preferred_reconcile_key(&self, effect_key: &str) -> String {
+        self.logical_aliases
+            .get(effect_key)
+            .cloned()
+            .unwrap_or_else(|| effect_key.to_owned())
+    }
+
+    /// Liste triée des clés d'effets actuellement bloquées (`OutcomeUnknown` ou `InFlight`).
+    #[must_use]
+    pub fn pending_unknown_keys(&self) -> Vec<String> {
+        self.effects
+            .iter()
+            .filter(|(_, state)| {
+                matches!(state, ActionState::OutcomeUnknown | ActionState::InFlight)
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    fn connected_keys(&self, root: &str) -> Vec<String> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        let _ = visited.insert(root.to_owned());
+        queue.push_back(root.to_owned());
+        while let Some(current) = queue.pop_front() {
+            if let Some(neighbors) = self.aliases.get(&current) {
+                for next in neighbors {
+                    if visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        visited.into_iter().collect()
+    }
+
+    /// Applique une réconciliation explicite sur un effet bloqué et propage aux clés liées
+    /// (`REQ-AUTO-011`).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError::UnresolvedEffect`] si l'issue reste `Unknown` ou `Conflict`,
+    /// ou [`AutomationError::ContractViolation`] si la clé est absente.
+    pub fn reconcile(
+        &mut self,
+        effect_key: &str,
+        outcome: ReconcileOutcome,
+    ) -> Result<ActionState, AutomationError> {
+        let Some(current) = self.effects.get(effect_key).copied() else {
+            return Err(AutomationError::ContractViolation {
+                reason: format!("clé d'effet inconnue `{effect_key}`"),
+            });
+        };
+        if current != ActionState::OutcomeUnknown && current != ActionState::InFlight {
+            return Err(AutomationError::ContractViolation {
+                reason: format!("l'effet `{effect_key}` n'est pas en attente de réconciliation"),
+            });
+        }
+        let component = self.connected_keys(effect_key);
+        let next = match outcome {
+            ReconcileOutcome::ConfirmedSuccess => ActionState::ObservedSuccess,
+            ReconcileOutcome::ConfirmedFailureNoEffect => ActionState::ObservedFailure,
+            ReconcileOutcome::StillRunning => ActionState::InFlight,
+            ReconcileOutcome::Conflict | ReconcileOutcome::Unknown => {
+                for key in component {
+                    let _ = self.effects.insert(key, ActionState::OutcomeUnknown);
+                }
+                return Err(AutomationError::UnresolvedEffect {
+                    effect_key: effect_key.to_owned(),
+                });
+            }
+        };
+        for key in component {
+            let _ = self.effects.insert(key, next);
+        }
+        Ok(next)
+    }
+
+    /// Retourne l'état enregistré pour une clé logique d'effet.
+    #[must_use]
+    pub fn state(&self, effect_key: &str) -> Option<ActionState> {
+        self.effects.get(effect_key).copied()
+    }
+}
+
+/// Nature d'une unité consommée dans le pool global partagé (`REQ-AUTO-007`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionUnitKind {
+    /// Invocation d'agent logique (`N`, `N+1`, `N+2`).
+    AgentInvocation,
+    /// Worker mécanique de replay sans modèle.
+    ReplayWorker,
+    /// Sonde fournisseur (`provider_probe`).
+    ProviderProbe,
+}
+
+/// Pool global d'admission partagé (5 par défaut, 50 max) et sous-pool navigateur (`ADR-13`, `ADR-16`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawAdmissionPool")]
+pub struct AdmissionPool {
+    global_limit: usize,
+    browser_context_limit: usize,
+    active_agents: BTreeSet<String>,
+    active_replay_workers: BTreeSet<String>,
+    active_probes: BTreeSet<String>,
+    active_browser_contexts: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAdmissionPool {
+    global_limit: usize,
+    browser_context_limit: usize,
+    active_agents: BTreeSet<String>,
+    active_replay_workers: BTreeSet<String>,
+    active_probes: BTreeSet<String>,
+    active_browser_contexts: BTreeSet<String>,
+}
+
+impl TryFrom<RawAdmissionPool> for AdmissionPool {
+    type Error = AutomationError;
+
+    fn try_from(raw: RawAdmissionPool) -> Result<Self, Self::Error> {
+        if raw.global_limit == 0 || raw.global_limit > MAX_GLOBAL_ADMISSION_LIMIT {
+            return Err(AutomationError::BoundExceeded {
+                resource: "global_admission_pool",
+                actual: u64::try_from(raw.global_limit).unwrap_or(u64::MAX),
+                limit: u64::try_from(MAX_GLOBAL_ADMISSION_LIMIT).unwrap_or(50),
+            });
+        }
+        let active_total =
+            raw.active_agents.len() + raw.active_replay_workers.len() + raw.active_probes.len();
+        if active_total > MAX_GLOBAL_ADMISSION_LIMIT {
+            return Err(AutomationError::BoundExceeded {
+                resource: "global_admission_active_units",
+                actual: u64::try_from(active_total).unwrap_or(u64::MAX),
+                limit: u64::try_from(MAX_GLOBAL_ADMISSION_LIMIT).unwrap_or(50),
+            });
+        }
+        if raw.active_browser_contexts.len() > raw.browser_context_limit {
+            return Err(AutomationError::BoundExceeded {
+                resource: "browser_context_limit",
+                actual: u64::try_from(raw.active_browser_contexts.len()).unwrap_or(u64::MAX),
+                limit: u64::try_from(raw.browser_context_limit).unwrap_or(u64::MAX),
+            });
+        }
+        Ok(Self {
+            global_limit: raw.global_limit,
+            browser_context_limit: raw.browser_context_limit,
+            active_agents: raw.active_agents,
+            active_replay_workers: raw.active_replay_workers,
+            active_probes: raw.active_probes,
+            active_browser_contexts: raw.active_browser_contexts,
+        })
+    }
+}
+
+impl AdmissionPool {
+    /// Construit un pool avec plafond global dans `1..=50` et limite de contextes navigateur.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError::BoundExceeded`] si `global_limit` vaut `0` ou dépasse `50`.
+    pub fn new(global_limit: usize, browser_context_limit: usize) -> Result<Self, AutomationError> {
+        if global_limit == 0 || global_limit > MAX_GLOBAL_ADMISSION_LIMIT {
+            return Err(AutomationError::BoundExceeded {
+                resource: "global_admission_pool",
+                actual: u64::try_from(global_limit).unwrap_or(u64::MAX),
+                limit: u64::try_from(MAX_GLOBAL_ADMISSION_LIMIT).unwrap_or(50),
+            });
+        }
+        Ok(Self {
+            global_limit,
+            browser_context_limit,
+            active_agents: BTreeSet::new(),
+            active_replay_workers: BTreeSet::new(),
+            active_probes: BTreeSet::new(),
+            active_browser_contexts: BTreeSet::new(),
+        })
+    }
+
+    /// Plafond global configuré.
+    #[must_use]
+    pub const fn global_limit(&self) -> usize {
+        self.global_limit
+    }
+
+    /// Nombre total d'unités actives (agents + workers de replay + probes).
+    #[must_use]
+    pub fn active_units(&self) -> usize {
+        self.active_agents.len() + self.active_replay_workers.len() + self.active_probes.len()
+    }
+
+    /// Nombre d'invocations agentes actives.
+    #[must_use]
+    pub fn active_agents(&self) -> usize {
+        self.active_agents.len()
+    }
+
+    /// Nombre de workers de replay actifs.
+    #[must_use]
+    pub fn active_replay_workers(&self) -> usize {
+        self.active_replay_workers.len()
+    }
+
+    /// Nombre de sondes fournisseur actives.
+    #[must_use]
+    pub fn active_probes(&self) -> usize {
+        self.active_probes.len()
+    }
+
+    /// Nombre de contextes navigateur réservés.
+    #[must_use]
+    pub fn active_browser_contexts(&self) -> usize {
+        self.active_browser_contexts.len()
+    }
+
+    /// Admet une nouvelle unité si la capacité globale le permet.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError::PoolExhausted`] si le plafond global est atteint, ou
+    /// [`AutomationError::ContractViolation`] si l'identifiant est déjà actif.
+    pub fn acquire(&mut self, kind: AdmissionUnitKind, id: &str) -> Result<(), AutomationError> {
+        if self.active_units() >= self.global_limit {
+            return Err(AutomationError::PoolExhausted {
+                reason: format!(
+                    "pool global saturé ({}/{})",
+                    self.active_units(),
+                    self.global_limit
+                ),
+            });
+        }
+        let target = match kind {
+            AdmissionUnitKind::AgentInvocation => &mut self.active_agents,
+            AdmissionUnitKind::ReplayWorker => &mut self.active_replay_workers,
+            AdmissionUnitKind::ProviderProbe => &mut self.active_probes,
+        };
+        if !target.insert(id.to_owned()) {
+            return Err(AutomationError::ContractViolation {
+                reason: format!("unité `{id}` déjà active dans le pool"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Libère une unité active du pool.
+    pub fn release(&mut self, kind: AdmissionUnitKind, id: &str) -> bool {
+        match kind {
+            AdmissionUnitKind::AgentInvocation => self.active_agents.remove(id),
+            AdmissionUnitKind::ReplayWorker => self.active_replay_workers.remove(id),
+            AdmissionUnitKind::ProviderProbe => self.active_probes.remove(id),
+        }
+    }
+
+    /// Réserve un contexte navigateur distinct (`browser_context_limit`).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError::PoolExhausted`] si la limite navigateur est atteinte.
+    pub fn acquire_browser_context(&mut self, context_id: &str) -> Result<(), AutomationError> {
+        if self.active_browser_contexts.len() >= self.browser_context_limit {
+            return Err(AutomationError::PoolExhausted {
+                reason: format!(
+                    "limite de contextes navigateur atteinte ({}/{})",
+                    self.active_browser_contexts.len(),
+                    self.browser_context_limit
+                ),
+            });
+        }
+        if !self.active_browser_contexts.insert(context_id.to_owned()) {
+            return Err(AutomationError::ContractViolation {
+                reason: format!("contexte navigateur `{context_id}` déjà réservé"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Libère un contexte navigateur réservé.
+    pub fn release_browser_context(&mut self, context_id: &str) -> bool {
+        self.active_browser_contexts.remove(context_id)
+    }
+
+    /// Abaisse ou ajuste la limite globale en drainant sans révoquer les unités actives.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError::BoundExceeded`] hors de `1..=50`.
+    pub fn update_global_limit(&mut self, new_limit: usize) -> Result<(), AutomationError> {
+        if new_limit == 0 || new_limit > MAX_GLOBAL_ADMISSION_LIMIT {
+            return Err(AutomationError::BoundExceeded {
+                resource: "global_admission_pool",
+                actual: u64::try_from(new_limit).unwrap_or(u64::MAX),
+                limit: u64::try_from(MAX_GLOBAL_ADMISSION_LIMIT).unwrap_or(50),
+            });
+        }
+        self.global_limit = new_limit;
+        Ok(())
+    }
+}
+
+/// Calcule l'intersection ordonnée entre les permissions d'apprentissage et le mandat courant
+/// (`REQ-AUTO-008`).
+#[must_use]
+pub fn intersect_grants(
+    learned_grants: &[String],
+    current_mandate_grants: &[String],
+) -> Vec<String> {
+    let mandate: BTreeSet<&str> = current_mandate_grants.iter().map(String::as_str).collect();
+    let mut allowed: BTreeSet<String> = BTreeSet::new();
+    for grant in learned_grants {
+        if mandate.contains(grant.as_str()) {
+            let _ = allowed.insert(grant.clone());
+        }
+    }
+    allowed.into_iter().collect()
+}
+
+/// Vérifie qu'une action requérant `required_grants` reste strictement dans l'intersection
+/// entre la procédure apprise et le mandat courant (`REQ-AUTO-008`).
+///
+/// # Errors
+/// Retourne [`AutomationError::PermissionDenied`] si un grant requis sort du mandat actuel ou
+/// tente un élargissement.
+pub fn authorize_action_grants(
+    required_grants: &[String],
+    learned_grants: &[String],
+    current_mandate_grants: &[String],
+) -> Result<Vec<String>, AutomationError> {
+    let intersection = intersect_grants(learned_grants, current_mandate_grants);
+    let effective: BTreeSet<&str> = intersection.iter().map(String::as_str).collect();
+    let mut granted = Vec::with_capacity(required_grants.len());
+    for req in required_grants {
+        if !effective.contains(req.as_str()) {
+            return Err(AutomationError::PermissionDenied {
+                reason: format!(
+                    "droit `{req}` absent de l'intersection mandat courant / procédure"
+                ),
+            });
+        }
+        granted.push(req.clone());
+    }
+    Ok(granted)
+}
+
+/// Exécute un bloc `for_each` v1.2 de manière purement mécanique sous `ModelPolicy::Forbidden`
+/// (`INV-059`, `INV-060`, `workflow-data-iteration.md`) avec contrôle fail-closed sur
+/// [`builtin_replay_capabilities`].
+///
+/// # Errors
+/// Retourne [`AutomationError`] en cas de mode/politique incompatible, d'opération non qualifiée,
+/// de dépassement de borne (`max_items`, `max_bytes`, `max_steps`, `max_concurrent_workers`),
+/// de cible manquante/ambiguë/dérivante, de postcondition métier fausse ou d'effet externe inconnu.
+pub fn execute_for_each_replay<A: ReplayActionPort, P: ModelCallPort>(
+    definition: &Definition,
+    items: &[Value],
+    budget: &ReplayExecutionBudget,
+    action_port: &mut A,
+    gate: &mut ModelDispatchGate<'_, P>,
+    effect_barrier: &mut EffectBarrierRegistry,
+) -> Result<ForEachExecutionResult, AutomationError> {
+    let caps = builtin_replay_capabilities();
+    execute_for_each_replay_with_capabilities(
+        definition,
+        items,
+        budget,
+        action_port,
+        gate,
+        effect_barrier,
+        &caps,
+    )
+}
+
+/// Variante de [`execute_for_each_replay`] acceptant un registre explicite de capacités qualifiées.
+///
+/// # Errors
+/// Retourne [`AutomationError`] si le mode/politique diverge, si une opération manque du registre
+/// `capabilities` (fail-closed) ou si une borne/contrat échoue.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Orchestre de façon atomique les contrôles d'itération, bornes, lots et barrières d'effets"
+)]
+pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCallPort>(
+    definition: &Definition,
+    items: &[Value],
+    budget: &ReplayExecutionBudget,
+    action_port: &mut A,
+    gate: &mut ModelDispatchGate<'_, P>,
+    effect_barrier: &mut EffectBarrierRegistry,
+    capabilities: &[OperationCapability],
+) -> Result<ForEachExecutionResult, AutomationError> {
+    if definition.profile() != Profile::V1_2 {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "l'itération for_each exige le profil unleash.workflow.v1.2".to_owned(),
+        });
+    }
+    if gate.policy() != ModelPolicy::Forbidden || gate.mode() != ExecutionMode::DeterministicReplay
+    {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "execute_for_each_replay exige un gate forbidden en mode replay".to_owned(),
+        });
+    }
+    let max_template_items_usize = usize::try_from(MAX_TEMPLATE_ITEMS).unwrap_or(10_000);
+    if budget.max_concurrent_workers == 0
+        || budget.max_concurrent_workers > MAX_GLOBAL_ADMISSION_LIMIT
+    {
+        return Err(AutomationError::BoundExceeded {
+            resource: "replay_max_concurrent_workers",
+            actual: u64::try_from(budget.max_concurrent_workers).unwrap_or(u64::MAX),
+            limit: u64::try_from(MAX_GLOBAL_ADMISSION_LIMIT).unwrap_or(50),
+        });
+    }
+    if budget.max_items == 0 || budget.max_items > max_template_items_usize {
+        return Err(AutomationError::BoundExceeded {
+            resource: "replay_max_items",
+            actual: u64::try_from(budget.max_items).unwrap_or(u64::MAX),
+            limit: u64::from(MAX_TEMPLATE_ITEMS),
+        });
+    }
+    validate_workflow_for_mode(definition, ExecutionMode::DeterministicReplay, capabilities)?;
+
+    let NodeKind::ForEach(fe) = definition.body().kind() else {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "le corps du workflow de replay doit être un nœud for_each".to_owned(),
+        });
+    };
+
+    let ast_max_items = usize::try_from(fe.max_items().get()).unwrap_or(usize::MAX);
+    let effective_max_items = budget.max_items.min(ast_max_items);
+    if items.len() > effective_max_items {
+        return Err(AutomationError::BoundExceeded {
+            resource: "for_each_items",
+            actual: u64::try_from(items.len()).unwrap_or(u64::MAX),
+            limit: u64::try_from(effective_max_items).unwrap_or(u64::MAX),
+        });
+    }
+    check_items_byte_budget(items, budget.max_bytes)?;
+
+    let body_bound =
+        compute_activation_bound(fe.body()).map_err(|err| AutomationError::ContractViolation {
+            reason: err.to_string(),
+        })?;
+    let after_bound = match fe.after_batch() {
+        Some(after) => {
+            compute_activation_bound(after).map_err(|err| AutomationError::ContractViolation {
+                reason: err.to_string(),
+            })?
+        }
+        None => 0,
+    };
+    let batch_size = usize::try_from(fe.batch_size().get()).unwrap_or(1);
+    let actual_items_u64 = u64::try_from(items.len()).unwrap_or(u64::MAX);
+    let planned_batches = if items.is_empty() {
+        0
+    } else {
+        actual_items_u64.div_ceil(fe.batch_size().get())
+    };
+    let required_steps = 1_u64
+        .saturating_add(actual_items_u64.saturating_mul(body_bound))
+        .saturating_add(planned_batches.saturating_mul(after_bound));
+    if required_steps > budget.max_steps
+        || required_steps > definition.budget().max_step_activations().get()
+    {
+        let limit = budget
+            .max_steps
+            .min(definition.budget().max_step_activations().get());
+        return Err(AutomationError::BoundExceeded {
+            resource: "step_activations",
+            actual: required_steps,
+            limit,
+        });
+    }
+
+    let body_step_id = fe.body().id().as_str();
+    let scope_key = match fe.body().kind() {
+        NodeKind::Action(action) => action.scope_key().as_str(),
+        _ => "replay",
+    };
+
+    if items.is_empty() {
+        return Ok(ForEachExecutionResult {
+            item_count: 0,
+            completed_count: 0,
+            batch_count: 0,
+            all_items_completed: true,
+            batches: Vec::new(),
+            model_dispatch_count: gate.dispatch_count(),
+            model_denied_attempt_count: gate.denied_attempt_count(),
+        });
+    }
+
+    let mut item_occurrences: BTreeMap<Sha256Digest, usize> = BTreeMap::new();
+    let mut item_keys = Vec::with_capacity(items.len());
+    for item in items {
+        let item_digest = canonical_jcs_digest(item)?;
+        let occurrence = {
+            let entry = item_occurrences.entry(item_digest).or_insert(0);
+            let cur = *entry;
+            *entry += 1;
+            cur
+        };
+        item_keys.push(format!(
+            "{}:{}:{}:{}",
+            definition.workflow_id().as_str(),
+            body_step_id,
+            item_digest,
+            occurrence
+        ));
+    }
+
+    // Pré-contrôle strict : tout effet `OutcomeUnknown` / en vol sur le jeu fourni bloque
+    // immédiatement avant la moindre invocation externe (`REQ-AUTO-011`, R1).
+    for item_effect_key in &item_keys {
+        if matches!(
+            effect_barrier.state(item_effect_key),
+            Some(
+                ActionState::Dispatching
+                    | ActionState::InFlight
+                    | ActionState::OutcomeUnknown
+                    | ActionState::CancelRequested
+            )
+        ) {
+            return Err(AutomationError::UnresolvedEffect {
+                effect_key: effect_barrier.preferred_reconcile_key(item_effect_key),
+            });
+        }
+    }
+
+    let mut batches = Vec::new();
+    let mut completed_count = 0_usize;
+    let total_batches = items.len().div_ceil(batch_size);
+
+    for (batch_idx, (chunk, key_chunk)) in items
+        .chunks(batch_size)
+        .zip(item_keys.chunks(batch_size))
+        .enumerate()
+    {
+        let start_index = batch_idx * batch_size;
+        let end_exclusive = start_index + chunk.len();
+        let mut batch_digests = Vec::with_capacity(chunk.len());
+
+        for (offset, (item, item_effect_key)) in chunk.iter().zip(key_chunk.iter()).enumerate() {
+            let item_index = start_index + offset;
+            match effect_barrier.state(item_effect_key) {
+                Some(ActionState::ObservedSuccess) => {
+                    completed_count += 1;
+                    batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
+                    continue;
+                }
+                Some(
+                    ActionState::Dispatching
+                    | ActionState::InFlight
+                    | ActionState::OutcomeUnknown
+                    | ActionState::CancelRequested,
+                ) => {
+                    return Err(AutomationError::UnresolvedEffect {
+                        effect_key: effect_barrier.preferred_reconcile_key(item_effect_key),
+                    });
+                }
+                Some(ActionState::Denied) => {
+                    return Err(AutomationError::PermissionDenied {
+                        reason: format!("effet `{item_effect_key}` formellement refusé"),
+                    });
+                }
+                None
+                | Some(
+                    ActionState::Prepared
+                    | ActionState::Authorizing
+                    | ActionState::ApprovalRequired
+                    | ActionState::Authorized
+                    | ActionState::ObservedFailure
+                    | ActionState::Cancelled,
+                ) => {}
+            }
+
+            let outcome = action_port.execute_item(body_step_id, item_index, item, scope_key)?;
+
+            // R1 : évaluer EffectStatus::Unknown puis mutation_count > 0 AVANT validate_target_observation.
+            if let EffectStatus::Unknown { effect_key } = outcome.effect {
+                effect_barrier.mark_unknown_with_alias(item_effect_key.as_str(), &effect_key);
+                return Err(AutomationError::UnresolvedEffect { effect_key });
+            }
+            if let Err(target_err) = validate_target_observation(&outcome.target) {
+                if outcome.mutation_count > 0 {
+                    effect_barrier.mark_unknown(item_effect_key.as_str());
+                }
+                return Err(target_err);
+            }
+
+            match outcome.effect {
+                EffectStatus::Succeeded => {
+                    effect_barrier.mark_succeeded(item_effect_key.as_str());
+                    completed_count += 1;
+                    batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
+                }
+                EffectStatus::BusinessMismatch { detail } => {
+                    let locked_effect_key = if outcome.mutation_count > 0 {
+                        effect_barrier.mark_unknown(item_effect_key.as_str());
+                        Some(item_effect_key.clone())
+                    } else {
+                        None
+                    };
+                    return Err(AutomationError::BusinessPostconditionFailed {
+                        detail,
+                        locked_effect_key,
+                    });
+                }
+                EffectStatus::Unknown { effect_key } => {
+                    effect_barrier.mark_unknown_with_alias(item_effect_key.as_str(), &effect_key);
+                    return Err(AutomationError::UnresolvedEffect { effect_key });
+                }
+            }
+        }
+
+        let summary = BatchSummary {
+            start_index,
+            end_exclusive,
+            completed_count: chunk.len(),
+            is_last: batch_idx + 1 == total_batches,
+            item_results_digest: canonical_jcs_digest(&batch_digests)?,
+        };
+        if let Some(after_node) = fe.after_batch() {
+            let batch_key = format!(
+                "{}:{}:batch:{}",
+                definition.workflow_id().as_str(),
+                after_node.id().as_str(),
+                summary.item_results_digest
+            );
+            if effect_barrier.state(&batch_key) != Some(ActionState::ObservedSuccess) {
+                action_port.execute_batch_hook(after_node.id().as_str(), &summary)?;
+                effect_barrier.mark_succeeded(batch_key);
+            }
+        }
+        batches.push(summary);
+    }
+
+    Ok(ForEachExecutionResult {
+        item_count: items.len(),
+        completed_count,
+        batch_count: batches.len(),
+        all_items_completed: completed_count == items.len(),
+        batches,
+        model_dispatch_count: gate.dispatch_count(),
+        model_denied_attempt_count: gate.denied_attempt_count(),
+    })
+}
+
+fn validate_target_observation(target: &TargetObservation) -> Result<(), AutomationError> {
+    match target {
+        TargetObservation::UniqueMatch { .. } => Ok(()),
+        TargetObservation::Missing => Err(AutomationError::TargetMissing {
+            target: "selector".to_owned(),
+        }),
+        TargetObservation::Ambiguous { candidate_count } => Err(AutomationError::TargetAmbiguous {
+            target: "selector".to_owned(),
+            candidate_count: *candidate_count,
+        }),
+        TargetObservation::IdentityDrift { expected, observed } => {
+            Err(AutomationError::TargetDrift {
+                expected: expected.clone(),
+                observed: observed.clone(),
+            })
+        }
+    }
+}
+
+fn check_items_byte_budget(items: &[Value], max_bytes: usize) -> Result<(), AutomationError> {
+    struct ByteBudget {
+        remaining: usize,
+        written: usize,
+    }
+    impl Write for ByteBudget {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written = self.written.saturating_add(buf.len());
+            self.remaining = self
+                .remaining
+                .checked_sub(buf.len())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteBudget {
+        remaining: max_bytes,
+        written: 0,
+    };
+    serde_json::to_writer(&mut counter, items).map_err(|_| AutomationError::BoundExceeded {
+        resource: "for_each_bytes",
+        actual: u64::try_from(counter.written).unwrap_or(u64::MAX),
+        limit: u64::try_from(max_bytes).unwrap_or(u64::MAX),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Rapprochement réel `template.reconcile-csv` sans modèle
+// ---------------------------------------------------------------------------
+
+/// Côté du rapprochement CSV (`left` = référence, `right` = comparé).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileSide {
+    /// Export CSV gauche (référence).
+    Left,
+    /// Export CSV droit (comparé).
+    Right,
+}
+
+/// Configuration fermée du moteur `template.reconcile-csv`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileCsvConfig {
+    /// Profil de parsing de l'export gauche.
+    pub left_profile: CsvParseProfile,
+    /// Profil de parsing de l'export droit.
+    pub right_profile: CsvParseProfile,
+    /// Colonne clé primaire de jointure (chaîne conservant les zéros initiaux).
+    pub join_key: String,
+    /// Colonnes textuelles à comparer (si vide et `amount_columns` vide, compare les colonnes communes).
+    pub compare_columns: Vec<String>,
+    /// Colonnes de montants entiers mineurs à comparer et totaliser.
+    pub amount_columns: Vec<String>,
+    /// Politique sur doublons de `join_key`.
+    pub duplicate_policy: DuplicateKeyPolicy,
+    /// Nombre maximal de lignes par fichier.
+    pub max_items: usize,
+    /// Taille maximale en octets par fichier.
+    pub max_bytes: usize,
+    /// Nombre maximal d'étapes mécaniques (lignes analysées gauche + droite).
+    pub max_steps: u64,
+}
+
+/// Écart détecté entre les deux sources CSV rapprochées.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReconciliationDiscrepancy {
+    /// Clé primaire dupliquée sur l'un des deux fichiers.
+    DuplicateKey {
+        /// Fichier contenant le doublon.
+        side: ReconcileSide,
+        /// Clé primaire en doublon.
+        key: String,
+        /// Indices des lignes portant cette clé.
+        row_indices: Vec<usize>,
+    },
+    /// Ligne présente à gauche absente à droite.
+    MissingInRight {
+        /// Clé primaire.
+        key: String,
+        /// Index dans l'export gauche.
+        left_row_index: usize,
+        /// Empreinte de la ligne gauche.
+        left_row_digest: Sha256Digest,
+    },
+    /// Ligne présente à droite absente à gauche.
+    MissingInLeft {
+        /// Clé primaire.
+        key: String,
+        /// Index dans l'export droit.
+        right_row_index: usize,
+        /// Empreinte de la ligne droite.
+        right_row_digest: Sha256Digest,
+    },
+    /// Divergence de valeur ou de montant sur une colonne pour une même clé.
+    ColumnMismatch {
+        /// Clé primaire.
+        key: String,
+        /// Nom de la colonne divergente.
+        column: String,
+        /// Valeur brute à gauche.
+        left_value: String,
+        /// Valeur brute à droite.
+        right_value: String,
+        /// Écart arithmétique (`left - right`) pour les colonnes de montants entiers.
+        #[serde(with = "super::option_decimal_i128")]
+        amount_delta_minor: Option<i128>,
+    },
+}
+
+/// Totaux entiers exacts calculés pour une colonne de montant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AmountColumnTotals {
+    /// Nom de la colonne de montant.
+    pub column: String,
+    /// Somme côté gauche en unités mineures.
+    #[serde(with = "super::decimal_i128")]
+    pub left_total_minor: i128,
+    /// Somme côté droit en unités mineures.
+    #[serde(with = "super::decimal_i128")]
+    pub right_total_minor: i128,
+    /// Différence `left_total_minor - right_total_minor`.
+    #[serde(with = "super::decimal_i128")]
+    pub delta_minor: i128,
+}
+
+/// Agrégats de synthèse du rapprochement CSV.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconciliationSummary {
+    /// Nombre de lignes importées à gauche.
+    pub left_row_count: usize,
+    /// Nombre de lignes importées à droite.
+    pub right_row_count: usize,
+    /// Nombre de clés concordant intégralement.
+    pub matched_count: usize,
+    /// Nombre de clés manquantes à gauche.
+    pub missing_left_count: usize,
+    /// Nombre de clés manquantes à droite.
+    pub missing_right_count: usize,
+    /// Nombre d'écarts de colonnes ou montants détectés.
+    pub mismatch_count: usize,
+    /// Nombre de groupes de clés en doublon.
+    pub duplicate_count: usize,
+    /// Totaux par colonne de montant.
+    pub amount_totals: Vec<AmountColumnTotals>,
+}
+
+/// Rapport structuré déterministe produit par `template.reconcile-csv` (`REQ-AUTO-015`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconciliationReport {
+    /// Version de schéma du rapport.
+    pub schema_version: String,
+    /// Empreinte SHA-256 de la révision CSV gauche.
+    pub left_source_digest: Sha256Digest,
+    /// Empreinte SHA-256 de la révision CSV droite.
+    pub right_source_digest: Sha256Digest,
+    /// Clé de jointure utilisée.
+    pub join_key: String,
+    /// Colonnes textuelles comparées.
+    pub compare_columns: Vec<String>,
+    /// Colonnes de montants comparées.
+    pub amount_columns: Vec<String>,
+    /// Politique de doublons appliquée.
+    pub duplicate_policy: DuplicateKeyPolicy,
+    /// Compteurs et totaux déterministes.
+    pub summary: ReconciliationSummary,
+    /// Liste ordonnée des écarts observés.
+    pub discrepancies: Vec<ReconciliationDiscrepancy>,
+    /// `true` si aucun écart ni doublon n'a été détecté.
+    pub all_matched: bool,
+    /// Compteur d'appels modèle (`0` garanti).
+    pub model_dispatch_count: u64,
+    /// Tentatives d'appel modèle bloquées.
+    pub model_denied_attempt_count: u64,
+    /// Empreinte SHA-256 RFC 8785 du rapport complet.
+    pub report_digest: Sha256Digest,
+}
+
+#[derive(Serialize)]
+struct ReconciliationDigestBody<'a> {
+    schema_version: &'a str,
+    left_source_digest: Sha256Digest,
+    right_source_digest: Sha256Digest,
+    join_key: &'a str,
+    compare_columns: &'a [String],
+    amount_columns: &'a [String],
+    duplicate_policy: DuplicateKeyPolicy,
+    summary: &'a ReconciliationSummary,
+    discrepancies: &'a [ReconciliationDiscrepancy],
+    all_matched: bool,
+}
+
+impl ReconciliationReport {
+    /// Recalcule et vérifie l'empreinte RFC 8785 du rapport déterministe.
+    #[must_use]
+    pub fn verify_digest(&self) -> bool {
+        let body = ReconciliationDigestBody {
+            schema_version: &self.schema_version,
+            left_source_digest: self.left_source_digest,
+            right_source_digest: self.right_source_digest,
+            join_key: &self.join_key,
+            compare_columns: &self.compare_columns,
+            amount_columns: &self.amount_columns,
+            duplicate_policy: self.duplicate_policy,
+            summary: &self.summary,
+            discrepancies: &self.discrepancies,
+            all_matched: self.all_matched,
+        };
+        canonical_jcs_digest(&body).is_ok_and(|digest| digest == self.report_digest)
+    }
+}
+
+/// Exécute le rapprochement déterministe sans modèle de deux exports CSV (`template.reconcile-csv`).
+///
+/// Valide intégralement les deux révisions CSV avant toute comparaison. Sous
+/// `DuplicateKeyPolicy::Block`, tout doublon de `join_key` échoue avant de conclure.
+///
+/// # Errors
+/// Retourne [`AutomationError`] si le gate autorise des modèles, si l'un des CSV est malformé
+/// ou dépasse les bornes, si une colonne requise manque ou si des doublons sont bloqués.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Rapprochement complet en phases linéaires : import, indexation, écarts, totaux et empreinte"
+)]
+pub fn execute_reconcile_csv<P: ModelCallPort>(
+    left_bytes: &[u8],
+    right_bytes: &[u8],
+    config: &ReconcileCsvConfig,
+    gate: &mut ModelDispatchGate<'_, P>,
+) -> Result<ReconciliationReport, AutomationError> {
+    if gate.policy() != ModelPolicy::Forbidden || gate.mode() != ExecutionMode::DeterministicReplay
+    {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "template.reconcile-csv exige model_policy=forbidden".to_owned(),
+        });
+    }
+    if config.join_key.trim().is_empty() {
+        return Err(AutomationError::InputInvalid {
+            message: "join_key ne peut pas être vide".to_owned(),
+        });
+    }
+
+    let left_profile = bounded_csv_profile(&config.left_profile, config)?;
+    let right_profile = bounded_csv_profile(&config.right_profile, config)?;
+    let schema = build_reconcile_schema(config);
+
+    let left_rev = import_csv_revision(left_bytes, &left_profile, Some(&schema), 1, None)?;
+    let right_rev = import_csv_revision(right_bytes, &right_profile, Some(&schema), 1, None)?;
+
+    let total_steps = u64::try_from(left_rev.rows.len() + right_rev.rows.len()).unwrap_or(u64::MAX);
+    if total_steps > config.max_steps {
+        return Err(AutomationError::BoundExceeded {
+            resource: "reconcile_steps",
+            actual: total_steps,
+            limit: config.max_steps,
+        });
+    }
+
+    let compare_columns = resolve_compare_columns(config, &left_rev, &right_rev)?;
+    let (left_map, left_dups) = index_rows_by_key(&left_rev, &config.join_key);
+    let (right_map, right_dups) = index_rows_by_key(&right_rev, &config.join_key);
+
+    if config.duplicate_policy == DuplicateKeyPolicy::Block
+        && (!left_dups.is_empty() || !right_dups.is_empty())
+    {
+        let first_dup = left_dups
+            .keys()
+            .next()
+            .or_else(|| right_dups.keys().next())
+            .map_or("", String::as_str);
+        return Err(AutomationError::InputInvalid {
+            message: format!(
+                "clé primaire `{first_dup}` dupliquée dans les exports CSV (politique=block)"
+            ),
+        });
+    }
+
+    let mut discrepancies = Vec::new();
+    let mut duplicate_count = 0_usize;
+    for (side, dups) in [
+        (ReconcileSide::Left, &left_dups),
+        (ReconcileSide::Right, &right_dups),
+    ] {
+        for (key, row_indices) in dups {
+            duplicate_count += 1;
+            discrepancies.push(ReconciliationDiscrepancy::DuplicateKey {
+                side,
+                key: key.clone(),
+                row_indices: row_indices.clone(),
+            });
+        }
+    }
+
+    let mut all_keys: BTreeSet<&str> = BTreeSet::new();
+    all_keys.extend(left_map.keys().map(String::as_str));
+    all_keys.extend(right_map.keys().map(String::as_str));
+
+    let mut matched_count = 0_usize;
+    let mut missing_left_count = 0_usize;
+    let mut missing_right_count = 0_usize;
+    let mut mismatch_count = 0_usize;
+
+    for key in all_keys {
+        if left_dups.contains_key(key) || right_dups.contains_key(key) {
+            continue;
+        }
+        match (left_map.get(key), right_map.get(key)) {
+            (Some(left_row), Some(right_row)) => {
+                let row_mismatches = compare_matched_rows(
+                    key,
+                    left_row,
+                    right_row,
+                    &compare_columns,
+                    &config.amount_columns,
+                )?;
+                if row_mismatches.is_empty() {
+                    matched_count += 1;
+                } else {
+                    mismatch_count += row_mismatches.len();
+                    discrepancies.extend(row_mismatches);
+                }
+            }
+            (Some(left_row), None) => {
+                missing_right_count += 1;
+                discrepancies.push(ReconciliationDiscrepancy::MissingInRight {
+                    key: key.to_owned(),
+                    left_row_index: left_row.row_index,
+                    left_row_digest: left_row.row_digest,
+                });
+            }
+            (None, Some(right_row)) => {
+                missing_left_count += 1;
+                discrepancies.push(ReconciliationDiscrepancy::MissingInLeft {
+                    key: key.to_owned(),
+                    right_row_index: right_row.row_index,
+                    right_row_digest: right_row.row_digest,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    let amount_totals = compute_amount_totals(&config.amount_columns, &left_rev, &right_rev)?;
+    let summary = ReconciliationSummary {
+        left_row_count: left_rev.rows.len(),
+        right_row_count: right_rev.rows.len(),
+        matched_count,
+        missing_left_count,
+        missing_right_count,
+        mismatch_count,
+        duplicate_count,
+        amount_totals,
+    };
+    let all_matched = discrepancies.is_empty();
+    let schema_version = "unleash.reconcile-csv-report.v1".to_owned();
+    let report_digest = canonical_jcs_digest(&ReconciliationDigestBody {
+        schema_version: &schema_version,
+        left_source_digest: left_rev.normalized_digest,
+        right_source_digest: right_rev.normalized_digest,
+        join_key: &config.join_key,
+        compare_columns: &compare_columns,
+        amount_columns: &config.amount_columns,
+        duplicate_policy: config.duplicate_policy,
+        summary: &summary,
+        discrepancies: &discrepancies,
+        all_matched,
+    })?;
+
+    Ok(ReconciliationReport {
+        schema_version,
+        left_source_digest: left_rev.normalized_digest,
+        right_source_digest: right_rev.normalized_digest,
+        join_key: config.join_key.clone(),
+        compare_columns,
+        amount_columns: config.amount_columns.clone(),
+        duplicate_policy: config.duplicate_policy,
+        summary,
+        discrepancies,
+        all_matched,
+        model_dispatch_count: gate.dispatch_count(),
+        model_denied_attempt_count: gate.denied_attempt_count(),
+        report_digest,
+    })
+}
+
+fn bounded_csv_profile(
+    base: &CsvParseProfile,
+    config: &ReconcileCsvConfig,
+) -> Result<CsvParseProfile, AutomationError> {
+    if config.max_items == 0 || config.max_bytes == 0 {
+        return Err(AutomationError::BoundExceeded {
+            resource: "reconcile_bounds",
+            actual: 0,
+            limit: 1,
+        });
+    }
+    let mut profile = base.clone();
+    profile.max_rows = profile.max_rows.min(config.max_items);
+    profile.max_bytes = profile.max_bytes.min(config.max_bytes);
+    Ok(profile)
+}
+
+fn build_reconcile_schema(config: &ReconcileCsvConfig) -> CsvSchema {
+    let mut columns = vec![CsvColumnSchema {
+        name: config.join_key.clone(),
+        column_type: ColumnType::IdentifierString,
+        required: true,
+        unique: false,
+    }];
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let _ = seen.insert(&config.join_key);
+
+    for col in &config.amount_columns {
+        if seen.insert(col.as_str()) {
+            columns.push(CsvColumnSchema {
+                name: col.clone(),
+                column_type: ColumnType::IntegerMinorUnits,
+                required: true,
+                unique: false,
+            });
+        }
+    }
+    for col in &config.compare_columns {
+        if seen.insert(col.as_str()) {
+            columns.push(CsvColumnSchema {
+                name: col.clone(),
+                column_type: ColumnType::Text,
+                required: false,
+                unique: false,
+            });
+        }
+    }
+    CsvSchema {
+        columns,
+        row_id_column: None,
+    }
+}
+
+fn resolve_compare_columns(
+    config: &ReconcileCsvConfig,
+    left: &AutomationDataRevision,
+    right: &AutomationDataRevision,
+) -> Result<Vec<String>, AutomationError> {
+    if !config.compare_columns.is_empty() || !config.amount_columns.is_empty() {
+        return Ok(config.compare_columns.clone());
+    }
+    let right_set: BTreeSet<&str> = right.headers.iter().map(String::as_str).collect();
+    let common: Vec<String> = left
+        .headers
+        .iter()
+        .filter(|h| h.as_str() != config.join_key && right_set.contains(h.as_str()))
+        .cloned()
+        .collect();
+    if common.is_empty() && left.headers != right.headers {
+        return Err(AutomationError::InputInvalid {
+            message: "aucune colonne commune comparable entre les deux fichiers CSV".to_owned(),
+        });
+    }
+    Ok(common)
+}
+
+fn index_rows_by_key<'a>(
+    rev: &'a AutomationDataRevision,
+    join_key: &str,
+) -> (
+    BTreeMap<String, &'a CsvDataRow>,
+    BTreeMap<String, Vec<usize>>,
+) {
+    let mut positions: BTreeMap<String, Vec<&'a CsvDataRow>> = BTreeMap::new();
+    for row in &rev.rows {
+        let key = row.raw_cells.get(join_key).cloned().unwrap_or_default();
+        positions.entry(key).or_default().push(row);
+    }
+    let mut unique_rows = BTreeMap::new();
+    let mut duplicates = BTreeMap::new();
+    for (key, group) in positions {
+        if group.len() > 1 {
+            let indices = group.iter().map(|r| r.row_index).collect();
+            let _ = duplicates.insert(key, indices);
+        } else if let Some(row) = group.into_iter().next() {
+            let _ = unique_rows.insert(key, row);
+        }
+    }
+    (unique_rows, duplicates)
+}
+
+fn compare_matched_rows(
+    key: &str,
+    left_row: &CsvDataRow,
+    right_row: &CsvDataRow,
+    compare_columns: &[String],
+    amount_columns: &[String],
+) -> Result<Vec<ReconciliationDiscrepancy>, AutomationError> {
+    let mut diffs = Vec::new();
+    for col in compare_columns {
+        let lval = left_row.raw_cells.get(col).map_or("", String::as_str);
+        let rval = right_row.raw_cells.get(col).map_or("", String::as_str);
+        if lval != rval {
+            diffs.push(ReconciliationDiscrepancy::ColumnMismatch {
+                key: key.to_owned(),
+                column: col.clone(),
+                left_value: lval.to_owned(),
+                right_value: rval.to_owned(),
+                amount_delta_minor: None,
+            });
+        }
+    }
+    for col in amount_columns {
+        let l_raw = left_row.raw_cells.get(col).map_or("", String::as_str);
+        let r_raw = right_row.raw_cells.get(col).map_or("", String::as_str);
+        let l_int = parse_minor_i128(l_raw, col)?;
+        let r_int = parse_minor_i128(r_raw, col)?;
+        if l_int != r_int {
+            let Some(delta) = l_int.checked_sub(r_int) else {
+                return Err(bound_max("amount_delta_minor"));
+            };
+            diffs.push(ReconciliationDiscrepancy::ColumnMismatch {
+                key: key.to_owned(),
+                column: col.clone(),
+                left_value: l_raw.to_owned(),
+                right_value: r_raw.to_owned(),
+                amount_delta_minor: Some(delta),
+            });
+        }
+    }
+    Ok(diffs)
+}
+
+const fn bound_max(resource: &'static str) -> AutomationError {
+    AutomationError::BoundExceeded {
+        resource,
+        actual: u64::MAX,
+        limit: u64::MAX,
+    }
+}
+
+fn compute_amount_totals(
+    amount_columns: &[String],
+    left_rev: &AutomationDataRevision,
+    right_rev: &AutomationDataRevision,
+) -> Result<Vec<AmountColumnTotals>, AutomationError> {
+    let mut out = Vec::with_capacity(amount_columns.len());
+    for col in amount_columns {
+        let left_total = sum_column_minor(left_rev, col)?;
+        let right_total = sum_column_minor(right_rev, col)?;
+        let Some(delta) = left_total.checked_sub(right_total) else {
+            return Err(bound_max("amount_total_delta"));
+        };
+        out.push(AmountColumnTotals {
+            column: col.clone(),
+            left_total_minor: left_total,
+            right_total_minor: right_total,
+            delta_minor: delta,
+        });
+    }
+    Ok(out)
+}
+
+fn sum_column_minor(rev: &AutomationDataRevision, col: &str) -> Result<i128, AutomationError> {
+    let mut sum = 0_i128;
+    for row in &rev.rows {
+        let raw = row.raw_cells.get(col).map_or("", String::as_str);
+        let val = parse_minor_i128(raw, col)?;
+        let Some(next) = sum.checked_add(val) else {
+            return Err(bound_max("amount_total_sum"));
+        };
+        sum = next;
+    }
+    Ok(sum)
+}
+
+fn parse_minor_i128(raw: &str, col: &str) -> Result<i128, AutomationError> {
+    raw.trim()
+        .parse::<i128>()
+        .map_err(|_| AutomationError::InputInvalid {
+            message: format!("montant entier invalide `{raw}` dans la colonne `{col}`"),
+        })
+}
