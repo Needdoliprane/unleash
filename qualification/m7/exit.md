@@ -8,7 +8,7 @@
   - Vérification Ed25519 sur JSON canonique RFC 8785 avec séparation de domaine (`RELEASE_MANIFEST_SIGNATURE_DOMAIN`), politique de canal et anti-downgrade (`UpdatePolicy`), téléchargement borné en streaming avec SHA-256 (`DownloadConfig`), échange atomique avec sauvegarde préalable et retour arrière automatique (`execute_signed_update`), réconciliation des rollbacks orphelins (`inspect_orphan_rollbacks`, `reconcile_orphan_rollbacks`), exécuté hors protocole daemon sur commande utilisateur explicite (`Q-16`, `ADR-14`).
 - **Ponts hôte GUI & CLI de mise à jour et d'import de secrets (`crates/unleash-gui/src/{update_bridge,secret_bridge}.rs`, `crates/unleash-cli/tests/t_m7_update_cli.rs`)** :
   - [`GuiUpdaterPolicy`](../../crates/unleash-gui/src/update_bridge.rs) épingle exclusivement côté hôte Rust URL de manifeste HTTPS, trousseau Ed25519, cible, version courante et triple plateforme (`t_m7_gui_bridges` `2` passés, `t_m7_update_cli` `2` passés sur vrai binaire `unleash`).
-  - [`secret_bridge`](../../crates/unleash-gui/src/secret_bridge.rs) garantit la capture native hors WebView (`KeyringPort` + tampon `Zeroizing<Vec<u8>> <= 64 Kio`, `INV-048`), avec comportement *fail-closed* `UnavailableOsKeyring` et `NoInteractiveChannel` hors TTY tant que le backend trousseau OS signé (`EXT-DIST`/`EXT-OS`) n'est pas câblé.
+  - [`secret_bridge`](../../crates/unleash-gui/src/secret_bridge.rs) garantit la capture native hors WebView (`KeyringPort` + tampon `Zeroizing<Vec<u8>> <= 64 Kio`, `INV-052`), avec comportement *fail-closed* `UnavailableOsKeyring` et `NoInteractiveChannel` hors TTY tant que le backend trousseau OS signé (`EXT-DIST`/`EXT-OS`) n'est pas câblé.
 - **SBOM CycloneDX 1.5, notices tierces et archive source reproductible (`ADR-14`, `Q-06`)** :
   - [`tools/generate_sbom.py`](../../tools/generate_sbom.py) génère de manière déterministe [`qualification/packaging/sbom.cdx.json`](../packaging/sbom.cdx.json) (`29 999` lignes, `779 466` octets, CycloneDX `1.5`, **`1 134` composants** : `20` workspace Cargo, `672` crates Cargo externes, `442` paquets npm externes ; `generation_mode = lockfile-only-offline`, `third_party_license_resolution = pending-ext-oss`) et [`qualification/packaging/THIRD-PARTY-LICENSES`](../packaging/THIRD-PARTY-LICENSES) (`1 231` lignes, `179 082` octets).
   - [`tools/source-package.py`](../../tools/source-package.py) assemble une archive source `.tar.gz` reproductible octet par octet avec filtrage strict des états locaux (`.claude/state`, `.claude/worktrees`, `.claude/evidence`, `.env` hors `.env.example`, `target`, `node_modules`, `dist`, `.DS_Store`), vérifiée par **`16` tests Python `unittest`** (`tools/test_sbom.py`, `tools/test_source_package.py`) et intégrée dans le workflow [`.github/workflows/release-package.yml`](../../.github/workflows/release-package.yml) (candidats non signés `EXT-DIST`).
@@ -28,7 +28,7 @@ Exécution GitHub Actions [`46656756009`](https://github.com/Needdoliprane/unlea
 
 ## Bilan consolidé des `240` preuves `qualification/evidence/EV-*.json`
 
-| Feature | Jalon | Commit contrôlé | `passed` | `not_run` | `failed` | Total | Statut honnête (`INV-012`) |
+| Feature | Jalon | Commit contrôlé | `passed` | `not_run` | `failed` | Total | Statut honnête (`INV-048`) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
 | `F001` | M0 | `54a94288` | `10` | `0` | `0` | `10` | Socle IPC/autorité macOS (`EXT-OS` ext4/systemd ouvert) |
 | `F002` | M0 | `54a94288` | `10` | `0` | `0` | `10` | SQLite WAL/backup (`EXT-OS` ext4/MySQL distant ouverts) |
@@ -53,7 +53,7 @@ Exécution GitHub Actions [`46656756009`](https://github.com/Needdoliprane/unlea
 
 ## Inventaire exhaustif des portes externes restantes avant release V1 (`EXT-*`)
 
-Conformément à `.claude/plans/readiness-checklist.md` et `INV-012`, le code interne, les contrats IPC (`204/204`), la parité (`58/58` `PAR-*`) et le packaging candidat non signé sont implémentés et verts en CI (`5/5`), mais la publication release V1 reste conditionnée aux portes externes suivantes :
+Conformément à `.claude/plans/readiness-checklist.md` et `INV-048`, le code interne, les contrats IPC (`204/204`), la parité (`58/58` `PAR-*`) et le packaging candidat non signé sont implémentés et verts en CI (`5/5`), mais la publication release V1 reste conditionnée aux portes externes suivantes :
 
 | Porte / Critère | Propriétaire | Pièces et preuves manquantes avant clôture release V1 |
 | --- | --- | --- |

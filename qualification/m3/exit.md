@@ -30,7 +30,7 @@ GitHub Actions exécution [`46656756009`](https://github.com/Needdoliprane/unlea
 
 ## Preuves `EV-F005 / EV-F006 / EV-F007 / EV-F008` générées
 
-Produites par [tools/qualification/gen_m2_evidence.py](../../tools/qualification/gen_m2_evidence.py) depuis les journaux CI réels `46656756009` sur `f4122395e4fc45180173c4296d53972e8767bb90` (horodatage `2026-12-01T13:56:10Z`, règle stricte de nommage `T-Fnnn-nnn` selon `INV-012`) :
+Produites par [tools/qualification/gen_m2_evidence.py](../../tools/qualification/gen_m2_evidence.py) depuis les journaux CI réels `46656756009` sur `f4122395e4fc45180173c4296d53972e8767bb90` (horodatage `2026-12-01T13:56:10Z`, règle stricte de nommage `T-Fnnn-nnn` selon `INV-048` / `INV-026`) :
 
 - **Total M3 (`48` fichiers dans [qualification/evidence/](../evidence/))** : **`14 passed`, `34 not_run`, `0 failed`**.
 - **F005** : **`5 / 10 passed`** (`EV-F005-001`..`004`, `009`), `5 not_run` (`005`..`008`, `010`), `0 failed`.

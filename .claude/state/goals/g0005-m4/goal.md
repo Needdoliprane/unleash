@@ -19,5 +19,5 @@ Socle F009/F010 intégré sur `dev@f4122395e4fc45180173c4296d53972e8767bb90` et 
 
 | Périmètre ouvert | Prochain résultat observable | Blocage / Dépendance |
 | --- | --- | --- |
-| Témoins `EV-F009/F010` `not_run` (`18/24`) | Raccordement nominatif `t_f009_nnn_*` / `t_f010_nnn_*` des `17` unitaires et suites de vague | Campagne nominative à trancher par ROOT |
+| Témoins `EV-F009/F010` `not_run` (`18/24`) | Raccordement nominatif `t_f009_nnn_*` / `t_f010_nnn_*` des unitaires (`21` `unleash_daemon` (`13 + 8`) + `7` `unleash_protocol`) et suites de vague | Campagne nominative à trancher par ROOT |
 | Scénarios polyglottes `A, C..G, L` & FS | Réconciliation crash FS `ext4`, conflits sémantiques multi-dépôts et agents réels | `EXT-OS`, `EXT-MODEL` |

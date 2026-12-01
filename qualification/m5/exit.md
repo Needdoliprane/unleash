@@ -25,7 +25,7 @@ Produites par [tools/qualification/gen_m2_evidence.py](../../tools/qualification
 | `F015` (`terminal-ui-and-cli`) | `12` | `5` | `0` | `17` | `EV-F015-001..003,005..009,012..015` `passed` (`004,010,011,016,017` `not_run`). |
 | `F016` (`observability-reports`) | `0` | `12` | `0` | `12` | Rapports/exports/activité couverts par `t_v1_store_2d` / `t_v1_ipc_3b_d`, sans témoins `t_f016_nnn_*`. |
 | `F019` (`guided-automations-and-replay`) | **`18`** | `0` | `0` | `18` | `EV-F019-001`..`018` tous `passed` dans `t_f019_automations` (mode `forbidden` vérifié). |
-| **Total M5 (`6` features)** | **`44`** | **`43`** | **`0`** | **`87`** | Zéro échec ; témoins non nommés `T-Fnnn-nnn` non forcés (`INV-012`). |
+| **Total M5 (`6` features)** | **`44`** | **`43`** | **`0`** | **`87`** | Zéro échec ; témoins non nommés `T-Fnnn-nnn` non forcés (`INV-048`). |
 
 ## Limites explicites
 

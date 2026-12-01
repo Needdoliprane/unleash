@@ -6,7 +6,7 @@
 
 ## Objectif
 
-Livrer F017 complet (broker, confinement `strict` Q-05, hygiène secrets `INV-048`, adaptateur HTTP/HTTPS AI-Guard `unleash-guard-adapter`) et F018 complet (capsule de restauration, diagnostic `ReadOnlyRecovery`, purge Q-12).
+Livrer F017 complet (broker, confinement `strict` Q-05, hygiène secrets `INV-052`, adaptateur HTTP/HTTPS AI-Guard `unleash-guard-adapter`) et F018 complet (capsule de restauration, diagnostic `ReadOnlyRecovery`, purge Q-12).
 
 ## Critères de sortie
 

@@ -6,10 +6,10 @@
 - Options : merge=oui, dry-run=non
 
 ## Objectif reformulé
-Réaliser et qualifier la V1 complète distribuable et open source (Apache-2.0) d'OVPT Unleash sur la branche `dev` (poussée sur `origin` sans toucher `main`), en enchaînant les jalons M0 à M7 dans l'ordre du chemin critique : noyau durable Rust, 19 features (F001–F019), 239 exigences reliées à leurs tests `T-…` et preuves réelles `qualification/evidence/EV-….json`, parité GUI (Tauri 2 + React/TS) / TUI (Ratatui/Crossterm) / CLI sur les 58 groupes `PAR-…`, campagnes de pannes, sécurité et préparation de distribution/packaging.
+Réaliser et qualifier la V1 complète distribuable et open source (Apache-2.0) d'OVPT Unleash sur la branche `dev` (poussée sur `origin` sans toucher `main`), en enchaînant les jalons M0 à M7 dans l'ordre du chemin critique : noyau durable Rust, 19 features (F001–F019), 240 exigences reliées à leurs tests `T-…` et preuves réelles `qualification/evidence/EV-….json`, parité GUI (Tauri 2 + React/TS) / TUI (Ratatui/Crossterm) / CLI sur les 58 groupes `PAR-…`, campagnes de pannes, sécurité et préparation de distribution/packaging.
 
 ## Rattachement
-Jalons : M0 → M7 — Features : F001–F019 — Exigences : 239 REQ — Invariants : INV-001..INV-065 — Gates : GATE-ARCH, GATE-RUST, GATE-UI, GATE-AUTH, GATE-AUTOMATION, GATE-LOCAL, GATE-GUIDED, EXT-*
+Jalons : M0 → M7 — Features : F001–F019 — Exigences : 240 REQ — Invariants : INV-001..INV-065 — Gates : GATE-ARCH, GATE-RUST, GATE-UI, GATE-AUTH, GATE-AUTOMATION, GATE-LOCAL, GATE-GUIDED, EXT-*
 
 ### Exécution Rust sur le poste
 
@@ -64,7 +64,7 @@ Appliquer les [skills de Matt Pocock](https://github.com/mattpocock/skills) à c
 À [G7](../../../dev/goal-protocol.md#7-clôture-et-rapport), combiner `retro` et `retex` en utilisant les preuves du jalon et leurs entrées de retour d’expérience.
 
 ## Critères de terminé
-- [x] Jalons M0 à M7 sortis avec rapports `qualification/m0/exit.md` .. `qualification/m7/exit.md`
+- [ ] Jalons M0 à M7 sortis avec rapports `qualification/m0/exit.md` .. `qualification/m7/exit.md` *(8/8 rapports rédigés : 3/8 clos M0–M2, 5/8 `blocked` M3–M7 sur portes externes `EXT-*` et compléments `EV-*`)*
 - [ ] 19 features (F001–F019) implémentées (tests `T-F…` écrits avant implémentation) et acceptées sur preuves réelles dans `qualification/evidence/` *(état courant `dev@f4122395` : `136/240 passed`, `104/240 not_run`, `0 failed`)*
 - [ ] Scénarios de recette A–O, T, U, W, X, Y, Z passés sur doubles/runtime local (limites externes tracées sans dissimulation)
 - [x] Matrice de parité GUI/TUI/CLI (58 groupes `PAR-…`) vérifiée à 100 % y compris par test CI généré depuis `.claude/catalog/operations.json`
@@ -189,6 +189,6 @@ Sur `origin/dev@f4122395e4fc45180173c4296d53972e8767bb90` (exécution CI GitHub 
 - **Rust (`ubuntu-latest` + `macos-latest`)** : `1 526` tests campagne + `43` fixture sur Ubuntu (`1 558` campagne + `47` fixture sur macOS ARM64), `0` échec ; **`204 / 204`** opérations IPC routées sur vrai daemon UDS (`t_v1_ipc_204_completeness`) ; **`58 / 58`** groupes `PAR-…` et `200 / 200` opérations client à parité (`t_v1_parity_58_groups`) ; schéma SQLite ADR-23 `CURRENT_SCHEMA_VERSION = 33` (`136` tables `STRICT`, `t_v1_schema_complete`).
 - **GUI Renderer & Dépendances & Dossier** : `9` suites / `73` tests Vitest (`typecheck`, `eslint`, `vite build`, zéro dérive `ts-rs`), `cargo deny check` vert, `validate.py` à `0 errors, 0 warnings` (`33` unittest).
 - **Packaging & Updater** : `unleash-update` (`20` tests), `GuiUpdaterPolicy` & `secret_bridge` (`KeyringPort`), SBOM CycloneDX 1.5 (`1 134` composants) et `THIRD-PARTY-LICENSES`, `tools/source-package.py` (`16` tests packaging/SBOM), workflow `.github/workflows/release-package.yml` candidat non signé.
-- **Preuves `EV-*.json` et rapports M3–M7 (`INV-012`)** : `136 passed, 104 not_run, 0 failed` sur les `240` exigences (`82` `passed` + `99` `not_run` générés pour M3–M7 depuis les journaux `46656756009`), rapports [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md) .. [`qualification/m7/exit.md`](../../../../qualification/m7/exit.md) et [`RETEX-016`](../../../dev/retours-experience.md#retex-016--portabilité-xnu-macos-drivers---ignored-et-motifs-de-revue-wave-3b).
+- **Preuves `EV-*.json` et rapports M3–M7 (`INV-048` / `INV-026`)** : `136 passed, 104 not_run, 0 failed` sur les `240` exigences (`82` `passed` + `99` `not_run` générés pour M3–M7 depuis les journaux `46656756009`), rapports [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md) .. [`qualification/m7/exit.md`](../../../../qualification/m7/exit.md) et [`RETEX-016`](../../../dev/retours-experience.md#retex-016--portabilité-xnu-macos-drivers---ignored-et-motifs-de-revue-wave-3b).
 - **Portes externes et compléments restants avant release V1** : `EXT-GUARD`, `EXT-DOC`, `EXT-OS` (incl. câblage UDS↔TCP / `--seccomp <fd>` sous Linux dans `unleash-process-host` pour `QualifiedHostIsolationProbe`, backend trousseau OS + dialogue natif GUI, WebView/VoiceOver/Orca, `ext4`, `systemd --user`/`launchd`), `EXT-DIST`, `EXT-OSS`, `EXT-BROWSER`, `EXT-MODEL`, `EXT-MODEL-LOCAL`, test UX non-développeur `Q-20`, plus la couverture nominative `t_fnnn_mmm_*` des lignes restées `not_run`.
 
