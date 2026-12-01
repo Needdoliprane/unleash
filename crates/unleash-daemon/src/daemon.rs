@@ -13,21 +13,23 @@ use unleash_domain::{
     AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, InvocationId, StreamId,
 };
 use unleash_platform::{
-    ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError, PlatformPaths, assert_not_under_claude,
-    bind_private_unix_listener, current_boot_identity, effective_uid,
-    prepare_canonical_rendezvous_dir, prepare_rendezvous_dir_in_runtime_root,
-    read_admin_credential, validate_rendezvous_dir, validate_socket_file, verify_same_uid_peer,
-    write_private_file_atomic,
+    ADMIN_PROOF_FILENAME, AuthorityLock, FilesystemQualifier, OsFilesystemQualifier, PlatformError,
+    PlatformPaths, assert_not_under_claude, bind_private_unix_listener, current_boot_identity,
+    effective_uid, prepare_canonical_rendezvous_dir, prepare_rendezvous_dir_in_runtime_root,
+    qualify_local_filesystem_with, read_admin_credential, validate_rendezvous_dir,
+    validate_socket_file, verify_same_uid_peer, write_private_file_atomic,
 };
 use unleash_protocol::{
     AdminProof, ClientKind, EventEnvelope, HelloRequest, HelloResponse, MAX_FRAME_BYTES,
     ProtocolVersion, from_json_str_strict,
 };
+use unleash_store::store::{StoreMountInfo, StoreMountQualifier};
 use unleash_store::{
-    DaemonShutdownPhase, DaemonStateRow, StoreConfig, StoreOpenFailure, UnleashStore,
+    DaemonShutdownPhase, DaemonStateRow, StoreConfig, StoreError, StoreOpenFailure, UnleashStore,
 };
 
 use crate::auth::AdministrativeAuthVerifier;
+pub use crate::backup_service::ScheduledBackupTickOutcome;
 use crate::config::{DaemonConfig, StorageBackend};
 use crate::error::DaemonError;
 use crate::executors::{DrainReport, ExecutorDrainPort};
@@ -145,7 +147,7 @@ pub struct DaemonHandle {
 
 #[derive(Debug)]
 enum WorkerRuntime {
-    Sqlite(std::sync::Weak<DaemonRuntimeState>),
+    Sqlite(std::sync::Weak<DaemonRuntimeState>, Arc<AsyncMutex<()>>),
     #[cfg(all(test, feature = "mysql"))]
     MySql,
 }
@@ -382,7 +384,7 @@ impl DaemonHandle {
         &self,
     ) -> Result<Arc<DaemonRuntimeState>, crate::worker_launch::WorkerLaunchError> {
         match &self.runtime {
-            WorkerRuntime::Sqlite(runtime) => runtime
+            WorkerRuntime::Sqlite(runtime, _) => runtime
                 .upgrade()
                 .ok_or(crate::worker_launch::WorkerLaunchError::Draining),
             #[cfg(all(test, feature = "mysql"))]
@@ -633,6 +635,34 @@ impl DaemonHandle {
         }
     }
 
+    /// Évalue immédiatement la planification périodique des sauvegardes automatiques (`Q-12`).
+    ///
+    /// # Errors
+    /// Retourne [`DaemonError`] si le daemon est en arrêt ou si l'inspection/écriture échoue.
+    pub async fn evaluate_scheduled_backup(
+        &self,
+    ) -> Result<ScheduledBackupTickOutcome, DaemonError> {
+        let (runtime, eval_lock) = match &self.runtime {
+            WorkerRuntime::Sqlite(weak, lock) => (
+                weak.upgrade().ok_or_else(|| {
+                    DaemonError::InvalidConfiguration(String::from(
+                        "Daemon arrêté ou en cours d'arrêt : évaluation de sauvegarde refusée",
+                    ))
+                })?,
+                Arc::clone(lock),
+            ),
+            #[cfg(all(test, feature = "mysql"))]
+            WorkerRuntime::MySql => {
+                return Err(DaemonError::InvalidConfiguration(String::from(
+                    "Ordonnanceur de sauvegarde planifiée non actif sur le mode MySQL",
+                )));
+            }
+        };
+        crate::backup_service::evaluate_scheduled_backup_tick(&runtime, &eval_lock)
+            .await
+            .map_err(DaemonError::from)
+    }
+
     /// Attend que le daemon s'arrête (suite à `StopDaemon` IPC ou signal).
     pub async fn wait_stopped(&self) -> Option<DrainReport> {
         let mut rx = self.stopped_rx.clone();
@@ -657,6 +687,27 @@ impl Drop for DaemonHandle {
     }
 }
 
+struct PlatformStoreMountQualifier(Arc<dyn FilesystemQualifier>);
+
+impl StoreMountQualifier for PlatformStoreMountQualifier {
+    fn inspect_mount(&self, path: &Path) -> Result<StoreMountInfo, StoreError> {
+        let info = self
+            .0
+            .inspect_mount(path)
+            .map_err(|err| StoreError::InvalidArgument {
+                reason: None,
+                message: err.to_string(),
+            })?;
+        Ok(StoreMountInfo {
+            filesystem_type: info.filesystem_type,
+            mount_point: info.mount_point,
+            is_local: info.is_local,
+            detail: info.detail,
+        })
+    }
+}
+
+#[cfg(all(test, feature = "mysql"))]
 fn resolve_paths_and_acquire_lock_blocking(
     explicit_data_root: Option<PathBuf>,
     explicit_rdv_dir: Option<PathBuf>,
@@ -670,9 +721,32 @@ fn resolve_paths_and_acquire_lock_blocking(
     ),
     DaemonError,
 > {
+    resolve_paths_and_acquire_lock_with_qualifier(
+        explicit_data_root,
+        explicit_rdv_dir,
+        runtime_root,
+        &OsFilesystemQualifier,
+    )
+}
+
+fn resolve_paths_and_acquire_lock_with_qualifier(
+    explicit_data_root: Option<PathBuf>,
+    explicit_rdv_dir: Option<PathBuf>,
+    runtime_root: Option<PathBuf>,
+    fs_qualifier: &dyn FilesystemQualifier,
+) -> Result<
+    (
+        PlatformPaths,
+        PathBuf,
+        PathBuf,
+        Result<AuthorityLock, PlatformError>,
+    ),
+    DaemonError,
+> {
     let platform_paths = PlatformPaths::resolve()?;
     let data_root = explicit_data_root.unwrap_or_else(|| platform_paths.data_dir.clone());
     assert_not_under_claude(&data_root)?;
+    qualify_local_filesystem_with(&data_root, fs_qualifier)?;
 
     let rdv_dir = match explicit_rdv_dir {
         // Chemin explicite (`--rendezvous-dir`, tests et isolement) : créateur, inchangé.
@@ -709,9 +783,9 @@ impl UnleashDaemon {
     /// Démarre l'autorité daemon selon `config`.
     ///
     /// # Errors
-    /// Retourne [`DaemonError`] si le moteur est indisponible, si le verrou OS échoue,
-    /// si `data_root` touche `.claude/`, si la racine runtime du rendez-vous canonique par
-    /// défaut est inutilisable (`failed_start`) ou si le store échoue.
+    /// Retourne [`DaemonError`] si le moteur est indisponible, si `data_root` est sur un montage
+    /// réseau ou sous `.claude/`, si le verrou OS échoue, si la racine runtime du rendez-vous
+    /// canonique par défaut est inutilisable (`failed_start`) ou si le store échoue.
     ///
     /// # Cancellation
     ///
@@ -719,11 +793,22 @@ impl UnleashDaemon {
     /// l'appelant abandonne l'ouverture ou la préparation de la reprise, le garde
     /// attend la fin des emprunts du Store puis ferme son writer sur un thread
     /// bloquant. Il libère le verrou une fois la fermeture confirmée.
+    pub async fn start(config: DaemonConfig) -> Result<DaemonStartOutcome, DaemonError> {
+        Self::start_with_filesystem_qualifier(config, Arc::new(OsFilesystemQualifier)).await
+    }
+
+    /// Variante de [`Self::start`] acceptant un port [`FilesystemQualifier`] injectable.
+    ///
+    /// # Errors
+    /// Identique à [`Self::start`] ; refuse tout montage non local avant la création du verrou ou de `SQLite`.
     #[expect(
         clippy::too_many_lines,
-        reason = "Séquence ordonnée de démarrage : chemins, verrou OS, store SQLite, recovery, socket IPC"
+        reason = "Séquence ordonnée de démarrage : qualification montage, verrou OS, store SQLite, recovery, socket IPC"
     )]
-    pub async fn start(config: DaemonConfig) -> Result<DaemonStartOutcome, DaemonError> {
+    pub async fn start_with_filesystem_qualifier(
+        config: DaemonConfig,
+        fs_qualifier: Arc<dyn FilesystemQualifier>,
+    ) -> Result<DaemonStartOutcome, DaemonError> {
         // Valider ce choix avant de pouvoir rejoindre une autorité locale déjà active.
         if config.storage_backend != StorageBackend::Sqlite {
             return Err(DaemonError::StorageBackendUnavailable {
@@ -743,12 +828,14 @@ impl UnleashDaemon {
         let cfg_data_root = config.data_root.clone();
         let cfg_rdv_dir = config.rendezvous_dir.clone();
         let cfg_runtime_root = config.runtime_root.clone();
+        let qualifier_for_lock = Arc::clone(&fs_qualifier);
         let (platform_paths, data_root, rdv_dir, lock_res) =
             tokio::task::spawn_blocking(move || {
-                resolve_paths_and_acquire_lock_blocking(
+                resolve_paths_and_acquire_lock_with_qualifier(
                     cfg_data_root,
                     cfg_rdv_dir,
                     cfg_runtime_root,
+                    qualifier_for_lock.as_ref(),
                 )
             })
             .await
@@ -820,8 +907,10 @@ impl UnleashDaemon {
         apply_store_overrides(&mut store_cfg, &config);
 
         let diagnostic_config = store_cfg.clone();
-        let opened = open_local_store(lock, store_cfg, |cfg| {
-            UnleashStore::open_classified(cfg).map(Arc::new)
+        let store_mount_qualifier = PlatformStoreMountQualifier(fs_qualifier);
+        let opened = open_local_store(lock, store_cfg, move |cfg| {
+            UnleashStore::open_classified_with_mount_qualifier(cfg, &store_mount_qualifier)
+                .map(Arc::new)
         })
         .await?;
         let (opened, boot_id) = match opened {
@@ -943,11 +1032,22 @@ impl UnleashDaemon {
             Arc::clone(&active_conns),
         );
 
+        let backup_wake = Arc::new(tokio::sync::Notify::new());
+        let backup_eval_lock = Arc::new(AsyncMutex::new(()));
+        let (backup_stop_tx, backup_stop_rx) = watch::channel(false);
+        let backup_scheduler_handle = crate::backup_service::spawn_periodic_scheduler(
+            Arc::downgrade(&state),
+            Arc::clone(&backup_wake),
+            Arc::clone(&backup_eval_lock),
+            backup_stop_rx,
+        );
+
         let started_event_id = started_ev.event_id;
         let has_recovery_gate = config.recovery_gate.is_some();
         let recovery_handle = config.recovery_gate.map(|gate| {
             let state_for_rec = Arc::clone(&state);
             let ready_tx_gate = ready_tx.clone();
+            let wake_gate = Arc::clone(&backup_wake);
             tokio::spawn(async move {
                 let mut drain_rx = state_for_rec.subscribe_drain_started();
                 let cancelled_early = tokio::select! {
@@ -963,6 +1063,9 @@ impl UnleashDaemon {
                     return;
                 }
                 let res = finish_recovery_step(&state_for_rec, prev_mode, started_event_id).await;
+                if res.is_ok() {
+                    wake_gate.notify_one();
+                }
                 drop(state_for_rec);
                 let _ = ready_tx_gate.send(Some(res.map_err(|e| e.to_string())));
             })
@@ -983,10 +1086,12 @@ impl UnleashDaemon {
             accept_handle,
             active_conns,
             recovery_handle,
+            backup_stop_tx,
+            backup_scheduler_handle: Some(backup_scheduler_handle),
         });
 
         let handle = DaemonHandle {
-            runtime: WorkerRuntime::Sqlite(Arc::downgrade(&state)),
+            runtime: WorkerRuntime::Sqlite(Arc::downgrade(&state), Arc::clone(&backup_eval_lock)),
             socket_path,
             data_root,
             rendezvous_dir: rdv_dir,
@@ -1006,6 +1111,14 @@ impl UnleashDaemon {
             let res = finish_recovery_step(&state, prev_mode, started_event_id).await;
             match res {
                 Ok(()) => {
+                    if let Err(err) = crate::backup_service::evaluate_scheduled_backup_tick(
+                        &state,
+                        &backup_eval_lock,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%err, "Vérification initiale sauvegarde planifiée en échec");
+                    }
                     let _ = ready_tx.send(Some(Ok(())));
                     Ok(DaemonStartOutcome::Started(handle))
                 }
@@ -1187,6 +1300,8 @@ struct DrainCoordinatorParams {
     accept_handle: tokio::task::JoinHandle<()>,
     active_conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     recovery_handle: Option<tokio::task::JoinHandle<()>>,
+    backup_stop_tx: watch::Sender<bool>,
+    backup_scheduler_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Debug)]
@@ -1460,6 +1575,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
             accept: Some(params.accept_handle),
         };
         let mut recovery_opt = params.recovery_handle;
+        let mut backup_scheduler_opt = params.backup_scheduler_handle;
         let mut stopped_report = None;
         let mut cleanup_failure: Option<String> = None;
 
@@ -1480,6 +1596,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                     break;
                 };
                 state.mark_draining();
+                let _ = params.backup_stop_tx.send(true);
                 if let Some(recovery_handle) = recovery_opt.take()
                     && let Err(error) = recovery_handle.await
                 {
@@ -1493,8 +1610,46 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                 let effective_drain_timeout =
                     req.drain_timeout_override.unwrap_or(params.drain_timeout);
                 let drain_started_at = tokio::time::Instant::now();
+                if let Some(mut backup_handle) = backup_scheduler_opt.take() {
+                    if req.ack.is_some() {
+                        match tokio::time::timeout(effective_drain_timeout, &mut backup_handle)
+                            .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                let message = format!(
+                                    "Ordonnanceur de sauvegarde interrompu à l'arrêt : {error}"
+                                );
+                                cleanup_failure = Some(message.clone());
+                                if let Some(ack) = req.ack.take() {
+                                    let _ =
+                                        ack.send(Err(DaemonError::InvalidConfiguration(message)));
+                                }
+                                continue;
+                            }
+                            Err(_) => {
+                                backup_scheduler_opt = Some(backup_handle);
+                                if let Some(ack) = req.ack.take() {
+                                    let _ = ack.send(Err(DaemonError::InvalidConfiguration(
+                                        String::from(
+                                            "Ordonnanceur de sauvegarde encore actif ; verrou d'autorité conservé",
+                                        ),
+                                    )));
+                                    continue;
+                                }
+                            }
+                        }
+                    } else if let Err(error) = backup_handle.await {
+                        cleanup_failure = Some(format!(
+                            "Ordonnanceur de sauvegarde interrompu à l'arrêt : {error}"
+                        ));
+                        continue;
+                    }
+                }
+                let remaining_after_backup =
+                    effective_drain_timeout.saturating_sub(drain_started_at.elapsed());
                 if tokio::time::timeout(
-                    effective_drain_timeout,
+                    remaining_after_backup,
                     state.broker_activity.close_and_wait(),
                 )
                 .await
@@ -1604,6 +1759,9 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
         }
         if let Some(recovery_handle) = recovery_opt.take() {
             recovery_handle.abort();
+        }
+        if let Some(backup_handle) = backup_scheduler_opt.take() {
+            backup_handle.abort();
         }
         if let Some(state) = &resources.state {
             state.mark_draining();

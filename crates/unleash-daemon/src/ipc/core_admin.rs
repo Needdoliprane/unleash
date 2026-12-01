@@ -3989,18 +3989,24 @@ async fn query_get_workspace_diff(
     }
 
     let mut git_truncated = false;
-    if let Some(ref root) = ctx.git_root
-        && tokio::fs::try_exists(root.join(".git"))
-            .await
-            .unwrap_or(false)
-    {
-        let (git_entries, git_lines, was_truncated) = collect_readonly_git_diff(
+    if let Some(ref root) = ctx.git_root {
+        if !is_git_repository_root(root).await {
+            return Err(IpcError::new(
+                ErrorCode::InternalFailure,
+                None,
+                "Racine Git absente ou invalide pour GetWorkspaceDiff",
+                RetryClass::Never,
+            ));
+        }
+        let (git_entries, git_lines, was_truncated) = collect_readonly_git_diff_with_timeout(
             root,
             input.base_ref.as_deref(),
             input.target_ref.as_deref(),
             &path_filters,
+            WORKSPACE_DIFF_TIMEOUT,
         )
-        .await;
+        .await
+        .map_err(git_diff_failure_to_ipc_error)?;
         git_truncated = was_truncated;
         all_entries.extend(git_entries);
         all_lines.extend(git_lines);
@@ -4176,12 +4182,68 @@ fn resolve_repo_root_scoped_conn(
     Ok(Err(not_found_projection("Dépôt introuvable ou masqué")))
 }
 
-async fn collect_readonly_git_diff(
+const WORKSPACE_DIFF_MAX_STDOUT_BYTES: usize = 512 * 1024;
+const WORKSPACE_DIFF_MAX_STDERR_BYTES: usize = 16 * 1024;
+const WORKSPACE_DIFF_TIMEOUT: Duration = Duration::from_secs(10);
+const WORKSPACE_DIFF_CHILD_GRACE: Duration = Duration::from_secs(2);
+const WORKSPACE_DIFF_DIAGNOSTIC_MAX_CHARS: usize = 512;
+
+#[derive(Debug, PartialEq, Eq)]
+enum GitDiffFailure {
+    Unavailable(String),
+    MissingRef(String),
+    Failed(String),
+    Timeout,
+}
+
+fn git_diff_failure_to_ipc_error(err: GitDiffFailure) -> IpcError {
+    match err {
+        GitDiffFailure::Timeout => IpcError::from_reason(
+            ReasonCode::LocalResourceExhausted,
+            "Inspection diff Git expirée (timeout)",
+        ),
+        GitDiffFailure::MissingRef(diag) => IpcError::from_reason(
+            ReasonCode::SourceMissing,
+            format!("Référence ou objet Git introuvable : {diag}"),
+        ),
+        GitDiffFailure::Unavailable(diag) => IpcError::from_reason(
+            ReasonCode::GitVersionUnsupported,
+            format!("Exécution Git impossible pour GetWorkspaceDiff : {diag}"),
+        ),
+        GitDiffFailure::Failed(diag) => IpcError::new(
+            ErrorCode::InternalFailure,
+            None,
+            format!("Échec de l'inspection diff Git : {diag}"),
+            RetryClass::Never,
+        ),
+    }
+}
+
+async fn is_git_repository_root(root: &Path) -> bool {
+    if tokio::fs::try_exists(root.join(".git"))
+        .await
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    tokio::fs::try_exists(root.join("HEAD"))
+        .await
+        .unwrap_or(false)
+        && tokio::fs::try_exists(root.join("objects"))
+            .await
+            .unwrap_or(false)
+        && tokio::fs::try_exists(root.join("refs"))
+            .await
+            .unwrap_or(false)
+}
+
+async fn collect_readonly_git_diff_with_timeout(
     root: &Path,
     base_ref: Option<&str>,
     target_ref: Option<&str>,
     path_filters: &[String],
-) -> (Vec<WorkspaceDiffEntry>, Vec<String>, bool) {
+    timeout: Duration,
+) -> Result<(Vec<WorkspaceDiffEntry>, Vec<String>, bool), GitDiffFailure> {
     let mut args = vec![
         String::from("--no-replace-objects"),
         String::from("-c"),
@@ -4211,20 +4273,71 @@ async fn collect_readonly_git_diff(
         args.push(p.clone());
     }
 
-    let Ok((output_bytes, truncated)) = run_readonly_git_stdout(root, &args, 512 * 1024).await
-    else {
-        return (Vec::new(), Vec::new(), false);
-    };
+    let (output_bytes, truncated) =
+        run_readonly_git_stdout_with_timeout(root, &args, WORKSPACE_DIFF_MAX_STDOUT_BYTES, timeout)
+            .await?;
     let text = String::from_utf8_lossy(&output_bytes);
     let (entries, lines) = parse_unified_diff(&text);
-    (entries, lines, truncated)
+    Ok((entries, lines, truncated))
 }
 
-async fn run_readonly_git_stdout(
+async fn drain_bounded_stderr(mut stderr: tokio::process::ChildStderr, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                if room > 0
+                    && let Some(slice) = chunk.get(..n.min(room))
+                {
+                    kept.extend_from_slice(slice);
+                }
+            }
+        }
+    }
+    kept
+}
+
+fn exited_with_sigpipe(status: std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(13) || status.code() == Some(141)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
+fn is_missing_git_ref_diagnostic(diag: &str) -> bool {
+    let lower = diag.to_ascii_lowercase();
+    [
+        "bad revision",
+        "unknown revision",
+        "not a valid object name",
+        "ambiguous argument",
+        "invalid object name",
+        "bad object",
+        "unknown object",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exécution Git bornée avec capture stdout, drain stderr borné, timeout et rédaction"
+)]
+async fn run_readonly_git_stdout_with_timeout(
     root: &Path,
     args: &[String],
     max_bytes: usize,
-) -> Result<(Vec<u8>, bool), ()> {
+    timeout: Duration,
+) -> Result<(Vec<u8>, bool), GitDiffFailure> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(root)
         .args(args)
@@ -4238,21 +4351,37 @@ async fn run_readonly_git_stdout(
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     for key in ["PATH", "HOME", "TMPDIR", "TEMP", "TMP"] {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
         }
     }
-    let mut child = cmd.spawn().map_err(|_| ())?;
-    let mut stdout = child.stdout.take().ok_or(())?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| GitDiffFailure::Unavailable(err.kind().to_string()))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| GitDiffFailure::Failed(String::from("sortie stdout Git indisponible")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| GitDiffFailure::Failed(String::from("sortie stderr Git indisponible")))?;
+    let mut stderr_task = tokio::spawn(drain_bounded_stderr(
+        stderr,
+        WORKSPACE_DIFF_MAX_STDERR_BYTES,
+    ));
+
     let probe_limit = max_bytes.saturating_add(1);
-    let read_fut = async {
+    let read_res = tokio::time::timeout(timeout, async {
         let mut buf = Vec::new();
         let mut chunk = [0_u8; 8192];
         loop {
-            let n = stdout.read(&mut chunk).await.map_err(|_| ())?;
+            let n = stdout.read(&mut chunk).await.map_err(|err| {
+                GitDiffFailure::Failed(format!("lecture stdout Git : {}", err.kind()))
+            })?;
             if n == 0 {
                 break;
             }
@@ -4264,17 +4393,372 @@ async fn run_readonly_git_stdout(
                 break;
             }
         }
+        drop(stdout);
         let truncated = buf.len() > max_bytes;
         if truncated {
             buf.truncate(max_bytes);
         }
-        Ok::<(Vec<u8>, bool), ()>((buf, truncated))
+        Ok::<(Vec<u8>, bool), GitDiffFailure>((buf, truncated))
+    })
+    .await;
+
+    let (buf, truncated) = match read_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(WORKSPACE_DIFF_CHILD_GRACE, child.wait()).await;
+            stderr_task.abort();
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(WORKSPACE_DIFF_CHILD_GRACE, child.wait()).await;
+            stderr_task.abort();
+            return Err(GitDiffFailure::Timeout);
+        }
     };
-    let res = tokio::time::timeout(Duration::from_secs(10), read_fut)
-        .await
-        .map_err(|_| ())??;
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-    Ok(res)
+
+    let status = match tokio::time::timeout(WORKSPACE_DIFF_CHILD_GRACE, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => {
+            stderr_task.abort();
+            return Err(GitDiffFailure::Failed(format!(
+                "attente processus Git : {}",
+                err.kind()
+            )));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(WORKSPACE_DIFF_CHILD_GRACE, child.wait()).await;
+            stderr_task.abort();
+            return Err(GitDiffFailure::Timeout);
+        }
+    };
+
+    let stderr_bytes = if let Ok(Ok(bytes)) =
+        tokio::time::timeout(WORKSPACE_DIFF_CHILD_GRACE, &mut stderr_task).await
+    {
+        bytes
+    } else {
+        stderr_task.abort();
+        Vec::new()
+    };
+    let diag = redact_git_diagnostic(&stderr_bytes);
+
+    if status.success() || (truncated && exited_with_sigpipe(status) && diag.is_empty()) {
+        return Ok((buf, truncated));
+    }
+
+    let detail = if diag.is_empty() {
+        format!("git diff terminé avec statut {status}")
+    } else {
+        diag
+    };
+    if is_missing_git_ref_diagnostic(&detail) {
+        Err(GitDiffFailure::MissingRef(detail))
+    } else {
+        Err(GitDiffFailure::Failed(detail))
+    }
+}
+
+fn redact_git_diagnostic(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let step1 = redact_pem_blocks(&text);
+    let step2 = redact_url_credentials(&step1);
+    let step3 = redact_prefixed_tokens(&step2);
+    let step4 = redact_inline_kv_secrets(&step3);
+
+    let mut clean = String::with_capacity(step4.len().min(WORKSPACE_DIFF_DIAGNOSTIC_MAX_CHARS + 4));
+    let mut prev_space = true;
+    for ch in step4.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                clean.push(' ');
+                prev_space = true;
+            }
+        } else {
+            clean.push(mapped);
+            prev_space = false;
+        }
+    }
+    let trimmed = clean.trim();
+    let mut out = String::new();
+    for (count, ch) in trimmed.chars().enumerate() {
+        if count >= WORKSPACE_DIFF_DIAGNOSTIC_MAX_CHARS {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin_pos) = rest.find("-----BEGIN ") {
+        let Some(head_tail) = rest.get(begin_pos..) else {
+            break;
+        };
+        let Some(header_end) = head_tail
+            .get(11..)
+            .and_then(|after_begin| after_begin.find("-----"))
+            .map(|idx| 11 + idx + 5)
+        else {
+            out.push_str(rest);
+            return out;
+        };
+        let header = head_tail.get(..header_end).unwrap_or("");
+        if !header.to_ascii_uppercase().contains("PRIVATE KEY") {
+            let step = begin_pos + header_end;
+            out.push_str(rest.get(..step).unwrap_or(""));
+            rest = rest.get(step..).unwrap_or("");
+            continue;
+        }
+        out.push_str(rest.get(..begin_pos).unwrap_or(""));
+        out.push_str("[REDACTED_PRIVATE_KEY]");
+        let after_header = head_tail.get(header_end..).unwrap_or("");
+        if let Some(end_marker) = after_header.find("-----END ") {
+            let after_end_marker = after_header.get(end_marker + 9..).unwrap_or("");
+            if let Some(close_dashes) = after_end_marker.find("-----") {
+                rest = after_end_marker.get(close_dashes + 5..).unwrap_or("");
+                continue;
+            }
+        }
+        return out;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(rest.get(..after_scheme).unwrap_or(""));
+        rest = rest.get(after_scheme..).unwrap_or("");
+        let authority_end = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ',' | ';')
+            })
+            .unwrap_or(rest.len());
+        let authority = rest.get(..authority_end).unwrap_or("");
+        if let Some(at_pos) = authority.rfind('@')
+            && authority.get(..at_pos).is_some_and(|u| !u.is_empty())
+            && authority.get(at_pos + 1..).is_some_and(|h| !h.is_empty())
+        {
+            out.push_str("[REDACTED]@");
+            out.push_str(authority.get(at_pos + 1..).unwrap_or(""));
+            rest = rest.get(authority_end..).unwrap_or("");
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+const fn is_secret_token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '+' | '/' | '=')
+}
+
+fn is_sensitive_kv_key(key: &str) -> bool {
+    let norm = key.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "api_key"
+            | "apikey"
+            | "token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "cookie"
+            | "code_verifier"
+            | "auth_code"
+    ) || [
+        "_token",
+        "_secret",
+        "_password",
+        "_passwd",
+        "_api_key",
+        "_apikey",
+        "_key",
+        "_credential",
+        "_credentials",
+    ]
+    .iter()
+    .any(|suffix| norm.ends_with(suffix))
+}
+
+fn starts_with_sensitive_kv_assignment(slice: &str) -> bool {
+    let key_len = slice
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
+        .last()
+        .map_or(0, |(idx, c)| idx + c.len_utf8());
+    key_len > 0
+        && slice.get(key_len..key_len + 1) == Some("=")
+        && slice.get(..key_len).is_some_and(is_sensitive_kv_key)
+}
+
+fn redact_prefixed_tokens(input: &str) -> String {
+    const PREFIXES: [&str; 16] = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+        "glpat-",
+        "secret_",
+        "ntn_",
+        "ya29.",
+        "AIza",
+        "eyJ",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0_usize;
+    while let Some(slice) = input.get(i..) {
+        if slice.is_empty() {
+            break;
+        }
+        if slice.len() >= 7
+            && slice
+                .get(..7)
+                .is_some_and(|h| h.eq_ignore_ascii_case("bearer "))
+        {
+            let after = slice.get(7..).unwrap_or("");
+            let tok_len = after
+                .char_indices()
+                .take_while(|(_, c)| is_secret_token_char(*c))
+                .last()
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            if tok_len >= 4 {
+                out.push_str("Bearer [REDACTED]");
+                i += 7 + tok_len;
+                continue;
+            }
+        }
+        if slice.len() >= 6
+            && slice
+                .get(..6)
+                .is_some_and(|h| h.eq_ignore_ascii_case("basic "))
+        {
+            let after = slice.get(6..).unwrap_or("");
+            let tok_len = after
+                .char_indices()
+                .take_while(|(_, c)| is_secret_token_char(*c))
+                .last()
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            if tok_len >= 6 {
+                out.push_str("Basic [REDACTED]");
+                i += 6 + tok_len;
+                continue;
+            }
+        }
+        if let Some(prefix) = PREFIXES.iter().find(|p| slice.starts_with(*p)) {
+            let prev_ok = i == 0
+                || input
+                    .get(..i)
+                    .and_then(|head| head.chars().next_back())
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if prev_ok && !starts_with_sensitive_kv_assignment(slice) {
+                let after = slice.get(prefix.len()..).unwrap_or("");
+                let tok_len = after
+                    .char_indices()
+                    .take_while(|(_, c)| is_secret_token_char(*c))
+                    .last()
+                    .map_or(0, |(idx, c)| idx + c.len_utf8());
+                let min_len = if *prefix == "eyJ" { 16 } else { 4 };
+                if tok_len >= min_len {
+                    out.push_str("[REDACTED]");
+                    i += prefix.len() + tok_len;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = slice.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_inline_kv_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0_usize;
+    while let Some(slice) = input.get(i..) {
+        if slice.is_empty() {
+            break;
+        }
+        let prev_ok = i == 0
+            || input
+                .get(..i)
+                .and_then(|head| head.chars().next_back())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        if prev_ok {
+            let key_len = slice
+                .char_indices()
+                .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
+                .last()
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            if key_len > 0
+                && slice.get(key_len..key_len + 1) == Some("=")
+                && let Some(key) = slice.get(..key_len)
+                && is_sensitive_kv_key(key)
+            {
+                let after = slice.get(key_len + 1..).unwrap_or("");
+                out.push_str(key);
+                out.push('=');
+                if let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'')
+                    && let Some(after_q) = after.get(1..)
+                    && let Some(end_q) = after_q.find(quote)
+                    && !after_q
+                        .get(..end_q)
+                        .is_some_and(|s| s.contains('\n') || s.contains('\r'))
+                {
+                    out.push(quote);
+                    out.push_str("[REDACTED]");
+                    out.push(quote);
+                    i += key_len + 1 + 1 + end_q + 1;
+                    continue;
+                }
+                let val_len = after
+                    .char_indices()
+                    .take_while(|(_, c)| {
+                        !c.is_whitespace() && !matches!(*c, '&' | ';' | '"' | '\'' | ',' | ')')
+                    })
+                    .last()
+                    .map_or(0, |(idx, c)| idx + c.len_utf8());
+                out.push_str("[REDACTED]");
+                i += key_len + 1 + val_len;
+                continue;
+            }
+        }
+        if let Some(ch) = slice.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn parse_unified_diff(text: &str) -> (Vec<WorkspaceDiffEntry>, Vec<String>) {
@@ -6067,5 +6551,24 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(ro_err, StoreError::RecoveryInProgress(_)));
+    }
+
+    #[test]
+    fn redact_git_diagnostic_strips_secrets_control_chars_and_bounds_length() {
+        let raw = format!(
+            "fatal:\nhttps://alice:hunter2@git.example.com/repo.git Bearer secTok9999 token=topsecret_val sk-live-canary12345 {}\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
+            "x".repeat(700)
+        );
+        let redacted = redact_git_diagnostic(raw.as_bytes());
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("secTok9999"));
+        assert!(!redacted.contains("topsecret_val"));
+        assert!(!redacted.contains("sk-live-canary12345"));
+        assert!(!redacted.contains('\n'));
+        assert!(redacted.contains("[REDACTED]@git.example.com"));
+        assert!(redacted.contains("Bearer [REDACTED]"));
+        assert!(redacted.contains("token=[REDACTED]"));
+        assert!(redacted.ends_with("..."));
+        assert!(redacted.chars().count() <= WORKSPACE_DIFF_DIAGNOSTIC_MAX_CHARS + 3);
     }
 }

@@ -9,18 +9,19 @@ use std::sync::atomic::Ordering;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use unleash_domain::{
     AccountId, ActionId, ActorId, AgentId, AuthorityGeneration, BackupId, CommandId, DaemonEpoch,
-    DaemonInstanceId, LeaseId, MicrosAmount, PoolId, ProjectId, Sequence, Sha256Digest, StreamId,
-    TimestampMs,
+    DaemonInstanceId, DaemonMode, LeaseId, MicrosAmount, PoolId, ProjectId, Revision, Sequence,
+    Sha256Digest, StreamId, TimestampMs,
 };
 use unleash_protocol::{
-    CommandEnvelope, EventEnvelope, ListRunsPayload, RunPage, WorkflowDraftProjection,
+    CommandEnvelope, EventCausation, EventCausationKind, EventEnvelope, ListRunsPayload, RunPage,
+    Sensitivity, WorkflowDraftProjection, canonical_sha256,
 };
 use uuid::Uuid;
 
 use crate::backup::{
-    BackupManifest, BoundedExportOutcome, BoundedExportRequest, PrepareBackupRequest,
-    ValidateBackupReport, prepare_backup_workflow, run_bounded_export, tx_abandon_backup_job,
-    validate_backup_dir,
+    BackupManifest, BackupRetentionTier, BoundedExportOutcome, BoundedExportRequest,
+    PrepareBackupRequest, ValidateBackupReport, prepare_backup_workflow, run_bounded_export,
+    tx_abandon_backup_job, validate_backup_dir,
 };
 use crate::budgets::{
     BudgetAccountSnapshot, BudgetScopeType, CapacityPoolState, ExecutionPoolParams,
@@ -59,7 +60,7 @@ use crate::objects::{
     verify_object_file_before_publish, write_prepared_object_bytes_to_disk,
 };
 use crate::policies_secrets::{
-    AlertRecord, GuardConfigRecord, ListAlertsFilter, NewAlertSpec, PolicySummary,
+    AlertRecord, AlertSeverity, GuardConfigRecord, ListAlertsFilter, NewAlertSpec, PolicySummary,
     SecretReferenceStatus, SubjectKind, SubjectSuspensionRecord, get_secret_reference_status_conn,
     list_alerts_conn, list_secret_references_conn, read_guard_config_conn,
     read_policy_summary_conn, read_subject_suspension_conn, record_alert_tx,
@@ -85,6 +86,519 @@ use crate::writer::{
     HeldReaderSession, ReaderContext, ReaderRegistry, StoreWriterHandle, WalTelemetry,
     open_reader_connection, run_guarded_immediate_tx, spawn_held_reader_session,
 };
+
+/// Cadence par défaut des sauvegardes automatiques quotidiennes (`Q-12`, 24 h).
+pub const DAILY_BACKUP_INTERVAL_MS: i64 = 86_400_000;
+
+/// Cadence par défaut des sauvegardes automatiques hebdomadaires (`Q-12`, 7 jours).
+pub const WEEKLY_BACKUP_INTERVAL_MS: i64 = 7 * DAILY_BACKUP_INTERVAL_MS;
+
+/// Espace libre minimum requis pour déclencher une sauvegarde automatique (`Q-12`, 5 GiB).
+pub const SCHEDULED_BACKUP_MIN_FREE_SPACE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Identifiant fixe d'alerte persistée lorsqu'une sauvegarde planifiée est différée.
+pub const SCHEDULED_BACKUP_DEFERRED_ALERT_ID: &str = "scheduled-backup-deferred";
+
+/// Caractéristiques du point de montage hébergeant un chemin cible `SQLite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreMountInfo {
+    /// Type de système de fichiers normalisé (`ext4`, `apfs`, `tmpfs`, `overlay`, `nfs`, `smbfs`, etc.).
+    pub filesystem_type: String,
+    /// Point de montage ou racine existante observée.
+    pub mount_point: PathBuf,
+    /// `true` uniquement si le montage est qualifié comme volume local fiable.
+    pub is_local: bool,
+    /// Motif additionnel lorsque le montage est refusé.
+    pub detail: Option<String>,
+}
+
+/// Port injectable de qualification locale des montages pour [`UnleashStore`].
+pub trait StoreMountQualifier: Send + Sync {
+    /// Inspecte le montage hébergeant `path` (ou son plus proche ancêtre existant) sans créer de dossier.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si le chemin est invalide ou si l'inspection système échoue.
+    fn inspect_mount(&self, path: &Path) -> Result<StoreMountInfo, StoreError>;
+}
+
+/// Adaptateur OS par défaut qualifiant le montage local (`statfs` macOS / Linux + `mountinfo`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OsStoreMountQualifier;
+
+impl StoreMountQualifier for OsStoreMountQualifier {
+    fn inspect_mount(&self, path: &Path) -> Result<StoreMountInfo, StoreError> {
+        let existing = resolve_existing_canonical_mount_target(path)?;
+        inspect_os_store_mount(&existing)
+    }
+}
+
+/// Simulateur déterministe de montage local ou réseau pour les tests de [`UnleashStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulatedStoreMountQualifier {
+    info: StoreMountInfo,
+}
+
+impl SimulatedStoreMountQualifier {
+    /// Construit un simulateur acceptant un volume local.
+    #[must_use]
+    pub fn local(filesystem_type: impl Into<String>, mount_point: impl Into<PathBuf>) -> Self {
+        Self {
+            info: StoreMountInfo {
+                filesystem_type: filesystem_type.into(),
+                mount_point: mount_point.into(),
+                is_local: true,
+                detail: None,
+            },
+        }
+    }
+
+    /// Construit un simulateur rejetant un montage réseau ou non qualifié.
+    #[must_use]
+    pub fn network(filesystem_type: impl Into<String>, mount_point: impl Into<PathBuf>) -> Self {
+        let fs_type = filesystem_type.into();
+        Self {
+            info: StoreMountInfo {
+                detail: Some(format!(
+                    "montage réseau ou synchronisé simulé ('{fs_type}')"
+                )),
+                filesystem_type: fs_type,
+                mount_point: mount_point.into(),
+                is_local: false,
+            },
+        }
+    }
+}
+
+impl StoreMountQualifier for SimulatedStoreMountQualifier {
+    fn inspect_mount(&self, path: &Path) -> Result<StoreMountInfo, StoreError> {
+        if path.as_os_str().is_empty() {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: String::from("chemin de montage vide interdit"),
+            });
+        }
+        Ok(self.info.clone())
+    }
+}
+
+fn qualify_store_mounts(
+    config: &StoreConfig,
+    qualifier: &dyn StoreMountQualifier,
+) -> Result<(), StoreError> {
+    for (label, target) in [
+        ("data_root", config.data_root.as_path()),
+        ("db_path", config.db_path.as_path()),
+        ("artifacts_dir", config.artifacts_dir.as_path()),
+        ("maintenance_dir", config.maintenance_dir.as_path()),
+    ] {
+        let info = qualifier.inspect_mount(target)?;
+        if !info.is_local {
+            let extra = info
+                .detail
+                .as_deref()
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: format!(
+                    "Emplacement SQLite actif '{label}' ('{}') refusé : système de fichiers non local \
+                     ou non qualifié ('{}', montage '{}'){extra}. Déplacez data_root vers un volume local.",
+                    target.display(),
+                    info.filesystem_type,
+                    info.mount_point.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn resolve_existing_canonical_mount_target(path: &Path) -> Result<PathBuf, StoreError> {
+    if path.as_os_str().is_empty() {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: String::from("chemin racine vide interdit"),
+        });
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    for candidate in abs.ancestors() {
+        if fs::symlink_metadata(candidate).is_ok() {
+            return fs::canonicalize(candidate).map_err(|err| StoreError::InvalidArgument {
+                reason: None,
+                message: format!(
+                    "Impossible de résoudre l'ancêtre existant '{}' pour '{}' : {err}",
+                    candidate.display(),
+                    path.display()
+                ),
+            });
+        }
+    }
+    Err(StoreError::InvalidArgument {
+        reason: None,
+        message: format!(
+            "Aucun ancêtre existant trouvé pour qualifier le montage de '{}'",
+            path.display()
+        ),
+    })
+}
+
+fn is_rejected_store_fs_name(raw_name: &str) -> bool {
+    let norm = raw_name.trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "nfs"
+            | "nfs4"
+            | "smbfs"
+            | "cifs"
+            | "smb2"
+            | "smb3"
+            | "afpfs"
+            | "webdav"
+            | "webdavfs"
+            | "davfs2"
+            | "9p"
+            | "v9fs"
+            | "ceph"
+            | "lustre"
+            | "glusterfs"
+            | "sshfs"
+            | "ftpfs"
+            | "afs"
+            | "coda"
+            | "ncpfs"
+            | "gpfs"
+            | "fuse"
+            | "fuseblk"
+            | "fusectl"
+            | "macfuse"
+            | "osxfuse"
+            | "fuse-t"
+            | "autofs"
+            | "virtiofs"
+            | "hgfs"
+            | "vboxsf"
+    ) || norm.starts_with("fuse.")
+        || norm.starts_with("nfs")
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_os_store_mount(canonical_existing: &Path) -> Result<StoreMountInfo, StoreError> {
+    let stat = rustix::fs::statfs(canonical_existing).map_err(|err| {
+        StoreError::StorageUnavailable(format!(
+            "statfs('{}') échoué : {}",
+            canonical_existing.display(),
+            std::io::Error::from_raw_os_error(err.raw_os_error())
+        ))
+    })?;
+    let magic = u64::from_str_radix(&format!("{:x}", stat.f_type), 16).unwrap_or(0);
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .and_then(|content| parse_linux_mountinfo(&content, canonical_existing));
+    let (mount_point, mi_type) = match mountinfo {
+        Some((mp, fs_ty)) => (mp, Some(fs_ty)),
+        None => (PathBuf::from("/"), None),
+    };
+    Ok(classify_linux_store_mount(magic, mi_type, mount_point))
+}
+
+#[cfg(target_os = "linux")]
+fn classify_linux_store_mount(
+    magic: u64,
+    mi_type: Option<String>,
+    mount_point: PathBuf,
+) -> StoreMountInfo {
+    const EXT2_3_4_SUPER_MAGIC: u64 = 0xEF53;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const RAMFS_MAGIC: u64 = 0x8584_58F6;
+    const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
+    const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+    const F2FS_SUPER_MAGIC: u64 = 0xF2F5_2010;
+    const ZFS_SUPER_MAGIC: u64 = 0x2FC1_2FC1;
+    const BCACHEFS_SUPER_MAGIC: u64 = 0xCA45_1A4E;
+    const EROFS_SUPER_MAGIC: u64 = 0xE0F5_E1E2;
+
+    const NFS_SUPER_MAGIC: u64 = 0x6969;
+    const SMB_SUPER_MAGIC: u64 = 0x517B;
+    const CIFS_SUPER_MAGIC: u64 = 0xFF53_4D42;
+    const SMB2_SUPER_MAGIC: u64 = 0xFE53_4D42;
+    const V9FS_MAGIC: u64 = 0x0102_1997;
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+    const FUSE_CTL_MAGIC: u64 = 0x6573_5543;
+    const AFS_SUPER_MAGIC: u64 = 0x5346_414F;
+    const AFS_FS_MAGIC: u64 = 0x6B41_4653;
+    const CEPH_SUPER_MAGIC: u64 = 0x00C3_6400;
+    const LUSTRE_SUPER_MAGIC: u64 = 0x0BD0_0BD0;
+    const CODA_SUPER_MAGIC: u64 = 0x7375_7245;
+    const NCP_SUPER_MAGIC: u64 = 0x564C;
+    const GPFS_SUPER_MAGIC: u64 = 0x4750_4653;
+
+    if let Some(ref fs_ty) = mi_type {
+        let norm = fs_ty.trim().to_ascii_lowercase();
+        if is_rejected_store_fs_name(&norm) {
+            return StoreMountInfo {
+                filesystem_type: norm,
+                mount_point,
+                is_local: false,
+                detail: Some(String::from("montage réseau ou FUSE détecté via mountinfo")),
+            };
+        }
+    }
+    let known = match magic {
+        EXT2_3_4_SUPER_MAGIC => Some(("ext4", true)),
+        TMPFS_MAGIC => Some(("tmpfs", true)),
+        RAMFS_MAGIC => Some(("ramfs", true)),
+        OVERLAYFS_SUPER_MAGIC => Some(("overlay", true)),
+        XFS_SUPER_MAGIC => Some(("xfs", true)),
+        BTRFS_SUPER_MAGIC => Some(("btrfs", true)),
+        F2FS_SUPER_MAGIC => Some(("f2fs", true)),
+        ZFS_SUPER_MAGIC => Some(("zfs", true)),
+        BCACHEFS_SUPER_MAGIC => Some(("bcachefs", true)),
+        EROFS_SUPER_MAGIC => Some(("erofs", true)),
+        NFS_SUPER_MAGIC => Some(("nfs", false)),
+        SMB_SUPER_MAGIC => Some(("smbfs", false)),
+        CIFS_SUPER_MAGIC => Some(("cifs", false)),
+        SMB2_SUPER_MAGIC => Some(("smb2", false)),
+        V9FS_MAGIC => Some(("9p", false)),
+        FUSE_SUPER_MAGIC => Some(("fuse", false)),
+        FUSE_CTL_MAGIC => Some(("fusectl", false)),
+        AFS_SUPER_MAGIC | AFS_FS_MAGIC => Some(("afs", false)),
+        CEPH_SUPER_MAGIC => Some(("ceph", false)),
+        LUSTRE_SUPER_MAGIC => Some(("lustre", false)),
+        CODA_SUPER_MAGIC => Some(("coda", false)),
+        NCP_SUPER_MAGIC => Some(("ncpfs", false)),
+        GPFS_SUPER_MAGIC => Some(("gpfs", false)),
+        _ => None,
+    };
+    match known {
+        Some((label, true)) => StoreMountInfo {
+            filesystem_type: mi_type
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| String::from(label)),
+            mount_point,
+            is_local: true,
+            detail: None,
+        },
+        Some((label, false)) => StoreMountInfo {
+            filesystem_type: String::from(label),
+            mount_point,
+            is_local: false,
+            detail: Some(format!(
+                "système de fichiers réseau ou FUSE '{label}' interdit"
+            )),
+        },
+        None => StoreMountInfo {
+            filesystem_type: mi_type
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("unknown(0x{magic:x})")),
+            mount_point,
+            is_local: false,
+            detail: Some(format!(
+                "type statfs Linux non reconnu (0x{magic:x}) ; refusé par défaut"
+            )),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_mountinfo(content: &str, canonical_path: &Path) -> Option<(PathBuf, String)> {
+    let mut best: Option<(usize, PathBuf, String)> = None;
+    for line in content.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(raw_mp) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        let Some(fs_type) = right.split_whitespace().next() else {
+            continue;
+        };
+        let unescaped = raw_mp
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        let mount_point = PathBuf::from(unescaped);
+        if canonical_path.starts_with(&mount_point) {
+            let len = mount_point.as_os_str().len();
+            if best.as_ref().is_none_or(|(b_len, _, _)| len >= *b_len) {
+                best = Some((len, mount_point, fs_type.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, mp, fs_ty)| (mp, fs_ty))
+}
+
+#[cfg(target_os = "macos")]
+fn store_c_char_slice_to_string(chars: &[std::ffi::c_char]) -> String {
+    let mut bytes = Vec::with_capacity(chars.len());
+    for &ch in chars {
+        let b = u8::from_ne_bytes(ch.to_ne_bytes());
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_os_store_mount(canonical_existing: &Path) -> Result<StoreMountInfo, StoreError> {
+    const MACOS_MNT_LOCAL: u32 = 0x0000_1000;
+    let stat = rustix::fs::statfs(canonical_existing).map_err(|err| {
+        StoreError::StorageUnavailable(format!(
+            "statfs('{}') échoué : {}",
+            canonical_existing.display(),
+            std::io::Error::from_raw_os_error(err.raw_os_error())
+        ))
+    })?;
+    let norm = store_c_char_slice_to_string(&stat.f_fstypename)
+        .trim()
+        .to_ascii_lowercase();
+    let mount_point = PathBuf::from(store_c_char_slice_to_string(&stat.f_mntonname));
+    let mnt_local = (stat.f_flags & MACOS_MNT_LOCAL) != 0;
+    let display_type = if norm.is_empty() {
+        String::from("unknown")
+    } else {
+        norm.clone()
+    };
+    let accepted = mnt_local
+        && !is_rejected_store_fs_name(&norm)
+        && matches!(norm.as_str(), "apfs" | "hfs" | "zfs" | "tmpfs" | "ufs");
+    let detail = (!accepted).then(|| {
+        if !mnt_local {
+            String::from("indicateur MNT_LOCAL absent")
+        } else {
+            String::from("système de fichiers réseau, FUSE ou non qualifié")
+        }
+    });
+    Ok(StoreMountInfo {
+        filesystem_type: display_type,
+        mount_point,
+        is_local: accepted,
+        detail,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn inspect_os_store_mount(_canonical_existing: &Path) -> Result<StoreMountInfo, StoreError> {
+    Ok(StoreMountInfo {
+        filesystem_type: String::from("unsupported-os"),
+        mount_point: PathBuf::from("/"),
+        is_local: false,
+        detail: Some(String::from(
+            "qualification montage non implémentée sur cet OS",
+        )),
+    })
+}
+
+/// Raison typée pour laquelle une sauvegarde planifiée due est différée sans perte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduledBackupDeferralReason {
+    /// Le daemon fonctionne en `read_only_recovery` (diagnostic / attente de restauration).
+    ReadOnlyRecovery,
+    /// Une restauration, un gel global ou une barrière de sauvegarde/suppression est en cours.
+    ActiveRestoreBarrier,
+    /// L'espace disque libre est inférieur au seuil de 5 GiB (`Q-12`).
+    StorageLowSpace {
+        /// Octets libres estimés.
+        available_bytes: u64,
+        /// Seuil minimum exigé (5 GiB).
+        required_bytes: u64,
+    },
+    /// L'exécution d'une sauvegarde due a échoué ; elle reste due pour reprise ultérieure.
+    ExecutionFailed {
+        /// Détail synthétique borné de l'échec.
+        detail: String,
+    },
+}
+
+impl ScheduledBackupDeferralReason {
+    /// Identifiant machine stable du motif de report.
+    #[must_use]
+    pub const fn kind_key(&self) -> &'static str {
+        match self {
+            Self::ReadOnlyRecovery => "read_only_recovery",
+            Self::ActiveRestoreBarrier => "active_restore_barrier",
+            Self::StorageLowSpace { .. } => "storage_low_space",
+            Self::ExecutionFailed { .. } => "execution_failed",
+        }
+    }
+
+    /// Code de raison canonique stocké sur l'alerte durable.
+    #[must_use]
+    pub const fn reason_code_str(&self) -> &'static str {
+        match self {
+            Self::ReadOnlyRecovery => "RECOVERY_IN_PROGRESS",
+            Self::ActiveRestoreBarrier => "RESTORATION_BLOCKED",
+            Self::StorageLowSpace { .. } => "STORAGE_LOW_SPACE",
+            Self::ExecutionFailed { .. } => "STORAGE_UNAVAILABLE",
+        }
+    }
+}
+
+impl std::fmt::Display for ScheduledBackupDeferralReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReadOnlyRecovery => f.write_str("mode read_only_recovery actif"),
+            Self::ActiveRestoreBarrier => {
+                f.write_str("barrière active de restauration, gel ou sauvegarde en cours")
+            }
+            Self::StorageLowSpace {
+                available_bytes,
+                required_bytes,
+            } => write!(
+                f,
+                "espace disque libre insuffisant ({available_bytes} < {required_bytes} octets)"
+            ),
+            Self::ExecutionFailed { detail } => {
+                write!(f, "échec d'exécution de la sauvegarde planifiée : {detail}")
+            }
+        }
+    }
+}
+
+/// Évaluation durable de l'échéance de sauvegarde automatique à l'instant courant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledBackupPlan {
+    /// Mode persisté de `daemon_state`.
+    pub daemon_mode: DaemonMode,
+    /// Instant courant observé via l'horloge du Store.
+    pub now_ms: TimestampMs,
+    /// Palier échu à exécuter (`Weekly` prime à la frontière des 7 jours), ou `None` si non dû.
+    pub due_tier: Option<BackupRetentionTier>,
+    /// Échéance concernée (ms UTC) pour le palier dû, ou prochaine échéance sinon.
+    pub due_at_ms: i64,
+    /// Prochaine échéance quotidienne (ms UTC).
+    pub daily_due_at_ms: i64,
+    /// Prochaine échéance hebdomadaire (ms UTC).
+    pub weekly_due_at_ms: i64,
+    /// Plus proche échéance future (ms UTC).
+    pub next_due_at_ms: i64,
+    /// Motif de report lorsque la sauvegarde est due mais bloquée.
+    pub deferral: Option<ScheduledBackupDeferralReason>,
+}
+
+/// Vue synthétique d'un job enregistré dans `backup_jobs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupJobSummary {
+    /// Identifiant de la sauvegarde.
+    pub backup_id: BackupId,
+    /// État (`preparing`, `copying`, `verifying`, `complete`, `aborted`).
+    pub state: String,
+    /// Palier Q-12 (`daily`, `weekly`, `manual`).
+    pub retention_tier: BackupRetentionTier,
+    /// Chemin de destination enregistré s'il est connu.
+    pub destination_path: Option<PathBuf>,
+    /// Horodatage de création durable.
+    pub created_at_ms: TimestampMs,
+}
 
 fn readonly_open_preflight(config: &StoreConfig) -> Result<SchemaState, StoreError> {
     if config.max_supported_schema_version != CURRENT_SCHEMA_VERSION {
@@ -594,6 +1108,35 @@ impl UnleashStore {
     /// # Errors
     /// Seul `ReadOnlyPreflight` atteste un refus avant toute initialisation FS/connexion RW.
     pub fn open_classified(config: StoreConfig) -> Result<Self, StoreOpenFailure> {
+        Self::open_classified_with_mount_qualifier(config, &OsStoreMountQualifier)
+    }
+
+    /// Ouvre avec qualification de montage injectable avant toute initialisation FS/RW.
+    ///
+    /// # Errors
+    /// Retourne [`StoreOpenFailure`] (`ReadOnlyPreflight` si le volume n'est pas local ou
+    /// si le précontrôle RO échoue).
+    pub fn open_with_mount_qualifier(
+        config: StoreConfig,
+        qualifier: &dyn StoreMountQualifier,
+    ) -> Result<Self, StoreError> {
+        Self::open_classified_with_mount_qualifier(config, qualifier)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Variante classifiée de [`Self::open_with_mount_qualifier`].
+    ///
+    /// # Errors
+    /// Tout refus de montage ou de préflight renvoie `StoreOpenStage::ReadOnlyPreflight` sans créer
+    /// aucun répertoire ni ouvrir de connexion RW.
+    pub fn open_classified_with_mount_qualifier(
+        config: StoreConfig,
+        qualifier: &dyn StoreMountQualifier,
+    ) -> Result<Self, StoreOpenFailure> {
+        qualify_store_mounts(&config, qualifier).map_err(|error| StoreOpenFailure {
+            stage: StoreOpenStage::ReadOnlyPreflight,
+            error,
+        })?;
         let schema_state = readonly_open_preflight(&config).map_err(|error| StoreOpenFailure {
             stage: StoreOpenStage::ReadOnlyPreflight,
             error,
@@ -2094,16 +2637,275 @@ impl UnleashStore {
     ///
     /// # Errors
     /// Retourne une erreur de validation avant toute écriture si la sauvegarde est invalide,
-    /// ou [`StoreError::RestorationBlocked`] si un ancien exécuteur n'est pas neutralisé.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "API publique de bascule offline : consomme RestoreBackupRequest et StoreConfig cible"
-    )]
+    /// si le montage cible n'est pas local, ou [`StoreError::RestorationBlocked`] si un ancien
+    /// exécuteur n'est pas neutralisé.
     pub fn restore_backup(
         req: RestoreBackupRequest,
         target_config: StoreConfig,
     ) -> Result<RestoreActivationResult, StoreError> {
+        Self::restore_backup_with_mount_qualifier(req, target_config, &OsStoreMountQualifier)
+    }
+
+    /// Variante de [`Self::restore_backup`] utilisant un [`StoreMountQualifier`] injectable.
+    ///
+    /// # Errors
+    /// Refuse toute cible dont le système de fichiers n'est pas local avant écriture.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "API publique de bascule offline : consomme RestoreBackupRequest et StoreConfig cible"
+    )]
+    pub fn restore_backup_with_mount_qualifier(
+        req: RestoreBackupRequest,
+        target_config: StoreConfig,
+        qualifier: &dyn StoreMountQualifier,
+    ) -> Result<RestoreActivationResult, StoreError> {
+        qualify_store_mounts(&target_config, qualifier)?;
         execute_restore_backup(&req, &target_config)
+    }
+
+    /// Liste les jobs enregistrés dans `backup_jobs` triés chronologiquement.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] en cas d'erreur de lecture `SQLite`.
+    pub fn list_backup_jobs(&self) -> Result<Vec<BackupJobSummary>, StoreError> {
+        self.read_snapshot(|conn, _ctx| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT backup_id, state, retention_tier, destination_path, created_at_ms
+                     FROM backup_jobs
+                     ORDER BY created_at_ms ASC, rowid ASC",
+                )
+                .map_err(StoreError::from_rusqlite)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(StoreError::from_rusqlite)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id_s, state, tier_s, dest_opt, created_ms) =
+                    row.map_err(StoreError::from_rusqlite)?;
+                let backup_id: BackupId = id_s.parse()?;
+                let retention_tier = match tier_s.as_str() {
+                    "daily" => BackupRetentionTier::Daily,
+                    "weekly" => BackupRetentionTier::Weekly,
+                    "manual" => BackupRetentionTier::Manual,
+                    other => {
+                        return Err(StoreError::InvariantViolation(format!(
+                            "retention_tier backup_jobs inconnu : '{other}'"
+                        )));
+                    }
+                };
+                out.push(BackupJobSummary {
+                    backup_id,
+                    state,
+                    retention_tier,
+                    destination_path: dest_opt.map(PathBuf::from),
+                    created_at_ms: TimestampMs::new(created_ms),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Évalue durablement si une sauvegarde automatique `Daily` ou `Weekly` est due selon
+    /// l'horloge courante et l'historique persisté dans `SQLite`, et détecte d'éventuels motifs
+    /// de report (`ReadOnlyRecovery`, barrière de restauration/sauvegarde, espace libre < 5 GiB).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la lecture `SQLite` échoue.
+    pub fn evaluate_scheduled_backup_plan(&self) -> Result<ScheduledBackupPlan, StoreError> {
+        let now_ms = self.config.clock.now_ms();
+        let mut plan = self.read_snapshot(|conn, _ctx| scheduled_plan_conn(conn, now_ms))?;
+
+        if plan.due_tier.is_some() && plan.deferral.is_none() {
+            let probe_path = if self.config.backups_dir.exists() {
+                self.config.backups_dir.as_path()
+            } else {
+                self.config.data_root.as_path()
+            };
+            if let Some(available_bytes) = self.config.disk_space_probe.available_bytes(probe_path)
+                && available_bytes < SCHEDULED_BACKUP_MIN_FREE_SPACE_BYTES
+            {
+                plan.deferral = Some(ScheduledBackupDeferralReason::StorageLowSpace {
+                    available_bytes,
+                    required_bytes: SCHEDULED_BACKUP_MIN_FREE_SPACE_BYTES,
+                });
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Persiste le report d'une sauvegarde planifiée due via alerte durable (`alerts`) et
+    /// événement dédupliqué (`ScheduledBackupDeferred`), y compris en mode `read_only_recovery`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la persistance `SQLite` échoue.
+    pub fn record_scheduled_backup_deferred(
+        &self,
+        tier: BackupRetentionTier,
+        due_at_ms: i64,
+        reason: &ScheduledBackupDeferralReason,
+    ) -> Result<Option<EventEnvelope>, StoreError> {
+        let reason_owned = reason.clone();
+        let event_id = self.config.id_generator.new_uuid();
+        self.writer.submit_immediate_blocking(
+            WriteCriticality::Critical,
+            false,
+            move |tx, now_ms| {
+                let daemon = read_daemon_state_tx(tx)?;
+                let causation_id = format!(
+                    "scheduled-backup-deferred:{}:{due_at_ms}:{}",
+                    tier.as_str(),
+                    reason_owned.kind_key()
+                );
+                let summary = format!(
+                    "Sauvegarde planifiée ({}) due à {due_at_ms} ms différée : {reason_owned}",
+                    tier.as_str()
+                );
+                record_alert_tx(
+                    tx,
+                    now_ms,
+                    &NewAlertSpec {
+                        alert_id: String::from(SCHEDULED_BACKUP_DEFERRED_ALERT_ID),
+                        kind: String::from("scheduled_backup_deferred"),
+                        severity: AlertSeverity::Warning,
+                        blocking: false,
+                        project_id: None,
+                        subject_kind: String::from("daemon"),
+                        subject_id: daemon.authority_generation.to_string(),
+                        title: String::from("Sauvegarde automatique différée"),
+                        summary: summary.clone(),
+                        reason_code: Some(reason_owned.reason_code_str().to_owned()),
+                        evidence_ref: None,
+                        allowed_operations: vec![
+                            String::from("InspectRecovery"),
+                            String::from("RequestBackup"),
+                        ],
+                    },
+                )?;
+
+                let already_recorded: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM events
+                         WHERE stream_id = ?1
+                           AND event_type = 'ScheduledBackupDeferred'
+                           AND causation_id = ?2
+                         LIMIT 1",
+                        rusqlite::params![daemon.stream_id.to_string(), causation_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(StoreError::from_rusqlite)?;
+                if already_recorded.is_some() {
+                    return Ok(None);
+                }
+
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    String::from("retention_tier"),
+                    serde_json::Value::String(tier.as_str().to_owned()),
+                );
+                payload.insert(
+                    String::from("due_at_ms"),
+                    serde_json::Value::from(due_at_ms),
+                );
+                payload.insert(
+                    String::from("reason"),
+                    serde_json::Value::String(reason_owned.kind_key().to_owned()),
+                );
+                payload.insert(
+                    String::from("reason_code"),
+                    serde_json::Value::String(reason_owned.reason_code_str().to_owned()),
+                );
+                payload.insert(String::from("summary"), serde_json::Value::String(summary));
+
+                let next_rev =
+                    next_backup_event_revision_tx(tx, daemon.authority_generation.as_uuid())?;
+                let ev = insert_scheduled_backup_event_tx(
+                    tx,
+                    &daemon,
+                    event_id,
+                    daemon.authority_generation.as_uuid(),
+                    next_rev,
+                    "ScheduledBackupDeferred",
+                    &causation_id,
+                    payload,
+                    now_ms,
+                )?;
+                Ok(Some(ev))
+            },
+        )
+    }
+
+    /// Résout une éventuelle alerte de report et journalise `ScheduledBackupCompleted` dans `events`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la persistance `SQLite` échoue.
+    pub fn record_scheduled_backup_completed(
+        &self,
+        manifest: &BackupManifest,
+    ) -> Result<EventEnvelope, StoreError> {
+        let manifest_owned = manifest.clone();
+        let event_id = self.config.id_generator.new_uuid();
+        self.writer.submit_immediate_blocking(
+            WriteCriticality::Critical,
+            false,
+            move |tx, now_ms| {
+                let daemon = read_daemon_state_tx(tx)?;
+                tx.execute(
+                    "UPDATE alerts
+                     SET state = 'resolved',
+                         revision = revision + 1,
+                         updated_at_ms = ?1,
+                         resolved_at_ms = ?1
+                     WHERE alert_id = ?2 AND state != 'resolved'",
+                    rusqlite::params![now_ms.as_i64(), SCHEDULED_BACKUP_DEFERRED_ALERT_ID],
+                )
+                .map_err(StoreError::from_rusqlite)?;
+
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    String::from("backup_id"),
+                    serde_json::Value::String(manifest_owned.backup_id.to_string()),
+                );
+                payload.insert(
+                    String::from("retention_tier"),
+                    serde_json::Value::String(manifest_owned.retention_tier.as_str().to_owned()),
+                );
+                payload.insert(
+                    String::from("coverage"),
+                    serde_json::Value::String(manifest_owned.coverage.clone()),
+                );
+                payload.insert(
+                    String::from("created_at_ms"),
+                    serde_json::Value::from(manifest_owned.created_at_ms.as_i64()),
+                );
+                payload.insert(
+                    String::from("snapshot_sequence"),
+                    serde_json::Value::from(manifest_owned.snapshot_sequence.as_u64()),
+                );
+
+                let causation_id = format!("scheduled-backup:{}", manifest_owned.backup_id);
+                insert_scheduled_backup_event_tx(
+                    tx,
+                    &daemon,
+                    event_id,
+                    manifest_owned.backup_id.as_uuid(),
+                    Revision::new(1),
+                    "ScheduledBackupCompleted",
+                    &causation_id,
+                    payload,
+                    now_ms,
+                )
+            },
+        )
     }
 
     /// Lit le manifeste privé de maintenance `0600` (`InspectRecovery` lorsque source corrompue).
@@ -2925,4 +3727,243 @@ fn finish_receipt_retention_purges(
         finish_retention_purge(config, writer, &id)?;
     }
     Ok(())
+}
+
+fn next_backup_event_revision_tx(
+    tx: &Transaction<'_>,
+    aggregate_id: Uuid,
+) -> Result<Revision, StoreError> {
+    let cur_max: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(aggregate_revision), 0)
+             FROM events
+             WHERE aggregate_type = 'backup_job' AND aggregate_id = ?1",
+            [aggregate_id.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let next = u64::try_from(cur_max).unwrap_or(0).saturating_add(1);
+    Ok(Revision::new(next))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Insertion atomique d'un événement planifié backup_job respectant les contraintes STRICT"
+)]
+fn insert_scheduled_backup_event_tx(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    event_id: Uuid,
+    aggregate_id: Uuid,
+    aggregate_revision: Revision,
+    event_type: &str,
+    causation_id: &str,
+    payload: serde_json::Map<String, serde_json::Value>,
+    now_ms: TimestampMs,
+) -> Result<EventEnvelope, StoreError> {
+    let actor_ref = format!("uid:{}", daemon.owner_uid);
+    let payload_json = serde_json::to_string(&payload)?;
+    let payload_hash = canonical_sha256(&payload)?;
+    tx.execute(
+        "INSERT INTO events
+         (event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
+          event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms, recorded_at_ms,
+          payload_json, payload_state, payload_hash, sensitivity, command_actor_id, command_id,
+          causation_kind, causation_id, causation_receipt_id, correlation_id)
+         VALUES (?1, ?2, 'backup_job', ?3, ?4, 0, ?5, 1, NULL, ?6, ?6, ?7, ?7,
+                 ?8, 'full', ?9, 'public', NULL, NULL, 'timer', ?10, NULL, ?11)",
+        rusqlite::params![
+            event_id.to_string(),
+            daemon.stream_id.to_string(),
+            aggregate_id.to_string(),
+            i64::try_from(aggregate_revision.as_u64()).unwrap_or(1),
+            event_type,
+            actor_ref,
+            now_ms.as_i64(),
+            payload_json,
+            payload_hash.as_prefixed_str(),
+            causation_id,
+            event_id.to_string(),
+        ],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+    let sequence = Sequence::new(u64::try_from(tx.last_insert_rowid()).unwrap_or(1));
+    let timestamp = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms.as_i64())
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    Ok(EventEnvelope {
+        event_id,
+        stream_id: daemon.stream_id,
+        sequence,
+        event_type: event_type.to_owned(),
+        schema_version: 1,
+        occurred_at: timestamp,
+        recorded_at: timestamp,
+        project_id: None,
+        aggregate_id,
+        aggregate_revision,
+        actor_ref,
+        correlation_id: event_id,
+        causation: EventCausation {
+            kind: EventCausationKind::Timer,
+            id: causation_id.to_owned(),
+        },
+        command_id: None,
+        payload_hash,
+        payload,
+        sensitivity: Sensitivity::Public,
+    })
+}
+
+fn scheduled_plan_conn(
+    conn: &Connection,
+    now_ms: TimestampMs,
+) -> Result<ScheduledBackupPlan, StoreError> {
+    let daemon = read_daemon_state_conn(conn)?;
+    let genesis_ms: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MIN(qualified_at_ms), ?1) FROM store_runtime_manifests",
+            [daemon.started_at_ms.as_i64()],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let last_scheduled_opt: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(created_at_ms)
+             FROM backup_jobs
+             WHERE retention_tier IN ('daily', 'weekly') AND state = 'complete'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let last_weekly_opt: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(created_at_ms)
+             FROM backup_jobs
+             WHERE retention_tier = 'weekly' AND state = 'complete'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+
+    let daily_anchor = last_scheduled_opt.unwrap_or(genesis_ms);
+    let weekly_anchor = last_weekly_opt.unwrap_or(genesis_ms);
+    let daily_due_at_ms = daily_anchor.saturating_add(DAILY_BACKUP_INTERVAL_MS);
+    let weekly_due_at_ms = weekly_anchor.saturating_add(WEEKLY_BACKUP_INTERVAL_MS);
+    let next_due_at_ms = daily_due_at_ms.min(weekly_due_at_ms);
+
+    let (due_tier, due_at_ms) = if now_ms.as_i64() >= weekly_due_at_ms {
+        (Some(BackupRetentionTier::Weekly), weekly_due_at_ms)
+    } else if now_ms.as_i64() >= daily_due_at_ms {
+        (Some(BackupRetentionTier::Daily), daily_due_at_ms)
+    } else {
+        (None, next_due_at_ms)
+    };
+
+    let deferral = if due_tier.is_some() {
+        detect_scheduled_backup_deferral_conn(conn, daemon.mode)?
+    } else {
+        None
+    };
+
+    Ok(ScheduledBackupPlan {
+        daemon_mode: daemon.mode,
+        now_ms,
+        due_tier,
+        due_at_ms,
+        daily_due_at_ms,
+        weekly_due_at_ms,
+        next_due_at_ms,
+        deferral,
+    })
+}
+
+fn detect_scheduled_backup_deferral_conn(
+    conn: &Connection,
+    daemon_mode: DaemonMode,
+) -> Result<Option<ScheduledBackupDeferralReason>, StoreError> {
+    let active_restore: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM restore_requests
+             WHERE state IN ('requested', 'neutralizing', 'capsule_ready')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let frozen_global: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM recovery_scope_freezes
+             WHERE state = 'frozen' AND global_freeze = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let active_pins: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM object_pins
+             WHERE pin_kind = 'backup_barrier' AND state IN ('held', 'reconciling')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let active_jobs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM backup_jobs
+             WHERE state IN ('preparing', 'copying', 'verifying')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let deleting_objs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM object_records WHERE state = 'deleting'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+
+    if active_restore > 0
+        || frozen_global > 0
+        || active_pins > 0
+        || active_jobs > 0
+        || deleting_objs > 0
+    {
+        Ok(Some(ScheduledBackupDeferralReason::ActiveRestoreBarrier))
+    } else if daemon_mode == DaemonMode::ReadOnlyRecovery {
+        Ok(Some(ScheduledBackupDeferralReason::ReadOnlyRecovery))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod w1d_store_tests {
+    use super::*;
+    use unleash_testkit::local_test_dir;
+
+    #[test]
+    fn open_refuses_simulated_network_mount_before_creating_dirs_or_db() {
+        let holder = local_test_dir("store-net-mount").unwrap();
+        let target_root = holder.path().join("network-data-root");
+        let cfg = StoreConfig::new(&target_root);
+        let net = SimulatedStoreMountQualifier::network("nfs4", "/mnt/nfs");
+
+        let failure = UnleashStore::open_classified_with_mount_qualifier(cfg, &net).unwrap_err();
+        assert_eq!(failure.stage, StoreOpenStage::ReadOnlyPreflight);
+        assert!(matches!(failure.error, StoreError::InvalidArgument { .. }));
+        assert!(
+            !target_root.exists(),
+            "Aucun répertoire ou DB ne doit être créé sur montage réseau refusé"
+        );
+
+        let local = SimulatedStoreMountQualifier::local("ext4", holder.path());
+        let store = UnleashStore::open_with_mount_qualifier(StoreConfig::new(&target_root), &local)
+            .unwrap();
+        assert!(target_root.join("unleash-authority.db").exists());
+        store.shutdown().unwrap();
+
+        let reopened =
+            UnleashStore::open_with_mount_qualifier(StoreConfig::new(&target_root), &local)
+                .unwrap();
+        reopened.shutdown().unwrap();
+    }
 }

@@ -1,8 +1,13 @@
 //! Internal `RequestBackup` producer; no client supplies an action or destination.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use unleash_action_broker::{
     ActionBroker, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent,
     ActionProvenance, ActionSubject, AuthorityLayer, AuthorizationDecision, AuthorizationOutcome,
@@ -12,18 +17,277 @@ use unleash_action_broker::{
     SystemClockAndTimer, compute_effective_authority,
 };
 use unleash_domain::{
-    BackupId, DataLocality, DispatchId, ModelPolicy, ReconcileStrategy, TimestampMs,
+    BackupId, DaemonMode, DataLocality, DispatchId, ModelPolicy, ReconcileStrategy, TimestampMs,
 };
 use unleash_platform::UnavailableOsKeyring;
-use unleash_protocol::canonical_sha256;
+use unleash_protocol::{EventEnvelope, canonical_sha256};
+use unleash_store::store::ScheduledBackupDeferralReason;
 use unleash_store::{
-    BackupBlockReason, BackupRequestRecord, ExecuteReservedBackupRequest, GuardPolicyMode,
-    PolicyIsolationMode, REQUEST_BACKUP_VERB, policies_secrets::engaged_policy_digest,
+    BackupBlockReason, BackupRequestRecord, BackupRetentionTier, ExecuteReservedBackupRequest,
+    GuardPolicyMode, PolicyIsolationMode, PrepareBackupRequest, REQUEST_BACKUP_VERB, StoreError,
+    policies_secrets::engaged_policy_digest,
 };
 
 use crate::broker_activity::BrokerActivityGuard;
 use crate::broker_journal::SqliteBrokerJournal;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
+
+const MAX_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const MIN_SCHEDULER_SLEEP: Duration = Duration::from_millis(50);
+const DEFERRED_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const RECOVERING_WAIT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Issue d'une évaluation de sauvegarde automatique périodique (`Q-12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduledBackupTickOutcome {
+    /// Le daemon est encore en reprise ou en arrêt ; évaluation ignorée sans écriture.
+    SkippedMode(DaemonMode),
+    /// Aucune échéance quotidienne ou hebdomadaire n'est encore atteinte.
+    NotDue {
+        /// Prochaine échéance planifiée en millisecondes UTC.
+        next_due_at_ms: i64,
+    },
+    /// Sauvegarde automatique produite, vérifiée et soumise à rotation Q-12.
+    Executed {
+        /// Identifiant de la sauvegarde complétée.
+        backup_id: BackupId,
+        /// Palier retenu (`Daily` ou `Weekly`).
+        tier: BackupRetentionTier,
+        /// Horodatage de création durable.
+        created_at_ms: TimestampMs,
+        /// Répertoire publié contenant `db.sqlite` et `manifest.json`.
+        destination_dir: PathBuf,
+    },
+    /// Sauvegarde due différée avec raison durable enregistrée (alerte + événement).
+    Deferred {
+        /// Palier dû différé.
+        tier: BackupRetentionTier,
+        /// Horodatage d'échéance.
+        due_at_ms: i64,
+        /// Motif durable de report.
+        reason: ScheduledBackupDeferralReason,
+    },
+}
+
+pub(crate) fn spawn_periodic_scheduler(
+    weak_state: Weak<DaemonRuntimeState>,
+    wake: Arc<Notify>,
+    eval_lock: Arc<AsyncMutex<()>>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            let Some(state) = weak_state.upgrade() else {
+                break;
+            };
+            let outcome = evaluate_scheduled_backup_tick(&state, &eval_lock).await;
+            let sleep_dur = match outcome {
+                Ok(ScheduledBackupTickOutcome::NotDue { next_due_at_ms }) => {
+                    let now_ms = state.store.config().clock.now_ms().as_i64();
+                    let rem_ms = next_due_at_ms.saturating_sub(now_ms);
+                    if rem_ms <= 0 {
+                        MIN_SCHEDULER_SLEEP
+                    } else {
+                        let clamped = u64::try_from(rem_ms).unwrap_or(u64::MAX);
+                        Duration::from_millis(clamped)
+                            .clamp(MIN_SCHEDULER_SLEEP, MAX_IDLE_POLL_INTERVAL)
+                    }
+                }
+                Ok(ScheduledBackupTickOutcome::Executed { .. }) => MIN_SCHEDULER_SLEEP,
+                Ok(ScheduledBackupTickOutcome::Deferred { .. }) => DEFERRED_RETRY_INTERVAL,
+                Ok(ScheduledBackupTickOutcome::SkippedMode(DaemonMode::Recovering)) => {
+                    RECOVERING_WAIT_INTERVAL
+                }
+                Ok(ScheduledBackupTickOutcome::SkippedMode(_)) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "Évaluation sauvegarde automatique périodique en échec");
+                    DEFERRED_RETRY_INTERVAL
+                }
+            };
+            drop(state);
+
+            tokio::select! {
+                biased;
+                res = stop_rx.wait_for(|&stopped| stopped) => {
+                    let _ = res;
+                    break;
+                }
+                () = wake.notified() => {}
+                () = tokio::time::sleep(sleep_dur) => {}
+            }
+        }
+    })
+}
+
+pub(crate) async fn evaluate_scheduled_backup_tick(
+    state: &Arc<DaemonRuntimeState>,
+    eval_lock: &AsyncMutex<()>,
+) -> Result<ScheduledBackupTickOutcome, StoreError> {
+    let _guard = eval_lock.lock().await;
+    let mem_mode = state.current_mode();
+    if matches!(
+        mem_mode,
+        DaemonMode::Recovering | DaemonMode::Draining | DaemonMode::Stopped
+    ) {
+        return Ok(ScheduledBackupTickOutcome::SkippedMode(mem_mode));
+    }
+    let Some(activity) = state.broker_activity.admit() else {
+        return Ok(ScheduledBackupTickOutcome::SkippedMode(
+            DaemonMode::Draining,
+        ));
+    };
+
+    let store = Arc::clone(&state.store);
+    let result: Result<(ScheduledBackupTickOutcome, Option<EventEnvelope>), StoreError> =
+        tokio::task::spawn_blocking(move || run_scheduled_backup_blocking(&store))
+            .await
+            .map_err(|err| {
+                StoreError::StorageUnavailable(format!(
+                    "Tâche sauvegarde planifiée interrompue : {err}"
+                ))
+            })?;
+
+    match result {
+        Ok((outcome, maybe_event)) => {
+            if let Some(ev) = maybe_event {
+                let seq = ev.sequence.as_u64();
+                let sid = ev.stream_id;
+                publish_committed_events_ordered(state, sid, seq, 1, &[ev]).await;
+            }
+            drop(activity);
+            Ok(outcome)
+        }
+        Err(err) => {
+            drop(activity);
+            Err(err)
+        }
+    }
+}
+
+fn ensure_scheduled_backups_dir(backups_dir: &std::path::Path) -> Result<(), StoreError> {
+    match fs::symlink_metadata(backups_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(StoreError::InvalidArgument {
+                    reason: None,
+                    message: String::from("répertoire backups_dir non réel ou lien symbolique"),
+                });
+            }
+            #[cfg(unix)]
+            if meta.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(backups_dir, PermissionsExt::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(backups_dir)?;
+            #[cfg(unix)]
+            fs::set_permissions(backups_dir, PermissionsExt::from_mode(0o700))?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn classify_prepare_backup_error(err: StoreError) -> ScheduledBackupDeferralReason {
+    match err {
+        StoreError::StorageLowSpace {
+            available_bytes,
+            required_bytes,
+        } => ScheduledBackupDeferralReason::StorageLowSpace {
+            available_bytes,
+            required_bytes,
+        },
+        StoreError::RestorationBlocked(_)
+        | StoreError::RestoreIncomplete(_)
+        | StoreError::BackupBarrierActive
+        | StoreError::RecoveryInProgress(_) => ScheduledBackupDeferralReason::ActiveRestoreBarrier,
+        other => ScheduledBackupDeferralReason::ExecutionFailed {
+            detail: other.to_string(),
+        },
+    }
+}
+
+fn run_scheduled_backup_blocking(
+    store: &unleash_store::UnleashStore,
+) -> Result<(ScheduledBackupTickOutcome, Option<EventEnvelope>), StoreError> {
+    let plan = store.evaluate_scheduled_backup_plan()?;
+    if matches!(
+        plan.daemon_mode,
+        DaemonMode::Recovering | DaemonMode::Draining | DaemonMode::Stopped
+    ) {
+        return Ok((
+            ScheduledBackupTickOutcome::SkippedMode(plan.daemon_mode),
+            None,
+        ));
+    }
+    let Some(tier) = plan.due_tier else {
+        return Ok((
+            ScheduledBackupTickOutcome::NotDue {
+                next_due_at_ms: plan.next_due_at_ms,
+            },
+            None,
+        ));
+    };
+
+    if let Some(reason) = plan.deferral {
+        let ev = store.record_scheduled_backup_deferred(tier, plan.due_at_ms, &reason)?;
+        return Ok((
+            ScheduledBackupTickOutcome::Deferred {
+                tier,
+                due_at_ms: plan.due_at_ms,
+                reason,
+            },
+            ev,
+        ));
+    }
+
+    ensure_scheduled_backups_dir(&store.config().backups_dir)?;
+    let backup_uid = store.config().id_generator.new_uuid();
+    let destination_dir = store
+        .config()
+        .backups_dir
+        .join(format!("scheduled-{}-{backup_uid}", tier.as_str()));
+    let dest_for_outcome = destination_dir.clone();
+
+    match store.prepare_backup(PrepareBackupRequest {
+        destination_dir,
+        retention_tier: tier,
+        coverage: String::from("db_and_objects"),
+    }) {
+        Ok(manifest) => {
+            let ev = store.record_scheduled_backup_completed(&manifest)?;
+            Ok((
+                ScheduledBackupTickOutcome::Executed {
+                    backup_id: manifest.backup_id,
+                    tier: manifest.retention_tier,
+                    created_at_ms: manifest.created_at_ms,
+                    destination_dir: dest_for_outcome,
+                },
+                Some(ev),
+            ))
+        }
+        Err(err) => {
+            let reason = classify_prepare_backup_error(err);
+            let ev = store.record_scheduled_backup_deferred(tier, plan.due_at_ms, &reason)?;
+            Ok((
+                ScheduledBackupTickOutcome::Deferred {
+                    tier,
+                    due_at_ms: plan.due_at_ms,
+                    reason,
+                },
+                ev,
+            ))
+        }
+    }
+}
 
 async fn block_before_dispatch(
     state: &Arc<DaemonRuntimeState>,
