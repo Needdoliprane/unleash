@@ -2234,15 +2234,17 @@ fn assert_oidc_validation_and_client_profile() -> Result<(), Box<dyn std::error:
     assert_client_profile_fallback()?;
 
     let rng = SystemRandom::new();
-    let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "ed keygen failed")?;
-    let ed_kp = Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()).map_err(|_| "ed parse failed")?;
-    let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+    let eddsa_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "ed keygen failed")?;
+    let eddsa_key =
+        Ed25519KeyPair::from_pkcs8(eddsa_pkcs8.as_ref()).map_err(|_| "ed parse failed")?;
+    let p256_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
         .map_err(|_| "ec keygen failed")?;
-    let ec_kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref(), &rng)
-        .map_err(|_| "ec parse failed")?;
-    let ec_pub = ec_kp.public_key().as_ref();
-    let ec_x = ec_pub.get(1..33).ok_or("bad ec x")?;
-    let ec_y = ec_pub.get(33..65).ok_or("bad ec y")?;
+    let p256_key =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, p256_pkcs8.as_ref(), &rng)
+            .map_err(|_| "ec parse failed")?;
+    let p256_pub = p256_key.public_key().as_ref();
+    let coord_x = p256_pub.get(1..33).ok_or("bad ec x")?;
+    let coord_y = p256_pub.get(33..65).ok_or("bad ec y")?;
 
     let jwks_json = serde_json::to_string(&json!({
         "keys": [
@@ -2256,26 +2258,26 @@ fn assert_oidc_validation_and_client_profile() -> Result<(), Box<dyn std::error:
                 "kty": "OKP",
                 "crv": "Ed25519",
                 "kid": "k-ed",
-                "x": URL_SAFE_NO_PAD.encode(ed_kp.public_key().as_ref())
+                "x": URL_SAFE_NO_PAD.encode(eddsa_key.public_key().as_ref())
             },
             {
                 "kty": "EC",
                 "crv": "P-256",
                 "kid": "k-ec",
-                "x": URL_SAFE_NO_PAD.encode(ec_x),
-                "y": URL_SAFE_NO_PAD.encode(ec_y)
+                "x": URL_SAFE_NO_PAD.encode(coord_x),
+                "y": URL_SAFE_NO_PAD.encode(coord_y)
             }
         ]
     }))?;
     let jwks = OidcJwkSet::from_jwks_json(&jwks_json)?;
     let direct_jwks = OidcJwkSet::from_keys(vec![OidcPublicKey::Ed25519 {
         kid: "k-ed".to_owned(),
-        x: ed_kp.public_key().as_ref().to_vec(),
+        x: eddsa_key.public_key().as_ref().to_vec(),
     }]);
 
     let now_ms = TimestampMs::new(1_760_000_000_000);
     let google_jwt = sign_jwt_ed25519(
-        &ed_kp,
+        &eddsa_key,
         "k-ed",
         &json!({
             "iss": "https://accounts.google.com",
@@ -2297,7 +2299,7 @@ fn assert_oidc_validation_and_client_profile() -> Result<(), Box<dyn std::error:
     assert_eq!(g_id.subject, "google-user-42");
 
     let ms_jwt = sign_jwt_es256(
-        &ec_kp,
+        &p256_key,
         &rng,
         "k-ec",
         &json!({
@@ -2326,7 +2328,7 @@ fn assert_oidc_validation_and_client_profile() -> Result<(), Box<dyn std::error:
         Err(ConnectorError::AccountIdentityMismatch { .. })
     ));
 
-    assert_negative_oidc_tokens(&ed_kp, &jwks, &g_cfg, now_ms)
+    assert_negative_oidc_tokens(&eddsa_key, &jwks, &g_cfg, now_ms)
 }
 
 fn assert_negative_oidc_tokens(
