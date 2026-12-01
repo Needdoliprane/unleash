@@ -4,18 +4,19 @@ use std::{net::SocketAddr, sync::atomic::Ordering};
 
 use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize};
-use unleash_domain::{DispatchId, Sha256Digest, TimestampMs};
+use unleash_domain::{DataLocality, DispatchId, Sha256Digest, TimestampMs};
 use unleash_protocol::{
     CommandEnvelope, ProviderDialectKind, ProviderServerManagement, canonical_sha256,
 };
 use uuid::Uuid;
 
 use super::{
-    FIELD, OBSERVER, OWNER, Observation, PREFIX, PlacementDisposition, PlacementMethod,
-    ServerInstance, read_bound_record, read_daemon_state_conn, unavailable, verify_live_generation,
+    FIELD, ManagedObservation, OBSERVER, OWNER, Observation, PREFIX, PlacementDisposition,
+    PlacementHeader, PlacementMethod, ServerInstance, read_bound_record, read_daemon_state_conn,
+    unavailable, verify_live_generation,
 };
 use crate::{
-    AttestedProviderServiceLaunch, CallerAuthority, ConfiguredProviderProfile,
+    AttestedProviderServiceLaunch, CallerAuthority, ConfiguredProviderProfile, DaemonStateRow,
     PreparedProviderProbe, ProviderServiceProcessIdentity, StoreError, UnleashStore,
     WriteCriticality,
     provider_probe_generation::{publish_candidate, retire_candidates},
@@ -64,19 +65,62 @@ fn verify_profile_binding(
     Ok(())
 }
 
-pub(super) fn verify_launch_binding(
+/// Vérifie un placement managé : profil local géré par Unleash, destination de boucle
+/// littérale et processus observé dans le boot du daemon.
+pub(super) fn verify(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    probe: &PreparedProviderProbe,
+    profile: &ConfiguredProviderProfile,
+    fact: &ManagedObservation,
+) -> Result<Option<AttestedProviderServiceLaunch>, StoreError> {
+    let context = &probe.context;
+    let payload = &profile.configuration.payload;
+    let destination = payload
+        .endpoint_destination()
+        .map_err(|_| unavailable("destination de génération invalide"))?;
+    // Une sonde `approved_remote` accepte aussi le placement local, le plus strict.
+    if fact.method != PlacementMethod::ManagedProcessNoEgress
+        || payload.server_management() != ProviderServerManagement::UnleashManaged
+        || payload.locality() != DataLocality::LocalOnly
+        || !matches!(
+            context.preparation.locality,
+            DataLocality::LocalOnly | DataLocality::ApprovedRemote
+        )
+        || !destination.is_loopback_literal()
+        || fact.server.boot_identity != daemon.boot_identity
+        || fact.server.process_id == 0
+        || fact.server.process_start_identity.is_empty()
+        || fact.server.process_start_identity.len() > 256
+        || fact
+            .server
+            .process_start_identity
+            .chars()
+            .any(char::is_control)
+    {
+        return Err(unavailable(
+            "placement natif de génération divergent ou expiré",
+        ));
+    }
+    fact.managed_launch
+        .as_ref()
+        .map(|binding| verify_launch_binding(tx, probe, profile, fact, binding))
+        .transpose()
+}
+
+fn verify_launch_binding(
     tx: &Transaction<'_>,
     probe: &PreparedProviderProbe,
     profile: &ConfiguredProviderProfile,
-    fact: &Observation,
+    fact: &ManagedObservation,
     binding: &LaunchBinding,
 ) -> Result<AttestedProviderServiceLaunch, StoreError> {
     let launch = read_attested_launch(tx, binding.dispatch_id)?;
     verify_profile_binding(&launch, probe, profile)?;
     let expected = &launch.attestation.child;
     if launch.attestation_digest != binding.attestation_digest
-        || launch.recorded_at > fact.observed_at_ms
-        || launch.context.endpoint != fact.destination
+        || launch.recorded_at > fact.header.observed_at_ms
+        || launch.context.endpoint != fact.header.destination
         || launch.context.plan.executable_digest != fact.server.build_digest
         || launch.attestation.confinement_digest != fact.server.confinement_digest
         || expected.pid != fact.server.process_id
@@ -226,16 +270,20 @@ impl UnleashStore {
             if valid_until_ms <= now {
                 return Err(unavailable("managed placement expired"));
             }
-            Ok(Observation {
-                schema_version: 1,
+            Ok(Observation::Managed(ManagedObservation {
                 method: PlacementMethod::ManagedProcessNoEgress,
-                probe_id: context.probe_id,
-                action_id: context.action_id,
-                context_digest: record.context_digest,
-                request_manifest_hash: canonical_sha256(&record.request_manifest()?)?,
-                profile_configuration_digest: resolved.profile.configuration_digest,
-                model_id: context.preparation.resolved_model_id.clone(),
-                destination: launch.context.endpoint,
+                header: PlacementHeader {
+                    schema_version: 1,
+                    probe_id: context.probe_id,
+                    action_id: context.action_id,
+                    context_digest: record.context_digest,
+                    request_manifest_hash: canonical_sha256(&record.request_manifest()?)?,
+                    profile_configuration_digest: resolved.profile.configuration_digest,
+                    model_id: context.preparation.resolved_model_id.clone(),
+                    destination: launch.context.endpoint,
+                    observed_at_ms: listener.observed_at,
+                    valid_until_ms,
+                },
                 server: ServerInstance {
                     boot_identity: listener.child.boot_identity,
                     process_id: listener.child.pid,
@@ -247,9 +295,7 @@ impl UnleashStore {
                     dispatch_id: listener.dispatch_id,
                     attestation_digest: launch.attestation_digest,
                 }),
-                observed_at_ms: listener.observed_at,
-                valid_until_ms,
-            })
+            }))
         })?;
         let owner = self.config().id_generator.new_uuid().to_string();
         let candidate =

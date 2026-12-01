@@ -192,7 +192,8 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) invocation_workers: crate::managed_workers::ManagedWorkers,
     pub(crate) provider_service_hosts:
         crate::provider_service_evaluation::ManagedProviderServiceHosts,
-    pub(crate) native_scheduler_wake: Option<Arc<Notify>>,
+    /// Validation TLS et coffre des secrets des sondes de génération distantes.
+    pub(crate) provider_transport: crate::provider_probe_generation_service::RemoteProbeEnvironment,
     pub(crate) store: Arc<UnleashStore>,
     pub(crate) worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories,
     pub(crate) authority_generation: AuthorityGeneration,
@@ -204,7 +205,7 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) access: SocketAccess,
     pub(crate) post_commit_hook: Option<Arc<dyn PostCommitHook>>,
     pub(crate) subscriptions: Arc<SubscriptionHub>,
-    pub(crate) last_published_seq: AsyncMutex<Option<(StreamId, u64)>>,
+    pub(crate) last_published_seq: Arc<AsyncMutex<Option<(StreamId, u64)>>>,
     pub(crate) subscriber_write_timeout: Duration,
     pub(crate) in_flight_mutations: Arc<Semaphore>,
     pub(crate) drain_started_tx: watch::Sender<bool>,
@@ -216,9 +217,18 @@ impl DaemonRuntimeState {
         *self.mode.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Applique un mode observé en mémoire.
+    ///
+    /// Le passage en `ready` clôt la reprise : il réveille le tour automatique,
+    /// qui reprend la file en attente sans nouvelle commande (`REQ-AGENT-005`).
     pub(crate) fn set_mode(&self, next: DaemonMode) {
         let mut guard = self.mode.write().unwrap_or_else(PoisonError::into_inner);
+        let previous = *guard;
         *guard = next;
+        drop(guard);
+        if previous != DaemonMode::Ready && next == DaemonMode::Ready {
+            self.wake_scheduler();
+        }
     }
 
     pub(crate) fn mark_draining(&self) {
@@ -229,12 +239,6 @@ impl DaemonRuntimeState {
 
     pub(crate) fn subscribe_drain_started(&self) -> watch::Receiver<bool> {
         self.drain_started_tx.subscribe()
-    }
-
-    pub(crate) fn wake_native_scheduler(&self) {
-        if let Some(wake) = &self.native_scheduler_wake {
-            wake.notify_one();
-        }
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
@@ -1907,6 +1911,31 @@ async fn handle_command_frame(
         CommitOutcome::IdempotentReplay(r) => (r, false),
     };
 
+    // A replay can renew an expired or interrupted observation of the same queued invocation.
+    // The observation is registered before publication: the scheduler turn woken by
+    // `InvocationQueued` then leaves this invocation to its own observer.
+    let observes_assignment =
+        cmd.command_type == "AssignTask" && receipt.state == ReceiptState::Accepted;
+    let permit = Arc::new(in_flight_permit);
+    let mut background_reply_permit = None;
+    if observes_assignment {
+        background_reply_permit = Some(Arc::clone(&permit));
+        let invocation = receipt
+            .result_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("invocation:"))
+            .and_then(|id| id.parse().ok());
+        if invocation.is_none() {
+            tracing::warn!(
+                command_id = %receipt.command_id,
+                "Référence d'invocation absente du reçu d'affectation"
+            );
+        }
+        if let Some(invocation) = invocation {
+            state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit));
+        }
+    }
+
     if newly_committed || is_provider_profile_command(&cmd) {
         publish_committed_events_for_command(state, &receipt, num_events).await;
     }
@@ -1915,35 +1944,11 @@ async fn handle_command_frame(
     let starts_generation = cmd.command_type == "TestProviderProfile"
         && cmd.payload.get("phase").and_then(Value::as_str) == Some("generation_probe")
         && receipt.state == ReceiptState::Accepted;
-    // A replay can renew an expired or interrupted observation of the same queued invocation.
-    let observes_assignment =
-        cmd.command_type == "AssignTask" && receipt.state == ReceiptState::Accepted;
-    let _background_reply_permit = if starts_generation || observes_assignment {
-        let permit = Arc::new(in_flight_permit);
-        if starts_generation {
-            crate::provider_probe_generation_service::start(
-                state,
-                session,
-                &cmd,
-                Arc::clone(&permit),
-            );
-        } else if let Some(invocation) = receipt
-            .result_ref
-            .as_deref()
-            .and_then(|reference| reference.strip_prefix("invocation:"))
-            .and_then(|id| id.parse().ok())
-        {
-            drop(state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit)));
-        } else {
-            tracing::warn!(
-                command_id = %receipt.command_id,
-                "Référence d'invocation absente du reçu d'affectation"
-            );
-        }
-        Some(permit)
-    } else {
-        None
-    };
+    if starts_generation {
+        crate::provider_probe_generation_service::start(state, session, &cmd, Arc::clone(&permit));
+        background_reply_permit = Some(Arc::clone(&permit));
+    }
+    let _background_reply_permit = background_reply_permit;
 
     if cmd.command_type == "RequestBackup" {
         crate::backup_service::start(state, unleash_domain::BackupId::from_uuid(cmd.aggregate_id));
@@ -3733,6 +3738,9 @@ fn is_contiguous_direct_batch(
 
 /// Publie les événements engagés jusqu'à `target_end_seq` dans l'ordre strict de `sequence`
 /// afin qu'aucun commit concurrent ne soit perdu par avance prématurée de curseur.
+///
+/// Une publication est un fait durable nouveau pour l'ordonnanceur : elle réveille son
+/// tour automatique, qui relit l'état sans tenir le réveil pour une autorisation.
 pub(crate) async fn publish_committed_events_ordered(
     state: &DaemonRuntimeState,
     stream_id: StreamId,
@@ -3740,7 +3748,29 @@ pub(crate) async fn publish_committed_events_ordered(
     num_events_hint: usize,
     direct_fallback: &[EventEnvelope],
 ) {
-    let mut guard = state.last_published_seq.lock().await;
+    publish_committed_events_ordered_with(
+        &state.store,
+        &state.subscriptions,
+        &state.last_published_seq,
+        stream_id,
+        target_end_seq,
+        num_events_hint,
+        direct_fallback,
+    )
+    .await;
+    state.wake_scheduler();
+}
+
+pub(crate) async fn publish_committed_events_ordered_with(
+    store: &Arc<UnleashStore>,
+    subscriptions: &Arc<SubscriptionHub>,
+    last_published_seq: &AsyncMutex<Option<(StreamId, u64)>>,
+    stream_id: StreamId,
+    target_end_seq: u64,
+    num_events_hint: usize,
+    direct_fallback: &[EventEnvelope],
+) {
+    let mut guard = last_published_seq.lock().await;
     let prev_opt = match *guard {
         Some((sid, s)) if sid == stream_id => Some(s),
         _ => None,
@@ -3753,7 +3783,7 @@ pub(crate) async fn publish_committed_events_ordered(
         let max_seq = direct_fallback
             .last()
             .map_or(target_end_seq, |ev| ev.sequence.as_u64());
-        state.subscriptions.publish_events(direct_fallback);
+        subscriptions.publish_events(direct_fallback);
         *guard = Some((stream_id, max_seq));
         return;
     }
@@ -3761,7 +3791,7 @@ pub(crate) async fn publish_committed_events_ordered(
     let after_seq = prev_opt.unwrap_or_else(|| {
         target_end_seq.saturating_sub(u64::try_from(num_events_hint.max(1)).unwrap_or(1))
     });
-    let store = Arc::clone(&state.store);
+    let store = Arc::clone(store);
     let read_res =
         tokio::task::spawn_blocking(move || -> Result<Option<Vec<EventEnvelope>>, StoreError> {
             let mut cursor_seq = after_seq;
@@ -3798,7 +3828,7 @@ pub(crate) async fn publish_committed_events_ordered(
             let max_seq = collected
                 .last()
                 .map_or(target_end_seq, |ev| ev.sequence.as_u64());
-            state.subscriptions.publish_events(&collected);
+            subscriptions.publish_events(&collected);
             *guard = Some((stream_id, max_seq));
         }
         _ => {
@@ -3812,7 +3842,7 @@ pub(crate) async fn publish_committed_events_ordered(
                 let max_seq = fallback
                     .last()
                     .map_or(target_end_seq, |ev| ev.sequence.as_u64());
-                state.subscriptions.publish_events(&fallback);
+                subscriptions.publish_events(&fallback);
                 *guard = Some((stream_id, max_seq));
             }
         }

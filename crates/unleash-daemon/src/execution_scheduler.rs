@@ -1,6 +1,6 @@
 //! Composition of the pure scheduling policy and the transactional admission port.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use unleash_domain::{AdmissionClass, InvocationId, PoolId, ReservationId};
 use unleash_protocol::CommandEnvelope;
@@ -12,7 +12,8 @@ use unleash_scheduler::{
 use unleash_store::{
     AdmissionDecision, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit, AdmissionUrgency,
     BudgetReservationRequest, CallerAuthority, ExecutionAdmissionSnapshot,
-    ManagedGenerationAdmission, StoreError, UnleashStore,
+    ManagedGenerationAdmission, RemoteGenerationAdmission,
+    RemoteGenerationPreDispatchRefusalReason, StoreError, UnleashStore,
 };
 use uuid::Uuid;
 
@@ -25,50 +26,6 @@ pub struct ExecutionSchedulingInputs {
     pub checkpoint_eligibility: BTreeMap<ReservationId, CheckpointEligibility>,
     /// Observed monotonic duration of a pending request in the same authority epoch.
     pub checkpoint_elapsed: BTreeMap<(InvocationId, ReservationId), Duration>,
-}
-
-pub(crate) enum InvocationScheduling {
-    Explicit(ExecutionSchedulingInputs),
-    Native(BTreeMap<InvocationId, Uuid>),
-}
-
-pub(crate) enum NativeInvocationTurn {
-    Idle,
-    SnapshotExpired,
-    Prepared {
-        pool: PoolId,
-        token: AdmissionSnapshotToken,
-        plans: BTreeMap<InvocationId, Uuid>,
-        may_refresh_evidence: bool,
-    },
-}
-
-impl NativeInvocationTurn {
-    pub(crate) fn prepare(store: &UnleashStore) -> Result<Self, StoreError> {
-        let pool = store.global_execution_pool_id()?;
-        let snapshot = store.execution_admission_snapshot(pool)?;
-        if snapshot.queued.is_empty() {
-            return Ok(Self::Idle);
-        }
-        let plans = match store.native_assignment_admissions(&snapshot) {
-            Ok(plans) => plans,
-            Err(StoreError::EvidenceUnavailable(_)) => return Ok(Self::SnapshotExpired),
-            Err(error) => return Err(error),
-        };
-        let may_refresh_evidence = snapshot.queued.iter().any(|candidate| {
-            matches!(candidate.unit, AdmissionUnit::Invocation(_))
-                && candidate.eligibility_evidence.is_none()
-        });
-        if plans.is_empty() && !may_refresh_evidence {
-            return Ok(Self::Idle);
-        }
-        Ok(Self::Prepared {
-            pool,
-            token: snapshot.token,
-            plans,
-            may_refresh_evidence,
-        })
-    }
 }
 
 /// Compute policy on the writer's current snapshot and commit one admission if possible.
@@ -109,6 +66,55 @@ pub(crate) fn schedule_managed_generation(
     })
 }
 
+/// Admet une sonde distante déjà placée : la proposition de budget figé est réservée avec la
+/// place, par le writer, dans la même transaction et avant tout réseau (REQ-MODEL-006).
+///
+/// Sans proposition applicable (compte obligatoire absent), rien n'est admis et la sonde attend.
+///
+/// # Errors
+/// Refuse un budget dépassé, une place insuffisante ou une admission divergente.
+pub(crate) fn schedule_remote_generation(
+    store: &UnleashStore,
+    command: &CommandEnvelope,
+) -> Result<(Option<RemoteGenerationAdmission>, Decision), StoreError> {
+    let probe = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
+    let unit = AdmissionUnit::Probe(probe);
+    let Some(proposal) = store.provider_probe_budget_proposal(probe)? else {
+        return Ok((None, Decision::Idle));
+    };
+    let pool = store.global_execution_pool_id()?;
+    let token = store.execution_admission_snapshot(pool)?.token;
+    let (outcome, decision) =
+        store.commit_execution_admission_with_report(pool, token, move |snapshot| {
+            let mut inputs = ExecutionSchedulingInputs::default();
+            inputs.budgets.insert(unit, vec![proposal]);
+            decision_for_executor(snapshot, &mut inputs, |selected| selected == unit)
+        })?;
+    let admitted = match outcome {
+        AdmissionOutcome::Admitted(commit) => match store.read_admitted_remote_probe(&commit) {
+            Ok(inputs) => Some(RemoteGenerationAdmission { commit, inputs }),
+            Err(error) => {
+                // REQ-MODEL-006/016 : aucune fuite de place, bail ni budget avant dispatch.
+                if let Err(dispose_error) = store
+                    .dispose_remote_generation_admission_without_dispatch(
+                        &commit,
+                        RemoteGenerationPreDispatchRefusalReason::AdmissionInvalidated,
+                    )
+                {
+                    tracing::warn!(
+                        code = %dispose_error.error_code(),
+                        reason = ?dispose_error.reason_code(),
+                        "Libération pré-dispatch d'une admission distante non confirmée",
+                    );
+                }
+                return Err(error);
+            }
+        },
+        AdmissionOutcome::Unchanged => None,
+    };
+    Ok((admitted, decision))
+}
+
 pub(crate) fn schedule_invocation_execution(
     store: &UnleashStore,
     pool: PoolId,
@@ -120,29 +126,24 @@ pub(crate) fn schedule_invocation_execution(
     })
 }
 
-pub(crate) fn schedule_native_invocation_execution(
+/// Run one automatic turn for the invocation units whose exact accounts are prepared.
+///
+/// The policy still ranks the whole pool under the same order. A selected unit that has
+/// no prepared plan — another executor's family, or an invocation whose accounts nobody
+/// attested — keeps its rank and stays queued: the writer commits nothing.
+///
+/// # Errors
+///
+/// Refuses stale evidence and an unavailable admission writer.
+pub(crate) fn schedule_prepared_invocations(
     store: &UnleashStore,
     pool: PoolId,
     token: AdmissionSnapshotToken,
-    plans: BTreeMap<InvocationId, Uuid>,
+    inputs: ExecutionSchedulingInputs,
 ) -> Result<(AdmissionOutcome, Decision), StoreError> {
-    let inputs = ExecutionSchedulingInputs {
-        budgets: plans
-            .keys()
-            .map(|&id| (AdmissionUnit::Invocation(id), Vec::new()))
-            .collect(),
-        ..ExecutionSchedulingInputs::default()
-    };
-    schedule_where(store, pool, token, inputs, move |snapshot, unit| {
-        let AdmissionUnit::Invocation(id) = unit else {
-            return false;
-        };
-        let Some(&evidence) = plans.get(&id) else {
-            return false;
-        };
-        snapshot.queued.iter().any(|candidate| {
-            candidate.unit == unit && candidate.eligibility_evidence == Some(evidence)
-        })
+    let prepared: BTreeSet<AdmissionUnit> = inputs.budgets.keys().copied().collect();
+    schedule_where(store, pool, token, inputs, move |_, unit| {
+        prepared.contains(&unit)
     })
 }
 
@@ -151,7 +152,7 @@ fn schedule_where(
     pool: PoolId,
     token: AdmissionSnapshotToken,
     mut inputs: ExecutionSchedulingInputs,
-    owns: impl FnOnce(&ExecutionAdmissionSnapshot, AdmissionUnit) -> bool + Send + 'static,
+    owns: impl Fn(&ExecutionAdmissionSnapshot, AdmissionUnit) -> bool + Send + 'static,
 ) -> Result<(AdmissionOutcome, Decision), StoreError> {
     store.commit_scheduled_execution_admission(pool, token, move |snapshot| {
         let decision = decide(snapshot, &inputs)?;

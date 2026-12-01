@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
     AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, InvocationId, StreamId,
@@ -25,6 +25,7 @@ use unleash_protocol::{
 };
 use unleash_store::{
     DaemonShutdownPhase, DaemonStateRow, StoreConfig, StoreError, StoreOpenFailure, UnleashStore,
+    WriteCriticality,
 };
 
 use crate::auth::AdministrativeAuthVerifier;
@@ -35,7 +36,6 @@ use crate::ipc::{
     DaemonRuntimeState, SocketAccess, SocketBackend, StopRequest, publish_committed_events_ordered,
     spawn_accept_loop, write_json_frame_timeout,
 };
-use crate::managed_workers::spawn_native_scheduler;
 use crate::recovery::classify_and_finish_recovery;
 use crate::subscriptions::SubscriptionHub;
 
@@ -151,45 +151,171 @@ enum WorkerRuntime {
     MySql,
 }
 
+const MAX_ASSIGNMENT_OBSERVATION_ATTEMPTS: u8 = 4;
+
+fn observation_retry_backoff(attempt: u8) -> Duration {
+    Duration::from_millis(20 * u64::from(attempt))
+}
+
+async fn wait_or_drain(drain_started: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+    if *drain_started.borrow() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        changed = drain_started.changed() => {
+            let _ = changed;
+            true
+        }
+        () = tokio::time::sleep(delay) => *drain_started.borrow(),
+    }
+}
+
+enum ObservationNext {
+    RetryNow(crate::broker_activity::BrokerActivityGuard),
+    RetryAfterBackoff(crate::broker_activity::BrokerActivityGuard),
+    Finish { wake: bool },
+}
+
+fn finish_or_coalesce(
+    attempt: u8,
+    activity: crate::broker_activity::BrokerActivityGuard,
+    wake_on_exhausted: bool,
+) -> ObservationNext {
+    if attempt < MAX_ASSIGNMENT_OBSERVATION_ATTEMPTS {
+        if let Some(next_activity) = activity.release_or_continue() {
+            return ObservationNext::RetryNow(next_activity);
+        }
+        return ObservationNext::Finish { wake: false };
+    }
+    let wake = wake_on_exhausted || activity.take_coalesced_retry();
+    drop(activity);
+    ObservationNext::Finish { wake }
+}
+
+fn next_observation_step(
+    invocation: InvocationId,
+    attempt: u8,
+    observation: Result<
+        Result<Option<uuid::Uuid>, unleash_store::StoreError>,
+        tokio::task::JoinError,
+    >,
+    activity: crate::broker_activity::BrokerActivityGuard,
+) -> ObservationNext {
+    match observation {
+        Ok(Ok(Some(_))) => ObservationNext::Finish { wake: true },
+        Ok(Ok(None)) => finish_or_coalesce(attempt, activity, false),
+        Ok(Err(error)) => {
+            tracing::warn!(
+                %invocation,
+                attempt,
+                reason = ?error.reason_code(),
+                "Observation d'éligibilité impossible après affectation"
+            );
+            let retryable = crate::scheduler_wakeup::is_retryable_observation_error(&error);
+            if retryable && attempt < MAX_ASSIGNMENT_OBSERVATION_ATTEMPTS {
+                if activity.take_coalesced_retry() {
+                    return ObservationNext::RetryNow(activity);
+                }
+                return ObservationNext::RetryAfterBackoff(activity);
+            }
+            finish_or_coalesce(attempt, activity, retryable)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                %invocation,
+                attempt,
+                "Observation d'éligibilité interrompue"
+            );
+            ObservationNext::Finish { wake: true }
+        }
+    }
+}
+
+async fn run_assignment_eligibility_observation(
+    state: std::sync::Weak<DaemonRuntimeState>,
+    invocation: InvocationId,
+    mut activity: crate::broker_activity::BrokerActivityGuard,
+    _mutation_permit: Arc<OwnedSemaphorePermit>,
+    mut drain_started: watch::Receiver<bool>,
+) {
+    let mut attempt = 0_u8;
+    let mut wake_after_release = false;
+    loop {
+        if *drain_started.borrow() {
+            drop(activity);
+            break;
+        }
+        let Some(runtime) = state.upgrade() else {
+            drop(activity);
+            break;
+        };
+        let store = Arc::clone(&runtime.store);
+        // Release the Store and runtime handle before the activity guard wakes shutdown.
+        drop(runtime);
+        attempt += 1;
+        let observation = tokio::task::spawn_blocking(move || {
+            let result = store.observe_invocation_admission_eligibility(invocation);
+            drop(store);
+            result
+        })
+        .await;
+        match next_observation_step(invocation, attempt, observation, activity) {
+            ObservationNext::RetryNow(guard) => activity = guard,
+            ObservationNext::RetryAfterBackoff(guard) => {
+                activity = guard;
+                if wait_or_drain(&mut drain_started, observation_retry_backoff(attempt)).await {
+                    drop(activity);
+                    break;
+                }
+            }
+            ObservationNext::Finish { wake } => {
+                wake_after_release = wake;
+                break;
+            }
+        }
+    }
+    if wake_after_release
+        && !*drain_started.borrow()
+        && let Some(runtime) = state.upgrade()
+    {
+        runtime.wake_scheduler();
+    }
+}
+
 impl DaemonRuntimeState {
+    /// Observe l'éligibilité d'une affectation mise en file, puis réveille le tour
+    /// automatique dès que son attestation est publiée ([`crate::scheduler_wakeup`]).
+    ///
+    /// L'inscription de l'observation précède tout appel asynchrone : elle est déjà
+    /// en cours quand le daemon publie la mise en file de cette affectation, et le tour
+    /// que réveille cette publication laisse l'invocation à son observateur. En cas de
+    /// rejeu coalescé ou d'erreur transitoire, un nouvel essai borné ré-observe avant de
+    /// rendre la main au tour automatique.
     pub(crate) fn start_invocation_eligibility_observation(
-        &self,
+        self: &Arc<Self>,
         invocation: InvocationId,
         mutation_permit: Arc<OwnedSemaphorePermit>,
-    ) -> Option<tokio::task::JoinHandle<Result<Option<uuid::Uuid>, StoreError>>> {
+    ) {
         if self.current_mode() != DaemonMode::Ready {
-            return None;
+            return;
         }
-        let activity = self
+        let Some(activity) = self
             .broker_activity
-            .admit_assignment_observation(invocation)?;
-        let observation_store = Arc::clone(&self.store);
+            .admit_assignment_observation(invocation)
+        else {
+            return;
+        };
+        let state = Arc::downgrade(self);
         let drain_started = self.subscribe_drain_started();
-        let worker_wake = self.native_scheduler_wake.clone();
-        Some(tokio::task::spawn_blocking(move || {
-            let _activity = activity;
-            let _mutation_permit = mutation_permit;
-            // Release the Store before the activity guard wakes the shutdown coordinator.
-            let store = observation_store;
-            if *drain_started.borrow() {
-                return Ok(None);
-            }
-            let observation = store.observe_invocation_admission_eligibility(invocation);
-            match &observation {
-                Ok(Some(_)) => {
-                    if let Some(wake) = worker_wake {
-                        wake.notify_one();
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => tracing::warn!(
-                    %invocation,
-                    reason = ?error.reason_code(),
-                    "Observation d'éligibilité impossible après affectation"
-                ),
-            }
-            observation
-        }))
+        drop(tokio::spawn(run_assignment_eligibility_observation(
+            state,
+            invocation,
+            activity,
+            mutation_permit,
+            drain_started,
+        )));
     }
 }
 
@@ -393,11 +519,88 @@ impl DaemonHandle {
                 Arc::clone(&runtime.store),
                 pool,
                 token,
-                crate::execution_scheduler::InvocationScheduling::Explicit(inputs),
+                inputs,
                 packaged_worker,
                 runtime.subscribe_drain_started(),
             )
             .await
+    }
+
+    /// Sélectionne le worker d'invocation empaqueté de cette incarnation.
+    ///
+    /// La bibliothèque n'en choisit aucun : le runtime hôte qui embarque le
+    /// daemon le désigne en Rust, sans chemin piloté par l'IPC ou
+    /// l'environnement. Tant qu'aucun worker n'est sélectionné, le daemon
+    /// n'engage aucune admission automatique. La sélection réveille le tour
+    /// automatique : une file en attente est reprise sans nouvelle commande.
+    /// Un worker absent ou non exécutable est journalisé à la sélection : le daemon
+    /// reste sans exécuteur, ce qui se distingue d'un ordonnanceur oisif.
+    ///
+    /// Retourne `false` si le daemon est déjà arrêté.
+    pub fn select_packaged_worker(&self, executable: PathBuf) -> bool {
+        let Ok(runtime) = self.worker_runtime() else {
+            return false;
+        };
+        if !crate::scheduler_wakeup::launchable(&executable) {
+            tracing::warn!(
+                worker = %executable.display(),
+                "Worker d'invocation empaqueté absent ou non exécutable ; aucune admission automatique ne sera engagée"
+            );
+        }
+        runtime
+            .invocation_workers
+            .wakeup()
+            .select_packaged_worker(executable);
+        runtime.wake_scheduler();
+        true
+    }
+
+    /// Termine le checkpoint d'un exécuteur actif et publie l'événement engagé.
+    ///
+    /// Port interne en processus du contrôleur d'un exécuteur. Le writer n'agit qu'avec
+    /// les preuves de neutralisation déjà persistées : il rend la place, termine la
+    /// tentative et journalise le checkpoint dans la même transaction. Le daemon publie
+    /// ensuite l'événement par son circuit commun : cette publication réveille le tour
+    /// automatique, qui attribue la place rendue au candidat suivant.
+    ///
+    /// # Errors
+    ///
+    /// Refuse un daemon qui ferme ses travaux, un checkpoint sans preuve et une
+    /// réservation qui n'est plus active.
+    ///
+    /// Port d'essai réservé au raccord M3 (libération d'une place par le vrai
+    /// binaire) : aucun appelant produit à ce jour, seuls des témoins internes l'exercent.
+    /// Il n'est compilé que par les témoins, pour ne pas être du code mort en production.
+    #[cfg(test)]
+    pub(crate) async fn complete_execution_checkpoint(
+        &self,
+        reservation: unleash_domain::ReservationId,
+        reason: unleash_domain::WaitReason,
+    ) -> Result<unleash_protocol::EventCursor, unleash_store::StoreError> {
+        use unleash_store::StoreError;
+
+        let runtime = self
+            .worker_runtime()
+            .map_err(|_| StoreError::StorageBusy("daemon arrêté".to_owned()))?;
+        let activity = runtime.broker_activity.admit().ok_or_else(|| {
+            StoreError::StorageBusy("travaux du daemon fermés pour l'arrêt".to_owned())
+        })?;
+        let store = Arc::clone(&runtime.store);
+        let cursor = tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            store.complete_execution_checkpoint(reservation, reason)
+        })
+        .await
+        .map_err(|_| StoreError::StorageBusy("fin de checkpoint interrompue".to_owned()))??;
+        publish_committed_events_ordered(
+            &runtime,
+            cursor.stream_id,
+            cursor.sequence.as_u64(),
+            1,
+            &[],
+        )
+        .await;
+        Ok(cursor)
     }
 
     /// Déclenche un arrêt contrôlé et attend le rapport final de drainage.
@@ -665,10 +868,11 @@ impl UnleashDaemon {
         let (stopped_tx, stopped_rx) = watch::channel(None::<DrainReport>);
         let (drain_started_tx, _drain_started_rx) = watch::channel(false);
         let shared_mode = Arc::new(RwLock::new(DaemonMode::Recovering));
-        let native_scheduler_wake = config
-            .invocation_worker_executable
-            .as_ref()
-            .map(|_| Arc::new(Notify::new()));
+        let provider_transport =
+            crate::provider_probe_generation_service::RemoteProbeEnvironment::from_config(
+                &config.provider_fixture_tls_roots,
+                Arc::clone(&config.provider_keyring),
+            )?;
 
         let state = Arc::new(DaemonRuntimeState {
             rendezvous_dir: rdv_dir.clone(),
@@ -680,7 +884,7 @@ impl UnleashDaemon {
                 crate::provider_service_evaluation::ManagedProviderServiceHosts::new(
                     rdv_dir.clone(),
                 ),
-            native_scheduler_wake: native_scheduler_wake.clone(),
+            provider_transport,
             store: Arc::clone(&store),
             worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
             authority_generation: recovery_row.authority_generation,
@@ -692,20 +896,35 @@ impl UnleashDaemon {
             access: SocketAccess::new(auth_verifier, config.max_connections),
             post_commit_hook: config.post_commit_hook.clone(),
             subscriptions: Arc::clone(&subscriptions),
-            last_published_seq: AsyncMutex::new(Some((
+            last_published_seq: Arc::new(AsyncMutex::new(Some((
                 recovery_row.stream_id,
                 started_ev.sequence.as_u64(),
-            ))),
+            )))),
             subscriber_write_timeout: config.subscriber_write_timeout,
             in_flight_mutations: Arc::new(Semaphore::new(config.max_in_flight_mutations.max(1))),
             drain_started_tx,
             stop_tx: stop_tx.clone(),
         });
+        // REQ-SEC-003 : nature du coffre fournisseur et validation TLS des sondes distantes ;
+        // aucune valeur secrète n'est lue ici.
+        tracing::debug!(
+            keyring = ?state.provider_transport.keyring.backend_kind(),
+            tls_pinned = state.provider_transport.tls_roots.is_pinned(),
+            "Adaptateurs des sondes de génération distantes"
+        );
 
-        let native_scheduler_handle = config
-            .invocation_worker_executable
-            .zip(native_scheduler_wake)
-            .map(|(executable, wake)| spawn_native_scheduler(Arc::clone(&state), executable, wake));
+        if let Some(executable) = config.invocation_worker_executable {
+            if !crate::scheduler_wakeup::launchable(&executable) {
+                tracing::warn!(
+                    worker = %executable.display(),
+                    "Worker d'invocation empaqueté absent ou non exécutable ; aucune admission automatique ne sera engagée"
+                );
+            }
+            state
+                .invocation_workers
+                .wakeup()
+                .select_packaged_worker(executable);
+        }
         let active_conns = Arc::new(Mutex::new(Vec::new()));
         let accept_handle = spawn_accept_loop(
             tokio_listener,
@@ -753,7 +972,6 @@ impl UnleashDaemon {
             accept_handle,
             active_conns,
             recovery_handle,
-            native_scheduler_handle,
         });
 
         let handle = DaemonHandle {
@@ -941,9 +1159,6 @@ async fn finish_recovery_step(
         )
         .await;
     }
-    if row.mode == DaemonMode::Ready {
-        state.wake_native_scheduler();
-    }
     Ok(())
 }
 
@@ -961,7 +1176,6 @@ struct DrainCoordinatorParams {
     accept_handle: tokio::task::JoinHandle<()>,
     active_conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     recovery_handle: Option<tokio::task::JoinHandle<()>>,
-    native_scheduler_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Debug)]
@@ -1235,7 +1449,6 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
             accept: Some(params.accept_handle),
         };
         let mut recovery_opt = params.recovery_handle;
-        let mut native_scheduler = params.native_scheduler_handle;
         let mut stopped_report = None;
         let mut cleanup_failure: Option<String> = None;
 
@@ -1289,7 +1502,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                 let remaining = effective_drain_timeout.saturating_sub(drain_started_at.elapsed());
                 let workers_closed = if let Ok(closed) = tokio::time::timeout(
                     remaining,
-                    close_invocation_workers(&state, &mut native_scheduler),
+                    state.invocation_workers.close_and_wait(),
                 )
                 .await
                 {
@@ -1301,7 +1514,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                         ))));
                         continue;
                     }
-                    close_invocation_workers(&state, &mut native_scheduler).await
+                    state.invocation_workers.close_and_wait().await
                 };
                 if !workers_closed {
                     let message = String::from(
@@ -1387,25 +1600,11 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
         if let Some(state) = &resources.state {
             state.mark_draining();
             state.broker_activity.close_and_wait().await;
-            if !close_invocation_workers(state, &mut native_scheduler).await {
+            if !state.invocation_workers.close_and_wait().await {
                 std::future::pending::<()>().await;
             }
         }
     });
-}
-
-async fn close_invocation_workers(
-    state: &DaemonRuntimeState,
-    native_scheduler: &mut Option<tokio::task::JoinHandle<()>>,
-) -> bool {
-    if let Some(handle) = native_scheduler.as_mut() {
-        let joined = handle.await;
-        *native_scheduler = None;
-        if let Err(error) = joined {
-            tracing::warn!(%error, "Native invocation scheduler task did not finish normally");
-        }
-    }
-    state.invocation_workers.close_and_wait().await
 }
 
 async fn drain_connection_tasks(

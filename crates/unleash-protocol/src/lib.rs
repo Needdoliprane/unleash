@@ -27,6 +27,7 @@ pub mod provider_inventory;
 pub mod provider_probe;
 pub mod provider_profile;
 pub mod strict_json;
+pub mod terminal_reconcile;
 pub mod ts_export;
 mod wire_object;
 pub mod workflow_draft;
@@ -47,9 +48,9 @@ pub use discovery::{
 pub use envelopes::{
     AdminProof, AssignTaskPayload, ClientKind, ClientUploadSegment, CommandEnvelope,
     CommandReceipt, CommandReceiptInspection, DiagnosticHelloResponse, DiagnosticMode,
-    DiagnosticReason, EventCausation, EventCausationKind, EventCursor, EventEnvelope, HelloRequest,
-    HelloResponse, LineageStatus, MAX_CLIENT_UPLOAD_BYTES, PROTOCOL_VERSION_V1,
-    PROTOCOL_VERSION_V2, ProtocolVersion, QueryEnvelope, QueryResponse,
+    DiagnosticReason, EventCausation, EventCausationKind, EventCursor, EventEnvelope,
+    HOST_PROTOCOL_VERSION, HelloRequest, HelloResponse, LineageStatus, MAX_CLIENT_UPLOAD_BYTES,
+    PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, ProtocolVersion, QueryEnvelope, QueryResponse,
     READ_ONLY_RECOVERY_CAPABILITY, ReceiptState, Sensitivity, SubscribeEventsFrame,
     SubscribeEventsRequest, encode_base64_standard,
 };
@@ -67,6 +68,12 @@ pub use provider_profile::{
     ProviderProfilePayloadError, ProviderServerManagement, SetProviderProfilePayload,
 };
 pub use strict_json::{from_json_str_strict, parse_json_value_strict};
+pub use terminal_reconcile::{
+    ReconcileProcessPayload, TERMINAL_RELEASE_DISPOSITION_EVENT,
+    TERMINAL_RELEASE_DISPOSITION_RESULT_PREFIX, TERMINAL_RELEASE_HISTORY_RESULT_PREFIX,
+    TerminalReleaseDispositionRecordedPayload, terminal_release_disposition_result_ref,
+    terminal_release_history_result_ref,
+};
 pub use ts_export::{generate_all_ts_files, write_ts_bindings};
 pub use wire_object::MAX_WIRE_REVISION;
 pub use workflow_draft::{

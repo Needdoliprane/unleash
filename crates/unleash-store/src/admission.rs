@@ -5,7 +5,7 @@
 //! jamais d'une commande client. Ce module vérifie leurs liens durables ; il ne
 //! prétend pas observer lui-même un processus ou un canal modèle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -507,6 +507,31 @@ fn load_candidate_eligibility(
         }
         Err(StoreError::InvalidArgument { .. }) => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+impl crate::UnleashStore {
+    /// Affectations de tâche en file, au sens du schéma : invocations `queued`, sans motif
+    /// d'attente, rattachées à une tâche. Lecture seule ; l'éligibilité et l'admission se
+    /// décident ailleurs.
+    ///
+    /// # Errors
+    ///
+    /// Retourne l'erreur du lecteur ou une identité d'invocation illisible.
+    pub fn queued_task_assignments(&self) -> Result<BTreeSet<InvocationId>, StoreError> {
+        self.read_snapshot(|db, _| {
+            let mut statement = db.prepare(
+                "SELECT invocation_id FROM invocations
+                 WHERE state='queued' AND wait_reason IS NULL AND task_id IS NOT NULL",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.map(|row| {
+                row?.parse().map_err(|_| {
+                    StoreError::InvariantViolation("identité d'invocation illisible".to_owned())
+                })
+            })
+            .collect::<Result<BTreeSet<InvocationId>, StoreError>>()
+        })
     }
 }
 
@@ -1541,6 +1566,41 @@ pub(crate) fn request_checkpoint(
     )
 }
 
+/// Refuse le checkpoint ou la libération de place tant qu'un appel modèle est encore
+/// en vol pour cette invocation ou sonde (`REQ-AGENT-004`).
+fn ensure_no_inflight_local_model_call(
+    tx: &Transaction<'_>,
+    unit: AdmissionUnit,
+) -> Result<(), StoreError> {
+    let (column, id) = match unit {
+        AdmissionUnit::Invocation(id) => ("invocation_id", id.to_string()),
+        AdmissionUnit::Probe(id) => ("provider_probe_id", id.to_string()),
+        AdmissionUnit::Replay(_) => return Ok(()),
+    };
+    let inflight: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1
+                  FROM model_calls m
+                  JOIN actions a ON a.action_id = m.action_id
+                 WHERE m.{column} = ?1
+                   AND (
+                       m.state IN ('dispatching', 'in_flight', 'streaming', 'running')
+                       OR a.state IN ('dispatching', 'in_flight', 'cancel_requested')
+                   )
+            )"
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    if inflight {
+        return Err(StoreError::CapacityBlocked(
+            "appel modèle local en cours : la place ne peut pas être libérée".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn record_checkpoint(
     tx: &Transaction<'_>,
     now: TimestampMs,
@@ -1548,6 +1608,7 @@ pub(crate) fn record_checkpoint(
 ) -> Result<(), StoreError> {
     checkpoint_lease(tx, &observation.continuation())?;
     checkpoint_proofs(tx, observation)?;
+    ensure_no_inflight_local_model_call(tx, observation.unit)?;
     let raw = serde_json::to_string(observation)?;
     let prior:Option<String>=tx.query_row("SELECT observation_json FROM execution_checkpoint_observations WHERE reservation_id=?1",[observation.reservation_id.to_string()],|row|row.get(0)).optional()?;
     if let Some(prior) = prior {
@@ -1571,6 +1632,7 @@ pub(crate) fn complete_checkpoint(
     let observation: ExecutionCheckpointObservation = serde_json::from_str(&raw)?;
     let daemon = checkpoint_lease(tx, &observation.continuation())?;
     checkpoint_proofs(tx, &observation)?;
+    ensure_no_inflight_local_model_call(tx, observation.unit)?;
     let (table, key) = observation.unit.table();
     let state: String = tx.query_row(
         &format!("SELECT state FROM {table} WHERE {key}=?1"),

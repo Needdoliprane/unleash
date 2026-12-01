@@ -6,20 +6,23 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use unleash_domain::{ActionState, ProviderProbeId, Revision, TimestampMs};
 use unleash_protocol::{
     CommandEnvelope, ReceiptState, canonical_sha256, compute_command_digest_v2,
-    provider_probe::OllamaChatPlacement,
+    provider_probe::{OllamaChatPlacement, RemoteProbePlacement},
 };
 
 use crate::commands::{DaemonStateRow, read_daemon_state_conn};
+
 use crate::{
     AdmissionCommit, BrokerActionSnapshot, BrokerEvaluation, BrokerIntent, BrokerPhase,
     BrokerPhaseCommit, BrokerPhaseRequest, CallerAuthority, ManagedGenerationAdmission,
-    ManagedOllamaTransport, PolicyIsolationMode, PolicySummary, PreparedProviderProbe, StoreConfig,
-    StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
+    ManagedOllamaTransport, PolicyIsolationMode, PolicySummary, PreparedProviderProbe,
+    RemoteGenerationAdmission, RemoteProbeTransport, StoreConfig, StoreCutpoint, StoreError,
+    UnleashStore, WriteCriticality,
 };
 
 use super::{
-    adopt_candidate, hidden, limits, placement::admitted_chat_inputs_at_state, publish, resolve_tx,
-    retire_candidates, unavailable,
+    adopt_candidate, hidden, limits,
+    placement::{admitted_chat_inputs_at_state, admitted_remote_inputs_at_state},
+    publish, resolve_tx, retire_candidates, unavailable,
 };
 
 pub(super) fn read_bound_record(
@@ -193,6 +196,31 @@ impl UnleashStore {
     }
 }
 
+/// Transport d'une génération admise, selon la méthode de placement de la sonde.
+#[derive(Clone, PartialEq, Eq)]
+enum AuthorizingTransport {
+    /// Processus local managé, lié à son lancement attesté.
+    Managed {
+        placement: OllamaChatPlacement,
+        transport: ManagedOllamaTransport,
+    },
+    /// Destination distante approuvée, au transport épinglé.
+    Remote {
+        placement: RemoteProbePlacement,
+        transport: RemoteProbeTransport,
+    },
+}
+
+impl AuthorizingTransport {
+    /// Première échéance du contexte, du placement et du bail d'admission.
+    fn valid_until(&self) -> TimestampMs {
+        match self {
+            Self::Managed { placement, .. } => placement.valid_until_ms,
+            Self::Remote { placement, .. } => placement.valid_until_ms,
+        }
+    }
+}
+
 /// An admitted generation's original broker intent and its effective policy.
 ///
 /// Use this projection to journal the decision for one live admission.
@@ -203,8 +231,7 @@ pub struct ManagedGenerationAuthorizing {
     intent: BrokerIntent,
     policy: PolicySummary,
     probe: PreparedProviderProbe,
-    placement: OllamaChatPlacement,
-    transport: ManagedOllamaTransport,
+    transport: AuthorizingTransport,
 }
 
 impl fmt::Debug for ManagedGenerationAuthorizing {
@@ -242,6 +269,15 @@ impl ManagedGenerationAuthorizing {
     /// The retained model policy and locality for the admitted probe.
     pub const fn probe(&self) -> &PreparedProviderProbe {
         &self.probe
+    }
+
+    /// Liaison de transport d'un placement distant approuvé ; `None` pour un placement managé.
+    #[must_use]
+    pub const fn remote_transport(&self) -> Option<&RemoteProbeTransport> {
+        match &self.transport {
+            AuthorizingTransport::Remote { transport, .. } => Some(transport),
+            AuthorizingTransport::Managed { .. } => None,
+        }
     }
 }
 
@@ -306,6 +342,29 @@ pub(super) fn read_original_intent(
     Ok((intent, evaluation))
 }
 
+/// Relit l'intention et la politique d'origine de l'action d'une génération admise.
+fn authorizing(
+    tx: &Transaction<'_>,
+    admission: AdmissionCommit,
+    probe: PreparedProviderProbe,
+    transport: AuthorizingTransport,
+) -> Result<ManagedGenerationAuthorizing, StoreError> {
+    let daemon = read_daemon_state_conn(tx)?;
+    let action = crate::broker_writer::inspect_action_conn(tx, probe.context.action_id)?
+        .ok_or_else(authorizing_unavailable)?;
+    let (intent, evaluation) = read_original_intent(tx, &daemon, &action)?;
+    let policy = crate::policies_secrets::read_policy_summary_conn(tx, intent.project_id)?;
+    Ok(ManagedGenerationAuthorizing {
+        admission,
+        action,
+        evaluation,
+        intent,
+        policy,
+        probe,
+        transport,
+    })
+}
+
 fn read_managed_authorizing(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -317,21 +376,34 @@ fn read_managed_authorizing(
     let transport = inputs
         .managed_transport
         .ok_or_else(authorizing_unavailable)?;
-    let daemon = read_daemon_state_conn(tx)?;
-    let action = crate::broker_writer::inspect_action_conn(tx, inputs.probe.context.action_id)?
-        .ok_or_else(authorizing_unavailable)?;
-    let (intent, evaluation) = read_original_intent(tx, &daemon, &action)?;
-    let policy = crate::policies_secrets::read_policy_summary_conn(tx, intent.project_id)?;
-    Ok(ManagedGenerationAuthorizing {
+    authorizing(
+        tx,
         admission,
-        action,
-        evaluation,
-        intent,
-        policy,
-        probe: inputs.probe,
-        placement: inputs.transport_placement,
-        transport,
-    })
+        inputs.probe,
+        AuthorizingTransport::Managed {
+            placement: inputs.transport_placement,
+            transport,
+        },
+    )
+}
+
+fn read_remote_authorizing(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    admission: &AdmissionCommit,
+) -> Result<ManagedGenerationAuthorizing, StoreError> {
+    let inputs =
+        admitted_remote_inputs_at_state(tx, config, now, admission, ActionState::Authorizing)?;
+    authorizing(
+        tx,
+        admission.clone(),
+        inputs.probe,
+        AuthorizingTransport::Remote {
+            placement: inputs.transport_placement,
+            transport: inputs.transport,
+        },
+    )
 }
 
 impl UnleashStore {
@@ -348,10 +420,39 @@ impl UnleashStore {
         let current = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             read_managed_authorizing(tx, &config, now, commit)
         })?;
-        if current.probe != admission.inputs.probe
-            || current.placement != admission.inputs.transport_placement
-            || Some(current.transport) != admission.inputs.managed_transport
-        {
+        let inputs = &admission.inputs;
+        let retained = AuthorizingTransport::Managed {
+            placement: inputs.transport_placement.clone(),
+            transport: inputs
+                .managed_transport
+                .ok_or_else(authorizing_unavailable)?,
+        };
+        if current.probe != inputs.probe || current.transport != retained {
+            return Err(authorizing_unavailable());
+        }
+        Ok(current)
+    }
+
+    /// Projette l'intention d'origine et la politique courante d'une admission distante exacte.
+    ///
+    /// # Errors
+    /// Refuse une admission périmée, un placement distant expiré ou divergent, ou une action
+    /// qui n'est plus pendante.
+    pub fn read_remote_generation_authorizing(
+        &self,
+        admission: &RemoteGenerationAdmission,
+    ) -> Result<ManagedGenerationAuthorizing, StoreError> {
+        let config = self.config().clone();
+        let commit = admission.commit.as_ref().clone();
+        let current = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            read_remote_authorizing(tx, &config, now, &commit)
+        })?;
+        let inputs = &admission.inputs;
+        let retained = AuthorizingTransport::Remote {
+            placement: inputs.transport_placement.clone(),
+            transport: inputs.transport.clone(),
+        };
+        if current.probe != inputs.probe || current.transport != retained {
             return Err(authorizing_unavailable());
         }
         Ok(current)
@@ -384,14 +485,21 @@ impl UnleashStore {
         let config = self.config().clone();
         let admission = pending.admission.clone();
         let original_action = pending.action.clone();
-        let original_transport = pending.transport;
+        let original_transport = pending.transport.clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let current = read_managed_authorizing(tx, &config, now, admission)?;
+            let current = match &original_transport {
+                AuthorizingTransport::Managed { .. } => {
+                    read_managed_authorizing(tx, &config, now, admission)?
+                }
+                AuthorizingTransport::Remote { .. } => {
+                    read_remote_authorizing(tx, &config, now, &admission)?
+                }
+            };
             let checked_at = config.clock.now_ms();
             if current.action != original_action
                 || current.transport != original_transport
                 || checked_at < now
-                || checked_at >= current.placement.valid_until_ms
+                || checked_at >= current.transport.valid_until()
                 || config.clock_uncertain.load(Ordering::Acquire)
             {
                 return Err(authorizing_unavailable());

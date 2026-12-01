@@ -36,24 +36,26 @@ use unleash_platform::{
     inspect_process_identity, write_private_file_atomic,
 };
 use unleash_process_host::{
-    CONTROL_SECRET_FILENAME, ChildExitStatus, HOST_MANIFEST_FILENAME, HOST_READY_PREFIX,
-    HostBootstrapSpec, HostClient, HostCommandHeader, HostControlSecret, HostLaunchState,
-    HostManifest, HostRequest, HostResponse, IsolationMode, LogSpool, OsIsolationBackendProbe,
-    OsProcessInspector, ProcessHostError, ProcessHostServer, ProcessInspector, ResourceKind,
+    CONTROL_SECRET_FILENAME, ChildExitStatus, EnvironmentMode, HOST_MANIFEST_FILENAME,
+    HOST_READY_PREFIX, HostBootstrapSpec, HostClient, HostCommandHeader, HostControlSecret,
+    HostLaunchState, HostManifest, HostRequest, HostResponse, IsolationMode, LogSpool,
+    OsIsolationBackendProbe, OsProcessInspector, ProcessHostError, ProcessHostServer,
+    ProcessInspector, ResourceKind, effective_environment_digest_v1, explicit_environment_v1,
     reconcile_after_lost_host, store_canary_secrets, store_control_secret,
 };
 #[cfg(target_os = "macos")]
 use unleash_process_host::{
     IsolationBackendProbe, IsolationProfileKind, SandboxProbeOutcome, StrictIsolationSpec,
+    render_macos_seatbelt_profile,
 };
 use unleash_protocol::{ErrorCode, ReasonCode, RetryClass, read_frame, write_frame};
 use unleash_testkit::{ExternalEffectOracle, local_test_dir};
 
+/// Rôle et socket de synchronisation, échangés par l'environnement entre un test et un processus
+/// qu'il lance lui-même (daemon simulé, petits-enfants d'une fixture).
 const ENV_ROLE: &str = "UNLEASH_SPIKE_RUNTIME_ROLE";
 const ENV_SYNC_SOCK: &str = "UNLEASH_SPIKE_SYNC_SOCK";
-const ENV_ORACLE_DIR: &str = "UNLEASH_SPIKE_ORACLE_DIR";
 const ENV_DAEMON_CFG: &str = "UNLEASH_SPIKE_DAEMON_CFG";
-const ENV_PROBE_CFG: &str = "UNLEASH_SPIKE_PROBE_CFG";
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -69,6 +71,60 @@ fn current_exe_fixture_args(test_fn: &str) -> Vec<String> {
     ]
 }
 
+/// Arguments d'une fixture lancée comme enfant de l'hôte : le sélecteur exact du harnais, puis sa
+/// configuration en options `--skip` du harnais, qui n'écartent aucun test. L'environnement
+/// explicite de l'enfant ne porte que les variables qualifiées du lancement (`REQ-TERM-009`).
+fn fixture_args(test_fn: &str, settings: &[(&str, &str)]) -> Vec<String> {
+    let mut args = current_exe_fixture_args(test_fn);
+    for (key, value) in settings {
+        args.push(String::from("--skip"));
+        args.push(format!("@unleash-fixture:{key}={value}"));
+    }
+    args
+}
+
+/// Paramètre de configuration reçu en arguments par une fixture enfant de l'hôte.
+fn fixture_setting(key: &str) -> Option<String> {
+    let prefix = format!("@unleash-fixture:{key}=");
+    std::env::args_os().find_map(|arg| {
+        arg.to_str()
+            .and_then(|arg| arg.strip_prefix(&prefix))
+            .map(str::to_owned)
+    })
+}
+
+/// Champs du lancement `ExplicitV1` d'une fixture : environnement réduit à `TERM`, empreinte
+/// attendue, allocation de fixture et arguments. Rien de l'environnement de l'hôte n'est hérité.
+struct ExplicitLaunch {
+    environment_mode: EnvironmentMode,
+    expected_effective_environment_digest: Sha256Digest,
+    allocation_context_digest: Sha256Digest,
+    explicit_env: BTreeMap<String, String>,
+    arguments: Vec<String>,
+}
+
+fn explicit_launch(runtime_dir: &Path, fixture: &str, settings: &[(&str, &str)]) -> ExplicitLaunch {
+    let explicit_env = BTreeMap::from([(String::from("TERM"), String::from("xterm"))]);
+    let expected = effective_environment_digest_v1(
+        &explicit_environment_v1(&explicit_env, &runtime_dir.join("child-tmp")).unwrap(),
+    )
+    .unwrap();
+    ExplicitLaunch {
+        environment_mode: EnvironmentMode::ExplicitV1,
+        expected_effective_environment_digest: expected,
+        allocation_context_digest: Sha256Digest::from_bytes(
+            format!("allocation:{fixture}").as_bytes(),
+        ),
+        explicit_env,
+        arguments: fixture_args(fixture, settings),
+    }
+}
+
+/// Chemin canonique exigé d'un lancement qualifié (`cwd` et répertoire d'exécution).
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap()
+}
+
 fn mk_header(
     run_uuid: ProcessRunUuid,
     gen_id: AuthorityGeneration,
@@ -77,7 +133,7 @@ fn mk_header(
     cmd_seed: u128,
 ) -> HostCommandHeader {
     HostCommandHeader {
-        protocol_version: 1,
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         process_run_uuid: run_uuid,
         authority_generation: gen_id,
         daemon_epoch: DaemonEpoch::new(epoch),
@@ -288,14 +344,12 @@ fn fixture_simulated_daemon_entrypoint() {
 /// Fixture worker PTY interactif avec oracle optionnel pour `T-F011-003`, `T-F011-005` et `T-F011-008`.
 #[test]
 fn fixture_pty_worker_entrypoint() {
-    let Ok(role) = std::env::var(ENV_ROLE) else {
-        return;
-    };
+    let role = fixture_setting("role").unwrap_or_default();
     if role != "pty_worker" {
         return;
     }
 
-    let sync_sock = PathBuf::from(std::env::var_os(ENV_SYNC_SOCK).unwrap());
+    let sync_sock = PathBuf::from(fixture_setting("sync_sock").unwrap());
     let mut conn = UnixStream::connect(&sync_sock).unwrap();
     conn.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
 
@@ -345,7 +399,7 @@ fn fixture_pty_worker_entrypoint() {
     });
 
     // Boucle principale lisant les entrées PTY depuis stdin (SendTerminalInput)
-    let oracle_dir = std::env::var_os(ENV_ORACLE_DIR).map(PathBuf::from);
+    let oracle_dir = fixture_setting("oracle_dir").map(PathBuf::from);
     let mut stdin_reader = BufReader::new(std::io::stdin());
     let mut in_line = String::new();
     while let Ok(n) = stdin_reader.read_line(&mut in_line) {
@@ -379,9 +433,13 @@ fn fixture_pty_worker_entrypoint() {
 /// Fixture arbre enfant + petit-enfant même PGID + petit-enfant détaché (`setsid`) pour `T-F011-006`.
 #[test]
 fn fixture_descendant_tree_entrypoint() {
-    let role = std::env::var(ENV_ROLE).unwrap_or_default();
+    // L'enfant direct de l'hôte reçoit sa configuration en arguments ; les feuilles que cette
+    // fixture lance elle-même la reçoivent par l'environnement qu'elle leur donne.
+    let role = fixture_setting("role")
+        .or_else(|| std::env::var(ENV_ROLE).ok())
+        .unwrap_or_default();
     if role == "descendant_tree" {
-        let sync_sock = PathBuf::from(std::env::var_os(ENV_SYNC_SOCK).unwrap());
+        let sync_sock = PathBuf::from(fixture_setting("sync_sock").unwrap());
         let exe = std::env::current_exe().unwrap();
 
         // 1. Petit-enfant ordinaire (même PGID)
@@ -434,7 +492,7 @@ fn fixture_descendant_tree_entrypoint() {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StrictProbeConfig {
     allowed_work_dir: PathBuf,
     outside_forbidden_path: PathBuf,
@@ -446,6 +504,18 @@ struct StrictProbeConfig {
     blocked_tcp_port: u16,
     done_fifo_path: PathBuf,
     report_path: PathBuf,
+}
+
+/// Arguments de la fixture de sonde stricte, avec le chemin de sa configuration.
+#[cfg(target_os = "macos")]
+fn probe_args(key: &str, path: &Path) -> Vec<String> {
+    fixture_args(
+        "fixture_strict_sandbox_probe_entrypoint",
+        &[
+            ("role", "strict_sandbox_probe"),
+            (key, path.to_str().unwrap()),
+        ],
+    )
 }
 
 #[expect(
@@ -468,10 +538,10 @@ struct StrictProbeReport {
 /// Fixture enfant exécutée SOUS Seatbelt `/usr/bin/sandbox-exec` pour `T-SEC-03/04`.
 #[test]
 fn fixture_strict_sandbox_probe_entrypoint() {
-    if std::env::var(ENV_ROLE).as_deref() != Ok("strict_sandbox_probe") {
+    if fixture_setting("role").as_deref() != Some("strict_sandbox_probe") {
         return;
     }
-    let cfg_path = PathBuf::from(std::env::var_os(ENV_PROBE_CFG).unwrap());
+    let cfg_path = PathBuf::from(fixture_setting("probe_cfg").unwrap());
     let cfg: StrictProbeConfig = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
 
     let write_inside_ok = fs::write(cfg.allowed_work_dir.join("probe_ok.txt"), b"ok").is_ok();
@@ -527,6 +597,8 @@ fn t_f011_003_sigkill_daemon_during_active_pty_survives_and_reattaches_same_line
     let oracle_dir = dir.path().join("oracle");
     fs::create_dir_all(&work_dir).unwrap();
     ensure_private_rendezvous_dir(&runtime_dir).unwrap();
+    // Un lancement qualifié exige le `cwd` et le répertoire d'exécution canoniques exacts.
+    let (runtime_dir, work_dir) = (canonical(&runtime_dir), canonical(&work_dir));
     let oracle = ExternalEffectOracle::open(&oracle_dir).unwrap();
 
     let sync_sock_path = dir.path().join("sync.sock");
@@ -539,18 +611,27 @@ fn t_f011_003_sigkill_daemon_during_active_pty_survives_and_reattaches_same_line
     let run_uuid = ProcessRunUuid::from_u128(0x1111);
     let gen_a = AuthorityGeneration::from_u128(0xAAAA);
 
-    let mut explicit_env = BTreeMap::new();
-    explicit_env.insert(ENV_ROLE.to_owned(), "pty_worker".to_owned());
-    explicit_env.insert(ENV_ORACLE_DIR.to_owned(), oracle_dir.display().to_string());
-    explicit_env.insert(
-        ENV_SYNC_SOCK.to_owned(),
-        sync_sock_path.display().to_string(),
+    let ExplicitLaunch {
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
+        explicit_env,
+        arguments,
+    } = explicit_launch(
+        &runtime_dir,
+        "fixture_pty_worker_entrypoint",
+        &[
+            ("role", "pty_worker"),
+            ("oracle_dir", &oracle_dir.display().to_string()),
+            ("sync_sock", &sync_sock_path.display().to_string()),
+        ],
     );
 
     let spec = HostBootstrapSpec {
-        environment_mode: None,
-        expected_effective_environment_digest: None,
-        allocation_context_digest: None,
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
         runtime_dir: runtime_dir.clone(),
         host_id: HostId::from_u128(1),
         process_id: ProcessId::from_u128(2),
@@ -565,7 +646,7 @@ fn t_f011_003_sigkill_daemon_during_active_pty_survives_and_reattaches_same_line
         worktree_id: None,
         cwd: work_dir,
         program: std::env::current_exe().unwrap().display().to_string(),
-        arguments: current_exe_fixture_args("fixture_pty_worker_entrypoint"),
+        arguments,
         explicit_env,
         resource_kind: ResourceKind::Pty { rows: 24, cols: 80 },
         isolation_mode: IsolationMode::Standard,
@@ -984,6 +1065,7 @@ fn t_f011_005_sigkill_host_after_pty_write_before_receipt_outcome_unknown_zero_r
     let oracle_dir = dir.path().join("oracle");
     fs::create_dir_all(&work_dir).unwrap();
     ensure_private_rendezvous_dir(&runtime_dir).unwrap();
+    let (runtime_dir, work_dir) = (canonical(&runtime_dir), canonical(&work_dir));
     let oracle = ExternalEffectOracle::open(&oracle_dir).unwrap();
 
     let sync_sock_path = dir.path().join("sync.sock");
@@ -996,18 +1078,27 @@ fn t_f011_005_sigkill_host_after_pty_write_before_receipt_outcome_unknown_zero_r
     let run_uuid = ProcessRunUuid::from_u128(0x2222);
     let gen_a = AuthorityGeneration::from_u128(0xAAAA);
 
-    let mut explicit_env = BTreeMap::new();
-    explicit_env.insert(ENV_ROLE.to_owned(), "pty_worker".to_owned());
-    explicit_env.insert(
-        ENV_SYNC_SOCK.to_owned(),
-        sync_sock_path.display().to_string(),
+    let ExplicitLaunch {
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
+        explicit_env,
+        arguments,
+    } = explicit_launch(
+        &runtime_dir,
+        "fixture_pty_worker_entrypoint",
+        &[
+            ("role", "pty_worker"),
+            ("oracle_dir", &oracle_dir.display().to_string()),
+            ("sync_sock", &sync_sock_path.display().to_string()),
+        ],
     );
-    explicit_env.insert(ENV_ORACLE_DIR.to_owned(), oracle_dir.display().to_string());
 
     let spec = HostBootstrapSpec {
-        environment_mode: None,
-        expected_effective_environment_digest: None,
-        allocation_context_digest: None,
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
         runtime_dir: runtime_dir.clone(),
         host_id: HostId::from_u128(10),
         process_id: ProcessId::from_u128(20),
@@ -1022,7 +1113,7 @@ fn t_f011_005_sigkill_host_after_pty_write_before_receipt_outcome_unknown_zero_r
         worktree_id: None,
         cwd: work_dir,
         program: std::env::current_exe().unwrap().display().to_string(),
-        arguments: current_exe_fixture_args("fixture_pty_worker_entrypoint"),
+        arguments,
         explicit_env,
         resource_kind: ResourceKind::Pty { rows: 24, cols: 80 },
         isolation_mode: IsolationMode::Standard,
@@ -1130,6 +1221,7 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
     let work_dir = dir.path().join("work");
     fs::create_dir_all(&work_dir).unwrap();
     ensure_private_rendezvous_dir(&runtime_dir).unwrap();
+    let (runtime_dir, work_dir) = (canonical(&runtime_dir), canonical(&work_dir));
 
     let sync_sock_path = dir.path().join("sync.sock");
     let sync_listener = UnixListener::bind(&sync_sock_path).unwrap();
@@ -1140,17 +1232,26 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
 
     let run_uuid = ProcessRunUuid::from_u128(0x3333);
     let gen_a = AuthorityGeneration::from_u128(0xAAAA);
-    let mut explicit_env = BTreeMap::new();
-    explicit_env.insert(ENV_ROLE.to_owned(), "pty_worker".to_owned());
-    explicit_env.insert(
-        ENV_SYNC_SOCK.to_owned(),
-        sync_sock_path.display().to_string(),
+    let ExplicitLaunch {
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
+        explicit_env,
+        arguments,
+    } = explicit_launch(
+        &runtime_dir,
+        "fixture_pty_worker_entrypoint",
+        &[
+            ("role", "pty_worker"),
+            ("sync_sock", &sync_sock_path.display().to_string()),
+        ],
     );
 
     let spec = HostBootstrapSpec {
-        environment_mode: None,
-        expected_effective_environment_digest: None,
-        allocation_context_digest: None,
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
         runtime_dir: runtime_dir.clone(),
         host_id: HostId::from_u128(1),
         process_id: ProcessId::from_u128(2),
@@ -1165,7 +1266,7 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
         worktree_id: None,
         cwd: work_dir.clone(),
         program: std::env::current_exe().unwrap().display().to_string(),
-        arguments: current_exe_fixture_args("fixture_pty_worker_entrypoint"),
+        arguments,
         explicit_env,
         resource_kind: ResourceKind::Pty { rows: 24, cols: 80 },
         isolation_mode: IsolationMode::Standard,
@@ -1215,6 +1316,7 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
     let dir_svc = local_test_dir("sp-svchk").unwrap();
     let rt_svc = dir_svc.path().join("host");
     ensure_private_rendezvous_dir(&rt_svc).unwrap();
+    let rt_svc = canonical(&rt_svc);
     let sync_svc_path = dir_svc.path().join("sync.sock");
     let sync_svc_listener = UnixListener::bind(&sync_svc_path).unwrap();
     let svc_ctrl_secret = "ctrl-secret-svchk";
@@ -1225,16 +1327,25 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
     )
     .unwrap();
     let run_svc = ProcessRunUuid::from_u128(0x3399);
-    let mut env_svc = BTreeMap::new();
-    env_svc.insert(ENV_ROLE.to_owned(), "pty_worker".to_owned());
-    env_svc.insert(
-        ENV_SYNC_SOCK.to_owned(),
-        sync_svc_path.display().to_string(),
+    let ExplicitLaunch {
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
+        explicit_env,
+        arguments,
+    } = explicit_launch(
+        &rt_svc,
+        "fixture_pty_worker_entrypoint",
+        &[
+            ("role", "pty_worker"),
+            ("sync_sock", &sync_svc_path.display().to_string()),
+        ],
     );
     let svc_bootstrap = HostBootstrapSpec {
-        environment_mode: None,
-        expected_effective_environment_digest: None,
-        allocation_context_digest: None,
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
         runtime_dir: rt_svc.clone(),
         host_id: HostId::from_u128(11),
         process_id: ProcessId::from_u128(22),
@@ -1249,8 +1360,8 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
         worktree_id: None,
         cwd: work_dir.clone(),
         program: std::env::current_exe().unwrap().display().to_string(),
-        arguments: current_exe_fixture_args("fixture_pty_worker_entrypoint"),
-        explicit_env: env_svc,
+        arguments,
+        explicit_env,
         resource_kind: ResourceKind::Service,
         isolation_mode: IsolationMode::Standard,
         strict_spec: None,
@@ -1291,6 +1402,7 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
     let dir2 = local_test_dir("sp-tree").unwrap();
     let rt2 = dir2.path().join("host");
     ensure_private_rendezvous_dir(&rt2).unwrap();
+    let rt2 = canonical(&rt2);
     let sock2_path = dir2.path().join("sync2.sock");
     let listener2 = UnixListener::bind(&sock2_path).unwrap();
 
@@ -1299,14 +1411,26 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
     store_control_secret(&sec2_path, &HostControlSecret::new(sec_tree).unwrap()).unwrap();
 
     let run2 = ProcessRunUuid::from_u128(0x4444);
-    let mut env2 = BTreeMap::new();
-    env2.insert(ENV_ROLE.to_owned(), "descendant_tree".to_owned());
-    env2.insert(ENV_SYNC_SOCK.to_owned(), sock2_path.display().to_string());
+    let ExplicitLaunch {
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
+        explicit_env,
+        arguments,
+    } = explicit_launch(
+        &rt2,
+        "fixture_descendant_tree_entrypoint",
+        &[
+            ("role", "descendant_tree"),
+            ("sync_sock", &sock2_path.display().to_string()),
+        ],
+    );
 
     let spec2 = HostBootstrapSpec {
-        environment_mode: None,
-        expected_effective_environment_digest: None,
-        allocation_context_digest: None,
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
         runtime_dir: rt2.clone(),
         host_id: HostId::from_u128(2),
         process_id: ProcessId::from_u128(3),
@@ -1321,8 +1445,8 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
         worktree_id: None,
         cwd: work_dir,
         program: std::env::current_exe().unwrap().display().to_string(),
-        arguments: current_exe_fixture_args("fixture_descendant_tree_entrypoint"),
-        explicit_env: env2,
+        arguments,
+        explicit_env,
         resource_kind: ResourceKind::Service,
         isolation_mode: IsolationMode::Standard,
         strict_spec: None,
@@ -1397,6 +1521,7 @@ fn t_f011_008_t_f011_004_spool_redaction_gap_and_zero_model() {
     let work_dir = dir.path().join("work");
     fs::create_dir_all(&work_dir).unwrap();
     ensure_private_rendezvous_dir(&runtime_dir).unwrap();
+    let (runtime_dir, work_dir) = (canonical(&runtime_dir), canonical(&work_dir));
 
     let sync_sock_path = dir.path().join("sync.sock");
     let sync_listener = UnixListener::bind(&sync_sock_path).unwrap();
@@ -1414,17 +1539,26 @@ fn t_f011_008_t_f011_004_spool_redaction_gap_and_zero_model() {
 
     let run_uuid = ProcessRunUuid::from_u128(0x5555);
     let gen_a = AuthorityGeneration::from_u128(0xAAAA);
-    let mut explicit_env = BTreeMap::new();
-    explicit_env.insert(ENV_ROLE.to_owned(), "pty_worker".to_owned());
-    explicit_env.insert(
-        ENV_SYNC_SOCK.to_owned(),
-        sync_sock_path.display().to_string(),
+    let ExplicitLaunch {
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
+        explicit_env,
+        arguments,
+    } = explicit_launch(
+        &runtime_dir,
+        "fixture_pty_worker_entrypoint",
+        &[
+            ("role", "pty_worker"),
+            ("sync_sock", &sync_sock_path.display().to_string()),
+        ],
     );
 
     let spec = HostBootstrapSpec {
-        environment_mode: None,
-        expected_effective_environment_digest: None,
-        allocation_context_digest: None,
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
         runtime_dir: runtime_dir.clone(),
         host_id: HostId::from_u128(1),
         process_id: ProcessId::from_u128(2),
@@ -1439,7 +1573,7 @@ fn t_f011_008_t_f011_004_spool_redaction_gap_and_zero_model() {
         worktree_id: None,
         cwd: work_dir,
         program: std::env::current_exe().unwrap().display().to_string(),
-        arguments: current_exe_fixture_args("fixture_pty_worker_entrypoint"),
+        arguments,
         explicit_env,
         resource_kind: ResourceKind::Pty { rows: 24, cols: 80 },
         isolation_mode: IsolationMode::Standard,
@@ -1529,6 +1663,10 @@ fn t_f011_008_t_f011_004_spool_redaction_gap_and_zero_model() {
 }
 
 // T-SEC-03 / T-SEC-04 / Q-05
+//
+// Le lancement strict courant de l'hôte est `StrictServiceV1` : service non PTY, réseau entièrement
+// refusé. La sélectivité réseau du profil (`security-boundaries.md` : sortie refusée sauf vers le
+// proxy d'egress) est prouvée à part par l'exécution directe du profil rendu sous `sandbox-exec`.
 #[cfg(target_os = "macos")]
 #[test]
 fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
@@ -1541,18 +1679,16 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     let tmp_dir = dir.path().join("tmp");
     let prof_dir = dir.path().join("prof");
     let outside_dir = dir.path().join("outside");
-    for d in [
-        &data_root,
-        &socket_dir,
-        &cred_dir,
-        &work_dir,
-        &tmp_dir,
-        &outside_dir,
-    ] {
+    for d in [&data_root, &socket_dir, &cred_dir, &tmp_dir, &outside_dir] {
         fs::create_dir_all(d).unwrap();
     }
+    // Le lancement strict exige un `cwd` privé, un répertoire d'hôte distinct et des chemins
+    // canoniques exacts.
+    ensure_private_rendezvous_dir(&work_dir).unwrap();
     ensure_private_rendezvous_dir(&runtime_dir).unwrap();
     ensure_private_rendezvous_dir(&prof_dir).unwrap();
+    let runtime_dir = runtime_dir.canonicalize().unwrap();
+    let work_dir = work_dir.canonicalize().unwrap();
 
     let data_secret = data_root.join("db.sqlite");
     let sock_secret = socket_dir.join("daemon.sock");
@@ -1580,7 +1716,6 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
         .open(&done_fifo)
         .unwrap();
 
-    let report_path = work_dir.join("probe_report.json");
     let outside_path = outside_dir.join("escape.txt");
     let probe_cfg = StrictProbeConfig {
         allowed_work_dir: work_dir.clone(),
@@ -1592,7 +1727,7 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
         allowed_tcp_port: allowed_addr.port(),
         blocked_tcp_port: blocked_port,
         done_fifo_path: done_fifo,
-        report_path: report_path.clone(),
+        report_path: work_dir.join("probe_report.json"),
     };
     let probe_cfg_path = work_dir.join("probe_cfg.json");
     fs::write(&probe_cfg_path, serde_json::to_vec(&probe_cfg).unwrap()).unwrap();
@@ -1603,12 +1738,6 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
 
     let run_uuid = ProcessRunUuid::from_u128(0x6666);
     let gen_a = AuthorityGeneration::from_u128(0xAAAA);
-    let mut explicit_env = BTreeMap::new();
-    explicit_env.insert(ENV_ROLE.to_owned(), "strict_sandbox_probe".to_owned());
-    explicit_env.insert(
-        ENV_PROBE_CFG.to_owned(),
-        probe_cfg_path.display().to_string(),
-    );
 
     let mut keychain_paths = vec![keychain_dir];
     if let Some(home) = std::env::var_os("HOME") {
@@ -1618,26 +1747,31 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
         }
     }
 
-    let strict_spec = StrictIsolationSpec {
+    let confinement = StrictIsolationSpec {
         profile_kind: IsolationProfileKind::WorkspaceCommand,
         assigned_write_roots: vec![work_dir.clone(), tmp_dir],
         data_root,
         socket_dir,
         keychain_paths,
         declared_credential_paths: vec![cred_dir],
-        egress_proxy_addr: Some(allowed_addr),
+        egress_proxy_addr: None,
         extra_loopback_control_ports: vec![],
-        profile_output_dir: prof_dir,
+        profile_output_dir: runtime_dir.clone(),
     };
-
+    let explicit_env = BTreeMap::from([(String::from("LANG"), String::from("C"))]);
+    let program = std::env::current_exe().unwrap().canonicalize().unwrap();
     let spec = HostBootstrapSpec {
-        environment_mode: None,
-        expected_effective_environment_digest: None,
-        allocation_context_digest: None,
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
+        environment_mode: EnvironmentMode::StrictServiceV1,
+        expected_effective_environment_digest: effective_environment_digest_v1(
+            &explicit_environment_v1(&explicit_env, &work_dir.join("child-tmp")).unwrap(),
+        )
+        .unwrap(),
+        allocation_context_digest: Sha256Digest::from_bytes(b"strict service probe allocation"),
         runtime_dir: runtime_dir.clone(),
         host_id: HostId::from_u128(1),
         process_id: ProcessId::from_u128(2),
-        terminal_id: Some(TerminalId::from_u128(3)),
+        terminal_id: None,
         process_run_uuid: run_uuid,
         authority_generation: gen_a,
         daemon_epoch: DaemonEpoch::new(1),
@@ -1647,12 +1781,12 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
         owner_agent_id: None,
         worktree_id: None,
         cwd: work_dir.clone(),
-        program: std::env::current_exe().unwrap().display().to_string(),
-        arguments: current_exe_fixture_args("fixture_strict_sandbox_probe_entrypoint"),
+        program: program.display().to_string(),
+        arguments: probe_args("probe_cfg", &probe_cfg_path),
         explicit_env,
-        resource_kind: ResourceKind::Pty { rows: 24, cols: 80 },
+        resource_kind: ResourceKind::Service,
         isolation_mode: IsolationMode::Strict,
-        strict_spec: Some(strict_spec.clone()),
+        strict_spec: Some(confinement.clone()),
         isolation_profile_kind: Some(IsolationProfileKind::WorkspaceCommand),
         control_secret_path: secret_path,
         canaries_secret_path: None,
@@ -1661,8 +1795,8 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
         max_volatile_bytes: 4096,
     };
 
-    // 1. Positif : lancement réel du binaire unleash-process-host sous /usr/bin/sandbox-exec dans PTY,
-    // avec secrets injectés dans l'environnement du parent/host pour prouver leur nettoyage effectif.
+    // 1. Positif : lancement réel du binaire unleash-process-host sous /usr/bin/sandbox-exec, avec
+    //    secrets injectés dans l'environnement du parent/host pour prouver qu'aucun n'atteint l'enfant.
     let bootstrap_path = runtime_dir.join("bootstrap.json");
     write_bootstrap(&bootstrap_path, &spec);
     let (mut host_child, _uuid, host_sock, _host_rx) = spawn_real_host_binary(
@@ -1680,7 +1814,7 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     assert_eq!(byte[0], b'1');
 
     let report: StrictProbeReport =
-        serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(&probe_cfg.report_path).unwrap()).unwrap();
     assert!(report.write_inside_ok);
     assert!(report.write_outside_denied);
     assert!(!outside_path.exists());
@@ -1688,7 +1822,8 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     assert!(report.read_socket_dir_denied);
     assert!(report.read_cred_denied);
     assert!(report.read_keychain_denied);
-    assert!(report.allowed_tcp_ok);
+    // `StrictServiceV1` refuse toute sortie réseau, y compris vers le port du proxy de sonde.
+    assert!(!report.allowed_tcp_ok);
     assert!(report.blocked_tcp_denied);
     assert!(report.inherited_secret_env_absent);
 
@@ -1713,20 +1848,106 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     assert_eq!(mf.isolation_mode, IsolationMode::Strict);
     assert_eq!(mf.isolation_backend.as_deref(), Some("macos-seatbelt"));
     assert!(mf.isolation_profile_digest.is_some());
+    assert_eq!(mf.terminal_id, None);
 
-    // 2. Négatifs : backend absent -> IsolationBackendMissing, jamais de repli vers standard
+    // 2. Sélectivité réseau du profil rendu : écriture, lectures et réseau hors mandat refusés,
+    //    le seul port du proxy d'egress autorisé reste joignable.
+    let proxy_profile = StrictIsolationSpec {
+        egress_proxy_addr: Some(allowed_addr),
+        profile_output_dir: prof_dir.clone(),
+        ..confinement.clone()
+    };
+    let profile_path = prof_dir.join("egress-selective.sb");
+    write_private_file_atomic(
+        &profile_path,
+        render_macos_seatbelt_profile(&proxy_profile)
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    let proxy_cfg_path = work_dir.join("probe_cfg_proxy.json");
+    fs::write(
+        &proxy_cfg_path,
+        serde_json::to_vec(&StrictProbeConfig {
+            report_path: work_dir.join("probe_report_proxy.json"),
+            ..probe_cfg
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let mut direct = Command::new("/usr/bin/sandbox-exec")
+        .arg("-f")
+        .arg(&profile_path)
+        .arg("--")
+        .arg(&program)
+        .args(probe_args("probe_cfg", &proxy_cfg_path))
+        .env_clear()
+        .env("LANG", "C")
+        .env("TMPDIR", work_dir.join("child-tmp"))
+        .current_dir(&work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut fifo_signal = fifo_rd.try_clone().unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut byte = [0_u8; 1];
+        let _ = done_tx.send(fifo_signal.read_exact(&mut byte).map(|()| byte[0]));
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let signal = loop {
+        if let Ok(signal) = done_rx.try_recv() {
+            break Some(signal);
+        }
+        if direct.try_wait().unwrap().is_some() {
+            break done_rx.recv_timeout(Duration::from_millis(500)).ok();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "la sonde directe n'a pas signalé sa fin"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let status = direct.wait().unwrap();
+    assert!(
+        matches!(signal, Some(Ok(b'1'))),
+        "la sonde directe n'a pas achevé sa sonde : signal={signal:?}, status={status:?}"
+    );
+    assert!(status.success());
+    let proxy_report: StrictProbeReport =
+        serde_json::from_slice(&fs::read(work_dir.join("probe_report_proxy.json")).unwrap())
+            .unwrap();
+    assert!(proxy_report.write_inside_ok);
+    assert!(proxy_report.write_outside_denied);
+    assert!(!outside_path.exists());
+    assert!(proxy_report.read_data_root_denied);
+    assert!(proxy_report.read_socket_dir_denied);
+    assert!(proxy_report.read_cred_denied);
+    assert!(proxy_report.read_keychain_denied);
+    assert!(proxy_report.allowed_tcp_ok);
+    assert!(proxy_report.blocked_tcp_denied);
+
+    // 3. Négatifs : backend absent -> IsolationBackendMissing, jamais de repli vers standard
     let dir_neg = local_test_dir("sp-neg").unwrap();
     let rt_neg = dir_neg.path().join("host");
     ensure_private_rendezvous_dir(&rt_neg).unwrap();
+    let rt_neg = rt_neg.canonicalize().unwrap();
     let neg_marker = work_dir.join("must_not_exist.txt");
     let neg_secret_path = rt_neg.join(CONTROL_SECRET_FILENAME);
     store_control_secret(&neg_secret_path, &HostControlSecret::new("s-neg").unwrap()).unwrap();
 
+    // Le service strict dépose son profil dans le répertoire d'exécution de son propre hôte.
     let mut neg_spec = spec.clone();
-    neg_spec.runtime_dir = rt_neg;
+    neg_spec.runtime_dir = rt_neg.clone();
     neg_spec.control_secret_path = neg_secret_path;
     neg_spec.program = String::from("/usr/bin/touch");
     neg_spec.arguments = vec![neg_marker.display().to_string()];
+    neg_spec.strict_spec = Some(StrictIsolationSpec {
+        profile_output_dir: rt_neg,
+        ..confinement
+    });
 
     let missing_probe = OsIsolationBackendProbe::with_paths(
         PathBuf::from("/nonexistent/sandbox-exec"),
@@ -1749,7 +1970,7 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     );
     assert!(!neg_marker.exists());
 
-    // 3. Négatif : obligation impossible -> IsolationObligationUnenforceable, zéro lancement
+    // 4. Négatif : obligation impossible -> IsolationObligationUnenforceable, zéro lancement
     let err_unenforceable = ProcessHostServer::start(
         &neg_spec,
         &UnenforceableProbe,
@@ -1841,6 +2062,7 @@ fn t_f011_010_external_sigkill_on_child_observed_by_reconcile_and_shutdown() {
     let work_dir = dir.path().join("work");
     fs::create_dir_all(&work_dir).unwrap();
     ensure_private_rendezvous_dir(&runtime_dir).unwrap();
+    let (runtime_dir, work_dir) = (canonical(&runtime_dir), canonical(&work_dir));
 
     let sync_sock_path = dir.path().join("sync.sock");
     let sync_listener = UnixListener::bind(&sync_sock_path).unwrap();
@@ -1851,17 +2073,26 @@ fn t_f011_010_external_sigkill_on_child_observed_by_reconcile_and_shutdown() {
 
     let run_uuid = ProcessRunUuid::from_u128(0x7777);
     let gen_a = AuthorityGeneration::from_u128(0xAAAA);
-    let mut explicit_env = BTreeMap::new();
-    explicit_env.insert(ENV_ROLE.to_owned(), "pty_worker".to_owned());
-    explicit_env.insert(
-        ENV_SYNC_SOCK.to_owned(),
-        sync_sock_path.display().to_string(),
+    let ExplicitLaunch {
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
+        explicit_env,
+        arguments,
+    } = explicit_launch(
+        &runtime_dir,
+        "fixture_pty_worker_entrypoint",
+        &[
+            ("role", "pty_worker"),
+            ("sync_sock", &sync_sock_path.display().to_string()),
+        ],
     );
 
     let spec = HostBootstrapSpec {
-        environment_mode: None,
-        expected_effective_environment_digest: None,
-        allocation_context_digest: None,
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
         runtime_dir: runtime_dir.clone(),
         host_id: HostId::from_u128(7),
         process_id: ProcessId::from_u128(8),
@@ -1876,7 +2107,7 @@ fn t_f011_010_external_sigkill_on_child_observed_by_reconcile_and_shutdown() {
         worktree_id: None,
         cwd: work_dir.clone(),
         program: std::env::current_exe().unwrap().display().to_string(),
-        arguments: current_exe_fixture_args("fixture_pty_worker_entrypoint"),
+        arguments,
         explicit_env: explicit_env.clone(),
         resource_kind: ResourceKind::Pty { rows: 24, cols: 80 },
         isolation_mode: IsolationMode::Standard,
@@ -2029,19 +2260,35 @@ fn t_f011_010_external_sigkill_on_child_observed_by_reconcile_and_shutdown() {
     let dir_b = local_test_dir("sp-ckb").unwrap();
     let rt_b = dir_b.path().join("host");
     ensure_private_rendezvous_dir(&rt_b).unwrap();
+    let rt_b = canonical(&rt_b);
     let sync_b_path = dir_b.path().join("sync.sock");
     let sync_b_listener = UnixListener::bind(&sync_b_path).unwrap();
     let secret_b = "ctrl-secret-ckb";
     let secret_b_path = rt_b.join(CONTROL_SECRET_FILENAME);
     store_control_secret(&secret_b_path, &HostControlSecret::new(secret_b).unwrap()).unwrap();
     let run_b = ProcessRunUuid::from_u128(0x7788);
-    let mut env_b = BTreeMap::new();
-    env_b.insert(ENV_ROLE.to_owned(), "pty_worker".to_owned());
-    env_b.insert(ENV_SYNC_SOCK.to_owned(), sync_b_path.display().to_string());
+    let ExplicitLaunch {
+        environment_mode,
+        expected_effective_environment_digest,
+        allocation_context_digest,
+        explicit_env,
+        arguments,
+    } = explicit_launch(
+        &rt_b,
+        "fixture_pty_worker_entrypoint",
+        &[
+            ("role", "pty_worker"),
+            ("sync_sock", &sync_b_path.display().to_string()),
+        ],
+    );
     let mut bootstrap_b = spec;
     bootstrap_b.runtime_dir = rt_b.clone();
     bootstrap_b.process_run_uuid = run_b;
-    bootstrap_b.explicit_env = env_b;
+    bootstrap_b.environment_mode = environment_mode;
+    bootstrap_b.expected_effective_environment_digest = expected_effective_environment_digest;
+    bootstrap_b.allocation_context_digest = allocation_context_digest;
+    bootstrap_b.arguments = arguments;
+    bootstrap_b.explicit_env = explicit_env;
     bootstrap_b.control_secret_path = secret_b_path;
     let bs_b = rt_b.join("bootstrap.json");
     write_bootstrap(&bs_b, &bootstrap_b);

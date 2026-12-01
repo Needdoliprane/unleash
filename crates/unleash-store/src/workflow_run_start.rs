@@ -338,7 +338,13 @@ fn prepare_start(
     )?;
     require_revision(envelope, run.mission_revision, plan.mission_revision)?;
     plan.require_current_project_scopes(project, run.project_revision, envelope.command_id)?;
-    let entry = plan.start_entry(conn, config, project, evaluate)?;
+    let entry = plan.start_entry(
+        conn,
+        config,
+        project,
+        RunId::from_uuid(envelope.aggregate_id),
+        evaluate,
+    )?;
     Ok(PreparedRunStart {
         caller: caller.clone(),
         epoch: daemon.daemon_epoch,
@@ -399,6 +405,7 @@ pub(crate) fn commit_tx(
     {
         verdict.revalidate_pin(tx, project)?;
     }
+    prepared.plan.revalidate_late_bindings(tx, config, id)?;
     record_start(tx, config, now, envelope, prepared, events)
 }
 

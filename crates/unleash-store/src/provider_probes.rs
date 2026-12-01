@@ -24,8 +24,8 @@ use unleash_domain::{
     ProjectId, ProviderProbeId, ReceiptId, Revision, RunId, SecretRef, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    EventCausationKind, ProviderDialectKind, ProviderServerManagement, Sensitivity,
-    canonical_sha256,
+    EventCausationKind, ProviderDialectKind, ProviderPricing, ProviderServerManagement,
+    Sensitivity, canonical_sha256,
 };
 
 // Banc de génération partagé par inclusion ; les autres cas vivent dans les tests d'intégration.
@@ -208,6 +208,9 @@ pub struct ProviderProbeContext {
     pub profile: ProbeProfileSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ollama_endpoint: Option<OllamaProbeEndpoint>,
+    /// Destination distante approuvée figée par un transport distant qualifié (REQ-MODEL-015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_endpoint: Option<RemoteProbeEndpoint>,
     /// Révision du scope.
     pub scope_revision: Revision,
     /// Révision de politique de sécurité.
@@ -226,6 +229,20 @@ struct OllamaProbeEndpoint {
     normalized_url: String,
     host: String,
     port: u16,
+}
+
+/// Destination distante approuvée figée dans le contexte d'une sonde.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoteProbeEndpoint {
+    /// Endpoint normalisé du profil versionné, lié par le mandat.
+    pub(crate) normalized_url: String,
+    /// Hôte autorisé.
+    pub(crate) host: String,
+    /// Port autorisé.
+    pub(crate) port: u16,
+    /// Route native canonique contactée.
+    pub(crate) route: String,
 }
 
 /// Projection interne, dont le digest ne dépend jamais d'une lecture client.
@@ -288,6 +305,13 @@ impl PreparedProviderProbe {
             resources.push(json!({
                 "kind":"network_endpoint","value":{"host":endpoint.host,
                     "port":endpoint.port,"is_private_or_loopback":true}
+            }));
+        }
+        // REQ-MODEL-015 : l'autorité du courtier doit admettre la destination distante exacte.
+        if let Some(endpoint) = &self.context.remote_endpoint {
+            resources.push(json!({
+                "kind":"network_endpoint","value":{"host":endpoint.host,
+                    "port":endpoint.port,"is_private_or_loopback":false}
             }));
         }
         Value::Array(resources)
@@ -415,6 +439,74 @@ fn profile(conn: &Connection, reference: &str) -> Result<ProbeProfileSnapshot, S
     })
 }
 
+/// État tarifaire USD applicable d'un profil distant sur la fenêtre demandée (REQ-MODEL-006/011).
+///
+/// Un tarif distant exige la devise `USD` (celle des comptes budgétaires) ainsi que les taux
+/// d'entrée et de sortie explicitement renseignés : `None` reste inconnu, jamais zéro.
+pub(crate) fn remote_pricing_status(
+    conn: &Connection,
+    preparation: &ProviderProbePreparation,
+    deadline_ms: i64,
+) -> Result<crate::PricingCheckStatus, StoreError> {
+    let identity = preparation
+        .requested_profile_id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| invalid("UUID du profil non canonique"))?;
+    let configured =
+        crate::provider_profiles::resolve(conn, identity, preparation.requested_profile_version)?
+            .ok_or_else(|| invalid("version exacte du profil absente"))?;
+    let (ProviderPricing::UserImport { entry, .. } | ProviderPricing::UserDeclared { entry, .. }) =
+        configured.configuration.payload.pricing()
+    else {
+        return Ok(crate::PricingCheckStatus::Missing);
+    };
+    if entry.currency != "USD"
+        || entry.input_micros_per_million.is_none()
+        || entry.output_micros_per_million.is_none()
+    {
+        return Ok(crate::PricingCheckStatus::Missing);
+    }
+    if integer(entry.valid_until_ms)? < deadline_ms {
+        return Ok(crate::PricingCheckStatus::Stale {
+            stale_policy_warn: false,
+        });
+    }
+    Ok(crate::PricingCheckStatus::Valid)
+}
+
+fn ensure_remote_pricing_valid(
+    tx: &Transaction<'_>,
+    preparation: &ProviderProbePreparation,
+    profile: &ProbeProfileSnapshot,
+    deadline: i64,
+) -> Result<(), StoreError> {
+    if profile.declared_locality != DataLocality::ApprovedRemote {
+        return Ok(());
+    }
+    match remote_pricing_status(tx, preparation, deadline)? {
+        crate::PricingCheckStatus::Valid => {}
+        crate::PricingCheckStatus::Missing => {
+            return Err(StoreError::PricingUnknown {
+                model_id: preparation.resolved_model_id.clone(),
+            });
+        }
+        crate::PricingCheckStatus::Stale { .. } => {
+            return Err(invalid(
+                "tarification distante non valable sur la fenêtre du probe",
+            ));
+        }
+    }
+    if profile
+        .price_valid_until_ms
+        .is_none_or(|until| until.as_i64() < deadline)
+    {
+        return Err(invalid(
+            "tarification distante non valable sur la fenêtre du probe",
+        ));
+    }
+    Ok(())
+}
+
 fn ollama_endpoint(
     tx: &Transaction<'_>,
     preparation: &ProviderProbePreparation,
@@ -431,7 +523,11 @@ fn ollama_endpoint(
         || payload.dialect().version != 1
         || payload.server_management() != ProviderServerManagement::UnleashManaged
         || payload.locality() != DataLocality::LocalOnly
-        || preparation.locality != DataLocality::LocalOnly
+        // Une sonde `approved_remote` accepte aussi le placement local, le plus strict.
+        || !matches!(
+            preparation.locality,
+            DataLocality::LocalOnly | DataLocality::ApprovedRemote
+        )
         || !preparation.secret_refs.is_empty()
     {
         return Ok(None);
@@ -446,6 +542,34 @@ fn ollama_endpoint(
         normalized_url: destination.normalized_endpoint().to_owned(),
         host: destination.host().to_owned(),
         port: destination.port(),
+    }))
+}
+
+/// Destination distante approuvée que le transport qualifié d'un profil autorise pour une
+/// préparation, s'il en existe un ; `None` pour tout autre profil ou localité.
+pub(crate) fn remote_endpoint(
+    tx: &Transaction<'_>,
+    preparation: &ProviderProbePreparation,
+) -> Result<Option<RemoteProbeEndpoint>, StoreError> {
+    let identity = preparation
+        .requested_profile_id
+        .parse()
+        .map_err(|_| invalid("identité du profil distant invalide"))?;
+    let Some(profile) =
+        crate::provider_profiles::resolve(tx, identity, preparation.requested_profile_version)?
+    else {
+        return Ok(None);
+    };
+    let Some(qualification) =
+        crate::provider_probe_generation::placement::qualification(&profile, preparation.locality)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(RemoteProbeEndpoint {
+        normalized_url: qualification.destination.normalized_endpoint().to_owned(),
+        host: qualification.destination.host().to_owned(),
+        port: qualification.destination.port(),
+        route: qualification.route,
     }))
 }
 
@@ -580,15 +704,7 @@ pub(crate) fn prepare_tx(
         .checked_add(integer(preparation.limits.timeout_ms)?)
         .ok_or_else(|| invalid("deadline probe hors plage"))?;
     let deadline = deadline.min(grant.expires_at_ms.as_i64());
-    if profile.declared_locality == DataLocality::ApprovedRemote
-        && profile
-            .price_valid_until_ms
-            .is_none_or(|until| until.as_i64() < deadline)
-    {
-        return Err(invalid(
-            "tarification distante non valable sur la fenêtre du probe",
-        ));
-    }
+    ensure_remote_pricing_valid(tx, preparation, &profile, deadline)?;
     let scope: i64 = if let Some(project) = project {
         tx.query_row(
             "SELECT revision FROM projects WHERE project_id=?1 AND state='active'",
@@ -607,8 +723,18 @@ pub(crate) fn prepare_tx(
     } else {
         None
     };
+    let remote_endpoint = if ollama_endpoint.is_none() {
+        remote_endpoint(tx, preparation)?
+    } else {
+        None
+    };
     let context = ProviderProbeContext {
-        schema_version: if ollama_endpoint.is_some() { 2 } else { 1 },
+        schema_version: match (&ollama_endpoint, &remote_endpoint) {
+            (None, None) => 1,
+            (Some(_), None) => 2,
+            (None, Some(_)) => 3,
+            (Some(_), Some(_)) => return Err(invalid("contexte probe à double destination")),
+        },
         probe_id: probe,
         command_receipt_id: receipt,
         actor_id: actor.clone(),
@@ -622,6 +748,7 @@ pub(crate) fn prepare_tx(
         preparation: preparation.clone(),
         profile,
         ollama_endpoint,
+        remote_endpoint,
         scope_revision: Revision::new(
             u64::try_from(scope).map_err(|_| invalid("scope probe corrompu"))?,
         ),
@@ -653,10 +780,11 @@ pub(crate) fn read_context(
     row.map(|(json, digest)| {
         let context: ProviderProbeContext = serde_json::from_str(&json)?;
         let digest: Sha256Digest = digest.parse()?;
-        let expected_version = if context.ollama_endpoint.is_some() {
-            2
-        } else {
-            1
+        let expected_version = match (&context.ollama_endpoint, &context.remote_endpoint) {
+            (None, None) => 1,
+            (Some(_), None) => 2,
+            (None, Some(_)) => 3,
+            (Some(_), Some(_)) => return Err(invalid("contexte probe durable divergent")),
         };
         if context.probe_id != probe
             || context.schema_version != expected_version
@@ -778,6 +906,11 @@ pub(crate) fn verify_frozen_inputs(
         && ollama_endpoint(tx, &context.preparation)?.as_ref() != Some(expected)
     {
         return Err(invalid("destination Ollama différente du profil figé"));
+    }
+    if let Some(expected) = &context.remote_endpoint
+        && remote_endpoint(tx, &context.preparation)?.as_ref() != Some(expected)
+    {
+        return Err(invalid("destination distante différente du profil figé"));
     }
     for subject in [context.principal_id.as_str(), context.actor_id.as_str()] {
         ensure_subject_not_blocked_tx(tx, SubjectKind::Actor, subject, context.project_id)
@@ -927,6 +1060,21 @@ pub(crate) fn validate_admission_budgets(
             return Err(StoreError::BudgetExhausted { account_id });
         }
         return Ok(());
+    }
+    if context.profile.declared_locality == DataLocality::ApprovedRemote {
+        match remote_pricing_status(tx, &context.preparation, context.deadline.as_i64())? {
+            crate::PricingCheckStatus::Valid => {}
+            crate::PricingCheckStatus::Missing => {
+                return Err(StoreError::PricingUnknown {
+                    model_id: context.preparation.resolved_model_id.clone(),
+                });
+            }
+            crate::PricingCheckStatus::Stale { .. } => {
+                return Err(StoreError::PricingStale {
+                    pricing_version: context.profile.pricing_version.clone(),
+                });
+            }
+        }
     }
     let [budget] = budgets else {
         return Err(invalid("budget du probe absent ou multiple"));

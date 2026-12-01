@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Schéma SQLite courant (REQ-PERSIST-005) : union des catalogues des lignées M2, M3 et M4.
+-- Schéma SQLite courant (REQ-PERSIST-005, schéma 32, ADR-23) : union des catalogues des lignées M2, M3 et M4.
 -- Inclut `backup_requests` (5 motifs de blocage), `workflow_versions.publication_project_id`,
--- les tables de découverte F009 ainsi que `integration_candidates` et `integration_preparations` (F010).
+-- `terminal_release_dispositions`, les tables de découverte F009, `integration_candidates` et `integration_preparations` (F010).
 
 CREATE TABLE action_dispatches (
     dispatch_id TEXT PRIMARY KEY,
@@ -904,8 +904,26 @@ CREATE TABLE provider_profiles (
     price_valid_until_ms INTEGER,
     source_kind TEXT NOT NULL CHECK (source_kind IN ('ovpt_release', 'user_import', 'user_declared')),
     pricing_stale_policy TEXT NOT NULL DEFAULT 'block' CHECK (pricing_stale_policy IN ('block', 'warn')),
-    created_at_ms INTEGER NOT NULL
-, profile_id TEXT, profile_version INTEGER CHECK(profile_version IS NULL OR profile_version>=1), config_object_hash TEXT REFERENCES object_records(object_hash), config_digest TEXT, config_json TEXT, preparation_digest TEXT, scope_kind TEXT CHECK(scope_kind IS NULL OR scope_kind IN ('user','project')), scope_owner_key TEXT, principal_id TEXT REFERENCES principals(principal_id), actor_id TEXT, receipt_id TEXT REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED, catalog_id TEXT, catalog_version TEXT) STRICT;
+    created_at_ms INTEGER NOT NULL,
+    -- Identité configurée : toujours présente (REQ-MODEL-012). Une ligne sans elle est refusée à
+    -- l'écriture ; aucune lecture ne tient la seule référence pour une version configurée.
+    profile_id TEXT NOT NULL CHECK (length(profile_id) > 0),
+    profile_version INTEGER NOT NULL CHECK (profile_version >= 1),
+    config_object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    config_digest TEXT NOT NULL CHECK (length(config_digest) > 0),
+    config_json TEXT NOT NULL CHECK (json_valid(config_json)),
+    preparation_digest TEXT NOT NULL CHECK (length(preparation_digest) > 0),
+    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('user','project')),
+    scope_owner_key TEXT NOT NULL CHECK (length(scope_owner_key) > 0),
+    principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    actor_id TEXT NOT NULL,
+    receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    catalog_id TEXT,
+    catalog_version TEXT,
+    CHECK (scope_kind != 'user' OR scope_owner_key = 'default'),
+    CHECK ((catalog_id IS NULL AND catalog_version IS NULL)
+        OR (catalog_id IS NOT NULL AND catalog_version IS NOT NULL AND length(catalog_id) > 0))
+) STRICT;
 
 CREATE TABLE provider_service_launches (
  launch_id TEXT PRIMARY KEY,
@@ -1611,9 +1629,9 @@ CREATE TABLE integration_preparations (
     observation_json TEXT CHECK (observation_json IS NULL OR json_type(observation_json) = 'object'),
     UNIQUE (actor_id, command_id)
 ) STRICT;
-CREATE UNIQUE INDEX configured_provider_profile_receipt ON provider_profiles(receipt_id) WHERE receipt_id IS NOT NULL;
+CREATE UNIQUE INDEX configured_provider_profile_receipt ON provider_profiles(receipt_id);
 
-CREATE UNIQUE INDEX configured_provider_profile_version ON provider_profiles(profile_id,profile_version) WHERE profile_id IS NOT NULL;
+CREATE UNIQUE INDEX configured_provider_profile_version ON provider_profiles(profile_id,profile_version);
 
 CREATE INDEX idx_alerts_project
     ON alerts (project_id, state, created_at_ms DESC);
@@ -2121,21 +2139,16 @@ BEGIN SELECT RAISE(ABORT,'terminal retirement requires exact causal internal obs
 
 CREATE TRIGGER terminal_allocation_durable BEFORE DELETE ON terminal_allocations BEGIN SELECT RAISE(ABORT,'terminal preparation durable'); END;
 
-CREATE TRIGGER configured_provider_profile_complete BEFORE INSERT ON provider_profiles
-WHEN NOT((NEW.profile_id IS NULL AND NEW.profile_version IS NULL AND NEW.config_object_hash IS NULL AND NEW.config_digest IS NULL AND NEW.config_json IS NULL AND NEW.preparation_digest IS NULL AND NEW.scope_kind IS NULL AND NEW.scope_owner_key IS NULL AND NEW.principal_id IS NULL AND NEW.actor_id IS NULL AND NEW.receipt_id IS NULL AND NEW.catalog_id IS NULL AND NEW.catalog_version IS NULL)
- OR (NEW.profile_id IS NOT NULL AND NEW.profile_version IS NOT NULL AND NEW.config_object_hash IS NOT NULL AND NEW.config_digest IS NOT NULL AND NEW.config_json IS NOT NULL AND NEW.preparation_digest IS NOT NULL AND NEW.scope_kind IS NOT NULL AND NEW.scope_owner_key IS NOT NULL AND length(NEW.scope_owner_key)>0 AND NEW.principal_id IS NOT NULL AND NEW.actor_id IS NOT NULL AND NEW.receipt_id IS NOT NULL AND ((NEW.catalog_id IS NULL AND NEW.catalog_version IS NULL) OR (NEW.catalog_id IS NOT NULL AND NEW.catalog_version IS NOT NULL)) AND (NEW.scope_kind!='user' OR NEW.scope_owner_key='default')))
-BEGIN SELECT RAISE(ABORT,'configured provider profile metadata incomplete'); END;
-
 CREATE TRIGGER configured_provider_profile_sequence BEFORE INSERT ON provider_profiles
-WHEN NEW.profile_id IS NOT NULL AND (NEW.profile_version!=(SELECT COALESCE(MAX(profile_version),0)+1 FROM provider_profiles WHERE profile_id=NEW.profile_id)
- OR EXISTS(SELECT 1 FROM provider_profiles WHERE profile_id=NEW.profile_id AND (scope_kind!=NEW.scope_kind OR scope_owner_key!=NEW.scope_owner_key)))
+WHEN NEW.profile_version!=(SELECT COALESCE(MAX(profile_version),0)+1 FROM provider_profiles WHERE profile_id=NEW.profile_id)
+ OR EXISTS(SELECT 1 FROM provider_profiles WHERE profile_id=NEW.profile_id AND (scope_kind!=NEW.scope_kind OR scope_owner_key!=NEW.scope_owner_key))
 BEGIN SELECT RAISE(ABORT,'configured provider profile version or scope invalid'); END;
 
+-- Une version de profil configurée est immuable (REQ-MODEL-012) : aucune ligne n'est mise à jour.
 CREATE TRIGGER configured_provider_profile_immutable BEFORE UPDATE ON provider_profiles
-WHEN OLD.profile_id IS NOT NULL OR NEW.profile_id IS NOT NULL OR NEW.profile_version IS NOT NULL OR NEW.config_object_hash IS NOT NULL OR NEW.config_digest IS NOT NULL OR NEW.config_json IS NOT NULL OR NEW.preparation_digest IS NOT NULL OR NEW.scope_kind IS NOT NULL OR NEW.scope_owner_key IS NOT NULL OR NEW.principal_id IS NOT NULL OR NEW.actor_id IS NOT NULL OR NEW.receipt_id IS NOT NULL OR NEW.catalog_id IS NOT NULL OR NEW.catalog_version IS NOT NULL
-BEGIN SELECT RAISE(ABORT,'configured provider profile immutable; legacy cannot be promoted'); END;
+BEGIN SELECT RAISE(ABORT,'configured provider profile immutable'); END;
 
-CREATE TRIGGER configured_provider_profile_no_delete BEFORE DELETE ON provider_profiles WHEN OLD.profile_id IS NOT NULL
+CREATE TRIGGER configured_provider_profile_no_delete BEFORE DELETE ON provider_profiles
 BEGIN SELECT RAISE(ABORT,'configured provider profile immutable'); END;
 
 CREATE TRIGGER configured_provider_catalog_immutable BEFORE UPDATE ON model_catalog_snapshots
@@ -2442,19 +2455,43 @@ CREATE TRIGGER terminal_release_transition BEFORE UPDATE ON terminal_release_int
  WHEN NOT(NEW.revision=OLD.revision+1 AND (
   (OLD.state='prepared' AND NEW.state IN ('retire_resolved','outcome_unknown') AND NEW.dispatch_id IS NOT NULL)
   OR(OLD.state='retire_resolved' AND NEW.state IN ('observed','outcome_unknown') AND NEW.dispatch_id IS OLD.dispatch_id)
-  OR(OLD.state='outcome_unknown' AND NEW.state='disposed' AND NEW.dispatch_id IS OLD.dispatch_id
-   AND EXISTS(SELECT 1 FROM actions a WHERE a.action_id=OLD.action_id AND a.state='outcome_unknown')
+  OR(OLD.state IN ('retire_resolved','outcome_unknown') AND NEW.state='disposed' AND NEW.dispatch_id IS OLD.dispatch_id
+   AND EXISTS(SELECT 1 FROM actions a WHERE a.action_id=OLD.action_id AND a.state='observed_success')
    AND EXISTS(SELECT 1 FROM object_records o JOIN object_references f ON f.object_hash=o.object_hash
     WHERE o.object_hash=NEW.observation_object_hash AND o.state='live' AND f.state='live'
-     AND f.owner_kind='terminal_release_observation' AND f.owner_id=OLD.action_id AND f.source_field=OLD.dispatch_id)
-   AND EXISTS(SELECT 1 FROM events e WHERE e.event_id=NEW.disposition_event_id
-    AND e.event_type='TerminalReleaseHistoricalAttested' AND e.aggregate_type='terminal_control_intent'
-    AND e.aggregate_id=OLD.action_id AND e.aggregate_revision=NEW.revision AND e.causation_kind='command'
-    AND e.causation_receipt_id=OLD.receipt_id AND e.actor_id=OLD.actor_id
-    AND e.project_id=json_extract(OLD.context_json,'$.project_id') AND e.correlation_id=OLD.terminal_id
-    AND e.payload_state='full' AND json_extract(e.payload_json,'$.context_digest')=OLD.context_digest
-    AND json_extract(e.payload_json,'$.dispatch_id')=OLD.dispatch_id
-    AND json_extract(e.payload_json,'$.observation_object_hash')=NEW.observation_object_hash))
+     AND f.owner_kind='action' AND f.owner_id=OLD.action_id
+     AND f.source_field='terminal_release_history:'||OLD.dispatch_id)
+   AND EXISTS(SELECT 1 FROM events h WHERE h.event_type='TerminalReleaseHistoryObserved'
+    AND h.aggregate_type='action' AND h.aggregate_id=OLD.action_id
+    AND h.causation_kind='command' AND h.causation_receipt_id=OLD.receipt_id
+    AND h.project_id=json_extract(OLD.context_json,'$.project_id') AND h.correlation_id=OLD.terminal_id
+    AND h.payload_state='full' AND json_extract(h.payload_json,'$.context_digest')=OLD.context_digest
+    AND json_extract(h.payload_json,'$.dispatch_id')=OLD.dispatch_id
+    AND json_extract(h.payload_json,'$.observation_object_hash')=NEW.observation_object_hash)
+   AND EXISTS(SELECT 1 FROM events e JOIN events r ON r.event_id=e.causation_id
+    JOIN events hr ON hr.event_type='TerminalReleaseHistoryReferenced'
+     AND hr.aggregate_type='action' AND hr.aggregate_id=OLD.action_id
+     AND hr.causation_kind='command'
+     AND hr.causation_receipt_id=json_extract(e.payload_json,'$.history_receipt_id')
+     AND hr.project_id=json_extract(OLD.context_json,'$.project_id')
+     AND hr.correlation_id=OLD.terminal_id
+     AND hr.payload_state='full'
+     AND json_extract(hr.payload_json,'$.source_action_id')=OLD.action_id
+     AND json_extract(hr.payload_json,'$.source_dispatch_id')=OLD.dispatch_id
+     AND json_extract(hr.payload_json,'$.observation_object_hash')=NEW.observation_object_hash
+    WHERE e.event_id=NEW.disposition_event_id
+     AND e.event_type='TerminalReleaseDispositionRecorded' AND e.aggregate_type='terminal_control'
+     AND e.aggregate_id=OLD.terminal_id AND e.aggregate_revision=OLD.control_revision+1
+     AND e.causation_kind='event' AND e.causation_receipt_id IS NULL
+     AND e.project_id=json_extract(OLD.context_json,'$.project_id') AND e.correlation_id=OLD.terminal_id
+     AND e.payload_state='full'
+     AND json_extract(e.payload_json,'$.source_action_id')=OLD.action_id
+     AND json_extract(e.payload_json,'$.source_dispatch_id')=OLD.dispatch_id
+     AND json_extract(e.payload_json,'$.source_receipt_id')=OLD.receipt_id
+     AND json_extract(e.payload_json,'$.observation_object_hash')=NEW.observation_object_hash
+     AND r.event_type='ActionReconciled' AND r.aggregate_type='action'
+     AND r.aggregate_id=OLD.action_id AND r.causation_kind='command'
+     AND r.command_id=e.command_id AND r.command_actor_id=e.command_actor_id))
   OR(OLD.state='prepared' AND NEW.state='not_dispatched' AND NEW.dispatch_id IS NULL
    AND NOT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id=OLD.action_id)
    AND NOT EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id=OLD.action_id)

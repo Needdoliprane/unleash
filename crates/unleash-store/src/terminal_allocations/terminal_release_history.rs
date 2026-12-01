@@ -22,8 +22,10 @@ use crate::{
     BrokerActionSnapshot, BrokerCause, BrokerIntent, CallerAuthority, DaemonStateRow, StoreError,
 };
 
+pub(crate) mod disposition;
 pub(crate) mod route;
 mod seal;
+pub use disposition::TERMINAL_RELEASE_DISPOSITION_PREFIX;
 pub use route::{
     TERMINAL_RELEASE_HISTORY_PREFIX, TerminalReleaseReconcilePlan,
     TerminalReleaseReconciliationResult,
@@ -74,6 +76,23 @@ pub fn qualify_terminal_release_history_source(
     caller: &CallerAuthority,
     target: TerminalReleaseHistoryTarget,
 ) -> Result<TerminalReleaseHistorySource, StoreError> {
+    qualify_source(conn, caller, target, false)
+}
+
+pub(super) fn qualify_terminal_release_history_source_for_read(
+    conn: &Connection,
+    caller: &CallerAuthority,
+    target: TerminalReleaseHistoryTarget,
+) -> Result<TerminalReleaseHistorySource, StoreError> {
+    qualify_source(conn, caller, target, true)
+}
+
+fn qualify_source(
+    conn: &Connection,
+    caller: &CallerAuthority,
+    target: TerminalReleaseHistoryTarget,
+    allow_disposed: bool,
+) -> Result<TerminalReleaseHistorySource, StoreError> {
     crate::policies_secrets::require_reconciler(caller, "ReconcileProcess")?;
     let daemon = read_daemon_state_conn(conn)?;
     let record = visible_release(conn, caller, target)?;
@@ -97,11 +116,15 @@ pub fn qualify_terminal_release_history_source(
     }
     let broker =
         crate::broker_writer::inspect_action_conn(conn, target.action_id)?.ok_or_else(hidden)?;
-    if broker.state != ActionState::OutcomeUnknown
-        || !matches!(
+    let eligible_unknown = broker.state == ActionState::OutcomeUnknown
+        && matches!(
             record.state,
             TerminalReleaseState::RetireResolved | TerminalReleaseState::OutcomeUnknown
-        )
+        );
+    let eligible_disposed = allow_disposed
+        && broker.state == ActionState::ObservedSuccess
+        && record.state == TerminalReleaseState::Disposed;
+    if !(eligible_unknown || eligible_disposed)
         || record.dispatch_id != Some(target.dispatch_id)
         || broker.dispatch_id != Some(target.dispatch_id)
     {
@@ -122,7 +145,7 @@ pub fn qualify_terminal_release_history_source(
         validate_historical_dispatch(conn, &broker, &intent, target.dispatch_id)?;
     let key = TerminalReleaseNativeKey {
         header: HistoricalTransferHeader {
-            protocol_version: 1,
+            protocol_version: unleash_protocol::HOST_PROTOCOL_VERSION,
             process_run_uuid: c.process_run_uuid,
             authority_generation: c.authority_generation,
             daemon_epoch: c.daemon_epoch,

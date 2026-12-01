@@ -362,7 +362,8 @@ pub(crate) fn first_phase(
         "payload_digest":record.payload_digest(),"reconcile_strategy":"observe_then_decide","effects_class":"model_dispatch",
         "scope_revision":c.scope_revision,"policy_revision":c.policy_revision,"lineage_fence":fence,
         "action_deadline":c.deadline,"isolation_requirements":{"mode":isolation.as_str(),"require_process_confinement":false,"required_capabilities":[]},
-        "secret_refs":[],"provenance":{"origin":"engine_internal"},
+        // REQ-MODEL-015 REQ-SEC-003 : une sonde distante porte la seule référence opaque de son profil.
+        "secret_refs":c.preparation.secret_refs,"provenance":{"origin":"engine_internal"},
     }).as_object().unwrap().clone();
     Ok(BrokerPhaseRequest {
         authority_generation: c.authority_generation,

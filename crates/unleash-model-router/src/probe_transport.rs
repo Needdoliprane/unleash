@@ -1,0 +1,529 @@
+//! One generation probe to an approved remote destination, through the caller's broker.
+//! The caller owns admission, placement evidence, budget and final resource disposition.
+//! REQ-MODEL-015 : la destination est celle de la preuve de placement ; le transport n'ajoute
+//! ni proxy implicite, ni redirection suivie, ni essai renouvelé.
+//!
+//! Deux responsabilités, deux frontières : ce module fige la requête, lie l'intention du
+//! courtier à cette requête et prend le permis du dispatch avant tout effet ; l'échange
+//! HTTP+SSE lui-même vit dans `exchange`, délégué et remplaçable sans toucher aux témoins.
+
+mod exchange;
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use unleash_action_broker::{
+    ActionBrokerError, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort,
+    ActionIntent, ActionReceipt, AuthorizationDecision, BoxFuture, EffectsClass, ExecutorKind,
+    NormalizedResourceRef, ResolvedSecret,
+};
+use unleash_domain::{ActionId, ClockPort, DataLocality, DispatchId, SecretRef, Sha256Digest};
+use unleash_protocol::provider_probe::{
+    ProbeUsage, REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE, RemoteProbeDialect,
+    RemoteProbePlacement, RemoteProbeRequestBinding, admitted_remote_probe_digest,
+};
+use zeroize::Zeroizing;
+
+use crate::transport::{BrokerDispatch, ProfileRef, TransportError};
+
+use exchange::{Exchanged, FrozenExchange, exchange};
+
+const MAX_BODY: usize = 65_536;
+const MAX_MODEL: usize = 256;
+const PROVIDER_PROBE_VERB: &str = "model.provider_probe";
+const BINDING_REJECTED: &str = "remote_probe_binding_rejected";
+
+/// Limites temporelles d'une sonde admise.
+#[derive(Debug, Clone, Copy)]
+pub struct ProbeLimits {
+    /// Délai maximal d'établissement de la connexion, en millisecondes.
+    pub connect_ms: u64,
+    /// Délai maximal de l'échange entier, en millisecondes.
+    pub total_ms: u64,
+}
+
+/// Entrées exactes d'une admission distante que le transport fige.
+pub struct AdmittedProbe<'a> {
+    /// Placement retenu par l'admission durable.
+    pub placement: &'a RemoteProbePlacement,
+    /// Dialecte qualifié.
+    pub dialect: RemoteProbeDialect,
+    /// Hôte autorisé.
+    pub host: &'a str,
+    /// Fournisseur configuré.
+    pub provider: &'a str,
+    /// Modèle exact.
+    pub model: &'a str,
+    /// Identité de version du profil.
+    pub profile: ProfileRef,
+    /// Bornes temporelles réduites.
+    pub limits: ProbeLimits,
+    /// Octets canoniques du corps natif.
+    pub body: Vec<u8>,
+    /// Référence opaque du secret, jamais sa valeur.
+    pub secret_ref: SecretRef,
+}
+
+impl fmt::Debug for AdmittedProbe<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdmittedProbe").finish_non_exhaustive()
+    }
+}
+
+/// Immutable native probe request bound to an approved remote placement. It stores only an
+/// opaque credential reference.
+#[derive(Clone)]
+pub struct FrozenProbeRequest {
+    url: reqwest::Url,
+    provider: String,
+    model: String,
+    body: Vec<u8>,
+    body_digest: Sha256Digest,
+    dialect: RemoteProbeDialect,
+    secret_ref: SecretRef,
+    connect_ms: u64,
+    total_ms: u64,
+    digest: Sha256Digest,
+}
+
+impl fmt::Debug for FrozenProbeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrozenProbeRequest").finish_non_exhaustive()
+    }
+}
+
+impl FrozenProbeRequest {
+    /// Freeze the native request of an admitted probe on its approved remote placement.
+    ///
+    /// # Errors
+    /// Rejects a route, host, port or dialect that differs from the placement, an oversized
+    /// body or model, and inconsistent time bounds.
+    pub fn from_admitted_body(admitted: AdmittedProbe<'_>) -> Result<Self, TransportError> {
+        let AdmittedProbe {
+            placement,
+            dialect,
+            host,
+            provider,
+            model,
+            profile,
+            limits,
+            body,
+            secret_ref,
+        } = admitted;
+        let url =
+            reqwest::Url::parse(&placement.endpoint).map_err(|_| TransportError::InvalidRequest)?;
+        if url.scheme() != "https"
+            || url.host_str() != Some(host)
+            || host != placement.host
+            || url.port_or_known_default() != Some(placement.port)
+            || url.path() != dialect.route()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || provider.trim().is_empty()
+            || model.trim().is_empty()
+            || model.len() > MAX_MODEL
+            || body.len() > MAX_BODY
+            || !(1..=limits.total_ms).contains(&limits.connect_ms)
+        {
+            return Err(TransportError::InvalidRequest);
+        }
+        let body_digest = Sha256Digest::from_bytes(&body);
+        let request = RemoteProbeRequestBinding {
+            dialect,
+            endpoint: url.as_str(),
+            host,
+            port: placement.port,
+            profile_id: profile.id.as_str(),
+            profile_version: profile.version,
+            profile_digest: profile.digest,
+            connect_ms: limits.connect_ms,
+            total_ms: limits.total_ms,
+            body_digest,
+            secret_ref_digest: Sha256Digest::from_bytes(secret_ref.as_opaque_str().as_bytes()),
+        }
+        .digest()
+        .map_err(|_| TransportError::Digest)?;
+        let digest =
+            admitted_remote_probe_digest(request, placement).map_err(|_| TransportError::Digest)?;
+        Ok(Self {
+            url,
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            body,
+            body_digest,
+            dialect,
+            secret_ref,
+            connect_ms: limits.connect_ms,
+            total_ms: limits.total_ms,
+            digest,
+        })
+    }
+
+    /// Digest binding the native request, the placement and the durable admission.
+    pub const fn payload_digest(&self) -> Sha256Digest {
+        self.digest
+    }
+
+    /// Digest of the exact frozen body, bound into the probe's broker intent.
+    pub const fn body_digest(&self) -> Sha256Digest {
+        self.body_digest
+    }
+}
+
+/// Exact attribution of a completed remote probe exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeObservation {
+    /// Action owning the exchange.
+    pub action_id: ActionId,
+    /// Transport dispatch actually executed.
+    pub dispatch_id: DispatchId,
+    /// Admitted request, as recorded by the durable dispatch marker.
+    pub request_digest: Sha256Digest,
+    /// Bounded response body actually received.
+    pub response_digest: Sha256Digest,
+    /// Canonical digest of the observed outcome.
+    pub outcome_digest: Sha256Digest,
+    /// Usage reported by the provider, when reported.
+    pub usage: Option<ProbeUsage>,
+    /// Local time at which the response was observed.
+    pub observed_at_ms: unleash_domain::TimestampMs,
+}
+
+/// Identity the transport must obtain from its owner immediately before any exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeDispatchPermit {
+    /// Action whose dispatch was committed.
+    pub action_id: ActionId,
+    /// Transport dispatch recorded by the writer.
+    pub dispatch_id: DispatchId,
+    /// Admitted native request.
+    pub request_digest: Sha256Digest,
+}
+
+type TakePermit = Box<dyn FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTransportError> + Send>;
+
+/// Adopts the observation before broker success is published.
+pub trait ProbeObservationPort: Send + Sync {
+    /// Acknowledge exact adoption or preserve an unknown outcome.
+    ///
+    /// # Errors
+    /// Returns [`ProbeTransportError::StagingUnavailable`] (or another [`ProbeTransportError`])
+    /// when the observation cannot be durably staged for the committed dispatch, forcing the
+    /// caller to preserve an unknown outcome instead of claiming success.
+    ///
+    /// # Cancellation safety
+    /// Dropping the returned future before completion leaves the adoption status uncertain;
+    /// callers must treat a cancelled call as an unknown outcome and reconcile before retrying.
+    fn persist<'a>(
+        &'a self,
+        observation: &'a ProbeObservation,
+    ) -> BoxFuture<'a, Result<(), ProbeTransportError>>;
+}
+
+/// Failure detected before a usable broker result was obtained.
+#[derive(Debug, thiserror::Error)]
+pub enum ProbeTransportError {
+    /// Invalid request or action binding.
+    #[error("invalid remote probe request")]
+    InvalidRequest,
+    /// Unable to build the canonical identity.
+    #[error("remote probe digest unavailable")]
+    Digest,
+    /// The result could not be staged.
+    #[error("remote probe staging unavailable")]
+    StagingUnavailable,
+}
+
+/// Trust roots applied to the TLS validation of a remote probe.
+#[derive(Debug, Clone, Default)]
+pub struct ProbeTlsRoots {
+    pinned: Vec<reqwest::Certificate>,
+}
+
+impl ProbeTlsRoots {
+    /// Validation of the platform store; no root is added or replaced.
+    #[must_use]
+    pub const fn platform() -> Self {
+        Self { pinned: Vec::new() }
+    }
+
+    /// Replace the platform validation by these DER roots only. Reserved for tests and
+    /// isolation: the product validates remote providers with the platform store.
+    ///
+    /// # Errors
+    /// Rejects an unreadable DER certificate.
+    pub fn pinned(der_roots: &[Vec<u8>]) -> Result<Self, TransportError> {
+        let pinned = der_roots
+            .iter()
+            .map(|der| {
+                reqwest::Certificate::from_der(der).map_err(|_| TransportError::InvalidRequest)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { pinned })
+    }
+
+    /// Indique si la validation de plateforme est remplacée par des racines épinglées.
+    #[must_use]
+    pub fn is_pinned(&self) -> bool {
+        !self.pinned.is_empty()
+    }
+
+    fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        if self.pinned.is_empty() {
+            builder
+        } else {
+            builder.tls_certs_only(self.pinned.iter().cloned())
+        }
+    }
+}
+
+/// Broker result of one probe exchange.
+pub struct ProbeExecution {
+    /// Actual broker response; an error may indicate an uncertain durable observation.
+    pub receipt: Result<ActionReceipt, ActionBrokerError>,
+}
+
+impl fmt::Debug for ProbeExecution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProbeExecution").finish_non_exhaustive()
+    }
+}
+
+/// Execute one admitted probe through the caller's broker and its journal.
+///
+/// The broker journal must carry the probe's dispatch marker; the permit owner takes the exact
+/// live Store permit when `take_permit` receives the committed identity, before any exchange.
+///
+/// # Errors
+/// Returns a local error only when the request cannot be frozen; broker failures stay in
+/// `receipt`. A permit not taken, or an intent diverging from the frozen body, is reported by
+/// the broker as a refusal without effect, before any request.
+///
+/// # Cancellation safety
+/// After the dispatch commit, cancellation requires reconciliation, never another POST.
+pub async fn execute_remote_probe(
+    request: FrozenProbeRequest,
+    dispatch: BrokerDispatch<'_>,
+    port: &dyn ProbeObservationPort,
+    take_permit: impl FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTransportError> + Send + 'static,
+    roots: &ProbeTlsRoots,
+) -> Result<ProbeExecution, ProbeTransportError> {
+    let executor = ProbeExecutor {
+        digest: request.digest,
+        request,
+        action: dispatch.action,
+        clock: dispatch.clock,
+        port,
+        take_permit: Mutex::new(Some(Box::new(take_permit) as TakePermit)),
+        roots: roots.clone(),
+        consumed: AtomicBool::new(false),
+    };
+    let receipt = dispatch
+        .broker
+        .execute_authorized(
+            dispatch.action,
+            dispatch.decision,
+            dispatch.fence,
+            dispatch.authority,
+            &executor,
+            dispatch.secrets,
+        )
+        .await;
+    Ok(ProbeExecution { receipt })
+}
+
+struct ProbeExecutor<'a> {
+    request: FrozenProbeRequest,
+    action: ActionId,
+    /// Requête native liée au placement et à l'admission, attendue sur le marqueur de dispatch.
+    digest: Sha256Digest,
+    clock: Arc<dyn ClockPort>,
+    port: &'a dyn ProbeObservationPort,
+    take_permit: Mutex<Option<TakePermit>>,
+    roots: ProbeTlsRoots,
+    consumed: AtomicBool,
+}
+
+impl ProbeExecutor<'_> {
+    /// L'intention et la décision du courtier lient exactement le corps figé, la destination
+    /// autorisée et la seule référence opaque du secret.
+    fn bound(
+        &self,
+        intent: &ActionIntent,
+        decision: &AuthorizationDecision,
+        secrets: &[ResolvedSecret],
+    ) -> bool {
+        let Some(host) = self.request.url.host_str() else {
+            return false;
+        };
+        let Some(port) = self.request.url.port_or_known_default() else {
+            return false;
+        };
+        let provider = self.request.provider.as_str();
+        let model = self.request.model.as_str();
+        let targets = intent
+            .resource_refs
+            .iter()
+            .filter(|resource| {
+                matches!(
+                    resource,
+                    NormalizedResourceRef::ModelTarget {
+                        provider: declared,
+                        model_id,
+                        locality: DataLocality::ApprovedRemote,
+                    } if declared == provider && model_id == model
+                )
+            })
+            .count();
+        let endpoints = intent
+            .resource_refs
+            .iter()
+            .filter(|resource| {
+                matches!(
+                    resource,
+                    NormalizedResourceRef::NetworkEndpoint { host: name, port: declared, .. }
+                        if name == host && *declared == Some(port)
+                )
+            })
+            .count();
+        intent.action_id == self.action
+            && decision.action_id == self.action
+            && intent.payload_digest == self.request.body_digest
+            && decision.payload_digest == self.request.body_digest
+            && intent.scope_revision == decision.scope_revision
+            && intent.policy_revision == decision.policy_revision
+            && intent.effects_class == EffectsClass::ModelDispatch
+            && intent.verb == PROVIDER_PROBE_VERB
+            && decision.executor == ExecutorKind::Unleash
+            && intent.resource_refs.len() == 2
+            && targets == 1
+            && endpoints == 1
+            && secrets.len() == 1
+            && intent.secret_refs.as_slice() == std::slice::from_ref(&self.request.secret_ref)
+            && self.clock.now_ms() < intent.action_deadline
+            && decision
+                .expiry
+                .is_none_or(|expiry| self.clock.now_ms() < expiry)
+    }
+
+    /// Délai restant borné par l'échéance de l'action et celle de la décision.
+    fn remaining_ms(&self, intent: &ActionIntent, decision: &AuthorizationDecision) -> Option<u64> {
+        let deadline = decision.expiry.map_or(intent.action_deadline, |expiry| {
+            expiry.min(intent.action_deadline)
+        });
+        u64::try_from(
+            deadline
+                .as_i64()
+                .checked_sub(self.clock.now_ms().as_i64())?,
+        )
+        .ok()
+        .filter(|remaining| *remaining > 0)
+    }
+
+    /// En-tête d'authentification du dialecte, marqué sensible ; jamais journalisé.
+    fn credential(&self, secret: &ResolvedSecret) -> Option<reqwest::header::HeaderValue> {
+        let value = Zeroizing::new(match self.request.dialect {
+            RemoteProbeDialect::OpenaiResponses => {
+                format!("Bearer {}", secret.expose_for_transport())
+            }
+            RemoteProbeDialect::AnthropicMessages => secret.expose_for_transport().to_owned(),
+        });
+        let mut credential = reqwest::header::HeaderValue::from_str(value.as_str()).ok()?;
+        credential.set_sensitive(true);
+        Some(credential)
+    }
+}
+
+impl ActionExecutorPort for ProbeExecutor<'_> {
+    fn execute_action<'a>(
+        &'a self,
+        dispatch_id: DispatchId,
+        intent: &'a ActionIntent,
+        decision: &'a AuthorizationDecision,
+        secrets: &'a [ResolvedSecret],
+    ) -> BoxFuture<'a, Result<ActionExecutionResult, ActionExecutionFailure>> {
+        Box::pin(async move {
+            let denied = || ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: BINDING_REJECTED.into(),
+            };
+            let unknown = || ActionExecutionFailure::OutcomeUnknown {
+                dispatch_id,
+                reason: REMOTE_PROBE_OUTCOME_UNKNOWN.into(),
+            };
+            let refused = || ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: REMOTE_PROBE_PERMIT_UNAVAILABLE.into(),
+            };
+            if !self.bound(intent, decision, secrets) {
+                return Err(denied());
+            }
+            if self.consumed.swap(true, Ordering::SeqCst) {
+                return Err(unknown());
+            }
+            // Le permis exact du dispatch est pris avant toute ouverture de transport.
+            let take_permit = self
+                .take_permit
+                .lock()
+                .map_err(|_| unknown())?
+                .take()
+                .ok_or_else(refused)?;
+            take_permit(ProbeDispatchPermit {
+                action_id: self.action,
+                dispatch_id,
+                request_digest: self.digest,
+            })
+            .map_err(|_| refused())?;
+            let secret = secrets.first().ok_or_else(denied)?;
+            if secret.expose_for_transport().is_empty() {
+                return Err(denied());
+            }
+            let credential = self.credential(secret).ok_or_else(denied)?;
+            let remaining_ms = self.remaining_ms(intent, decision).ok_or_else(unknown)?;
+            let exchanged = exchange(
+                FrozenExchange {
+                    url: &self.request.url,
+                    dialect: self.request.dialect,
+                    body: &self.request.body,
+                    credential,
+                    connect_ms: self.request.connect_ms,
+                    total_ms: self.request.total_ms,
+                },
+                remaining_ms,
+                &self.roots,
+            )
+            .await
+            .map_err(|_| unknown())?;
+            let Exchanged {
+                body_digest,
+                outcome_digest,
+                usage,
+            } = exchanged;
+            let observation = ProbeObservation {
+                action_id: self.action,
+                dispatch_id,
+                request_digest: self.digest,
+                response_digest: body_digest,
+                outcome_digest,
+                usage,
+                observed_at_ms: self.clock.now_ms(),
+            };
+            // L'observation est adoptée par le propriétaire du marqueur avant le succès publié.
+            self.port.persist(&observation).await.map_err(|_| {
+                ActionExecutionFailure::OutcomeUnknown {
+                    dispatch_id,
+                    reason: REMOTE_PROBE_OUTCOME_UNKNOWN.into(),
+                }
+            })?;
+            Ok(ActionExecutionResult {
+                dispatch_id,
+                provider_request_id: None,
+                output_digest: outcome_digest,
+                observed_at_ms: observation.observed_at_ms,
+            })
+        })
+    }
+}

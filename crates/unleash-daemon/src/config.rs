@@ -119,6 +119,13 @@ pub struct DaemonConfig {
     pub post_commit_hook: Option<Arc<dyn PostCommitHook>>,
     /// Chemins passifs d'inventaire des runtimes navigateur pour `GetHealth`.
     pub browser_search_paths: Option<LocalInventorySearchPaths>,
+    /// Racines TLS (DER) qui remplacent la validation de la plateforme pour les sondes distantes.
+    /// Réservé aux tests et à l'isolation : ni la ligne de commande ni l'environnement ne la
+    /// fixent. Le produit valide les fournisseurs distants avec le magasin de la plateforme.
+    pub provider_fixture_tls_roots: Vec<Vec<u8>>,
+    /// Coffre des secrets fournisseurs ; le courtier seul le résout, au dispatch autorisé.
+    /// Le défaut refuse tout accès tant qu'un coffre OS n'est pas qualifié (REQ-SEC-003).
+    pub provider_keyring: Arc<dyn unleash_platform::KeyringPort>,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -156,6 +163,10 @@ impl Default for DaemonConfig {
             recovery_gate: None,
             post_commit_hook: None,
             browser_search_paths: None,
+            provider_fixture_tls_roots: Vec::new(),
+            provider_keyring: Arc::new(unleash_platform::UnavailableOsKeyring::new(
+                "Coffre fournisseur du daemon non qualifié",
+            )),
         }
     }
 }

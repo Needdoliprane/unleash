@@ -69,7 +69,7 @@ pub(crate) fn guard_pending(
     Ok(())
 }
 
-fn guard_other_pending(
+pub(super) fn guard_other_pending(
     conn: &Connection,
     terminal: unleash_domain::TerminalId,
 ) -> Result<(), StoreError> {
@@ -378,7 +378,17 @@ pub(super) fn qualified_source(
     allocation: &TerminalAllocationRecord,
     lease: unleash_domain::LeaseId,
 ) -> Result<Option<super::terminal_release_types::TerminalReleasedControlSource>, StoreError> {
-    let action:Option<String>=tx.query_row("SELECT action_id FROM terminal_release_intents WHERE terminal_id=?1 AND lease_id=?2 AND state='observed'",params![allocation.context.terminal_id.to_string(),lease.to_string()],|row|row.get(0)).optional()?;
+    let action: Option<String> = tx
+        .query_row(
+            "SELECT action_id FROM terminal_release_intents
+             WHERE terminal_id=?1 AND lease_id=?2 AND state IN ('observed','disposed')",
+            params![
+                allocation.context.terminal_id.to_string(),
+                lease.to_string(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
     let Some(action) = action else {
         return Ok(None);
     };
@@ -402,7 +412,17 @@ pub(super) fn qualified_source(
     let hash = record
         .observation_object_hash
         .ok_or_else(|| invalid("terminal retirement source has no proof"))?;
-    super::terminal_release_observation::read_published(tx, config, &record, hash)?;
+    match record.state {
+        TerminalReleaseState::Observed => {
+            super::terminal_release_observation::read_published(tx, config, &record, hash)?;
+        }
+        TerminalReleaseState::Disposed => {
+            super::terminal_release_history::disposition::read_disposed_proof(
+                tx, config, &record, hash,
+            )?;
+        }
+        _ => return Err(stale("terminal reactivation retirement source differs")),
+    }
     Ok(Some(
         super::terminal_release_types::TerminalReleasedControlSource {
             action_id: c.action_id,
@@ -425,8 +445,10 @@ pub(super) fn validate_reactivation_source(
     let record = read_conn_release(conn, source.action_id)?
         .ok_or_else(|| invalid("reactivation release source missing"))?;
     let r = &record.context;
-    if record.state != TerminalReleaseState::Observed
-        || record.broker_action_state != Some(unleash_domain::ActionState::ObservedSuccess)
+    if !matches!(
+        record.state,
+        TerminalReleaseState::Observed | TerminalReleaseState::Disposed
+    ) || record.broker_action_state != Some(unleash_domain::ActionState::ObservedSuccess)
         || record.context_digest != source.context_digest
         || record.dispatch_id != Some(source.dispatch_id)
         || record.observation_object_hash != Some(source.observation_object_hash)
@@ -451,6 +473,9 @@ pub(super) fn validate_reactivation_source(
             "reactivation is not linked to the exact retired controller",
         ));
     }
+    if record.state == TerminalReleaseState::Disposed {
+        super::terminal_release_history::disposition::verify_disposed_link(conn, &record)?;
+    }
     Ok(())
 }
 
@@ -467,12 +492,23 @@ pub(super) fn validate_reactivation_ack(
     validate_reactivation_source(conn, c)?;
     let source_record = read_conn_release(conn, source.action_id)?
         .ok_or_else(|| invalid("retirement proof source missing"))?;
-    let retired = super::terminal_release_observation::read_published(
-        conn,
-        config,
-        &source_record,
-        source.observation_object_hash,
-    )?;
+    let retired = match source_record.state {
+        TerminalReleaseState::Observed => super::terminal_release_observation::read_published(
+            conn,
+            config,
+            &source_record,
+            source.observation_object_hash,
+        )?,
+        TerminalReleaseState::Disposed => {
+            super::terminal_release_history::disposition::read_disposed_proof(
+                conn,
+                config,
+                &source_record,
+                source.observation_object_hash,
+            )?
+        }
+        _ => return Err(invalid("retirement proof source state invalid")),
+    };
     let session_seq: i64 = conn.query_row(
         "SELECT input_seq FROM terminal_sessions WHERE terminal_id=?1 AND process_id=?2",
         params![c.terminal_id.to_string(), c.process_id.to_string()],
@@ -514,7 +550,7 @@ pub(super) fn validate_reactivation_ack(
     let h = &a.header;
     if canonical_sha256(&ack)? != hash
         || ack.released_by != source.dispatch_id
-        || h.protocol_version != 1
+        || h.protocol_version != unleash_protocol::HOST_PROTOCOL_VERSION
         || h.action_id != c.action_id
         || h.command_id != c.command_id
         || h.payload_hash != record.context_digest

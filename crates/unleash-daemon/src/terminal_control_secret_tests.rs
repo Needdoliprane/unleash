@@ -608,6 +608,63 @@ async fn t_f011_003_launch_failure_after_host_creation_stays_outcome_unknown() -
     Ok(())
 }
 
+/// Lance un script d'hôte qui refuse au démarrage via le lanceur de production.
+struct EarlyExitHostLauncher {
+    script: PathBuf,
+}
+
+impl TerminalHostLauncher for EarlyExitHostLauncher {
+    fn spawn(&self, _executable: &Path, bootstrap: &Path) -> std::io::Result<Child> {
+        crate::terminal_host_launcher::PackagedTerminalHostLauncher.spawn(&self.script, bootstrap)
+    }
+}
+
+// T-F011-003 / REQ-TERM-002 / REQ-TERM-003 : lorsque le binaire hôte quitte au démarrage avec un
+// refus typé, l'attente cesse dès sa sortie et la première ligne reste lisible dans son répertoire
+// privé (`0600`), sans manifeste ni socket.
+#[tokio::test]
+async fn t_f011_003_connect_stops_waiting_when_spawned_host_exits_and_keeps_diagnostic()
+-> TestResult {
+    let script_dir = unleash_testkit::local_test_dir("req-term-003-early-exit")?;
+    let script = script_dir.path().join("host-early-exit");
+    let expected =
+        "unleash-process-host error: Contrat bootstrap non respecté (PROTOCOL_INCOMPATIBLE)";
+    let body = format!("#!/bin/sh\nprintf '%s\\n' '{expected}' >&2\nexit 1\n");
+    std::fs::write(&script, body.as_bytes())?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+
+    let fixture = LaunchFixture::start_with(Arc::new(EarlyExitHostLauncher { script })).await?;
+    let terminal = fixture.allocate(15_000).await?;
+    let started = Instant::now();
+    start_with(
+        &fixture.runtime,
+        terminal,
+        Arc::new(SystemControlSecretSource),
+    );
+    let settled = fixture.settled(terminal).await?;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "l'attente doit cesser dès la sortie du fils sans consommer readiness_timeout_ms ({elapsed:?})"
+    );
+    assert_eq!(settled.action_state, Some(ActionState::OutcomeUnknown));
+    let runtime = fixture.host_runtime(&settled);
+    let observed = crate::terminal_host_launcher::read_host_stderr_first_line(&runtime);
+    assert_eq!(observed.as_deref(), Some(expected));
+    let manifest = runtime.join(unleash_process_host::HOST_MANIFEST_FILENAME);
+    let socket = runtime.join(unleash_process_host::HOST_SOCKET_FILENAME);
+    assert!(
+        !manifest.exists(),
+        "aucun manifeste ne doit exister après un refus au démarrage"
+    );
+    assert!(
+        !socket.exists(),
+        "aucun socket de contrôle ne doit exister après un refus au démarrage"
+    );
+    fixture.finish("req-term-003 sortie précoce hôte").await?;
+    Ok(())
+}
+
 // T-F011-003 / AC-F011-003 / REQ-TERM-003
 // L'échec rendu au courtier conserve la cause typée d'un refus survenu avant toute mutation
 // durable de l'intention (avant la consommation du permis). Une erreur survenue après la

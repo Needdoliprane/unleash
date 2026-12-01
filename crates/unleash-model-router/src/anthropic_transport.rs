@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use unleash_action_broker::{
     ActionBrokerError, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort,
     ActionIntent, ActionReceipt, AuthorizationDecision, BoxFuture, EffectsClass, ExecutorKind,
@@ -21,8 +21,15 @@ use unleash_protocol::canonical_sha256;
 use zeroize::Zeroizing;
 
 use crate::anthropic::{AnthropicOutcome, AnthropicStream, AnthropicUsage};
+use crate::context_v2::{
+    ProviderRequestOptions, ValidatedExplicitContext, validate_provider_request_options,
+};
+use crate::provider_answer::{
+    ModelDivergence, ProviderAnswer, RefusedByProvider, classify_provider_answer,
+};
 use crate::transport::{
-    BrokerDispatch, ProfileRef, RateLimited, RetryAfter, TransportError, https_client_builder,
+    BrokerDispatch, MAX_EXPLICIT_BODY, ProfileRef, RateLimited, RetryAfter, TransportError,
+    check_approved_remote_context, finalize_explicit_body, https_client_builder, parse_https_route,
 };
 
 /// Distinct authority binding; a Responses authorization does not grant Messages.
@@ -36,6 +43,7 @@ pub struct MessagesRequest {
     endpoint: reqwest::Url,
     model: String,
     input: String,
+    custom_body: Option<Value>,
     profile: ProfileRef,
     secret_ref: SecretRef,
 }
@@ -56,29 +64,109 @@ impl MessagesRequest {
         profile: ProfileRef,
         secret_ref: SecretRef,
     ) -> Result<Self, TransportError> {
-        let endpoint = reqwest::Url::parse(endpoint).map_err(|_| TransportError::InvalidRequest)?;
-        if endpoint.scheme() != "https"
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.path() != "/v1/messages"
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || model.trim().is_empty()
-            || model.len() > 256
-            || input.len() > 65_536
-        {
+        let endpoint = parse_https_route(endpoint, "/v1/messages", model)?;
+        if input.len() > 65_536 {
             return Err(TransportError::InvalidRequest);
         }
         Ok(Self {
             endpoint,
             model: model.into(),
             input: input.into(),
+            custom_body: None,
             profile,
             secret_ref,
         })
     }
+
+    /// Pin an HTTPS `/v1/messages` request with options checked pre-network against remote
+    /// context continuation fields (`previous_response_id`, `conversation`, etc.).
+    ///
+    /// # Errors
+    /// Rejects forbidden continuation fields in options or nested extensions, invalid
+    /// endpoints, and oversized payloads.
+    pub fn new_with_options(
+        endpoint: &str,
+        model: &str,
+        input: &str,
+        options: &ProviderRequestOptions,
+        profile: ProfileRef,
+        secret_ref: SecretRef,
+    ) -> Result<Self, TransportError> {
+        validate_provider_request_options(options)?;
+        if input.len() > 65_536 {
+            return Err(TransportError::InvalidRequest);
+        }
+        let endpoint = parse_https_route(endpoint, "/v1/messages", model)?;
+        let mut body = Map::new();
+        body.insert("model".to_owned(), Value::String(model.to_owned()));
+        body.insert(
+            "messages".to_owned(),
+            json!([{"role": "user", "content": input}]),
+        );
+        body.insert(
+            "max_tokens".to_owned(),
+            json!(options.max_output_tokens.unwrap_or(256)),
+        );
+        body.insert(
+            "stream".to_owned(),
+            Value::Bool(options.stream.unwrap_or(true)),
+        );
+        let body = finalize_explicit_body(
+            body,
+            options,
+            &["model", "messages", "stream", "max_tokens"],
+            "messages.body",
+        )?;
+        Ok(Self {
+            endpoint,
+            model: model.into(),
+            input: input.into(),
+            custom_body: Some(body),
+            profile,
+            secret_ref,
+        })
+    }
+
+    /// Freeze an HTTPS `/v1/messages` request from a validated Context v2 explicit history bundle.
+    ///
+    /// # Errors
+    /// Rejects non-remote (`local_only`) contexts, mismatched profiles or dialects, forbidden
+    /// continuation references, invalid endpoints, and oversized payloads before any dispatch.
+    pub fn from_explicit_context(
+        endpoint: &str,
+        model: &str,
+        context: &ValidatedExplicitContext,
+        options: &ProviderRequestOptions,
+        profile: ProfileRef,
+        secret_ref: SecretRef,
+    ) -> Result<Self, TransportError> {
+        validate_provider_request_options(options)?;
+        let endpoint = parse_https_route(endpoint, "/v1/messages", model)?;
+        check_approved_remote_context(context, &profile)?;
+        let body = context.to_anthropic_messages_body(model, options)?;
+        if body.to_string().len() > MAX_EXPLICIT_BODY {
+            return Err(TransportError::InvalidRequest);
+        }
+        Ok(Self {
+            endpoint,
+            model: model.into(),
+            input: String::new(),
+            custom_body: Some(body),
+            profile,
+            secret_ref,
+        })
+    }
+
+    /// Deterministic JSON request body frozen for this Messages attempt.
+    #[must_use]
+    pub fn request_body(&self) -> Value {
+        self.body()
+    }
+
     fn body(&self) -> Value {
+        if let Some(body) = &self.custom_body {
+            return body.clone();
+        }
         json!({"model":self.model,"messages":[{"role":"user","content":self.input}],"max_tokens":256,"stream":true})
     }
     fn manifest(&self) -> Value {
@@ -114,6 +202,11 @@ pub struct MessagesExecution {
     pub observed_usage: Result<Option<UsageObservation>, TransportError>,
     /// Local 429 observation, not a durable retry grant.
     pub rate_limited: Result<Option<RateLimited>, TransportError>,
+    /// Refusal the provider stated before generating, if observed; a local observation, not a
+    /// durable receipt.
+    pub refusal: Result<Option<RefusedByProvider>, TransportError>,
+    /// Another model than the requested one, when the provider named one; a signal, not a failure.
+    pub divergence: Result<Option<ModelDivergence>, TransportError>,
 }
 impl fmt::Debug for MessagesExecution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -134,6 +227,8 @@ struct Observations {
     staged: Option<Staged>,
     usage: Option<UsageObservation>,
     rate_limit: Option<RateLimited>,
+    refusal: Option<RefusedByProvider>,
+    divergence: Option<ModelDivergence>,
 }
 impl Observations {
     fn take(
@@ -229,6 +324,8 @@ async fn execute_inner(
         outcome,
         observed_usage: Ok(observations.usage.clone()),
         rate_limited: Ok(observations.rate_limit),
+        refusal: Ok(observations.refusal),
+        divergence: Ok(observations.divergence.clone()),
     })
 }
 
@@ -346,7 +443,8 @@ impl MessagesExecutor {
             .send()
             .await
             .map_err(|_| unknown())?;
-        if response.status().as_u16() == 429 {
+        let status = response.status().as_u16();
+        if status == 429 {
             let retry_after = match response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
@@ -365,6 +463,20 @@ impl MessagesExecutor {
             return Err(ActionExecutionFailure::OutcomeUnknown {
                 dispatch_id,
                 reason: "messages_provider_rate_limited_unmapped".into(),
+            });
+        }
+        if let ProviderAnswer::Refused { refusal, .. } = classify_provider_answer(status) {
+            // REQ-MODEL-012: the provider refused before generating. This is a certain failure
+            // without effect, not an unknown issue. No retry is decided here.
+            self.observations.lock().map_err(|_| unknown())?.refusal = Some(RefusedByProvider {
+                action_id: self.action,
+                dispatch_id,
+                status,
+                refusal,
+            });
+            return Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: refusal.reason().into(),
             });
         }
         if !response.status().is_success() {
@@ -419,11 +531,14 @@ impl MessagesExecutor {
             .finish()
             .map_err(|_| unknown())?
             .ok_or_else(unknown)?;
+        // REQ-MODEL-017: keep the reported identity as it came; never infer one.
+        let divergence = ModelDivergence::between(&self.request.model, parser.reported_model());
         let digest = canonical_sha256(&output_value(&outcome)).map_err(|_| unknown())?;
         let mut observations = self.observations.lock().map_err(|_| unknown())?;
         if observations.staged.is_some() {
             return Err(unknown());
         }
+        observations.divergence = divergence;
         observations.staged = Some(Staged {
             action: self.action,
             evaluation: decision.evaluation_id,

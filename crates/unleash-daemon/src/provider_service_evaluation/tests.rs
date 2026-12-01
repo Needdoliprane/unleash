@@ -168,7 +168,7 @@ fn prepare_service_fixture(
     let context = store
         .read_provider_service_launch(LAUNCH_ID)?
         .ok_or("preparation missing")?;
-    bootstrap.allocation_context_digest = Some(canonical_sha256(&context)?);
+    bootstrap.allocation_context_digest = canonical_sha256(&context)?;
     bootstrap.host_id = context.host_id;
     bootstrap.process_id = context.process_id;
     bootstrap.process_run_uuid = context.process_run_uuid;
@@ -191,9 +191,10 @@ fn bootstrap_fixture(root: &std::path::Path) -> TestResult<HostBootstrapSpec> {
     let explicit_env = std::collections::BTreeMap::from([("LANG".into(), "C".into())]);
     let effective = explicit_environment_v1(&explicit_env, &cwd.join("child-tmp"))?;
     Ok(HostBootstrapSpec {
-        environment_mode: Some(EnvironmentMode::StrictServiceV1),
-        expected_effective_environment_digest: Some(effective_environment_digest_v1(&effective)?),
-        allocation_context_digest: Some(Sha256Digest::from_bytes(b"unassigned fixture")),
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
+        environment_mode: EnvironmentMode::StrictServiceV1,
+        expected_effective_environment_digest: effective_environment_digest_v1(&effective)?,
+        allocation_context_digest: Sha256Digest::from_bytes(b"unassigned fixture"),
         runtime_dir: runtime_dir.clone(),
         host_id: HostId::from_u128(1),
         process_id: ProcessId::from_u128(2),
@@ -1058,10 +1059,7 @@ fn launch_permit_starts_packaged_host() -> TestResult {
     assert_ne!(proof.child.pid, proof.host.pid);
     assert_eq!(
         proof.context_digest,
-        fixture
-            .bootstrap
-            .allocation_context_digest
-            .ok_or("context digest absent")?
+        fixture.bootstrap.allocation_context_digest
     );
     assert_eq!(
         payload.get("output_digest"),
@@ -1181,8 +1179,7 @@ fn broker_rejects_changed_bootstrap_material_before_journaling() -> TestResult {
         &changed_env.explicit_env,
         &changed_env.cwd.join("child-tmp"),
     )?;
-    changed_env.expected_effective_environment_digest =
-        Some(effective_environment_digest_v1(&env)?);
+    changed_env.expected_effective_environment_digest = effective_environment_digest_v1(&env)?;
     assert_rejected(changed_env)?;
     let mut changed_profile = fixture.bootstrap.clone();
     let protected = fixture

@@ -21,11 +21,7 @@ pub(super) fn require_input(shared: &ServerShared) -> Result<(), ProcessHostErro
         .manifest
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if manifest
-        .control_state
-        .as_ref()
-        .is_some_and(|state| !state.permits_input())
-    {
+    if !manifest.control_state.permits_input() {
         return Err(ProcessHostError::AuthenticationFailed {
             reason: "terminal control has been retired or requires reconciliation".into(),
         });
@@ -73,7 +69,7 @@ fn rotate(shared: &ServerShared, value: &str) -> Result<(), ProcessHostError> {
     Ok(())
 }
 
-fn control_state(shared: &ServerShared) -> Option<HostControlState> {
+fn control_state(shared: &ServerShared) -> HostControlState {
     shared
         .manifest
         .lock()
@@ -88,7 +84,7 @@ fn persist_state(shared: &ServerShared, state: HostControlState) -> Result<(), P
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Set memory first: an uncertain disk write cannot reopen input control.
-    manifest.control_state = Some(state);
+    manifest.control_state = state;
     manifest.save_atomic(&shared.manifest_path)
 }
 
@@ -100,12 +96,13 @@ fn release(
     verify_secret(shared, &request.current_secret)?;
     let key = &request.key;
     match control_state(shared) {
-        Some(HostControlState::Released { ack }) if ack.key == *key => {
+        HostControlState::Released { ack } if ack.key == *key => {
             verify_secret(shared, &request.next_secret)?;
             identity(shared)?;
             return Ok(ReleaseOutcome::Inspected(*ack));
         }
-        Some(HostControlState::Active { .. }) => {}
+        HostControlState::Active { .. } => {}
+        // Un retrait engagé, publié sous une autre clé ou en réactivation n'est pas une source.
         _ => {
             return Err(ProcessHostError::LaunchOutcomeUnknown {
                 reason: "native retirement is unqualified, incomplete or from another effect"
@@ -145,7 +142,7 @@ fn release(
         reason: "retirement requires a registered PTY".into(),
     })?;
     let (last_confirmed_input_seq, unknown_input_seqs) = shared.inputs.summary();
-    if initial != Some(key.initial_context_digest) || !unknown_input_seqs.is_empty() {
+    if initial != key.initial_context_digest || !unknown_input_seqs.is_empty() {
         return Err(ProcessHostError::IdentityUnverified {
             reason: "retirement source or pending native input differs".into(),
         });
@@ -187,9 +184,9 @@ pub(super) fn commit_retired(
             .manifest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .control_state = Some(HostControlState::Retiring {
+            .control_state = HostControlState::Retiring {
             key: ack.key.clone(),
-        });
+        };
         return Err(error);
     }
     Ok(())
@@ -205,9 +202,9 @@ fn reacquisition_source(
 ) -> Result<ReacquisitionSource, ProcessHostError> {
     let transfer = &request.transfer;
     match control_state(shared) {
-        Some(HostControlState::Active {
+        HostControlState::Active {
             last_reacquisition: Some(ack),
-        }) if ack.released_by == request.released_by
+        } if ack.released_by == request.released_by
             && ack.transfer.header == transfer.header
             && ack.transfer.dispatch_id == transfer.dispatch_id
             && ack.transfer.initial_context_digest == transfer.initial_context_digest =>
@@ -229,7 +226,7 @@ fn reacquisition_source(
             }
             Ok(ReacquisitionSource::Inspected(ack))
         }
-        Some(HostControlState::Released { ack }) if ack.key.dispatch_id == request.released_by => {
+        HostControlState::Released { ack } if ack.key.dispatch_id == request.released_by => {
             Ok(ReacquisitionSource::Released(ack))
         }
         _ => Err(ProcessHostError::LaunchOutcomeUnknown {
@@ -250,6 +247,10 @@ fn reacquire(
         ReacquisitionSource::Released(ack) => ack,
     };
     let os_identity = identity(shared)?;
+    crate::manifest::require_protocol_version(
+        "en-tête de commande",
+        transfer.header.protocol_version,
+    )?;
     let mut candidate = *shared
         .fencing
         .lock()
@@ -272,10 +273,7 @@ fn reacquire(
         .manifest
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .effective_environment_digest
-        .ok_or_else(|| ProcessHostError::IdentityUnverified {
-            reason: "reactivation environment was not qualified".into(),
-        })?;
+        .effective_environment_digest;
     let _validated = HostControlSecret::new(transfer.next_secret.clone())?;
     if verify_secret(shared, &transfer.next_secret).is_ok() {
         return Err(ProcessHostError::InvalidArgument {
@@ -314,26 +312,26 @@ fn reacquire(
     };
     manifest.daemon_epoch = transfer.header.daemon_epoch;
     manifest.highest_fence = transfer.header.resource_fence;
-    manifest.control_state = Some(HostControlState::Active {
+    manifest.control_state = HostControlState::Active {
         last_reacquisition: Some(Box::new(ack.clone())),
-    });
+    };
     if let Err(error) = manifest.save_atomic(&shared.manifest_path) {
-        manifest.control_state = Some(HostControlState::Reactivating {
+        manifest.control_state = HostControlState::Reactivating {
             released_by: request.released_by,
             header: transfer.header.clone(),
             dispatch_id: transfer.dispatch_id,
-        });
+        };
         return Err(error);
     }
     Ok(ack)
 }
 
 fn bounded_credentials(current: &str, next: &str) -> Result<(), ProcessHostError> {
-    // Existing generated capabilities are 64 ASCII bytes. Older valid bounded
-    // capabilities remain readable; private frame size is a separate limit.
-    if current.len() > 1024 || next.len() > 1024 {
+    // REQ-TERM-003 : seules les capacités de la forme produite par
+    // `HostControlSecret::generate` (64 chiffres hexadécimaux minuscules) sont admises.
+    if !crate::is_host_control_capability(current) || !crate::is_host_control_capability(next) {
         return Err(ProcessHostError::InvalidArgument {
-            reason: "native control credential exceeds its bound".into(),
+            reason: "native control credential has invalid capability form".into(),
         });
     }
     Ok(())

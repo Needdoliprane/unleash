@@ -440,7 +440,7 @@ fn rendezvous(
         &profile.variables,
         &runtime.join("child-tmp"),
     )?)?;
-    if manifest.effective_environment_digest != Some(digest) {
+    if manifest.effective_environment_digest != digest {
         return Err("terminal applied environment changed".into());
     }
     Ok((runtime, digest, observed))
@@ -458,7 +458,7 @@ fn validate_manifest(
         || m.authority_generation != c.authority_generation
         || m.daemon_epoch != c.daemon_epoch
         || m.highest_fence != c.resource_fence
-        || m.allocation_context_digest != Some(c.initial_context_digest)
+        || m.allocation_context_digest != c.initial_context_digest
         || m.pid != Some(expected.pid)
         || m.pgid != Some(expected.pgid)
         || m.owner_uid != expected.owner_uid
@@ -657,8 +657,8 @@ fn validate_handshake(
     else {
         return Err("terminal input handshake refused".into());
     };
-    if allocation_context_digest != Some(c.initial_context_digest)
-        || effective_environment_digest != Some(environment)
+    if allocation_context_digest != c.initial_context_digest
+        || effective_environment_digest != environment
         || process_run_uuid != c.process_run_uuid
         || authority_generation != c.authority_generation
         || daemon_epoch != c.daemon_epoch

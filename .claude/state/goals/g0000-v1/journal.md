@@ -2269,3 +2269,102 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
 ## 29 novembre 2026 — Réconciliation du 29 novembre : M3 fusionné sur la lignée intégrée
 
 La lignée M3 (`goal/g0004-m3@42b39952`) est fusionnée dans le tronc `task/g0000-v1/integrate-m2@70d38d62` sur la branche `task/g0000-v1/reconcile-m3`, par l'intégrateur-expert `r3` (fusion `d7bf88ee`, corrections jusqu'à `96cb5ba6`). Le schéma courant, seul (ADR-23), est l'union des objets des deux lignées dans `schema.sql` (catalogue de M3, version 30) ; aucune migration, aucun chemin de compatibilité. M1 (`g0002-m1`) est porté par les deux lignées depuis leur base commune `a4b5ed0c` et n'est pas touché. Les statuts des jalons ne changent pas avec la réconciliation ; l'intégration de la branche sur `dev` reste la décision de ROOT. Détail par fichier, gates de la tête, tests réécrits et questions `Q-R3-n` : `.claude/evidence/g0000-v1/reconcile-m3/REMISE.md`.
+
+### 30 novembre 2026 (suite `integrate-m2`) — Publication n° 4, CI n° 5 et Publication n° 6 sur `dev`
+
+- **Quatrième publication sur `dev`** (01:37 UTC, 30 novembre) :
+  `dev@f1bff3f5` → `dev@a9521428` par fast-forward, poussée sans force,
+  SHA relu sur `origin`. Apporte `goal/g0003-m2@3dae4291` (port REQ-
+  SEC-007 / REQ-TERM-003, fusion `eaeb05fb`), le manifeste et les sommes
+  de contrôle régénérés (`fb14d9da`) et le journal.
+- **Gates sur le SHA de code publié** (`3dae4291`, banc commun, un
+  invité) : renderer ×5 = 0 ; formatage = 0 ; Clippy du workspace = 0 ;
+  campagne 973 réussites, 0 échec, 28 ignorés sur 161 sorties ; rustdoc
+  = 0 ; étape « fixture » : 17 tests exécutés, 0 échec ; `cargo deny
+  check` = 0. L'écart entre ce SHA et le SHA publié ne porte que sur des
+  fichiers déjà publiés au n° 3 (outillage `tools/design-package/`,
+  `AGENTS.md`, `CONTRIBUTING.md`, un attribut `cfg` Linux, une
+  description de crate, un commentaire).
+  `.claude/evidence/g0003-m2/secfix-port-20261129/gates-root/`.
+- **CI hébergée — rouge en deux tentatives** : exécution `46336024513`
+  sur `dev@a9521428` ; statut=completed conclusion=failure
+  créé=2026-11-30T01:37:53Z terminé=2026-11-30T01:58:07Z ; jobs en
+  succès : 4 sur 5 — . Étapes en échec : étape en échec : Run cargo test
+  --workspace --all-features (failure). Tentative 1 (01:44 UTC) et
+  tentative 2 (01:56 UTC, `gh run rerun --failed`, autre machine, même
+  image `macos-26-arm64`) : même échec — `inventory_transport_tests::t_f
+  012_015_owned_inventory_gets_only_from_verified_peer`,
+  `crates/unleash-model-router/src/inventory_transport_tests.rs:1332:5`,
+  `assertion failed: execution.observation.is_some()`, `104 passed; 1
+  failed`. `.claude/evidence/g0000-v1/integration-20261129/publish/ci-
+  46336024513.txt` ; journaux macOS des deux tentatives :
+  `ci-46336024513-macos-attempt{1,2}.log`. `dev` porte donc un SHA dont
+  la CI n'est pas verte : la publication n° 5 a pour premier objet de la
+  rétablir.
+- **Lecture de l'échec** (constats, cause non établie) : le test est
+  sous `cfg(target_os = "macos")` — il ne tourne jamais dans le banc
+  Docker (Linux), seulement sur le runner macOS de la CI. Il est `ok`
+  aux exécutions n° 1, 2 et 3 sur la même image. Le binaire de test ne
+  dépend, côté workspace, que d'`unleash-action-broker`, `unleash-
+  domain`, `unleash-platform` et `unleash-protocol` : aucune de ces
+  crates n'a changé entre `f1bff3f5` et `a9521428`. La cause est donc
+  environnementale ou temporelle, pas une régression du port. Tranche de
+  diagnostic ouverte : `task/g0003-m2/f012-015-macos-intermittence`
+  (diagnostic écrit, messages d'échec explicites, correctif par
+  construction ; un défaut produit de `unleash-platform` dans la
+  vérification du pair propriétaire est une piste). Preuve finale
+  attendue : une série d'exécutions vertes du job macOS.
+- **Sauvegarde GitHub** : sept références nouvelles ou avancées poussées
+  sans force et atomiquement à 01:58 UTC (jalon M2, réveil F003,
+  placement distant, F012-C, intermittence macOS, réconciliation M3, no-
+  legacy, preuves M2) ; deux branches restructurées par leur auteur,
+  donc non fast-forwardables, sauvegardées sous `wip/dev-seed-
+  local-20261130` et `wip/no-legacy-store-local-20261130` ; sept
+  branches de sauvegarde intégralement contenues dans `origin/dev`
+  supprimées de `origin` (poussée atomique, journal
+  `lifecycle/20261130/delete-remote-integrated.log`) ; `main` distant
+  inchangé.
+  `.claude/evidence/g0000-v1/backup/20261129/push-20261130b.log`.
+- **Délégations depuis 01:10 UTC** (rôle, niveau visé par le routage ;
+  l'outil de sous-agents n'expose pas le choix du modèle, voir plus
+  haut) : reprise de l'auteur du réveil F003 (`strong`) : douze
+  conditions de revue ; `unleash dev seed` : deux revues indépendantes,
+  Standards et Spécification avec avocat du diable (`strong`) — «
+  intégrer sous conditions » toutes deux, huit conditions renvoyées à
+  l'auteur dont `--reset` sous un daemon en cours et daemon orphelin sur
+  `SIGTERM` ; retrait de l'héritage : remise des deux lots, deux revues
+  indépendantes lancées (`strong`) ; intermittence macOS `t_f012_015` :
+  tranche de diagnostic (`strong`) ; inventaire des sept branches
+  latérales à checkout face à `dev` (`fast`) ; preuves `EV-F003`,
+  `EV-F011`, `EV-F012` et ébauche du rapport de sortie M2 (`strong`) ;
+  chemin produit des deux dialectes cloud F012-C (`strong`). Rédacteurs
+  déjà en vol : réconciliation M3, placement distant approuvé.
+- **Décisions de ROOT** (01:10 – 02:25 UTC) : réveil F003 : les
+  conditions que les revues réservaient à la sortie du jalon sont
+  demandées dans la tranche (l'auteur disparaît après intégration) ;
+  `dev seed` : un jeu sans workflow ni run est accepté tant qu'aucune
+  opération publique ne publie de version de workflow (ligne ouverte :
+  premier lot qui touchera aux runs, après la réconciliation M3), jamais
+  d'écriture directe au Store ; ordre des prochaines tranches M2 :
+  F012-C (ouverte), F011-B, F012-S, F003-C, F003-O, F011-D, F003-B ; au
+  plus six rédacteurs simultanés sur le banc commun.
+
+### 30 novembre 2026 (20:35 UTC) — Reprise Antigravity, banc Docker reconstruit et publication n° 5 (CI macOS F012-015)
+
+- **Reprise et banc Docker.** ROOT (session Antigravity `27ede085-916c-4400-b5f6-28fd378f4bba`) reprend le programme `g0000-v1` après la réinitialisation de Docker Desktop (VM 16 CPU / 64 Gio RAM / 424 Gio SSD). Banc partagé reconstruit à neuf : image `unleash-bench:1.94.1-bookworm-20261124` (verrous Vitest 3 et Vitest 4 préchargés), conteneur `unleash-bench-m4b-20261125` (`--cpus 8 --memory 24g`, `--network none`), image `unleash-deny:0.22.1`, et registre Cargo hors ligne SQLx (`/cargo-home/unleash-f002-mysql-locked/cargo-home`) approvisionné depuis `task/g0000-v1/reconcile-m3@acb66846`. Prévol vert.
+- **Publication n° 5 sur `dev` — correctif d'intermittence macOS `t_f012_015` (`REQ-MODEL-015`).** Intégration de `task/g0003-m2/f012-015-macos-intermittence@a25cb589` dans `task/g0000-v1/integrate-m2` puis `dev`. La première revue 2 axes (`code-review`, Standards `ca2de491` + Spec `67e17744`, niveau `strong`) sur `75df043f` a isolé une perte du socket sur retour non qualifié dans `owned_loopback_socket.rs:108`, des erreurs de compilation `scripted()`, un `dead_code` hors macOS et des écarts `rustfmt`. L'auteur (`d790df51`, niveau `strong`) a corrigé l'ensemble en `d5203f22` (`Read<T>`, conservation du socket, témoin `OwnedHandle` sur les 12 refus, `#[cfg(target_os = "macos")]`), complété par le formatage `a25cb589`. Revues finales : Spec `APPROUVER`, Standards `APPROUVER` (après `a25cb589`). Banc Docker (`gates-final-a25cb58967f81ae87f3ce729d2ea9f9ac61126f9.log`) : `cargo fmt --check` code 0, `unleash-model-router` 102 réussis / 0 échec, `cargo clippy --workspace --all-targets --all-features -- -D warnings` code 0, `cargo doc --workspace --no-deps` (`-D warnings`) code 0, `validate.py` avec `jsonschema` 0 erreur / 0 avertissement, `docker top` propre. La qualification réelle sous Darwin suit sur le job `macos-latest` de la CI GitHub Actions de `dev`.
+- **Cycle de vie.** Worktrees et branches retirés après contrôle d'absence de contenu unique : `g0003-m2-secfix-review`, `g0003-m2-secfix` et `goal/g0002-m1`. Retrait de `g0003-m2-f012-015-macos-intermittence` et de `/work/src-m2macos` prévu immédiatement après poussée de `dev`.
+- **Pipeline parallèle actif (plafond 4 écrivains).** Banc Docker en cours sur `f003-wakeup@fdc4a4db` et `dev-seed@a5b570e5` ; revues 2 axes en cours sur `remote-placement@1ef3982e` (`daf4ad9f`, `abc30968`, `strong`) ; 3 écrivains actifs hors Docker sur `no-legacy-store` (`19b38d02`, `strong`), `f012-cloud-path` (`f0a9929e`, `strong`) et `reconcile-m3` (`c1bf685c`, `strong` — 1 138 tests verts / 1 échec restant + 2 lints Clippy). Simplification opérationnelle : les scripts de banc continuent après `fmt --check` pour collecter tests/Clippy/rustdoc dans un seul passage tout en gardant un code de sortie strict non nul en cas d'écart.
+
+### 30 novembre 2026 (21:30 UTC) — CI #5 verte (5/5) et Publication n° 6 sur `dev` (`c7213412`)
+
+- **CI de la publication n° 5 (`dev@3f821942`) — VERTE 5/5.** Exécution GitHub Actions `46507656945` terminée `success` sur les 5 jobs (`Rust (macos-latest)`, `Rust (ubuntu-latest)`, `GUI Renderer (React/TypeScript)`, `Dépendances (cargo-deny)`, `Dossier de conception`), confirmant la résolution sur Darwin réel de l'intermittence `t_f012_015_owned_inventory_gets_only_from_verified_peer`. Worktree `g0003-m2-f012-015-macos-intermittence`, branche et `/work/src-m2macos` retirés.
+- **Publication n° 6 (`integrate-m2@c7213412` → `dev`)** — cinq tranches revues et qualifiées fusionnées ensemble :
+  1. **`f003-wakeup@fdc4a4db` (`e22ee923`, `REQ-AGENT-005 REQ-AGENT-011`)** : réveil automatique du worker à l'attestation, au passage `ready` et à toute libération de place, sélection stricte du worker voisin, 240 `REQ` validées ; Docker `12/12` `t_f003_scheduler_sqlite --include-ignored`, `2/2` `t_f003_worker_wakeup_unleashd`, `10/10` lib `--ignored`.
+  2. **Skills Matt Pocock (`68e38177`)** : portées dans `.agents/skills/` + `skills-lock.json` (sans liens symboliques sous `.claude/`, 502 empreintes `CHECKSUMS.sha256` valides à 0 erreur).
+  3. **`f012-cloud-path@28e32939` (`858b15f2`, `REQ-MODEL-003/005/007/012/017`)** : flux SSE, `ModelDivergence` encapsulé, bornes `MAX_MODEL_NAME`, corpus versionné et témoins négatifs TLS ; contre-revues 2 axes unanimes (`fd459e86`, `3ed490b0`), Docker `107 passed / 0 failed`.
+  4. **`dev-seed@311176ae` (`e6deabe5`, `ADR-23 REQ-CLI-001 REQ-CORE-001 REQ-MODEL-001`)** : outil déterministe `unleash dev seed` (avec correction du bogue `settled()` sur le dernier segment absent et témoin alias symbolique). **Décision datée (30 novembre 2026) sur l'écart « sans workflow ni run »** : accepté tant qu'aucune opération publique ne publie de version de workflow ; le détecteur non ignoré `dev_seed_carries_no_workflow_nor_run_until_their_operations_become_public` impose à la tranche qui exposera la publication de workflow (réconciliation M3) de mettre à jour `crates/unleash-cli/src/dev_seed/`. **`not_run` nominatifs conservés** : exécution native Darwin de la recette `README.md`, mode `resumed` (reprise au pas n), rendez-vous canonique par défaut sans `--rendezvous-dir`, `--daemon-bin` omis (`sibling_daemon`), refus explicite de `--socket`, reprise manuelle après interruption en cours de `remove_dir_all` sous `--reset`.
+  5. **`no-legacy-store@d47ce7e7` (`c7213412`, `ADR-23 REQ-TERM-002 REQ-TERM-003 REQ-PERSIST-005 REQ-MODEL-012`)** : retrait complet des chemins `legacy`, `CURRENT_SCHEMA_VERSION = 23`, contrat hôte unifié (`decode_contract` → `ProtocolIncompatible`/`Never` sans fuite de contenu), `host-stderr.log` `0600` + sortie précoce `try_wait` préservant `OutcomeUnknown`, corrections statiques macOS ; contre-revues 2 axes unanimes (`568ca668`, `5643342e`), Docker `40/40` `e2e_m2_terminal_recovery`, `12/12` `contract_required --include-ignored`.
+- **Gates complètes de composition `tools/bench/gates.sh shared intm2 all` sur `c7213412`** (`.claude/evidence/g0000-v1/integration-20261130/pub6/`) : **11/11 contrôles code 0** — renderer ×5 (`install`, `typecheck`, `lint`, `test`, `build`), `fmt`, `clippy --workspace --all-targets --all-features -- -D warnings`, `test` (**165 suites, 1 025 réussis, 0 échec, 41 ignorés**), `doc` (`-D warnings`), `fixture-build`, `fixture-test` (**30 réussis, 0 échec**, dont `t_dev_seed_fixture` sur schéma 23 et `t_f003_worker_wakeup_unleashd`), `validate.py` avec `jsonschema` **0 erreur / 0 avertissement** (502 empreintes, 240 REQ), `docker top` propre. La qualification native Darwin des blocs `#[cfg(target_os = "macos")]` de `no-legacy` suit sur la CI `macos-latest` de cette publication.
+- **Réconciliation M3 prête (`reconcile-m3@27b65cdc`) et M4 lancée (`reconcile-m4`)** : `reconcile-m3@27b65cdc` a passé les contre-revues 2 axes (`4f60a5d1`, `8c4653ce`), Prettier + renderer ×5, **364 suites Rust + fixture `--skip t_f002_mysql_` (0 échec)**, `clippy`/`rustdoc`/`validate.py` à 0 et `cargo deny` SQLx (`bans/licenses/sources ok`). Le worktree `g0000-v1-reconcile-m4` (`c2b3b423`, `strong`) réconcilie en parallèle les 125 commits de `goal/g0005-m4` au-dessus de `27b65cdc`.
+- **Cycle de vie** : 10 branches locales déjà archivées dans `archive/side-branches-20261129` supprimées ; worktrees `g0003-m2-backup-terminal` et `g0006-m5-cli-op` retirés ; retrait des 4 worktrees intégrés (`f003-wakeup`, `f012-cloud-path`, `dev-seed`, `no-legacy`) et assainissement du checkout racine exécutés immédiatement après poussée de `dev`.

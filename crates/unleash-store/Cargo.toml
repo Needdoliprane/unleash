@@ -36,6 +36,8 @@ rustix.workspace = true
 [dev-dependencies]
 unleash-testkit.workspace = true
 proptest.workspace = true
+# Répertoires temporaires locaux des bancs de la sonde distante (déjà dépendance du testkit).
+tempfile.workspace = true
 
 [[test]]
 name = "t_f002_mysql_create_project"

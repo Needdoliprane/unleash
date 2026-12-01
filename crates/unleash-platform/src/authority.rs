@@ -313,6 +313,42 @@ fn read_active_metadata_bounded(
     Ok(None)
 }
 
+/// Indique si un processus détient le verrou d'autorité de `rendezvous_dir`, sans rien y créer
+/// ni y écrire : le fichier verrou est ouvert en lecture seule, sans création, et sondé par un
+/// verrou partagé non bloquant, relâché aussitôt.
+///
+/// # Errors
+/// Retourne [`PlatformError::OsCall`] si le fichier verrou existe mais ne peut être ouvert ou
+/// sondé pour une autre raison que la détention concurrente.
+pub fn authority_lock_held(rendezvous_dir: &Path) -> Result<bool, PlatformError> {
+    let lock_path = rendezvous_dir.join(AUTHORITY_LOCK_FILENAME);
+    let descriptor = match open(
+        &lock_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(descriptor) => descriptor,
+        Err(errno) if errno == Errno::NOENT => return Ok(false),
+        Err(errno) => {
+            return Err(PlatformError::OsCall {
+                op: "open(authority.lock, O_RDONLY|O_NOFOLLOW)",
+                source: std::io::Error::from(errno),
+            });
+        }
+    };
+    match flock(&descriptor, FlockOperation::NonBlockingLockShared) {
+        Ok(()) => {
+            let _ = flock(&descriptor, FlockOperation::Unlock);
+            Ok(false)
+        }
+        Err(errno) if errno == Errno::WOULDBLOCK || errno == Errno::AGAIN => Ok(true),
+        Err(errno) => Err(PlatformError::OsCall {
+            op: "flock(LOCK_SH|LOCK_NB)",
+            source: std::io::Error::from(errno),
+        }),
+    }
+}
+
 fn canonicalize_data_root(data_root: &Path) -> Result<PathBuf, PlatformError> {
     if !data_root.is_absolute() {
         return Err(PlatformError::InvalidPath {
@@ -359,6 +395,26 @@ mod shutdown_tests {
     #[test]
     fn metadata_clear_failure_keeps_authority_locked() {
         failed_release_keeps_authority(AuthorityReleaseStep::ClearMetadata);
+    }
+
+    // REQ-CORE-001 — La sonde du verrou ne crée rien et rend la détention réelle.
+    #[test]
+    fn authority_lock_probe_never_creates_and_reports_the_holder() {
+        let fixture = local_test_dir("authority-probe").unwrap();
+        let rendezvous = fixture.path().join("rdv");
+        let data = fixture.path().join("data");
+        assert!(
+            !authority_lock_held(&rendezvous).unwrap(),
+            "a missing rendezvous directory holds nothing"
+        );
+        assert!(
+            !rendezvous.exists(),
+            "the probe created the rendezvous directory"
+        );
+        let mut owner = AuthorityLock::acquire_in(&rendezvous, &data).unwrap();
+        assert!(authority_lock_held(&rendezvous).unwrap());
+        owner.release().unwrap();
+        assert!(!authority_lock_held(&rendezvous).unwrap());
     }
 
     #[test]

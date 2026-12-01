@@ -40,7 +40,6 @@ async fn main() -> ExitCode {
         data_root: args.data_root,
         rendezvous_dir: args.rendezvous_dir,
         attach_if_running: args.attach,
-        invocation_worker_executable: packaged_invocation_worker().await,
         ..DaemonConfig::default()
     };
 
@@ -62,6 +61,18 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(DaemonStartOutcome::Started(handle)) => {
+            // Le worker d'invocation empaqueté est le binaire voisin du daemon ; sa sélection
+            // réveille le tour d'ordonnancement (`REQ-AGENT-005`).
+            match std::env::current_exe() {
+                Ok(executable) => {
+                    let _ = handle
+                        .select_packaged_worker(executable.with_file_name("unleash-agent-worker"));
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    "Chemin du binaire unleashd illisible ; aucun worker d'invocation sélectionné, le tour automatique reste sans exécuteur"
+                ),
+            }
             if args.ready_json {
                 let line = json!({
                     "status": "ready",
@@ -106,17 +117,6 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-async fn packaged_invocation_worker() -> Option<PathBuf> {
-    let executable = std::env::current_exe()
-        .ok()?
-        .with_file_name("unleash-agent-worker");
-    tokio::fs::metadata(&executable)
-        .await
-        .ok()?
-        .is_file()
-        .then_some(executable)
 }
 
 async fn wait_for_diagnostic_stop_or_signal(handle: &unleash_daemon::diagnostic::DiagnosticHandle) {

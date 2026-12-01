@@ -61,8 +61,8 @@ pub(super) fn reconcile_invocations(
             &attempt,
         )?);
     }
-    // Quarantine remaining active invocations, including legacy rows and
-    // attempts whose authority or epoch we cannot attribute to this recovery.
+    // Quarantine remaining active invocations, including attempts whose
+    // authority or epoch we cannot attribute to this recovery.
     // Only the invocation changes when the binding is unavailable.
     tx.execute(
         "UPDATE invocations SET state='reconciling',revision=revision+1

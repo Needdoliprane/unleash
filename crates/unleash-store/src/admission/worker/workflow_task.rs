@@ -13,7 +13,7 @@ use unleash_protocol::{MAX_FRAME_BYTES, from_json_str_strict};
 use crate::objects::read_verified_evidence_bytes_bounded;
 use crate::workflow_activation::verify_task_node;
 use crate::workflow_run_plan::{
-    ExecutionScope, RegistryVersion, RunManifestTarget, RunPlan, TaskWorkerRole,
+    EntrySkillCheck, ExecutionScope, RegistryVersion, RunManifestTarget, RunPlan, TaskWorkerRole,
     has_committed_plan, load_worker_run_manifest, parse_hash, require_reference,
     require_registry_version, require_run_manifest,
 };
@@ -62,13 +62,15 @@ impl WorkerWorkflowTask {
             return Ok(false);
         }
         let scope = committed.execution_scope()?;
-        let bound = plan.bound_role(
+        let (bound_role, bound_skill, bound_contract) = plan.bound_role(
+            (conn, config),
+            binding.coordinates.run,
             node,
-            &scope.scope_id,
-            scope.scope_revision,
+            (&scope.scope_id, scope.scope_revision),
             &binding.coordinates.contract_version,
+            EntrySkillCheck::Immediate,
         )?;
-        Ok(bound == (role, skill, contract))
+        Ok((&bound_role, &bound_skill, &bound_contract) == (role, skill, contract))
     }
 
     /// Run whose definition was pinned at creation.
@@ -262,6 +264,7 @@ impl CommittedTaskPlan {
         )?;
         plan.resolve_claimed_worker_role(
             (conn, config),
+            coordinates.run,
             node,
             &self.execution_scope()?,
             &coordinates.contract_version,

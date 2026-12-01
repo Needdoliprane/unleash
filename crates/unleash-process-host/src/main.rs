@@ -55,7 +55,9 @@ fn run() -> Result<(), ProcessHostError> {
             reason: format!("fichier bootstrap absent : '{}'", bootstrap_path.display()),
         }
     })?;
-    let spec: HostBootstrapSpec = serde_json::from_str(&raw)?;
+    // Contrat courant obligatoire : un bootstrap incomplet est refusé ici, avant toute session,
+    // tout manifeste, tout socket et tout enfant (`REQ-TERM-009`).
+    let spec = HostBootstrapSpec::decode(raw.as_bytes())?;
 
     // S'isoler dans sa propre session pour survivre à la mort brutale (SIGKILL) du daemon parent.
     // Ignore EPERM si le parent a déjà appelé setsid() dans pre_exec.

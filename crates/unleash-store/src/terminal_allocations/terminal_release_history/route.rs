@@ -9,13 +9,14 @@ use unleash_domain::{
 };
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, EventCausationKind, EventCursor, LineageStatus, ReceiptState,
-    Sensitivity, canonical_sha256, compute_command_digest_v2,
+    ReconcileProcessPayload, Sensitivity, canonical_sha256, compute_command_digest_v2,
 };
 
+use super::disposition;
 use super::seal::{TerminalReleaseHistoryFact, inspect_sealed, seal_tx};
 use super::{
     TerminalReleaseHistorySource, TerminalReleaseHistoryTarget, hidden, invalid,
-    qualify_terminal_release_history_source,
+    qualify_terminal_release_history_source, qualify_terminal_release_history_source_for_read,
 };
 use crate::commands::{
     classify_command_replay, read_command_receipt_inspection, read_daemon_state_conn,
@@ -56,29 +57,23 @@ impl ReceiptLink {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
-enum Request {
-    AttestTerminalRelease {
-        terminal_id: TerminalId,
-        process_run_uuid: ProcessRunUuid,
-        source_action_id: ActionId,
-        source_dispatch_id: DispatchId,
-    },
-}
-
 fn target(
     caller: &CallerAuthority,
     envelope: &CommandEnvelope,
 ) -> Result<TerminalReleaseHistoryTarget, StoreError> {
     crate::policies_secrets::require_reconciler(caller, "ReconcileProcess")?;
-    let Request::AttestTerminalRelease {
+    let payload: ReconcileProcessPayload =
+        serde_json::from_value(serde_json::Value::Object(envelope.payload.clone()))
+            .map_err(|_| invalid("historical release command payload is invalid"))?;
+    let ReconcileProcessPayload::AttestTerminalRelease {
         terminal_id,
         process_run_uuid,
         source_action_id,
         source_dispatch_id,
-    } = serde_json::from_value(serde_json::Value::Object(envelope.payload.clone()))
-        .map_err(|_| invalid("historical release command payload is invalid"))?;
+    } = payload
+    else {
+        return Err(invalid("historical release command payload is invalid"));
+    };
     let project_id = envelope
         .project_id
         .ok_or_else(|| invalid("historical release requires its exact project"))?;
@@ -140,6 +135,8 @@ pub enum TerminalReleaseReconcilePlan {
     ReferenceSealed,
     /// The host must be inspected without granting control.
     Inspect(Box<TerminalReleaseHistorySource>),
+    /// The sealed historical fact can be disposed in `SQLite` without contacting any host.
+    Dispose,
 }
 
 /// Causal result of a historical Release command.
@@ -200,6 +197,33 @@ impl UnleashStore {
         caller: &CallerAuthority,
         envelope: &CommandEnvelope,
     ) -> Result<TerminalReleaseReconcilePlan, StoreError> {
+        let payload: ReconcileProcessPayload =
+            serde_json::from_value(serde_json::Value::Object(envelope.payload.clone()))
+                .map_err(|_| invalid("historical release command payload is invalid"))?;
+        if matches!(
+            payload,
+            ReconcileProcessPayload::DisposeTerminalRelease { .. }
+        ) {
+            disposition::decode_shape(caller, envelope)?;
+            let digest = compute_command_digest_v2(envelope)?;
+            return self.read_snapshot(|conn, _| {
+                let daemon = read_daemon_state_conn(conn)?;
+                if envelope.authority_generation != daemon.authority_generation {
+                    return Err(StoreError::StaleAuthorityGeneration {
+                        expected: daemon.authority_generation,
+                        actual: envelope.authority_generation,
+                        command_id: Some(envelope.command_id),
+                    });
+                }
+                crate::policies_secrets::require_reconciler(caller, "ReconcileProcess")?;
+                if let Some(receipt) =
+                    classify_command_replay(conn, &daemon, &caller.actor_id, envelope, digest)?
+                {
+                    return Ok(TerminalReleaseReconcilePlan::Replay(receipt));
+                }
+                Ok(TerminalReleaseReconcilePlan::Dispose)
+            });
+        }
         let target = target(caller, envelope)?;
         let digest = compute_command_digest_v2(envelope)?;
         self.read_snapshot(|conn, _| {
@@ -219,7 +243,34 @@ impl UnleashStore {
         })
     }
 
-    /// Commit the factual observation and its causal command receipt in one transaction.
+    /// Commit factual release disposition directly in `SQLite` from its sealed attestation.
+    ///
+    /// # Errors
+    /// Refuses invalid envelopes, stale lineage, unauthorized callers, missing or contradictory
+    /// attestation chains, replaced leases/fences, and incompatible concurrent operations.
+    pub fn dispose_terminal_release(
+        &self,
+        caller: CallerAuthority,
+        envelope: CommandEnvelope,
+    ) -> Result<CommitOutcome, StoreError> {
+        let target = disposition::decode_shape(&caller, &envelope)?;
+        self.commit_command(CommitCommandRequest {
+            actor_id: caller.actor_id.clone(),
+            envelope,
+            target_aggregate: AggregateKind::TerminalControl,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: Some(disposition::result_ref(&target)),
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::DisposeTerminalRelease { caller },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+    }
+
+    /// Commit the factual observation or disposition and its causal receipt in one transaction.
     ///
     /// # Errors
     /// Refuses invalid envelopes, stale context, unbound evidence or changed lineage.
@@ -229,6 +280,20 @@ impl UnleashStore {
         envelope: CommandEnvelope,
         proof: Option<PreparedObjectHandle>,
     ) -> Result<CommitOutcome, StoreError> {
+        let payload: ReconcileProcessPayload =
+            serde_json::from_value(serde_json::Value::Object(envelope.payload.clone()))
+                .map_err(|_| invalid("historical release command payload is invalid"))?;
+        if matches!(
+            payload,
+            ReconcileProcessPayload::DisposeTerminalRelease { .. }
+        ) {
+            if proof.is_some() {
+                return Err(invalid(
+                    "dispose_terminal_release forbids a prepared proof object",
+                ));
+            }
+            return self.dispose_terminal_release(caller, envelope);
+        }
         let target = target(&caller, &envelope)?;
         self.commit_command(CommitCommandRequest {
             actor_id: caller.actor_id.clone(),
@@ -261,7 +326,7 @@ impl UnleashStore {
         self.read_snapshot(|conn, _| {
             let receipt = qualified_receipt(conn, &caller.actor_id, command, reference)?;
             let target = target_from_reference(conn, caller, &receipt, reference, project)?;
-            let source = qualify_terminal_release_history_source(conn, caller, target)?;
+            let source = qualify_terminal_release_history_source_for_read(conn, caller, target)?;
             if receipt.new_revision != source.context.control_revision {
                 return Err(hidden());
             }
@@ -313,7 +378,7 @@ impl UnleashStore {
     }
 }
 
-fn verify_receipt_link(
+pub(super) fn verify_receipt_link(
     conn: &Connection,
     caller: &CallerAuthority,
     target: TerminalReleaseHistoryTarget,

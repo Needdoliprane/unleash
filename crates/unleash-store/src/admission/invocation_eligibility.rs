@@ -1605,11 +1605,18 @@ impl VerifiedAssignment {
             || now >= self.valid_until
             || daemon.authority_generation != self.authority
             || daemon.daemon_epoch != self.epoch
-            || revision(tx)? != self.source_revision
             || assignment_pins(tx, &daemon, invocation)?.as_ref() != Some(&self.pins)
             || !self.may_observe(tx, &daemon, invocation, now)?
         {
             return Ok(false);
+        }
+        let current_revision = revision(tx)?;
+        if current_revision != self.source_revision {
+            return Err(StoreError::RevisionConflict {
+                current_revision,
+                expected_revision: self.source_revision,
+                command_id: None,
+            });
         }
         if let Some(effects) = &self.effects {
             let bundle = inventory_document(tx, config, self.pins.bundle_hash.parse()?)?;

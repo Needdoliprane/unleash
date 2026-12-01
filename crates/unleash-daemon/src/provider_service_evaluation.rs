@@ -376,7 +376,7 @@ fn verify_bootstrap(
         )
     };
     let context_digest = canonical_sha256(context).map_err(StoreError::from)?;
-    if bootstrap.allocation_context_digest != Some(context_digest)
+    if bootstrap.allocation_context_digest != context_digest
         || bootstrap.host_id != context.host_id
         || bootstrap.process_id != context.process_id
         || bootstrap.process_run_uuid != context.process_run_uuid

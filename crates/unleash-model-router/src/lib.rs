@@ -18,6 +18,8 @@ pub mod anthropic;
 pub mod anthropic_transport;
 /// One-attempt loopback TCP/TLS component; no HTTP or provider qualification.
 pub mod connect_transport;
+/// Context v2 validation, anti-continuation guard, lineage enforcement, and serialization.
+pub mod context_v2;
 /// Internal, one-attempt passive Ollama inventory component; no product route.
 pub mod inventory_transport;
 /// Bounded decoder for the native Ollama Chat response stream.
@@ -27,8 +29,18 @@ pub mod ollama_transport;
 /// Bounded, explicitly restricted OpenAI Responses SSE dialect.
 pub mod openai;
 mod owned_loopback_socket;
+/// One generation probe to an approved remote destination, through the caller's broker.
+pub mod probe_transport;
+/// Classification of a provider's answer: status line and reported model.
+pub mod provider_answer;
 /// One-attempt Responses executor for the action-broker port.
 pub mod transport;
+
+pub use context_v2::{
+    ContextManifest, ContextResolutionEnv, ContextV2Error, ContextValidationTarget,
+    ProviderRequestOptions, ValidatedExplicitContext, reconstruct_explicit_context,
+    validate_and_serialize_context_v2,
+};
 
 #[cfg(test)]
 mod anthropic_tests;
@@ -47,6 +59,10 @@ mod ollama_transport_tests;
 #[cfg(test)]
 mod openai_tests;
 #[cfg(test)]
+mod probe_transport_tests;
+#[cfg(test)]
+mod provider_answer_tests;
+#[cfg(test)]
 mod qualification_http;
 #[cfg(test)]
 mod transport_tests;
@@ -56,6 +72,15 @@ const MAX_LINE: usize = 65_536;
 const MAX_EVENT: usize = 1_048_576;
 const MAX_TOOLS: usize = 64;
 const MAX_ARGUMENTS: usize = 262_144;
+// Shared bound for requested and reported model names. An oversized identity is rejected, never
+// truncated.
+const MAX_MODEL_NAME: usize = 256;
+
+fn is_valid_reported_model(model: &str) -> bool {
+    !model.trim().is_empty()
+        && model.len() <= MAX_MODEL_NAME
+        && !model.chars().any(char::is_control)
+}
 
 /// A framing or closed-dialect error. None authorizes a retry or action.
 #[derive(Debug, Error, PartialEq, Eq)]

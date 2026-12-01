@@ -1,32 +1,37 @@
 //! Owns invocation workers admitted by the daemon until their controller is closed.
 
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
-use tokio::sync::{Mutex, Notify, oneshot, watch};
-use tokio::task::{JoinError, JoinHandle, JoinSet};
-use unleash_domain::{DaemonMode, PoolId};
+use tokio::sync::{Mutex, oneshot, watch};
+use tokio::task::{JoinError, JoinSet};
+use unleash_domain::PoolId;
 use unleash_platform::OsProcessIdentity;
 use unleash_protocol::EventCursor;
 use unleash_store::{
     AdmissionCommit, AdmissionOutcome, AdmissionSnapshotToken, StoreError, UnleashStore,
 };
 
-use crate::execution_scheduler::{
-    InvocationScheduling, NativeInvocationTurn, schedule_invocation_execution,
-    schedule_native_invocation_execution,
-};
-use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
+use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
+use crate::scheduler_wakeup::SchedulerWakeup;
 use crate::worker_launch::{InvocationWorkerStep, WorkerLaunchError, prepare_invocation_worker};
+use unleash_scheduler::Decision;
 
-const MAX_NATIVE_TURN_READS: usize = 4;
-const NATIVE_TURN_RETRY_DELAY: Duration = Duration::from_millis(50);
+/// Contrôleur des workers d'invocation d'une incarnation du daemon.
+///
+/// Le clone partage le même propriétaire : la tâche du tour automatique retient
+/// le contrôleur pour confier ses admissions aux mêmes tâches suivies.
+#[derive(Clone, Default)]
+pub(crate) struct ManagedWorkers(Arc<WorkerSet>);
 
 #[derive(Default)]
-pub(crate) struct ManagedWorkers(Mutex<WorkerTasks>);
+struct WorkerSet {
+    tasks: Mutex<WorkerTasks>,
+    wakeup: SchedulerWakeup,
+}
 
 #[derive(Default)]
 struct WorkerTasks {
@@ -53,7 +58,28 @@ impl WorkerTasks {
 
 type Started = (EventCursor, OsProcessIdentity);
 
+/// Un tour d'ordonnancement : politique sous le writer puis engagement d'au plus une unité.
+pub(crate) type SchedulingTurn = fn(
+    &UnleashStore,
+    PoolId,
+    AdmissionSnapshotToken,
+    ExecutionSchedulingInputs,
+) -> Result<(AdmissionOutcome, Decision), StoreError>;
+
+/// Demande d'un tour : fonction de tour, pool, jeton courant et entrées exactes.
+pub(crate) struct ScheduledTurn {
+    pub(crate) turn: SchedulingTurn,
+    pub(crate) pool: PoolId,
+    pub(crate) token: AdmissionSnapshotToken,
+    pub(crate) inputs: ExecutionSchedulingInputs,
+}
+
 impl ManagedWorkers {
+    /// État du réveil automatique du tour d'ordonnancement.
+    pub(crate) fn wakeup(&self) -> &SchedulerWakeup {
+        &self.0.wakeup
+    }
+
     pub(crate) async fn start(
         &self,
         store: Arc<UnleashStore>,
@@ -76,10 +102,38 @@ impl ManagedWorkers {
         store: Arc<UnleashStore>,
         pool: PoolId,
         token: AdmissionSnapshotToken,
-        scheduling: InvocationScheduling,
+        inputs: ExecutionSchedulingInputs,
         executable: &Path,
         draining: watch::Receiver<bool>,
     ) -> Result<InvocationWorkerStep, WorkerLaunchError> {
+        self.schedule_with(
+            ScheduledTurn {
+                turn: schedule_invocation_execution,
+                pool,
+                token,
+                inputs,
+            },
+            store,
+            executable,
+            draining,
+        )
+        .await
+    }
+
+    /// Lance le tour demandé sous le writer, puis démarre le worker de l'invocation qu'il admet.
+    pub(crate) async fn schedule_with(
+        &self,
+        request: ScheduledTurn,
+        store: Arc<UnleashStore>,
+        executable: &Path,
+        draining: watch::Receiver<bool>,
+    ) -> Result<InvocationWorkerStep, WorkerLaunchError> {
+        let ScheduledTurn {
+            turn,
+            pool,
+            token,
+            inputs,
+        } = request;
         let gate = draining.clone();
         let executable = executable.to_path_buf();
         self.track(&gate, move |reply| async move {
@@ -88,15 +142,9 @@ impl ManagedWorkers {
                 return Ok(());
             }
             let scheduler_store = Arc::clone(&store);
-            let scheduled = tokio::task::spawn_blocking(move || match scheduling {
-                InvocationScheduling::Explicit(inputs) => {
-                    schedule_invocation_execution(&scheduler_store, pool, token, inputs)
-                }
-                InvocationScheduling::Native(plans) => {
-                    schedule_native_invocation_execution(&scheduler_store, pool, token, plans)
-                }
-            })
-            .await;
+            let scheduled =
+                tokio::task::spawn_blocking(move || turn(&scheduler_store, pool, token, inputs))
+                    .await;
             let admission = match scheduled {
                 Ok(Ok((AdmissionOutcome::Admitted(admission), _))) => admission,
                 Ok(Ok((AdmissionOutcome::Unchanged, decision))) => {
@@ -135,7 +183,7 @@ impl ManagedWorkers {
         F: Future<Output = Result<(), WorkerLaunchError>> + Send + 'static,
         T: Send + 'static,
     {
-        let mut workers = self.0.lock().await;
+        let mut workers = self.0.tasks.lock().await;
         if workers.closed || *draining.borrow() {
             return Err(WorkerLaunchError::Draining);
         }
@@ -153,142 +201,13 @@ impl ManagedWorkers {
 
     /// The coordinator can time this out and then continue waiting on the same tasks.
     pub(crate) async fn close_and_wait(&self) -> bool {
-        let mut workers = self.0.lock().await;
+        let mut workers = self.0.tasks.lock().await;
         workers.closed = true;
         while let Some(result) = workers.tasks.join_next().await {
             workers.record(result);
         }
         !workers.cleanup_unconfirmed
     }
-}
-
-struct NativeSchedulingRetry {
-    deferred: Option<AdmissionSnapshotToken>,
-}
-
-pub(crate) fn spawn_native_scheduler(
-    state: Arc<DaemonRuntimeState>,
-    executable: PathBuf,
-    wake: Arc<Notify>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut draining = state.subscribe_drain_started();
-        let mut journal = state.subscriptions.observe_internal();
-        let mut retry: Option<NativeSchedulingRetry> = None;
-        loop {
-            tokio::select! {
-                biased;
-                () = wait_for_drain(&mut draining) => return,
-                () = wake.notified() => {},
-                change = journal.changed() => {
-                    if change.is_err() {
-                        // A full notification channel is recoverable from the next snapshot.
-                        journal = state.subscriptions.observe_internal();
-                    }
-                }
-                () = tokio::time::sleep(NATIVE_TURN_RETRY_DELAY), if retry.is_some() => {},
-            }
-            let deferred = retry.take().and_then(|retry| retry.deferred);
-            if state.current_mode() == DaemonMode::Ready {
-                retry = drive_native_scheduler(&state, &executable, &draining, deferred).await;
-            }
-        }
-    })
-}
-
-async fn drive_native_scheduler(
-    state: &DaemonRuntimeState,
-    executable: &Path,
-    draining: &watch::Receiver<bool>,
-    mut deferred: Option<AdmissionSnapshotToken>,
-) -> Option<NativeSchedulingRetry> {
-    for _ in 0..MAX_NATIVE_TURN_READS {
-        if *draining.borrow() {
-            return None;
-        }
-        let store = Arc::clone(&state.store);
-        let prepared = tokio::task::spawn_blocking(move || NativeInvocationTurn::prepare(&store));
-        let (pool, token, plans, may_refresh_evidence) = match prepared.await {
-            Ok(Ok(NativeInvocationTurn::Prepared {
-                pool,
-                token,
-                plans,
-                may_refresh_evidence,
-            })) if Some(token) != deferred => (pool, token, plans, may_refresh_evidence),
-            Ok(
-                Ok(NativeInvocationTurn::SnapshotExpired)
-                | Err(StoreError::RevisionConflict { .. }),
-            ) => continue,
-            Ok(Ok(_)) => return None,
-            Ok(Err(error)) => {
-                tracing::warn!(code = %error.error_code(), "Native scheduling snapshot unavailable");
-                return None;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Native scheduling snapshot task failed");
-                return None;
-            }
-        };
-        if !tokio::fs::metadata(executable)
-            .await
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        {
-            tracing::warn!("Packaged invocation worker is unavailable");
-            return None;
-        }
-        let result = state
-            .invocation_workers
-            .schedule(
-                Arc::clone(&state.store),
-                pool,
-                token,
-                InvocationScheduling::Native(plans),
-                executable,
-                draining.clone(),
-            )
-            .await;
-        match result {
-            Ok(InvocationWorkerStep::Admitted { admission, start }) => {
-                publish_worker_start(state, &admission, start).await;
-                return None;
-            }
-            Ok(InvocationWorkerStep::Deferred(_)) if may_refresh_evidence => {
-                // The scheduling writer may have refreshed queued observations.
-                // Re-elect only if the next snapshot actually changed.
-                deferred = Some(token);
-            }
-            Ok(InvocationWorkerStep::Deferred(_)) | Err(WorkerLaunchError::Draining) => {
-                return None;
-            }
-            Err(WorkerLaunchError::Admission(StoreError::RevisionConflict { .. })) => {}
-            Err(error) => {
-                tracing::debug!(%error, "Native scheduling turn deferred");
-                return None;
-            }
-        }
-    }
-    // Publishing assignment observations can change the snapshot without a journal wakeup.
-    Some(NativeSchedulingRetry { deferred })
-}
-
-async fn publish_worker_start(
-    state: &DaemonRuntimeState,
-    admission: &AdmissionCommit,
-    start: Result<Started, WorkerLaunchError>,
-) {
-    let cursor = match start {
-        Ok((cursor, _)) => cursor,
-        Err(error) => {
-            tracing::warn!(unit = %admission.unit.id(), %error, "Native worker start unconfirmed");
-            match error {
-                WorkerLaunchError::ContinuationUnknown { start_cursor }
-                | WorkerLaunchError::ContinuationNotRecorded { start_cursor } => start_cursor,
-                _ => admission.event_cursor,
-            }
-        }
-    };
-    publish_committed_events_ordered(state, cursor.stream_id, cursor.sequence.as_u64(), 1, &[])
-        .await;
 }
 
 async fn run_worker(
@@ -405,7 +324,7 @@ mod tests {
 
         let workers = ManagedWorkers::default();
         let first_close = runtime.block_on(async {
-            let mut tasks = workers.0.lock().await;
+            let mut tasks = workers.0.tasks.lock().await;
             tasks
                 .tasks
                 .spawn(worker.close_with_completion(Some(completion)));
@@ -523,7 +442,7 @@ mod tests {
     async fn timing_out_drain_does_not_discard_an_owned_task() {
         let workers = ManagedWorkers::default();
         let (release, wait) = oneshot::channel();
-        workers.0.lock().await.tasks.spawn(async move {
+        workers.0.tasks.lock().await.tasks.spawn(async move {
             wait.await.unwrap();
             Ok(())
         });
@@ -533,7 +452,7 @@ mod tests {
                 .is_err()
         );
         {
-            let state = workers.0.lock().await;
+            let state = workers.0.tasks.lock().await;
             assert!(state.closed);
             assert_eq!(state.tasks.len(), 1);
         }
@@ -546,6 +465,7 @@ mod tests {
         let workers = ManagedWorkers::default();
         workers
             .0
+            .tasks
             .lock()
             .await
             .tasks

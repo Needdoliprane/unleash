@@ -103,7 +103,9 @@ fn commit_reconciliation(
         TerminalReleaseReconcilePlan::Replay(receipt) => {
             return Ok(CommitOutcome::IdempotentReplay(receipt));
         }
-        TerminalReleaseReconcilePlan::ReferenceSealed => None,
+        TerminalReleaseReconcilePlan::ReferenceSealed | TerminalReleaseReconcilePlan::Dispose => {
+            None
+        }
         TerminalReleaseReconcilePlan::Inspect(source) => {
             let observation = observe_historical(state, &source).map_err(|_| {
                 IpcError::new(
@@ -494,7 +496,7 @@ fn validate_manifest(m: &HostManifest, c: &TerminalReleaseContext) -> Result<(),
         || m.authority_generation != c.authority_generation
         || m.daemon_epoch != c.daemon_epoch
         || m.highest_fence != c.resource_fence
-        || m.allocation_context_digest != Some(c.initial_context_digest)
+        || m.allocation_context_digest != c.initial_context_digest
         || m.pid != Some(i.pid)
         || m.pgid != Some(i.pgid)
         || m.owner_uid != i.owner_uid
@@ -517,10 +519,7 @@ fn rendezvous(
     record: &TerminalReleaseRecord,
 ) -> Result<PathBuf, ReleaseError> {
     let (runtime, manifest) = bound_rendezvous(state, &record.context)?;
-    if !matches!(
-        manifest.control_state,
-        Some(HostControlState::Active { .. })
-    ) {
+    if !matches!(manifest.control_state, HostControlState::Active { .. }) {
         return Err("native host does not attest active retirement support".into());
     }
     Ok(runtime)
@@ -574,7 +573,7 @@ fn observe_historical(
     let c = &source.context;
     let (runtime, manifest) = bound_rendezvous(state, c)?;
     let key: ControlReleaseKey = serde_json::from_value(serde_json::to_value(&source.key)?)?;
-    let Some(HostControlState::Released { ack: cached }) = manifest.control_state else {
+    let HostControlState::Released { ack: cached } = manifest.control_state else {
         return Err("historical Release acknowledgement not published".into());
     };
     if cached.key != key || !state.is_accepting() {
@@ -601,7 +600,7 @@ fn observe_historical(
     let manifest = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME))?;
     validate_identity(&manifest, c)?;
     if ack != cached
-        || !matches!(&manifest.control_state, Some(HostControlState::Released { ack: current }) if current == &ack)
+        || !matches!(&manifest.control_state, HostControlState::Released { ack: current } if current == &ack)
     {
         return Err("historical Release native acknowledgement changed".into());
     }
@@ -729,7 +728,7 @@ fn send_release(
     }
     let m = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME))?;
     validate_manifest(&m, c)?;
-    if !matches!(&m.control_state,Some(HostControlState::Released {ack:published}) if published.as_ref()==ack.as_ref())
+    if !matches!(&m.control_state,HostControlState::Released {ack:published} if published.as_ref()==ack.as_ref())
         || identity(&unleash_platform::inspect_process_identity(
             c.expected_os_identity.pid,
         )?)? != c.expected_os_identity

@@ -88,7 +88,7 @@ fn complete_fixture_proof(
         .digest;
     let ack = HistoricalTransferAck {
         header: HistoricalTransferHeader {
-            protocol_version: 1,
+            protocol_version: unleash_protocol::HOST_PROTOCOL_VERSION,
             process_run_uuid: c.process_run_uuid,
             authority_generation: c.authority_generation,
             daemon_epoch: c.daemon_epoch,

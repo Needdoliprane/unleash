@@ -22,6 +22,8 @@ mod daemon_recovery;
 mod discovery;
 pub mod error;
 pub mod events;
+/// Preuves durables et séparation stricte entre `claim`, `observation` et `judgment`.
+pub mod evidence_claims;
 pub mod fs_sync;
 mod initial_context;
 mod integration_candidates;
@@ -58,6 +60,7 @@ mod task_bundle;
 pub mod terminal_allocations;
 mod workflow_activation;
 mod workflow_draft;
+mod workflow_late_binding;
 mod workflow_publication;
 mod workflow_run_creation;
 mod workflow_run_plan;
@@ -165,10 +168,16 @@ pub use provider_probe_generation::authorizing::ManagedGenerationAuthorizing;
 pub use provider_probe_generation::dispatch::{
     ManagedGenerationDispatchPermit, ManagedGenerationObservation, ManagedOllamaTransport,
 };
-pub use provider_probe_generation::disposition::ManagedGenerationPreparationRefusal;
+pub use provider_probe_generation::disposition::{
+    ManagedGenerationPreparationRefusal, RemoteGenerationPreDispatchRefusal,
+    RemoteGenerationPreDispatchRefusalReason,
+};
 pub use provider_probe_generation::placement::{
-    AdmittedOllamaChatInputs, ManagedGenerationAdmission, ManagedProviderListener,
-    PLACEMENT_OBSERVER_PRINCIPAL, StagedManagedGenerationPlacement,
+    AdmittedOllamaChatInputs, AdmittedRemoteProbeInputs, InferencePlacementEvidence,
+    ManagedGenerationAdmission, ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL,
+    PlacementLimit, PlacementMethod, PlacementState, PlacementVerification,
+    RemoteGenerationAdmission, RemotePlacementDecision, RemoteProbeTransport, RemoteProxyPolicy,
+    RemoteRedirectPolicy, RemoteTlsPolicy, StagedManagedGenerationPlacement,
 };
 pub use provider_probe_inventory::{
     ClaimProviderProbeInventoryRequest, InventoryTransportLimits, ProviderProbeInventoryClaim,
@@ -237,8 +246,13 @@ pub use broker_phases::{
     BrokerObservationCause, BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest, BrokerPhaseStore,
 };
 
+pub use evidence_claims::{
+    ContractualClosureJudgment, ContractualClosureRequest, TrustedObservationRecord,
+    WorkerClaimRecord,
+};
 pub use workflow_activation::WorkflowTaskActivationPlan;
 pub use workflow_draft::derived::{DerivedWorkflowDraftProjection, PreparedDerivedWorkflowDraft};
+pub use workflow_late_binding::{LateSlotBindingCommit, LateSlotBindingRequest};
 pub use workflow_publication::PreparedWorkflowPublication;
 pub use workflow_run_creation::PreparedRunPublication;
 pub use workflow_run_projection::WorkflowRunProjection;

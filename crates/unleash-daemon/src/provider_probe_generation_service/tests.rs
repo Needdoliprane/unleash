@@ -764,7 +764,7 @@ fn run_fixture_generation_job(
             assert_eq!(observation.observed_at, store.config().clock.now_ms());
             assert!(placement.set(staged).is_ok());
             Ok(GenerationTransport {
-                peer: fixture_owned_peer(observation)?,
+                peer: Some(fixture_owned_peer(observation)?),
                 route: GenerationRoute::Fixture(fixture_generation_transport(
                     transport_store,
                     probe,
@@ -1073,6 +1073,7 @@ fn fixture_generation_transport(
                 request_digest,
                 response_digest: Sha256Digest::from_bytes(b"synthetic generation response"),
                 outcome_digest: Sha256Digest::from_bytes(b"synthetic generation outcome"),
+                usage: None,
                 observed_at_ms: store.config().clock.now_ms(),
             })
         })
@@ -1136,7 +1137,7 @@ impl GenerationEnvironment {
             terminal_host_launcher: config.terminal_host_launcher,
             broker_activity: BrokerActivity::new(),
             invocation_workers: crate::managed_workers::ManagedWorkers::default(),
-            native_scheduler_wake: None,
+            provider_transport: super::RemoteProbeEnvironment::default(),
             store: Arc::clone(&self.store),
             worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
             authority_generation: daemon.authority_generation,
@@ -1150,7 +1151,10 @@ impl GenerationEnvironment {
             access: SocketAccess::new(config.auth_verifier, 1),
             post_commit_hook: None,
             subscriptions: SubscriptionHub::new(config.subscriber_queue_capacity),
-            last_published_seq: AsyncMutex::new(Some((cursor.stream_id, cursor.sequence.as_u64()))),
+            last_published_seq: Arc::new(AsyncMutex::new(Some((
+                cursor.stream_id,
+                cursor.sequence.as_u64(),
+            )))),
             subscriber_write_timeout: config.subscriber_write_timeout,
             in_flight_mutations: Arc::new(Semaphore::new(1)),
             drain_started_tx,

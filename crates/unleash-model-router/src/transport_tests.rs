@@ -103,7 +103,7 @@ fn t_f012_008_request_digest_pins_endpoint_profile_and_input() -> TestResult {
     Ok(())
 }
 
-fn profile() -> Result<ProfileRef, TransportError> {
+pub(crate) fn profile() -> Result<ProfileRef, TransportError> {
     ProfileRef::new(
         "fixture-profile",
         1,
@@ -111,7 +111,7 @@ fn profile() -> Result<ProfileRef, TransportError> {
     )
 }
 
-fn fixture_ref() -> Result<SecretRef, Box<dyn Error>> {
+pub(crate) fn fixture_ref() -> Result<SecretRef, Box<dyn Error>> {
     Ok(SecretRef::new("fixture-credential-ref")?)
 }
 
@@ -236,12 +236,12 @@ fn key(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 #[derive(Debug)]
-struct Capture {
-    request: Vec<u8>,
-    second_socket: bool,
+pub(crate) struct Capture {
+    pub(crate) request: Vec<u8>,
+    pub(crate) second_socket: bool,
 }
 
-fn serve(
+pub(crate) fn serve(
     listener: TcpListener,
     tls: Arc<ServerConfig>,
     response: String,
@@ -298,18 +298,18 @@ fn serve(
     })
 }
 
-fn response(status: &str, headers: &str, body: &str, declared: usize) -> String {
+pub(crate) fn response(status: &str, headers: &str, body: &str, declared: usize) -> String {
     format!(
         "HTTP/1.1 {status}\r\nContent-Length: {declared}\r\nConnection: close\r\n{headers}\r\n{body}"
     )
 }
 
-struct BrokerFixture {
-    broker: ActionBroker,
-    clock: Arc<ManualClock>,
-    fence: LineageFence,
-    secrets: SecretResolutionSpy<unleash_testkit::InMemoryTestSecretStore>,
-    secret: SecretRef,
+pub(crate) struct BrokerFixture {
+    pub(crate) broker: ActionBroker,
+    pub(crate) clock: Arc<ManualClock>,
+    pub(crate) fence: LineageFence,
+    pub(crate) secrets: SecretResolutionSpy<unleash_testkit::InMemoryTestSecretStore>,
+    pub(crate) secret: SecretRef,
 }
 
 #[derive(Clone, Copy)]
@@ -336,7 +336,7 @@ impl BrokerJournalPort for FixtureJournal {
 }
 
 impl BrokerFixture {
-    fn new() -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn new() -> Result<Self, Box<dyn Error>> {
         Self::with_journal(JournalMode::AcceptFixture)
     }
     fn with_journal(mode: JournalMode) -> Result<Self, Box<dyn Error>> {
@@ -1005,5 +1005,201 @@ async fn t_f012_008_redirect_does_not_forward_body_or_fixture_credential() -> Te
             .await
             .is_err()
     );
+    Ok(())
+}
+
+fn wire_history_item(
+    turn: u64,
+    id: &str,
+    kind: crate::context_v2::SegmentKind,
+    trust: crate::context_v2::SegmentTrust,
+    txt: &str,
+    policy: crate::context_v2::PolicyRef,
+) -> crate::context_v2::DurableHistoryItem {
+    use crate::context_v2::{
+        ContextLineageStatus, DurableHistoryItem, LineageKind, SegmentAvailability, SegmentLineage,
+    };
+    let bytes = txt.as_bytes().to_vec();
+    DurableHistoryItem {
+        turn_index: turn,
+        id: id.to_owned(),
+        kind,
+        source_ref: format!("obj.{id}"),
+        source_revision: Some("1".to_owned()),
+        trust,
+        availability: SegmentAvailability::Retained,
+        effective_data_policy_ref: Some(policy),
+        lineage: SegmentLineage {
+            kind: LineageKind::Source,
+            status: ContextLineageStatus::Complete,
+            source_refs: Vec::new(),
+            producer_action_ref: None,
+        },
+        expected_content_hash: Some(unleash_domain::Sha256Digest::from_bytes(&bytes)),
+        content_bytes: Some(bytes),
+        declassification_ref: None,
+        opaque_metadata: None,
+        essential: true,
+        invalidated_by_compaction_reserialization: false,
+        pre_excluded_reason: None,
+    }
+}
+
+fn build_wire_explicit_context()
+-> Result<crate::context_v2::ValidatedExplicitContext, Box<dyn Error>> {
+    use unleash_domain::{AgentId, InvocationId, ManifestId, ModelCallId, SessionId, Sha256Digest};
+
+    use crate::context_v2::{
+        ContextDataPolicy, ContextResolutionEnv, ContextValidationTarget,
+        ExplicitContextBuildInput, PolicyRef, ProviderRequestOptions, RemoteCorrelationMetadata,
+        SegmentKind, SegmentTrust, reconstruct_explicit_context,
+    };
+
+    let policy = PolicyRef {
+        id: "policy.wire".to_owned(),
+        version: 1,
+        digest: Sha256Digest::from_bytes(b"policy-wire"),
+    };
+    let mut env = ContextResolutionEnv::strict_manifest_input();
+    env.register_policy(ContextDataPolicy::public_approved_remote(policy.clone()));
+    let history = [
+        wire_history_item(
+            0,
+            "sys",
+            SegmentKind::Instruction,
+            SegmentTrust::Control,
+            "Follow rules.",
+            policy.clone(),
+        ),
+        wire_history_item(
+            1,
+            "usr",
+            SegmentKind::Message,
+            SegmentTrust::User,
+            "Hello explicit.",
+            policy,
+        ),
+    ];
+    let target = ContextValidationTarget {
+        provider_profile_ref: "fixture-profile".to_owned(),
+        dialect_ref: "openai_responses/1".to_owned(),
+        model_id: "fixture-model".to_owned(),
+        destination_id: "fixture-profile".to_owned(),
+        target_locality: DataLocality::ApprovedRemote,
+        principal_id: None,
+        provider_retention_ms: Some(0),
+        now_ms: TimestampMs::new(1_767_225_600_000),
+    };
+    let opts = ProviderRequestOptions::default();
+    let triggers = vec!["trigger.wire".to_owned()];
+    let corr = RemoteCorrelationMetadata {
+        last_provider_response_id: Some("resp_stale_wire_999".to_owned()),
+        last_provider_conversation_id: Some("conv_stale_wire_888".to_owned()),
+        observed_provider_request_ids: Vec::new(),
+        local_observations: std::collections::BTreeMap::new(),
+    };
+    Ok(reconstruct_explicit_context(
+        &ExplicitContextBuildInput {
+            manifest_id: ManifestId::from_u128(0xF101),
+            invocation_id: InvocationId::from_u128(0xF102),
+            session_id: SessionId::from_u128(0xF103),
+            agent_id: AgentId::from_u128(0xF104),
+            role_binding_ref: "role.dev.v1",
+            workflow_run_ref: None,
+            model_profile_ref: "fixture-profile",
+            scope_revision: 1,
+            trigger_refs: &triggers,
+            retention_policy_ref: "retention.v1",
+            model_call_id: ModelCallId::from_u128(0xF105),
+            action_id: ActionId::from_u128(0xF106),
+            invocation_bundle_digest: Sha256Digest::from_bytes(b"bundle"),
+            parent_manifest_id: None,
+            capability_snapshot_ref: "cap.v1",
+            history_items: &history,
+            local_correlation: Some(corr),
+            target: &target,
+            options: &opts,
+            compacted_at_or_before_turn: None,
+        },
+        &env,
+    )?)
+}
+
+#[tokio::test]
+async fn t_f012_010_wire_explicit_context_uses_store_false_and_no_continuation() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let sse = include_str!("../fixtures/openai-responses-2026-11-18-text.sse");
+    let worker = serve(
+        listener,
+        tls.server.clone(),
+        response(
+            "200 OK",
+            "Content-Type: text/event-stream\r\nx-request-id: req_ctx_wire\r\n",
+            sse,
+            sse.len(),
+        ),
+    );
+    let validated = build_wire_explicit_context()?;
+    let opts = crate::context_v2::ProviderRequestOptions::default();
+    let broker = BrokerFixture::new()?;
+    let request = FrozenRequest::from_explicit_context(
+        &format!("https://localhost:{port}/v1/responses"),
+        "fixture-model",
+        &validated,
+        &opts,
+        profile()?,
+        fixture_ref()?,
+    )?;
+    let auth = authority("localhost", true, Some(&broker.secret));
+    let action = intent(
+        &request,
+        "localhost",
+        port,
+        broker.fence,
+        &auth,
+        Some(broker.secret.clone()),
+    )?;
+    let decision = authorized(&broker, action.clone(), &auth).await?;
+    let result = execute_fixture(
+        request,
+        BrokerDispatch {
+            broker: &broker.broker,
+            action: action.action_id,
+            decision: &decision.decision_ref,
+            fence: broker.fence,
+            authority: &auth,
+            clock: broker.clock.clone(),
+            secrets: &broker.secrets,
+        },
+        Some(tls.ca.clone()),
+    )
+    .await?;
+    assert_eq!(result.receipt?.state, ActionState::ObservedSuccess);
+    let seen = worker.await??;
+    let raw_http = String::from_utf8(seen.request)?;
+    let (_, wire_body) = raw_http.split_once("\r\n\r\n").ok_or("missing body")?;
+    for forbidden in [
+        "previous_response_id",
+        "conversation",
+        "conversation_id",
+        "thread_id",
+        "session_id",
+        "resp_stale_wire_999",
+        "conv_stale_wire_888",
+    ] {
+        assert!(
+            !wire_body.contains(forbidden),
+            "leaked {forbidden}: {wire_body}"
+        );
+    }
+    let parsed: serde_json::Value = serde_json::from_str(wire_body)?;
+    assert_eq!(parsed.get("store"), Some(&serde_json::json!(false)));
+    assert_eq!(
+        parsed.get("instructions"),
+        Some(&serde_json::json!("Follow rules."))
+    );
+    assert!(wire_body.contains("Hello explicit."));
     Ok(())
 }

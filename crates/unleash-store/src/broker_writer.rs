@@ -1278,6 +1278,8 @@ fn commit_phase_tx_inner(
             }
             if let Some(service_launch) = service_launch {
                 service_launch.validate_dispatch_executor(tx, &intent, decision)?;
+            } else if let Some(generation) = managed_generation {
+                validate_generation_executor(tx, &intent, decision, generation)?;
             } else {
                 validate_executor_profile(tx, &intent, decision)?;
             }
@@ -1304,15 +1306,17 @@ fn commit_phase_tx_inner(
                     dispatch_id: dispatch_id.to_string(),
                     action_id: action,
                     ordinal: 1,
-                    adapter_id: if managed_generation.is_some() {
-                        crate::provider_probe_generation::dispatch::MANAGED_GENERATION_ADAPTER
-                    } else {
-                        match decision.executor {
-                            BrokerExecutor::Unleash => "unleash",
-                            BrokerExecutor::Guard => "guard",
-                        }
-                    }
-                    .to_owned(),
+                    // L'adaptateur d'une génération de sonde est celui de son transport (REQ-MODEL-015).
+                    adapter_id: managed_generation.map_or_else(
+                        || {
+                            let executor = match decision.executor {
+                                BrokerExecutor::Unleash => "unleash",
+                                BrokerExecutor::Guard => "guard",
+                            };
+                            executor.to_owned()
+                        },
+                        |binding| binding.adapter_id.clone(),
+                    ),
                     request_hash,
                     provider_request_id: None,
                     transport_state: "dispatch_committed".to_owned(),
@@ -1538,6 +1542,30 @@ fn validate_executor_profile(
     intent: &BrokerIntent,
     decision: &BrokerAuthorizationDecision,
 ) -> Result<(), StoreError> {
+    validate_executor_policy(tx, intent, decision, false)
+}
+
+/// Profil de l'exécuteur d'un dispatch de génération de sonde, lié au marqueur par son port
+/// dédié (REQ-MODEL-015, REQ-SEC-003) : une sonde distante porte la seule référence opaque de
+/// son profil, que le port a recoupée avec la préparation et le placement et que le courtier ne
+/// résout qu'après autorisation ; une génération managée n'en porte aucune.
+fn validate_generation_executor(
+    tx: &Transaction<'_>,
+    intent: &BrokerIntent,
+    decision: &BrokerAuthorizationDecision,
+    binding: &crate::provider_probe_generation::dispatch::ManagedGenerationDispatchBinding,
+) -> Result<(), StoreError> {
+    let remote = binding.adapter_id
+        != crate::provider_probe_generation::dispatch::MANAGED_GENERATION_ADAPTER;
+    validate_executor_policy(tx, intent, decision, remote)
+}
+
+fn validate_executor_policy(
+    tx: &Transaction<'_>,
+    intent: &BrokerIntent,
+    decision: &BrokerAuthorizationDecision,
+    secrets_bound_by_marker: bool,
+) -> Result<(), StoreError> {
     let policy = read_policy_summary_conn(tx, intent.project_id)?;
     if !decision.applied_obligations.is_empty()
         || decision.executor != BrokerExecutor::Unleash
@@ -1563,7 +1591,7 @@ fn validate_executor_profile(
     {
         return Err(invalid("évaluation Guard externe non qualifiée"));
     }
-    if intent.manifest.get("secret_refs") != Some(&json!([])) {
+    if !secrets_bound_by_marker && intent.manifest.get("secret_refs") != Some(&json!([])) {
         return Err(invalid(
             "résolution références secrètes non qualifiée pour exécuteur",
         ));

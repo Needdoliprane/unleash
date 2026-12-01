@@ -216,6 +216,9 @@ try:
         "examples/ipc-list-runs-response.json": (
             "schemas/ipc-query-response.schema.json", "workflow_run_list_response",
         ),
+        "examples/event-terminal-release-disposition.json": ("schemas/event.schema.json", None),
+        "examples/ipc-reconcile-terminal-release-attestation.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-reconcile-terminal-release-disposition.json": ("schemas/ipc-command.schema.json", None),
         "examples/ipc-read-settings-model-policies-response.json": (
             "schemas/ipc-query-response.schema.json", "read_settings_model_policies_response",
         ),
