@@ -226,10 +226,18 @@ impl StudioState {
             }
             KeyCode::Char('r') => {
                 let project_id = state.spaces.overview.selected_project;
-                let sent =
-                    request_query(transport, OperationName::SearchSkills, project_id, Map::new());
-                let _ =
-                    request_query(transport, OperationName::SearchRoles, project_id, Map::new());
+                let sent = request_query(
+                    transport,
+                    OperationName::SearchSkills,
+                    project_id,
+                    Map::new(),
+                );
+                let _ = request_query(
+                    transport,
+                    OperationName::SearchRoles,
+                    project_id,
+                    Map::new(),
+                );
                 if sent {
                     state.spaces.studio.load_state = SpaceLoadState::Loading;
                     state.status_line =
@@ -400,7 +408,9 @@ fn parse_studio_entry(kind: ArtifactKind, idx: usize, item: &Value) -> StudioEnt
             .and_then(Value::as_str)
             .map_or_else(|| String::from("project"), sanitize_single_line),
         lifecycle: VersionLifecycle::from_wire(
-            item.get("status").and_then(Value::as_str).unwrap_or("draft"),
+            item.get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("draft"),
         ),
         revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
         contracts_summary: item
@@ -578,7 +588,14 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
             ),
             StudioPane::Editor => draw_studio_editor(frame, body, state, true),
             StudioPane::ContractsAndDiff => {
-                draw_text_panel(frame, body, " Contrats, Évals & Diff ", contract_lines, true, &caps);
+                draw_text_panel(
+                    frame,
+                    body,
+                    " Contrats, Évals & Diff ",
+                    contract_lines,
+                    true,
+                    &caps,
+                );
             }
         }
     }
@@ -619,8 +636,14 @@ fn contracts_lines(studio: &StudioState) -> Vec<Line<'static>> {
             entry.namespace
         )));
         lines.push(Line::from(format!("Statut : {}", entry.lifecycle.badge())));
-        lines.push(Line::from(format!("Contrats : {}", entry.contracts_summary)));
-        lines.push(Line::from(format!("Évaluation : {}", entry.evaluation_summary)));
+        lines.push(Line::from(format!(
+            "Contrats : {}",
+            entry.contracts_summary
+        )));
+        lines.push(Line::from(format!(
+            "Évaluation : {}",
+            entry.evaluation_summary
+        )));
     } else {
         lines.push(Line::from("Aucune version sélectionnée"));
     }

@@ -155,8 +155,12 @@ impl WorkspacesState {
             }
             KeyCode::Char('r') => {
                 let project_id = state.spaces.overview.selected_project;
-                let sent =
-                    request_query(transport, OperationName::ListWorktrees, project_id, Map::new());
+                let sent = request_query(
+                    transport,
+                    OperationName::ListWorktrees,
+                    project_id,
+                    Map::new(),
+                );
                 let _ = request_query(
                     transport,
                     OperationName::ListDependencies,
@@ -183,8 +187,7 @@ impl WorkspacesState {
                     state.spaces.workspaces.pane = WorkspacesPane::Diff;
                     state.status_line = String::from("Workspaces : chargement du diff…");
                 } else {
-                    state.status_line =
-                        String::from("Transport indisponible : diff non demandé");
+                    state.status_line = String::from("Transport indisponible : diff non demandé");
                 }
                 KeyFlow::Handled
             }
@@ -508,7 +511,14 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 "Aucun worktree (normal si mission sans dépôt Git)",
             ),
             WorkspacesPane::Diff => {
-                draw_text_panel(frame, body, " Diff & Snapshots ", diff_view_lines, true, caps);
+                draw_text_panel(
+                    frame,
+                    body,
+                    " Diff & Snapshots ",
+                    diff_view_lines,
+                    true,
+                    caps,
+                );
             }
             WorkspacesPane::Integrations => draw_text_panel(
                 frame,
@@ -532,7 +542,10 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 fn integration_lines(ws: &WorkspacesState) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if let Some(wt) = ws.worktrees.get(ws.selected_worktree) {
-        lines.push(Line::from(format!("Worktree : {} ({})", wt.worktree_id, wt.branch)));
+        lines.push(Line::from(format!(
+            "Worktree : {} ({})",
+            wt.worktree_id, wt.branch
+        )));
         lines.push(Line::from(format!("Chemin : {}", wt.path)));
         lines.push(Line::from(format!(
             "État : dirty={} · active_process={} · rev {}",
@@ -561,7 +574,10 @@ fn integration_lines(ws: &WorkspacesState) -> Vec<Line<'static>> {
     if let Some(tracked) = &ws.tracked_command {
         lines.push(Line::from(tracked.status_line()));
     }
-    lines.push(Line::from(format!("Dépendances : {}", ws.dependencies.len())));
+    lines.push(Line::from(format!(
+        "Dépendances : {}",
+        ws.dependencies.len()
+    )));
     for dep in ws.dependencies.iter().take(4) {
         lines.push(Line::from(format!("  - {dep}")));
     }
@@ -576,13 +592,20 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         Line::from(format!("Worktrees lus : {}", ws.worktrees.len())),
     ];
     for (idx, wt) in ws.worktrees.iter().enumerate() {
-        let mark = if idx == ws.selected_worktree { "> " } else { "  " };
+        let mark = if idx == ws.selected_worktree {
+            "> "
+        } else {
+            "  "
+        };
         lines.push(Line::from(format!(
             "{mark}{} ({}) dirty={} active={}",
             wt.worktree_id, wt.branch, wt.dirty, wt.active_process
         )));
     }
-    lines.push(Line::from(format!("Lignes de diff chargées : {}", ws.diff_lines.len())));
+    lines.push(Line::from(format!(
+        "Lignes de diff chargées : {}",
+        ws.diff_lines.len()
+    )));
     lines.extend(integration_lines(ws));
     lines
 }

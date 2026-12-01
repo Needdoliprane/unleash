@@ -19,7 +19,9 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use unleash_domain::{AuthorityGeneration, MissionId, ProjectId, ReceiptId, Revision, Sequence, StreamId};
+use unleash_domain::{
+    AuthorityGeneration, MissionId, ProjectId, ReceiptId, Revision, Sequence, StreamId,
+};
 use unleash_protocol::{CommandReceipt, EventCursor, OperationKind, OperationName, ReceiptState};
 use unleash_tui::spaces::agents::{AgentProjection, ContextManifestProjection, InvocationEntry};
 use unleash_tui::spaces::automations::{DryRunSummary, Q20_CATALOG};
@@ -363,7 +365,11 @@ fn t_f015_001_all_58_par_groups_and_200_operations_covered_from_catalog() {
         }
     }
 
-    assert_eq!(expected_groups.len(), 58, "58 groupes PAR dans le catalogue");
+    assert_eq!(
+        expected_groups.len(),
+        58,
+        "58 groupes PAR dans le catalogue"
+    );
     assert_eq!(excluded_in_catalog.len(), 4);
     for excl in EXCLUDED_INTERNAL_OPERATIONS {
         assert!(excluded_in_catalog.contains(excl.as_str()));
@@ -406,7 +412,9 @@ fn t_f015_001_all_58_par_groups_and_200_operations_covered_from_catalog() {
     let palette = build_palette_entries(false);
     for gid in expected_groups.keys() {
         assert!(
-            palette.iter().any(|entry| entry.par_group == Some(gid.as_str())),
+            palette
+                .iter()
+                .any(|entry| entry.par_group == Some(gid.as_str())),
             "groupe {gid} absent de la palette"
         );
     }
@@ -462,7 +470,10 @@ fn t_f015_009_all_10_spaces_render_80x24_and_120x40_across_states() {
             broken.active_space = space;
             render_once(&mut term, &mut broken).expect("rendu disconnected sans panique");
             let screen = buffer_text(&term);
-            assert!(screen.contains("DECONNECTE"), "{space:?} doit afficher DECONNECTE");
+            assert!(
+                screen.contains("DECONNECTE"),
+                "{space:?} doit afficher DECONNECTE"
+            );
         }
     }
 }
@@ -508,7 +519,11 @@ fn t_f015_013_linear_accessible_mode_and_keyboard_navigation_across_10_spaces() 
     assert_eq!(state.active_space, Space::Skills);
     handle_terminal_event(&mut state, key(KeyCode::Char('e')), None);
     assert_eq!(state.mode, InputMode::Editing);
-    handle_terminal_event(&mut state, Event::Paste(String::from("# Nouveau contrat\n")), None);
+    handle_terminal_event(
+        &mut state,
+        Event::Paste(String::from("# Nouveau contrat\n")),
+        None,
+    );
     handle_terminal_event(&mut state, key(KeyCode::Esc), None);
     assert_eq!(state.mode, InputMode::Navigation);
     assert!(
@@ -548,10 +563,7 @@ fn t_f015_003_terminals_outcome_unknown_never_auto_retries_and_reconciles_explic
             reason: String::from("perte"),
         },
     );
-    apply_backend_update(
-        &mut state,
-        BackendUpdate::Connected { cursor: None },
-    );
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
     apply_backend_update(
         &mut state,
         BackendUpdate::Lineage {
@@ -590,7 +602,12 @@ fn t_f015_003_terminals_outcome_unknown_never_auto_retries_and_reconciles_explic
         event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(99)),
         result_ref: None,
     };
-    apply_backend_update(&mut state, BackendUpdate::Receipt { receipt: receipt_accepted });
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: receipt_accepted,
+        },
+    );
     assert_eq!(
         state.spaces.terminals.uncertain_actions[0].status,
         ReconciliationStatus::ReconcilingAwaitingReceipt,
@@ -627,11 +644,7 @@ fn t_f015_012_settings_secret_import_never_stores_displays_or_emits_secret_bytes
     for ch in canary_typed.chars() {
         handle_terminal_event(&mut state, key(KeyCode::Char(ch)), transport);
     }
-    handle_terminal_event(
-        &mut state,
-        Event::Paste(canary_paste.to_owned()),
-        transport,
-    );
+    handle_terminal_event(&mut state, Event::Paste(canary_paste.to_owned()), transport);
 
     render_once(&mut term, &mut state).expect("rendu saisie masquée");
     let screen = buffer_text(&term);
@@ -642,7 +655,10 @@ fn t_f015_012_settings_secret_import_never_stores_displays_or_emits_secret_bytes
     for leak in [canary_typed, canary_paste, "CANARY"] {
         assert!(!screen.contains(leak), "fuite écran : {leak}");
         assert!(!debug_dump.contains(leak), "fuite état Debug : {leak}");
-        assert!(!state.status_line.contains(leak), "fuite status_line : {leak}");
+        assert!(
+            !state.status_line.contains(leak),
+            "fuite status_line : {leak}"
+        );
         assert!(
             state.notification_queue.iter().all(|n| !n.contains(leak)),
             "fuite notification : {leak}"

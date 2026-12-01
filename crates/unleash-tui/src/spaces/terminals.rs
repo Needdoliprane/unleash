@@ -142,7 +142,11 @@ impl TerminalsState {
         revision: Revision,
     ) {
         let id = sanitize_single_line(&action_id.into());
-        if self.uncertain_actions.iter().any(|item| item.action_id == id) {
+        if self
+            .uncertain_actions
+            .iter()
+            .any(|item| item.action_id == id)
+        {
             return;
         }
         self.uncertain_actions.push(UncertainActionEntry {
@@ -152,7 +156,10 @@ impl TerminalsState {
             revision,
             status: ReconciliationStatus::OutcomeUnknown,
         });
-        if matches!(self.load_state, SpaceLoadState::Empty | SpaceLoadState::Loading) {
+        if matches!(
+            self.load_state,
+            SpaceLoadState::Empty | SpaceLoadState::Loading
+        ) {
             self.load_state = SpaceLoadState::Ready;
         }
     }
@@ -219,8 +226,12 @@ impl TerminalsState {
             }
             KeyCode::Char('r') => {
                 let project_id = state.spaces.overview.selected_project;
-                let sent =
-                    request_query(transport, OperationName::ListProcesses, project_id, Map::new());
+                let sent = request_query(
+                    transport,
+                    OperationName::ListProcesses,
+                    project_id,
+                    Map::new(),
+                );
                 let _ = request_query(
                     transport,
                     OperationName::InspectRecovery,
@@ -297,12 +308,12 @@ impl TerminalsState {
             BackendUpdate::Connected { .. } => {
                 // Invariant : la reconnexion ne réessaie JAMAIS les actions OutcomeUnknown !
                 if matches!(self.load_state, SpaceLoadState::Disconnected(_)) {
-                    self.load_state = if self.processes.is_empty() && self.uncertain_actions.is_empty()
-                    {
-                        SpaceLoadState::Empty
-                    } else {
-                        SpaceLoadState::Ready
-                    };
+                    self.load_state =
+                        if self.processes.is_empty() && self.uncertain_actions.is_empty() {
+                            SpaceLoadState::Empty
+                        } else {
+                            SpaceLoadState::Ready
+                        };
                 }
                 None
             }
@@ -356,10 +367,7 @@ impl TerminalsState {
                                 .get("process_run_uuid")
                                 .and_then(Value::as_str)
                                 .map_or_else(|| format!("proc-{i}"), sanitize_single_line),
-                            generation: item
-                                .get("generation")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(1),
+                            generation: item.get("generation").and_then(Value::as_u64).unwrap_or(1),
                             state: item
                                 .get("state")
                                 .and_then(Value::as_str)
@@ -379,12 +387,12 @@ impl TerminalsState {
                         })
                         .collect();
                     self.selected_process = 0;
-                    self.load_state = if self.processes.is_empty() && self.uncertain_actions.is_empty()
-                    {
-                        SpaceLoadState::Empty
-                    } else {
-                        SpaceLoadState::Ready
-                    };
+                    self.load_state =
+                        if self.processes.is_empty() && self.uncertain_actions.is_empty() {
+                            SpaceLoadState::Empty
+                        } else {
+                            SpaceLoadState::Ready
+                        };
                 }
                 None
             }
@@ -395,10 +403,9 @@ impl TerminalsState {
                         .filter_map(Value::as_str)
                         .map(sanitize_single_line)
                         .collect();
-                    self.log_total = usize::try_from(
-                        result.get("total").and_then(Value::as_u64).unwrap_or(0),
-                    )
-                    .unwrap_or(self.log_lines.len());
+                    self.log_total =
+                        usize::try_from(result.get("total").and_then(Value::as_u64).unwrap_or(0))
+                            .unwrap_or(self.log_lines.len());
                     self.load_state = SpaceLoadState::Ready;
                 }
                 None
@@ -487,7 +494,10 @@ fn acquire_or_release_lease(state: &mut TuiState, transport: Transport<'_>) {
             String::from("process_run_uuid"),
             Value::String(proc_entry.process_run_uuid.clone()),
         );
-        map.insert(String::from("generation"), Value::from(proc_entry.generation));
+        map.insert(
+            String::from("generation"),
+            Value::from(proc_entry.generation),
+        );
         (OperationName::AcquireTerminal, map)
     };
     payload.insert(
@@ -616,7 +626,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         })
         .collect();
     let log_view: Vec<Line<'static>> = if term.log_lines.is_empty() {
-        vec![Line::from("Aucun journal PTY chargé (séquences ANSI neutralisées).")]
+        vec![Line::from(
+            "Aucun journal PTY chargé (séquences ANSI neutralisées).",
+        )]
     } else {
         term.log_lines
             .iter()
@@ -656,7 +668,10 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             draw_text_panel(
                 frame,
                 center,
-                &format!(" Logs paginés (offset {}, total {}) ", term.log_offset, term.log_total),
+                &format!(
+                    " Logs paginés (offset {}, total {}) ",
+                    term.log_offset, term.log_total
+                ),
                 log_view,
                 term.pane == TerminalsPane::PaginatedLogs,
                 caps,
@@ -767,7 +782,10 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let term = &state.spaces.terminals;
     let mut lines = vec![
         Line::from("Espace : Activity"),
-        Line::from(format!("État Activity/Terminals : {}", term.load_state.summary())),
+        Line::from(format!(
+            "État Activity/Terminals : {}",
+            term.load_state.summary()
+        )),
         Line::from(format!("Processus PTY : {}", term.processes.len())),
     ];
     for (idx, p) in term.processes.iter().enumerate() {

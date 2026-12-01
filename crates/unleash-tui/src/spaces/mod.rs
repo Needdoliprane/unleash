@@ -154,11 +154,7 @@ pub(crate) fn handle_navigation_key(
     }
 }
 
-fn handle_workflows_key(
-    state: &mut TuiState,
-    key: KeyEvent,
-    transport: Transport<'_>,
-) -> KeyFlow {
+fn handle_workflows_key(state: &mut TuiState, key: KeyEvent, transport: Transport<'_>) -> KeyFlow {
     let plain = !key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -261,16 +257,44 @@ fn draw_workflows(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
 /// Signale une demande de resynchronisation (`ResyncRequired`) à tous les espaces.
 pub(crate) fn mark_resync_required(state: &mut TuiState, reason: &str) {
-    state.spaces.overview_meta.load_state.mark_resync_required(reason);
-    state.spaces.workspaces.load_state.mark_resync_required(reason);
+    state
+        .spaces
+        .overview_meta
+        .load_state
+        .mark_resync_required(reason);
+    state
+        .spaces
+        .workspaces
+        .load_state
+        .mark_resync_required(reason);
     state.spaces.agents.load_state.mark_resync_required(reason);
-    state.spaces.conversations.load_state.mark_resync_required(reason);
-    state.spaces.automations.load_state.mark_resync_required(reason);
+    state
+        .spaces
+        .conversations
+        .load_state
+        .mark_resync_required(reason);
+    state
+        .spaces
+        .automations
+        .load_state
+        .mark_resync_required(reason);
     state.spaces.studio.load_state.mark_resync_required(reason);
-    state.spaces.knowledge.load_state.mark_resync_required(reason);
-    state.spaces.terminals.load_state.mark_resync_required(reason);
+    state
+        .spaces
+        .knowledge
+        .load_state
+        .mark_resync_required(reason);
+    state
+        .spaces
+        .terminals
+        .load_state
+        .mark_resync_required(reason);
     state.spaces.reports.load_state.mark_resync_required(reason);
-    state.spaces.settings.load_state.mark_resync_required(reason);
+    state
+        .spaces
+        .settings
+        .load_state
+        .mark_resync_required(reason);
 }
 
 /// Projette une mise à jour backend dans les espaces concernés, quel que soit l'espace actif.

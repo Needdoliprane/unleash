@@ -39,11 +39,11 @@ pub use backend::{BackendCommand, BackendUpdate, run_backend_io_worker};
 pub use editor::TuiEditor;
 pub use pty_view::{PtyAttachState, PtyPanel};
 pub use sanitize::{sanitize_single_line, sanitize_terminal_text};
-pub use spaces::{Spaces, WorkflowsSubView};
 pub use spaces::overview::{
     CommandOutcome, FollowedCommand, MissionAction, MissionEntry, OverviewPane, OverviewRead,
     OverviewState, ProjectEntry, UnreadableResponse,
 };
+pub use spaces::{Spaces, WorkflowsSubView};
 pub use state::{
     AgentEntry, ConnectionBanner, EVENT_PAGE_LIMIT, FocusPane, InputMode, M0_TOTAL_AGENTS,
     M0_TOTAL_DIFF_LINES, M0_TOTAL_EVENTS, MAX_NOTIFICATION_QUEUE, PaletteCommand, Space,

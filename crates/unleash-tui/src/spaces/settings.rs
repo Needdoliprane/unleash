@@ -345,15 +345,15 @@ impl SettingsState {
 
     /// Soumet `BeginSecretImport` avec les seules métadonnées (`namespace`, `purpose`, `target`),
     /// sans JAMAIS inclure d'octet secret dans `CommandEnvelope`, les logs ou l'état TUI.
-    pub(crate) fn submit_secret_import(
-        state: &mut TuiState,
-        transport: Transport<'_>,
-    ) {
+    pub(crate) fn submit_secret_import(state: &mut TuiState, transport: Transport<'_>) {
         let Some(prompt) = state.spaces.settings.secret_prompt.take() else {
             return;
         };
         let mut payload = Map::new();
-        payload.insert(String::from("namespace"), Value::String(prompt.namespace.clone()));
+        payload.insert(
+            String::from("namespace"),
+            Value::String(prompt.namespace.clone()),
+        );
         payload.insert(String::from("purpose"), Value::String(prompt.purpose));
         payload.insert(
             String::from("secret_type"),
@@ -493,12 +493,10 @@ impl SettingsState {
                             let auth_mode = if provider == "notion" {
                                 String::from("internal_token_secret_ref")
                             } else {
-                                item.get("auth_mode")
-                                    .and_then(Value::as_str)
-                                    .map_or_else(
-                                        || String::from("oauth_pkce"),
-                                        sanitize_single_line,
-                                    )
+                                item.get("auth_mode").and_then(Value::as_str).map_or_else(
+                                    || String::from("oauth_pkce"),
+                                    sanitize_single_line,
+                                )
                             };
                             ConnectorView {
                                 account_id: item
@@ -667,7 +665,11 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .providers
         .iter()
         .map(|p| {
-            let local_tag = if p.local_only { "local_only" } else { "cloud/hybride" };
+            let local_tag = if p.local_only {
+                "local_only"
+            } else {
+                "cloud/hybride"
+            };
             format!(
                 "{} [{}|{}] {} ({}) · {}",
                 p.profile_id, p.dialect, p.model_policy, local_tag, p.placement, p.health
@@ -765,7 +767,14 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 "Aucun connecteur configuré",
             ),
             SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery => {
-                draw_text_panel(frame, body, " AI-Guard, Isolation & Secrets ", guard_lines, true, caps);
+                draw_text_panel(
+                    frame,
+                    body,
+                    " AI-Guard, Isolation & Secrets ",
+                    guard_lines,
+                    true,
+                    caps,
+                );
             }
         }
     }
@@ -780,14 +789,20 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
 fn guard_and_secrets_lines(cfg: &SettingsState, secret_entry: bool) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from(format!("AI-Guard (ReadGuardHealth) : {}", cfg.guard_health.status)),
+        Line::from(format!(
+            "AI-Guard (ReadGuardHealth) : {}",
+            cfg.guard_health.status
+        )),
         Line::from(format!(
             "Approbations en attente : {} | Garanties : +{} / -{}",
             cfg.guard_health.pending_approvals,
             cfg.guard_health.present_guarantees.len(),
             cfg.guard_health.missing_guarantees.len()
         )),
-        Line::from(format!("Isolation projet : {}", cfg.isolation_mode.description())),
+        Line::from(format!(
+            "Isolation projet : {}",
+            cfg.isolation_mode.description()
+        )),
         Line::from(format!("Rétention : {}", cfg.retention_policy)),
         Line::from(format!("SecretRefs opaques : {}", cfg.secret_refs.len())),
     ];
@@ -823,7 +838,10 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             p.profile_id, p.dialect, p.model_policy, p.placement
         )));
     }
-    lines.push(Line::from(format!("Connecteurs : {}", cfg.connectors.len())));
+    lines.push(Line::from(format!(
+        "Connecteurs : {}",
+        cfg.connectors.len()
+    )));
     for (idx, c) in cfg.connectors.iter().enumerate() {
         let mark = if idx == cfg.selected_connector {
             "> "

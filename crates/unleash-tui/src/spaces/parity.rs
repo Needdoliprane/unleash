@@ -2523,7 +2523,9 @@ pub fn find_parity_group(id: &str) -> Option<&'static ParityGroup> {
 
 /// Retourne les groupes `PAR-*` rattachés à un espace donné.
 pub fn parity_groups_for_space(space: Space) -> impl Iterator<Item = &'static ParityGroup> {
-    PARITY_GROUPS.iter().filter(move |group| group.space == space)
+    PARITY_GROUPS
+        .iter()
+        .filter(move |group| group.space == space)
 }
 
 /// Vérifie la cohérence interne du registre (10 espaces, 58 groupes, préfixes `op_`).
@@ -2532,7 +2534,10 @@ pub fn parity_groups_for_space(space: Space) -> impl Iterator<Item = &'static Pa
 /// Retourne une description de l'écart si un espace ou un groupe est incohérent.
 pub fn validate_registry_consistency() -> Result<(), String> {
     if PARITY_GROUPS.len() != 58 {
-        return Err(format!("Attendu 58 groupes PAR, trouvé {}", PARITY_GROUPS.len()));
+        return Err(format!(
+            "Attendu 58 groupes PAR, trouvé {}",
+            PARITY_GROUPS.len()
+        ));
     }
     for desc in TUI_SPACES {
         if parity_groups_for_space(desc.space).next().is_none() {
@@ -2545,7 +2550,10 @@ pub fn validate_registry_consistency() -> Result<(), String> {
         }
         for op in group.operations {
             if !op.ipc_name.starts_with("op_") {
-                return Err(format!("Nom IPC invalide dans {} : {}", group.id, op.ipc_name));
+                return Err(format!(
+                    "Nom IPC invalide dans {} : {}",
+                    group.id, op.ipc_name
+                ));
             }
         }
     }
@@ -2664,7 +2672,9 @@ const fn quick_cmd(
 
 #[cfg(test)]
 mod tests {
-    use super::{EXCLUDED_INTERNAL_OPERATIONS, operation_to_ipc_name, validate_registry_consistency};
+    use super::{
+        EXCLUDED_INTERNAL_OPERATIONS, operation_to_ipc_name, validate_registry_consistency,
+    };
     use unleash_protocol::OperationName;
 
     #[test]
@@ -2673,7 +2683,10 @@ mod tests {
         assert_eq!(EXCLUDED_INTERNAL_OPERATIONS.len(), 4);
         for op in OperationName::all_operations() {
             let ipc = operation_to_ipc_name(*op);
-            assert!(ipc.starts_with("op_") && ipc != "op_unknown", "op manquante : {op}");
+            assert!(
+                ipc.starts_with("op_") && ipc != "op_unknown",
+                "op manquante : {op}"
+            );
         }
     }
 }

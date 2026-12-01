@@ -395,9 +395,8 @@ fn run_dry_run_evaluation(state: &mut TuiState, transport: Transport<'_>) {
 
 fn accept_human_checkpoint(state: &mut TuiState, transport: Transport<'_>) {
     let Some(eval) = state.spaces.automations.dry_run.clone() else {
-        state.status_line = String::from(
-            "Aucun checkpoint humain en attente (AUTOMATION_HUMAN_STEP_REQUIRED)",
-        );
+        state.status_line =
+            String::from("Aucun checkpoint humain en attente (AUTOMATION_HUMAN_STEP_REQUIRED)");
         return;
     };
     let mut payload = Map::new();
@@ -533,10 +532,24 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 "(catalogue vide)",
             ),
             AutomationsPane::DraftsAndCsv => {
-                draw_text_panel(frame, body, " Données CSV & Catalogue ", csv_lines, true, caps);
+                draw_text_panel(
+                    frame,
+                    body,
+                    " Données CSV & Catalogue ",
+                    csv_lines,
+                    true,
+                    caps,
+                );
             }
             AutomationsPane::DryRunAndCheckpoints => {
-                draw_text_panel(frame, body, " Dry-Run & Checkpoints ", eval_lines, true, caps);
+                draw_text_panel(
+                    frame,
+                    body,
+                    " Dry-Run & Checkpoints ",
+                    eval_lines,
+                    true,
+                    caps,
+                );
             }
         }
     }
@@ -593,7 +606,9 @@ fn dry_run_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
             eval.draft_id, eval.target, eval.verdict, eval.detail
         )));
     } else {
-        lines.push(Line::from("Dry-run : aucun résultat (d: EvaluateAutomationDraft)"));
+        lines.push(Line::from(
+            "Dry-run : aucun résultat (d: EvaluateAutomationDraft)",
+        ));
     }
     if let Some(tracked) = &auto.tracked_command {
         lines.push(Line::from(tracked.status_line()));

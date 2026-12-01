@@ -283,7 +283,8 @@ impl AgentsState {
                 );
                 if sent {
                     state.spaces.agents.load_state = SpaceLoadState::Loading;
-                    state.status_line = String::from("Agents : lecture de l'arbre et des invocations…");
+                    state.status_line =
+                        String::from("Agents : lecture de l'arbre et des invocations…");
                 } else {
                     state.status_line =
                         String::from("Transport indisponible : lecture Agents non émise");
@@ -497,11 +498,7 @@ impl AgentsState {
     }
 }
 
-fn request_agent_action(
-    state: &mut TuiState,
-    kind: AgentActionKind,
-    transport: Transport<'_>,
-) {
+fn request_agent_action(state: &mut TuiState, kind: AgentActionKind, transport: Transport<'_>) {
     let target = state
         .spaces
         .agents
@@ -716,7 +713,10 @@ fn context_lines(ag: &AgentsState, visible: &[&AgentProjection]) -> Vec<Line<'st
             ctx.transmitted_count,
             ctx.unknown_reception_count
         )));
-        lines.push(Line::from(format!("Compactions : {}", ctx.compaction_count)));
+        lines.push(Line::from(format!(
+            "Compactions : {}",
+            ctx.compaction_count
+        )));
         for note in ctx.notes.iter().take(4) {
             lines.push(Line::from(format!("  - {note}")));
         }

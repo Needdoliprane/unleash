@@ -133,7 +133,12 @@ impl ReportsState {
             }
             KeyCode::Char('r') => {
                 let project_id = state.spaces.overview.selected_project;
-                if request_query(transport, OperationName::ListReports, project_id, Map::new()) {
+                if request_query(
+                    transport,
+                    OperationName::ListReports,
+                    project_id,
+                    Map::new(),
+                ) {
                     state.spaces.reports.load_state = SpaceLoadState::Loading;
                     state.status_line = String::from("Reports : lecture des rapports…");
                 } else {
@@ -252,10 +257,10 @@ impl ReportsState {
                                 .get("key")
                                 .and_then(Value::as_str)
                                 .map_or_else(|| format!("ligne-{i}"), sanitize_single_line),
-                            verdict: item
-                                .get("verdict")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("OutcomeUnknown"), sanitize_single_line),
+                            verdict: item.get("verdict").and_then(Value::as_str).map_or_else(
+                                || String::from("OutcomeUnknown"),
+                                sanitize_single_line,
+                            ),
                             evidence_ref: item
                                 .get("evidence_ref")
                                 .and_then(Value::as_str)
@@ -350,7 +355,12 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let rep_rows: Vec<String> = rep
         .reports
         .iter()
-        .map(|r| format!("{} [{}] {} ({})", r.report_id, r.verdict, r.title, r.cost_summary))
+        .map(|r| {
+            format!(
+                "{} [{}] {} ({})",
+                r.report_id, r.verdict, r.title, r.cost_summary
+            )
+        })
         .collect();
     let row_lines = assertion_lines(rep);
     let ev_lines = evidence_lines(rep);
@@ -423,7 +433,14 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 caps,
             ),
             ReportsPane::EvidenceAndRepair => {
-                draw_text_panel(frame, body, " Preuves, Export & Réparation ", ev_lines, true, caps);
+                draw_text_panel(
+                    frame,
+                    body,
+                    " Preuves, Export & Réparation ",
+                    ev_lines,
+                    true,
+                    caps,
+                );
             }
         }
     }
@@ -457,10 +474,16 @@ fn assertion_lines(rep: &ReportsState) -> Vec<Line<'static>> {
 fn evidence_lines(rep: &ReportsState) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if let Some(r) = rep.reports.get(rep.selected) {
-        lines.push(Line::from(format!("Rapport : {} [{}]", r.report_id, r.verdict)));
+        lines.push(Line::from(format!(
+            "Rapport : {} [{}]",
+            r.report_id, r.verdict
+        )));
         lines.push(Line::from(format!("Coûts : {}", r.cost_summary)));
     }
-    lines.push(Line::from(format!("Preuves lues : {}", rep.evidence_notes.len())));
+    lines.push(Line::from(format!(
+        "Preuves lues : {}",
+        rep.evidence_notes.len()
+    )));
     for ev in rep.evidence_notes.iter().take(4) {
         lines.push(Line::from(format!("  - {ev}")));
     }

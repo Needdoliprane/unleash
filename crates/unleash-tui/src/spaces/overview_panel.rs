@@ -174,9 +174,9 @@ impl OverviewMetaState {
         if !self.capacity_loaded {
             return String::from("Admission : non lue (défaut 5 / plafond 50)");
         }
-        let pending_drop = self.requested_limit.map_or_else(String::new, |req| {
-            format!(" (cible demandée {req})")
-        });
+        let pending_drop = self
+            .requested_limit
+            .map_or_else(String::new, |req| format!(" (cible demandée {req})"));
         format!(
             "Admission : {}/{}{} (plafond 50, réserve {})",
             self.active_slots, self.effective_limit, pending_drop, self.control_reserve
@@ -212,7 +212,9 @@ impl OverviewMetaState {
                     String::from("Overview : tableau de bord daemon & démarrage guidé Q-20");
                 KeyFlow::Handled
             }
-            (OverviewSubView::Missions, _) => overview::handle_navigation_key(state, key, transport),
+            (OverviewSubView::Missions, _) => {
+                overview::handle_navigation_key(state, key, transport)
+            }
             (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('g' | 'v') | KeyCode::Esc)
                 if plain =>
             {
@@ -246,9 +248,8 @@ impl OverviewMetaState {
                 );
                 if sent_status {
                     state.spaces.overview_meta.load_state = SpaceLoadState::Loading;
-                    state.status_line = String::from(
-                        "Overview : lecture statut daemon, alertes et gabarits Q-20…",
-                    );
+                    state.status_line =
+                        String::from("Overview : lecture statut daemon, alertes et gabarits Q-20…");
                 } else {
                     state.status_line =
                         String::from("Transport indisponible : lecture Overview non émise");
@@ -383,10 +384,7 @@ impl OverviewMetaState {
                         .iter()
                         .filter_map(|item| {
                             let id = item.get("template_id").and_then(Value::as_str)?;
-                            let title = item
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .unwrap_or(id);
+                            let title = item.get("title").and_then(Value::as_str).unwrap_or(id);
                             let model_policy = item
                                 .get("model_policy")
                                 .and_then(Value::as_str)
@@ -560,14 +558,14 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             meta.capacity_summary(),
             meta.alerts_summary()
         )),
-        Line::from(
-            meta.tracked_command
-                .as_ref()
-                .map_or_else(
-                    || String::from("Commande guidée : aucune demande (ApplyGuidedSetup ne lance pas StartRun)"),
-                    TrackedMutation::status_line,
-                ),
-        ),
+        Line::from(meta.tracked_command.as_ref().map_or_else(
+            || {
+                String::from(
+                    "Commande guidée : aucune demande (ApplyGuidedSetup ne lance pas StartRun)",
+                )
+            },
+            TrackedMutation::status_line,
+        )),
     ];
     if let Some(blocking) = meta.alerts.iter().find(|a| a.blocking) {
         summary_lines.push(Line::from(format!(
@@ -658,7 +656,11 @@ fn selected_template_lines(meta: &OverviewMetaState) -> Vec<Line<'static>> {
         Line::from(format!("Politique modèle : {}", tpl.model_policy)),
         Line::from(format!(
             "Recommandé profil vierge : {}",
-            if tpl.recommended_default { "oui" } else { "non" }
+            if tpl.recommended_default {
+                "oui"
+            } else {
+                "non"
+            }
         )),
         Line::from("Règle : ApplyGuidedSetup prépare les agrégats locaux sans StartRun."),
     ];

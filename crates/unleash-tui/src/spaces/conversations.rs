@@ -196,7 +196,8 @@ impl ConversationsState {
                 KeyFlow::Handled
             }
             KeyCode::Char('e') => {
-                state.editor = crate::editor::TuiEditor::new(&state.spaces.conversations.draft_message);
+                state.editor =
+                    crate::editor::TuiEditor::new(&state.spaces.conversations.draft_message);
                 state.mode = InputMode::Editing;
                 state.status_line = String::from(
                     "Rédaction brouillon message (Esc: sauvegarder brouillon local sans envoi)",
@@ -677,7 +678,10 @@ fn decision_alert_lines(conv: &ConversationsState) -> Vec<Line<'static>> {
             "[ATTENTE] Confirmation requise sur {pending} ('c' pour valider, Esc annuler)"
         )));
     }
-    lines.push(Line::from(format!("Alertes actives : {}", conv.alerts.len())));
+    lines.push(Line::from(format!(
+        "Alertes actives : {}",
+        conv.alerts.len()
+    )));
     for alert in conv.alerts.iter().take(5) {
         lines.push(Line::from(format!("  ! {alert}")));
     }
@@ -689,11 +693,18 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let conv = &state.spaces.conversations;
     let mut lines = vec![
         Line::from("Espace : Conversations"),
-        Line::from(format!("État Conversations : {}", conv.load_state.summary())),
+        Line::from(format!(
+            "État Conversations : {}",
+            conv.load_state.summary()
+        )),
         Line::from(format!("Fils : {}", conv.threads.len())),
     ];
     for (idx, t) in conv.threads.iter().enumerate() {
-        let mark = if idx == conv.selected_thread { "> " } else { "  " };
+        let mark = if idx == conv.selected_thread {
+            "> "
+        } else {
+            "  "
+        };
         lines.push(Line::from(format!(
             "{mark}{} [{}] {}",
             t.title, t.visibility_scope, t.thread_id

@@ -141,8 +141,12 @@ impl KnowledgeState {
                         Value::String(state.filter_query.trim().to_owned()),
                     );
                 }
-                let sent =
-                    request_query(transport, OperationName::SearchKnowledge, project_id, payload);
+                let sent = request_query(
+                    transport,
+                    OperationName::SearchKnowledge,
+                    project_id,
+                    payload,
+                );
                 let _ = request_query(
                     transport,
                     OperationName::ListAssignments,
@@ -151,8 +155,7 @@ impl KnowledgeState {
                 );
                 if sent {
                     state.spaces.knowledge.load_state = SpaceLoadState::Loading;
-                    state.status_line =
-                        String::from("Knowledge : recherche index et provenance…");
+                    state.status_line = String::from("Knowledge : recherche index et provenance…");
                 } else {
                     state.status_line =
                         String::from("Transport indisponible : recherche Knowledge non émise");
@@ -451,7 +454,14 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 draw_text_panel(frame, body, " Preview & Provenance ", preview, true, caps);
             }
             KnowledgePane::ScopesAndDiscovery => {
-                draw_text_panel(frame, body, " Scopes & DiscoveryReceipt ", scopes, true, caps);
+                draw_text_panel(
+                    frame,
+                    body,
+                    " Scopes & DiscoveryReceipt ",
+                    scopes,
+                    true,
+                    caps,
+                );
             }
         }
     }
@@ -495,7 +505,10 @@ fn preview_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
 }
 
 fn scope_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from(format!("Affectations Pin/Scope/Watch : {}", kn.assignments.len()))];
+    let mut lines = vec![Line::from(format!(
+        "Affectations Pin/Scope/Watch : {}",
+        kn.assignments.len()
+    ))];
     for a in kn.assignments.iter().take(4) {
         lines.push(Line::from(format!("  - {a}")));
     }

@@ -153,7 +153,10 @@ impl SpaceLoadState {
             Self::Ready => String::from("Projection à jour"),
             Self::Error(detail) => format!("Erreur : {}", sanitize_single_line(detail)),
             Self::Disconnected(reason) => {
-                format!("Déconnecté : {} (brouillons préservés)", sanitize_single_line(reason))
+                format!(
+                    "Déconnecté : {} (brouillons préservés)",
+                    sanitize_single_line(reason)
+                )
             }
             Self::ResyncRequired(reason) => {
                 format!("Resync requise : {}", sanitize_single_line(reason))
@@ -210,13 +213,22 @@ impl TrackedMutation {
                     receipt.new_revision.as_u64()
                 ),
                 ReceiptState::Completed => {
-                    format!("[OK] reçu completed (rev {})", receipt.new_revision.as_u64())
+                    format!(
+                        "[OK] reçu completed (rev {})",
+                        receipt.new_revision.as_u64()
+                    )
                 }
                 ReceiptState::Blocked => {
-                    format!("[BLOQUE] reçu blocked (rev {})", receipt.new_revision.as_u64())
+                    format!(
+                        "[BLOQUE] reçu blocked (rev {})",
+                        receipt.new_revision.as_u64()
+                    )
                 }
                 ReceiptState::Rejected => {
-                    format!("[BLOQUE] reçu rejected (rev {})", receipt.new_revision.as_u64())
+                    format!(
+                        "[BLOQUE] reçu rejected (rev {})",
+                        receipt.new_revision.as_u64()
+                    )
                 }
                 _ => String::from("[INFO] reçu d'état inconnu"),
             },
@@ -507,18 +519,15 @@ pub fn draw_text_panel(
         .border_style(focus_style(focused, caps.no_color))
         .title(title.to_owned());
     frame.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
         area,
     );
 }
 
 /// Dessine la ligne d'aide contextuelle en bas d'espace.
-pub fn draw_hints_bar(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    hints: &str,
-    caps: &TerminalCapabilities,
-) {
+pub fn draw_hints_bar(frame: &mut Frame<'_>, area: Rect, hints: &str, caps: &TerminalCapabilities) {
     let line = Line::from(Span::styled(
         fit(hints, area.width, caps),
         ovpt_muted_style(caps.no_color),
