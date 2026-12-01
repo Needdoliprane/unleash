@@ -57,13 +57,14 @@ use unleash_protocol::dto::{
     GoalProjection, GuidedSetupDraftProjection, GuidedSetupValidationProjection,
     GuidedSetupValidationStatus, ListAgentsResponse, ListGoalsResponse,
     ListGuidedTemplatesResponse, ListMissionsResponse, MessageAudience, PreviewResourceResponse,
-    ReadEvidenceResponse, RegistryVersionProjection, RoleBindingProjection, SetupPreviewProjection,
+    ReadEvidenceResponse, RegistryVersionProjection, RoleBindingProjection, SearchEventsResponse,
+    SetupPreviewProjection,
 };
 use unleash_protocol::{
-    ClientKind, ClientUploadSegment, CommandEnvelope, ErrorCode, GitObjectFormat, GitObjectId,
-    HelloRequest, IpcError, MAX_CLIENT_UPLOAD_BYTES, ProtocolVersion, QueryEnvelope, QueryResponse,
-    ReasonCode, ReceiptState, RetryClass, RunPage, SubscribeEventsFrame, SubscribeEventsRequest,
-    canonicalize_to_vec, from_json_str_strict,
+    ClientKind, ClientUploadSegment, CommandEnvelope, ErrorCode, EventCursor, GitObjectFormat,
+    GitObjectId, HelloRequest, IpcError, MAX_CLIENT_UPLOAD_BYTES, ProtocolVersion, QueryEnvelope,
+    QueryResponse, ReasonCode, ReceiptState, RetryClass, RunPage, SubscribeEventsFrame,
+    SubscribeEventsRequest, canonicalize_to_vec, from_json_str_strict,
 };
 use unleash_store::{
     AggregateKind, CommandMutation, CommitCommandRequest, PrepareObjectRequest,
@@ -2559,6 +2560,51 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
     assert_ne!(restored_auth, auth);
 }
 
+async fn fetch_events_window(
+    cli: &mut UnleashClient,
+    seq: &IdSeq,
+    project_filter: Option<ProjectId>,
+    after_seq: Option<Sequence>,
+    before_seq: Sequence,
+) -> Vec<(u64, Uuid, String, Option<ProjectId>)> {
+    let mut cursor_opt: Option<String> = None;
+    let mut collected = Vec::new();
+    loop {
+        let mut payload = json!({
+            "before_sequence": before_seq,
+            "page_size": 200
+        });
+        if let Some(after) = after_seq {
+            payload["after_sequence"] = json!(after);
+        }
+        if let Some(ref cur) = cursor_opt {
+            payload["opaque_cursor"] = json!(cur);
+        }
+        let resp: SearchEventsResponse = decode_query(
+            cli.query(&qry_env(seq, project_filter, "SearchEvents", payload))
+                .await
+                .unwrap(),
+        );
+        collected.extend(resp.items);
+        match resp.next_cursor {
+            Some(next) => cursor_opt = Some(next),
+            None => break,
+        }
+    }
+    collected.sort_by_key(|ev| ev.sequence.as_u64());
+    collected
+        .into_iter()
+        .map(|ev| {
+            (
+                ev.sequence.as_u64(),
+                ev.event_id,
+                ev.event_type,
+                ev.project_id,
+            )
+        })
+        .collect()
+}
+
 // ============================================================================
 // Parcours Q-20 & Parité 204/204 :
 // ClientUploadSegment (via unleash-client) -> ImportAutomationData -> ValidateAutomationData ->
@@ -2592,7 +2638,7 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
     assert_eq!(caps.catalog_revision, "R7");
     assert_eq!(caps.supported_operations.len(), 204);
 
-    // Création du projet
+    // Création du projet autorisé (`pid`) et d'un projet hors périmètre (`pid_other`)
     cli.send_command(&cmd_env(
         auth,
         &seq,
@@ -2604,14 +2650,33 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
     ))
     .await
     .unwrap();
+    let pid_other = ProjectId::from_u128(0xE2ED_FFFF);
+    cli.send_command(&cmd_env(
+        auth,
+        &seq,
+        Some(pid_other),
+        pid_other.as_uuid(),
+        Revision::INITIAL,
+        "CreateProject",
+        json!({ "name": "Projet Hors Périmètre Q-20", "weight": 1 }),
+    ))
+    .await
+    .unwrap();
 
-    // 2. Abonnement SubscribeEvents réel (draine activement le flux pour ne jamais saturer le buffer UDS 8 KiB sous macOS)
+    // 2. Abonnement SubscribeEvents réel scopé (`scope:a`, sans filtre client `project_id`) :
+    //    draine activement le flux et enregistre chaque événement + le curseur exact.
+    let scoped_cfg = ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Tui,
+        "e2e-q20-scoped",
+    )
+    .with_capabilities(vec![String::from("scope:a")]);
     let mut sub = EventStreamReader::subscribe(
-        &client_cfg,
+        &scoped_cfg,
         &SubscribeEventsRequest {
             stream_id: cli.hello().stream_id,
             after_sequence: Sequence::new(0),
-            project_id: Some(pid),
+            project_id: None,
             aggregate_id: None,
             batch_limit: 64,
         },
@@ -2619,23 +2684,27 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
     .await
     .unwrap();
     let sub_task = tokio::spawn(async move {
-        let mut observed_types = BTreeSet::new();
+        let mut observed_events: Vec<(u64, Uuid, String, Option<ProjectId>)> = Vec::new();
         let mut last_seq = 0_u64;
-        while !observed_types.contains("AutomationDataValidated") {
+        let mut last_cursor: Option<EventCursor> = None;
+        let mut seen_validated = false;
+        while !seen_validated {
             let frame = sub
                 .next_frame()
                 .await
                 .map_err(|err| {
                     format!(
-                        "Erreur SubscribeEvents ({err}); observed={observed_types:?}, last_seq={last_seq}"
+                        "Erreur SubscribeEvents ({err}); observed={}, last_seq={last_seq}",
+                        observed_events.len()
                     )
                 })?
                 .ok_or_else(|| {
                     format!(
-                        "Flux SubscribeEvents fermé avant AutomationDataValidated; observed={observed_types:?}, last_seq={last_seq}"
+                        "Flux SubscribeEvents fermé avant AutomationDataValidated; observed={}, last_seq={last_seq}",
+                        observed_events.len()
                     )
                 })?;
-            if let SubscribeEventsFrame::Events { events, .. } = frame {
+            if let SubscribeEventsFrame::Events { events, cursor } = frame {
                 for ev in events {
                     let s = ev.sequence.as_u64();
                     if s <= last_seq {
@@ -2644,11 +2713,21 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
                         ));
                     }
                     last_seq = s;
-                    observed_types.insert(ev.event_type);
+                    if ev.event_type == "AutomationDataValidated" {
+                        seen_validated = true;
+                    }
+                    observed_events.push((s, ev.event_id, ev.event_type, ev.project_id));
                 }
+                last_cursor = Some(cursor);
             }
         }
-        Ok::<(BTreeSet<String>, u64), String>((observed_types, last_seq))
+        drop(sub);
+        let cursor = last_cursor
+            .ok_or_else(|| String::from("Aucun EventCursor reçu avec AutomationDataValidated"))?;
+        Ok::<(Vec<(u64, Uuid, String, Option<ProjectId>)>, EventCursor), String>((
+            observed_events,
+            cursor,
+        ))
     });
 
     // 3. Transfert réel ClientUploadSegment multi-segments (> 1 MiB, <= 10 MiB, <= 10_000 lignes)
@@ -3262,6 +3341,28 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
     assert_eq!(av_proj.modes[0].automation_mode, AutomationMode::Replay);
     assert_eq!(av_proj.modes[0].model_policy, ModelPolicy::Forbidden);
 
+    // Mutation hors périmètre intercalée avant ValidateAutomationData pour vérifier l'isolation et la continuité sans trou
+    let other_intent_id = Uuid::from_u128(0xE2ED_FF01);
+    let other_intent_rcpt = cli
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid_other),
+            other_intent_id,
+            Revision::INITIAL,
+            "DeclareWorkIntent",
+            json!({
+                "category": "technical_resource",
+                "objective": "out-of-scope-isolation-oracle",
+                "mission_id": null,
+                "constraints": [],
+                "deadline_at": null
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(other_intent_rcpt.state, ReceiptState::Completed);
+
     // ValidateAutomationData sur les données multi-segments importées (model_policy = forbidden)
     let val_data_rcpt = cli
         .send_command(&cmd_env(
@@ -3287,8 +3388,10 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
         .unwrap();
     assert_eq!(val_data_rcpt.state, ReceiptState::Completed);
 
-    // 6. Vérifier que SubscribeEvents a reçu les événements réels du parcours Q-20 sans trou de séquence
-    let (observed_types, _last_seq) = tokio::time::timeout(Duration::from_secs(10), sub_task)
+    // 6. Oracle exact sans trou (DOC-005) :
+    //    Comparer la totalité des événements autorisés reçus par SubscribeEvents contre SearchEvents,
+    //    vérifier l'exclusion des événements hors périmètre, puis tester une reconnexion sur EventCursor.
+    let (observed_events, sub_cursor) = tokio::time::timeout(Duration::from_secs(10), sub_task)
         .await
         .unwrap_or_else(|e| {
             panic!(
@@ -3298,10 +3401,171 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
         })
         .unwrap()
         .unwrap_or_else(|msg| panic!("{msg}; val_cursor={:?}", val_data_rcpt.event_cursor));
+    assert_eq!(sub_cursor, val_data_rcpt.event_cursor);
+    assert!(
+        observed_events
+            .iter()
+            .all(|(_, _, _, proj)| *proj == Some(pid)),
+        "Aucun événement hors périmètre ne doit fuiter dans SubscribeEvents"
+    );
+
+    let expected_authorized = fetch_events_window(
+        &mut cli,
+        &seq,
+        Some(pid),
+        None,
+        val_data_rcpt.event_cursor.sequence,
+    )
+    .await;
+    assert_eq!(
+        observed_events, expected_authorized,
+        "SubscribeEvents doit livrer exactement tous les événements autorisés sans trou"
+    );
+    let observed_types: BTreeSet<&str> = observed_events
+        .iter()
+        .map(|(_, _, ty, _)| ty.as_str())
+        .collect();
+    assert!(observed_types.contains("ProjectCreated"));
     assert!(observed_types.contains("AutomationDataImported"));
     assert!(observed_types.contains("AutomationVersionPublished"));
     assert!(observed_types.contains("AutomationDataValidated"));
 
+    let all_journal_events = fetch_events_window(
+        &mut cli,
+        &seq,
+        None,
+        None,
+        val_data_rcpt.event_cursor.sequence,
+    )
+    .await;
+    let out_of_scope_ids: Vec<Uuid> = all_journal_events
+        .iter()
+        .filter(|(_, _, _, proj)| *proj != Some(pid))
+        .map(|(_, id, _, _)| *id)
+        .collect();
+    assert!(
+        all_journal_events
+            .iter()
+            .any(|(s, _, _, proj)| *proj == Some(pid_other)
+                && *s == other_intent_rcpt.event_cursor.sequence.as_u64()),
+        "Le journal doit bien contenir la mutation hors périmètre intercalée"
+    );
+    assert!(
+        !observed_events
+            .iter()
+            .any(|(_, id, _, _)| out_of_scope_ids.contains(id)),
+        "Aucun événement hors périmètre ou global ne doit apparaître dans SubscribeEvents scopé"
+    );
+
+    // 7. Reconnexion réelle avec le dernier EventCursor confirmé + nouvelle mutation après reconnexion
+    let mut sub_reconnected = EventStreamReader::subscribe(
+        &scoped_cfg,
+        &SubscribeEventsRequest {
+            stream_id: sub_cursor.stream_id,
+            after_sequence: sub_cursor.sequence,
+            project_id: None,
+            aggregate_id: None,
+            batch_limit: 64,
+        },
+    )
+    .await
+    .unwrap();
+
+    let other_after_rcpt = cli
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid_other),
+            Uuid::from_u128(0xE2ED_FF02),
+            Revision::INITIAL,
+            "DeclareWorkIntent",
+            json!({
+                "category": "technical_resource",
+                "objective": "out-of-scope-after-reconnect",
+                "mission_id": null,
+                "constraints": [],
+                "deadline_at": null
+            }),
+        ))
+        .await
+        .unwrap();
+    let pid_after_id = Uuid::from_u128(0xE2ED_3099);
+    let pid_after_rcpt = cli
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            pid_after_id,
+            Revision::INITIAL,
+            "DeclareWorkIntent",
+            json!({
+                "category": "technical_resource",
+                "objective": "post-reconnect-authorized-oracle",
+                "mission_id": null,
+                "constraints": [],
+                "deadline_at": null
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pid_after_rcpt.state, ReceiptState::Completed);
+
+    let reconnected_events = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut received = Vec::new();
+        let mut last_seq = sub_cursor.sequence.as_u64();
+        let mut done = false;
+        while !done {
+            let frame = sub_reconnected
+                .next_frame()
+                .await
+                .unwrap()
+                .expect("Flux reconnecté fermé avant réception post-reconnexion");
+            if let SubscribeEventsFrame::Events { events, cursor } = frame {
+                assert_eq!(cursor.stream_id, sub_cursor.stream_id);
+                for ev in events {
+                    let s = ev.sequence.as_u64();
+                    assert!(
+                        s > last_seq,
+                        "Événement dupliqué ou antérieur après reconnexion: {s} <= {last_seq}"
+                    );
+                    assert_eq!(
+                        ev.project_id,
+                        Some(pid),
+                        "Fuite hors périmètre après reconnexion"
+                    );
+                    last_seq = s;
+                    if s >= pid_after_rcpt.event_cursor.sequence.as_u64() {
+                        done = true;
+                    }
+                    received.push((s, ev.event_id, ev.event_type, ev.project_id));
+                }
+            }
+        }
+        received
+    })
+    .await
+    .unwrap();
+
+    let expected_post_reconnect = fetch_events_window(
+        &mut cli,
+        &seq,
+        Some(pid),
+        Some(sub_cursor.sequence),
+        pid_after_rcpt.event_cursor.sequence,
+    )
+    .await;
+    assert_eq!(
+        reconnected_events, expected_post_reconnect,
+        "La reconnexion avec EventCursor doit reprendre sans trou ni rejeu"
+    );
+    assert!(
+        !reconnected_events
+            .iter()
+            .any(|(s, _, _, _)| *s == other_after_rcpt.event_cursor.sequence.as_u64()),
+        "La mutation hors périmètre post-reconnexion doit rester filtrée"
+    );
+
+    drop(sub_reconnected);
     drop(cli);
     handle.shutdown_graceful("parcours Q-20 ok").await.unwrap();
 }
