@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: Apache-2.0
+# Candidate distribution packaging workflow (ADR-14 Q-06 / Q-16, INV-046, INV-049, INV-055, EXT-OSS, EXT-DIST).
+#
+# External gate notice (EXT-DIST):
+#   This workflow produces UNSIGNED, reproducible source/SBOM release candidates only,
+#   using zero secrets. Official macOS Developer ID signing, Hardened Runtime, notarization,
+#   Ubuntu .deb packaging, and signed release tags are governed separately by gate EXT-DIST
+#   (see .claude/architecture/adr/ADR-14-local-data-oss.md and readiness-checklist.md).
+name: release-package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: "Optional candidate version label (e.g. v0.1.0-rc1; ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  source-candidate:
+    name: Reproducible source & SBOM candidate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify committed SBOM and THIRD-PARTY-LICENSES
+        run: python3 -B tools/generate_sbom.py --check
+
+      - name: Run packaging unit tests
+        run: python3 -B -m unittest discover -s tools -p 'test_*.py'
+
+      - name: Prepare metadata and assemble reproducible source archive
+        id: package
+        shell: bash
+        env:
+          VERSION_LABEL: ${{ inputs.version_label }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          if [[ -n "$VERSION_LABEL" ]]; then
+            if [[ "$VERSION_LABEL" == *$'\n'* ]] || [[ "$VERSION_LABEL" == *$'\r'* ]] || [[ ! "$VERSION_LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+              echo "::error::Invalid version_label: expected ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without newlines or whitespace."
+              exit 1
+            fi
+          fi
+
+          COMMIT="$(git rev-parse HEAD)"
+          SHORT_COMMIT="${COMMIT:0:12}"
+          WORK_DIR="$RUNNER_TEMP/release-candidate"
+          META_DIR="$WORK_DIR/inputs"
+          PKG_DIR="$WORK_DIR/package"
+          BUNDLE_DIR="$WORK_DIR/bundle"
+          mkdir -p "$WORK_DIR" "$BUNDLE_DIR"
+
+          python3 -B tools/generate_sbom.py --prepare-source-inputs "$META_DIR" --commit "$COMMIT"
+          python3 -B tools/source-package.py "$COMMIT" "$PKG_DIR" --inputs "$META_DIR"
+
+          cp "$PKG_DIR/ovpt-unleash-${SHORT_COMMIT}-source.tar.gz" "$BUNDLE_DIR/"
+          cp "$PKG_DIR/source-package-receipt.json" "$BUNDLE_DIR/"
+          cp "$META_DIR/sbom.source-candidate.cdx.json" "$BUNDLE_DIR/sbom.cdx.json"
+          cp "$META_DIR/THIRD-PARTY-LICENSES.candidate" "$BUNDLE_DIR/THIRD-PARTY-LICENSES"
+
+          (
+            cd "$BUNDLE_DIR"
+            sha256sum \
+              "ovpt-unleash-${SHORT_COMMIT}-source.tar.gz" \
+              "THIRD-PARTY-LICENSES" \
+              "sbom.cdx.json" \
+              "source-package-receipt.json" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          ARTIFACT_SUFFIX="${VERSION_LABEL:-$SHORT_COMMIT}"
+          printf 'artifact_name=ovpt-unleash-candidate-%s\n' "$ARTIFACT_SUFFIX" >> "$GITHUB_OUTPUT"
+          printf 'bundle_dir=%s\n' "$BUNDLE_DIR" >> "$GITHUB_OUTPUT"
+
+      # External gate EXT-DIST: uploaded artifacts are unsigned reproducible candidates.
+      # Official release signing, Apple notarization, and .deb publication occur only
+      # after EXT-DIST credentials and platform identifiers are provisioned by OVPT.
+      - name: Upload candidate distribution artifacts (unsigned — EXT-DIST gated)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ steps.package.outputs.bundle_dir }}
+          if-no-files-found: error
+          retention-days: 30
