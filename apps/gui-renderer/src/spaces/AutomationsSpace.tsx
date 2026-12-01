@@ -2,17 +2,19 @@
 
 import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
-import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
+import type { CommandReceipt, GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import {
   CommandFeedbackBox,
   ParityOperationDrawer,
   QueryStateView,
+  asOptionalRecord,
   asRecord,
   decodeRecordList,
   extractErrorDetails,
   readNumber,
+  readOptionalNumber,
   readOptionalString,
   readString,
   useSpaceCommand,
@@ -25,6 +27,8 @@ type TemplateRow = {
   readonly status: string;
   readonly label: string;
   readonly summary: string;
+  readonly prerequisites: readonly string[];
+  readonly recommended: boolean;
 };
 
 type AutomationRow = {
@@ -39,6 +43,29 @@ type SetupPreviewState =
   | { readonly status: "loading" }
   | { readonly status: "ready"; readonly data: Record<string, unknown> }
   | { readonly status: "error"; readonly message: string };
+
+type ValidationStatusKind = "valid" | "invalid" | "needs_prerequisites" | "receipt_only";
+
+type ValidationDiagnosticItem = {
+  readonly code: string;
+  readonly path: string;
+  readonly severity: string;
+  readonly message: string;
+};
+
+type ValidationReportSummary = {
+  readonly status: ValidationStatusKind;
+  readonly diagnostics: readonly ValidationDiagnosticItem[];
+  readonly missingPrerequisites: readonly string[];
+};
+
+type GuidedDraftLifecycleState = "uncreated" | "draft" | "applied";
+
+type StaleRecoveryError = {
+  readonly code: string | null;
+  readonly reasonCode: string | null;
+  readonly message: string;
+};
 
 const Q20_TEMPLATE_META: Readonly<Record<string, { label: string; summary: string }>> = {
   "template.reconcile-csv": {
@@ -76,6 +103,9 @@ function decodeTemplates(value: unknown): TemplateRow[] {
     }
     const meta = Q20_TEMPLATE_META[id];
     const mode = readOptionalString(row, "mode") ?? readOptionalString(row, "model_policy");
+    const prerequisites = Array.isArray(row.prerequisites)
+      ? row.prerequisites.filter((item): item is string => typeof item === "string")
+      : [];
     return {
       id,
       version: readNumber(row, "version", 1),
@@ -83,6 +113,8 @@ function decodeTemplates(value: unknown): TemplateRow[] {
       status: readString(row, "status", "ready"),
       label: readOptionalString(row, "label") ?? meta?.label ?? id,
       summary: readOptionalString(row, "description") ?? meta?.summary ?? "Template guidé Q-20",
+      prerequisites,
+      recommended: row.recommended === true,
     };
   });
 }
@@ -129,26 +161,168 @@ function modeBadge(mode: string | null): { label: string; className: string } {
   };
 }
 
+function splitNonEmptyLines(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+function parseParametersObject(
+  raw: string,
+): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: {} };
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { ok: false, error: "Les paramètres doivent être un objet JSON (ex: {})." };
+    }
+    return { ok: true, value: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false, error: "JSON des paramètres invalide." };
+  }
+}
+
+function parseOptionalMicros(
+  raw: string,
+): { ok: true; value: number | null } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num < 0) {
+    return { ok: false, error: "Le budget maximal doit être un entier >= 0 (micro-USD)." };
+  }
+  return { ok: true, value: num };
+}
+
+function mapModeToModelPolicy(mode: string | null): "forbidden" | "allowed_bounded" | null {
+  if (mode === "forbidden" || mode === "replay_forbidden" || mode === "replay") {
+    return "forbidden";
+  }
+  if (
+    mode === "supervised" ||
+    mode === "allowed_bounded" ||
+    mode === "dev_workflow" ||
+    mode === "development"
+  ) {
+    return "allowed_bounded";
+  }
+  return null;
+}
+
+function extractValidationIdFromReceipt(receipt: CommandReceipt | null): string | null {
+  if (!receipt?.result_ref) {
+    return null;
+  }
+  const prefix = "guided-validation:";
+  if (receipt.result_ref.startsWith(prefix)) {
+    const id = receipt.result_ref.slice(prefix.length).trim();
+    return id.length > 0 ? id : null;
+  }
+  return null;
+}
+
+function extractPreviewRevision(data: Record<string, unknown>): number | null {
+  const direct = readOptionalNumber(data, "draft_revision");
+  if (direct !== null && direct > 0) {
+    return direct;
+  }
+  const inputRefs = Array.isArray(data.input_refs) ? data.input_refs : [];
+  for (const entry of inputRefs) {
+    const rec = asOptionalRecord(entry);
+    if (rec && readOptionalString(rec, "kind") === "guided_setup_draft") {
+      const verStr = readOptionalString(rec, "version");
+      if (verStr) {
+        const parsed = Number(verStr);
+        if (Number.isSafeInteger(parsed) && parsed > 0) {
+          return parsed;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isGuidedStaleError(details: {
+  code: string | null;
+  reasonCode: string | null;
+  message: string;
+}): boolean {
+  const reasonUpper = details.reasonCode?.toUpperCase() ?? "";
+  if (reasonUpper === "APPLIED_DRAFT_IMMUTABLE") {
+    return false;
+  }
+  if (
+    details.code === "RevisionConflict" ||
+    reasonUpper === "VALIDATION_MISSING" ||
+    details.reasonCode === "ValidationMissing" ||
+    reasonUpper === "APPLIED_DRAFT_CONFLICT" ||
+    details.reasonCode === "AppliedDraftConflict" ||
+    reasonUpper === "CONTRACT_REJECTED" ||
+    details.code === "ContractViolation"
+  ) {
+    return true;
+  }
+  const msgLower = details.message.toLowerCase();
+  return (
+    msgLower.includes("validation") ||
+    msgLower.includes("preview_digest") ||
+    msgLower.includes("aperçu") ||
+    msgLower.includes("revision") ||
+    msgLower.includes("révision")
+  );
+}
+
 export function AutomationsSpace({
   transport,
   projectId = null,
   showParityDrawer = true,
+  onApplied,
 }: {
   transport: TransportAdapter;
   projectId?: string | null;
   showParityDrawer?: boolean;
+  onApplied?: (receipt: CommandReceipt) => void;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
   const [selectedTemplate, setSelectedTemplate] = useState("template.reconcile-csv");
+  const [draftName, setDraftName] = useState("");
   const [goalText, setGoalText] = useState("Rapprocher deux fichiers CSV sans appel modèle");
+  const [completionCriteriaText, setCompletionCriteriaText] = useState(
+    "Écarts rapprochés sans anomalie bloquante",
+  );
+  const [sourcesText, setSourcesText] = useState("");
+  const [parametersJson, setParametersJson] = useState("{}");
+  const [policyMode, setPolicyMode] = useState<"" | "forbidden" | "supervised" | "dev_workflow">(
+    "",
+  );
+  const [providerProfileRef, setProviderProfileRef] = useState("");
+  const [budgetMicrosText, setBudgetMicrosText] = useState("");
+  const [policyRefsText, setPolicyRefsText] = useState("");
+
   const [csvPath, setCsvPath] = useState("data/input.csv");
   const [evalTarget, setEvalTarget] = useState<"fixture" | "test_service" | "live">("fixture");
   const [confirmRealTarget, setConfirmRealTarget] = useState(false);
-  const [setupPreview, setSetupPreview] = useState<SetupPreviewState>({ status: "idle" });
-  const [draftId] = useState(() => newUuid());
-  const [automationId, setAutomationId] = useState<string | null>(null);
+
+  const [draftId, setDraftId] = useState(() => newUuid());
   const [setupDraftRevision, setSetupDraftRevision] = useState<number>(0);
+  const [draftState, setDraftState] = useState<GuidedDraftLifecycleState>("uncreated");
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
+  const [draftContentHash, setDraftContentHash] = useState<string | null>(null);
+  const [validationId, setValidationId] = useState<string | null>(null);
+  const [validationReport, setValidationReport] = useState<ValidationReportSummary | null>(null);
+  const [previewDigest, setPreviewDigest] = useState<string | null>(null);
+  const [setupPreview, setSetupPreview] = useState<SetupPreviewState>({ status: "idle" });
+  const [appliedReceipt, setAppliedReceipt] = useState<CommandReceipt | null>(null);
+  const [staleRecoveryError, setStaleRecoveryError] = useState<StaleRecoveryError | null>(null);
+  const [recovering, setRecovering] = useState(false);
+  const [automationId, setAutomationId] = useState<string | null>(null);
 
   const queryRequest = useMemo<GuiQueryInput>(
     () => ({ project_id: projectId, payload: {} }),
@@ -171,42 +345,459 @@ export function AutomationsSpace({
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, (operation, receipt) => {
-    if (operation === "CreateGuidedSetupDraft" && receipt.new_revision > 0) {
-      setSetupDraftRevision(receipt.new_revision);
-    }
-    if (
-      (operation === "ImportAutomationData" || operation === "CreateAutomationDraft") &&
-      receipt.aggregate_id
-    ) {
-      setAutomationId(receipt.aggregate_id);
-    }
-    refresh();
-  });
+
+  const cmd = useSpaceCommand(
+    transport,
+    (operation, receipt) => {
+      if (operation === "CreateGuidedSetupDraft") {
+        const nextRev = receipt.new_revision > 0 ? receipt.new_revision : 1;
+        setDraftId(receipt.aggregate_id || draftId);
+        setSetupDraftRevision(nextRev);
+        setDraftState("draft");
+        setHasUnsavedEdits(false);
+        setValidationId(null);
+        setValidationReport(null);
+        setPreviewDigest(null);
+        setSetupPreview({ status: "idle" });
+        setAppliedReceipt(null);
+        setStaleRecoveryError(null);
+      } else if (operation === "SaveGuidedSetupDraft") {
+        const nextRev = receipt.new_revision > 0 ? receipt.new_revision : setupDraftRevision + 1;
+        setSetupDraftRevision(nextRev);
+        setHasUnsavedEdits(false);
+        setValidationId(null);
+        setValidationReport(null);
+        setPreviewDigest(null);
+        setSetupPreview({ status: "idle" });
+        setStaleRecoveryError(null);
+      } else if (operation === "ValidateGuidedSetup") {
+        if (receipt.new_revision > 0) {
+          setSetupDraftRevision(receipt.new_revision);
+        }
+        setStaleRecoveryError(null);
+      } else if (operation === "ApplyGuidedSetup") {
+        if (receipt.new_revision > 0) {
+          setSetupDraftRevision(receipt.new_revision);
+        }
+        setDraftState("applied");
+        setAppliedReceipt(receipt);
+        setStaleRecoveryError(null);
+        onApplied?.(receipt);
+      }
+      if (
+        (operation === "ImportAutomationData" || operation === "CreateAutomationDraft") &&
+        receipt.aggregate_id
+      ) {
+        setAutomationId(receipt.aggregate_id);
+      }
+      refresh();
+    },
+    (operation, details) => {
+      if (
+        (operation === "ApplyGuidedSetup" ||
+          operation === "ValidateGuidedSetup" ||
+          operation === "SaveGuidedSetupDraft") &&
+        isGuidedStaleError(details)
+      ) {
+        setValidationId(null);
+        setValidationReport(null);
+        setPreviewDigest(null);
+        setStaleRecoveryError({
+          code: details.code,
+          reasonCode: details.reasonCode,
+          message: details.message,
+        });
+      }
+    },
+  );
 
   const selectedTemplateRow =
     templatesRead.state === "ready"
       ? (templatesRead.data.find((tpl) => tpl.id === selectedTemplate) ?? null)
       : null;
 
-  const isRealEvalTarget = evalTarget === "live" || evalTarget === "test_service";
+  const effectiveMode = policyMode || selectedTemplateRow?.mode || null;
+  const effectiveModelPolicy = mapModeToModelPolicy(effectiveMode);
+  const parsedParameters = parseParametersObject(parametersJson);
+  const parsedBudget = parseOptionalMicros(budgetMicrosText);
+  const formValidationError = !parsedParameters.ok
+    ? parsedParameters.error
+    : !parsedBudget.ok
+      ? parsedBudget.error
+      : null;
 
-  const inspectSetupPreview = async (): Promise<void> => {
-    setSetupPreview({ status: "loading" });
-    try {
-      const response = await transport.executeQuery("GetSetupPreview", {
-        project_id: projectId,
-        payload: { draft_id: draftId, template_id: selectedTemplate },
+  const invalidateValidationAndPreview = useCallback(
+    (markUnsaved: boolean) => {
+      setValidationId(null);
+      setValidationReport(null);
+      setPreviewDigest(null);
+      setSetupPreview({ status: "idle" });
+      setStaleRecoveryError(null);
+      if (markUnsaved && draftState === "draft") {
+        setHasUnsavedEdits(true);
+      }
+    },
+    [draftState],
+  );
+
+  const handleSelectTemplate = useCallback(
+    (nextTemplateId: string) => {
+      setSelectedTemplate(nextTemplateId);
+      if (draftState !== "uncreated" || setupDraftRevision > 0) {
+        setDraftId(newUuid());
+        setSetupDraftRevision(0);
+        setDraftState("uncreated");
+        setDraftContentHash(null);
+        setAppliedReceipt(null);
+      }
+      setHasUnsavedEdits(false);
+      setValidationId(null);
+      setValidationReport(null);
+      setPreviewDigest(null);
+      setSetupPreview({ status: "idle" });
+      setStaleRecoveryError(null);
+    },
+    [draftState, setupDraftRevision],
+  );
+
+  const buildDraftPayload = useCallback(
+    (includeTemplate: boolean): Record<string, unknown> => {
+      const payload: Record<string, unknown> = {};
+      if (includeTemplate) {
+        payload.template_id = selectedTemplate;
+      }
+      if (draftName.trim().length > 0) {
+        payload.name = draftName.trim();
+      }
+      payload.goal = goalText;
+      payload.completion_criteria = splitNonEmptyLines(completionCriteriaText);
+      const sources = splitNonEmptyLines(sourcesText);
+      if (sources.length > 0 || !includeTemplate) {
+        payload.sources = sources;
+      }
+      if (
+        parsedParameters.ok &&
+        (Object.keys(parsedParameters.value).length > 0 || !includeTemplate)
+      ) {
+        payload.parameters = parsedParameters.value;
+      }
+      if (effectiveMode) {
+        payload.mode = effectiveMode;
+      }
+      if (effectiveModelPolicy) {
+        payload.model_policy = effectiveModelPolicy;
+      }
+      if (providerProfileRef.trim().length > 0) {
+        payload.provider_profile_ref = providerProfileRef.trim();
+      }
+      if (parsedBudget.ok && parsedBudget.value !== null) {
+        payload.budget_micros = parsedBudget.value;
+      }
+      const policyRefs = splitNonEmptyLines(policyRefsText);
+      if (policyRefs.length > 0 || !includeTemplate) {
+        payload.policy_refs = policyRefs;
+      }
+      return payload;
+    },
+    [
+      completionCriteriaText,
+      draftName,
+      effectiveMode,
+      effectiveModelPolicy,
+      goalText,
+      parsedBudget,
+      parsedParameters,
+      policyRefsText,
+      providerProfileRef,
+      selectedTemplate,
+      sourcesText,
+    ],
+  );
+
+  const syncDraftProjection = useCallback(
+    async (targetDraftId: string): Promise<{ revision: number; state: string } | null> => {
+      try {
+        const resp = await transport.executeQuery("GetGuidedSetupDraft", {
+          project_id: projectId,
+          payload: { draft_id: targetDraftId },
+        });
+        const rec = asRecord(resp.result);
+        const rev = readOptionalNumber(rec, "revision");
+        const state = readString(rec, "state", "draft");
+        const hash = readOptionalString(rec, "content_hash");
+        if (hash) {
+          setDraftContentHash(hash);
+        }
+        if (rev !== null && rev > 0) {
+          setSetupDraftRevision(rev);
+          if (state === "applied") {
+            setDraftState("applied");
+          }
+          return { revision: rev, state };
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+    [projectId, transport],
+  );
+
+  const runValidateStep = useCallback(
+    async (
+      targetDraftId: string,
+      expectedRevision: number,
+    ): Promise<{ validationId: string; effectiveRevision: number } | null> => {
+      const receipt = await cmd.submitReceipt("ValidateGuidedSetup", {
+        projectId,
+        aggregateId: targetDraftId,
+        expectedRevision,
+        payload: {
+          draft_id: targetDraftId,
+          template_id: selectedTemplate,
+        },
       });
-      setSetupPreview({ status: "ready", data: asRecord(response.result) });
-    } catch (error) {
-      const details = extractErrorDetails(error);
-      setSetupPreview({
-        status: "error",
-        message: `Aperçu indisponible (${details.message})`,
-      });
+      if (!receipt) {
+        return null;
+      }
+      const effectiveRev = receipt.new_revision > 0 ? receipt.new_revision : expectedRevision;
+      const receiptValId = extractValidationIdFromReceipt(receipt);
+
+      try {
+        const valQueryPayload: Record<string, unknown> = {
+          draft_id: targetDraftId,
+          draft_revision: effectiveRev,
+        };
+        if (receiptValId) {
+          valQueryPayload.validation_id = receiptValId;
+        }
+        const valResponse = await transport.executeQuery("GetGuidedSetupValidation", {
+          project_id: projectId,
+          payload: valQueryPayload,
+        });
+        const valRec = asRecord(valResponse.result);
+        const resolvedValidationId = readOptionalString(valRec, "validation_id") ?? receiptValId;
+        const rawStatus = readOptionalString(valRec, "status");
+        const status: ValidationStatusKind =
+          rawStatus === "invalid" || rawStatus === "needs_prerequisites" || rawStatus === "valid"
+            ? rawStatus
+            : "valid";
+        const contentHash = readOptionalString(valRec, "content_hash");
+        if (contentHash) {
+          setDraftContentHash(contentHash);
+        }
+        const diagnostics = Array.isArray(valRec.diagnostics)
+          ? valRec.diagnostics.flatMap((entry) => {
+              const d = asOptionalRecord(entry);
+              if (!d) {
+                return [];
+              }
+              return [
+                {
+                  code: readString(d, "code", "DIAGNOSTIC"),
+                  path: readString(d, "path", ""),
+                  severity: readString(d, "severity", "info"),
+                  message: readString(d, "message", ""),
+                },
+              ];
+            })
+          : [];
+        const missingPrerequisites = Array.isArray(valRec.missing_prerequisites)
+          ? valRec.missing_prerequisites.filter((p): p is string => typeof p === "string")
+          : [];
+        setValidationId(resolvedValidationId);
+        setValidationReport({ status, diagnostics, missingPrerequisites });
+        return resolvedValidationId
+          ? { validationId: resolvedValidationId, effectiveRevision: effectiveRev }
+          : null;
+      } catch {
+        if (receiptValId) {
+          setValidationId(receiptValId);
+          setValidationReport({
+            status: "receipt_only",
+            diagnostics: [],
+            missingPrerequisites: [],
+          });
+          return { validationId: receiptValId, effectiveRevision: effectiveRev };
+        }
+        return null;
+      }
+    },
+    [cmd, projectId, selectedTemplate, transport],
+  );
+
+  const inspectSetupPreview = useCallback(
+    async (
+      overrideDraftId?: string,
+      overrideDraftRevision?: number,
+      allowStoreDigest = true,
+      assumeSaved = false,
+    ): Promise<string | null> => {
+      const targetDraftId = overrideDraftId ?? draftId;
+      const targetRevision = overrideDraftRevision ?? setupDraftRevision;
+      setSetupPreview({ status: "loading" });
+      try {
+        const queryPayload: Record<string, unknown> = {
+          draft_id: targetDraftId,
+          template_id: selectedTemplate,
+        };
+        if (targetRevision > 0) {
+          queryPayload.draft_revision = targetRevision;
+        }
+        const response = await transport.executeQuery("GetSetupPreview", {
+          project_id: projectId,
+          payload: queryPayload,
+        });
+        const data = asRecord(response.result);
+        setSetupPreview({ status: "ready", data });
+        const digest = readOptionalString(data, "preview_digest");
+        const revFromPreview = extractPreviewRevision(data);
+        if (revFromPreview !== null && revFromPreview > 0) {
+          setSetupDraftRevision(revFromPreview);
+        }
+        if (
+          allowStoreDigest &&
+          targetRevision > 0 &&
+          (assumeSaved || !hasUnsavedEdits) &&
+          digest !== null
+        ) {
+          setPreviewDigest(digest);
+          setStaleRecoveryError(null);
+        }
+        return digest;
+      } catch (error) {
+        const details = extractErrorDetails(error);
+        setSetupPreview({
+          status: "error",
+          message: `Aperçu indisponible (${details.message})`,
+        });
+        return null;
+      }
+    },
+    [draftId, hasUnsavedEdits, projectId, selectedTemplate, setupDraftRevision, transport],
+  );
+
+  const handleCreateDraft = useCallback(async () => {
+    if (formValidationError) {
+      return;
     }
-  };
+    const targetId = draftState === "applied" ? newUuid() : draftId;
+    if (draftState === "applied") {
+      setDraftId(targetId);
+    }
+    const ok = await cmd.submit("CreateGuidedSetupDraft", {
+      projectId,
+      aggregateId: targetId,
+      expectedRevision: 0,
+      payload: buildDraftPayload(true),
+    });
+    if (ok) {
+      await syncDraftProjection(targetId);
+    }
+  }, [
+    buildDraftPayload,
+    cmd,
+    draftId,
+    draftState,
+    formValidationError,
+    projectId,
+    syncDraftProjection,
+  ]);
+
+  const handleSaveDraft = useCallback(async () => {
+    if (draftState !== "draft" || setupDraftRevision <= 0 || formValidationError) {
+      return;
+    }
+    const ok = await cmd.submit("SaveGuidedSetupDraft", {
+      projectId,
+      aggregateId: draftId,
+      expectedRevision: setupDraftRevision,
+      payload: buildDraftPayload(false),
+    });
+    if (ok) {
+      await syncDraftProjection(draftId);
+    }
+  }, [
+    buildDraftPayload,
+    cmd,
+    draftId,
+    draftState,
+    formValidationError,
+    projectId,
+    setupDraftRevision,
+    syncDraftProjection,
+  ]);
+
+  const handleRecoverStaleSetup = useCallback(async () => {
+    if (recovering || draftState === "uncreated") {
+      return;
+    }
+    setRecovering(true);
+    setValidationId(null);
+    setValidationReport(null);
+    setPreviewDigest(null);
+    let assumeCleanSave = !hasUnsavedEdits;
+    try {
+      let currentRev = setupDraftRevision;
+      const synced = await syncDraftProjection(draftId);
+      if (synced) {
+        if (synced.state === "applied") {
+          setStaleRecoveryError(null);
+          return;
+        }
+        currentRev = synced.revision;
+      }
+      if (hasUnsavedEdits && !formValidationError) {
+        const saveReceipt = await cmd.submitReceipt("SaveGuidedSetupDraft", {
+          projectId,
+          aggregateId: draftId,
+          expectedRevision: currentRev,
+          payload: buildDraftPayload(false),
+        });
+        if (!saveReceipt) {
+          return;
+        }
+        currentRev = saveReceipt.new_revision > 0 ? saveReceipt.new_revision : currentRev + 1;
+        setHasUnsavedEdits(false);
+        assumeCleanSave = true;
+      }
+      const valResult = await runValidateStep(draftId, currentRev);
+      if (!valResult) {
+        return;
+      }
+      await inspectSetupPreview(draftId, valResult.effectiveRevision, true, assumeCleanSave);
+    } finally {
+      setRecovering(false);
+    }
+  }, [
+    buildDraftPayload,
+    cmd,
+    draftId,
+    draftState,
+    formValidationError,
+    hasUnsavedEdits,
+    inspectSetupPreview,
+    projectId,
+    recovering,
+    runValidateStep,
+    setupDraftRevision,
+    syncDraftProjection,
+  ]);
+
+  const isRealEvalTarget = evalTarget === "live" || evalTarget === "test_service";
+  const isValidationPassing =
+    validationReport?.status === "valid" || validationReport?.status === "receipt_only";
+  const canSaveDraft = draftState === "draft" && setupDraftRevision > 0 && !formValidationError;
+  const canValidate =
+    draftState === "draft" && setupDraftRevision > 0 && !hasUnsavedEdits && !formValidationError;
+  const canApply =
+    draftState === "draft" &&
+    setupDraftRevision > 0 &&
+    !hasUnsavedEdits &&
+    !formValidationError &&
+    validationId !== null &&
+    isValidationPassing &&
+    previewDigest !== null;
 
   return (
     <section className="panel-card space-panel" aria-labelledby={headingId}>
@@ -248,6 +839,11 @@ export function AutomationsSpace({
                         <strong className="mono">{tpl.id}</strong>
                         <span>{tpl.label}</span>
                         <span className="space-muted">{tpl.summary}</span>
+                        {tpl.prerequisites.length > 0 ? (
+                          <span className="space-muted mono">
+                            Prérequis : {tpl.prerequisites.join(", ")}
+                          </span>
+                        ) : null}
                       </div>
                       <div className="header-meta">
                         <span className={badge.className}>{badge.label}</span>
@@ -256,7 +852,7 @@ export function AutomationsSpace({
                           className="control-button"
                           aria-pressed={selectedTemplate === tpl.id}
                           onPress={() => {
-                            setSelectedTemplate(tpl.id);
+                            handleSelectTemplate(tpl.id);
                           }}
                         >
                           Sélectionner
@@ -269,6 +865,29 @@ export function AutomationsSpace({
             )}
           </QueryStateView>
 
+          <div className="header-meta space-mt-3" data-testid="guided-draft-status-strip">
+            <span className="badge mono">
+              Brouillon : {draftId} · rev {String(setupDraftRevision)} ({draftState})
+            </span>
+            {hasUnsavedEdits ? (
+              <span className="badge badge-attention">Modifications non enregistrées</span>
+            ) : null}
+            {validationId ? (
+              <span
+                className={`badge mono ${isValidationPassing ? "badge-success" : "badge-danger"}`}
+              >
+                validation_id={validationId} ({validationReport?.status ?? "valid"})
+              </span>
+            ) : (
+              <span className="badge">Validation requise</span>
+            )}
+            {previewDigest ? (
+              <span className="badge badge-success mono">preview_digest={previewDigest}</span>
+            ) : (
+              <span className="badge">Aperçu requis</span>
+            )}
+          </div>
+
           <div className="space-form-grid">
             <label className="space-field">
               <span>Template sélectionné</span>
@@ -276,7 +895,19 @@ export function AutomationsSpace({
                 className="control-input mono"
                 value={selectedTemplate}
                 onChange={(e) => {
-                  setSelectedTemplate(e.currentTarget.value);
+                  handleSelectTemplate(e.currentTarget.value);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              <span>Nom du brouillon (optionnel)</span>
+              <input
+                className="control-input"
+                value={draftName}
+                placeholder="Ex : Rapprochement factures Q4"
+                onChange={(e) => {
+                  setDraftName(e.currentTarget.value);
+                  invalidateValidationAndPreview(true);
                 }}
               />
             </label>
@@ -287,41 +918,141 @@ export function AutomationsSpace({
                 value={goalText}
                 onChange={(e) => {
                   setGoalText(e.currentTarget.value);
+                  invalidateValidationAndPreview(true);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              <span>Mode / Politique modèle</span>
+              <select
+                className="control-input"
+                value={policyMode}
+                onChange={(e) => {
+                  const val = e.currentTarget.value;
+                  if (
+                    val === "" ||
+                    val === "forbidden" ||
+                    val === "supervised" ||
+                    val === "dev_workflow"
+                  ) {
+                    setPolicyMode(val);
+                    invalidateValidationAndPreview(true);
+                  }
+                }}
+              >
+                <option value="">
+                  Défaut du template ({selectedTemplateRow?.mode ?? "non renseigné"})
+                </option>
+                <option value="forbidden">forbidden (Replay sans modèle)</option>
+                <option value="supervised">supervised (Supervision par blocs)</option>
+                <option value="dev_workflow">dev_workflow (Workflow de développement)</option>
+              </select>
+            </label>
+            <label className="space-field">
+              <span>Critères de fin (un par ligne)</span>
+              <textarea
+                className="control-input"
+                rows={2}
+                value={completionCriteriaText}
+                onChange={(e) => {
+                  setCompletionCriteriaText(e.currentTarget.value);
+                  invalidateValidationAndPreview(true);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              <span>Sources (une par ligne)</span>
+              <textarea
+                className="control-input mono"
+                rows={2}
+                value={sourcesText}
+                placeholder="file:left.csv"
+                onChange={(e) => {
+                  setSourcesText(e.currentTarget.value);
+                  invalidateValidationAndPreview(true);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              <span>Paramètres JSON</span>
+              <textarea
+                className="control-input mono"
+                rows={2}
+                value={parametersJson}
+                onChange={(e) => {
+                  setParametersJson(e.currentTarget.value);
+                  invalidateValidationAndPreview(true);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              <span>Profil fournisseur (si modèle requis)</span>
+              <input
+                className="control-input mono"
+                value={providerProfileRef}
+                placeholder="ex : openai:default@1"
+                onChange={(e) => {
+                  setProviderProfileRef(e.currentTarget.value);
+                  invalidateValidationAndPreview(true);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              <span>Budget maximal (micro-USD, optionnel)</span>
+              <input
+                className="control-input mono"
+                value={budgetMicrosText}
+                placeholder="ex : 1000000"
+                onChange={(e) => {
+                  setBudgetMicrosText(e.currentTarget.value);
+                  invalidateValidationAndPreview(true);
+                }}
+              />
+            </label>
+            <label className="space-field">
+              <span>Références de politique (une par ligne)</span>
+              <textarea
+                className="control-input mono"
+                rows={2}
+                value={policyRefsText}
+                onChange={(e) => {
+                  setPolicyRefsText(e.currentTarget.value);
+                  invalidateValidationAndPreview(true);
                 }}
               />
             </label>
           </div>
+
+          {formValidationError ? (
+            <p className="badge badge-danger space-mt-2" role="alert">
+              {formValidationError}
+            </p>
+          ) : null}
+
           <div className="space-actions space-mt-3">
             <Button
               className="control-button control-button-primary"
+              isDisabled={Boolean(formValidationError) || draftState === "draft"}
               onPress={() => {
-                const payload: Record<string, unknown> = {
-                  template_id: selectedTemplate,
-                  goal: goalText,
-                };
-                if (selectedTemplateRow?.mode) {
-                  payload.mode = selectedTemplateRow.mode;
-                }
-                void cmd.submit("CreateGuidedSetupDraft", {
-                  projectId,
-                  aggregateId: draftId,
-                  expectedRevision: 0,
-                  payload,
-                });
+                void handleCreateDraft();
               }}
             >
               Préparer le setup guidé
             </Button>
             <Button
               className="control-button"
-              isDisabled={setupDraftRevision === 0}
+              isDisabled={!canSaveDraft}
               onPress={() => {
-                void cmd.submit("ValidateGuidedSetup", {
-                  projectId,
-                  aggregateId: draftId,
-                  expectedRevision: setupDraftRevision,
-                  payload: { template_id: selectedTemplate },
-                });
+                void handleSaveDraft();
+              }}
+            >
+              Sauvegarder le brouillon
+            </Button>
+            <Button
+              className="control-button"
+              isDisabled={!canValidate}
+              onPress={() => {
+                void runValidateStep(draftId, setupDraftRevision);
               }}
             >
               Valider le setup
@@ -335,20 +1066,120 @@ export function AutomationsSpace({
               Lire l&apos;aperçu (GetSetupPreview)
             </Button>
             <Button
-              className="control-button"
-              isDisabled={setupDraftRevision === 0}
+              className="control-button control-button-primary"
+              isDisabled={!canApply}
               onPress={() => {
+                if (!canApply || !validationId || !previewDigest) {
+                  return;
+                }
                 void cmd.submit("ApplyGuidedSetup", {
                   projectId,
                   aggregateId: draftId,
                   expectedRevision: setupDraftRevision,
-                  payload: { template_id: selectedTemplate },
+                  payload: {
+                    draft_id: draftId,
+                    template_id: selectedTemplate,
+                    draft_revision: setupDraftRevision,
+                    validation_id: validationId,
+                    preview_digest: previewDigest,
+                    ...(draftContentHash ? { content_hash: draftContentHash } : {}),
+                    ...(effectiveModelPolicy ? { model_policy: effectiveModelPolicy } : {}),
+                  },
                 });
               }}
             >
               Appliquer sans StartRun implicite
             </Button>
+            {draftState !== "uncreated" ? (
+              <Button
+                className="control-button"
+                onPress={() => {
+                  setDraftId(newUuid());
+                  setSetupDraftRevision(0);
+                  setDraftState("uncreated");
+                  setHasUnsavedEdits(false);
+                  setDraftContentHash(null);
+                  setValidationId(null);
+                  setValidationReport(null);
+                  setPreviewDigest(null);
+                  setSetupPreview({ status: "idle" });
+                  setAppliedReceipt(null);
+                  setStaleRecoveryError(null);
+                }}
+              >
+                Nouveau setup guidé
+              </Button>
+            ) : null}
           </div>
+
+          {validationReport &&
+          (validationReport.diagnostics.length > 0 ||
+            validationReport.missingPrerequisites.length > 0 ||
+            !isValidationPassing) ? (
+            <div
+              className="space-warning-box space-mt-3"
+              role="alert"
+              data-testid="guided-validation-diagnostics"
+            >
+              <div>
+                <strong>Validation : {validationReport.status}</strong>
+                {validationReport.missingPrerequisites.length > 0 ? (
+                  <p className="mono space-mt-1">
+                    Prérequis manquants : {validationReport.missingPrerequisites.join(", ")}
+                  </p>
+                ) : null}
+                {validationReport.diagnostics.length > 0 ? (
+                  <ul className="space-list space-mt-1">
+                    {validationReport.diagnostics.map((diag, idx) => (
+                      <li key={`${diag.code}-${String(idx)}`}>
+                        <span className="mono">
+                          [{diag.severity}] {diag.code}
+                        </span>{" "}
+                        : {diag.message}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          {staleRecoveryError ? (
+            <div
+              className="space-error-box space-mt-3"
+              role="alert"
+              data-testid="guided-setup-recovery-alert"
+            >
+              <div>
+                <strong>Aperçu ou validation obsolète</strong> ({staleRecoveryError.code ?? "Refus"}
+                {staleRecoveryError.reasonCode ? `/${staleRecoveryError.reasonCode}` : ""}) :{" "}
+                {staleRecoveryError.message}
+              </div>
+              <Button
+                className="control-button control-button-primary"
+                isDisabled={recovering || draftState === "uncreated"}
+                onPress={() => {
+                  void handleRecoverStaleSetup();
+                }}
+              >
+                {recovering ? "Revalidation en cours…" : "Revalider et prévisualiser"}
+              </Button>
+            </div>
+          ) : null}
+
+          {appliedReceipt ? (
+            <div
+              className="space-receipt-card space-mt-3"
+              role="status"
+              data-testid="guided-applied-banner"
+            >
+              <strong>Setup guidé appliqué sans StartRun implicite</strong>
+              <div className="mono space-muted">
+                draft={draftId} · rev={String(appliedReceipt.new_revision)} ·{" "}
+                {appliedReceipt.result_ref ?? appliedReceipt.receipt_id}
+              </div>
+            </div>
+          ) : null}
 
           <div className="space-mt-3" data-testid="setup-preview-panel" aria-live="polite">
             {setupPreview.status === "loading" ? (

@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it } from "vitest";
+import { AutomationsSpace } from "../spaces/AutomationsSpace";
+import { OverviewSpace } from "../spaces/OverviewSpace";
+import type { CommandReceipt, EventCursor, QueryResponse } from "../ipc/types";
+import { FixtureTransport } from "../test/fixtureTransport";
+
+const PROJECT_ID = "00000000-0000-4000-8000-000000000101";
+const STREAM_ID = "00000000-0000-4000-8000-000000000202";
+const VALIDATION_ID_V1 = "00000000-0000-4000-8000-000000000301";
+const VALIDATION_ID_V2 = "00000000-0000-4000-8000-000000000302";
+const DIGEST_V1 = `sha256:${"11".repeat(32)}`;
+const DIGEST_V2 = `sha256:${"22".repeat(32)}`;
+const CONTENT_HASH_V1 = `sha256:${"aa".repeat(32)}`;
+const CONTENT_HASH_V2 = `sha256:${"bb".repeat(32)}`;
+const WATERMARK: EventCursor = { stream_id: STREAM_ID, sequence: 10 };
+
+function okQuery(result: unknown): QueryResponse {
+  return {
+    request_id: "00000000-0000-4000-8000-000000000001",
+    watermark: WATERMARK,
+    result,
+  };
+}
+
+function okReceipt(
+  command_id: string,
+  aggregate_id: string,
+  new_revision: number,
+  result_ref: string | null = null,
+): CommandReceipt {
+  return {
+    receipt_id: "00000000-0000-4000-8000-000000000999",
+    command_id,
+    aggregate_id,
+    accepted_at: "2026-12-01T12:00:00Z",
+    new_revision,
+    operation_id: null,
+    state: "completed",
+    event_cursor: WATERMARK,
+    result_ref,
+  };
+}
+
+const TEMPLATES = [
+  { template_id: "template.reconcile-csv", version: 1, mode: "forbidden", status: "ready" },
+  { template_id: "template.replay-rows", version: 1, mode: "forbidden", status: "ready" },
+];
+
+describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)", () => {
+  it("exécute Create -> Save -> Validate -> Preview -> Apply avec payload complet et recharge la projection", async () => {
+    const user = userEvent.setup();
+    let draftRevision = 0;
+    let draftId = "";
+    let appliedCount = 0;
+
+    const transport = new FixtureTransport({
+      queries: {
+        ListGuidedTemplates: () => Promise.resolve(okQuery(TEMPLATES)),
+        SearchAutomations: () =>
+          Promise.resolve(
+            okQuery(
+              appliedCount > 0
+                ? [
+                    {
+                      automation_id: "auto-guided-reconcile",
+                      version: 1,
+                      mode: "forbidden",
+                      status: "draft",
+                    },
+                  ]
+                : [],
+            ),
+          ),
+        GetGuidedSetupDraft: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              revision: draftRevision,
+              state: appliedCount > 0 ? "applied" : "draft",
+              content_hash: draftRevision >= 2 ? CONTENT_HASH_V2 : CONTENT_HASH_V1,
+            }),
+          ),
+        GetGuidedSetupValidation: () =>
+          Promise.resolve(
+            okQuery({
+              validation_id: draftRevision >= 2 ? VALIDATION_ID_V2 : VALIDATION_ID_V1,
+              draft_id: draftId,
+              draft_revision: draftRevision,
+              content_hash: draftRevision >= 2 ? CONTENT_HASH_V2 : CONTENT_HASH_V1,
+              preview_digest: draftRevision >= 2 ? DIGEST_V2 : DIGEST_V1,
+              status: "valid",
+              diagnostics: [],
+              missing_prerequisites: [],
+            }),
+          ),
+        GetSetupPreview: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              template_id: "template.reconcile-csv",
+              draft_revision: draftRevision,
+              preview_digest: draftRevision >= 2 ? DIGEST_V2 : DIGEST_V1,
+              planned_effects: ["Création mission mécanique sans StartRun"],
+            }),
+          ),
+      },
+      commands: {
+        CreateGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          draftId = aggregate_id;
+          draftRevision = 1;
+          return okReceipt(command_id, aggregate_id, 1, `guided-draft:${aggregate_id}`);
+        },
+        SaveGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          draftRevision = 2;
+          return okReceipt(command_id, aggregate_id, 2, `guided-draft:${aggregate_id}`);
+        },
+        ValidateGuidedSetup: ({ command_id, aggregate_id }) =>
+          okReceipt(
+            command_id,
+            aggregate_id,
+            draftRevision,
+            `guided-validation:${draftRevision >= 2 ? VALIDATION_ID_V2 : VALIDATION_ID_V1}`,
+          ),
+        ApplyGuidedSetup: ({ command_id, aggregate_id }) => {
+          appliedCount += 1;
+          return okReceipt(
+            command_id,
+            aggregate_id,
+            draftRevision,
+            "guided-application:00000000-0000-4000-8000-000000000777",
+          );
+        },
+      },
+    });
+
+    render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
+    expect(await screen.findByText(/template\.reconcile-csv/)).toBeInTheDocument();
+
+    const applyBtn = screen.getByRole("button", { name: /Appliquer sans StartRun implicite/i });
+    const validateBtn = screen.getByRole("button", { name: /Valider le setup/i });
+    const previewBtn = screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i });
+
+    expect(applyBtn).toBeDisabled();
+    expect(validateBtn).toBeDisabled();
+
+    // 1. CreateGuidedSetupDraft
+    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
+    await waitFor(() => {
+      expect(transport.commands("CreateGuidedSetupDraft")).toHaveLength(1);
+    });
+    expect(applyBtn).toBeDisabled();
+    expect(validateBtn).toBeEnabled();
+
+    // 2. Edit goal + parameters JSON -> SaveGuidedSetupDraft (rev 2, sans template_id)
+    const goalInput = screen.getByLabelText(/Objectif du setup guidé/i);
+    await user.clear(goalInput);
+    await user.type(goalInput, "Rapprocher exports Q4");
+    expect(validateBtn).toBeDisabled();
+    expect(applyBtn).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: /Sauvegarder le brouillon/i }));
+    await waitFor(() => {
+      expect(transport.commands("SaveGuidedSetupDraft")).toHaveLength(1);
+    });
+    const saveCmd = transport.commands("SaveGuidedSetupDraft")[0];
+    expect(saveCmd?.request.aggregate_id).toBe(draftId);
+    expect(saveCmd?.request.expected_revision).toBe(1);
+    expect(saveCmd?.request.payload).toMatchObject({ goal: "Rapprocher exports Q4" });
+    expect(saveCmd?.request.payload).not.toHaveProperty("template_id");
+
+    // 3. ValidateGuidedSetup -> Apply toujours bloqué tant que Preview absent
+    await user.click(validateBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(VALIDATION_ID_V2);
+    });
+    expect(applyBtn).toBeDisabled();
+
+    // 4. GetSetupPreview -> débloque ApplyGuidedSetup
+    await user.click(previewBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(DIGEST_V2);
+    });
+    expect(applyBtn).toBeEnabled();
+
+    // 5. ApplyGuidedSetup envoie draft_id, expected_revision, template_id, validation_id, preview_digest
+    await user.click(applyBtn);
+    await waitFor(() => {
+      expect(transport.commands("ApplyGuidedSetup")).toHaveLength(1);
+    });
+    const applyCmd = transport.commands("ApplyGuidedSetup")[0];
+    expect(applyCmd?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      aggregate_id: draftId,
+      expected_revision: 2,
+      payload: {
+        draft_id: draftId,
+        template_id: "template.reconcile-csv",
+        draft_revision: 2,
+        validation_id: VALIDATION_ID_V2,
+        preview_digest: DIGEST_V2,
+      },
+    });
+    expect(transport.commands("StartRun")).toHaveLength(0);
+
+    // 6. La projection résultante est rechargée et visible
+    expect(await screen.findByText(/auto-guided-reconcile v1/i)).toBeInTheDocument();
+    expect(screen.getByTestId("guided-applied-banner")).toHaveTextContent(
+      /Setup guidé appliqué sans StartRun implicite/i,
+    );
+  });
+
+  it("invalide validation_id et preview_digest dès la moindre édition après aperçu et bloque Apply", async () => {
+    const user = userEvent.setup();
+    let draftRevision = 0;
+    let draftId = "";
+
+    const transport = new FixtureTransport({
+      queries: {
+        ListGuidedTemplates: () => Promise.resolve(okQuery(TEMPLATES)),
+        SearchAutomations: () => Promise.resolve(okQuery([])),
+        GetGuidedSetupDraft: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              revision: draftRevision,
+              state: "draft",
+              content_hash: CONTENT_HASH_V1,
+            }),
+          ),
+        GetGuidedSetupValidation: () =>
+          Promise.resolve(
+            okQuery({
+              validation_id: VALIDATION_ID_V1,
+              draft_id: draftId,
+              draft_revision: draftRevision,
+              content_hash: CONTENT_HASH_V1,
+              preview_digest: DIGEST_V1,
+              status: "valid",
+              diagnostics: [],
+              missing_prerequisites: [],
+            }),
+          ),
+        GetSetupPreview: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              template_id: "template.reconcile-csv",
+              draft_revision: draftRevision,
+              preview_digest: DIGEST_V1,
+            }),
+          ),
+      },
+      commands: {
+        CreateGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          draftId = aggregate_id;
+          draftRevision = 1;
+          return okReceipt(command_id, aggregate_id, 1);
+        },
+        SaveGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          draftRevision = 2;
+          return okReceipt(command_id, aggregate_id, 2);
+        },
+        ValidateGuidedSetup: ({ command_id, aggregate_id }) =>
+          okReceipt(
+            command_id,
+            aggregate_id,
+            draftRevision,
+            `guided-validation:${VALIDATION_ID_V1}`,
+          ),
+      },
+    });
+
+    render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
+    await screen.findByText(/template\.reconcile-csv/);
+
+    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
+    await user.click(screen.getByRole("button", { name: /Valider le setup/i }));
+    await user.click(screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i }));
+
+    const applyBtn = screen.getByRole("button", { name: /Appliquer sans StartRun implicite/i });
+    const statusStrip = screen.getByTestId("guided-draft-status-strip");
+    await waitFor(() => {
+      expect(applyBtn).toBeEnabled();
+    });
+    expect(statusStrip).toHaveTextContent(VALIDATION_ID_V1);
+    expect(statusStrip).toHaveTextContent(DIGEST_V1);
+
+    // Édition d'un critère / paramètre / politique après aperçu => invalidation immédiate
+    await user.type(screen.getByLabelText(/Références de politique/i), "policy.audit");
+    expect(applyBtn).toBeDisabled();
+    expect(statusStrip).not.toHaveTextContent(VALIDATION_ID_V1);
+    expect(statusStrip).not.toHaveTextContent(DIGEST_V1);
+    expect(statusStrip).toHaveTextContent(/Validation requise/i);
+    expect(statusStrip).toHaveTextContent(/Aperçu requis/i);
+    expect(statusStrip).toHaveTextContent(/Modifications non enregistrées/i);
+    expect(transport.commands("ApplyGuidedSetup")).toHaveLength(0);
+
+    // Tant que non sauvegardé, même Valider reste bloqué
+    expect(screen.getByRole("button", { name: /Valider le setup/i })).toBeDisabled();
+
+    // Changer de template réinitialise aussi validation/preview et brouillon
+    await user.selectOptions(screen.getByLabelText(/Mode \/ Politique modèle/i), "supervised");
+    expect(applyBtn).toBeDisabled();
+    const rowsBtn = within(
+      screen.getByText(/template\.replay-rows/).closest("li") as HTMLElement,
+    ).getByRole("button", { name: /Sélectionner/i });
+    await user.click(rowsBtn);
+    expect(statusStrip).toHaveTextContent(/rev 0 \(uncreated\)/i);
+  });
+
+  it("gère un refus preview obsolète / ValidationMissing via l'action unique « Revalider et prévisualiser »", async () => {
+    const user = userEvent.setup();
+    let daemonRev = 0;
+    let draftId = "";
+    let failFirstApply = true;
+
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: () =>
+          Promise.resolve(
+            okQuery({ mode: "ready", active_slots: 0, configured_limit: 5, hard_max_limit: 50 }),
+          ),
+        ListProjects: () =>
+          Promise.resolve(okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 1 }])),
+        GetOverview: () =>
+          Promise.resolve(
+            okQuery({
+              mode: "ready",
+              effective_isolation_mode: "strict",
+              projects_count: 1,
+              active_goals_count: 0,
+              active_missions_count: 0,
+              active_runs_count: 0,
+              active_slots: 0,
+              configured_limit: 5,
+              hard_max_limit: 50,
+              tasks: [],
+              alerts: [],
+              guided_setup_drafts: [],
+            }),
+          ),
+        ListAlerts: () => Promise.resolve(okQuery([])),
+        ListGuidedTemplates: () => Promise.resolve(okQuery(TEMPLATES)),
+        SearchAutomations: () => Promise.resolve(okQuery([])),
+        GetGuidedSetupDraft: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              revision: daemonRev,
+              state: "draft",
+              content_hash: daemonRev >= 2 ? CONTENT_HASH_V2 : CONTENT_HASH_V1,
+            }),
+          ),
+        GetGuidedSetupValidation: () =>
+          Promise.resolve(
+            okQuery({
+              validation_id: daemonRev >= 2 ? VALIDATION_ID_V2 : VALIDATION_ID_V1,
+              draft_id: draftId,
+              draft_revision: daemonRev,
+              content_hash: daemonRev >= 2 ? CONTENT_HASH_V2 : CONTENT_HASH_V1,
+              preview_digest: daemonRev >= 2 ? DIGEST_V2 : DIGEST_V1,
+              status: "valid",
+              diagnostics: [],
+              missing_prerequisites: [],
+            }),
+          ),
+        GetSetupPreview: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              template_id: "template.reconcile-csv",
+              draft_revision: daemonRev,
+              preview_digest: daemonRev >= 2 ? DIGEST_V2 : DIGEST_V1,
+            }),
+          ),
+      },
+      commands: {
+        CreateGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          draftId = aggregate_id;
+          daemonRev = 1;
+          return okReceipt(command_id, aggregate_id, 1);
+        },
+        ValidateGuidedSetup: ({ command_id, aggregate_id }) =>
+          okReceipt(
+            command_id,
+            aggregate_id,
+            daemonRev,
+            `guided-validation:${daemonRev >= 2 ? VALIDATION_ID_V2 : VALIDATION_ID_V1}`,
+          ),
+        ApplyGuidedSetup: ({ command_id, aggregate_id }) => {
+          if (failFirstApply) {
+            failFirstApply = false;
+            daemonRev = 2;
+            return Promise.reject(
+              Object.assign(new Error("preview_digest ne correspond plus à la révision 2"), {
+                code: "ContractViolation",
+                reason_code: "APPLIED_DRAFT_CONFLICT",
+              }),
+            );
+          }
+          return okReceipt(
+            command_id,
+            aggregate_id,
+            daemonRev,
+            "guided-application:00000000-0000-4000-8000-000000000888",
+          );
+        },
+      },
+    });
+
+    render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} />);
+    await user.click(screen.getByRole("button", { name: /Démarrage guidé Q-20/i }));
+    await screen.findByText(/template\.reconcile-csv/);
+
+    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
+    await user.click(screen.getByRole("button", { name: /Valider le setup/i }));
+    await user.click(screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i }));
+
+    const applyBtn = screen.getByRole("button", { name: /Appliquer sans StartRun implicite/i });
+    await waitFor(() => {
+      expect(applyBtn).toBeEnabled();
+    });
+
+    // 1er Apply échoue sur aperçu obsolète
+    await user.click(applyBtn);
+    const recoveryAlert = await screen.findByTestId("guided-setup-recovery-alert");
+    expect(recoveryAlert).toHaveTextContent(/APPLIED_DRAFT_CONFLICT/i);
+    expect(applyBtn).toBeDisabled();
+
+    // Récupération en un clic : sync rev 2 + revalidation V2 + aperçu DIGEST_V2
+    await user.click(
+      within(recoveryAlert).getByRole("button", { name: /Revalider et prévisualiser/i }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(DIGEST_V2);
+    });
+    expect(screen.queryByTestId("guided-setup-recovery-alert")).not.toBeInTheDocument();
+    expect(applyBtn).toBeEnabled();
+
+    // 2e Apply réussit avec la nouvelle validation et le nouvel aperçu
+    await user.click(applyBtn);
+    await waitFor(() => {
+      expect(transport.commands("ApplyGuidedSetup")).toHaveLength(2);
+    });
+    expect(transport.commands("ApplyGuidedSetup")[1]?.request).toMatchObject({
+      aggregate_id: draftId,
+      expected_revision: 2,
+      payload: {
+        draft_id: draftId,
+        draft_revision: 2,
+        validation_id: VALIDATION_ID_V2,
+        preview_digest: DIGEST_V2,
+      },
+    });
+  });
+});

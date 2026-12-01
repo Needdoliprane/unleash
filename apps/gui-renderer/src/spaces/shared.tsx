@@ -227,14 +227,15 @@ export function extractErrorDetails(error: unknown): {
 export function useSpaceCommand(
   transport: TransportAdapter,
   onAfterReceipt?: (operation: OperationName, receipt: CommandReceipt) => void,
+  onError?: (operation: OperationName, details: ReturnType<typeof extractErrorDetails>) => void,
 ) {
   const [state, setState] = useState<SpaceCommandState>({ kind: "idle" });
   const inFlight = useRef(false);
 
   const sendEnvelope = useCallback(
-    async (operation: OperationName, command: GuiCommandInput): Promise<boolean> => {
+    async (operation: OperationName, command: GuiCommandInput): Promise<CommandReceipt | null> => {
       if (inFlight.current) {
-        return false;
+        return null;
       }
       inFlight.current = true;
       setState({ kind: "submitting", operation, commandId: command.command_id });
@@ -242,7 +243,7 @@ export function useSpaceCommand(
         const receipt = await transport.submitCommand(operation, command);
         setState({ kind: "receipt", operation, receipt, command });
         onAfterReceipt?.(operation, receipt);
-        return receipt.state === "accepted" || receipt.state === "completed";
+        return receipt.state === "accepted" || receipt.state === "completed" ? receipt : null;
       } catch (error) {
         const details = extractErrorDetails(error);
         if (details.code === "StaleFence" || details.reasonCode === "STALE_AUTHORITY_GENERATION") {
@@ -281,15 +282,16 @@ export function useSpaceCommand(
             message: details.message,
           });
         }
-        return false;
+        onError?.(operation, details);
+        return null;
       } finally {
         inFlight.current = false;
       }
     },
-    [onAfterReceipt, transport],
+    [onAfterReceipt, onError, transport],
   );
 
-  const submit = useCallback(
+  const submitReceipt = useCallback(
     async (
       operation: OperationName,
       options: {
@@ -298,7 +300,7 @@ export function useSpaceCommand(
         expectedRevision?: number;
         payload?: Record<string, unknown>;
       } = {},
-    ): Promise<boolean> => {
+    ): Promise<CommandReceipt | null> => {
       const command: GuiCommandInput = {
         project_id: options.projectId ?? null,
         aggregate_id: options.aggregateId ?? newUuid(),
@@ -311,11 +313,26 @@ export function useSpaceCommand(
     [sendEnvelope],
   );
 
+  const submit = useCallback(
+    async (
+      operation: OperationName,
+      options: {
+        projectId?: string | null;
+        aggregateId?: string;
+        expectedRevision?: number;
+        payload?: Record<string, unknown>;
+      } = {},
+    ): Promise<boolean> => {
+      return (await submitReceipt(operation, options)) !== null;
+    },
+    [submitReceipt],
+  );
+
   const retryPreserved = useCallback(async (): Promise<boolean> => {
     if (state.kind !== "retryable") {
       return false;
     }
-    return sendEnvelope(state.operation, state.command);
+    return (await sendEnvelope(state.operation, state.command)) !== null;
   }, [sendEnvelope, state]);
 
   const inspectReceipt = useCallback(async (): Promise<void> => {
@@ -340,7 +357,7 @@ export function useSpaceCommand(
     }
   }, [state, transport]);
 
-  return { state, submit, retryPreserved, inspectReceipt };
+  return { state, submit, submitReceipt, retryPreserved, inspectReceipt };
 }
 
 function receiptBadgeClass(receiptState: CommandReceipt["state"]): string {
