@@ -18,8 +18,8 @@ use unleash_harness::ast::decode;
 use unleash_harness::compiler::{validate_local_references, validate_result_visibility};
 use unleash_harness::contract::VerdictStatus;
 use unleash_harness::engine::automation::csv::{
-    ColumnType, CsvColumnSchema, CsvParseProfile, CsvSchema, import_csv_revision,
-    neutralize_spreadsheet_cell,
+    ColumnType, CsvColumnSchema, CsvParseProfile, CsvSchema, TypedCellValue,
+    import_csv_revision, neutralize_spreadsheet_cell,
 };
 use unleash_harness::engine::automation::evaluator::{
     AutomationEvaluationRequest, EvaluationClaimCheck, EvaluationSampleData,
@@ -27,8 +27,9 @@ use unleash_harness::engine::automation::evaluator::{
 };
 use unleash_harness::engine::automation::replay::{
     ActionInvocationOutcome, AdmissionPool, AdmissionUnitKind, EffectBarrierRegistry, EffectStatus,
-    ReconcileCsvConfig, ReconciliationDiscrepancy, ReplayActionPort, ReplayExecutionBudget,
-    TargetObservation, authorize_action_grants, execute_for_each_replay, execute_reconcile_csv,
+    ReconcileCsvConfig, ReconciliationDiscrepancy, ReconciliationReport, ReplayActionPort,
+    ReplayExecutionBudget, TargetObservation, authorize_action_grants, execute_for_each_replay,
+    execute_reconcile_csv,
 };
 use unleash_harness::engine::automation::supervision::{
     ApprovalDecision, ApprovalGatePolicy, ArtifactRegistryStatus, BlockSpec, CheckpointPolicy,
@@ -37,15 +38,16 @@ use unleash_harness::engine::automation::supervision::{
     SupervisionState, SupervisorDecision, authorize_repair_job, check_artifact_eligibility,
 };
 use unleash_harness::engine::automation::{
-    AutomationError, ExecutionMode, IsolationGuarantee, ModelCallOutcome, ModelCallPort,
-    ModelCallRequest, ModelDispatchGate, ModelRequestKind, NullModelPort, OperationCapability,
-    OperationModelRequirement, validate_workflow_for_mode, validate_workflow_mode,
+    AutomationError, ErrorClass, ExecutionMode, IsolationGuarantee, ModelCallOutcome,
+    ModelCallPort, ModelCallRequest, ModelDispatchGate, ModelRequestKind, NullModelPort,
+    OperationCapability, OperationModelRequirement, RetryClass, validate_workflow_for_mode,
+    validate_workflow_mode,
 };
 use unleash_harness::profile::Profile;
 use unleash_harness::templates::{
     CsvSeparator, DuplicateKeyPolicy, GuidedTemplateCatalog, GuidedTemplateId,
-    RecommendationContext, TemplatePrerequisite, compile_template_from_value,
-    validate_template_params,
+    RecommendationContext, TemplatePrerequisite, ValidatedOrigin, ValidatedResourcePath,
+    compile_template_from_value, contains_literal_secret, validate_template_params,
 };
 
 const WORKFLOW_V1_2_SCHEMA: &[u8] =
@@ -153,6 +155,25 @@ fn t_f019_002_q20_catalog_lists_all_six_templates_and_recommends_deterministical
             .iter()
             .all(|rec| rec.ready && rec.missing_prerequisites.is_empty())
     );
+
+    // E6 : template.dev-merge-only (sans leader_decision) et template.learn-browser sont classés AgentWorkflow,
+    // tandis que template.supervised-report et template.dev-feature utilisent SupervisedBlocks.
+    assert_eq!(
+        GuidedTemplateCatalog::get(GuidedTemplateId::DevMergeOnly).default_mode,
+        ExecutionMode::AgentWorkflow
+    );
+    assert_eq!(
+        GuidedTemplateCatalog::get(GuidedTemplateId::LearnBrowser).default_mode,
+        ExecutionMode::AgentWorkflow
+    );
+    assert_eq!(
+        GuidedTemplateCatalog::get(GuidedTemplateId::SupervisedReport).default_mode,
+        ExecutionMode::SupervisedBlocks
+    );
+    assert_eq!(
+        GuidedTemplateCatalog::get(GuidedTemplateId::DevFeature).default_mode,
+        ExecutionMode::SupervisedBlocks
+    );
 }
 
 // T-F019-003 / AC-F019-003 / REQ-AUTO-003 — Compilation déterministe v1.2 + rejets fermés
@@ -162,8 +183,8 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
         (
             GuidedTemplateId::ReconcileCsv,
             json!({
-                "left_source": "/exports/left.csv",
-                "right_source": "/exports/right.csv",
+                "left_source": "exports/left.csv",
+                "right_source": "exports/right.csv",
                 "join_key": "invoice_id",
                 "compare_columns": ["account_id", "currency"],
                 "amount_columns": ["amount_minor"],
@@ -180,8 +201,8 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
                 "amount_columns": ["amount_minor"],
                 "compare_columns": ["account_id", "currency"],
                 "join_key": "invoice_id",
-                "right_source": "/exports/right.csv",
-                "left_source": "/exports/left.csv"
+                "right_source": "exports/right.csv",
+                "left_source": "exports/left.csv"
             }),
         ),
         (
@@ -189,7 +210,7 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
             json!({
                 "procedure_id": "fixture.rows-replay",
                 "procedure_version": 1,
-                "data_source": "/exports/rows.csv",
+                "data_source": "exports/rows.csv",
                 "target_scope": "fixture-records",
                 "max_items": 1000,
                 "batch_size": 100
@@ -198,7 +219,7 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
                 "batch_size": 100,
                 "max_items": 1000,
                 "target_scope": "fixture-records",
-                "data_source": "/exports/rows.csv",
+                "data_source": "exports/rows.csv",
                 "procedure_version": 1,
                 "procedure_id": "fixture.rows-replay"
             }),
@@ -206,7 +227,7 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
         (
             GuidedTemplateId::SupervisedReport,
             json!({
-                "data_source": "/exports/ledger.csv",
+                "data_source": "exports/ledger.csv",
                 "report_title": "Rapprochement trimestriel",
                 "checkpoint_batch_size": 50,
                 "max_llm_calls": 1,
@@ -217,7 +238,7 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
                 "max_llm_calls": 1,
                 "checkpoint_batch_size": 50,
                 "report_title": "Rapprochement trimestriel",
-                "data_source": "/exports/ledger.csv"
+                "data_source": "exports/ledger.csv"
             }),
         ),
         (
@@ -225,12 +246,12 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
             json!({
                 "target_origin": "https://fixture.example.test",
                 "objective": "Ajouter les articles du CSV au panier de test",
-                "sample_data_source": "/exports/panier.csv",
+                "sample_data_source": "exports/panier.csv",
                 "max_cost_microusd": 2_000_000
             }),
             json!({
                 "max_cost_microusd": 2_000_000,
-                "sample_data_source": "/exports/panier.csv",
+                "sample_data_source": "exports/panier.csv",
                 "objective": "Ajouter les articles du CSV au panier de test",
                 "target_origin": "https://fixture.example.test"
             }),
@@ -292,14 +313,30 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
         assert_valid_v1_2_schema(&compiled_a.normalized_bytes);
     }
 
-    // Rejets fermés : champs inconnus, chemins relatifs, .claude/, secrets littéraux, bornes.
+    // E6 : template.dev-merge-only compilé n'est pas admissible comme SupervisedBlocks (sans leader_decision).
+    let dev_merge_compiled = compile_template_from_value(
+        GuidedTemplateId::DevMergeOnly,
+        &json!({
+            "repository_id": "repo.demo",
+            "change_request": "Implémenter le module de parsing CSV",
+            "base_snapshot": "fixture-snapshot-base",
+            "target_ref": "refs/heads/dev"
+        }),
+    )
+    .expect("dev-merge-only compile sous AgentWorkflow");
+    assert!(matches!(
+        validate_workflow_mode(&dev_merge_compiled.definition, ExecutionMode::SupervisedBlocks),
+        Err(AutomationError::ModePolicyMismatch { .. })
+    ));
+
+    // Rejets fermés : champs inconnus, chemins absolus/traversée/.claude/.env*/Unicode Cf, secrets littéraux, bornes.
     let invalid_cases = [
         (
             "champ inconnu (deny_unknown_fields)",
             GuidedTemplateId::ReconcileCsv,
             json!({
-                "left_source": "/exports/left.csv",
-                "right_source": "/exports/right.csv",
+                "left_source": "exports/left.csv",
+                "right_source": "exports/right.csv",
                 "join_key": "invoice_id",
                 "compare_columns": [],
                 "amount_columns": [],
@@ -311,11 +348,11 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
             }),
         ),
         (
-            "chemin relatif interdit",
+            "chemin absolu interdit (F019/interfaces.md:15)",
             GuidedTemplateId::ReconcileCsv,
             json!({
-                "left_source": "exports/left.csv",
-                "right_source": "/exports/right.csv",
+                "left_source": "/exports/left.csv",
+                "right_source": "exports/right.csv",
                 "join_key": "invoice_id",
                 "compare_columns": [],
                 "amount_columns": [],
@@ -329,8 +366,8 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
             "traversée .. vers .claude/ interdite",
             GuidedTemplateId::ReconcileCsv,
             json!({
-                "left_source": "/exports/../.claude/brief/invariants.md",
-                "right_source": "/exports/right.csv",
+                "left_source": "exports/../.claude/brief/invariants.md",
+                "right_source": "exports/right.csv",
                 "join_key": "invoice_id",
                 "compare_columns": [],
                 "amount_columns": [],
@@ -346,10 +383,40 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
             json!({
                 "procedure_id": "fixture.rows-replay",
                 "procedure_version": 1,
-                "data_source": "/repo/.claude/examples/automation-rows-workflow.json",
+                "data_source": ".claude/examples/automation-rows-workflow.json",
                 "target_scope": "fixture-records",
                 "max_items": 10,
                 "batch_size": 5
+            }),
+        ),
+        (
+            "fichier .envrc interdit (B3)",
+            GuidedTemplateId::ReconcileCsv,
+            json!({
+                "left_source": "config/.envrc",
+                "right_source": "exports/right.csv",
+                "join_key": "invoice_id",
+                "compare_columns": [],
+                "amount_columns": [],
+                "separator": "comma",
+                "duplicate_policy": "block",
+                "max_items": 10,
+                "max_bytes": 1024
+            }),
+        ),
+        (
+            "caractère de format Unicode Cf interdit (B3)",
+            GuidedTemplateId::ReconcileCsv,
+            json!({
+                "left_source": "exports/\u{202E}left.csv",
+                "right_source": "exports/right.csv",
+                "join_key": "invoice_id",
+                "compare_columns": [],
+                "amount_columns": [],
+                "separator": "comma",
+                "duplicate_policy": "block",
+                "max_items": 10,
+                "max_bytes": 1024
             }),
         ),
         (
@@ -373,12 +440,54 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
             }),
         ),
         (
+            "http://localhost.attacker.example rejeté (B3)",
+            GuidedTemplateId::LearnBrowser,
+            json!({
+                "target_origin": "http://localhost.attacker.example",
+                "objective": "Tester panier",
+                "sample_data_source": null,
+                "max_cost_microusd": 1_000_000
+            }),
+        ),
+        (
+            "http://127.0.0.1.nip.io rejeté (B3)",
+            GuidedTemplateId::LearnBrowser,
+            json!({
+                "target_origin": "http://127.0.0.1.nip.io:8080",
+                "objective": "Tester panier",
+                "sample_data_source": null,
+                "max_cost_microusd": 1_000_000
+            }),
+        ),
+        (
+            "max_llm_calls > 1 rejeté pour template.supervised-report (E6)",
+            GuidedTemplateId::SupervisedReport,
+            json!({
+                "data_source": "exports/ledger.csv",
+                "report_title": "Rapprochement",
+                "checkpoint_batch_size": 50,
+                "max_llm_calls": 2,
+                "max_cost_microusd": 1_000_000
+            }),
+        ),
+        (
+            "max_cost_microusd > 1 USD rejeté pour template.supervised-report (E6)",
+            GuidedTemplateId::SupervisedReport,
+            json!({
+                "data_source": "exports/ledger.csv",
+                "report_title": "Rapprochement",
+                "checkpoint_batch_size": 50,
+                "max_llm_calls": 1,
+                "max_cost_microusd": 1_000_001
+            }),
+        ),
+        (
             "max_items hors borne (> 10000)",
             GuidedTemplateId::ReplayRows,
             json!({
                 "procedure_id": "fixture.rows-replay",
                 "procedure_version": 1,
-                "data_source": "/exports/rows.csv",
+                "data_source": "exports/rows.csv",
                 "target_scope": "fixture-records",
                 "max_items": 10_001,
                 "batch_size": 100
@@ -388,8 +497,8 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
             "max_bytes hors borne (> 10 MiB)",
             GuidedTemplateId::ReconcileCsv,
             json!({
-                "left_source": "/exports/left.csv",
-                "right_source": "/exports/right.csv",
+                "left_source": "exports/left.csv",
+                "right_source": "exports/right.csv",
                 "join_key": "invoice_id",
                 "compare_columns": [],
                 "amount_columns": [],
@@ -408,6 +517,54 @@ fn t_f019_003_compiles_all_six_templates_deterministically_and_rejects_invalid_p
             "le cas invalide `{label}` devait être rejeté, reçu {validated:?}"
         );
     }
+
+    // B3 / E5 : contrôle direct ValidatedResourcePath, ValidatedOrigin, contains_literal_secret, S2, B2
+    assert!(ValidatedResourcePath::new("exports/left.csv").is_ok());
+    assert!(ValidatedResourcePath::new("exports/.env_local").is_err());
+    assert!(ValidatedResourcePath::new("exports/\u{200B}left.csv").is_err());
+    assert!(ValidatedResourcePath::new("exports/\u{FEFF}left.csv").is_err());
+    assert!(ValidatedOrigin::new("http://localhost:8080").is_ok());
+    assert!(ValidatedOrigin::new("http://127.0.0.1:8080").is_ok());
+    assert!(ValidatedOrigin::new("http://[::1]:8080").is_ok());
+    assert!(ValidatedOrigin::new("https://fixture.example.test:8443").is_ok());
+    assert!(ValidatedOrigin::new("https://fixture.example.test/path").is_err());
+    assert!(ValidatedOrigin::new("https://fixture.example.test?a=1").is_err());
+    assert!(ValidatedOrigin::new("http://example.com").is_err());
+    assert!(contains_literal_secret(
+        "prefix sk-ok https://ok.example puis sk-abcd1234efgh5678"
+    ));
+    assert!(contains_literal_secret(
+        "https://ok.example et https://user:secret@evil.test/cb"
+    ));
+    assert!(!contains_literal_secret("https://fixture.example.test sk-ok"));
+
+    // S2 : erreur serde sur variante inconnue ne recopie pas le secret brut dans le message
+    let canary = "sk-ant-canary-never-leak-in-serde-error-0123456789";
+    let leaked_err = validate_template_params(
+        GuidedTemplateId::ReconcileCsv,
+        &json!({
+            "left_source": "exports/left.csv",
+            "right_source": "exports/right.csv",
+            "join_key": "invoice_id",
+            "separator": canary
+        }),
+    )
+    .expect_err("variante inconnue rejetée");
+    assert!(
+        !leaked_err.to_string().contains(canary),
+        "le message d'erreur serde ne doit jamais recopier de valeur secrète : {leaked_err}"
+    );
+
+    // B2 : deny_unknown_fields sur IsolationGuarantee et TypedCellValue
+    assert!(
+        serde_json::from_str::<IsolationGuarantee>(
+            r#"{"confined":{"backend_available":true,"extra":1}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<TypedCellValue>(r#"{"kind":"text","value":"ok","extra":1}"#).is_err()
+    );
 }
 
 struct SpyModelPort {
@@ -493,7 +650,7 @@ fn compile_replay_rows(max_items: u32, batch_size: u32) -> unleash_harness::ast:
         &json!({
             "procedure_id": "fixture.observe-row",
             "procedure_version": 1,
-            "data_source": "/exports/rows.csv",
+            "data_source": "exports/rows.csv",
             "target_scope": "fixture-records",
             "max_items": max_items,
             "batch_size": batch_size
@@ -560,6 +717,74 @@ fn t_f019_005_csv_reconcile_nominal_discrepancies_duplicates_malformed_and_bound
         neutralize_spreadsheet_cell("=CMD|'/C calc'!A0"),
         "'=CMD|'/C calc'!A0"
     );
+    // E4 : neutralisation complète (+, -, @, \t, \r et espaces/retours à la ligne en tête)
+    for dangerous in [
+        "+1+1",
+        "-1+1",
+        "@SUM(A1)",
+        "\tCMD",
+        "\rCMD",
+        " =CMD|'/C calc'!A0",
+        "  +1+1",
+        "\n=1+1",
+    ] {
+        assert_eq!(
+            neutralize_spreadsheet_cell(dangerous),
+            format!("'{dangerous}"),
+            "cellule dangereuse `{dangerous}` devait être neutralisée"
+        );
+    }
+    assert_eq!(neutralize_spreadsheet_cell("Facture 2026"), "Facture 2026");
+
+    // B1 : précision > 2^53 - 1 en JCS / JSON sans perte float64 et support i128 sur amount_columns
+    let big_schema = CsvSchema {
+        row_id_column: Some("invoice_id".to_owned()),
+        columns: vec![
+            CsvColumnSchema {
+                name: "invoice_id".to_owned(),
+                column_type: ColumnType::IdentifierString,
+                required: true,
+                unique: true,
+            },
+            CsvColumnSchema {
+                name: "amount_minor".to_owned(),
+                column_type: ColumnType::IntegerMinorUnits,
+                required: true,
+                unique: false,
+            },
+        ],
+    };
+    let big_a = b"invoice_id,amount_minor\n0001,9007199254740992\n";
+    let big_b = b"invoice_id,amount_minor\n0001,9007199254740993\n";
+    let rev_big_a = import_csv_revision(big_a, &CsvParseProfile::default(), Some(&big_schema), 1, None)
+        .expect("import 2^53");
+    let rev_big_b = import_csv_revision(big_b, &CsvParseProfile::default(), Some(&big_schema), 1, None)
+        .expect("import 2^53 + 1");
+    assert_ne!(rev_big_a.rows[0].row_digest, rev_big_b.rows[0].row_digest);
+    assert_ne!(rev_big_a.normalized_digest, rev_big_b.normalized_digest);
+
+    let cfg_amt_only = ReconcileCsvConfig {
+        left_profile: CsvParseProfile::default(),
+        right_profile: CsvParseProfile::default(),
+        join_key: "invoice_id".to_owned(),
+        compare_columns: Vec::new(),
+        amount_columns: vec!["amount_minor".to_owned()],
+        duplicate_policy: DuplicateKeyPolicy::Block,
+        max_items: 100,
+        max_bytes: 64 * 1024,
+        max_steps: 1_000,
+    };
+    let big_diff_report = execute_reconcile_csv(big_a, big_b, &cfg_amt_only, &mut gate)
+        .expect("reconcile > MAX_SAFE_INTEGER réussit avec serde_jcs");
+    assert!(!big_diff_report.all_matched);
+    assert_eq!(big_diff_report.summary.amount_totals[0].delta_minor, -1);
+    assert!(big_diff_report.verify_digest());
+    let roundtrip_report: ReconciliationReport = serde_json::from_slice(
+        &serde_json::to_vec(&big_diff_report).expect("sérialisation rapport"),
+    )
+    .expect("désérialisation rapport");
+    assert_eq!(roundtrip_report, big_diff_report);
+    assert!(roundtrip_report.verify_digest());
 
     // 2. Zéros initiaux distincts (`0012` != `12`) et écarts (manquant gauche/droite, montant)
     let left_diff =
@@ -821,8 +1046,60 @@ fn t_f019_007_replay_worker_admission_pool_and_distinct_counters() {
         Err(AutomationError::PoolExhausted { .. })
     ));
 
-    // Saturation indépendante des 2 contextes navigateur
+    // Saturation indépendante des 2 contextes navigateur ET saturation réelle C=50 -> 51e refusée (E9)
     let mut big_pool = AdmissionPool::new(50, 2).expect("pool max 50");
+    for i in 0..20 {
+        big_pool
+            .acquire(AdmissionUnitKind::AgentInvocation, &format!("a-{i}"))
+            .expect("20 agents");
+    }
+    for i in 0..25 {
+        big_pool
+            .acquire(AdmissionUnitKind::ReplayWorker, &format!("w-{i}"))
+            .expect("25 replay workers");
+    }
+    for i in 0..5 {
+        big_pool
+            .acquire(AdmissionUnitKind::ProviderProbe, &format!("p-{i}"))
+            .expect("5 probes");
+    }
+    assert_eq!(big_pool.active_units(), 50);
+    let pool_err = big_pool
+        .acquire(AdmissionUnitKind::ReplayWorker, "w-51")
+        .expect_err("51e unité refusée");
+    assert!(matches!(pool_err, AutomationError::PoolExhausted { .. }));
+    assert_eq!(pool_err.error_class(), ErrorClass::ResourceBusy);
+    assert_eq!(pool_err.reason_code(), "BACKPRESSURE");
+    assert_eq!(pool_err.retry_class(), RetryClass::AfterBackoff);
+
+    // S6 : bornes validées à la désérialisation AdmissionPool et sur ReplayExecutionBudget
+    assert!(
+        serde_json::from_str::<AdmissionPool>(
+            r#"{"global_limit":51,"browser_context_limit":2,"active_agents":[],"active_replay_workers":[],"active_probes":[],"active_browser_contexts":[]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<AdmissionPool>(
+            r#"{"global_limit":0,"browser_context_limit":2,"active_agents":[],"active_replay_workers":[],"active_probes":[],"active_browser_contexts":[]}"#
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        execute_for_each_replay(
+            &compile_replay_rows(10, 5),
+            &[],
+            &ReplayExecutionBudget {
+                max_concurrent_workers: 51,
+                ..ReplayExecutionBudget::default()
+            },
+            &mut ScriptedReplayPort::uniform_success(0),
+            &mut ModelDispatchGate::forbidden(&mut SpyModelPort::new()),
+            &mut EffectBarrierRegistry::default(),
+        ),
+        Err(AutomationError::BoundExceeded { .. })
+    ));
+
     big_pool.acquire_browser_context("ctx-1").expect("ctx 1");
     big_pool.acquire_browser_context("ctx-2").expect("ctx 2");
     assert!(matches!(
@@ -920,6 +1197,34 @@ fn t_f019_008_mandate_intersection_blocks_scope_expansion_and_secret_leak() {
         expanded,
         Err(AutomationError::PermissionDenied { .. })
     ));
+
+    // E7 : table canonique ErrorClass / reason_code / RetryClass + canari secret non divulgué (REQ-AUTO-008)
+    let human_err = AutomationError::HumanStepRequired {
+        reason: "MFA requise".to_owned(),
+    };
+    assert_eq!(human_err.error_class(), ErrorClass::ResourceBusy);
+    assert_eq!(human_err.reason_code(), "AUTOMATION_HUMAN_STEP_REQUIRED");
+    assert_eq!(human_err.retry_class(), RetryClass::AfterHumanDecision);
+
+    let contract_err = AutomationError::ContractViolation {
+        reason: "décision hors contrat".to_owned(),
+    };
+    assert_eq!(contract_err.error_class(), ErrorClass::ContractViolation);
+    assert_eq!(contract_err.reason_code(), "CONTRACT_REJECTED");
+    assert_eq!(contract_err.retry_class(), RetryClass::AfterHumanDecision);
+
+    let canary_secret = "sk-ant-canary-00112233445566778899";
+    let rejected = validate_template_params(
+        GuidedTemplateId::DevMergeOnly,
+        &json!({
+            "repository_id": "repo.demo",
+            "change_request": format!("Injecter {canary_secret}"),
+            "base_snapshot": "fixture-snapshot-base",
+            "target_ref": "refs/heads/dev"
+        }),
+    )
+    .expect_err("secret canari rejeté");
+    assert!(!rejected.to_string().contains(canary_secret));
 }
 
 // T-F019-009 / AC-F019-009 / REQ-AUTO-009 — Résolution cible : manquant, ambigu, dérive d'identité
@@ -992,6 +1297,14 @@ fn t_f019_010_valid_click_wrong_business_outcome_rejected() {
     assert_eq!(err.reason_code(), "BUSINESS_POSTCONDITION_FAILED");
     assert_eq!(port.mutations_executed, 1);
     assert!(port.batches_recorded.is_empty());
+
+    // E1 : après mutation sur BusinessMismatch, un retry aveugle sur le même barrier est bloqué.
+    let mut spy_port = ScriptedReplayPort::uniform_success(1);
+    let retry_after_mutation =
+        execute_for_each_replay(&def, &items, &budget, &mut spy_port, &mut gate, &mut barrier)
+            .expect_err("retry aveugle après mutation rejeté");
+    assert_eq!(retry_after_mutation.reason_code(), "UNRESOLVED_EFFECT");
+    assert_eq!(spy_port.mutations_executed, 0);
 }
 
 // T-F019-011 / AC-F019-011 / REQ-AUTO-011 — Effet inconnu bloque curseur et interdit auto-retry
@@ -1048,6 +1361,22 @@ fn t_f019_011_unknown_effect_blocks_cursor_and_forbids_auto_retry() {
         .expect_err("retry aveugle interdit sur outcome_unknown");
     assert_eq!(retry_err.reason_code(), "UNRESOLVED_EFFECT");
 
+    // E1 : un appel RÉEL à execute_for_each_replay avec les mêmes données (même réordonnées !)
+    // bloque l'élément OutcomeUnknown AVANT tout appel au ReplayActionPort (0 dispatch).
+    let reordered = vec![json!({"id": 1}), json!({"id": 0})];
+    let mut retry_port = ScriptedReplayPort::uniform_success(2);
+    let real_retry_err = execute_for_each_replay(
+        &def,
+        &reordered,
+        &budget,
+        &mut retry_port,
+        &mut gate,
+        &mut barrier,
+    )
+    .expect_err("rappel réel execute_for_each_replay doit bloquer l'item OutcomeUnknown");
+    assert_eq!(real_retry_err.reason_code(), "UNRESOLVED_EFFECT");
+    assert_eq!(retry_port.mutations_executed, 0);
+
     // Seule une réconciliation explicite lève la barrière (ou marque le succès déjà acquis).
     barrier
         .reconcile(
@@ -1090,6 +1419,84 @@ fn t_f019_014_isolation_unavailable_refuses_unqualified_zero_model_attestation()
         validate_workflow_for_mode(&def, ExecutionMode::DeterministicReplay, &opaque_unbounded)
             .expect_err("script non confiné ne peut être attesté zéro modèle");
     assert_eq!(err2.reason_code(), "AUTOMATION_PROFILE_UNAVAILABLE");
+
+    // E2 : fail-closed sur opération inconnue/absente du registre ET opération RequiresModel.
+    let unknown_op_bytes = serde_json::to_vec(&json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "fixture.opaque-replay",
+        "version": 1,
+        "name": "Opération inconnue",
+        "description": "Contre-exemple fail-closed",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 60,
+            "max_step_activations": 20,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": {
+            "id": "rows",
+            "kind": "for_each",
+            "items": { "source": "path", "path": "/input/rows" },
+            "max_items": 2,
+            "batch_size": 1,
+            "body": {
+                "id": "opaque-op",
+                "kind": "action",
+                "operation": { "id": "unregistered.opaque.script", "version": 1 },
+                "contract_profile": { "id": "fixture.observation", "version": 1 },
+                "scope_key": "fixture",
+                "inputs": {},
+                "timeout_seconds": 10,
+                "max_attempts": 1,
+                "retry_policy": "never"
+            }
+        },
+        "completion": { "success_when": { "op": "exists", "path": "/results/rows/outputs" } }
+    }))
+    .expect("json");
+    let unknown_op_def = decode(&unknown_op_bytes).expect("AST valide");
+    let fail_closed_err =
+        validate_workflow_mode(&unknown_op_def, ExecutionMode::DeterministicReplay)
+            .expect_err("opération absente du catalogue refusée fail-closed");
+    assert_eq!(fail_closed_err.reason_code(), "AUTOMATION_PROFILE_UNAVAILABLE");
+
+    let mut spy_port = ScriptedReplayPort::uniform_success(1);
+    let mut null_model = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_model);
+    let mut barrier = EffectBarrierRegistry::default();
+    let replay_fail_closed = execute_for_each_replay(
+        &unknown_op_def,
+        &[json!({"row": 1})],
+        &ReplayExecutionBudget::default(),
+        &mut spy_port,
+        &mut gate,
+        &mut barrier,
+    )
+    .expect_err("execute_for_each_replay doit refuser fail-closed avant exécution");
+    assert_eq!(
+        replay_fail_closed.reason_code(),
+        "AUTOMATION_PROFILE_UNAVAILABLE"
+    );
+    assert_eq!(spy_port.mutations_executed, 0);
+
+    let requires_model_cap = [OperationCapability {
+        operation_id: "unregistered.opaque.script".to_owned(),
+        version: 1,
+        model_requirement: OperationModelRequirement::RequiresModel,
+        isolation: IsolationGuarantee::MediatedPure,
+    }];
+    let model_err = validate_workflow_for_mode(
+        &unknown_op_def,
+        ExecutionMode::DeterministicReplay,
+        &requires_model_cap,
+    )
+    .expect_err("opération nécessitant un modèle refusée sous forbidden");
+    assert_eq!(model_err.reason_code(), "MODEL_CALLS_FORBIDDEN");
 }
 
 struct DecisionReplayPort {
@@ -1409,8 +1816,74 @@ fn t_f019_001_replay_vs_supervised_block_frequency_and_decisions() {
         ses_unhandled.state(),
         SupervisionState::SuspendedFailure { block_index: 0, .. }
     ));
+    // E3 : impossible d'ouvrir un challenge humain depuis SuspendedFailure
+    assert!(matches!(
+        ses_unhandled.raise_human_challenge(HumanChallenge {
+            reason: "MFA tardive".to_owned(),
+            expected_account: "acct@fixture.test".to_owned(),
+        }),
+        Err(AutomationError::ContractViolation { .. })
+    ));
 
-    // 6. Exception avec route déclarée => AwaitingSupervisorDecision, puis Reconcile et Escalate
+    // E3 : JSON superviseur malformé débite quand même l'appel et le coût avant parse
+    let mut malformed_port = DecisionReplayPort::new(vec![json!({"unexpected": "invalid"})]);
+    let mut gate_malformed = ModelDispatchGate::bounded(
+        ExecutionMode::SupervisedBlocks,
+        2,
+        1_000_000,
+        &mut malformed_port,
+    )
+    .expect("gate");
+    let mut ses_malformed = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_digest,
+        data_digest,
+        three_blocks_of_four(),
+        SupervisionBudget {
+            max_iterations: 6,
+            max_supervisor_calls: 1,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session");
+    let fm = ses_malformed.fence();
+    ses_malformed
+        .step_block(fm, observed_ok("b0", 1, vec![]))
+        .expect("b0");
+    assert!(matches!(
+        ses_malformed.invoke_supervisor(
+            fm,
+            &mut gate_malformed,
+            &ModelCallRequest {
+                kind: ModelRequestKind::TextGeneration,
+                caller_step: "block-0".to_owned(),
+                request_ref: "rev-1".to_owned(),
+                estimated_cost_microusd: 250_000,
+            },
+        ),
+        Err(AutomationError::ContractViolation { .. })
+    ));
+    assert_eq!(ses_malformed.supervisor_calls_used(), 1);
+    assert!(matches!(
+        ses_malformed.invoke_supervisor(
+            fm,
+            &mut gate_malformed,
+            &ModelCallRequest {
+                kind: ModelRequestKind::TextGeneration,
+                caller_step: "block-0".to_owned(),
+                request_ref: "rev-1-retry".to_owned(),
+                estimated_cost_microusd: 250_000,
+            },
+        ),
+        Err(AutomationError::SupervisionBudgetExhausted { .. })
+    ));
+
+    // 6. Exception avec route déclarée => AwaitingSupervisorDecision, Reconcile vide refusé,
+    // puis Reconcile valide et Escalate sans ré-exécuter l'effet confirmé
     let mut routed_blocks = three_blocks_of_four();
     routed_blocks[1].checkpoint_policy = CheckpointPolicy::MechanicalOnly;
     let mut ses_routed = SupervisionSession::new(
@@ -1437,6 +1910,19 @@ fn t_f019_001_replay_vs_supervised_block_frequency_and_decisions() {
         ses_routed.state(),
         SupervisionState::AwaitingSupervisorDecision { .. }
     ));
+    // E3 : Reconcile sans target_action_refs refusé
+    assert!(matches!(
+        ses_routed.apply_supervisor_decision(
+            f4,
+            SupervisorDecision::Reconcile {
+                reason: "cibles vides".to_owned(),
+                evidence_bundle_id: "block-0:1".to_owned(),
+                observed_revision: 1,
+                target_action_refs: Vec::new(),
+            },
+        ),
+        Err(AutomationError::ContractViolation { .. })
+    ));
     ses_routed
         .apply_supervisor_decision(
             f4,
@@ -1455,17 +1941,18 @@ fn t_f019_001_replay_vs_supervised_block_frequency_and_decisions() {
     ses_routed
         .reconcile_unknown_effect("act-fail", ReconcileOutcome::ConfirmedSuccess)
         .expect("effet réconcilié");
-    // Bloc 0 (MechanicalOnly après réconciliation? Non, bloc 0 était LeaderReview donc on reprend sur bloc 0)
-    ses_routed
-        .step_block(f4, observed_ok("b0-ok", 2, vec![]))
-        .expect("bloc 0 rejoué après réconciliation");
+    // E3 : ConfirmedSuccess ne renvoie pas Ready pour ré-exécuter l'effet déjà confirmé !
+    assert!(matches!(
+        ses_routed.step_block(f4, observed_ok("b0-dup", 2, vec![])),
+        Err(AutomationError::ContractViolation { .. })
+    ));
     ses_routed
         .apply_supervisor_decision(
             f4,
             SupervisorDecision::Escalate {
                 reason: "validation N+2 requise".to_owned(),
-                evidence_bundle_id: "block-0:2".to_owned(),
-                observed_revision: 2,
+                evidence_bundle_id: "block-0:1".to_owned(),
+                observed_revision: 1,
             },
         )
         .expect("escalade appliquée");
@@ -1473,14 +1960,93 @@ fn t_f019_001_replay_vs_supervised_block_frequency_and_decisions() {
         ses_routed.state(),
         SupervisionState::Escalated { block_index: 0, .. }
     ));
+    assert!(matches!(
+        ses_routed.raise_human_challenge(HumanChallenge {
+            reason: "interdit depuis Escalated".to_owned(),
+            expected_account: "acct@fixture.test".to_owned(),
+        }),
+        Err(AutomationError::ContractViolation { .. })
+    ));
+
+    // E3 : Bloc mécanique avec Unknown réconcilié ConfirmedSuccess scelle et avance au bloc suivant
+    let mech_blocks = vec![
+        BlockSpec {
+            block_id: "mech-0".to_owned(),
+            action_count: 2,
+            checkpoint_policy: CheckpointPolicy::MechanicalOnly,
+            approval_gate: ApprovalGatePolicy::None,
+            declared_corrective_branches: Vec::new(),
+            declared_exception_routes: Vec::new(),
+        },
+        BlockSpec {
+            block_id: "mech-1".to_owned(),
+            action_count: 1,
+            checkpoint_policy: CheckpointPolicy::MechanicalOnly,
+            approval_gate: ApprovalGatePolicy::None,
+            declared_corrective_branches: Vec::new(),
+            declared_exception_routes: Vec::new(),
+        },
+    ];
+    let mut ses_mech = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_digest,
+        data_digest,
+        mech_blocks,
+        SupervisionBudget {
+            max_iterations: 4,
+            max_supervisor_calls: 1,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session mécanique");
+    let fm2 = ses_mech.fence();
+    let unknown_obs = ObservationReport {
+        schema_version: "unleash.automation-observation.v1".to_owned(),
+        run_id: "run-mech-1".to_owned(),
+        step_activation_id: "mech-act-0".to_owned(),
+        observed_revision: 1,
+        outcome: ObservationOutcome::Unknown,
+        safe_to_continue: false,
+        effect_state: EffectState::Unknown,
+        reason: "coupure réseau après envoi".to_owned(),
+        action_refs: vec!["pay-ref-0".to_owned()],
+        assertion_refs: vec!["pre-check".to_owned()],
+        log_refs: Vec::new(),
+        capture_limits: Vec::new(),
+        mandatory_assertions_passed: true,
+    };
+    assert!(matches!(
+        ses_mech.step_block(fm2, unknown_obs),
+        Err(AutomationError::UnresolvedEffect { .. })
+    ));
+    ses_mech
+        .reconcile_unknown_effect("pay-ref-0", ReconcileOutcome::ConfirmedSuccess)
+        .expect("ConfirmedSuccess scelle mech-0 sans rejeu");
+    assert_eq!(ses_mech.next_block_index(), 1);
+    assert_eq!(ses_mech.completed_blocks().len(), 1);
+    ses_mech
+        .step_block(fm2, observed_ok("mech-act-1", 2, vec![]))
+        .expect("seul mech-1 reste à exécuter");
+    assert!(matches!(
+        ses_mech.state(),
+        SupervisionState::Completed {
+            blocks_executed: 2,
+            total_actions_executed: 3
+        }
+    ));
 }
 
-// T-F019-002 (suite) & T-F019-016 / T-F019-015 — evaluate_automation_draft dry-run sans effet externe
+// T-F019-002 (suite) & T-F019-015 — Évaluation dry-run pure dans unleash-harness (sans effet externe ;
+// la parité client GUI/TUI/CLI relève des crates clientes dédiées).
 #[test]
-fn t_f019_016_dry_run_evaluation_report_digest_and_contradiction_gate() {
+fn t_f019_016_harness_dry_run_evaluation_report_digest_and_contradiction_gate() {
     let valid_params = json!({
-        "left_source": "/exports/left.csv",
-        "right_source": "/exports/right.csv",
+        "left_source": "exports/left.csv",
+        "right_source": "exports/right.csv",
         "join_key": "invoice_id",
         "compare_columns": ["account"],
         "amount_columns": ["amount_minor"],
@@ -1566,7 +2132,7 @@ fn t_f019_016_dry_run_evaluation_report_digest_and_contradiction_gate() {
         parameters: json!({
             "procedure_id": "fixture.observe-row",
             "procedure_version": 1,
-            "data_source": "/exports/rows.csv",
+            "data_source": "exports/rows.csv",
             "target_scope": "fixture-records",
             "max_items": 100,
             "batch_size": 2
@@ -1592,8 +2158,8 @@ fn t_f019_016_dry_run_evaluation_report_digest_and_contradiction_gate() {
         draft_revision: 1,
         template_id: GuidedTemplateId::ReconcileCsv,
         parameters: json!({
-            "left_source": "/repo/.claude/brief/invariants.md",
-            "right_source": "/exports/right.csv",
+            "left_source": ".claude/brief/invariants.md",
+            "right_source": "exports/right.csv",
             "join_key": "invoice_id"
         }),
         requested_mode: ExecutionMode::DeterministicReplay,
@@ -1631,7 +2197,7 @@ fn t_f019_016_dry_run_evaluation_report_digest_and_contradiction_gate() {
         draft_revision: 1,
         template_id: GuidedTemplateId::SupervisedReport,
         parameters: json!({
-            "data_source": "/exports/ledger.csv",
+            "data_source": "exports/ledger.csv",
             "report_title": "Rapport trimestriel dry-run",
             "checkpoint_batch_size": 50,
             "max_llm_calls": 1,
@@ -1666,6 +2232,50 @@ fn t_f019_016_dry_run_evaluation_report_digest_and_contradiction_gate() {
     assert_eq!(sup_eval.external_effects_count, 0);
     assert_eq!(sup_eval.model_dispatch_count, 0);
     assert!(sup_eval.verify_digest());
+
+    // E8 : SupervisedSample vide ou incomplet ou hors budget -> rejeté ; claimed_success:true sur échec -> contradiction
+    let bad_sup_eval = evaluate_automation_draft(&AutomationEvaluationRequest {
+        draft_id: "draft-sup-empty".to_owned(),
+        draft_revision: 1,
+        template_id: GuidedTemplateId::SupervisedReport,
+        parameters: json!({
+            "data_source": "exports/ledger.csv",
+            "report_title": "Rapport incomplet",
+            "checkpoint_batch_size": 50,
+            "max_llm_calls": 1,
+            "max_cost_microusd": 1_000_000
+        }),
+        requested_mode: ExecutionMode::SupervisedBlocks,
+        requested_model_policy: ModelPolicy::AllowedBounded,
+        expected_compiled_digest: None,
+        sample_data: EvaluationSampleData::SupervisedSample {
+            blocks: vec![BlockSpec {
+                block_id: "sup-block-0".to_owned(),
+                action_count: 2,
+                checkpoint_policy: CheckpointPolicy::MechanicalOnly,
+                approval_gate: ApprovalGatePolicy::None,
+                declared_corrective_branches: Vec::new(),
+                declared_exception_routes: Vec::new(),
+            }],
+            observations: Vec::new(),
+            decisions: Vec::new(),
+            budget: SupervisionBudget {
+                max_iterations: 2,
+                max_supervisor_calls: 2, // dépasse max_llm_calls=1 du template
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+        },
+        claim_check: Some(EvaluationClaimCheck {
+            claimed_success: true,
+            expected_all_matched: None,
+            evaluated_candidate_digest: None,
+        }),
+    })
+    .expect("rapport dry-run échoué");
+    assert_eq!(bad_sup_eval.overall_verdict, VerdictStatus::Fail);
+    assert!(!bad_sup_eval.publish_eligible);
+    assert!(!bad_sup_eval.contradictions.is_empty());
 }
 
 // T-F019-004 & T-F019-012 / REQ-AUTO-004, REQ-AUTO-012 — Reprise sur checkpoint sérialisable,
@@ -1751,6 +2361,42 @@ fn t_f019_012_checkpoint_resume_without_reexecuting_blocks_and_new_fence() {
         Err(AutomationError::StaleEvidence { .. })
     ));
 
+    // E3 : mutation des blocs ou hausse de budget à la reprise strictement refusées
+    let mut mutated_blocks = three_blocks_of_four();
+    mutated_blocks[2].action_count = 99;
+    assert!(matches!(
+        SupervisionSession::resume_from_checkpoint(
+            restored_cp.clone(),
+            mutated_blocks,
+            SupervisionBudget {
+                max_iterations: 6,
+                max_supervisor_calls: 3,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+            wf_v1,
+            csv_v1,
+        ),
+        Err(AutomationError::StaleEvidence { .. })
+    ));
+    assert!(matches!(
+        SupervisionSession::resume_from_checkpoint(
+            restored_cp.clone(),
+            three_blocks_of_four(),
+            SupervisionBudget {
+                max_iterations: 6,
+                max_supervisor_calls: 99,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+            wf_v1,
+            csv_v1,
+        ),
+        Err(AutomationError::StaleEvidence { .. })
+    ));
+    assert_eq!(restored_cp.budget.max_supervisor_calls, 3);
+    assert_ne!(restored_cp.blocks_digest, Sha256Digest::from_bytes(b""));
+
     // Reprise conforme sur v1/csv_v1 : nouveau fence, bloc 2 exécuté sans rejouer 0 ni 1.
     let mut resumed = SupervisionSession::resume_from_checkpoint(
         restored_cp,
@@ -1835,6 +2481,56 @@ fn t_f019_004_pinned_versions_digests_and_non_drift_on_resume() {
             data_v1,
         ),
         Err(AutomationError::StaleEvidence { .. })
+    ));
+
+    // E3 : fence == u64::MAX et next_block_index != completed_blocks.len() refusés à la reprise
+    let sign_cp = |cp: &mut SupervisionCheckpoint| {
+        let mut obj = serde_json::to_value(&*cp)
+            .expect("json")
+            .as_object()
+            .cloned()
+            .expect("object");
+        let _ = obj.remove("checkpoint_digest");
+        let digest = Sha256Digest::from_bytes(&serde_jcs::to_vec(&obj).expect("jcs"));
+        cp.checkpoint_digest = digest;
+    };
+
+    let mut max_fence_cp = session.to_checkpoint().expect("cp max fence");
+    max_fence_cp.fence = u64::MAX;
+    sign_cp(&mut max_fence_cp);
+    assert!(matches!(
+        SupervisionSession::resume_from_checkpoint(
+            max_fence_cp,
+            three_blocks_of_four(),
+            SupervisionBudget {
+                max_iterations: 6,
+                max_supervisor_calls: 3,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+            wf_v1,
+            data_v1,
+        ),
+        Err(AutomationError::StaleEvidence { .. })
+    ));
+
+    let mut bad_idx_cp = session.to_checkpoint().expect("cp bad idx");
+    bad_idx_cp.next_block_index = 2;
+    sign_cp(&mut bad_idx_cp);
+    assert!(matches!(
+        SupervisionSession::resume_from_checkpoint(
+            bad_idx_cp,
+            three_blocks_of_four(),
+            SupervisionBudget {
+                max_iterations: 6,
+                max_supervisor_calls: 3,
+                max_escalations: 1,
+                max_cost_microusd: 1_000_000,
+            },
+            wf_v1,
+            data_v1,
+        ),
+        Err(AutomationError::ContractViolation { .. })
     ));
 }
 
