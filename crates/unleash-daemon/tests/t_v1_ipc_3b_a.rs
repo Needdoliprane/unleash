@@ -408,7 +408,7 @@ fn create_projects_in_store(store: &UnleashStore) {
                     aggregate_id: pid.as_uuid(),
                     aggregate_revision: Revision::new(1),
                     project_id: Some(pid),
-                    correlation_id: Some(pid.to_string()),
+                    correlation_id: pid.as_uuid(),
                     causation_kind: EventCausationKind::Command,
                     causation_id: None,
                     payload: ev_payload,
