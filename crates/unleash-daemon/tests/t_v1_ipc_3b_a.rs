@@ -1,32 +1,39 @@
 //! Wave 3B-A : couverture d'intégration IPC complète sur UDS réel des 33 opérations
-//! (`core_admin` 19 ops + `security_recovery` 14 ops), avec contrôles de périmètre,
-//! rejeu idempotent, champs inconnus refusés sans écho, hygiène secrets (`INV-048`) et `INV-035`.
-#![allow(
+//! (`core_admin` 19 ops + `security_recovery` 14 ops), avec contrôles de périmètre non-oracle,
+//! lignée en premier (`E1`), rejeu idempotent filaire complet (`E2`), champs inconnus refusés
+//! sans écho, hygiène secrets (`INV-048`), `INV-035`, CAS & intégrité restauration.
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
     clippy::too_many_lines,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "Setup et assertions dans un harnais d'intégration IPC réel sans code produit"
 )]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_daemon::terminal_host_launcher::TerminalHostLauncher;
 use unleash_daemon::{
     AuthVerifierPort, AuthenticatedSession, DaemonConfig, DaemonHandle, DaemonStartOutcome,
     PeerUidAuthVerifier, UnleashDaemon,
 };
 use unleash_domain::{
-    ActionId, AgentId, AuthorityGeneration, BackupId, CommandId, DaemonMode, EvidenceId, GoalId,
-    InvocationId, LeaseId, ManifestId, MissionId, OperationId, ProcessId, ProjectId, RequestId,
-    Revision, RunId, SessionId, Sha256Digest, TerminalId, WorktreeId,
+    ActionId, ActorId, AgentId, AuthorityGeneration, BackupId, CommandId, DaemonMode, EvidenceId,
+    GoalId, InvocationId, ManifestId, MissionId, OperationId, ProcessId, ProcessRunUuid, ProjectId,
+    RequestId, Revision, RunId, SessionId, Sha256Digest, TerminalId, WorktreeId,
+};
+use unleash_platform::read_private_file_to_string;
+use unleash_process_host::{
+    HostBootstrapSpec, OsIsolationBackendProbe, OsProcessInspector, ProcessHostServer,
 };
 use unleash_protocol::dto::{
     CompareContextsResponse, ContextManifestProjection, DiscoverTerminalsResponse,
@@ -40,12 +47,16 @@ use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, QueryEnvelope,
     QueryResponse, ReasonCode, ReceiptState,
 };
-use unleash_store::{StoreConfig, UnleashStore};
+use unleash_store::{
+    AggregateKind, CommandMutation, CommitCommandRequest, StoreConfig, UnleashStore,
+    WriteCriticality,
+};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 
 const PROJECT_A: ProjectId = ProjectId::from_u128(0x3ba0_0001);
 const PROJECT_B: ProjectId = ProjectId::from_u128(0x3ba0_0002);
+const ENV_BOOTSTRAP: &str = "UNLEASH_WAVE3BA_BOOTSTRAP";
 
 struct ScopedProjectAVerifier;
 
@@ -63,6 +74,50 @@ impl AuthVerifierPort for ScopedProjectAVerifier {
     }
 }
 
+/// Lanceur d'hôte terminal autonome s'appuyant sur le binaire sibling `unleash-process-host`
+/// s'il est déjà construit, ou sinon sur le driver de test `wave3ba_process_host_driver`.
+#[derive(Debug, Default)]
+struct Wave3baHostLauncher;
+
+impl TerminalHostLauncher for Wave3baHostLauncher {
+    fn spawn(&self, executable: &Path, bootstrap: &Path) -> std::io::Result<Child> {
+        if executable.is_file() {
+            return unleash_daemon::terminal_host_launcher::PackagedTerminalHostLauncher
+                .spawn(executable, bootstrap);
+        }
+        let self_exe = std::env::current_exe()?;
+        let mut command = Command::new(self_exe);
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "wave3ba_process_host_driver",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(ENV_BOOTSTRAP, bootstrap.as_os_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unleash_process_host::configure_setsid_pre_exec(&mut command);
+        command.spawn()
+    }
+}
+
+#[test]
+#[ignore = "driver hôte terminal interne exécuté exclusivement par Wave3baHostLauncher"]
+fn wave3ba_process_host_driver() {
+    let bootstrap_path = PathBuf::from(std::env::var_os(ENV_BOOTSTRAP).unwrap());
+    let raw = read_private_file_to_string(&bootstrap_path)
+        .unwrap()
+        .expect("fichier bootstrap hôte présent");
+    let spec = HostBootstrapSpec::decode(raw.as_bytes()).unwrap();
+    let probe = OsIsolationBackendProbe::new();
+    let server =
+        ProcessHostServer::start(&spec, &probe, Box::new(OsProcessInspector), None).unwrap();
+    server.serve_until_shutdown().unwrap();
+}
+
 struct DaemonHarness {
     _rdv: TempDir,
     data: TempDir,
@@ -73,14 +128,51 @@ struct DaemonHarness {
 }
 
 impl DaemonHarness {
+    async fn start_with_seed<F>(prefix: &str, seed_fn: F) -> (Self, F::Output)
+    where
+        F: FnOnce(&Path) + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let rdv = local_test_dir(&format!("{prefix}-rdv")).unwrap();
+        std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data = local_test_dir(&format!("{prefix}-data")).unwrap();
+        let data_path = data.path().to_path_buf();
+        tokio::task::spawn_blocking(move || seed_fn(&data_path))
+            .await
+            .unwrap();
+        let h = Self::boot_daemon(rdv, data).await;
+        (h, ())
+    }
+
+    async fn start_with_seed_res<R, F>(prefix: &str, seed_fn: F) -> (Self, R)
+    where
+        R: Send + 'static,
+        F: FnOnce(&Path) -> R + Send + 'static,
+    {
+        let rdv = local_test_dir(&format!("{prefix}-rdv")).unwrap();
+        std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data = local_test_dir(&format!("{prefix}-data")).unwrap();
+        let data_path = data.path().to_path_buf();
+        let seeded = tokio::task::spawn_blocking(move || seed_fn(&data_path))
+            .await
+            .unwrap();
+        let h = Self::boot_daemon(rdv, data).await;
+        (h, seeded)
+    }
+
     async fn start(prefix: &str) -> Self {
         let rdv = local_test_dir(&format!("{prefix}-rdv")).unwrap();
         std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = local_test_dir(&format!("{prefix}-data")).unwrap();
+        Self::boot_daemon(rdv, data).await
+    }
+
+    async fn boot_daemon(rdv: TempDir, data: TempDir) -> Self {
         let cfg = DaemonConfig {
             data_root: Some(data.path().to_path_buf()),
             rendezvous_dir: Some(rdv.path().to_path_buf()),
             auth_verifier: Arc::new(ScopedProjectAVerifier),
+            terminal_host_launcher: Arc::new(Wave3baHostLauncher),
             ..DaemonConfig::default()
         };
         let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
@@ -199,6 +291,137 @@ impl DaemonHarness {
             self.admin.send_command(&cmd).await.unwrap();
         }
     }
+
+    async fn configure_terminal_runtime(&mut self) {
+        let cfg_cmd = self.build_cmd(
+            "SetSettings",
+            None,
+            self.auth_gen().as_uuid(),
+            Revision::INITIAL,
+            json!({
+                "scope_kind": "user",
+                "scope_id": "default",
+                "patch": {
+                    "terminal_runtime": {
+                        "schema_version": 1,
+                        "profiles": [{
+                            "profile_id": "terminal-test",
+                            "version": 1,
+                            "variables": {"LANG": "C", "TERM": "xterm"}
+                        }],
+                        "max_hosts": 4,
+                        "max_processes": 4,
+                        "max_ptys": 4,
+                        "lease_ttl_ms": 60000
+                    }
+                }
+            }),
+        );
+        self.admin.send_command(&cfg_cmd).await.unwrap();
+    }
+
+    async fn acquire_live_terminal(
+        &mut self,
+        project_id: ProjectId,
+        mission_id: MissionId,
+        terminal_id: TerminalId,
+        scope_revision: u64,
+        purpose_key: &str,
+    ) -> ProcessProjection {
+        let sleep_bin = if Path::new("/bin/sleep").exists() {
+            "/bin/sleep"
+        } else {
+            "/usr/bin/sleep"
+        };
+        let cmd = self.build_cmd(
+            "AcquireTerminal",
+            Some(project_id),
+            terminal_id.as_uuid(),
+            Revision::INITIAL,
+            json!({
+                "mission_id": mission_id,
+                "invocation_id": null,
+                "purpose_key": purpose_key,
+                "reuse_policy": "never_reuse",
+                "scope_id": project_id.to_string(),
+                "scope_revision": scope_revision,
+                "worktree_id": null,
+                "cwd": ".",
+                "program": sleep_bin,
+                "arguments": ["20"],
+                "environment_profile_id": "terminal-test",
+                "pty": {"rows": 24, "cols": 80},
+                "readiness": {"kind": "process_started", "timeout_ms": 10000}
+            }),
+        );
+        let rcpt = self.admin.send_command(&cmd).await.unwrap();
+        assert_eq!(rcpt.state, ReceiptState::Accepted);
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let q = self.build_query(
+                "GetProcess",
+                Some(project_id),
+                json!({"terminal_id": terminal_id}),
+            );
+            if let Ok(resp) = self.admin.query(&q).await {
+                let proc_proj: ProcessProjection = serde_json::from_value(resp.result).unwrap();
+                if proc_proj.state == "live"
+                    && proc_proj.lease_id.is_some()
+                    && proc_proj.resource_fence.is_some()
+                {
+                    return proc_proj;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "terminal {terminal_id} attendu actif (live)"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+fn create_projects_in_store(store: &UnleashStore) {
+    let authority = store.active_authority_generation().unwrap();
+    let actor = ActorId::new(&format!("uid:{}", store.config().owner_uid)).unwrap();
+    for (idx, (pid, name)) in [(PROJECT_A, "Projet A"), (PROJECT_B, "Projet B")]
+        .into_iter()
+        .enumerate()
+    {
+        let cid_u128 = 0x3ba0_f000 + u128::try_from(idx).unwrap() + 1;
+        store
+            .commit_command(CommitCommandRequest {
+                actor_id: actor.clone(),
+                envelope: CommandEnvelope {
+                    protocol_version: ProtocolVersion,
+                    request_id: RequestId::from_u128(cid_u128),
+                    command_id: CommandId::from_u128(cid_u128),
+                    authority_generation: authority,
+                    actor_ref: None,
+                    project_id: Some(pid),
+                    aggregate_id: pid.as_uuid(),
+                    expected_revision: Revision::INITIAL,
+                    command_type: "CreateProject".to_owned(),
+                    payload: Map::new(),
+                },
+                target_aggregate: AggregateKind::Project,
+                operation_id: None,
+                receipt_state: ReceiptState::Completed,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::CreateProject {
+                    project_id: pid,
+                    name: name.to_owned(),
+                    weight: 1,
+                },
+                events: Vec::new(),
+                capacity_reservations: Vec::new(),
+                budget_reservations: Vec::new(),
+            })
+            .unwrap();
+    }
 }
 
 fn into_json_map(val: Value) -> Map<String, Value> {
@@ -255,6 +478,34 @@ fn assert_scope_denied<T: std::fmt::Debug>(res: Result<T, ClientError>) {
     }
 }
 
+fn assert_not_found_or_hidden<T: std::fmt::Debug>(res: Result<T, ClientError>) {
+    match res {
+        Err(ClientError::Remote(e)) => {
+            assert_eq!(e.code, ErrorCode::NotFoundOrHidden);
+        }
+        other => panic!("NotFoundOrHidden attendu (non-oracle E3), reçu: {other:?}"),
+    }
+}
+
+fn assert_stale_authority<T: std::fmt::Debug>(res: Result<T, ClientError>) {
+    match res {
+        Err(ClientError::Remote(e)) => {
+            assert_eq!(e.code, ErrorCode::StaleFence);
+            assert_eq!(e.reason_code, Some(ReasonCode::StaleAuthorityGeneration));
+        }
+        other => panic!("StaleFence/StaleAuthorityGeneration attendu (E1), reçu: {other:?}"),
+    }
+}
+
+fn assert_idempotency_conflict<T: std::fmt::Debug>(res: Result<T, ClientError>) {
+    match res {
+        Err(ClientError::Remote(e)) => {
+            assert_eq!(e.code, ErrorCode::IdempotencyConflict);
+        }
+        other => panic!("IdempotencyConflict attendu (E2), reçu: {other:?}"),
+    }
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
@@ -275,6 +526,7 @@ struct CoreFixtureIds {
     repo_dir: PathBuf,
     wt_clean_dir: PathBuf,
     wt_dirty_dir: PathBuf,
+    wt_b_dir: PathBuf,
     mission_a: MissionId,
     mission_b: MissionId,
     run_a: RunId,
@@ -283,11 +535,7 @@ struct CoreFixtureIds {
     man_a2: ManifestId,
     man_b1: ManifestId,
     inv_waiting: InvocationId,
-    proc_live: ProcessId,
     proc_mismatch: ProcessId,
-    proc_b: ProcessId,
-    term_a: TerminalId,
-    lease_a: LeaseId,
     wt_clean: WorktreeId,
     wt_dirty: WorktreeId,
     wt_b: WorktreeId,
@@ -316,6 +564,12 @@ fn setup_git_repo_and_worktrees(prefix: &str) -> (TempDir, PathBuf, PathBuf, Pat
     std::fs::write(repo_dir.join("README.md"), "initial\nupdated line\n").unwrap();
     run_git(&repo_dir, &["add", "README.md"]);
     run_git(&repo_dir, &["commit", "-m", "update readme"]);
+
+    // Commit volumineux pour tester truncated = true sur dépassement de 512 KiB (M3)
+    let large_body = "x".repeat(600 * 1024);
+    std::fs::write(repo_dir.join("large_diff.txt"), format!("{large_body}\n")).unwrap();
+    run_git(&repo_dir, &["add", "large_diff.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "add large file"]);
 
     run_git(
         &repo_dir,
@@ -355,376 +609,294 @@ fn setup_git_repo_and_worktrees(prefix: &str) -> (TempDir, PathBuf, PathBuf, Pat
     (root, repo_dir, wt_clean_dir, wt_dirty_dir, wt_b_dir)
 }
 
-fn open_rw_conn(db_path: &Path) -> Connection {
-    let conn = Connection::open(db_path).unwrap();
-    conn.busy_timeout(Duration::from_secs(5)).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-    conn
-}
-
-fn seed_core_admin_fixtures(db_path: &Path) -> CoreFixtureIds {
+fn seed_core_admin_fixtures_offline(data_root: &Path) -> CoreFixtureIds {
     let (git_root, repo_dir, wt_clean_dir, wt_dirty_dir, wt_b_dir) =
         setup_git_repo_and_worktrees("wave3ba-git");
-    let mut conn = open_rw_conn(db_path);
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
+    let store = UnleashStore::open(StoreConfig::new(data_root)).unwrap();
+    store.initialize_daemon_principals().unwrap();
+    create_projects_in_store(&store);
 
-    let (auth_gen, daemon_epoch, boot_id): (String, i64, String) = tx
-        .query_row(
-            "SELECT authority_generation, daemon_epoch, boot_identity FROM daemon_state WHERE singleton = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    let trigger_event_id: String = tx
-        .query_row(
-            "SELECT event_id FROM events ORDER BY sequence ASC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-
-    let now_ms = 1_700_000_000_000_i64;
-    let d1 = Sha256Digest::from_bytes(b"obj-live-1").as_prefixed_str();
-    let d2 = Sha256Digest::from_bytes(b"obj-live-2").as_prefixed_str();
-    let d3 = Sha256Digest::from_bytes(b"obj-del-a").as_prefixed_str();
-    let d4 = Sha256Digest::from_bytes(b"obj-del-b").as_prefixed_str();
-
-    let principal_id = "uid:fixture-core";
-    tx.execute(
-        "INSERT INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
-         VALUES(?1, 'user', 'actor:fixture-core', 'active', ?2)",
-        params![principal_id, now_ms],
-    )
-    .unwrap();
-
-    let repos_json =
-        json!([{"repo_id": "repo-a", "root_path": repo_dir.to_string_lossy()}]).to_string();
-    tx.execute(
-        "UPDATE projects SET repositories_json = ?1 WHERE project_id = ?2",
-        params![repos_json, PROJECT_A.to_string()],
-    )
-    .unwrap();
+    let daemon = store.daemon_state().unwrap();
+    let auth_gen = daemon.authority_generation.to_string();
+    let daemon_epoch = i64::try_from(daemon.daemon_epoch.as_u64()).unwrap();
 
     let n2_a = AgentId::from_u128(0x3ba2_0001);
     let n1_a = AgentId::from_u128(0x3ba2_0002);
     let n1_b = AgentId::from_u128(0x3ba2_0003);
-    for (aid, lvl, parent, pid) in [
-        (n2_a, "N+2", None, PROJECT_A),
-        (n1_a, "N+1", Some(n2_a), PROJECT_A),
-        (n1_b, "N+1", None, PROJECT_B),
-    ] {
-        tx.execute(
-            "INSERT INTO agents(agent_id, level, organization_parent_id, created_by_agent_id, project_id, state, revision)
-             VALUES(?1, ?2, ?3, ?3, ?4, 'active', 1)",
-            params![aid.to_string(), lvl, parent.map(|a| a.to_string()), pid.to_string()],
-        )
-        .unwrap();
-    }
-
     let del_op_a = OperationId::from_u128(0x3ba2_0010);
     let del_op_b = OperationId::from_u128(0x3ba2_0011);
-    for (hash, rel, state, del_id, pid) in [
-        (&d1, "objects/live-1", "live", None, Some(PROJECT_A)),
-        (&d2, "objects/live-2", "live", None, Some(PROJECT_A)),
-        (
-            &d3,
-            "objects/del-a",
-            "tombstone",
-            Some(del_op_a.to_string()),
-            Some(PROJECT_A),
-        ),
-        (
-            &d4,
-            "objects/del-b",
-            "tombstone",
-            Some(del_op_b.to_string()),
-            Some(PROJECT_B),
-        ),
-    ] {
-        tx.execute(
-            "INSERT INTO object_records(object_hash, object_generation, relative_path, byte_length, media_type, state, delete_operation_id, created_at_ms, project_id)
-             VALUES(?1, 1, ?2, 16, 'application/json', ?3, ?4, ?5, ?6)",
-            params![hash, rel, state, del_id, now_ms, pid.map(|p| p.to_string())],
-        )
-        .unwrap();
-    }
-    for (op_id, hash, rel, rsn) in [
-        (del_op_a, &d3, "objects/del-a", "purge objet A"),
-        (del_op_b, &d4, "objects/del-b", "purge objet B"),
-    ] {
-        tx.execute(
-            "INSERT INTO object_deletions(delete_operation_id, object_hash, object_generation, relative_path, reason, decision_receipt_id, state, created_at_ms, completed_at_ms)
-             VALUES(?1, ?2, 1, ?3, ?4, NULL, 'completed', ?5, ?5)",
-            params![op_id.to_string(), hash, rel, rsn, now_ms],
-        )
-        .unwrap();
-    }
-
     let sess_a = SessionId::from_u128(0x3ba2_0020);
     let sess_b = SessionId::from_u128(0x3ba2_0021);
-    for (sid, aid) in [(sess_a, n1_a), (sess_b, n1_b)] {
-        tx.execute(
-            "INSERT INTO sessions(session_id, agent_id, head_manifest_id, revision, state, created_at_ms)
-             VALUES(?1, ?2, NULL, 1, 'open', ?3)",
-            params![sid.to_string(), aid.to_string(), now_ms],
-        )
-        .unwrap();
-    }
-
     let manifest_left_a1 = ManifestId::from_u128(0x3ba2_0030);
     let manifest_right_a2 = ManifestId::from_u128(0x3ba2_0031);
     let manifest_other_b1 = ManifestId::from_u128(0x3ba2_0032);
-    for (mid, sid, parent, rev, hash) in [
-        (manifest_left_a1, sess_a, None, 0, &d1),
-        (manifest_right_a2, sess_a, Some(manifest_left_a1), 1, &d2),
-        (manifest_other_b1, sess_b, None, 0, &d1),
-    ] {
-        tx.execute(
-            "INSERT INTO context_manifests(manifest_id, session_id, parent_manifest_id, base_session_revision, content_hash, schema_version, created_at_ms)
-             VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)",
-            params![mid.to_string(), sid.to_string(), parent.map(|m| m.to_string()), rev, hash, now_ms],
-        )
-        .unwrap();
-    }
-    tx.execute(
-        "UPDATE sessions SET head_manifest_id = ?1 WHERE session_id = ?2",
-        params![manifest_right_a2.to_string(), sess_a.to_string()],
-    )
-    .unwrap();
-    tx.execute(
-        "UPDATE sessions SET head_manifest_id = ?1 WHERE session_id = ?2",
-        params![manifest_other_b1.to_string(), sess_b.to_string()],
-    )
-    .unwrap();
-
-    tx.execute(
-        "INSERT INTO workflow_versions(workflow_version_id, schema_version, visibility, content_hash, created_at_ms, publication_project_id)
-         VALUES('wfv-core-1', 1, 'published', ?1, ?2, ?3)",
-        params![d1, now_ms, PROJECT_A.to_string()],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO effective_bundles(bundle_hash, schema_version, role_version_id, workflow_version_id, requested_model_profile_version_id, allowed_model_policy_hash, initial_context_manifest_id, scope_id, scope_revision, content_object_hash)
-         VALUES(?1, 1, 'role:dev:v1', 'wfv-core-1', 'prof:v1', ?1, ?2, ?3, 1, ?1)",
-        params![d1, manifest_left_a1.to_string(), PROJECT_A.to_string()],
-    )
-    .unwrap();
-
     let goal_a = GoalId::from_u128(0x3ba2_0040);
     let goal_b = GoalId::from_u128(0x3ba2_0041);
     let mission_a = MissionId::from_u128(0x3ba2_0042);
     let mission_b = MissionId::from_u128(0x3ba2_0043);
-    for (gid, pid) in [(goal_a, PROJECT_A), (goal_b, PROJECT_B)] {
-        tx.execute(
-            "INSERT INTO goals(goal_id, project_id, owner_kind, owner_user_id, owner_agent_id, owner_epoch, completion_policy, state, definition_ref, revision, created_at_ms)
-             VALUES(?1, ?2, 'user', ?3, NULL, 0, 'human', 'active', 'goal:v1', 1, ?4)",
-            params![gid.to_string(), pid.to_string(), principal_id, now_ms],
-        )
-        .unwrap();
-    }
-    for (mid, gid, pid, leader) in [
-        (mission_a, goal_a, PROJECT_A, n1_a),
-        (mission_b, goal_b, PROJECT_B, n1_b),
-    ] {
-        tx.execute(
-            "INSERT INTO missions(mission_id, goal_id, project_id, owner_kind, owner_user_id, owner_agent_id, completion_policy, leader_agent_id, worktree_id, state, revision)
-             VALUES(?1, ?2, ?3, 'user', ?4, NULL, 'human', ?5, NULL, 'active', 1)",
-            params![mid.to_string(), gid.to_string(), pid.to_string(), principal_id, leader.to_string()],
-        )
-        .unwrap();
-    }
-
     let run_a = RunId::from_u128(0x3ba2_0050);
-    tx.execute(
-        "INSERT INTO workflow_runs(run_id, mission_id, workflow_version_id, selection_reason, effective_bundle_hash, state, revision, started_at_ms)
-         VALUES(?1, ?2, 'wfv-core-1', 'fixture', ?3, 'running', 1, ?4)",
-        params![run_a.to_string(), mission_a.to_string(), d1, now_ms],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO tasks(task_id, mission_id, run_id, step_id, contract_version_id, scope_id, scope_revision, state, revision)
-         VALUES('task-a', ?1, ?2, NULL, 'contract:v1', ?3, 1, 'running', 1)",
-        params![mission_a.to_string(), run_a.to_string(), PROJECT_A.to_string()],
-    )
-    .unwrap();
-
     let inv_waiting = InvocationId::from_u128(0x3ba2_0060);
-    tx.execute(
-        "INSERT INTO invocations(invocation_id, agent_id, session_id, trigger_event_id, task_id, run_id, effective_bundle_hash, context_manifest_id, state, wait_reason, admission_class, revision, created_at_ms)
-         VALUES(?1, ?2, ?3, ?4, 'task-a', ?5, ?6, ?7, 'waiting_durable', 'timer', NULL, 1, ?8)",
-        params![inv_waiting.to_string(), n1_a.to_string(), sess_a.to_string(), trigger_event_id, run_a.to_string(), d1, manifest_right_a2.to_string(), now_ms],
-    )
-    .unwrap();
-
     let wt_clean = WorktreeId::from_u128(0x3ba2_0070);
     let wt_dirty = WorktreeId::from_u128(0x3ba2_0071);
     let wt_b = WorktreeId::from_u128(0x3ba2_0072);
-    for (wtid, pid, rid, path, st) in [
-        (wt_clean, PROJECT_A, "repo-a", &wt_clean_dir, "active"),
-        (wt_dirty, PROJECT_A, "repo-a", &wt_dirty_dir, "active"),
-        (wt_b, PROJECT_B, "repo-b", &wt_b_dir, "active"),
-    ] {
-        tx.execute(
-            "INSERT INTO worktrees(worktree_id, project_id, repo_id, canonical_path, state, revision, created_at_ms)
-             VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)",
-            params![wtid.to_string(), pid.to_string(), rid, path.to_string_lossy().as_ref(), st, now_ms],
-        )
-        .unwrap();
-    }
-
     let snapshot_alpha1 = "snap-a1".to_owned();
     let snapshot_alpha2 = "snap-a2".to_owned();
     let snapshot_beta1 = "snap-b1".to_owned();
-    for (sid, pid, digest, rev) in [
-        (&snapshot_alpha1, PROJECT_A, &d1, 1),
-        (&snapshot_alpha2, PROJECT_A, &d2, 2),
-        (&snapshot_beta1, PROJECT_B, &d1, 1),
-    ] {
-        tx.execute(
-            "INSERT INTO source_snapshots(snapshot_id, project_id, source_kind, source_ref, content_digest, generation, consistency, manifest_object_hash, policy_revision, revision, observed_at_ms, state)
-             VALUES(?1, ?2, 'git_snapshot', 'refs/heads/main', ?3, ?4, 'git_tree_coherent', ?3, 1, 1, ?5, 'live')",
-            params![sid, pid.to_string(), digest, rev, now_ms],
-        )
-        .unwrap();
-    }
-
-    tx.execute(
-        "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms)
-         VALUES('ws-clean', ?1, 'git_worktree', ?2, ?3, ?4, 'active', 1, ?5, ?5)",
-        params![PROJECT_A.to_string(), wt_clean.to_string(), wt_clean_dir.to_string_lossy().as_ref(), snapshot_alpha1, now_ms],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms)
-         VALUES('ws-b', ?1, 'git_worktree', ?2, ?3, ?4, 'active', 1, ?5, ?5)",
-        params![PROJECT_B.to_string(), wt_b.to_string(), wt_b_dir.to_string_lossy().as_ref(), snapshot_beta1, now_ms],
-    )
-    .unwrap();
-
-    let act_live = ActionId::from_u128(0x3ba2_0080);
     let act_mismatch = ActionId::from_u128(0x3ba2_0081);
-    let act_b = ActionId::from_u128(0x3ba2_0082);
     let act_unk = ActionId::from_u128(0x3ba2_0083);
-    for (aid, pid, st, auth_ref) in [
-        (act_live, PROJECT_A, "in_flight", Some("auth-live")),
-        (act_mismatch, PROJECT_A, "in_flight", Some("auth-mis")),
-        (act_b, PROJECT_B, "in_flight", Some("auth-b")),
-        (act_unk, PROJECT_A, "outcome_unknown", Some("auth-unk")),
-    ] {
-        tx.execute(
-            "INSERT INTO actions(action_id, origin_kind, control_principal_id, run_id, action_type, payload_hash, authorization_ref, policy_revision, authority_generation, daemon_epoch, fence, state, reconcile_strategy, revision, created_at_ms, project_id, updated_at_ms)
-             VALUES(?1, 'control_plane', ?2, ?3, 'terminal_spawn', ?4, ?5, 1, ?6, ?7, 1, ?8, 'observe_then_decide', 1, ?9, ?10, ?9)",
-            params![
-                aid.to_string(),
-                principal_id,
-                (pid == PROJECT_A).then(|| run_a.to_string()),
-                d1,
-                auth_ref,
-                auth_gen,
-                daemon_epoch,
-                st,
-                now_ms,
-                pid.to_string()
-            ],
-        )
-        .unwrap();
-    }
-
-    let lease_a = LeaseId::from_u128(0x3ba2_0090);
-    let lease_b = LeaseId::from_u128(0x3ba2_0091);
-    let term_a = TerminalId::from_u128(0x3ba2_0092);
-    let term_b = TerminalId::from_u128(0x3ba2_0093);
-    for (tid, lid, mid, fence) in [
-        (term_a, lease_a, mission_a, 3_i64),
-        (term_b, lease_b, mission_b, 1_i64),
-    ] {
-        tx.execute(
-            "INSERT INTO resource_fences(authority_generation, resource_kind, resource_key, last_fence)
-             VALUES(?1, 'terminal', ?2, ?3)",
-            params![auth_gen, tid.to_string(), fence],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO resource_leases(lease_id, authority_generation, resource_kind, resource_key, owner_type, owner_id, daemon_epoch, fence, boot_identity, ttl_ms, last_heartbeat_seq, expires_at_ms, state)
-             VALUES(?1, ?2, 'terminal', ?3, 'mission', ?4, ?5, ?6, ?7, 60000, 1, ?8, 'held')",
-            params![lid.to_string(), auth_gen, tid.to_string(), mid.to_string(), daemon_epoch, fence, boot_id, now_ms + 60_000],
-        )
-        .unwrap();
-    }
-
-    let proc_live = ProcessId::from_u128(0x3ba2_00a0);
     let proc_mismatch = ProcessId::from_u128(0x3ba2_00a1);
-    let proc_b = ProcessId::from_u128(0x3ba2_00a2);
-    for (pid, aid, st, dir) in [
-        (proc_live, act_live, "live", &wt_clean_dir),
-        (
-            proc_mismatch,
-            act_mismatch,
-            "identity_mismatch",
-            &wt_clean_dir,
-        ),
-        (proc_b, act_b, "live", &wt_b_dir),
-    ] {
-        tx.execute(
-            "INSERT INTO processes(process_id, action_id, process_run_uuid, authority_generation, host_id, pid, pgid, identity_backend, owner_uid, cwd_ref, worktree_id, state, last_observed_at_ms)
-             VALUES(?1, ?2, ?3, ?4, NULL, NULL, NULL, 'procfs', 1000, ?5, NULL, ?6, ?7)",
-            params![
-                pid.to_string(),
-                aid.to_string(),
-                Uuid::new_v4().to_string(),
-                auth_gen,
-                dir.to_string_lossy().as_ref(),
-                st,
-                now_ms
-            ],
-        )
-        .unwrap();
-    }
-    for (tid, pid, aid, mid, lid) in [
-        (term_a, proc_live, n1_a, mission_a, lease_a),
-        (term_b, proc_b, n1_b, mission_b, lease_b),
-    ] {
-        tx.execute(
-            "INSERT INTO terminal_sessions(terminal_id, process_id, owner_agent_id, mission_id, purpose_key, rows, cols, lease_id, input_seq, durable_log_seq, state, control_revision)
-             VALUES(?1, ?2, ?3, ?4, 'shell', 24, 80, ?5, 5, 10, 'ready', 1)",
-            params![tid.to_string(), pid.to_string(), aid.to_string(), mid.to_string(), lid.to_string()],
-        )
-        .unwrap();
-    }
 
-    tx.execute(
-        "INSERT INTO alerts(alert_id, kind, severity, state, blocking, project_id, subject_kind, subject_id, title, summary, allowed_operations_json, revision, created_at_ms, updated_at_ms)
-         VALUES('alert-a', 'ops', 'blocking', 'active', 1, ?1, 'mission', ?2, 'Alerte A', 'Blocage test', '[]', 1, ?3, ?3)",
-        params![PROJECT_A.to_string(), mission_a.to_string(), now_ms],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO alerts(alert_id, kind, severity, state, blocking, project_id, subject_kind, subject_id, title, summary, allowed_operations_json, revision, created_at_ms, updated_at_ms)
-         VALUES('alert-b', 'ops', 'warning', 'active', 0, ?1, 'mission', ?2, 'Alerte B', 'Projet B', '[]', 1, ?3, ?3)",
-        params![PROJECT_B.to_string(), mission_b.to_string(), now_ms],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO guided_setup_drafts(draft_id, name, project_id, template_version_id, content_hash, state, revision, created_by_actor, created_at_ms, saved_at_ms)
-         VALUES('draft-a1', 'Brouillon A', ?1, 'tmpl:v1', ?2, 'draft', 1, 'actor', ?3, ?3)",
-        params![PROJECT_A.to_string(), d1, now_ms],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO guided_setup_drafts(draft_id, name, project_id, template_version_id, content_hash, state, revision, created_by_actor, created_at_ms, saved_at_ms)
-         VALUES('draft-a2', 'Brouillon A2', ?1, 'tmpl:v1', ?2, 'draft', 1, 'actor', ?3, ?4)",
-        params![PROJECT_A.to_string(), d2, now_ms - 10, now_ms - 10],
-    )
-    .unwrap();
+    let repo_dir_c = repo_dir.clone();
+    let wt_clean_c = wt_clean_dir.clone();
+    let wt_dirty_c = wt_dirty_dir.clone();
+    let wt_b_c = wt_b_dir.clone();
+    let snap_a1_c = snapshot_alpha1.clone();
+    let snap_a2_c = snapshot_alpha2.clone();
+    let snap_b1_c = snapshot_beta1.clone();
 
-    tx.commit().unwrap();
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let now_ms = now.as_i64();
+            let trigger_event_id: String = tx.query_row(
+                "SELECT event_id FROM events ORDER BY sequence ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let d1 = Sha256Digest::from_bytes(b"obj-live-1").as_prefixed_str();
+            let d2 = Sha256Digest::from_bytes(b"obj-live-2").as_prefixed_str();
+            let d3 = Sha256Digest::from_bytes(b"obj-del-a").as_prefixed_str();
+            let d4 = Sha256Digest::from_bytes(b"obj-del-b").as_prefixed_str();
+
+            let principal_id = "uid:fixture-core";
+            tx.execute(
+                "INSERT INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                 VALUES(?1, 'user', 'actor:fixture-core', 'active', ?2)",
+                params![principal_id, now_ms],
+            )?;
+
+            for (aid, lvl, parent, pid) in [
+                (n2_a, "N+2", None, PROJECT_A),
+                (n1_a, "N+1", Some(n2_a), PROJECT_A),
+                (n1_b, "N+1", None, PROJECT_B),
+            ] {
+                tx.execute(
+                    "INSERT INTO agents(agent_id, level, organization_parent_id, created_by_agent_id, project_id, state, revision)
+                     VALUES(?1, ?2, ?3, ?3, ?4, 'active', 1)",
+                    params![aid.to_string(), lvl, parent.map(|a| a.to_string()), pid.to_string()],
+                )?;
+            }
+
+            for (hash, rel, state, del_id, pid) in [
+                (&d1, "objects/live-1", "live", None, Some(PROJECT_A)),
+                (&d2, "objects/live-2", "live", None, Some(PROJECT_A)),
+                (
+                    &d3,
+                    "objects/del-a",
+                    "tombstone",
+                    Some(del_op_a.to_string()),
+                    Some(PROJECT_A),
+                ),
+                (
+                    &d4,
+                    "objects/del-b",
+                    "tombstone",
+                    Some(del_op_b.to_string()),
+                    Some(PROJECT_B),
+                ),
+            ] {
+                tx.execute(
+                    "INSERT INTO object_records(object_hash, object_generation, relative_path, byte_length, media_type, state, delete_operation_id, created_at_ms, project_id)
+                     VALUES(?1, 1, ?2, 16, 'application/json', ?3, ?4, ?5, ?6)",
+                    params![hash, rel, state, del_id, now_ms, pid.map(|p| p.to_string())],
+                )?;
+            }
+            for (op_id, hash, rel, rsn) in [
+                (del_op_a, &d3, "objects/del-a", "purge objet A"),
+                (del_op_b, &d4, "objects/del-b", "purge objet B"),
+            ] {
+                tx.execute(
+                    "INSERT INTO object_deletions(delete_operation_id, object_hash, object_generation, relative_path, reason, decision_receipt_id, state, created_at_ms, completed_at_ms)
+                     VALUES(?1, ?2, 1, ?3, ?4, NULL, 'completed', ?5, ?5)",
+                    params![op_id.to_string(), hash, rel, rsn, now_ms],
+                )?;
+            }
+
+            for (sid, aid) in [(sess_a, n1_a), (sess_b, n1_b)] {
+                tx.execute(
+                    "INSERT INTO sessions(session_id, agent_id, head_manifest_id, revision, state, created_at_ms)
+                     VALUES(?1, ?2, NULL, 1, 'open', ?3)",
+                    params![sid.to_string(), aid.to_string(), now_ms],
+                )?;
+            }
+
+            for (mid, sid, parent, rev, hash) in [
+                (manifest_left_a1, sess_a, None, 0, &d1),
+                (manifest_right_a2, sess_a, Some(manifest_left_a1), 1, &d2),
+                (manifest_other_b1, sess_b, None, 0, &d1),
+            ] {
+                tx.execute(
+                    "INSERT INTO context_manifests(manifest_id, session_id, parent_manifest_id, base_session_revision, content_hash, schema_version, created_at_ms)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                    params![mid.to_string(), sid.to_string(), parent.map(|m| m.to_string()), rev, hash, now_ms],
+                )?;
+            }
+            tx.execute(
+                "UPDATE sessions SET head_manifest_id = ?1 WHERE session_id = ?2",
+                params![manifest_right_a2.to_string(), sess_a.to_string()],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET head_manifest_id = ?1 WHERE session_id = ?2",
+                params![manifest_other_b1.to_string(), sess_b.to_string()],
+            )?;
+
+            tx.execute(
+                "INSERT INTO workflow_versions(workflow_version_id, schema_version, visibility, content_hash, created_at_ms, publication_project_id)
+                 VALUES('wfv-core-1', 1, 'published', ?1, ?2, ?3)",
+                params![d1, now_ms, PROJECT_A.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO effective_bundles(bundle_hash, schema_version, role_version_id, workflow_version_id, requested_model_profile_version_id, allowed_model_policy_hash, initial_context_manifest_id, scope_id, scope_revision, content_object_hash)
+                 VALUES(?1, 1, 'role:dev:v1', 'wfv-core-1', 'prof:v1', ?1, ?2, ?3, 1, ?1)",
+                params![d1, manifest_left_a1.to_string(), PROJECT_A.to_string()],
+            )?;
+
+            for (gid, pid) in [(goal_a, PROJECT_A), (goal_b, PROJECT_B)] {
+                tx.execute(
+                    "INSERT INTO goals(goal_id, project_id, owner_kind, owner_user_id, owner_agent_id, owner_epoch, completion_policy, state, definition_ref, revision, created_at_ms)
+                     VALUES(?1, ?2, 'user', ?3, NULL, 0, 'human', 'active', 'goal:v1', 1, ?4)",
+                    params![gid.to_string(), pid.to_string(), principal_id, now_ms],
+                )?;
+            }
+            for (mid, gid, pid, leader) in [
+                (mission_a, goal_a, PROJECT_A, n1_a),
+                (mission_b, goal_b, PROJECT_B, n1_b),
+            ] {
+                tx.execute(
+                    "INSERT INTO missions(mission_id, goal_id, project_id, owner_kind, owner_user_id, owner_agent_id, completion_policy, leader_agent_id, worktree_id, state, revision)
+                     VALUES(?1, ?2, ?3, 'user', ?4, NULL, 'human', ?5, NULL, 'active', 1)",
+                    params![mid.to_string(), gid.to_string(), pid.to_string(), principal_id, leader.to_string()],
+                )?;
+            }
+
+            tx.execute(
+                "INSERT INTO workflow_runs(run_id, mission_id, workflow_version_id, selection_reason, effective_bundle_hash, state, revision, started_at_ms)
+                 VALUES(?1, ?2, 'wfv-core-1', 'fixture', ?3, 'running', 1, ?4)",
+                params![run_a.to_string(), mission_a.to_string(), d1, now_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO tasks(task_id, mission_id, run_id, step_id, contract_version_id, scope_id, scope_revision, state, revision)
+                 VALUES('task-a', ?1, ?2, NULL, 'contract:v1', ?3, 1, 'running', 1)",
+                params![mission_a.to_string(), run_a.to_string(), PROJECT_A.to_string()],
+            )?;
+
+            tx.execute(
+                "INSERT INTO invocations(invocation_id, agent_id, session_id, trigger_event_id, task_id, run_id, effective_bundle_hash, context_manifest_id, state, wait_reason, admission_class, revision, created_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, 'task-a', ?5, ?6, ?7, 'waiting_durable', 'timer', NULL, 1, ?8)",
+                params![inv_waiting.to_string(), n1_a.to_string(), sess_a.to_string(), trigger_event_id, run_a.to_string(), d1, manifest_right_a2.to_string(), now_ms],
+            )?;
+
+            for (wtid, pid, rid, path, st) in [
+                (wt_clean, PROJECT_A, "repo-a", &wt_clean_c, "active"),
+                (wt_dirty, PROJECT_A, "repo-a", &wt_dirty_c, "active"),
+                (wt_b, PROJECT_B, "repo-b", &wt_b_c, "active"),
+            ] {
+                tx.execute(
+                    "INSERT INTO worktrees(worktree_id, project_id, repo_id, canonical_path, state, revision, created_at_ms)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                    params![wtid.to_string(), pid.to_string(), rid, path.to_string_lossy().as_ref(), st, now_ms],
+                )?;
+            }
+
+            for (sid, pid, digest, rev) in [
+                (&snap_a1_c, PROJECT_A, &d1, 1),
+                (&snap_a2_c, PROJECT_A, &d2, 2),
+                (&snap_b1_c, PROJECT_B, &d1, 1),
+            ] {
+                tx.execute(
+                    "INSERT INTO source_snapshots(snapshot_id, project_id, source_kind, source_ref, content_digest, generation, consistency, manifest_object_hash, policy_revision, revision, observed_at_ms, state)
+                     VALUES(?1, ?2, 'git_snapshot', 'refs/heads/main', ?3, ?4, 'git_tree_coherent', ?3, 1, 1, ?5, 'live')",
+                    params![sid, pid.to_string(), digest, rev, now_ms],
+                )?;
+            }
+
+            tx.execute(
+                "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms)
+                 VALUES('ws-clean', ?1, 'git_worktree', ?2, ?3, ?4, 'active', 1, ?5, ?5)",
+                params![PROJECT_A.to_string(), wt_clean.to_string(), wt_clean_c.to_string_lossy().as_ref(), snap_a1_c, now_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms)
+                 VALUES('ws-b', ?1, 'git_worktree', ?2, ?3, ?4, 'active', 1, ?5, ?5)",
+                params![PROJECT_B.to_string(), wt_b.to_string(), wt_b_c.to_string_lossy().as_ref(), snap_b1_c, now_ms],
+            )?;
+
+            // Actions et processus non-live (identity_mismatch + outcome_unknown) préservés au boot
+            for (aid, pid, st, auth_ref) in [
+                (act_mismatch, PROJECT_A, "in_flight", Some("auth-mis")),
+                (act_unk, PROJECT_A, "outcome_unknown", Some("auth-unk")),
+            ] {
+                tx.execute(
+                    "INSERT INTO actions(action_id, origin_kind, control_principal_id, run_id, action_type, payload_hash, authorization_ref, policy_revision, authority_generation, daemon_epoch, fence, state, reconcile_strategy, revision, created_at_ms, project_id, updated_at_ms)
+                     VALUES(?1, 'control_plane', ?2, ?3, 'terminal_spawn', ?4, ?5, 1, ?6, ?7, 1, ?8, 'observe_then_decide', 1, ?9, ?10, ?9)",
+                    params![
+                        aid.to_string(),
+                        principal_id,
+                        run_a.to_string(),
+                        d1,
+                        auth_ref,
+                        auth_gen,
+                        daemon_epoch,
+                        st,
+                        now_ms,
+                        pid.to_string()
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO processes(process_id, action_id, process_run_uuid, authority_generation, host_id, pid, pgid, identity_backend, owner_uid, cwd_ref, worktree_id, state, last_observed_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, NULL, NULL, NULL, 'procfs', 1000, ?5, NULL, 'identity_mismatch', ?6)",
+                params![
+                    proc_mismatch.to_string(),
+                    act_mismatch.to_string(),
+                    Uuid::new_v4().to_string(),
+                    auth_gen,
+                    wt_clean_c.to_string_lossy().as_ref(),
+                    now_ms
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO alerts(alert_id, kind, severity, state, blocking, project_id, subject_kind, subject_id, title, summary, allowed_operations_json, revision, created_at_ms, updated_at_ms)
+                 VALUES('alert-a', 'ops', 'blocking', 'active', 1, ?1, 'mission', ?2, 'Alerte A', 'Blocage test', '[]', 1, ?3, ?3)",
+                params![PROJECT_A.to_string(), mission_a.to_string(), now_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO alerts(alert_id, kind, severity, state, blocking, project_id, subject_kind, subject_id, title, summary, allowed_operations_json, revision, created_at_ms, updated_at_ms)
+                 VALUES('alert-b', 'ops', 'warning', 'active', 0, ?1, 'mission', ?2, 'Alerte B', 'Projet B', '[]', 1, ?3, ?3)",
+                params![PROJECT_B.to_string(), mission_b.to_string(), now_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO guided_setup_drafts(draft_id, name, project_id, template_version_id, content_hash, state, revision, created_by_actor, created_at_ms, saved_at_ms)
+                 VALUES('draft-a1', 'Brouillon A', ?1, 'tmpl:v1', ?2, 'draft', 1, 'actor', ?3, ?3)",
+                params![PROJECT_A.to_string(), d1, now_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO guided_setup_drafts(draft_id, name, project_id, template_version_id, content_hash, state, revision, created_by_actor, created_at_ms, saved_at_ms)
+                 VALUES('draft-a2', 'Brouillon A2', ?1, 'tmpl:v1', ?2, 'draft', 1, 'actor', ?3, ?4)",
+                params![PROJECT_A.to_string(), d2, now_ms - 10, now_ms - 10],
+            )?;
+            let _ = repo_dir_c;
+            Ok(())
+        })
+        .unwrap();
+    store.shutdown().unwrap();
+
     CoreFixtureIds {
         _git_root: git_root,
         repo_dir,
         wt_clean_dir,
         wt_dirty_dir,
+        wt_b_dir,
         mission_a,
         mission_b,
         run_a,
@@ -733,11 +905,7 @@ fn seed_core_admin_fixtures(db_path: &Path) -> CoreFixtureIds {
         man_a2: manifest_right_a2,
         man_b1: manifest_other_b1,
         inv_waiting,
-        proc_live,
         proc_mismatch,
-        proc_b,
-        term_a,
-        lease_a,
         wt_clean,
         wt_dirty,
         wt_b,
@@ -751,9 +919,55 @@ fn seed_core_admin_fixtures(db_path: &Path) -> CoreFixtureIds {
 
 #[tokio::test]
 async fn core_admin_19_ops_full_ipc_and_scoping() {
-    let mut h = DaemonHarness::start("3ba-core").await;
-    h.create_projects().await;
-    let fx = seed_core_admin_fixtures(&h.db_path());
+    let (mut h, fx) =
+        DaemonHarness::start_with_seed_res("3ba-core", seed_core_admin_fixtures_offline).await;
+
+    // Renseigner primary_root_path & repositories_json via ReviseProject IPC (révision -> 2)
+    let canon_repo = fx.repo_dir.canonicalize().unwrap();
+    let canon_wt_b = fx.wt_b_dir.canonicalize().unwrap();
+    for (pid, name, root_p, repos) in [
+        (
+            PROJECT_A,
+            "Projet A",
+            canon_repo.to_string_lossy().to_string(),
+            json!([{"repo_id": "repo-a", "root_path": canon_repo.to_string_lossy(), "default_branch": "main"}]),
+        ),
+        (
+            PROJECT_B,
+            "Projet B",
+            canon_wt_b.to_string_lossy().to_string(),
+            json!([]),
+        ),
+    ] {
+        let rev = h.build_cmd(
+            "ReviseProject",
+            Some(pid),
+            pid.as_uuid(),
+            Revision::new(1),
+            json!({
+                "name": name,
+                "description": "fixture core_admin",
+                "weight": 1,
+                "primary_root_path": root_p,
+                "sources": [],
+                "repositories": repos,
+                "settings_json": {}
+            }),
+        );
+        h.admin.send_command(&rev).await.unwrap();
+    }
+
+    h.configure_terminal_runtime().await;
+    let term_a = TerminalId::from_u128(0x3ba2_0092);
+    let term_b = TerminalId::from_u128(0x3ba2_0093);
+    let proc_a_proj = h
+        .acquire_live_terminal(PROJECT_A, fx.mission_a, term_a, 2, "shell-a")
+        .await;
+    let proc_b_proj = h
+        .acquire_live_terminal(PROJECT_B, fx.mission_b, term_b, 2, "shell-b")
+        .await;
+    let proc_live: ProcessId = proc_a_proj.process_id.parse().unwrap();
+    let proc_b: ProcessId = proc_b_proj.process_id.parse().unwrap();
 
     // 1. GetClientCapabilities
     let (r, caps): (_, GetClientCapabilitiesResponse) = h
@@ -774,7 +988,7 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     );
     assert_scope_denied(h.scoped.query(&q_scope).await);
 
-    // 2. GetOverview (pagination + scoping)
+    // 2. GetOverview (pagination + scoping, single snapshot M1)
     let (_, ov_page1): (_, GetOverviewResponse) = h
         .query_ok(true, "GetOverview", None, json!({"page_size": 1}))
         .await;
@@ -786,7 +1000,7 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     assert_eq!(ov_scoped.projects_count, 1);
     assert!(ov_scoped.alerts.iter().all(|a| a.alert_id != "alert-b"));
 
-    // 3. GetActivitySnapshot
+    // 3. GetActivitySnapshot (non-oracle NotFoundOrHidden sur mission étrangère)
     let (_, act_snap): (_, GetActivitySnapshotResponse) = h
         .query_ok(
             false,
@@ -809,7 +1023,7 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         None,
         json!({"mission_id": fx.mission_b}),
     );
-    assert_scope_denied(h.scoped.query(&q_act_b).await);
+    assert_not_found_or_hidden(h.scoped.query(&q_act_b).await);
 
     // 4. ListAlerts
     let (_, alerts): (_, ListAlertsResponse) = h
@@ -835,46 +1049,55 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     assert_eq!(op_a.state, "completed");
     assert_eq!(op_a.project_id, Some(PROJECT_A));
     let q_op_b = h.build_query("GetOperation", None, json!({"operation_id": fx.del_op_b}));
-    assert_scope_denied(h.scoped.query(&q_op_b).await);
+    assert_not_found_or_hidden(h.scoped.query(&q_op_b).await);
 
-    // 6. GetProcess
+    // 6. GetProcess (par terminal_id ET par process_run_uuid)
     let (_, proc_proj): (_, ProcessProjection) = h
         .query_ok(
             false,
             "GetProcess",
             Some(PROJECT_A),
-            json!({"terminal_id": fx.term_a}),
+            json!({"terminal_id": term_a}),
         )
         .await;
-    assert_eq!(proc_proj.process_id, fx.proc_live.to_string());
-    assert_eq!(proc_proj.resource_fence, Some(3));
-    assert_eq!(proc_proj.next_input_seq, Some(6));
+    assert_eq!(proc_proj.process_id, proc_live.to_string());
+    assert!(proc_proj.resource_fence.is_some());
+    assert!(proc_proj.pid.is_some());
+    let (_, proc_by_run): (_, ProcessProjection) = h
+        .query_ok(
+            false,
+            "GetProcess",
+            Some(PROJECT_A),
+            json!({"process_run_uuid": proc_proj.process_run_uuid}),
+        )
+        .await;
+    assert_eq!(proc_by_run.process_id, proc_live.to_string());
     let q_proc_b = h.build_query(
         "GetProcess",
         None,
-        json!({"process_id": fx.proc_b.to_string()}),
+        json!({"process_id": proc_b.to_string()}),
     );
-    assert_scope_denied(h.scoped.query(&q_proc_b).await);
+    assert_not_found_or_hidden(h.scoped.query(&q_proc_b).await);
 
     // 7. ListProcesses
     let (_, procs_a): (_, ListProcessesResponse) = h
         .query_ok(false, "ListProcesses", None, json!({"state": "live"}))
         .await;
     assert_eq!(procs_a.items.len(), 1);
-    assert_eq!(procs_a.items[0].process_id, fx.proc_live.to_string());
+    assert_eq!(procs_a.items[0].process_id, proc_live.to_string());
 
-    // 8. DiscoverTerminals (+ ScopeDenied cross-mission)
+    // 8. DiscoverTerminals (+ NotFoundOrHidden cross-mission)
     let (_, terms_a): (_, DiscoverTerminalsResponse) = h
         .query_ok(false, "DiscoverTerminals", None, json!({}))
         .await;
     assert_eq!(terms_a.items.len(), 1);
-    assert_eq!(terms_a.items[0].terminal_id, fx.term_a.to_string());
+    assert_eq!(terms_a.items[0].terminal_id, term_a.to_string());
     let q_term_b = h.build_query(
         "DiscoverTerminals",
         None,
         json!({"mission_id": fx.mission_b}),
     );
-    assert_scope_denied(h.scoped.query(&q_term_b).await);
+    assert_not_found_or_hidden(h.scoped.query(&q_term_b).await);
 
     // 9. GetWorktree
     let (_, wt_clean_r): (_, GetWorktreeResponse) = h
@@ -901,7 +1124,7 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         None,
         json!({"worktree_id": fx.wt_b.to_string()}),
     );
-    assert_scope_denied(h.scoped.query(&q_wt_b).await);
+    assert_not_found_or_hidden(h.scoped.query(&q_wt_b).await);
 
     // 10 & 11. GetWorkspace & ListWorkspaces
     let (_, ws): (_, WorkspaceProjection) = h
@@ -921,18 +1144,28 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     assert_eq!(ws_list.items.len(), 1);
     assert_eq!(ws_list.items[0].workspace_id, "ws-clean");
 
-    // 12. GetWorkspaceDiff (git diff + snapshot diff + path safety)
-    assert!(fx.repo_dir.exists());
+    // 12. GetWorkspaceDiff (git diff + >512 KiB truncated M3 + snapshot diff + path safety + non-oracle)
     let (_, diff_git): (_, GetWorkspaceDiffResponse) = h
         .query_ok(
             false,
             "GetWorkspaceDiff",
             Some(PROJECT_A),
-            json!({"repo_id": "repo-a", "base_ref": "HEAD~1", "target_ref": "HEAD"}),
+            json!({"repo_id": "repo-a", "base_ref": "HEAD~2", "target_ref": "HEAD~1"}),
         )
         .await;
     assert!(!diff_git.entries.is_empty());
     assert!(diff_git.lines.iter().any(|l| l.contains("updated line")));
+
+    let (_, diff_large): (_, GetWorkspaceDiffResponse) = h
+        .query_ok(
+            false,
+            "GetWorkspaceDiff",
+            Some(PROJECT_A),
+            json!({"repo_id": "repo-a", "base_ref": "HEAD~1", "target_ref": "HEAD", "page_size": 200}),
+        )
+        .await;
+    assert!(diff_large.truncated, "diff > 512 KiB doit marquer truncated=true (M3)");
+
     let (_, diff_snaps): (_, GetWorkspaceDiffResponse) = h
         .query_ok(
             false,
@@ -954,7 +1187,7 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         None,
         json!({"base_snapshot_id": fx.snap_b1, "target_snapshot_id": fx.snap_b1}),
     );
-    assert_scope_denied(h.scoped.query(&q_diff_b).await);
+    assert_not_found_or_hidden(h.scoped.query(&q_diff_b).await);
 
     // 13. GetSnapshot
     let (_, snap_proj): (_, SourceSnapshotProjection) = h
@@ -983,7 +1216,7 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         None,
         json!({"manifest_id": fx.man_b1}),
     );
-    assert_scope_denied(h.scoped.query(&q_man_b).await);
+    assert_not_found_or_hidden(h.scoped.query(&q_man_b).await);
 
     // 15. CompareContexts
     let (_, cmp): (_, CompareContextsResponse) = h
@@ -1004,7 +1237,7 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         None,
         json!({"left_manifest_id": fx.man_a1, "right_manifest_id": fx.man_b1}),
     );
-    assert_scope_denied(h.scoped.query(&q_cmp_b).await);
+    assert_not_found_or_hidden(h.scoped.query(&q_cmp_b).await);
 
     // 16. SearchEvents
     let (_, ev_page): (_, SearchEventsResponse) = h
@@ -1018,7 +1251,16 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     assert_eq!(ev_page.items.len(), 1);
     assert_eq!(ev_page.items[0].project_id, Some(PROJECT_A));
 
-    // 17. StopProcess (+ identity_mismatch refusal + idempotent replay + ScopeDenied)
+    // 17. StopProcess (+ empty target refusal + identity_mismatch refusal + host réel + process_run_uuid seul + idempotent replay + E2 conflict)
+    let cmd_empty_stop = h.build_cmd(
+        "StopProcess",
+        Some(PROJECT_A),
+        Uuid::nil(),
+        Revision::new(1),
+        json!({"reason": "aucune cible"}),
+    );
+    assert_invalid_no_echo_cmd(h.admin.send_command(&cmd_empty_stop).await, "NO_MARKER");
+
     let cmd_mismatch = h.build_cmd(
         "StopProcess",
         Some(PROJECT_A),
@@ -1031,22 +1273,23 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     let cmd_stop_b = h.build_cmd(
         "StopProcess",
         Some(PROJECT_B),
-        fx.proc_b.as_uuid(),
-        Revision::new(1),
-        json!({"process_id": fx.proc_b, "reason": "cross project"}),
+        proc_b.as_uuid(),
+        Revision::new(proc_b_proj.revision),
+        json!({"process_id": proc_b, "reason": "cross project"}),
     );
     assert_scope_denied(h.scoped.send_command(&cmd_stop_b).await);
 
     let cmd_stop = h.build_cmd(
         "StopProcess",
         Some(PROJECT_A),
-        fx.term_a.as_uuid(),
-        Revision::new(1),
+        term_a.as_uuid(),
+        Revision::new(proc_proj.revision),
         json!({
-            "process_id": fx.proc_live,
-            "terminal_id": fx.term_a,
-            "lease_id": fx.lease_a,
-            "fence": 3,
+            "process_id": proc_live,
+            "terminal_id": term_a,
+            "lease_id": proc_proj.lease_id,
+            "fence": proc_proj.resource_fence,
+            "grace_timeout_ms": 1000,
             "reason": "arrêt propre"
         }),
     );
@@ -1060,6 +1303,80 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     assert_eq!(stop_rcpt.state, ReceiptState::Completed);
     let stop_replay = h.replay_admin(&cmd_stop).await;
     assert_eq!(stop_replay.receipt_id, stop_rcpt.receipt_id);
+    // E2 : muter grace_timeout_ms sur rejeu du même command_id doit renvoyer IdempotencyConflict
+    let mut stop_mutated = cmd_stop.clone();
+    stop_mutated.request_id = RequestId::from_u128(h.alloc_id());
+    stop_mutated
+        .payload
+        .insert("grace_timeout_ms".to_owned(), json!(0));
+    assert_idempotency_conflict(h.admin.send_command(&stop_mutated).await);
+
+    // E7 : StopProcess ciblé uniquement par process_run_uuid (avec process_id=None, terminal_id=None)
+    let term_a_run = TerminalId::from_u128(0x3ba2_0094);
+    let proc_run_target = h
+        .acquire_live_terminal(PROJECT_A, fx.mission_a, term_a_run, 2, "shell-run-uuid")
+        .await;
+    let run_uuid_parsed: ProcessRunUuid = proc_run_target.process_run_uuid.parse().unwrap();
+    let cmd_stop_by_run = h.build_cmd(
+        "StopProcess",
+        Some(PROJECT_A),
+        run_uuid_parsed.as_uuid(),
+        Revision::new(proc_run_target.revision),
+        json!({
+            "process_run_uuid": run_uuid_parsed,
+            "grace_timeout_ms": 0,
+            "reason": "arrêt par process_run_uuid seul"
+        }),
+    );
+    let run_stop_rcpt = h.admin.send_command(&cmd_stop_by_run).await.unwrap();
+    assert_eq!(run_stop_rcpt.aggregate_id.to_string(), proc_run_target.process_id);
+
+    // Vérifier qu'une erreur RPC process-host journalise et crée une alerte visible (E7)
+    let term_a_broken = TerminalId::from_u128(0x3ba2_0095);
+    let proc_broken = h
+        .acquire_live_terminal(PROJECT_A, fx.mission_a, term_a_broken, 2, "shell-broken-host")
+        .await;
+    if let Some(ref host_id) = proc_broken.host_id {
+        let sock_path = h
+            .data
+            .path()
+            .join("process-hosts")
+            .join(host_id)
+            .join("host.sock");
+        let _ = std::fs::remove_file(sock_path);
+    }
+    let cmd_stop_broken = h.build_cmd(
+        "StopProcess",
+        Some(PROJECT_A),
+        term_a_broken.as_uuid(),
+        Revision::new(proc_broken.revision),
+        json!({
+            "terminal_id": term_a_broken,
+            "grace_timeout_ms": 0,
+            "reason": "test alerte rpc host absent"
+        }),
+    );
+    h.admin.send_command(&cmd_stop_broken).await.unwrap();
+    let (_, alerts_after_host_err): (_, ListAlertsResponse) = h
+        .query_ok(true, "ListAlerts", Some(PROJECT_A), json!({"state": "active"}))
+        .await;
+    assert!(
+        alerts_after_host_err
+            .items
+            .iter()
+            .any(|a| a.alert_id == format!("stop-process-host-signal:{}", proc_broken.process_id)),
+        "alerte attendue en cas d'échec RPC process-host (E7)"
+    );
+
+    // Stopper term_b proprement avant fin du test
+    let cmd_stop_b_ok = h.build_cmd(
+        "StopProcess",
+        Some(PROJECT_B),
+        term_b.as_uuid(),
+        Revision::new(proc_b_proj.revision),
+        json!({"terminal_id": term_b, "grace_timeout_ms": 0, "reason": "cleanup"}),
+    );
+    h.admin.send_command(&cmd_stop_b_ok).await.unwrap();
 
     // 18. RetireWorktree (+ dirty refusal + clean retirement + replay even after dir change)
     let cmd_retire_dirty = h.build_cmd(
@@ -1111,6 +1428,14 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     std::fs::write(fx.wt_clean_dir.join("after-retire.txt"), "post").unwrap();
     let ret_replay = h.replay_admin(&cmd_retire).await;
     assert_eq!(ret_replay.receipt_id, ret_rcpt.receipt_id);
+    // E2 : muter path sur rejeu doit renvoyer IdempotencyConflict
+    let mut ret_mut = cmd_retire.clone();
+    ret_mut.request_id = RequestId::from_u128(h.alloc_id());
+    ret_mut
+        .payload
+        .insert("path".to_owned(), json!("/tmp/mutated-path"));
+    assert_idempotency_conflict(h.admin.send_command(&ret_mut).await);
+
     let (_, ws_after): (_, WorkspaceProjection) = h
         .query_ok(
             true,
@@ -1124,7 +1449,21 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         unleash_protocol::dto::WorkspaceState::Retired
     );
 
-    // 19. RequestContextCompaction (+ replay + ScopeDenied)
+    // 19. RequestContextCompaction (+ prévalidation CAS avant écriture B2 + succès + replay + E2)
+    let cmd_cmp_bad_rev = h.build_cmd(
+        "RequestContextCompaction",
+        Some(PROJECT_A),
+        fx.sess_a.as_uuid(),
+        Revision::new(99),
+        json!({
+            "session_id": fx.sess_a,
+            "manifest_id": fx.man_a2,
+            "strategy": "summary",
+            "reason": "mauvaise révision"
+        }),
+    );
+    assert!(h.admin.send_command(&cmd_cmp_bad_rev).await.is_err());
+
     let cmd_compact = h.build_cmd(
         "RequestContextCompaction",
         Some(PROJECT_A),
@@ -1147,6 +1486,14 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     let cmp_rcpt = h.admin.send_command(&cmd_compact).await.unwrap();
     let cmp_replay = h.replay_admin(&cmd_compact).await;
     assert_eq!(cmp_replay.receipt_id, cmp_rcpt.receipt_id);
+    // E2 : muter target_token_budget sur rejeu doit renvoyer IdempotencyConflict
+    let mut cmp_mut = cmd_compact.clone();
+    cmp_mut.request_id = RequestId::from_u128(h.alloc_id());
+    cmp_mut
+        .payload
+        .insert("target_token_budget".to_owned(), json!(8192));
+    assert_idempotency_conflict(h.admin.send_command(&cmp_mut).await);
+
     let (_, new_head): (_, ContextManifestProjection) = h
         .query_ok(
             true,
@@ -1161,7 +1508,19 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         Some(fx.man_a2.to_string().as_str())
     );
 
+    let db_path = h.db_path();
     h.handle.shutdown_graceful("test fini").await.unwrap();
+
+    // Vérifier B2 en lecture seule : aucun objet CAS orphelin créé pour cmd_cmp_bad_rev
+    let ro = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let live_objs: i64 = ro
+        .query_row(
+            "SELECT COUNT(*) FROM object_references WHERE owner_kind = 'context_manifest' AND state = 'live'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(live_objs, 1, "seule la compaction réussie doit laisser une référence CAS live (B2)");
 }
 
 struct SecurityFixtureIds {
@@ -1175,170 +1534,167 @@ struct SecurityFixtureIds {
     inv_wait: InvocationId,
     inv_done: InvocationId,
     inv_b: InvocationId,
+    agent_b: AgentId,
     man_a: ManifestId,
     obj_digest: Sha256Digest,
 }
 
-fn seed_security_fixtures(db_path: &Path) -> SecurityFixtureIds {
-    let mut conn = open_rw_conn(db_path);
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
+fn seed_security_fixtures_offline(data_root: &Path) -> SecurityFixtureIds {
+    let store = UnleashStore::open(StoreConfig::new(data_root)).unwrap();
+    store.initialize_daemon_principals().unwrap();
+    create_projects_in_store(&store);
 
-    let (auth_gen, daemon_epoch): (String, i64) = tx
-        .query_row(
-            "SELECT authority_generation, daemon_epoch FROM daemon_state WHERE singleton = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    let trigger_ev: String = tx
-        .query_row(
-            "SELECT event_id FROM events ORDER BY sequence ASC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let now_ms = 1_700_000_100_000_i64;
+    let daemon = store.daemon_state().unwrap();
+    let auth_gen = daemon.authority_generation.to_string();
+    let daemon_epoch = i64::try_from(daemon.daemon_epoch.as_u64()).unwrap();
+
     let obj_digest = Sha256Digest::from_bytes(b"sec-obj-live");
-    let obj_s = obj_digest.as_prefixed_str();
-    let purged_s = Sha256Digest::from_bytes(b"sec-obj-purged").as_prefixed_str();
     let approval_digest = Sha256Digest::from_bytes(b"approval-payload-v1");
-
-    tx.execute(
-        "INSERT INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
-         VALUES('uid:fixture-sec', 'user', 'actor:fixture-sec', 'active', ?1)",
-        [now_ms],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO object_records(object_hash, object_generation, relative_path, byte_length, media_type, state, created_at_ms, project_id)
-         VALUES(?1, 1, 'objects/sec-live', 32, 'application/json', 'live', ?2, ?3)",
-        params![obj_s, now_ms, PROJECT_A.to_string()],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO object_records(object_hash, object_generation, relative_path, byte_length, media_type, state, created_at_ms, project_id)
-         VALUES(?1, 1, 'objects/sec-purged', 32, 'application/json', 'tombstone', ?2, ?3)",
-        params![purged_s, now_ms, PROJECT_A.to_string()],
-    )
-    .unwrap();
-
     let n1_a = AgentId::from_u128(0x3ba3_0001);
     let n1_b = AgentId::from_u128(0x3ba3_0002);
-    for (aid, pid) in [(n1_a, PROJECT_A), (n1_b, PROJECT_B)] {
-        tx.execute(
-            "INSERT INTO agents(agent_id, level, project_id, state, revision)
-             VALUES(?1, 'N+1', ?2, 'active', 1)",
-            params![aid.to_string(), pid.to_string()],
-        )
-        .unwrap();
-    }
     let sess_a = SessionId::from_u128(0x3ba3_0010);
     let sess_b = SessionId::from_u128(0x3ba3_0011);
-    for (sid, aid) in [(sess_a, n1_a), (sess_b, n1_b)] {
-        tx.execute(
-            "INSERT INTO sessions(session_id, agent_id, head_manifest_id, revision, state, created_at_ms)
-             VALUES(?1, ?2, NULL, 1, 'open', ?3)",
-            params![sid.to_string(), aid.to_string(), now_ms],
-        )
-        .unwrap();
-    }
     let man_a = ManifestId::from_u128(0x3ba3_0020);
     let man_b = ManifestId::from_u128(0x3ba3_0021);
-    for (mid, sid) in [(man_a, sess_a), (man_b, sess_b)] {
-        tx.execute(
-            "INSERT INTO context_manifests(manifest_id, session_id, parent_manifest_id, base_session_revision, content_hash, schema_version, created_at_ms)
-             VALUES(?1, ?2, NULL, 0, ?3, 1, ?4)",
-            params![mid.to_string(), sid.to_string(), obj_s, now_ms],
-        )
-        .unwrap();
-    }
-    tx.execute(
-        "INSERT INTO effective_bundles(bundle_hash, schema_version, role_version_id, requested_model_profile_version_id, allowed_model_policy_hash, initial_context_manifest_id, scope_id, scope_revision, content_object_hash)
-         VALUES(?1, 1, 'role:sec:v1', 'prof:v1', ?1, ?2, ?3, 1, ?1)",
-        params![obj_s, man_a.to_string(), PROJECT_A.to_string()],
-    )
-    .unwrap();
-
     let inv_wait = InvocationId::from_u128(0x3ba3_0030);
     let inv_done = InvocationId::from_u128(0x3ba3_0031);
     let inv_b = InvocationId::from_u128(0x3ba3_0032);
-    for (iid, aid, sid, mid, st) in [
-        (inv_wait, n1_a, sess_a, man_a, "waiting_durable"),
-        (inv_done, n1_a, sess_a, man_a, "completed"),
-        (inv_b, n1_b, sess_b, man_b, "waiting_durable"),
-    ] {
-        tx.execute(
-            "INSERT INTO invocations(invocation_id, agent_id, session_id, trigger_event_id, effective_bundle_hash, context_manifest_id, state, wait_reason, admission_class, revision, created_at_ms)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 1, ?8)",
-            params![iid.to_string(), aid.to_string(), sid.to_string(), trigger_ev, obj_s, mid.to_string(), st, now_ms],
-        )
-        .unwrap();
-    }
-
     let act_approval = ActionId::from_u128(0x3ba3_0040);
     let act_unk_rec = ActionId::from_u128(0x3ba3_0041);
     let act_unk_disp = ActionId::from_u128(0x3ba3_0042);
     let act_b = ActionId::from_u128(0x3ba3_0043);
-    for (aid, pid, st, scope, digest, auth_ref) in [
-        (
-            act_approval,
-            PROJECT_A,
-            "approval_required",
-            Some("scope:write:ext"),
-            approval_digest.as_prefixed_str(),
-            None,
-        ),
-        (
-            act_unk_rec,
-            PROJECT_A,
-            "outcome_unknown",
-            None,
-            obj_s.clone(),
-            Some("auth-rec"),
-        ),
-        (
-            act_unk_disp,
-            PROJECT_A,
-            "outcome_unknown",
-            None,
-            obj_s.clone(),
-            Some("auth-disp"),
-        ),
-        (
-            act_b,
-            PROJECT_B,
-            "outcome_unknown",
-            None,
-            obj_s.clone(),
-            Some("auth-b"),
-        ),
-    ] {
-        tx.execute(
-            "INSERT INTO actions(action_id, origin_kind, control_principal_id, action_type, payload_hash, authorization_ref, approval_scope, policy_revision, authority_generation, daemon_epoch, fence, state, reconcile_strategy, revision, created_at_ms, project_id, updated_at_ms)
-             VALUES(?1, 'control_plane', 'uid:fixture-sec', 'connector_write', ?2, ?3, ?4, 1, ?5, ?6, 1, ?7, 'observe_then_decide', 1, ?8, ?9, ?8)",
-            params![aid.to_string(), digest, auth_ref, scope, auth_gen, daemon_epoch, st, now_ms, pid.to_string()],
-        )
-        .unwrap();
-    }
-
     let ev_avail = EvidenceId::from_u128(0x3ba3_0050);
     let ev_purged = EvidenceId::from_u128(0x3ba3_0051);
-    tx.execute(
-        "INSERT INTO evidence(evidence_id, kind, action_id, object_hash, producer_id, observed_at_ms, schema_version, availability)
-         VALUES(?1, 'observation', ?2, ?3, 'probe', ?4, 1, 'available')",
-        params![ev_avail.to_string(), act_unk_rec.to_string(), obj_s, now_ms],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO evidence(evidence_id, kind, action_id, object_hash, producer_id, observed_at_ms, schema_version, availability)
-         VALUES(?1, 'observation', ?2, ?3, 'probe', ?4, 1, 'purged')",
-        params![ev_purged.to_string(), act_unk_rec.to_string(), purged_s, now_ms],
-    )
-    .unwrap();
 
-    tx.commit().unwrap();
+    let obj_s = obj_digest.as_prefixed_str();
+    let purged_s = Sha256Digest::from_bytes(b"sec-obj-purged").as_prefixed_str();
+    let approval_dig_s = approval_digest.as_prefixed_str();
+
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let now_ms = now.as_i64();
+            let trigger_ev: String = tx.query_row(
+                "SELECT event_id FROM events ORDER BY sequence ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+
+            tx.execute(
+                "INSERT INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                 VALUES('uid:fixture-sec', 'user', 'actor:fixture-sec', 'active', ?1)",
+                [now_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO object_records(object_hash, object_generation, relative_path, byte_length, media_type, state, created_at_ms, project_id)
+                 VALUES(?1, 1, 'objects/sec-live', 32, 'application/json', 'live', ?2, ?3)",
+                params![obj_s, now_ms, PROJECT_A.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO object_records(object_hash, object_generation, relative_path, byte_length, media_type, state, created_at_ms, project_id)
+                 VALUES(?1, 1, 'objects/sec-purged', 32, 'application/json', 'tombstone', ?2, ?3)",
+                params![purged_s, now_ms, PROJECT_A.to_string()],
+            )?;
+
+            for (aid, pid) in [(n1_a, PROJECT_A), (n1_b, PROJECT_B)] {
+                tx.execute(
+                    "INSERT INTO agents(agent_id, level, organization_parent_id, created_by_agent_id, project_id, state, revision)
+                     VALUES(?1, 'N+1', NULL, NULL, ?2, 'active', 1)",
+                    params![aid.to_string(), pid.to_string()],
+                )?;
+            }
+            for (sid, aid) in [(sess_a, n1_a), (sess_b, n1_b)] {
+                tx.execute(
+                    "INSERT INTO sessions(session_id, agent_id, head_manifest_id, revision, state, created_at_ms)
+                     VALUES(?1, ?2, NULL, 1, 'open', ?3)",
+                    params![sid.to_string(), aid.to_string(), now_ms],
+                )?;
+            }
+            for (mid, sid) in [(man_a, sess_a), (man_b, sess_b)] {
+                tx.execute(
+                    "INSERT INTO context_manifests(manifest_id, session_id, parent_manifest_id, base_session_revision, content_hash, schema_version, created_at_ms)
+                     VALUES(?1, ?2, NULL, 0, ?3, 1, ?4)",
+                    params![mid.to_string(), sid.to_string(), obj_s, now_ms],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO workflow_versions(workflow_version_id, schema_version, visibility, content_hash, created_at_ms, publication_project_id)
+                 VALUES('wfv-sec-1', 1, 'published', ?1, ?2, ?3)",
+                params![obj_s, now_ms, PROJECT_A.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO effective_bundles(bundle_hash, schema_version, role_version_id, workflow_version_id, requested_model_profile_version_id, allowed_model_policy_hash, initial_context_manifest_id, scope_id, scope_revision, content_object_hash)
+                 VALUES(?1, 1, 'role:sec:v1', 'wfv-sec-1', 'prof:sec', ?1, ?2, ?3, 1, ?1)",
+                params![obj_s, man_a.to_string(), PROJECT_A.to_string()],
+            )?;
+
+            for (iid, aid, sid, mid, st, wr) in [
+                (inv_wait, n1_a, sess_a, man_a, "waiting_durable", Some("timer")),
+                (inv_done, n1_a, sess_a, man_a, "completed", None),
+                (inv_b, n1_b, sess_b, man_b, "waiting_durable", Some("timer")),
+            ] {
+                tx.execute(
+                    "INSERT INTO invocations(invocation_id, agent_id, session_id, trigger_event_id, effective_bundle_hash, context_manifest_id, state, wait_reason, admission_class, revision, created_at_ms)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 1, ?9)",
+                    params![iid.to_string(), aid.to_string(), sid.to_string(), trigger_ev, obj_s, mid.to_string(), st, wr, now_ms],
+                )?;
+            }
+
+            for (aid, pid, st, scope, digest, auth_ref) in [
+                (
+                    act_approval,
+                    PROJECT_A,
+                    "awaiting_approval",
+                    Some("scope:write:ext"),
+                    approval_dig_s,
+                    Some("auth-app"),
+                ),
+                (
+                    act_unk_rec,
+                    PROJECT_A,
+                    "outcome_unknown",
+                    None,
+                    obj_s.clone(),
+                    Some("auth-rec"),
+                ),
+                (
+                    act_unk_disp,
+                    PROJECT_A,
+                    "outcome_unknown",
+                    None,
+                    obj_s.clone(),
+                    Some("auth-disp"),
+                ),
+                (
+                    act_b,
+                    PROJECT_B,
+                    "outcome_unknown",
+                    None,
+                    obj_s.clone(),
+                    Some("auth-b"),
+                ),
+            ] {
+                tx.execute(
+                    "INSERT INTO actions(action_id, origin_kind, control_principal_id, action_type, payload_hash, authorization_ref, approval_scope, policy_revision, authority_generation, daemon_epoch, fence, state, reconcile_strategy, revision, created_at_ms, project_id, updated_at_ms)
+                     VALUES(?1, 'control_plane', 'uid:fixture-sec', 'connector_write', ?2, ?3, ?4, 1, ?5, ?6, 1, ?7, 'observe_then_decide', 1, ?8, ?9, ?8)",
+                    params![aid.to_string(), digest, auth_ref, scope, auth_gen, daemon_epoch, st, now_ms, pid.to_string()],
+                )?;
+            }
+
+            tx.execute(
+                "INSERT INTO evidence(evidence_id, kind, action_id, object_hash, producer_id, observed_at_ms, schema_version, availability)
+                 VALUES(?1, 'observation', ?2, ?3, 'probe', ?4, 1, 'available')",
+                params![ev_avail.to_string(), act_unk_rec.to_string(), obj_s, now_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO evidence(evidence_id, kind, action_id, object_hash, producer_id, observed_at_ms, schema_version, availability)
+                 VALUES(?1, 'observation', ?2, ?3, 'probe', ?4, 1, 'purged')",
+                params![ev_purged.to_string(), act_unk_rec.to_string(), purged_s, now_ms],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.shutdown().unwrap();
+
     SecurityFixtureIds {
         act_approval,
         approval_digest,
@@ -1350,6 +1706,7 @@ fn seed_security_fixtures(db_path: &Path) -> SecurityFixtureIds {
         inv_wait,
         inv_done,
         inv_b,
+        agent_b: n1_b,
         man_a,
         obj_digest,
     }
@@ -1357,20 +1714,26 @@ fn seed_security_fixtures(db_path: &Path) -> SecurityFixtureIds {
 
 #[tokio::test]
 async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resume() {
-    let mut h = DaemonHarness::start("3ba-sec").await;
-    h.create_projects().await;
-    let fx = seed_security_fixtures(&h.db_path());
+    let (mut h, fx) =
+        DaemonHarness::start_with_seed_res("3ba-sec", seed_security_fixtures_offline).await;
 
-    // 1. BeginSecretImport (rejet secret brut + succès + rejeu + ScopeDenied)
+    // 1. BeginSecretImport (rejet secrets bruts étendus M4 + succès + rejeu + ScopeDenied)
     let import_id = Uuid::from_u128(0x3ba4_0001);
-    let bad_raw = h.build_cmd(
-        "BeginSecretImport",
-        Some(PROJECT_A),
-        import_id,
-        Revision::INITIAL,
-        json!({"namespace": "sk-live-secret-999", "purpose": "api_key", "target_kind": "provider_profile"}),
-    );
-    assert_invalid_no_echo_cmd(h.admin.send_command(&bad_raw).await, "sk-live-secret-999");
+    for raw_secret in [
+        "sk-live-secret-999",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "glpat-abcdef123456",
+        "ya29.a0AfH6SM_token",
+    ] {
+        let bad_raw = h.build_cmd(
+            "BeginSecretImport",
+            Some(PROJECT_A),
+            import_id,
+            Revision::INITIAL,
+            json!({"namespace": raw_secret, "purpose": "api_key", "target_kind": "provider_profile"}),
+        );
+        assert_invalid_no_echo_cmd(h.admin.send_command(&bad_raw).await, raw_secret);
+    }
 
     let cmd_begin = h.build_cmd(
         "BeginSecretImport",
@@ -1401,21 +1764,27 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
     );
     assert_scope_denied(h.scoped.send_command(&cmd_begin_b).await);
 
-    // 2. SetSecretReference (rejet secret brut + succès opaque + rejeu)
+    // 2. SetSecretReference (rejet secrets bruts M4 + succès opaque + interdiction écrasement global E3 + rejeu)
     let sref_uuid = Uuid::from_u128(0x3ba4_0010);
-    let bad_set = h.build_cmd(
-        "SetSecretReference",
-        Some(PROJECT_A),
-        sref_uuid,
-        Revision::INITIAL,
-        json!({
-            "opaque_secret_ref": "sk-secret-raw-token",
-            "target_kind": "provider_profile",
-            "target_id": "prof-a",
-            "scope_kind": "project"
-        }),
-    );
-    assert_invalid_no_echo_cmd(h.admin.send_command(&bad_set).await, "sk-secret-raw-token");
+    for raw_tok in [
+        "sk-secret-raw-token",
+        "Bearer live-token-value",
+        "-----BEGIN PRIVATE KEY-----",
+    ] {
+        let bad_set = h.build_cmd(
+            "SetSecretReference",
+            Some(PROJECT_A),
+            sref_uuid,
+            Revision::INITIAL,
+            json!({
+                "opaque_secret_ref": raw_tok,
+                "target_kind": "provider_profile",
+                "target_id": "prof-a",
+                "scope_kind": "project"
+            }),
+        );
+        assert_invalid_no_echo_cmd(h.admin.send_command(&bad_set).await, raw_tok);
+    }
 
     let opaque_marker = "keychain://ovpt/test/prof-a-opaque";
     let cmd_set = h.build_cmd(
@@ -1443,6 +1812,22 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         h.replay_admin(&cmd_set).await.receipt_id,
         set_rcpt.receipt_id
     );
+
+    let cmd_overwrite_global = h.build_cmd(
+        "SetSecretReference",
+        None,
+        sref_uuid,
+        Revision::new(1),
+        json!({
+            "opaque_secret_ref": "keychain://ovpt/test/global-override",
+            "target_kind": "provider_profile",
+            "target_id": "prof-a",
+            "scope_kind": "user",
+            "scope_id": "default",
+            "reason": "tentative ecrasement global"
+        }),
+    );
+    assert_invalid_no_echo_cmd(h.admin.send_command(&cmd_overwrite_global).await, "NO_MARK");
 
     // 3. GetSecretReferenceStatus (INV-048: aucune opaque_secret_ref ni secret brut exposé)
     let (resp, status_res): (_, GetSecretReferenceStatusResponse) = h
@@ -1497,7 +1882,7 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         RemoteRevocationState::Pending
     );
 
-    // 5. ResolveActionApproval (refus digest divergent + succès approve + rejeu + ScopeDenied)
+    // 5. ResolveActionApproval (refus digest divergent + succès approve + rejeu)
     let bad_approval = h.build_cmd(
         "ResolveActionApproval",
         Some(PROJECT_A),
@@ -1532,7 +1917,7 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         app_rcpt.receipt_id
     );
 
-    // 6. ReconcileAction (INV-035: observation_unavailable laisse outcome_unknown, confirmed_success exige preuve dispo)
+    // 6. ReconcileAction (INV-035 + E5: refuse Sha256Digest littéral hors table evidence, refuse purgée, exige preuve dispo en base)
     let cmd_rec_unavail = h.build_cmd(
         "ReconcileAction",
         Some(PROJECT_A),
@@ -1545,6 +1930,20 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         }),
     );
     h.admin.send_command(&cmd_rec_unavail).await.unwrap();
+
+    let cmd_rec_fake_digest = h.build_cmd(
+        "ReconcileAction",
+        Some(PROJECT_A),
+        fx.act_unk_rec.as_uuid(),
+        Revision::new(2),
+        json!({
+            "action_id": fx.act_unk_rec,
+            "outcome": "confirmed_success",
+            "evidence_ref": Sha256Digest::from_bytes(b"digest-sans-preuve").as_prefixed_str(),
+            "reason": "digest littéral inexistant dans evidence"
+        }),
+    );
+    assert!(h.admin.send_command(&cmd_rec_fake_digest).await.is_err());
 
     let cmd_rec_no_ev = h.build_cmd(
         "ReconcileAction",
@@ -1578,7 +1977,21 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         rec_rcpt.receipt_id
     );
 
-    // 7. ResolveActionOutcome (INV-035: garde actions.state == 'outcome_unknown')
+    // 7. ResolveActionOutcome (INV-035 + E5: refuse "preuve-manuelle" sans preuve en base, non-oracle E3)
+    let cmd_res_fake_manual = h.build_cmd(
+        "ResolveActionOutcome",
+        Some(PROJECT_A),
+        fx.act_unk_disp.as_uuid(),
+        Revision::new(1),
+        json!({
+            "action_id": fx.act_unk_disp,
+            "disposition": "external_effect_confirmed_by_evidence",
+            "evidence_ref": "preuve-manuelle",
+            "reason": "chaine arbitraire sans preuve DB"
+        }),
+    );
+    assert!(h.admin.send_command(&cmd_res_fake_manual).await.is_err());
+
     let cmd_res_out = h.build_cmd(
         "ResolveActionOutcome",
         Some(PROJECT_A),
@@ -1604,12 +2017,12 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         json!({
             "action_id": fx.act_b,
             "disposition": "acknowledge_unknown",
-            "reason": "cross project should deny"
+            "reason": "cross project hidden"
         }),
     );
-    assert_scope_denied(h.scoped.send_command(&cmd_res_b).await);
+    assert_not_found_or_hidden(h.scoped.send_command(&cmd_res_b).await);
 
-    // 8. ResumeRecoveredInvocation (budget_verified=false refusé, completed refusé, waiting_durable -> queued)
+    // 8. ResumeRecoveredInvocation (budget_verified=false refusé, completed refusé, waiting_durable -> queued + non-oracle E3)
     let bad_budget = h.build_cmd(
         "ResumeRecoveredInvocation",
         Some(PROJECT_A),
@@ -1657,9 +2070,24 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         Revision::new(1),
         json!({"invocation_id": fx.inv_b, "budget_verified": true, "reason": "cross"}),
     );
-    assert_scope_denied(h.scoped.send_command(&cmd_inv_b).await);
+    assert_not_found_or_hidden(h.scoped.send_command(&cmd_inv_b).await);
 
-    // 9, 10, 11. SuspendSubject -> ResumeSubject -> RevokeSubject -> ResumeSubject refusé (SubjectRevoked)
+    // 9, 10, 11. SuspendSubject -> ResumeSubject -> RevokeSubject -> ResumeSubject refusé (SubjectRevoked) + propriété projet E3
+    let cmd_susp_foreign = h.build_cmd(
+        "SuspendSubject",
+        Some(PROJECT_A),
+        Uuid::from_u128(0x3ba4_0098),
+        Revision::INITIAL,
+        json!({
+            "subject_kind": "agent",
+            "subject_id": fx.agent_b.to_string(),
+            "scope_kind": "project",
+            "scope_id": PROJECT_A.to_string(),
+            "reason": "agent appartenant à B"
+        }),
+    );
+    assert_not_found_or_hidden(h.admin.send_command(&cmd_susp_foreign).await);
+
     let subj_agg = Uuid::from_u128(0x3ba4_0099);
     let cmd_susp = h.build_cmd(
         "SuspendSubject",
@@ -1730,7 +2158,7 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         other => panic!("SubjectRevoked attendu, reçu: {other:?}"),
     }
 
-    // 12. RecordDeclassificationDecision (+ validation valid_until_ms + ScopeDenied cross-project)
+    // 12. RecordDeclassificationDecision (+ validation valid_until_ms + ScopeDenied cross-project + GetContextManifest declassification_refs)
     let dec_id = Uuid::from_u128(0x3ba4_0120);
     let bad_declass = h.build_cmd(
         "RecordDeclassificationDecision",
@@ -1795,8 +2223,10 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         .await;
     assert_eq!(dec_manifest.declassification_refs.len(), 1);
 
-    // Vérification finale SQLite des invariants de persistance (`outcome_unknown`, `authorized`, `observed_success`, `queued`).
-    let conn = Connection::open_with_flags(h.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let db_path = h.db_path();
+    h.handle.shutdown_graceful("test fini").await.unwrap();
+
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let app_st: String = conn
         .query_row(
             "SELECT state FROM actions WHERE action_id = ?1",
@@ -1830,8 +2260,6 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         )
         .unwrap();
     assert_eq!(inv_st, "queued");
-
-    h.handle.shutdown_graceful("test fini").await.unwrap();
 }
 
 #[tokio::test]
@@ -1864,7 +2292,42 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
     .expect("sauvegarde complétée attendue");
     let manifest_digest: Sha256Digest = manifest_digest_str.parse().unwrap();
 
-    // 13. ValidateBackup (ScopeDenied + wrong digest + path traversal + succès + rejeu)
+    // Créer une copie corrompue (violation FK) dans backups/ pour tester check_fk = true sur RestoreBackup (E4)
+    let corrupt_bkp_id = BackupId::from_u128(0x3ba5_0099);
+    let src_dir = h.data.path().join("backups").join(backup_id.to_string());
+    let bad_dir = h.data.path().join("backups").join(corrupt_bkp_id.to_string());
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    for entry in std::fs::read_dir(&src_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if entry.file_type().unwrap().is_dir() {
+            let sub_dst = bad_dir.join(&name);
+            std::fs::create_dir_all(&sub_dst).unwrap();
+        } else {
+            std::fs::copy(entry.path(), bad_dir.join(&name)).unwrap();
+        }
+    }
+    // Mettre à jour backup_id dans manifest.json et casser une FK dans db.sqlite (désactivation FK temporaire sur copie isolée)
+    let bad_manifest_path = bad_dir.join("manifest.json");
+    let mut bad_manifest: Value =
+        serde_json::from_slice(&std::fs::read(&bad_manifest_path).unwrap()).unwrap();
+    bad_manifest["backup_id"] = json!(corrupt_bkp_id.to_string());
+    std::fs::write(
+        &bad_manifest_path,
+        serde_json::to_vec_pretty(&bad_manifest).unwrap(),
+    )
+    .unwrap();
+    let bad_conn = Connection::open(bad_dir.join("db.sqlite")).unwrap();
+    bad_conn
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO context_manifests(manifest_id, session_id, parent_manifest_id, base_session_revision, content_hash, schema_version, created_at_ms)
+             VALUES('bad-man-fk', 'missing-session-fk', NULL, 0, 'sha256:0000000000000000000000000000000000000000000000000000000000000000', 1, 1);",
+        )
+        .unwrap();
+    drop(bad_conn);
+
+    // 13. ValidateBackup (ScopeDenied + wrong digest + path traversal + non-oracle FS + nil aggregate_id + FK cassée + succès + rejeu)
     let val_scoped = h.build_cmd(
         "ValidateBackup",
         Some(PROJECT_A),
@@ -1873,6 +2336,15 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
         json!({"backup_id": backup_id}),
     );
     assert_scope_denied(h.scoped.send_command(&val_scoped).await);
+
+    let val_nil_agg = h.build_cmd(
+        "ValidateBackup",
+        None,
+        Uuid::nil(),
+        Revision::INITIAL,
+        json!({"backup_id": backup_id}),
+    );
+    assert!(h.admin.send_command(&val_nil_agg).await.is_err());
 
     let val_bad_digest = h.build_cmd(
         "ValidateBackup",
@@ -1894,6 +2366,15 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
         json!({"backup_id": backup_id, "manifest_path": "../../etc/passwd"}),
     );
     assert!(h.admin.send_command(&val_traversal).await.is_err());
+
+    let val_outside_oracle = h.build_cmd(
+        "ValidateBackup",
+        None,
+        backup_id.as_uuid(),
+        Revision::INITIAL,
+        json!({"backup_id": backup_id, "manifest_path": "/tmp/definitely-absent-ovpt-oracle/manifest.json"}),
+    );
+    assert_scope_denied(h.admin.send_command(&val_outside_oracle).await);
 
     let cmd_validate = h.build_cmd(
         "ValidateBackup",
@@ -1918,7 +2399,41 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
         val_rcpt.receipt_id
     );
 
-    // 14. RestoreBackup (confirm=false refusé + ScopeDenied + bascule ReadOnlyRecovery + nouvelle lignée + rejeu)
+    // 14. RestoreBackup (check_fk=true E4 + confirm=false + nil agg + bad revision + ScopeDenied + non-oracle + ReadOnlyRecovery + nouvelle lignée + rejeu)
+    let rest_corrupt_fk = h.build_cmd(
+        "RestoreBackup",
+        None,
+        corrupt_bkp_id.as_uuid(),
+        Revision::INITIAL,
+        json!({
+            "backup_id": corrupt_bkp_id,
+            "confirm_exclusive_recovery": true,
+            "manifest_path": bad_manifest_path.to_string_lossy()
+        }),
+    );
+    assert!(
+        h.admin.send_command(&rest_corrupt_fk).await.is_err(),
+        "RestoreBackup doit refuser une sauvegarde avec violations FK (check_fk=true E4)"
+    );
+
+    let rest_nil = h.build_cmd(
+        "RestoreBackup",
+        None,
+        Uuid::nil(),
+        Revision::INITIAL,
+        json!({"backup_id": backup_id, "confirm_exclusive_recovery": true}),
+    );
+    assert!(h.admin.send_command(&rest_nil).await.is_err());
+
+    let rest_bad_rev = h.build_cmd(
+        "RestoreBackup",
+        None,
+        backup_id.as_uuid(),
+        Revision::new(7),
+        json!({"backup_id": backup_id, "confirm_exclusive_recovery": true}),
+    );
+    assert!(h.admin.send_command(&rest_bad_rev).await.is_err());
+
     let rest_scoped = h.build_cmd(
         "RestoreBackup",
         Some(PROJECT_A),
@@ -1958,6 +2473,20 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
     let replay_restore = h.replay_admin(&cmd_restore).await;
     assert_eq!(replay_restore.receipt_id, restore_rcpt.receipt_id);
 
+    // S2 : une seconde nouvelle restauration alors que déjà en ReadOnlyRecovery doit être refusée
+    let cmd_second_restore = h.build_cmd(
+        "RestoreBackup",
+        None,
+        backup_id.as_uuid(),
+        Revision::INITIAL,
+        json!({
+            "backup_id": backup_id,
+            "confirm_exclusive_recovery": true,
+            "reason": "seconde restauration interdite en read_only_recovery"
+        }),
+    );
+    assert!(h.admin.send_command(&cmd_second_restore).await.is_err());
+
     let target_root = h
         .data
         .path()
@@ -1983,6 +2512,365 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
     let status = h.admin.query(&q_status).await.unwrap();
     let mode: DaemonMode = serde_json::from_value(status.result["mode"].clone()).unwrap();
     assert_eq!(mode, DaemonMode::ReadOnlyRecovery);
+
+    let db_path = h.db_path();
+    h.handle.shutdown_graceful("test fini").await.unwrap();
+
+    // Vérifier persistance SQLite de daemon_state.mode = 'read_only_recovery' + restore_requests (E4)
+    let ro = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let db_mode: String = ro
+        .query_row("SELECT mode FROM daemon_state WHERE singleton = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(db_mode, "read_only_recovery");
+    let rr_state: String = ro
+        .query_row(
+            "SELECT state FROM restore_requests WHERE backup_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [backup_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rr_state, "handed_over");
+}
+
+struct AdversarialFixtureIds {
+    inv_purged_man: InvocationId,
+    inv_budget_exhausted: InvocationId,
+    inv_resumable_b: InvocationId,
+    man_b_live: ManifestId,
+    act_a: ActionId,
+    ev_proj_a: EvidenceId,
+    ev_proj_b: EvidenceId,
+    ev_proj_b_neutral: EvidenceId,
+}
+
+fn seed_adversarial_fixtures_offline(data_root: &Path) -> AdversarialFixtureIds {
+    let store = UnleashStore::open(StoreConfig::new(data_root)).unwrap();
+    store.initialize_daemon_principals().unwrap();
+    create_projects_in_store(&store);
+    let daemon = store.daemon_state().unwrap();
+    let auth_gen = daemon.authority_generation.to_string();
+    let daemon_epoch = i64::try_from(daemon.daemon_epoch.as_u64()).unwrap();
+
+    let ag_a = AgentId::from_u128(0x3ba6_0001);
+    let ag_b = AgentId::from_u128(0x3ba6_0002);
+    let sess_a = SessionId::from_u128(0x3ba6_0010);
+    let sess_b = SessionId::from_u128(0x3ba6_0011);
+    let man_live = ManifestId::from_u128(0x3ba6_0020);
+    let man_purged = ManifestId::from_u128(0x3ba6_0021);
+    let man_b_live = ManifestId::from_u128(0x3ba6_0022);
+    let inv_purged_man = InvocationId::from_u128(0x3ba6_0030);
+    let inv_budget_exhausted = InvocationId::from_u128(0x3ba6_0031);
+    let inv_resumable_b = InvocationId::from_u128(0x3ba6_0032);
+    let act_a = ActionId::from_u128(0x3ba6_0040);
+    let act_b = ActionId::from_u128(0x3ba6_0041);
+    let ev_proj_b = EvidenceId::from_u128(0x3ba6_0050);
+    let ev_proj_a = EvidenceId::from_u128(0x3ba6_0051);
+    let ev_proj_b_neutral = EvidenceId::from_u128(0x3ba6_0052);
+
+    let live_s = Sha256Digest::from_bytes(b"adv-live").as_prefixed_str();
+    let purged_s = Sha256Digest::from_bytes(b"adv-purged").as_prefixed_str();
+
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let now_ms = now.as_i64();
+            let trigger_ev: String = tx.query_row(
+                "SELECT event_id FROM events ORDER BY sequence ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                 VALUES('uid:adv', 'user', 'actor:adv', 'active', ?1)",
+                [now_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO object_records(object_hash, object_generation, relative_path, byte_length, media_type, state, created_at_ms, project_id)
+                 VALUES(?1, 1, 'objects/adv-live', 32, 'application/json', 'live', ?2, ?3)",
+                params![live_s, now_ms, PROJECT_A.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO object_records(object_hash, object_generation, relative_path, byte_length, media_type, state, created_at_ms, project_id)
+                 VALUES(?1, 1, 'objects/adv-purged', 32, 'application/json', 'tombstone', ?2, ?3)",
+                params![purged_s, now_ms, PROJECT_A.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO agents(agent_id, level, project_id, state, revision) VALUES(?1, 'N+1', ?2, 'active', 1), (?3, 'N+1', ?4, 'active', 1)",
+                params![ag_a.to_string(), PROJECT_A.to_string(), ag_b.to_string(), PROJECT_B.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO sessions(session_id, agent_id, head_manifest_id, revision, state, created_at_ms)
+                 VALUES(?1, ?2, NULL, 1, 'open', ?3), (?4, ?5, NULL, 1, 'open', ?3)",
+                params![
+                    sess_a.to_string(),
+                    ag_a.to_string(),
+                    now_ms,
+                    sess_b.to_string(),
+                    ag_b.to_string(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO context_manifests(manifest_id, session_id, base_session_revision, content_hash, schema_version, created_at_ms)
+                 VALUES(?1, ?2, 0, ?3, 1, ?4), (?5, ?2, 1, ?6, 1, ?4), (?7, ?8, 0, ?3, 1, ?4)",
+                params![
+                    man_live.to_string(),
+                    sess_a.to_string(),
+                    live_s,
+                    now_ms,
+                    man_purged.to_string(),
+                    purged_s,
+                    man_b_live.to_string(),
+                    sess_b.to_string(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO workflow_versions(workflow_version_id, schema_version, visibility, content_hash, created_at_ms, publication_project_id)
+                 VALUES('wfv-adv', 1, 'published', ?1, ?2, ?3)",
+                params![live_s, now_ms, PROJECT_A.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO effective_bundles(bundle_hash, schema_version, role_version_id, workflow_version_id, requested_model_profile_version_id, allowed_model_policy_hash, initial_context_manifest_id, scope_id, scope_revision, content_object_hash)
+                 VALUES(?1, 1, 'role:adv', 'wfv-adv', 'prof:adv', ?1, ?2, ?3, 1, ?1)",
+                params![live_s, man_live.to_string(), PROJECT_A.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO invocations(invocation_id, agent_id, session_id, trigger_event_id, effective_bundle_hash, context_manifest_id, state, wait_reason, admission_class, revision, created_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'waiting_durable', 'timer', NULL, 1, ?7),
+                       (?8, ?2, ?3, ?4, ?5, ?9, 'waiting_durable', 'timer', NULL, 1, ?7),
+                       (?10, ?11, ?12, ?4, ?5, ?13, 'waiting_durable', 'timer', NULL, 1, ?7)",
+                params![
+                    inv_purged_man.to_string(),
+                    ag_a.to_string(),
+                    sess_a.to_string(),
+                    trigger_ev,
+                    live_s,
+                    man_purged.to_string(),
+                    now_ms,
+                    inv_budget_exhausted.to_string(),
+                    man_live.to_string(),
+                    inv_resumable_b.to_string(),
+                    ag_b.to_string(),
+                    sess_b.to_string(),
+                    man_b_live.to_string(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO budget_accounts(account_id, scope_type, scope_id, currency, limit_micros, spent_micros, reserved_micros, revision)
+                 VALUES('acc-proj-a', 'project', ?1, 'usd_micros', 1000, 700, 300, 1)",
+                [PROJECT_A.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO actions(action_id, origin_kind, control_principal_id, action_type, payload_hash, authorization_ref, policy_revision, authority_generation, daemon_epoch, fence, state, reconcile_strategy, revision, created_at_ms, project_id, updated_at_ms)
+                 VALUES(?1, 'control_plane', 'uid:adv', 'ext_call', ?2, 'auth-a', 1, ?3, ?4, 1, 'outcome_unknown', 'observe_then_decide', 1, ?5, ?6, ?5),
+                       (?7, 'control_plane', 'uid:adv', 'ext_call', ?2, 'auth-b', 1, ?3, ?4, 1, 'outcome_unknown', 'observe_then_decide', 1, ?5, ?8, ?5)",
+                params![
+                    act_a.to_string(),
+                    live_s,
+                    auth_gen,
+                    daemon_epoch,
+                    now_ms,
+                    PROJECT_A.to_string(),
+                    act_b.to_string(),
+                    PROJECT_B.to_string(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO evidence(evidence_id, kind, action_id, object_hash, producer_id, observed_at_ms, schema_version, availability)
+                 VALUES(?1, 'observation', ?2, ?3, 'probe', ?4, 1, 'available'),
+                       (?5, 'observation', ?6, ?3, 'probe', ?4, 1, 'available'),
+                       (?7, 'observation', ?2, ?3, 'probe', ?4, 1, 'available')",
+                params![
+                    ev_proj_b.to_string(),
+                    act_b.to_string(),
+                    live_s,
+                    now_ms,
+                    ev_proj_a.to_string(),
+                    act_a.to_string(),
+                    ev_proj_b_neutral.to_string(),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.shutdown().unwrap();
+
+    AdversarialFixtureIds {
+        inv_purged_man,
+        inv_budget_exhausted,
+        inv_resumable_b,
+        man_b_live,
+        act_a,
+        ev_proj_a,
+        ev_proj_b,
+        ev_proj_b_neutral,
+    }
+}
+
+#[tokio::test]
+async fn adversarial_lineage_first_cross_evidence_and_resume_guards_ipc() {
+    let (mut h, fx) =
+        DaemonHarness::start_with_seed_res("3ba-adv", seed_adversarial_fixtures_offline).await;
+    let stale_auth = AuthorityGeneration::from_u128(0xDEAD_BEEF_CAFE);
+    let missing_id = Uuid::from_u128(0x9999_0001);
+
+    // E1 : Toutes les commandes doivent rejeter authority_generation obsolète EN PREMIER (avant NotFound/Scope/InvalidArg)
+    let stale_cases = vec![
+        ("StopProcess", Some(PROJECT_A), missing_id, json!({"process_id": missing_id})),
+        ("RetireWorktree", Some(PROJECT_A), missing_id, json!({"worktree_id": missing_id.to_string()})),
+        ("RequestContextCompaction", Some(PROJECT_A), missing_id, json!({"session_id": missing_id})),
+        ("BeginSecretImport", Some(PROJECT_A), missing_id, json!({"namespace": "n", "purpose": "p", "target_kind": "k"})),
+        ("SetSecretReference", Some(PROJECT_A), missing_id, json!({"opaque_secret_ref": "keychain://x/y", "target_kind": "k", "target_id": "t"})),
+        ("RevokeSecretReference", Some(PROJECT_A), missing_id, json!({"secret_ref_id": missing_id.to_string()})),
+        ("ValidateBackup", None, missing_id, json!({"backup_id": missing_id})),
+        ("RestoreBackup", None, missing_id, json!({"backup_id": missing_id, "confirm_exclusive_recovery": false})),
+        ("ResolveActionApproval", Some(PROJECT_A), missing_id, json!({"action_id": missing_id, "approval_scope": "s", "payload_digest": Sha256Digest::from_bytes(b"p").as_prefixed_str(), "decision": "approve", "reason": "r"})),
+        ("ReconcileAction", Some(PROJECT_A), missing_id, json!({"action_id": missing_id, "outcome": "observation_unavailable", "reason": "r"})),
+        ("ResolveActionOutcome", Some(PROJECT_A), missing_id, json!({"action_id": missing_id, "disposition": "abandon_effect", "reason": "r"})),
+        ("ResumeRecoveredInvocation", Some(PROJECT_A), missing_id, json!({"invocation_id": missing_id, "reason": "r"})),
+        ("SuspendSubject", Some(PROJECT_A), missing_id, json!({"subject_kind": "agent", "reason": "r"})),
+        ("ResumeSubject", Some(PROJECT_A), missing_id, json!({"subject_kind": "agent", "reason": "r"})),
+        ("RevokeSubject", Some(PROJECT_A), missing_id, json!({"subject_kind": "agent", "reason": "r"})),
+        ("RecordDeclassificationDecision", Some(PROJECT_A), missing_id, json!({"sources": [{"source_ref": "project:3ba00001", "policy_before": "confidential", "policy_after": "project"}], "transformation": "redact", "destination": "profile:x", "content_digest": Sha256Digest::from_bytes(b"c").as_prefixed_str(), "scope": "session", "valid_until_ms": 4_102_444_800_000_i64, "justification": "j"})),
+    ];
+    for (verb, proj, agg, payload) in stale_cases {
+        let mut cmd = h.build_cmd(verb, proj, agg, Revision::INITIAL, payload);
+        cmd.authority_generation = stale_auth;
+        assert_stale_authority(h.admin.send_command(&cmd).await);
+    }
+
+    // E5 : Preuve d'un autre projet refusée sur ReconcileAction & ResolveActionOutcome
+    let cross_rec = h.build_cmd(
+        "ReconcileAction",
+        Some(PROJECT_A),
+        fx.act_a.as_uuid(),
+        Revision::new(1),
+        json!({
+            "action_id": fx.act_a,
+            "outcome": "confirmed_success",
+            "observation_evidence_id": fx.ev_proj_b,
+            "reason": "preuve projet B interdite sur projet A"
+        }),
+    );
+    assert!(h.admin.send_command(&cross_rec).await.is_err());
+
+    let cross_res = h.build_cmd(
+        "ResolveActionOutcome",
+        Some(PROJECT_A),
+        fx.act_a.as_uuid(),
+        Revision::new(1),
+        json!({
+            "action_id": fx.act_a,
+            "disposition": "external_effect_confirmed_by_evidence",
+            "evidence_ids": [fx.ev_proj_b],
+            "reason": "preuve projet B interdite"
+        }),
+    );
+    assert!(h.admin.send_command(&cross_res).await.is_err());
+
+    let ok_res = h.build_cmd(
+        "ResolveActionOutcome",
+        Some(PROJECT_A),
+        fx.act_a.as_uuid(),
+        Revision::new(1),
+        json!({
+            "action_id": fx.act_a,
+            "disposition": "external_effect_confirmed_by_evidence",
+            "evidence_ids": [fx.ev_proj_a],
+            "reason": "preuve disponible dans projet A"
+        }),
+    );
+    let ok_res_rcpt = h.admin.send_command(&ok_res).await.unwrap();
+    assert_eq!(
+        h.replay_admin(&ok_res).await.receipt_id,
+        ok_res_rcpt.receipt_id
+    );
+
+    // E6 : ResumeRecoveredInvocation refusé quand context_manifest_id=None mais objet CAS du manifeste en base est tombstone
+    let res_purged_man = h.build_cmd(
+        "ResumeRecoveredInvocation",
+        Some(PROJECT_A),
+        fx.inv_purged_man.as_uuid(),
+        Revision::new(1),
+        json!({
+            "invocation_id": fx.inv_purged_man,
+            "budget_verified": true,
+            "reason": "manifeste omis mais purgé"
+        }),
+    );
+    match h.admin.send_command(&res_purged_man).await {
+        Err(ClientError::Remote(e)) => {
+            assert_ne!(e.code, ErrorCode::NotFoundOrHidden);
+        }
+        other => panic!("Rejet CAS attendu sur manifeste purgé (E6), reçu: {other:?}"),
+    }
+
+    // E6 : ResumeRecoveredInvocation refusé quand budget_accounts du projet est saturé (spent + reserved >= limit)
+    let res_budget_full = h.build_cmd(
+        "ResumeRecoveredInvocation",
+        Some(PROJECT_A),
+        fx.inv_budget_exhausted.as_uuid(),
+        Revision::new(1),
+        json!({
+            "invocation_id": fx.inv_budget_exhausted,
+            "budget_verified": true,
+            "reason": "budget épuisé"
+        }),
+    );
+    match h.admin.send_command(&res_budget_full).await {
+        Err(ClientError::Remote(e)) => {
+            assert_eq!(e.reason_code, Some(ReasonCode::BudgetExhausted));
+        }
+        other => panic!("BudgetExhausted attendu (E6), reçu: {other:?}"),
+    }
+
+    // E2 : ResumeRecoveredInvocation positif puis rejeux conflictuels si ANY champ filaire change
+    let cmd_res_b = h.build_cmd(
+        "ResumeRecoveredInvocation",
+        Some(PROJECT_B),
+        fx.inv_resumable_b.as_uuid(),
+        Revision::new(1),
+        json!({
+            "invocation_id": fx.inv_resumable_b,
+            "neutralization_evidence_id": fx.ev_proj_b,
+            "context_manifest_id": fx.man_b_live,
+            "budget_verified": true,
+            "reason": "reprise contrôlée avec sidecar E2"
+        }),
+    );
+    let res_b_rcpt = h.admin.send_command(&cmd_res_b).await.unwrap();
+    assert_eq!(
+        h.replay_admin(&cmd_res_b).await.receipt_id,
+        res_b_rcpt.receipt_id
+    );
+
+    let mut mut_ev = cmd_res_b.clone();
+    mut_ev.request_id = RequestId::from_u128(h.alloc_id());
+    mut_ev.payload.insert(
+        String::from("neutralization_evidence_id"),
+        json!(fx.ev_proj_b_neutral),
+    );
+    assert_idempotency_conflict(h.admin.send_command(&mut_ev).await);
+
+    let mut mut_man = cmd_res_b.clone();
+    mut_man.request_id = RequestId::from_u128(h.alloc_id());
+    mut_man.payload.remove("context_manifest_id");
+    assert_idempotency_conflict(h.admin.send_command(&mut_man).await);
+
+    let mut mut_bver = cmd_res_b.clone();
+    mut_bver.request_id = RequestId::from_u128(h.alloc_id());
+    mut_bver.payload.remove("budget_verified");
+    assert_idempotency_conflict(h.admin.send_command(&mut_bver).await);
+
+    let mut mut_rev = cmd_res_b.clone();
+    mut_rev.request_id = RequestId::from_u128(h.alloc_id());
+    mut_rev.expected_revision = Revision::new(9);
+    assert_idempotency_conflict(h.admin.send_command(&mut_rev).await);
+
+    let mut mut_proj = cmd_res_b.clone();
+    mut_proj.request_id = RequestId::from_u128(h.alloc_id());
+    mut_proj.project_id = None;
+    assert_idempotency_conflict(h.admin.send_command(&mut_proj).await);
 
     h.handle.shutdown_graceful("test fini").await.unwrap();
 }
