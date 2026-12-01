@@ -2306,12 +2306,12 @@ fn fun002_fail_closed_when_create_fails_or_validation_non_valid_or_refused_or_bl
     // 2. Re-tenter création -> Completed débloque draft_id
     handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
-    let c2_env = next_sent_command(&mut cmd_rx);
-    let draft_id = c2_env.aggregate_id;
+    let create_retry_env = next_sent_command(&mut cmd_rx);
+    let draft_id = create_retry_env.aggregate_id;
     assert_ne!(draft_id, pending_draft_id);
     apply_backend_update_with_transport(
         &mut state,
-        completed_receipt(c2_env.command_id, draft_id, 1, 20, None),
+        completed_receipt(create_retry_env.command_id, draft_id, 1, 20, None),
         transport,
     );
     let _ = drain(&mut cmd_rx);
@@ -2495,13 +2495,13 @@ fn fun002_fail_closed_when_create_fails_or_validation_non_valid_or_refused_or_bl
     // ValidateGuidedSetup -> ReceiptState::Rejected invalide également
     handle_terminal_event(&mut state, key(KeyCode::Char('t')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
-    let v2_env = next_sent_command(&mut cmd_rx);
+    let reval_env = next_sent_command(&mut cmd_rx);
     apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::Receipt {
             receipt: CommandReceipt {
                 receipt_id: ReceiptId::from_u128(0x9026),
-                command_id: v2_env.command_id,
+                command_id: reval_env.command_id,
                 accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
                 aggregate_id: draft_id,
                 new_revision: Revision::new(1),

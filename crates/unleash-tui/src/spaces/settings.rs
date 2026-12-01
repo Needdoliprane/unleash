@@ -547,12 +547,6 @@ impl SettingsState {
         }
     }
 
-    /// Projette les réponses backend dans `SettingsState`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn apply_update(&mut self, update: &BackendUpdate) -> Option<String> {
-        self.apply_update_with_transport(update, None)
-    }
-
     /// Projette les réponses backend et rafraîchit les projections Settings après succès.
     pub(crate) fn apply_update_with_transport(
         &mut self,
