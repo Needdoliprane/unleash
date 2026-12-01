@@ -123,7 +123,17 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         ListProjects: okQuery([]),
         ListProviderProfiles: okQuery({ profiles: [], next_after_profile_id: null }),
         ListAgents: okQuery([]),
+        ListInvocations: okQuery([]),
+        GetContextManifest: okQuery({
+          manifest_id: "ctx-1",
+          selection: "included",
+          availability: "retained",
+          transmission_state: "prepared",
+        }),
+        ListMissions: okQuery([]),
         ListConversations: okQuery([]),
+        ListDecisions: okQuery([]),
+        ListAlerts: okQuery([]),
         ListWorkspaces: okQuery([]),
         ListWorktrees: okQuery({ items: [], coverage: { status: "complete" }, next_cursor: null }),
         ListDependencies: okQuery([]),
@@ -132,6 +142,8 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         SearchKnowledge: okQuery([]),
         BrowseResources: okQuery([]),
         ListProcesses: okQuery([]),
+        ReadTerminalLog: okQuery({ offset: 0, next_offset: null, lines: [] }),
+        InspectRecovery: okQuery({ pending_unknown_actions: [] }),
         ListReports: okQuery([]),
       },
     });
@@ -164,8 +176,17 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     const palette = await screen.findByRole("dialog", { name: /Palette de commandes/i });
     const search = within(palette).getByRole("searchbox");
     await user.type(search, "PAR-SKILLS-01");
-    await user.click(within(palette).getByRole("button", { name: /Skills Studio/i }));
+    await user.click(within(palette).getByRole("button", { name: /Aller à Skills Studio/i }));
     expect(tabs[5]).toHaveAttribute("aria-selected", "true");
+
+    // Parcours des 10 espaces avec maintien permanent du badge de statut IPC
+    for (const tab of tabs) {
+      await user.click(tab);
+      expect(tab).toHaveAttribute("aria-selected", "true");
+      expect(await banner.findByText(/IPC unleash\.ipc\.v2 · connected/)).toHaveClass(
+        "badge-success",
+      );
+    }
   });
 
   it("OverviewSpace : charge état daemon 5/50, tâches, alertes, état vide/erreur et soumet CreateProject", async () => {
@@ -551,10 +572,12 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     });
 
     render(<ConnectorsSpace transport={transport} projectId={PROJECT_ID} />);
-    expect(await screen.findByText(/Google Drive/i)).toBeInTheDocument();
-    expect(screen.getByText(/OneDrive/i)).toBeInTheDocument();
-    expect(screen.getByText(/Notion/i)).toBeInTheDocument();
-    expect(screen.getByText(/OAuth PKCE/i)).toBeInTheDocument();
+    const accountsRegion = screen.getByRole("region", { name: /Comptes connectés/i });
+    expect(await within(accountsRegion).findByText("Google Drive")).toBeInTheDocument();
+    expect(within(accountsRegion).getByText("OneDrive")).toBeInTheDocument();
+    expect(within(accountsRegion).getByText("Notion")).toBeInTheDocument();
+    expect(within(accountsRegion).getByText("user_action_required")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /Connecteurs.*OAuth PKCE/i })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Connecter compte OAuth PKCE/i }));
     expect(transport.commands("ConnectAccount")).toHaveLength(1);
