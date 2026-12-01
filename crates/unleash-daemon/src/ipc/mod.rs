@@ -9,6 +9,7 @@ mod security_recovery;
 mod skills_reports;
 mod workflows_auto;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
@@ -24,15 +25,16 @@ use tokio::sync::{
 };
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
-    AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, DaemonMode, ProjectId,
-    RequestId, Sequence, StreamId,
+    ActorId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, DaemonMode, ProjectId,
+    RequestId, Sequence, Sha256Digest, StreamId,
 };
 use unleash_platform::verify_same_uid_peer;
 use unleash_protocol::{
-    CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, EventEnvelope, HelloRequest,
-    HelloResponse, IpcError, MAX_FRAME_BYTES, PROTOCOL_VERSION_V1, ProtocolError, ProtocolVersion,
-    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass, SubscribeEventsRequest,
-    from_json_str_strict, parse_json_value_strict,
+    ClientKind, ClientUploadSegment, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor,
+    EventEnvelope, HelloRequest, HelloResponse, IpcError, MAX_CLIENT_UPLOAD_BYTES, MAX_FRAME_BYTES,
+    PROTOCOL_VERSION_V1, ProtocolError, ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode,
+    ReceiptState, RetryClass, SubscribeEventsRequest, from_json_str_strict,
+    parse_json_value_strict,
 };
 #[cfg(all(test, feature = "mysql"))]
 use unleash_store::mysql::MySqlProjectStore;
@@ -54,6 +56,243 @@ const SUGGESTED_SEGMENT_BYTES: u32 = 1_048_576;
 const IDEMPOTENCY_RETENTION_SECONDS: u64 = 7 * 86_400;
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ACTIVE_UPLOADS_PER_CONNECTION: usize = 2;
+const MAX_CLIENT_UPLOAD_BYTES_USIZE: usize = 10 * 1024 * 1024;
+
+tokio::task_local! {
+    static PENDING_COMMAND_UPLOAD: Mutex<Option<ConnectionUploadSlot>>;
+}
+
+/// Charge utile `client_upload` éphémère assemblée sur la connexion courante pour `(actor_id, command_id)`.
+#[derive(Debug)]
+pub(super) enum ConnectionUploadSlot {
+    Complete {
+        actor_id: ActorId,
+        command_id: CommandId,
+        bytes: Vec<u8>,
+        sha256: Sha256Digest,
+    },
+    Incomplete {
+        actor_id: ActorId,
+        command_id: CommandId,
+    },
+}
+
+/// Retire l'upload éphémère de connexion lié à `(actor_id, command_id)` pour la commande en cours.
+pub(super) fn take_pending_connection_upload(
+    actor_id: &ActorId,
+    command_id: CommandId,
+) -> Option<ConnectionUploadSlot> {
+    PENDING_COMMAND_UPLOAD
+        .try_with(|cell| {
+            let mut guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
+            let matches = match guard.as_ref() {
+                Some(
+                    ConnectionUploadSlot::Complete {
+                        actor_id: slot_actor,
+                        command_id: slot_cmd,
+                        ..
+                    }
+                    | ConnectionUploadSlot::Incomplete {
+                        actor_id: slot_actor,
+                        command_id: slot_cmd,
+                    },
+                ) => slot_actor == actor_id && *slot_cmd == command_id,
+                None => false,
+            };
+            if matches { guard.take() } else { None }
+        })
+        .ok()
+        .flatten()
+}
+
+struct ActiveClientUpload {
+    total_segments: u32,
+    next_segment_index: u32,
+    bytes: Vec<u8>,
+    final_sha256: Option<Sha256Digest>,
+}
+
+struct ConnectionUploads {
+    actor_id: ActorId,
+    entries: HashMap<(ActorId, CommandId), ActiveClientUpload>,
+}
+
+impl ConnectionUploads {
+    fn new(actor_id: ActorId) -> Self {
+        Self {
+            actor_id,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn push_segment(
+        &mut self,
+        session: &AuthenticatedSession,
+        seg: &ClientUploadSegment,
+    ) -> Result<(), IpcError> {
+        if session.actor_id != self.actor_id {
+            return Err(IpcError::new(
+                ErrorCode::AuthenticationFailed,
+                None,
+                "Identité de session divergente sur la connexion d'upload",
+                RetryClass::Never,
+            )
+            .with_command_id(seg.command_id));
+        }
+        let key = (session.actor_id.clone(), seg.command_id);
+        let decoded = match seg.decode_and_validate() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.entries.remove(&key);
+                return Err(IpcError::from_reason(
+                    ReasonCode::ClientUploadMismatch,
+                    format!("Segment client_upload invalide : {err}"),
+                )
+                .with_command_id(seg.command_id));
+            }
+        };
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            let valid = validate_continuation_segment(entry, seg, &decoded);
+            if let Err(err) = valid {
+                self.entries.remove(&key);
+                return Err(err);
+            }
+            entry.bytes.extend_from_slice(&decoded);
+            entry.next_segment_index = entry.next_segment_index.saturating_add(1);
+            if entry.next_segment_index == entry.total_segments {
+                entry.final_sha256 = Some(Sha256Digest::from_bytes(&entry.bytes));
+            }
+            return Ok(());
+        }
+
+        if self.entries.len() >= MAX_ACTIVE_UPLOADS_PER_CONNECTION {
+            return Err(IpcError::from_reason(
+                ReasonCode::Backpressure,
+                "Nombre maximal de téléversements actifs atteint sur cette connexion",
+            )
+            .with_command_id(seg.command_id));
+        }
+        if seg.segment_index != 0 || seg.byte_offset != 0 {
+            return Err(IpcError::from_reason(
+                ReasonCode::ClientUploadMismatch,
+                "Le premier segment client_upload doit avoir segment_index=0 et byte_offset=0",
+            )
+            .with_command_id(seg.command_id));
+        }
+        if seg.total_segments > 1 && decoded.is_empty() {
+            return Err(IpcError::from_reason(
+                ReasonCode::ClientUploadMismatch,
+                "Segment initial vide interdit pour un téléversement multi-segments",
+            )
+            .with_command_id(seg.command_id));
+        }
+        let len_u64 = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
+        if decoded.len() > MAX_CLIENT_UPLOAD_BYTES_USIZE || len_u64 > MAX_CLIENT_UPLOAD_BYTES {
+            return Err(IpcError::from_reason(
+                ReasonCode::ClientUploadMismatch,
+                "Segment client_upload dépasse la limite de 10 MiB",
+            )
+            .with_command_id(seg.command_id));
+        }
+
+        let is_final = seg.total_segments == 1;
+        let final_sha256 = is_final.then(|| Sha256Digest::from_bytes(&decoded));
+        self.entries.insert(
+            key,
+            ActiveClientUpload {
+                total_segments: seg.total_segments,
+                next_segment_index: 1,
+                bytes: decoded,
+                final_sha256,
+            },
+        );
+        Ok(())
+    }
+
+    fn take_for_command(
+        &mut self,
+        actor_id: &ActorId,
+        command_id: CommandId,
+    ) -> Option<ConnectionUploadSlot> {
+        if actor_id != &self.actor_id {
+            return None;
+        }
+        let entry = self.entries.remove(&(actor_id.clone(), command_id))?;
+        Some(match entry.final_sha256 {
+            Some(sha256) => ConnectionUploadSlot::Complete {
+                actor_id: actor_id.clone(),
+                command_id,
+                bytes: entry.bytes,
+                sha256,
+            },
+            None => ConnectionUploadSlot::Incomplete {
+                actor_id: actor_id.clone(),
+                command_id,
+            },
+        })
+    }
+}
+
+fn validate_continuation_segment(
+    entry: &ActiveClientUpload,
+    seg: &ClientUploadSegment,
+    decoded: &[u8],
+) -> Result<(), IpcError> {
+    if entry.final_sha256.is_some() {
+        return Err(IpcError::from_reason(
+            ReasonCode::ClientUploadMismatch,
+            "Segment supplémentaire reçu après complétion du téléversement",
+        )
+        .with_command_id(seg.command_id));
+    }
+    if seg.total_segments != entry.total_segments {
+        return Err(IpcError::from_reason(
+            ReasonCode::ClientUploadMismatch,
+            "total_segments diverge du premier segment reçu",
+        )
+        .with_command_id(seg.command_id));
+    }
+    if seg.segment_index != entry.next_segment_index {
+        return Err(IpcError::from_reason(
+            ReasonCode::ClientUploadMismatch,
+            "Ordre ou continuité de segment_index invalide",
+        )
+        .with_command_id(seg.command_id));
+    }
+    let expected_offset = u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX);
+    if seg.byte_offset != expected_offset {
+        return Err(IpcError::from_reason(
+            ReasonCode::ClientUploadMismatch,
+            "Continuité byte_offset invalide pour ce segment",
+        )
+        .with_command_id(seg.command_id));
+    }
+    if seg.segment_index.saturating_add(1) < seg.total_segments && decoded.is_empty() {
+        return Err(IpcError::from_reason(
+            ReasonCode::ClientUploadMismatch,
+            "Segment intermédiaire vide interdit",
+        )
+        .with_command_id(seg.command_id));
+    }
+    let Some(new_total) = entry.bytes.len().checked_add(decoded.len()) else {
+        return Err(IpcError::from_reason(
+            ReasonCode::ClientUploadMismatch,
+            "Dépassement arithmétique de taille d'upload client",
+        )
+        .with_command_id(seg.command_id));
+    };
+    let new_total_u64 = u64::try_from(new_total).unwrap_or(u64::MAX);
+    if new_total > MAX_CLIENT_UPLOAD_BYTES_USIZE || new_total_u64 > MAX_CLIENT_UPLOAD_BYTES {
+        return Err(IpcError::from_reason(
+            ReasonCode::ClientUploadMismatch,
+            "Téléversement client_upload dépasse la borne de 10 MiB",
+        )
+        .with_command_id(seg.command_id));
+    }
+    Ok(())
+}
 
 /// Requête asynchrone adressée au coordinateur de drainage et d'arrêt.
 #[derive(Debug)]
@@ -373,6 +612,7 @@ async fn handle_client_connection(mut stream: UnixStream, backend: SocketBackend
         return;
     };
 
+    let mut uploads = ConnectionUploads::new(session.actor_id.clone());
     let access = backend.access();
     loop {
         let frame =
@@ -387,7 +627,7 @@ async fn handle_client_connection(mut stream: UnixStream, backend: SocketBackend
                 }
             };
 
-        if !dispatch_incoming_frame(&mut stream, &backend, &session, &frame).await {
+        if !dispatch_incoming_frame(&mut stream, &backend, &session, &mut uploads, &frame).await {
             return;
         }
     }
@@ -505,6 +745,7 @@ async fn dispatch_incoming_frame(
     stream: &mut UnixStream,
     backend: &SocketBackend,
     session: &AuthenticatedSession,
+    uploads: &mut ConnectionUploads,
     frame: &[u8],
 ) -> bool {
     let text = match std::str::from_utf8(frame) {
@@ -552,18 +793,27 @@ async fn dispatch_incoming_frame(
 
     if obj.contains_key("command_type") {
         return match decode_strict_with_v1_check::<CommandEnvelope>(frame) {
-            Ok(cmd) => match backend {
-                SocketBackend::Sqlite(state) => {
-                    !handle_command_frame(stream, state, session, cmd).await
+            Ok(cmd) => {
+                let upload_slot = uploads.take_for_command(&session.actor_id, cmd.command_id);
+                match backend {
+                    SocketBackend::Sqlite(state) => {
+                        !handle_command_frame(stream, state, session, cmd, upload_slot).await
+                    }
+                    #[cfg(all(test, feature = "mysql"))]
+                    SocketBackend::MySql(state) => {
+                        drop(upload_slot);
+                        handle_mysql_command(stream, state, session, &cmd).await
+                    }
                 }
-                #[cfg(all(test, feature = "mysql"))]
-                SocketBackend::MySql(state) => {
-                    handle_mysql_command(stream, state, session, &cmd).await
+            }
+            Err(ipc_err) => {
+                if let Some(cid) = extract_command_id_hint(obj) {
+                    let _ = uploads.take_for_command(&session.actor_id, cid);
                 }
-            },
-            Err(ipc_err) => write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
-                .await
-                .is_ok(),
+                write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
+                    .await
+                    .is_ok()
+            }
         };
     }
 
@@ -583,15 +833,130 @@ async fn dispatch_incoming_frame(
         return false;
     }
 
+    if obj.contains_key("segment_index")
+        || obj.contains_key("total_segments")
+        || obj.contains_key("data_base64")
+    {
+        return handle_upload_segment_frame(stream, backend, session, uploads, text, obj).await;
+    }
+
     let ipc = IpcError::new(
         ErrorCode::InvalidArgument,
         None,
-        "Enveloppe IPC non reconnue (attendu command_type, query_type ou SubscribeEventsRequest)",
+        "Enveloppe IPC non reconnue (attendu command_type, query_type, ClientUploadSegment ou SubscribeEventsRequest)",
         RetryClass::Never,
     );
     write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT)
         .await
         .is_ok()
+}
+
+fn extract_command_id_hint(obj: &Map<String, Value>) -> Option<CommandId> {
+    obj.get("command_id")
+        .and_then(Value::as_str)
+        .and_then(|raw| raw.parse::<CommandId>().ok())
+}
+
+fn authorize_upload(
+    session: &AuthenticatedSession,
+    command_id: Option<CommandId>,
+) -> Result<(), IpcError> {
+    if session.client_kind == ClientKind::Worker
+        || !session.capabilities.contains(&Capability::Administer)
+        || !session.capabilities.contains(&Capability::ManageProjects)
+    {
+        let mut err = IpcError::from_reason(
+            ReasonCode::OperationNotAuthorized,
+            "Téléversement client_upload refusé : privilèges d'administration projet requis",
+        );
+        if let Some(cid) = command_id {
+            err = err.with_command_id(cid);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn validate_upload_mode(
+    backend: &SocketBackend,
+    command_id: Option<CommandId>,
+) -> Result<(), IpcError> {
+    let mut err = match backend {
+        SocketBackend::Sqlite(state) => {
+            let mode = state.current_mode();
+            if matches!(
+                mode,
+                DaemonMode::Starting | DaemonMode::Recovering | DaemonMode::ReadOnlyRecovery
+            ) {
+                IpcError::from_reason(
+                    ReasonCode::RecoveryInProgress,
+                    format!("Téléversement refusé tant que le daemon est en mode '{mode}'"),
+                )
+            } else if matches!(mode, DaemonMode::Draining | DaemonMode::Stopped) {
+                IpcError::new(
+                    ErrorCode::ResourceBusy,
+                    None,
+                    format!("Téléversement refusé : arrêt du daemon en cours ({mode})"),
+                    RetryClass::Never,
+                )
+            } else {
+                return Ok(());
+            }
+        }
+        #[cfg(all(test, feature = "mysql"))]
+        SocketBackend::MySql(_) => mysql_operation_unavailable(),
+    };
+    if let Some(cid) = command_id {
+        err = err.with_command_id(cid);
+    }
+    Err(err)
+}
+
+async fn handle_upload_segment_frame(
+    stream: &mut UnixStream,
+    backend: &SocketBackend,
+    session: &AuthenticatedSession,
+    uploads: &mut ConnectionUploads,
+    text: &str,
+    obj: &Map<String, Value>,
+) -> bool {
+    let cmd_id_hint = extract_command_id_hint(obj);
+    if let Err(ipc) = authorize_upload(session, cmd_id_hint) {
+        return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT)
+            .await
+            .is_ok();
+    }
+    if let Err(ipc) = validate_upload_mode(backend, cmd_id_hint) {
+        return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT)
+            .await
+            .is_ok();
+    }
+
+    let seg = match from_json_str_strict::<ClientUploadSegment>(text) {
+        Ok(seg) => seg,
+        Err(err) => {
+            if let Some(cid) = cmd_id_hint {
+                let _ = uploads.take_for_command(&session.actor_id, cid);
+            }
+            let mut ipc = protocol_error_to_ipc_error(&err);
+            if let Some(cid) = cmd_id_hint {
+                ipc = ipc.with_command_id(cid);
+            }
+            return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT)
+                .await
+                .is_ok();
+        }
+    };
+
+    if let Err(ipc) = uploads.push_segment(session, &seg) {
+        return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT)
+            .await
+            .is_ok();
+    }
+
+    // unleash-client envoie les segments en flux continu sans accusé par segment
+    // avant de transmettre CommandEnvelope(ImportAutomationData).
+    true
 }
 
 async fn handle_subscribe_frame(
@@ -997,6 +1362,7 @@ async fn handle_command_frame(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     cmd: CommandEnvelope,
+    upload_slot: Option<ConnectionUploadSlot>,
 ) -> bool {
     if let Err(mut ipc) = authorize_command(session, &cmd) {
         if !audit_security_denial(state, session, &cmd, &ipc).await {
@@ -1020,16 +1386,38 @@ async fn handle_command_frame(
     };
     let permit = Arc::new(in_flight_permit);
 
-    let receipt = match dispatch_operation(
-        state,
-        session,
-        DispatchRequest::Command {
-            cmd: &cmd,
-            permit: &permit,
-        },
-    )
-    .await
-    {
+    let scoped_upload = if cmd.command_type == "ImportAutomationData" {
+        upload_slot
+    } else {
+        None
+    };
+    let dispatch_res = if scoped_upload.is_some() {
+        PENDING_COMMAND_UPLOAD
+            .scope(
+                Mutex::new(scoped_upload),
+                dispatch_operation(
+                    state,
+                    session,
+                    DispatchRequest::Command {
+                        cmd: &cmd,
+                        permit: &permit,
+                    },
+                ),
+            )
+            .await
+    } else {
+        dispatch_operation(
+            state,
+            session,
+            DispatchRequest::Command {
+                cmd: &cmd,
+                permit: &permit,
+            },
+        )
+        .await
+    };
+
+    let receipt = match dispatch_res {
         Ok(DispatchResponse::Command(receipt)) => receipt,
         Ok(DispatchResponse::Query(_)) => {
             let ipc = internal_ipc_error(
@@ -1767,5 +2155,81 @@ mod tests {
             validate_known_command_payload(&bad).unwrap_err().code,
             ErrorCode::InvalidArgument
         );
+    }
+
+    fn test_session_for_upload(actor_ref: &str) -> AuthenticatedSession {
+        let mut capabilities = std::collections::HashSet::new();
+        capabilities.insert(Capability::Administer);
+        capabilities.insert(Capability::ManageProjects);
+        AuthenticatedSession {
+            peer_creds: unleash_platform::PeerCredentials {
+                uid: 1000,
+                gid: 1000,
+                pid: Some(42),
+            },
+            client_kind: ClientKind::Cli,
+            actor_ref: actor_ref.to_owned(),
+            actor_id: ActorId::new(actor_ref).unwrap(),
+            capabilities,
+            allowed_projects: None,
+        }
+    }
+
+    #[test]
+    fn connection_uploads_enforces_order_bounds_and_slot_limit() {
+        let sess = test_session_for_upload("uid:1000");
+        let mut uploads = ConnectionUploads::new(sess.actor_id.clone());
+
+        let cmd1 = CommandId::from_u128(0xAA01);
+        let s0 = ClientUploadSegment::from_bytes(cmd1, 0, 2, 0, b"hello ").unwrap();
+        let s1 = ClientUploadSegment::from_bytes(cmd1, 1, 2, 6, b"world").unwrap();
+        uploads.push_segment(&sess, &s0).unwrap();
+        uploads.push_segment(&sess, &s1).unwrap();
+
+        let cmd2 = CommandId::from_u128(0xAA02);
+        let empty = ClientUploadSegment::from_bytes(cmd2, 0, 1, 0, b"").unwrap();
+        uploads.push_segment(&sess, &empty).unwrap();
+
+        // 3e upload simultané sur la même connexion refusé (max 2)
+        let cmd3 = CommandId::from_u128(0xAA03);
+        let s3 = ClientUploadSegment::from_bytes(cmd3, 0, 1, 0, b"x").unwrap();
+        let err3 = uploads.push_segment(&sess, &s3).unwrap_err();
+        assert_eq!(err3.code, ErrorCode::ResourceBusy);
+        assert_eq!(err3.reason_code, Some(ReasonCode::Backpressure));
+
+        // Consommer cmd1 libère une place pour cmd3 et renvoie les octets exacts + SHA-256
+        let slot1 = uploads.take_for_command(&sess.actor_id, cmd1).unwrap();
+        match slot1 {
+            ConnectionUploadSlot::Complete { bytes, sha256, .. } => {
+                assert_eq!(bytes, b"hello world");
+                assert_eq!(sha256, Sha256Digest::from_bytes(b"hello world"));
+            }
+            ConnectionUploadSlot::Incomplete { .. } => panic!("attendu complet"),
+        }
+        uploads.push_segment(&sess, &s3).unwrap();
+
+        // Libérer cmd2 et cmd3 avant de tester l'ordre & la continuité d'offset sur cmd4
+        let _ = uploads.take_for_command(&sess.actor_id, cmd2);
+        let _ = uploads.take_for_command(&sess.actor_id, cmd3);
+
+        // Désordre & trou d'offset nettoyés proprement
+        let cmd4 = CommandId::from_u128(0xAA04);
+        let bad_first = ClientUploadSegment::from_bytes(cmd4, 1, 2, 0, b"a").unwrap();
+        assert_eq!(
+            uploads
+                .push_segment(&sess, &bad_first)
+                .unwrap_err()
+                .reason_code,
+            Some(ReasonCode::ClientUploadMismatch)
+        );
+
+        let gap_0 = ClientUploadSegment::from_bytes(cmd4, 0, 2, 0, b"ab").unwrap();
+        let gap_1 = ClientUploadSegment::from_bytes(cmd4, 1, 2, 99, b"cd").unwrap();
+        uploads.push_segment(&sess, &gap_0).unwrap();
+        assert_eq!(
+            uploads.push_segment(&sess, &gap_1).unwrap_err().reason_code,
+            Some(ReasonCode::ClientUploadMismatch)
+        );
+        assert!(uploads.take_for_command(&sess.actor_id, cmd4).is_none());
     }
 }
