@@ -4,7 +4,6 @@
 //! sans écho, hygiène secrets (`INV-048`), `INV-035`, CAS & intégrité restauration.
 #![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::panic,
     clippy::too_many_lines,
     clippy::indexing_slicing,
@@ -128,21 +127,6 @@ struct DaemonHarness {
 }
 
 impl DaemonHarness {
-    async fn start_with_seed<F>(prefix: &str, seed_fn: F) -> (Self, ())
-    where
-        F: FnOnce(&Path) + Send + 'static,
-    {
-        let rdv = local_test_dir(&format!("{prefix}-rdv")).unwrap();
-        std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let data = local_test_dir(&format!("{prefix}-data")).unwrap();
-        let data_path = data.path().to_path_buf();
-        tokio::task::spawn_blocking(move || seed_fn(&data_path))
-            .await
-            .unwrap();
-        let h = Self::boot_daemon(rdv, data).await;
-        (h, ())
-    }
-
     async fn start_with_seed_res<R, F>(prefix: &str, seed_fn: F) -> (Self, R)
     where
         R: Send + 'static,
@@ -383,7 +367,7 @@ impl DaemonHarness {
 
 fn create_projects_in_store(store: &UnleashStore) {
     let authority = store.active_authority_generation().unwrap();
-    let actor = ActorId::new(&format!("uid:{}", store.config().owner_uid)).unwrap();
+    let actor = ActorId::new(format!("uid:{}", store.config().owner_uid)).unwrap();
     for (idx, (pid, name)) in [(PROJECT_A, "Projet A"), (PROJECT_B, "Projet B")]
         .into_iter()
         .enumerate()
