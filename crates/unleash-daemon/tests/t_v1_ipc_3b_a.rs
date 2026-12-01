@@ -43,12 +43,12 @@ use unleash_protocol::dto::{
     SourceSnapshotProjection, WorkspaceProjection,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, QueryEnvelope,
-    QueryResponse, ReasonCode, ReceiptState,
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCausationKind, ProtocolVersion,
+    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, Sensitivity,
 };
 use unleash_store::{
-    AggregateKind, CommandMutation, CommitCommandRequest, StoreConfig, UnleashStore,
-    WriteCriticality,
+    AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, StoreConfig,
+    UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -373,6 +373,9 @@ fn create_projects_in_store(store: &UnleashStore) {
         .enumerate()
     {
         let cid_u128 = 0x3ba0_f000 + u128::try_from(idx).unwrap() + 1;
+        let mut ev_payload = Map::new();
+        ev_payload.insert(String::from("name"), Value::String(name.to_owned()));
+        ev_payload.insert(String::from("weight"), Value::from(1));
         store
             .commit_command(CommitCommandRequest {
                 actor_id: actor.clone(),
@@ -399,7 +402,19 @@ fn create_projects_in_store(store: &UnleashStore) {
                     name: name.to_owned(),
                     weight: 1,
                 },
-                events: Vec::new(),
+                events: vec![EventAppendSpec {
+                    event_type: String::from("ProjectCreated"),
+                    aggregate_type: AggregateKind::Project,
+                    aggregate_id: pid.as_uuid(),
+                    aggregate_revision: Revision::new(1),
+                    project_id: Some(pid),
+                    correlation_id: Some(pid.to_string()),
+                    causation_kind: EventCausationKind::Command,
+                    causation_id: None,
+                    payload: ev_payload,
+                    sensitivity: Sensitivity::Project,
+                    outbox_destinations: Vec::new(),
+                }],
                 capacity_reservations: Vec::new(),
                 budget_reservations: Vec::new(),
             })
@@ -2520,10 +2535,8 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
     let mode: DaemonMode = serde_json::from_value(status.result["mode"].clone()).unwrap();
     assert_eq!(mode, DaemonMode::ReadOnlyRecovery);
 
+    // Vérifier persistance SQLite de daemon_state.mode = 'read_only_recovery' + restore_requests (E4) avant arrêt
     let db_path = h.db_path();
-    h.handle.shutdown_graceful("test fini").await.unwrap();
-
-    // Vérifier persistance SQLite de daemon_state.mode = 'read_only_recovery' + restore_requests (E4)
     let ro = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let db_mode: String = ro
         .query_row(
@@ -2541,6 +2554,9 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
         )
         .unwrap();
     assert_eq!(rr_state, "handed_over");
+    drop(ro);
+
+    h.handle.shutdown_graceful("test fini").await.unwrap();
 }
 
 struct AdversarialFixtureIds {
