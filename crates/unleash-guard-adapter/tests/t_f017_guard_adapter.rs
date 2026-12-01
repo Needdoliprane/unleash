@@ -115,7 +115,7 @@ impl LoopbackGuardServer {
                                     Duration::from_secs(2),
                                     stream.read(&mut buf),
                                 ).await {
-                                    Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                                    Ok(Ok(0) | Err(_)) | Err(_) => break,
                                     Ok(Ok(n)) => {
                                         raw.extend_from_slice(&buf[..n]);
                                         if header_end.is_none()
@@ -236,8 +236,7 @@ impl LoopbackGuardServer {
 
     fn push_json(&self, body: &str) {
         self.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
-            "200 OK",
-            body,
+            "200 OK", body,
         )));
     }
 
@@ -303,6 +302,10 @@ fn independent_hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     hex::encode(outer)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Helper de signature de payload JSON brut en test"
+)]
 fn sign_raw_evaluate_payload(
     schema_version: &str,
     request_id: &str,
@@ -391,11 +394,6 @@ fn build_loopback_adapter(base_url: &str, timeout: Duration, max_bytes: usize) -
         .unwrap()
         .with_clock(clock)
         .with_id_generator(ids)
-}
-
-fn expected_next_request_id(seed: u64) -> String {
-    let gen_id = DeterministicIdGenerator::new(seed);
-    gen_id.new_uuid().to_string()
 }
 
 #[tokio::test]
@@ -548,7 +546,10 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
                 approval_scope.to_string(),
                 "01941234-5678-7abc-8def-0123456789ab"
             );
-            assert_eq!(decision_ref.as_str(), "01941234-5678-7abc-8def-0123456789ab");
+            assert_eq!(
+                decision_ref.as_str(),
+                "01941234-5678-7abc-8def-0123456789ab"
+            );
             assert_eq!(reason, "approbation requise");
         }
         other => panic!("RequireApproval attendu, obtenu {other:?}"),
@@ -612,8 +613,7 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
 
     // configure_guard appelle negotiate_capabilities puis check_health (GET /v1/health).
     server.push_json(&format!(
-        r#"{{"schema_version":"{}","status":"healthy","contract_version":"{}","policy_version":"5","checked_at_ms":1767225600000}}"#,
-        DEFAULT_CONTRACT_VERSION, DEFAULT_CONTRACT_VERSION
+        r#"{{"schema_version":"{DEFAULT_CONTRACT_VERSION}","status":"healthy","contract_version":"{DEFAULT_CONTRACT_VERSION}","policy_version":"5","checked_at_ms":1767225600000}}"#
     ));
     let admin = CallerIdentity::admin(ActorId::new("uid:501")?);
     let snap = broker
@@ -630,7 +630,10 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
     assert!(snap.connected);
     assert_eq!(snap.health_status, GuardHealthStatus::Healthy);
 
-    let broker_rid = expected_next_request_id(22_000);
+    let broker_id_cursor = DeterministicIdGenerator::new(22_000);
+    // configure_guard() appelle check_health(), qui consomme le premier request_id.
+    let _health_rid = broker_id_cursor.new_uuid();
+    let broker_rid = broker_id_cursor.new_uuid().to_string();
     server.push_json(&sign_raw_evaluate_payload(
         DEFAULT_CONTRACT_VERSION,
         &broker_rid,
@@ -901,7 +904,10 @@ async fn t_f017_guard_adapter_rejects_invalid_endpoints_and_secrets_before_netwo
     ));
 
     let mut bad_val = BTreeMap::new();
-    bad_val.insert(String::from("note"), String::from("Bearer eyJhbGciOiJIUzI1NiJ9"));
+    bad_val.insert(
+        String::from("note"),
+        String::from("Bearer eyJhbGciOiJIUzI1NiJ9"),
+    );
     assert!(matches!(
         sanitize_attributes(&bad_val),
         Err(GuardAdapterError::SensitiveAttributeRejected { .. })
@@ -935,7 +941,8 @@ async fn t_f017_guard_adapter_rejects_invalid_endpoints_and_secrets_before_netwo
         Err(GuardAdapterError::SensitiveAttributeRejected { .. })
     ));
 
-    wire_bad.attributes = BTreeMap::from([(String::from("safe_key"), String::from("sk-live-abc123"))]);
+    wire_bad.attributes =
+        BTreeMap::from([(String::from("safe_key"), String::from("sk-live-abc123"))]);
     assert!(matches!(
         adapter.evaluate_wire(&wire_bad).await,
         Err(GuardAdapterError::SensitiveAttributeRejected { .. })

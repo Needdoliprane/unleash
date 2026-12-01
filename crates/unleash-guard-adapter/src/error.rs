@@ -112,15 +112,15 @@ impl GuardAdapterError {
             Self::SensitiveAttributeRejected { field, reason } => GuardPortError::Unauthorized {
                 reason: format!("attribut sensible refusé avant émission ({field}) : {reason}"),
             },
-            Self::Unavailable { reason } => GuardPortError::Unavailable { reason },
+            Self::Unavailable { reason }
+            | Self::InvalidEndpoint { reason }
+            | Self::InvalidConfig { reason }
+            | Self::InvalidRequest { reason } => GuardPortError::Unavailable { reason },
             Self::Transport { detail } => GuardPortError::Transport { detail },
             Self::ResponseTooLarge { limit_bytes } => GuardPortError::MalformedResponse {
                 detail: format!("réponse AI-Guard dépassant {limit_bytes} octets"),
             },
             Self::MalformedResponse { detail } => GuardPortError::MalformedResponse { detail },
-            Self::InvalidEndpoint { reason }
-            | Self::InvalidConfig { reason }
-            | Self::InvalidRequest { reason } => GuardPortError::Unavailable { reason },
             Self::CanonicalizationFailed { detail } => {
                 GuardPortError::Unavailable { reason: detail }
             }

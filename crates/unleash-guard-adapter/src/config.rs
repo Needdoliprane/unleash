@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Configuration validée de l'adaptateur HTTP AI-Guard (TDD red stub).
+//! Configuration validée et client HTTP durci de l'adaptateur AI-Guard (`REQ-SEC-003`, `REQ-SEC-008`).
 
 use core::fmt;
+use std::net::IpAddr;
 use std::time::Duration;
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use unleash_action_broker::{DEFAULT_EVALUATE_TIMEOUT_MS, GuardMappingProfile};
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::error::GuardAdapterError;
 
-/// Version par défaut du contrat wire AI-Guard.
+/// Version par défaut du contrat wire AI-Guard (`unleash.guard.v1`).
 pub const DEFAULT_CONTRACT_VERSION: &str = "unleash.guard.v1";
+
+/// Délai par défaut d'évaluation et de sonde AI-Guard (2 000 ms).
+pub const DEFAULT_TIMEOUT_MS: u64 = DEFAULT_EVALUATE_TIMEOUT_MS;
 
 /// Taille maximale par défaut d'une réponse HTTP AI-Guard (64 Kio).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -20,7 +24,13 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// Plafond maximal autorisé pour `max_response_bytes` (1 Mio).
 pub const MAX_ALLOWED_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// Configuration validée de [`crate::HttpGuardAdapter`].
+/// Plafond maximal autorisé pour le délai d'appel HTTP AI-Guard (60 s).
+pub const MAX_ALLOWED_TIMEOUT_MS: u64 = 60_000;
+
+/// Configuration validée et immuable de [`crate::HttpGuardAdapter`].
+///
+/// Les secrets (`bearer_token` et `hmac_key`) sont encapsulés avec zéroïsation automatique
+/// à la libération et strictement masqués dans `Debug` et `Display`.
 #[derive(Clone)]
 pub struct GuardAdapterConfig {
     endpoint: Url,
@@ -38,13 +48,52 @@ impl fmt::Debug for GuardAdapterConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GuardAdapterConfig")
             .field("endpoint", &self.endpoint.as_str())
-            .finish_non_exhaustive()
+            .field("allow_loopback_http", &self.allow_loopback_http)
+            .field("contract_version", &self.contract_version)
+            .field("mapping_profile", &self.mapping_profile)
+            .field("timeout", &self.timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field(
+                "bearer_token",
+                if self.bearer_token.is_some() {
+                    &"[REDACTED]"
+                } else {
+                    &"<none>"
+                },
+            )
+            .field(
+                "hmac_key",
+                if self.hmac_key.is_some() {
+                    &"[REDACTED]"
+                } else {
+                    &"<none>"
+                },
+            )
+            .finish()
     }
 }
 
 impl fmt::Display for GuardAdapterConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "GuardAdapterConfig(endpoint={})", self.endpoint)
+        write!(
+            f,
+            "GuardAdapterConfig(endpoint={}, contract_version={}, timeout_ms={}, max_response_bytes={}, auth={}, hmac={})",
+            self.endpoint,
+            self.contract_version,
+            self.timeout.as_millis(),
+            self.max_response_bytes,
+            if self.bearer_token.is_some() {
+                "[REDACTED]"
+            } else {
+                "none"
+            },
+            if self.hmac_key.is_some() {
+                "[REDACTED]"
+            } else {
+                "none"
+            },
+        )
     }
 }
 
@@ -65,6 +114,10 @@ pub struct GuardAdapterConfigBuilder {
 impl fmt::Debug for GuardAdapterConfigBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GuardAdapterConfigBuilder")
+            .field("allow_loopback_http", &self.allow_loopback_http)
+            .field("contract_version", &self.contract_version)
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_hmac_key", &self.hmac_key.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -78,7 +131,7 @@ impl GuardAdapterConfigBuilder {
             allow_loopback_http: false,
             contract_version: String::from(DEFAULT_CONTRACT_VERSION),
             mapping_profile: GuardMappingProfile::NoneAccepted,
-            timeout: Duration::from_millis(DEFAULT_EVALUATE_TIMEOUT_MS),
+            timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
             connect_timeout: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             bearer_token: None,
@@ -86,7 +139,7 @@ impl GuardAdapterConfigBuilder {
         }
     }
 
-    /// Autorise `http://` uniquement sur loopback explicite pour les tests.
+    /// Autorise `http://` uniquement sur loopback explicite pour les tests locaux.
     #[must_use]
     pub const fn allow_loopback_http(mut self, allow: bool) -> Self {
         self.allow_loopback_http = allow;
@@ -137,8 +190,11 @@ impl GuardAdapterConfigBuilder {
 
     /// Fixe la clé HMAC-SHA256 à partir d'un [`SecretString`].
     #[must_use]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Prend possession du SecretString par cohérence avec bearer_token et limite sa durée de vie"
+    )]
     pub fn hmac_key(mut self, key: SecretString) -> Self {
-        use secrecy::ExposeSecret as _;
         self.hmac_key = Some(Zeroizing::new(key.expose_secret().as_bytes().to_vec()));
         self
     }
@@ -150,33 +206,37 @@ impl GuardAdapterConfigBuilder {
         self
     }
 
-    /// Valide la configuration.
+    /// Valide tous les paramètres et construit la configuration.
     ///
     /// # Errors
-    /// Retourne [`GuardAdapterError`] si la configuration ou l'endpoint est invalide.
+    /// Retourne [`GuardAdapterError::InvalidEndpoint`] ou [`GuardAdapterError::InvalidConfig`]
+    /// si l'endpoint ou un paramètre viole les invariants de sécurité.
     pub fn build(self) -> Result<GuardAdapterConfig, GuardAdapterError> {
-        let _ = (
-            &self.endpoint,
-            self.allow_loopback_http,
-            &self.contract_version,
-            &self.mapping_profile,
-            self.timeout,
-            self.connect_timeout,
-            self.max_response_bytes,
-            &self.bearer_token,
-            &self.hmac_key,
-        );
-        Err(GuardAdapterError::InvalidConfig {
-            reason: String::from("TDD red stub"),
-        })
+        let endpoint = validate_raw_endpoint(&self.endpoint, self.allow_loopback_http)?;
+        let connect_timeout = self
+            .connect_timeout
+            .unwrap_or_else(|| self.timeout.min(Duration::from_secs(2)));
+        let cfg = GuardAdapterConfig {
+            endpoint,
+            allow_loopback_http: self.allow_loopback_http,
+            contract_version: self.contract_version.trim().to_owned(),
+            mapping_profile: self.mapping_profile,
+            timeout: self.timeout,
+            connect_timeout,
+            max_response_bytes: self.max_response_bytes,
+            bearer_token: self.bearer_token,
+            hmac_key: self.hmac_key,
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 }
 
 impl GuardAdapterConfig {
-    /// Construit une configuration HTTPS stricte.
+    /// Construit une configuration HTTPS stricte avec les bornes par défaut.
     ///
     /// # Errors
-    /// Retourne [`GuardAdapterError`] si l'endpoint n'est pas valide.
+    /// Retourne [`GuardAdapterError`] si l'endpoint n'est pas un endpoint HTTPS valide.
     pub fn new(endpoint: &str) -> Result<Self, GuardAdapterError> {
         Self::builder(endpoint).build()
     }
@@ -195,24 +255,65 @@ impl GuardAdapterConfig {
         GuardAdapterConfigBuilder::new(endpoint)
     }
 
-    /// Revalide la configuration courante.
+    /// Revalide la configuration courante (endpoint, délais, bornes et secrets).
     ///
     /// # Errors
-    /// Retourne [`GuardAdapterError`] en cas d'anomalie.
+    /// Retourne [`GuardAdapterError::InvalidEndpoint`] ou [`GuardAdapterError::InvalidConfig`]
+    /// si un invariant est violé.
     pub fn validate(&self) -> Result<(), GuardAdapterError> {
-        let _ = (
-            self.allow_loopback_http,
-            &self.contract_version,
-            &self.mapping_profile,
-            self.timeout,
-            self.connect_timeout,
-            self.max_response_bytes,
-            &self.bearer_token,
-            &self.hmac_key,
-        );
-        Err(GuardAdapterError::InvalidConfig {
-            reason: String::from("TDD red stub"),
-        })
+        validate_parsed_url(&self.endpoint, self.allow_loopback_http)?;
+
+        if self.contract_version.is_empty()
+            || self.contract_version.len() > 128
+            || self.contract_version.bytes().any(|b| !b.is_ascii_graphic())
+        {
+            return Err(GuardAdapterError::InvalidConfig {
+                reason: String::from("contract_version invalide ou vide"),
+            });
+        }
+
+        if self.timeout.is_zero() || self.timeout > Duration::from_millis(MAX_ALLOWED_TIMEOUT_MS) {
+            return Err(GuardAdapterError::InvalidConfig {
+                reason: String::from("timeout hors bornes autorisées (1 ms ..= 60 000 ms)"),
+            });
+        }
+
+        if self.connect_timeout.is_zero() || self.connect_timeout > self.timeout {
+            return Err(GuardAdapterError::InvalidConfig {
+                reason: String::from("connect_timeout doit être non nul et <= timeout"),
+            });
+        }
+
+        if self.max_response_bytes == 0 || self.max_response_bytes > MAX_ALLOWED_RESPONSE_BYTES {
+            return Err(GuardAdapterError::InvalidConfig {
+                reason: String::from("max_response_bytes hors bornes autorisées (1 ..= 1 Mio)"),
+            });
+        }
+
+        if let Some(token) = &self.bearer_token {
+            let raw = token.expose_secret();
+            if raw.trim().is_empty() || raw.bytes().any(|b| b.is_ascii_control()) {
+                return Err(GuardAdapterError::InvalidConfig {
+                    reason: String::from("bearer_token vide ou porteur de caractères de contrôle"),
+                });
+            }
+            let auth_header = Zeroizing::new(format!("Bearer {raw}"));
+            if reqwest::header::HeaderValue::from_str(auth_header.as_str()).is_err() {
+                return Err(GuardAdapterError::InvalidConfig {
+                    reason: String::from("bearer_token incompatible avec l'en-tête Authorization"),
+                });
+            }
+        }
+
+        if let Some(key) = &self.hmac_key
+            && key.is_empty()
+        {
+            return Err(GuardAdapterError::InvalidConfig {
+                reason: String::from("hmac_key ne peut pas être vide"),
+            });
+        }
+
+        Ok(())
     }
 
     /// URL de base validée.
@@ -245,7 +346,7 @@ impl GuardAdapterConfig {
         self.timeout
     }
 
-    /// Délai de connexion configuré.
+    /// Délai de connexion TCP/TLS configuré.
     #[must_use]
     pub const fn connect_timeout(&self) -> Duration {
         self.connect_timeout
@@ -269,9 +370,204 @@ impl GuardAdapterConfig {
         self.hmac_key.is_some()
     }
 
-    /// Vérifie si une chaîne contient un secret configuré dans cet adaptateur.
+    /// Vérifie si `text` contient l'un des secrets configurés dans cet adaptateur.
     #[must_use]
-    pub fn contains_secret_material(&self, _text: &str) -> bool {
+    pub fn contains_secret_material(&self, text: &str) -> bool {
+        if let Some(token) = &self.bearer_token {
+            let s = token.expose_secret();
+            if !s.is_empty() && text.contains(s) {
+                return true;
+            }
+        }
+        if let Some(key) = &self.hmac_key
+            && !key.is_empty()
+        {
+            if let Ok(key_str) = std::str::from_utf8(key.as_slice())
+                && !key_str.is_empty()
+                && text.contains(key_str)
+            {
+                return true;
+            }
+            let hex_key = Zeroizing::new(hex::encode(key.as_slice()));
+            if text.contains(hex_key.as_str()) {
+                return true;
+            }
+        }
         false
+    }
+
+    pub(crate) const fn bearer_token(&self) -> Option<&SecretString> {
+        self.bearer_token.as_ref()
+    }
+
+    pub(crate) fn hmac_key_bytes(&self) -> Option<&[u8]> {
+        self.hmac_key.as_deref().map(Vec::as_slice)
+    }
+
+    pub(crate) fn build_http_client(&self) -> Result<reqwest::Client, GuardAdapterError> {
+        self.validate()?;
+        reqwest::Client::builder()
+            .tls_backend_rustls()
+            .https_only(!self.allow_loopback_http)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(self.connect_timeout)
+            .read_timeout(self.timeout)
+            .timeout(self.timeout)
+            .build()
+            .map_err(|_| GuardAdapterError::InvalidConfig {
+                reason: String::from("échec de construction du client HTTP TLS rustls"),
+            })
+    }
+}
+
+fn is_strict_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_raw_endpoint(raw: &str, allow_loopback_http: bool) -> Result<Url, GuardAdapterError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("endpoint AI-Guard vide"),
+        });
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("caractères de contrôle interdits dans l'endpoint"),
+        });
+    }
+    if trimmed.contains('#') {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("fragment '#' interdit dans l'endpoint AI-Guard"),
+        });
+    }
+    if trimmed.contains('?') {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("chaîne de requête '?' interdite dans l'endpoint AI-Guard"),
+        });
+    }
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("schéma d'endpoint absent ou invalide"),
+        });
+    };
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    if authority.contains('@') {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("userinfo ('@') interdit dans l'endpoint AI-Guard"),
+        });
+    }
+
+    let url = Url::parse(trimmed).map_err(|_| GuardAdapterError::InvalidEndpoint {
+        reason: String::from("URL d'endpoint AI-Guard syntaxiquement invalide"),
+    })?;
+    validate_parsed_url(&url, allow_loopback_http)?;
+    Ok(url)
+}
+
+fn validate_parsed_url(url: &Url, allow_loopback_http: bool) -> Result<(), GuardAdapterError> {
+    if url.cannot_be_a_base() {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("URL AI-Guard hiérarchique requise"),
+        });
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("userinfo interdit dans l'endpoint AI-Guard"),
+        });
+    }
+    if url.fragment().is_some() || url.query().is_some() {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("fragment ou query interdit dans l'endpoint AI-Guard"),
+        });
+    }
+    let Some(host) = url.host_str() else {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("hôte absent de l'endpoint AI-Guard"),
+        });
+    };
+    if host.is_empty() {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("hôte vide dans l'endpoint AI-Guard"),
+        });
+    }
+    if url.port() == Some(0) || url.port_or_known_default().is_none_or(|p| p == 0) {
+        return Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("port TCP 0 interdit dans l'endpoint AI-Guard"),
+        });
+    }
+
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if allow_loopback_http && is_strict_loopback_host(host) => Ok(()),
+        "http" if allow_loopback_http => Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("HTTP interdit hors hôte loopback explicite"),
+        }),
+        "http" => Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("HTTPS obligatoire (flag loopback non activé)"),
+        }),
+        _ => Err(GuardAdapterError::InvalidEndpoint {
+            reason: String::from("schéma d'endpoint non supporté (HTTPS requis)"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_validation_rejects_insecure_and_malformed_urls() {
+        assert!(GuardAdapterConfig::new("https://guard.internal:8443").is_ok());
+        assert!(GuardAdapterConfig::new("http://127.0.0.1:8080").is_err());
+        assert!(GuardAdapterConfig::new_loopback_for_test("http://127.0.0.1:8080").is_ok());
+        assert!(GuardAdapterConfig::new_loopback_for_test("http://[::1]:8080").is_ok());
+        assert!(GuardAdapterConfig::new_loopback_for_test("http://localhost:8080").is_ok());
+        assert!(GuardAdapterConfig::new_loopback_for_test("http://0.0.0.0:8080").is_err());
+        assert!(GuardAdapterConfig::new_loopback_for_test("http://example.com:8080").is_err());
+        assert!(GuardAdapterConfig::new("https://@guard.internal").is_err());
+        assert!(GuardAdapterConfig::new("https://u:p@guard.internal").is_err());
+        assert!(GuardAdapterConfig::new("https://guard.internal/#").is_err());
+        assert!(GuardAdapterConfig::new("https://guard.internal?a=1").is_err());
+        assert!(GuardAdapterConfig::new("https://guard.internal:0").is_err());
+        assert!(GuardAdapterConfig::new("unix:///tmp/guard.sock").is_err());
+    }
+
+    #[test]
+    fn config_rejects_empty_and_control_secrets_and_redacts_debug() {
+        let empty_tok = GuardAdapterConfig::builder("https://guard.internal")
+            .bearer_token(SecretString::from("   ".to_owned()))
+            .build();
+        assert!(empty_tok.is_err());
+
+        let newline_tok = GuardAdapterConfig::builder("https://guard.internal")
+            .bearer_token(SecretString::from("abc\r\nX-Inject: 1".to_owned()))
+            .build();
+        assert!(newline_tok.is_err());
+
+        let empty_hmac = GuardAdapterConfig::builder("https://guard.internal")
+            .hmac_key_bytes(Vec::new())
+            .build();
+        assert!(empty_hmac.is_err());
+
+        let cfg = GuardAdapterConfig::builder("https://guard.internal")
+            .bearer_token(SecretString::from("unit-secret-bearer".to_owned()))
+            .hmac_key(SecretString::from("unit-secret-hmac".to_owned()))
+            .build();
+        assert!(cfg.is_ok());
+        if let Ok(c) = cfg {
+            let dbg = format!("{c:?}");
+            let disp = format!("{c}");
+            assert!(!dbg.contains("unit-secret-bearer"));
+            assert!(!dbg.contains("unit-secret-hmac"));
+            assert!(!disp.contains("unit-secret-bearer"));
+            assert!(!disp.contains("unit-secret-hmac"));
+            assert!(c.contains_secret_material("header: unit-secret-bearer"));
+            assert!(c.contains_secret_material("key=unit-secret-hmac"));
+        }
     }
 }
