@@ -708,8 +708,8 @@ async fn t_q16_007_end_to_end_signed_update_pipeline() {
 fn t_q16_008_domain_separation_keyring_uniqueness_and_key_id_trim() {
     let payload = b"domain-separation-test";
     let (key_1, trusted_1) = generate_signing_key("k1");
-    let (_, trusted_2a) = generate_signing_key("k2");
-    let (_, trusted_2b) = generate_signing_key("k2");
+    let (_, unused_dup_first) = generate_signing_key("k2");
+    let (_, unused_dup_second) = generate_signing_key("k2");
 
     let manifest = sample_manifest(
         "0.2.0",
@@ -734,8 +734,11 @@ fn t_q16_008_domain_separation_keyring_uniqueness_and_key_id_trim() {
 
     // 2. Duplicate key_id on an UNUSED key in keyring must fail validation
     let valid_signed = sign_manifest(&manifest, "k1", &key_1);
-    let err = verify_signed_manifest(&valid_signed, &[trusted_1.clone(), trusted_2a, trusted_2b])
-        .expect_err("duplicate key_id anywhere in keyring must fail");
+    let err = verify_signed_manifest(
+        &valid_signed,
+        &[trusted_1.clone(), unused_dup_first, unused_dup_second],
+    )
+    .expect_err("duplicate key_id anywhere in keyring must fail");
     assert!(
         matches!(err, UpdateError::InvalidPublicKey(_)),
         "got: {err:?}"
