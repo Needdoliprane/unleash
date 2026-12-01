@@ -5,7 +5,9 @@ import type { AgentNode, PoolStatus } from "../ipc/types";
 
 type AgentTreePanelProps = {
   agents: readonly AgentNode[];
-  pool: PoolStatus;
+  pool: PoolStatus | null;
+  loading?: boolean;
+  errorMessage?: string | null;
   selectedAgentId: string | null;
   onSelectAgent: (agent: AgentNode) => void;
 };
@@ -13,6 +15,8 @@ type AgentTreePanelProps = {
 export function AgentTreePanel({
   agents,
   pool,
+  loading = false,
+  errorMessage = null,
   selectedAgentId,
   onSelectAgent,
 }: AgentTreePanelProps) {
@@ -118,10 +122,14 @@ export function AgentTreePanel({
             <span className="badge badge-success">Actifs : {activeCount}</span>
             <span className="badge">Dormants : {dormantCount}</span>
             <span className="badge badge-danger">Bloqués : {blockedCount}</span>
-            <span className="badge badge-attention">
-              Pool global : {pool.activeSlots}/{pool.configuredLimit} (max {pool.hardMaxLimit},
-              réserve {pool.controlReserve})
-            </span>
+            {pool ? (
+              <span className="badge badge-attention">
+                Pool global : {pool.activeSlots}/{pool.configuredLimit} (max {pool.hardMaxLimit},
+                réserve {pool.controlReserve})
+              </span>
+            ) : (
+              <span className="badge">Pool global : indisponible</span>
+            )}
           </div>
         </div>
 
@@ -165,122 +173,136 @@ export function AgentTreePanel({
         </SearchField>
       </div>
 
-      <div
-        ref={scrollContainerRef}
-        className="virtual-scroll"
-        role="tree"
-        aria-label="Hiérarchie des agents logiques"
-        data-testid="agent-tree-scroll"
-      >
-        <div
-          style={{
-            height: `${String(virtualizer.getTotalSize())}px`,
-            width: "100%",
-            position: "relative",
-          }}
-        >
-          {virtualizer.getVirtualItems().map((virtualRow) => {
-            const agent = visibleAgents[virtualRow.index];
-            if (!agent) {
-              return null;
-            }
-            const isSelected = agent.id === selectedAgentId;
-            const isCollapsed = collapsedIds.has(agent.id);
-            const indentPx = agent.depth * 18 + 12;
-
-            return (
-              <div
-                key={agent.id}
-                role="treeitem"
-                aria-level={agent.depth + 1}
-                aria-selected={isSelected}
-                aria-expanded={agent.hasChildren ? !isCollapsed : undefined}
-                tabIndex={0}
-                data-selected={isSelected}
-                data-testid={`agent-row-${agent.id}`}
-                className="virtual-row"
-                style={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  width: "100%",
-                  height: `${String(virtualRow.size)}px`,
-                  transform: `translateY(${String(virtualRow.start)}px)`,
-                  paddingLeft: `${String(indentPx)}px`,
-                }}
-                onClick={() => {
-                  onSelectAgent(agent);
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    onSelectAgent(agent);
-                  } else if (event.key === "ArrowRight" && agent.hasChildren && isCollapsed) {
-                    event.preventDefault();
-                    toggleCollapse(agent.id);
-                  } else if (event.key === "ArrowLeft" && agent.hasChildren && !isCollapsed) {
-                    event.preventDefault();
-                    toggleCollapse(agent.id);
-                  } else if (event.key === "ArrowDown") {
-                    const next = visibleAgents[virtualRow.index + 1];
-                    if (next) {
-                      event.preventDefault();
-                      onSelectAgent(next);
-                      virtualizer.scrollToIndex(virtualRow.index + 1);
-                    }
-                  } else if (event.key === "ArrowUp") {
-                    const prev = visibleAgents[virtualRow.index - 1];
-                    if (prev) {
-                      event.preventDefault();
-                      onSelectAgent(prev);
-                      virtualizer.scrollToIndex(virtualRow.index - 1);
-                    }
-                  }
-                }}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-                  {agent.hasChildren ? (
-                    <button
-                      type="button"
-                      className="control-button"
-                      style={{ padding: "1px 6px", fontSize: "11px" }}
-                      aria-label={isCollapsed ? `Déplier ${agent.name}` : `Replier ${agent.name}`}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        toggleCollapse(agent.id);
-                      }}
-                    >
-                      {isCollapsed ? "+" : "−"}
-                    </button>
-                  ) : (
-                    <span aria-hidden="true" className="mono">
-                      ·
-                    </span>
-                  )}
-                  <span className="badge">{agent.level}</span>
-                  <span>{agent.name}</span>
-                </span>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-                  <span className="mono">{agent.model}</span>
-                  <span
-                    className={`badge ${
-                      agent.logicalState === "active"
-                        ? "badge-success"
-                        : agent.logicalState === "blocked" || agent.logicalState === "error"
-                          ? "badge-danger"
-                          : agent.logicalState === "waiting_tool"
-                            ? "badge-attention"
-                            : ""
-                    }`}
-                  >
-                    logique:{agent.logicalState} / inv:{agent.invocationState}
-                  </span>
-                </span>
-              </div>
-            );
-          })}
+      {loading ? (
+        <p className="space-empty-note" role="status" data-testid="agents-loading-state">
+          Chargement des agents logiques…
+        </p>
+      ) : errorMessage ? (
+        <div className="space-error-box" role="alert" data-testid="agents-error-state">
+          <span>{errorMessage}</span>
         </div>
-      </div>
+      ) : agents.length === 0 ? (
+        <p className="space-empty-note" role="status" data-testid="agents-empty-state">
+          Aucun agent logique enregistré par le daemon.
+        </p>
+      ) : (
+        <div
+          ref={scrollContainerRef}
+          className="virtual-scroll"
+          role="tree"
+          aria-label="Hiérarchie des agents logiques"
+          data-testid="agent-tree-scroll"
+        >
+          <div
+            style={{
+              height: `${String(virtualizer.getTotalSize())}px`,
+              width: "100%",
+              position: "relative",
+            }}
+          >
+            {virtualizer.getVirtualItems().map((virtualRow) => {
+              const agent = visibleAgents[virtualRow.index];
+              if (!agent) {
+                return null;
+              }
+              const isSelected = agent.id === selectedAgentId;
+              const isCollapsed = collapsedIds.has(agent.id);
+              const indentPx = agent.depth * 18 + 12;
+
+              return (
+                <div
+                  key={agent.id}
+                  role="treeitem"
+                  aria-level={agent.depth + 1}
+                  aria-selected={isSelected}
+                  aria-expanded={agent.hasChildren ? !isCollapsed : undefined}
+                  tabIndex={0}
+                  data-selected={isSelected}
+                  data-testid={`agent-row-${agent.id}`}
+                  className="virtual-row"
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    height: `${String(virtualRow.size)}px`,
+                    transform: `translateY(${String(virtualRow.start)}px)`,
+                    paddingLeft: `${String(indentPx)}px`,
+                  }}
+                  onClick={() => {
+                    onSelectAgent(agent);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      onSelectAgent(agent);
+                    } else if (event.key === "ArrowRight" && agent.hasChildren && isCollapsed) {
+                      event.preventDefault();
+                      toggleCollapse(agent.id);
+                    } else if (event.key === "ArrowLeft" && agent.hasChildren && !isCollapsed) {
+                      event.preventDefault();
+                      toggleCollapse(agent.id);
+                    } else if (event.key === "ArrowDown") {
+                      const next = visibleAgents[virtualRow.index + 1];
+                      if (next) {
+                        event.preventDefault();
+                        onSelectAgent(next);
+                        virtualizer.scrollToIndex(virtualRow.index + 1);
+                      }
+                    } else if (event.key === "ArrowUp") {
+                      const prev = visibleAgents[virtualRow.index - 1];
+                      if (prev) {
+                        event.preventDefault();
+                        onSelectAgent(prev);
+                        virtualizer.scrollToIndex(virtualRow.index - 1);
+                      }
+                    }
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                    {agent.hasChildren ? (
+                      <button
+                        type="button"
+                        className="control-button"
+                        style={{ padding: "1px 6px", fontSize: "11px" }}
+                        aria-label={isCollapsed ? `Déplier ${agent.name}` : `Replier ${agent.name}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          toggleCollapse(agent.id);
+                        }}
+                      >
+                        {isCollapsed ? "+" : "−"}
+                      </button>
+                    ) : (
+                      <span aria-hidden="true" className="mono">
+                        ·
+                      </span>
+                    )}
+                    <span className="badge">{agent.level}</span>
+                    <span>{agent.name}</span>
+                  </span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                    <span className="mono">{agent.model}</span>
+                    <span
+                      className={`badge ${
+                        agent.logicalState === "active"
+                          ? "badge-success"
+                          : agent.logicalState === "blocked" || agent.logicalState === "error"
+                            ? "badge-danger"
+                            : agent.logicalState === "waiting_tool"
+                              ? "badge-attention"
+                              : ""
+                      }`}
+                    >
+                      logique:{agent.logicalState} / inv:{agent.invocationState}
+                    </span>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <p className="mono" style={{ marginTop: "8px", marginBottom: 0 }}>
         Lignes visibles : {visibleAgents.length} / {agents.length} (virtualisées)

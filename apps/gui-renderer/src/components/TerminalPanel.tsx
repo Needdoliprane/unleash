@@ -1,24 +1,43 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { Button, Input, Label, TextField } from "react-aria-components";
+import { extractErrorDetails } from "../spaces/shared";
 import type { CommandReceipt, TerminalProjection, TransportAdapter } from "../ipc/types";
 
 type TerminalPanelProps = {
-  terminal: TerminalProjection;
+  terminal: TerminalProjection | null;
   transport: TransportAdapter;
+  emptyLabel?: string;
 };
 
-export function TerminalPanel({ terminal, transport }: TerminalPanelProps) {
+export function TerminalPanel({
+  terminal,
+  transport,
+  emptyLabel = "Aucun terminal PTY actif rattaché au daemon.",
+}: TerminalPanelProps) {
   const xtermHostRef = useRef<HTMLDivElement | null>(null);
   const terminalInstanceRef = useRef<Terminal | null>(null);
   const [commandInput, setCommandInput] = useState("");
-  const [lines, setLines] = useState<readonly string[]>(() => terminal.initialLines);
+  const [extraLinesState, setExtraLinesState] = useState<{
+    key: string;
+    lines: string[];
+  }>({ key: "", lines: [] });
   const [lastReceipt, setLastReceipt] = useState<CommandReceipt | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>("Lecture bornée active");
 
+  const terminalKey = terminal
+    ? `${terminal.terminalId ?? "proc"}:${terminal.processRunUuid}:${String(terminal.fence)}`
+    : "none";
+
+  const lines = useMemo<readonly string[]>(() => {
+    const base = terminal?.initialLines ?? [];
+    const extra = extraLinesState.key === terminalKey ? extraLinesState.lines : [];
+    return [...base, ...extra].slice(-2000);
+  }, [extraLinesState, terminal, terminalKey]);
+
   useEffect(() => {
     const host = xtermHostRef.current;
-    if (!host) {
+    if (!host || !terminal) {
       return;
     }
 
@@ -50,31 +69,60 @@ export function TerminalPanel({ terminal, transport }: TerminalPanelProps) {
       terminalInstanceRef.current = null;
       instance?.dispose();
     };
-  }, [terminal.initialLines]);
+  }, [terminal]);
+
+  if (!terminal) {
+    return (
+      <section className="panel-card" aria-labelledby="terminal-panel-title">
+        <div className="panel-header">
+          <div>
+            <h2 id="terminal-panel-title" className="panel-title">
+              Inspecteur Terminal PTY (xterm.js borné)
+            </h2>
+            <p className="mono" style={{ margin: "4px 0 0 0" }}>
+              Aucun processus géré sélectionné
+            </p>
+          </div>
+          <span className="badge">Inactif</span>
+        </div>
+        <p className="space-empty-note" role="status" data-testid="terminal-empty-state">
+          {emptyLabel}
+        </p>
+      </section>
+    );
+  }
 
   const handleSendCommand = async (): Promise<void> => {
     const trimmed = commandInput.trim();
-    if (trimmed.length === 0) {
+    if (trimmed.length === 0 || !terminal.leaseId) {
       return;
     }
-    const receipt = await transport.submitCommand("SendTerminalInput", {
-      project_id: "00000000-0000-4000-8000-000000000100",
-      aggregate_id: "00000000-0000-4000-8000-000000000777",
-      expected_revision: terminal.fence,
-      command_id: `cmd-pty-${String(Date.now())}`,
-      payload: {
-        process_run_uuid: terminal.processRunUuid,
-        lease_id: terminal.leaseId,
-        fence: terminal.fence,
-        input: `${trimmed}\n`,
-      },
-    });
-    setLastReceipt(receipt);
-    const echoLine = `> [SendTerminalInput lease=${terminal.leaseId ?? "aucun"} fence=${String(terminal.fence)}] ${trimmed}`;
-    terminalInstanceRef.current?.writeln(echoLine);
-    setLines((prev) => [...prev.slice(-1999), echoLine]);
-    setStatusMessage(`Reçu ${receipt.state} (${receipt.receipt_id})`);
-    setCommandInput("");
+    try {
+      const receipt = await transport.submitCommand("SendTerminalInput", {
+        project_id: terminal.projectId ?? null,
+        aggregate_id: terminal.terminalId ?? terminal.processRunUuid,
+        expected_revision: terminal.fence,
+        command_id: `cmd-pty-${String(Date.now())}`,
+        payload: {
+          process_run_uuid: terminal.processRunUuid,
+          lease_id: terminal.leaseId,
+          fence: terminal.fence,
+          input: `${trimmed}\n`,
+        },
+      });
+      setLastReceipt(receipt);
+      const echoLine = `> [SendTerminalInput lease=${terminal.leaseId} fence=${String(terminal.fence)}] ${trimmed}`;
+      terminalInstanceRef.current?.writeln(echoLine);
+      setExtraLinesState((prev) => ({
+        key: terminalKey,
+        lines: prev.key === terminalKey ? [...prev.lines, echoLine].slice(-2000) : [echoLine],
+      }));
+      setStatusMessage(`Reçu ${receipt.state} (${receipt.receipt_id})`);
+      setCommandInput("");
+    } catch (error) {
+      const details = extractErrorDetails(error);
+      setStatusMessage(`Échec envoi PTY : ${details.message}`);
+    }
   };
 
   return (
@@ -138,7 +186,11 @@ export function TerminalPanel({ terminal, transport }: TerminalPanelProps) {
             data-testid="terminal-command-input"
           />
         </TextField>
-        <Button type="submit" className="control-button control-button-primary">
+        <Button
+          type="submit"
+          className="control-button control-button-primary"
+          isDisabled={!terminal.leaseId || commandInput.trim().length === 0}
+        >
           Envoyer au PTY
         </Button>
       </form>

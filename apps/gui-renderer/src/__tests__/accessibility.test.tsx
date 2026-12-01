@@ -4,7 +4,9 @@ import { App } from "../App";
 
 describe("AC-F014-010 — Accessibilité clavier, ARIA, IME et thèmes", () => {
   it("permet navigation clavier, sélection d'agent, bascule clair/sombre et composition IME sans soumission prématurée", () => {
-    const { container } = render(<App agentCount={12} eventTotalCount={50} diffLineCount={40} />);
+    const { container } = render(
+      <App demoMode agentCount={12} eventTotalCount={50} diffLineCount={40} />,
+    );
 
     const shell = container.querySelector(".app-shell");
     expect(shell).toHaveAttribute("data-theme", "light");

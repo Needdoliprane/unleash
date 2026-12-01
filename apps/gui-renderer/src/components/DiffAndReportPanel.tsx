@@ -11,8 +11,12 @@ import type {
 } from "../ipc/types";
 
 type DiffAndReportPanelProps = {
-  diff: DiffDocument;
-  reportAst: MarkdownDocumentAst;
+  diff: DiffDocument | null;
+  reportAst: MarkdownDocumentAst | null;
+  diffEmptyLabel?: string;
+  reportEmptyLabel?: string;
+  diffErrorLabel?: string | null;
+  reportErrorLabel?: string | null;
 };
 
 function renderInlineNodes(nodes: readonly MarkdownInlineNode[], keyPrefix: string) {
@@ -153,12 +157,19 @@ function renderBlockNodes(blocks: readonly MarkdownBlockNode[], keyPrefix: strin
   });
 }
 
-export function DiffAndReportPanel({ diff, reportAst }: DiffAndReportPanelProps) {
+export function DiffAndReportPanel({
+  diff,
+  reportAst,
+  diffEmptyLabel = "Aucun diff d'espace de travail disponible.",
+  reportEmptyLabel = "Aucun rapport généré par le daemon.",
+  diffErrorLabel = null,
+  reportErrorLabel = null,
+}: DiffAndReportPanelProps) {
   const mergeHostRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const container = mergeHostRef.current;
-    if (!container) {
+    if (!container || !diff) {
       return;
     }
 
@@ -193,20 +204,40 @@ export function DiffAndReportPanel({ diff, reportAst }: DiffAndReportPanelProps)
         <div className="panel-header">
           <div>
             <h2 id="diff-panel-title" className="panel-title">
-              {diff.title} ({diff.totalLines.toLocaleString("fr-FR")} lignes)
+              {diff
+                ? `${diff.title} (${diff.totalLines.toLocaleString("fr-FR")} lignes)`
+                : "Diff d'espace de travail"}
             </h2>
-            <p className="mono" style={{ margin: "4px 0 0 0" }}>
-              {diff.path} ({diff.baseRevision} → {diff.targetRevision})
-            </p>
+            {diff ? (
+              <p className="mono" style={{ margin: "4px 0 0 0" }}>
+                {diff.path} ({diff.baseRevision} → {diff.targetRevision})
+              </p>
+            ) : (
+              <p className="mono" style={{ margin: "4px 0 0 0" }}>
+                Comparaison Git / worktree non chargée
+              </p>
+            )}
           </div>
-          <span className="badge">CodeMirror Merge (lecture seule)</span>
+          <span className="badge">
+            {diff ? "CodeMirror Merge (lecture seule)" : diffErrorLabel ? "Erreur" : "Indisponible"}
+          </span>
         </div>
-        <div
-          ref={mergeHostRef}
-          className="codemirror-host"
-          data-testid="codemirror-diff-host"
-          aria-label={`Diff CodeMirror de ${String(diff.totalLines)} lignes`}
-        />
+        {diff ? (
+          <div
+            ref={mergeHostRef}
+            className="codemirror-host"
+            data-testid="codemirror-diff-host"
+            aria-label={`Diff CodeMirror de ${String(diff.totalLines)} lignes`}
+          />
+        ) : diffErrorLabel ? (
+          <div className="space-error-box" role="alert" data-testid="diff-error-state">
+            <span>{diffErrorLabel}</span>
+          </div>
+        ) : (
+          <p className="space-empty-note" role="status" data-testid="diff-empty-state">
+            {diffEmptyLabel}
+          </p>
+        )}
       </section>
 
       <section className="panel-card" aria-labelledby="report-panel-title">
@@ -215,20 +246,40 @@ export function DiffAndReportPanel({ diff, reportAst }: DiffAndReportPanelProps)
             <h2 id="report-panel-title" className="panel-title">
               Rapport Markdown (AST Rust borné)
             </h2>
-            <p className="mono" style={{ margin: "4px 0 0 0" }}>
-              Nœuds : {reportAst.total_nodes} · HTML bloqué : {reportAst.blocked_raw_html_count} ·
-              URLs bloquées : {reportAst.blocked_url_count}
-            </p>
+            {reportAst ? (
+              <p className="mono" style={{ margin: "4px 0 0 0" }}>
+                Nœuds : {reportAst.total_nodes} · HTML bloqué : {reportAst.blocked_raw_html_count} ·
+                URLs bloquées : {reportAst.blocked_url_count}
+              </p>
+            ) : (
+              <p className="mono" style={{ margin: "4px 0 0 0" }}>
+                Projection rapport daemon
+              </p>
+            )}
           </div>
-          {reportAst.truncated ? (
-            <span className="badge badge-attention">AST tronqué au plafond</span>
+          {reportAst ? (
+            reportAst.truncated ? (
+              <span className="badge badge-attention">AST tronqué au plafond</span>
+            ) : (
+              <span className="badge badge-success">Rendu React sûr (zéro HTML brut)</span>
+            )
           ) : (
-            <span className="badge badge-success">Rendu React sûr (zéro HTML brut)</span>
+            <span className="badge">{reportErrorLabel ? "Erreur" : "Absent"}</span>
           )}
         </div>
-        <div className="markdown-ast-view" data-testid="markdown-ast-report">
-          {renderBlockNodes(reportAst.blocks, "report")}
-        </div>
+        {reportAst ? (
+          <div className="markdown-ast-view" data-testid="markdown-ast-report">
+            {renderBlockNodes(reportAst.blocks, "report")}
+          </div>
+        ) : reportErrorLabel ? (
+          <div className="space-error-box" role="alert" data-testid="report-error-state">
+            <span>{reportErrorLabel}</span>
+          </div>
+        ) : (
+          <p className="space-empty-note" role="status" data-testid="report-empty-state">
+            {reportEmptyLabel}
+          </p>
+        )}
       </section>
     </div>
   );

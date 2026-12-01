@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import { App } from "../App";
+import type { EventCursor, EventEnvelope, QueryResponse } from "../ipc/types";
+import { FixtureTransport } from "../test/fixtureTransport";
+
+const PROJECT_ID = "00000000-0000-4000-8000-000000000010";
+const STREAM_ID = "00000000-0000-4000-8000-000000000020";
+const WATERMARK_ZERO: EventCursor = { stream_id: STREAM_ID, sequence: 0 };
+
+function okQuery(result: unknown, sequence = 0): QueryResponse {
+  return {
+    request_id: "00000000-0000-4000-8000-000000000001",
+    watermark: { stream_id: STREAM_ID, sequence },
+    result,
+  };
+}
+
+function makeEnvelope(sequence: number, eventType: string, detail: string): EventEnvelope {
+  return {
+    event_id: `00000000-0000-4000-8000-${String(sequence).padStart(12, "0")}`,
+    stream_id: STREAM_ID,
+    sequence,
+    event_type: eventType,
+    schema_version: 1,
+    occurred_at: "2026-12-01T12:00:00Z",
+    recorded_at: "2026-12-01T12:00:00Z",
+    project_id: PROJECT_ID,
+    aggregate_id: PROJECT_ID,
+    aggregate_revision: 1,
+    actor_ref: "daemon",
+    correlation_id: "00000000-0000-4000-8000-000000000099",
+    causation: { kind: "command", id: "00000000-0000-4000-8000-000000000098" },
+    command_id: "00000000-0000-4000-8000-000000000098",
+    payload_hash: `sha256:${String(sequence).padStart(64, "0")}`,
+    payload: { detail },
+    sensitivity: "project",
+  };
+}
+
+afterEach(() => {
+  window.history.replaceState({}, "", "/");
+});
+
+describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixtures isolé en mode démo)", () => {
+  it("affiche 0 agents, 0 événements, coût/diff absents et aucune fixture M0 sur un daemon connecté vide", async () => {
+    const emptyTransport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: okQuery({
+          mode: "ready",
+          authority_generation: "00000000-0000-4000-8000-000000000aaa",
+        }),
+        GetOverview: okQuery({
+          mode: "ready",
+          effective_isolation_mode: "strict",
+          projects_count: 0,
+          active_goals_count: 0,
+          active_missions_count: 0,
+          active_runs_count: 0,
+          active_slots: 0,
+          configured_limit: 5,
+          hard_max_limit: 50,
+          tasks: [],
+          alerts: [],
+          guided_setup_drafts: [],
+        }),
+        ListProjects: okQuery([]),
+        ListAlerts: okQuery([]),
+        ListMissions: okQuery({ items: [], next_cursor: null }),
+        ListAgents: okQuery({ items: [], next_cursor: null }),
+        GetActivitySnapshot: okQuery({
+          stream_id: STREAM_ID,
+          sequence: 0,
+          active_runs: 0,
+          active_terminals: 0,
+          unknown_outcome_actions: 0,
+          recent_events: [],
+        }),
+        SearchEvents: okQuery({ items: [], next_cursor: null }),
+        ListReports: okQuery({ items: [], next_cursor: null }),
+        ListProcesses: okQuery({ items: [], next_cursor: null }),
+      },
+      stream: { cursor: WATERMARK_ZERO },
+    });
+
+    const { container } = render(<App transport={emptyTransport} />);
+
+    expect(await screen.findByText(/Aucun projet ni mission active/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
+        /Pool global : 0\/5 \(max 50\)/i,
+      );
+    });
+
+    expect(screen.queryByTestId("demo-mode-banner")).not.toBeInTheDocument();
+    expect(screen.getByText(/Arbre hiérarchique des agents \(0 logiques\)/)).toBeInTheDocument();
+    expect(screen.getByTestId("agents-empty-state")).toHaveTextContent(
+      /Aucun agent logique enregistré par le daemon/i,
+    );
+    expect(screen.getByText(/Timeline des événements \(0\)/)).toBeInTheDocument();
+    expect(screen.getByTestId("timeline-empty")).toHaveTextContent(
+      /Aucun événement enregistré par le daemon/i,
+    );
+    expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
+      /Coût : inconnu \(aucune dépense enregistrée\)/i,
+    );
+    expect(screen.getByTestId("diff-empty-state")).toBeInTheDocument();
+    expect(screen.getByTestId("report-empty-state")).toBeInTheDocument();
+    expect(screen.getByTestId("terminal-empty-state")).toBeInTheDocument();
+
+    // Zéro fuite de fixtures M0
+    const bodyText = container.textContent;
+    expect(bodyText).not.toContain("Qualification M0");
+    expect(bodyText).not.toContain("0.61");
+    expect(bodyText).not.toContain("1.40");
+    expect(bodyText).not.toContain("Leader-01");
+    expect(bodyText).not.toContain("IntegrationBlocked");
+    expect(bodyText).not.toMatch(/1[\s\u202f]?000 logiques/);
+    expect(bodyText).not.toMatch(/100[\s\u202f]?000 total/);
+    expect(bodyText).not.toMatch(/10[\s\u202f]?000 lignes/);
+  });
+
+  it("rend les projections exactes du daemon (3 événements, agents, coût, diff) et bascule honnêtement sur déconnexion", async () => {
+    const events = [
+      makeEnvelope(11, "MissionCreated", "Mission Atlas initialisée"),
+      makeEnvelope(12, "AgentCreated", "Agent orchestrateur créé"),
+      makeEnvelope(13, "WorkspaceDiffObserved", "Modifications sur src/lib.rs"),
+    ];
+
+    const populatedTransport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: okQuery(
+          { mode: "ready", authority_generation: "00000000-0000-4000-8000-000000000bbb" },
+          13,
+        ),
+        GetOverview: okQuery(
+          {
+            mode: "ready",
+            effective_isolation_mode: "strict",
+            projects_count: 1,
+            active_goals_count: 1,
+            active_missions_count: 1,
+            active_runs_count: 1,
+            active_slots: 2,
+            configured_limit: 5,
+            hard_max_limit: 50,
+            tasks: [{ task_id: "task-real-1", title: "Vérifier contrat IPC", state: "running" }],
+            alerts: [],
+            guided_setup_drafts: [],
+            cost: {
+              estimated_usd: "2.35",
+              committed_usd: "1.10",
+              confirmed_usd: "0.95",
+              has_unknown_usage: false,
+            },
+          },
+          13,
+        ),
+        ListProjects: okQuery(
+          [
+            {
+              project_id: PROJECT_ID,
+              name: "Atlas",
+              revision: 3,
+              repositories: [{ repo_id: "repo-atlas" }],
+            },
+          ],
+          13,
+        ),
+        ListAlerts: okQuery([], 13),
+        ListMissions: okQuery(
+          {
+            items: [
+              {
+                mission_id: "00000000-0000-4000-8000-000000000501",
+                project_id: PROJECT_ID,
+                title: "Mission Atlas Réelle",
+                owner_kind: "human",
+                owner_ref: "louis",
+                completion_policy: "human",
+                state: "active",
+                revision: 2,
+              },
+            ],
+            next_cursor: null,
+          },
+          13,
+        ),
+        ListAgents: okQuery(
+          {
+            items: [
+              {
+                agent_id: "agent-lead",
+                level: "n_plus2",
+                organization_parent_id: null,
+                project_id: PROJECT_ID,
+                state: "active",
+                revision: 1,
+              },
+              {
+                agent_id: "agent-manager",
+                level: "n_plus1",
+                organization_parent_id: "agent-lead",
+                project_id: PROJECT_ID,
+                state: "eligible",
+                revision: 1,
+              },
+              {
+                agent_id: "agent-worker",
+                level: "n",
+                organization_parent_id: "agent-manager",
+                project_id: PROJECT_ID,
+                state: "dormant",
+                revision: 1,
+              },
+            ],
+            next_cursor: null,
+          },
+          13,
+        ),
+        GetActivitySnapshot: okQuery(
+          {
+            stream_id: STREAM_ID,
+            sequence: 13,
+            active_runs: 1,
+            active_terminals: 1,
+            unknown_outcome_actions: 0,
+            recent_events: events,
+          },
+          13,
+        ),
+        SearchEvents: okQuery({ items: events, next_cursor: null }, 13),
+        GetWorkspaceDiff: okQuery(
+          {
+            base_ref: "HEAD~1",
+            target_ref: "HEAD",
+            entries: [
+              {
+                path: "src/lib.rs",
+                change_kind: "modified",
+                hunks: ["-old_line();", "+new_line();", " unchanged();"],
+              },
+            ],
+            lines: ["-old_line();", "+new_line();", " unchanged();"],
+            truncated: false,
+          },
+          13,
+        ),
+        ListReports: okQuery(
+          {
+            items: [
+              {
+                report_id: "rep-atlas-1",
+                title: "Rapport Vérification Atlas",
+                scope: "project",
+                status: "complete",
+                format: "markdown",
+                revision: 1,
+              },
+            ],
+            next_cursor: null,
+          },
+          13,
+        ),
+        GetReportSnapshot: okQuery(
+          {
+            report_id: "rep-atlas-1",
+            scope: "project",
+            title: "Rapport Vérification Atlas",
+            status: "complete",
+            rows: [{ key: "unit_tests", verdict: "ObservedSuccess", evidence_ref: "EV-99" }],
+            missing_sources: [],
+          },
+          13,
+        ),
+        ListProcesses: okQuery(
+          {
+            items: [
+              {
+                terminal_id: "00000000-0000-4000-8000-000000000601",
+                process_run_uuid: "00000000-0000-4000-8000-000000000602",
+                worktree: ".claude/worktrees/atlas",
+                lease_id: "lease-atlas-1",
+                fence: 3,
+                state: "running",
+              },
+            ],
+            next_cursor: null,
+          },
+          13,
+        ),
+      },
+      stream: { cursor: { stream_id: STREAM_ID, sequence: 13 } },
+    });
+
+    const { unmount } = render(<App transport={populatedTransport} />);
+
+    expect(await screen.findByText("Mission Atlas Réelle")).toBeInTheDocument();
+    expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
+      /Coût : est\. 2\.35 \/ eng\. 1\.10 \/ conf\. 0\.95/i,
+    );
+    expect(screen.getByText(/Arbre hiérarchique des agents \(3 logiques\)/)).toBeInTheDocument();
+    expect(
+      within(await screen.findByTestId("agent-row-agent-lead")).getByText("N+2"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("agent-row-agent-manager")).getByText("N+1"),
+    ).toBeInTheDocument();
+    expect(within(screen.getByTestId("agent-row-agent-worker")).getByText("N")).toBeInTheDocument();
+
+    expect(await screen.findByText(/Timeline des événements \(3\)/)).toBeInTheDocument();
+    expect(screen.getByTestId("event-row-11")).toHaveTextContent(/Mission Atlas initialisée/);
+    expect(screen.getByTestId("event-row-12")).toHaveTextContent(/Agent orchestrateur créé/);
+    expect(screen.getByTestId("event-row-13")).toHaveTextContent(/Modifications sur src\/lib\.rs/);
+
+    expect(await screen.findByText(/src\/lib\.rs \(HEAD~1 → HEAD\)/)).toBeInTheDocument();
+    expect(await screen.findByTestId("markdown-ast-report")).toHaveTextContent(
+      /Rapport Vérification Atlas/,
+    );
+    expect(screen.getByTestId("xterm-container")).toBeInTheDocument();
+
+    // Réception live d'un événement #14 puis perte de flux
+    act(() => {
+      populatedTransport.pushNotification({
+        kind: "events",
+        events: [makeEnvelope(14, "WorkflowRunCompleted", "Run Atlas terminé")],
+        cursor: { stream_id: STREAM_ID, sequence: 14 },
+      });
+    });
+    expect(await screen.findByTestId("event-row-14")).toHaveTextContent(/Run Atlas terminé/);
+
+    act(() => {
+      populatedTransport.pushNotification({ kind: "disconnected", reason: "socket_closed" });
+    });
+    expect(await screen.findByText(/Flux interrompu : socket_closed/i)).toBeInTheDocument();
+    unmount();
+
+    // Daemon complètement déconnecté => états honnêtes sans aucune donnée M0
+    const brokenTransport = new FixtureTransport({});
+    render(<App transport={brokenTransport} />);
+    const banner = within(screen.getByRole("banner"));
+    expect(await banner.findByText("IPC unleash.ipc.v2 · disconnected")).toBeInTheDocument();
+    expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
+      /Daemon Unleash déconnecté/i,
+    );
+    expect(screen.getByTestId("timeline-disconnected")).toHaveTextContent(
+      /Timeline indisponible : daemon déconnecté/i,
+    );
+    expect(screen.queryByText(/Qualification M0/)).not.toBeInTheDocument();
+  });
+
+  it("isole m0Fixtures derrière un mode démo explicite (prop demoMode ou ?demo=1) avec bandeau visible", () => {
+    const { unmount } = render(
+      <App demoMode agentCount={12} eventTotalCount={50} diffLineCount={40} />,
+    );
+    expect(screen.getByTestId("demo-mode-banner")).toHaveTextContent(
+      /Mode démo — données synthétiques/i,
+    );
+    expect(screen.getByText(/Qualification M0/)).toBeInTheDocument();
+    expect(screen.getByText(/Arbre hiérarchique des agents \(12 logiques\)/)).toBeInTheDocument();
+    unmount();
+
+    window.history.replaceState({}, "", "/?demo=1");
+    render(<App agentCount={12} eventTotalCount={50} diffLineCount={40} />);
+    expect(screen.getByTestId("demo-mode-banner")).toHaveTextContent(
+      /Mode démo — données synthétiques/i,
+    );
+    expect(screen.getByText(/Qualification M0/)).toBeInTheDocument();
+  });
+});

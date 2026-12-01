@@ -73,7 +73,15 @@ export type SpaceId =
   | "settings";
 
 export type LogicalAgentState =
-  "active" | "dormant" | "blocked" | "queued" | "waiting_tool" | "error" | "retired";
+  | "active"
+  | "dormant"
+  | "eligible"
+  | "blocked"
+  | "paused"
+  | "queued"
+  | "waiting_tool"
+  | "error"
+  | "retired";
 
 export type InvocationState = "running" | "waiting" | "idle" | "none";
 
@@ -149,6 +157,8 @@ export type DiffDocument = {
 
 export type TerminalProjection = {
   processRunUuid: string;
+  terminalId?: string | null;
+  projectId?: string | null;
   worktree: string;
   leaseId: string | null;
   fence: number;

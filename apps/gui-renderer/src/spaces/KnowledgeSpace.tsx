@@ -4,6 +4,7 @@ import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
+import { decodeWorkspaceDiffDocument } from "../ipc/connectedProjections";
 import type {
   DiffDocument,
   GuiQueryInput,
@@ -67,10 +68,14 @@ export function KnowledgeSpace({
   transport,
   diff: providedDiff,
   reportAst: providedAst,
+  demoMode = false,
+  daemonReady = true,
 }: {
   transport: TransportAdapter;
-  diff?: DiffDocument;
-  reportAst?: MarkdownDocumentAst;
+  diff?: DiffDocument | null;
+  reportAst?: MarkdownDocumentAst | null;
+  demoMode?: boolean;
+  daemonReady?: boolean;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
@@ -85,29 +90,37 @@ export function KnowledgeSpace({
     readonly revision: number;
   } | null>(null);
   const [lastQueryId, setLastQueryId] = useState<string | null>(null);
-  const [fallbackDiff] = useState(() => providedDiff ?? buildTenThousandLineDiff(40));
-  const [fallbackAst] = useState(() => providedAst ?? buildInitialReportAst());
-  const effectiveDiff = providedDiff ?? fallbackDiff;
-  const effectiveAst = providedAst ?? fallbackAst;
+  const demoDiff = useMemo(() => (demoMode ? buildTenThousandLineDiff(40) : null), [demoMode]);
+  const demoAst = useMemo(() => (demoMode ? buildInitialReportAst() : null), [demoMode]);
 
-  const projectsDir = useProjectDirectory(transport, null, attempt);
+  const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const activeProject = projectsDir.selectedProjectId;
   const activeRepoId = projectsDir.selectedProject?.repositories[0]?.repoId ?? null;
 
   const searchReq = useMemo<GuiQueryInput | null>(
-    () => (activeProject ? { project_id: activeProject, payload: { query: searchQuery } } : null),
-    [activeProject, searchQuery],
+    () =>
+      daemonReady && activeProject
+        ? { project_id: activeProject, payload: { query: searchQuery } }
+        : null,
+    [activeProject, daemonReady, searchQuery],
   );
   const scopedReq = useMemo<GuiQueryInput | null>(
-    () => (activeProject ? { project_id: activeProject, payload: {} } : null),
-    [activeProject],
+    () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
+    [activeProject, daemonReady],
   );
   const worktreesReq = useMemo<GuiQueryInput | null>(
     () =>
-      activeProject && activeRepoId
+      daemonReady && activeProject && activeRepoId
         ? { project_id: activeProject, payload: { repo_id: activeRepoId } }
         : null,
-    [activeProject, activeRepoId],
+    [activeProject, activeRepoId, daemonReady],
+  );
+  const diffReq = useMemo<GuiQueryInput | null>(
+    () =>
+      daemonReady && !demoMode && providedDiff === undefined && activeProject && activeRepoId
+        ? { project_id: activeProject, payload: { repo_id: activeRepoId } }
+        : null,
+    [activeProject, activeRepoId, daemonReady, demoMode, providedDiff],
   );
 
   const knowledgeRead = useIpcRead(
@@ -131,6 +144,21 @@ export function KnowledgeSpace({
     decodeResources,
     attempt,
   );
+  const diffRead = useIpcRead(
+    transport,
+    "GetWorkspaceDiff",
+    diffReq,
+    decodeWorkspaceDiffDocument,
+    attempt,
+  );
+
+  const effectiveDiff =
+    providedDiff !== undefined
+      ? providedDiff
+      : diffRead.state === "ready"
+        ? diffRead.data
+        : demoDiff;
+  const effectiveAst = providedAst !== undefined ? providedAst : demoAst;
 
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
@@ -419,7 +447,17 @@ export function KnowledgeSpace({
         />
       </section>
 
-      <DiffAndReportPanel diff={effectiveDiff} reportAst={effectiveAst} />
+      <DiffAndReportPanel
+        diff={effectiveDiff}
+        reportAst={effectiveAst}
+        diffErrorLabel={
+          providedDiff === undefined && !demoMode && diffRead.state === "error"
+            ? `Diff indisponible${diffRead.code ? ` (${diffRead.code})` : ""}`
+            : null
+        }
+        diffEmptyLabel="Aucun diff Git disponible pour ce projet."
+        reportEmptyLabel="Aucun rapport sélectionné dans l'espace Connaissance."
+      />
     </section>
   );
 }

@@ -4,7 +4,12 @@ import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { TimelinePanel } from "../components/TimelinePanel";
 import { WorkflowRunPanel } from "../components/WorkflowRunPanel";
-import type { GuiQueryInput, TimelineEventItem, TransportAdapter } from "../ipc/types";
+import type {
+  CommandReceipt,
+  GuiQueryInput,
+  TimelineEventItem,
+  TransportAdapter,
+} from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
 import { AutomationsSpace } from "./AutomationsSpace";
@@ -429,21 +434,34 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
 
 export function WorkflowsSpace({
   transport,
+  demoMode = false,
+  daemonReady = true,
+  connectionStatus = "connected",
   totalEvents = 1000,
   laggingCount = 0,
   selectedEventId = null,
   onSelectEvent,
+  onApplied,
 }: {
   transport: TransportAdapter;
+  demoMode?: boolean;
+  daemonReady?: boolean;
+  connectionStatus?: "connected" | "daemon non prêt" | "disconnected" | "connecting";
   totalEvents?: number;
   laggingCount?: number;
   selectedEventId?: string | null;
   onSelectEvent?: (item: TimelineEventItem) => void;
+  onApplied?: (receipt: CommandReceipt) => void;
 }) {
   const headingId = useId();
   const [subView, setSubView] = useState<"runs" | "drafts" | "automations" | "timeline">("runs");
-  const [attempt] = useState(0);
-  const projectsDir = useProjectDirectory(transport, null, attempt, subView === "automations");
+  const [attempt, setAttempt] = useState(0);
+  const projectsDir = useProjectDirectory(
+    transport,
+    null,
+    attempt,
+    daemonReady && (subView === "automations" || subView === "timeline"),
+  );
 
   return (
     <section className="space-stack" aria-labelledby={headingId}>
@@ -471,16 +489,29 @@ export function WorkflowsSpace({
       {subView === "runs" ? <WorkflowRunPanel transport={transport} /> : null}
       {subView === "drafts" ? <WorkflowDraftsSection transport={transport} /> : null}
       {subView === "automations" ? (
-        <AutomationsSpace transport={transport} projectId={projectsDir.selectedProjectId} />
+        <AutomationsSpace
+          transport={transport}
+          projectId={projectsDir.selectedProjectId}
+          onApplied={(receipt) => {
+            setAttempt((n) => n + 1);
+            onApplied?.(receipt);
+          }}
+        />
       ) : null}
       {subView === "timeline" ? (
         <TimelinePanel
+          transport={transport}
+          demoMode={demoMode}
+          enabled={daemonReady}
+          connectionStatus={connectionStatus}
+          projectId={projectsDir.selectedProjectId}
           totalEvents={totalEvents}
           laggingCount={laggingCount}
           selectedEventId={selectedEventId}
           onSelectEvent={(item) => {
             onSelectEvent?.(item);
           }}
+          refreshSignal={attempt}
         />
       ) : null}
     </section>

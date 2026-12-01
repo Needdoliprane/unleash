@@ -144,12 +144,16 @@ function decodeRecovery(value: unknown): RecoveryItemRow[] {
 
 export function TerminalsSpace({
   transport,
-  terminal = M0_TERMINAL_INITIAL,
+  terminal: providedTerminal,
   showActivityHeading = false,
+  demoMode = false,
+  daemonReady = true,
 }: {
   transport: TransportAdapter;
-  terminal?: TerminalProjection;
+  terminal?: TerminalProjection | null;
   showActivityHeading?: boolean;
+  demoMode?: boolean;
+  daemonReady?: boolean;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
@@ -173,14 +177,17 @@ export function TerminalsSpace({
   );
   const [confirmResolveOutcome, setConfirmResolveOutcome] = useState(false);
 
-  const projectsDir = useProjectDirectory(transport, null, attempt);
+  const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const activeProject = projectsDir.selectedProjectId;
 
   const processReq = useMemo<GuiQueryInput | null>(
-    () => (activeProject ? { project_id: activeProject, payload: {} } : null),
-    [activeProject],
+    () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
+    [activeProject, daemonReady],
   );
-  const recoveryReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
+  const recoveryReq = useMemo<GuiQueryInput | null>(
+    () => (daemonReady ? { project_id: null, payload: {} } : null),
+    [daemonReady],
+  );
 
   const processesRead = useIpcRead(
     transport,
@@ -842,7 +849,32 @@ export function TerminalsSpace({
         />
       </section>
 
-      <TerminalPanel terminal={terminal} transport={transport} />
+      <TerminalPanel
+        terminal={
+          providedTerminal !== undefined
+            ? providedTerminal
+            : demoMode
+              ? M0_TERMINAL_INITIAL
+              : selectedProcess
+                ? {
+                    processRunUuid: selectedProcess.processRunUuid,
+                    terminalId: selectedProcess.terminalId,
+                    projectId: activeProject,
+                    worktree: selectedProcess.worktree,
+                    leaseId: selectedProcess.leaseId,
+                    fence: selectedProcess.fence,
+                    attached: selectedProcess.leaseId !== null,
+                    initialLines:
+                      logRead.state === "ready" && logRead.data.lines.length > 0
+                        ? logRead.data.lines
+                        : [
+                            `[unleash-pty] process_run_uuid=${selectedProcess.processRunUuid} state=${selectedProcess.state} lease=${selectedProcess.leaseId ?? "aucun"}`,
+                          ],
+                  }
+                : null
+        }
+        transport={transport}
+      />
     </section>
   );
 }

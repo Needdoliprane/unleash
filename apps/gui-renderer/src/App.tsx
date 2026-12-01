@@ -23,11 +23,22 @@ import {
   M0_SAMPLE_MARKDOWN_REPORT,
   M0_TERMINAL_INITIAL,
 } from "./data/m0Fixtures";
+import {
+  decodeAgentTreeNodes,
+  decodeConnectedMissions,
+  decodeDaemonOverview,
+  decodeProcessTerminals,
+  decodeReportSummaryList,
+  decodeWorkspaceDiffDocument,
+  reportSnapshotToMarkdownAst,
+  reportSummaryToMarkdownAst,
+} from "./ipc/connectedProjections";
 import { createTauriTransportAdapter } from "./ipc/tauriBridge";
 import type {
   AgentNode,
   GuiQueryInput,
   MarkdownDocumentAst,
+  PoolStatus,
   SpaceId,
   ThemeMode,
   TimelineEventItem,
@@ -45,10 +56,24 @@ import { TerminalsSpace } from "./spaces/TerminalsSpace";
 import { WorkflowsSpace } from "./spaces/WorkflowsSpace";
 import { WorkspacesSpace } from "./spaces/WorkspacesSpace";
 import { PARITY_GROUPS, SPACE_DEFINITIONS, getSpaceDefinition } from "./spaces/registry";
+import { useProjectDirectory } from "./spaces/shared";
 
 const DAEMON_STATUS_REQUEST: GuiQueryInput = { project_id: null, payload: {} };
 
 type HeaderConnectionState = "connected" | "daemon non prêt" | "disconnected" | "connecting";
+
+function isDemoQueryParamEnabled(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get("demo");
+    return raw === "1" || raw === "true";
+  } catch {
+    return false;
+  }
+}
 
 function connectionBadgeClass(state: HeaderConnectionState): string {
   switch (state) {
@@ -66,6 +91,7 @@ function connectionBadgeClass(state: HeaderConnectionState): string {
 export type AppProps = {
   transport?: TransportAdapter;
   initialTheme?: ThemeMode;
+  demoMode?: boolean;
   agentCount?: number;
   eventTotalCount?: number;
   diffLineCount?: number;
@@ -75,17 +101,20 @@ export type AppProps = {
 export function App({
   transport: providedTransport,
   initialTheme = "light",
+  demoMode,
   agentCount = 1000,
   eventTotalCount = 100_000,
   diffLineCount = 10_000,
   initialReportAst,
 }: AppProps) {
+  const effectiveDemoMode = demoMode ?? isDemoQueryParamEnabled();
   const transport = useMemo(
     () => providedTransport ?? createTauriTransportAdapter(),
     [providedTransport],
   );
   const [theme, setTheme] = useState<ThemeMode>(initialTheme);
   const [activeSpace, setActiveSpace] = useState<SpaceId>("overview");
+  const [connectedAttempt, setConnectedAttempt] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -99,13 +128,13 @@ export function App({
     activeSpace === "agents" ||
     activeSpace === "conversations" ||
     activeSpace === "activity";
-  const showsMissionFixture = activeSpace === "overview";
 
   const daemonStatus = useIpcRead(
     transport,
     "GetDaemonStatus",
     DAEMON_STATUS_REQUEST,
     decodeDaemonStatusSummary,
+    connectedAttempt,
   );
   const connectionState: HeaderConnectionState =
     daemonStatus.state === "ready"
@@ -115,17 +144,208 @@ export function App({
       : daemonStatus.state === "error"
         ? "disconnected"
         : "connecting";
+  const daemonReady = connectionState === "connected";
 
-  const [reportAst, setReportAst] = useState<MarkdownDocumentAst>(
-    () => initialReportAst ?? buildInitialReportAst(),
+  const [demoReportAstOverride, setDemoReportAstOverride] = useState<MarkdownDocumentAst | null>(
+    null,
   );
   const [liveStatus, setLiveStatus] = useState("OVPT Unleash prêt");
 
-  const agents = useMemo(() => buildAgentTree(agentCount), [agentCount]);
-  const diff = useMemo(() => buildTenThousandLineDiff(diffLineCount), [diffLineCount]);
+  const demoAgents = useMemo(
+    () => (effectiveDemoMode ? buildAgentTree(agentCount) : []),
+    [agentCount, effectiveDemoMode],
+  );
+  const demoDiff = useMemo(
+    () => (effectiveDemoMode ? buildTenThousandLineDiff(diffLineCount) : null),
+    [diffLineCount, effectiveDemoMode],
+  );
+  const demoReportAst = useMemo(
+    () =>
+      effectiveDemoMode
+        ? (demoReportAstOverride ?? initialReportAst ?? buildInitialReportAst())
+        : null,
+    [demoReportAstOverride, effectiveDemoMode, initialReportAst],
+  );
 
-  const [selectedAgent, setSelectedAgent] = useState<AgentNode | null>(() => agents[0] ?? null);
+  // Projections réelles du daemon en mode connecté (désactivées si demoMode=true ou avant mode ready)
+  const shouldFetchConnectedHome = !effectiveDemoMode && daemonReady;
+  const connectedProjectsDir = useProjectDirectory(
+    transport,
+    null,
+    connectedAttempt,
+    shouldFetchConnectedHome,
+  );
+  const selectedProjectId = connectedProjectsDir.selectedProjectId;
+  const selectedRepoId = connectedProjectsDir.selectedProject?.repositories[0]?.repoId ?? null;
+
+  const connectedRootReq = useMemo<GuiQueryInput | null>(
+    () => (shouldFetchConnectedHome ? { project_id: null, payload: {} } : null),
+    [shouldFetchConnectedHome],
+  );
+  const connectedScopedReq = useMemo<GuiQueryInput | null>(
+    () => (shouldFetchConnectedHome ? { project_id: selectedProjectId, payload: {} } : null),
+    [selectedProjectId, shouldFetchConnectedHome],
+  );
+
+  const connectedOverviewRead = useIpcRead(
+    transport,
+    "GetOverview",
+    connectedRootReq,
+    decodeDaemonOverview,
+    connectedAttempt,
+  );
+  const connectedMissionsRead = useIpcRead(
+    transport,
+    "ListMissions",
+    connectedScopedReq,
+    decodeConnectedMissions,
+    connectedAttempt,
+  );
+  const connectedAgentsRead = useIpcRead(
+    transport,
+    "ListAgents",
+    connectedScopedReq,
+    decodeAgentTreeNodes,
+    connectedAttempt,
+  );
+  const connectedReportsRead = useIpcRead(
+    transport,
+    "ListReports",
+    connectedScopedReq,
+    decodeReportSummaryList,
+    connectedAttempt,
+  );
+  const connectedProcessesRead = useIpcRead(
+    transport,
+    "ListProcesses",
+    connectedScopedReq,
+    decodeProcessTerminals,
+    connectedAttempt,
+  );
+
+  const primaryConnectedMission =
+    connectedMissionsRead.state === "ready" ? (connectedMissionsRead.data[0] ?? null) : null;
+  const firstConnectedReport =
+    connectedReportsRead.state === "ready" ? (connectedReportsRead.data[0] ?? null) : null;
+
+  const connectedSnapshotReq = useMemo<GuiQueryInput | null>(() => {
+    if (!shouldFetchConnectedHome || initialReportAst || !firstConnectedReport) {
+      return null;
+    }
+    return {
+      project_id: selectedProjectId,
+      payload: { report_id: firstConnectedReport.reportId },
+    };
+  }, [firstConnectedReport, initialReportAst, selectedProjectId, shouldFetchConnectedHome]);
+  const connectedSnapshotRead = useIpcRead(
+    transport,
+    "GetReportSnapshot",
+    connectedSnapshotReq,
+    reportSnapshotToMarkdownAst,
+    connectedAttempt,
+  );
+
+  const connectedDiffReq = useMemo<GuiQueryInput | null>(() => {
+    const worktreeId = primaryConnectedMission?.worktreeId ?? null;
+    if (!shouldFetchConnectedHome || (!selectedRepoId && !worktreeId)) {
+      return null;
+    }
+    const payload: Record<string, unknown> = {};
+    if (selectedRepoId) {
+      payload.repo_id = selectedRepoId;
+    }
+    if (worktreeId) {
+      payload.worktree_id = worktreeId;
+    }
+    return { project_id: selectedProjectId, payload };
+  }, [
+    primaryConnectedMission?.worktreeId,
+    selectedProjectId,
+    selectedRepoId,
+    shouldFetchConnectedHome,
+  ]);
+  const connectedDiffRead = useIpcRead(
+    transport,
+    "GetWorkspaceDiff",
+    connectedDiffReq,
+    decodeWorkspaceDiffDocument,
+    connectedAttempt,
+  );
+
+  const connectedAgents = useMemo(
+    () => (connectedAgentsRead.state === "ready" ? connectedAgentsRead.data : []),
+    [connectedAgentsRead],
+  );
+  const effectiveAgents = effectiveDemoMode ? demoAgents : connectedAgents;
+
+  const connectedPool = useMemo<PoolStatus | null>(() => {
+    const ds = daemonStatus.state === "ready" ? daemonStatus.data : null;
+    const ov = connectedOverviewRead.state === "ready" ? connectedOverviewRead.data : null;
+    const activeSlots = ov?.activeSlots ?? ds?.activeSlots ?? null;
+    const configuredLimit = ov?.configuredLimit ?? ds?.configuredLimit ?? null;
+    const hardMaxLimit = ov?.hardMaxLimit ?? ds?.hardMaxLimit ?? null;
+    if (activeSlots === null || configuredLimit === null || hardMaxLimit === null) {
+      return null;
+    }
+    return {
+      activeSlots,
+      configuredLimit,
+      hardMaxLimit,
+      controlReserve: ds?.controlReserve ?? 1,
+      queuedCount: 0,
+    };
+  }, [connectedOverviewRead, daemonStatus]);
+  const effectivePool = effectiveDemoMode ? M0_MISSION_SUMMARY.pool : connectedPool;
+
+  const effectiveDiff = effectiveDemoMode
+    ? demoDiff
+    : connectedDiffRead.state === "ready"
+      ? connectedDiffRead.data
+      : null;
+
+  const connectedReportAst = useMemo<MarkdownDocumentAst | null>(() => {
+    if (initialReportAst) {
+      return initialReportAst;
+    }
+    if (connectedSnapshotRead.state === "ready") {
+      return connectedSnapshotRead.data;
+    }
+    if (firstConnectedReport) {
+      return reportSummaryToMarkdownAst(firstConnectedReport);
+    }
+    return null;
+  }, [connectedSnapshotRead, firstConnectedReport, initialReportAst]);
+  const effectiveReportAst = effectiveDemoMode ? demoReportAst : connectedReportAst;
+
+  const connectedTerminal = useMemo(
+    () =>
+      connectedProcessesRead.state === "ready" ? (connectedProcessesRead.data[0] ?? null) : null,
+    [connectedProcessesRead],
+  );
+  const effectiveTerminal = effectiveDemoMode ? M0_TERMINAL_INITIAL : connectedTerminal;
+
+  const [userSelectedAgent, setUserSelectedAgent] = useState<AgentNode | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<TimelineEventItem | null>(null);
+
+  const effectiveSelectedAgent = useMemo(() => {
+    if (userSelectedAgent) {
+      const stillPresent = effectiveAgents.find((a) => a.id === userSelectedAgent.id);
+      if (stillPresent) {
+        return stillPresent;
+      }
+      if (effectiveDemoMode) {
+        return userSelectedAgent;
+      }
+    }
+    if (effectiveDemoMode) {
+      return effectiveAgents[0] ?? null;
+    }
+    return null;
+  }, [effectiveAgents, effectiveDemoMode, userSelectedAgent]);
+
+  const refreshConnectedHome = useCallback(() => {
+    setConnectedAttempt((n) => n + 1);
+  }, []);
 
   const selectSpace = useCallback((spaceId: SpaceId) => {
     const def = getSpaceDefinition(spaceId);
@@ -234,7 +454,7 @@ export function App({
 
   const handleRefreshAstFromHost = async (): Promise<void> => {
     const parsed = await transport.renderMarkdownAst(M0_SAMPLE_MARKDOWN_REPORT);
-    setReportAst(parsed);
+    setDemoReportAstOverride(parsed);
     setLiveStatus(`AST Markdown recalculé côté hôte (${String(parsed.total_nodes)} nœuds)`);
   };
 
@@ -254,6 +474,27 @@ export function App({
 
   const activeSpaceDef = getSpaceDefinition(activeSpace);
 
+  const overviewSummary =
+    connectedOverviewRead.state === "ready" ? connectedOverviewRead.data : null;
+  const connectedReportWithCost =
+    connectedReportsRead.state === "ready"
+      ? (connectedReportsRead.data.find((rep) => rep.costSummary !== null) ?? null)
+      : null;
+
+  const connectedCostLabel = (() => {
+    if (overviewSummary?.cost) {
+      const c = overviewSummary.cost;
+      return `Coût : est. ${c.estimatedUsd} / eng. ${c.committedUsd} / conf. ${c.confirmedUsd}${c.hasUnknownUsage ? " (+ usage inconnu)" : ""}`;
+    }
+    if (overviewSummary?.costSummaryText) {
+      return `Coût : ${overviewSummary.costSummaryText}`;
+    }
+    if (connectedReportWithCost?.costSummary) {
+      return `Coût : ${connectedReportWithCost.costSummary}`;
+    }
+    return "Coût : inconnu (aucune dépense enregistrée)";
+  })();
+
   return (
     <div className="app-shell" data-theme={theme}>
       <header className="top-header">
@@ -262,21 +503,23 @@ export function App({
           <span className={connectionBadgeClass(connectionState)} aria-live="polite">
             IPC unleash.ipc.v2 · {connectionState}
           </span>
-          {showsMissionFixture ? (
+          {effectiveDemoMode ? (
             <span className="badge">Mode : {M0_MISSION_SUMMARY.mode}</span>
+          ) : daemonStatus.state === "ready" ? (
+            <span className="badge">Mode daemon : {daemonStatus.data.mode}</span>
           ) : null}
         </div>
 
         <div className="header-meta">
           <span
-            className={showsMissionFixture ? "mono" : "sr-only"}
+            className={effectiveDemoMode && activeSpace === "overview" ? "mono" : "sr-only"}
             role="status"
             aria-live="polite"
             data-testid="app-live-status"
           >
             {liveStatus}
           </span>
-          {showsMissionFixture ? (
+          {effectiveDemoMode && activeSpace === "overview" ? (
             <Button
               className="control-button"
               onPress={() => {
@@ -305,6 +548,15 @@ export function App({
           </Button>
         </div>
       </header>
+
+      {effectiveDemoMode ? (
+        <div className="demo-mode-banner" role="note" data-testid="demo-mode-banner">
+          <span className="badge badge-attention">Mode démo — données synthétiques</span>
+          <span>
+            Affichage explicite des fixtures M0 hors daemon (arbre, journal et diff synthétiques).
+          </span>
+        </div>
+      ) : null}
 
       <ModalOverlay
         className="palette-backdrop"
@@ -416,7 +668,7 @@ export function App({
                   }}
                 >
                   <span>{space.label}</span>
-                  {showsMissionFixture ? (
+                  {effectiveDemoMode && activeSpace === "overview" ? (
                     <span className="mono">{space.groupCountLabel}</span>
                   ) : null}
                 </button>
@@ -434,46 +686,161 @@ export function App({
           >
             {activeSpace === "overview" ? (
               <>
-                <section className="mission-header-card" aria-labelledby="mission-heading">
-                  <h2 id="mission-heading" className="mission-title">
-                    {M0_MISSION_SUMMARY.title}
-                  </h2>
-                  <p className="mission-objective">{M0_MISSION_SUMMARY.objective}</p>
-                  <div className="status-strip">
-                    <span className="badge">Responsable : {M0_MISSION_SUMMARY.ownerLabel}</span>
-                    <span className="badge badge-danger">
-                      {M0_MISSION_SUMMARY.blockedIntegrationNote}
-                    </span>
-                    <span className="badge badge-attention">
-                      {M0_MISSION_SUMMARY.staleDocumentNote}
-                    </span>
-                    <span className="badge badge-unknown">
-                      Coût : est. {M0_MISSION_SUMMARY.cost.estimatedUsd} / eng.{" "}
-                      {M0_MISSION_SUMMARY.cost.committedUsd} / conf.{" "}
-                      {M0_MISSION_SUMMARY.cost.confirmedUsd}
-                      {M0_MISSION_SUMMARY.cost.hasUnknownUsage ? " (+ usage inconnu)" : ""}
-                    </span>
-                  </div>
-                </section>
+                {effectiveDemoMode ? (
+                  <section className="mission-header-card" aria-labelledby="mission-heading">
+                    <h2 id="mission-heading" className="mission-title">
+                      {M0_MISSION_SUMMARY.title}
+                    </h2>
+                    <p className="mission-objective">{M0_MISSION_SUMMARY.objective}</p>
+                    <div className="status-strip">
+                      <span className="badge">Responsable : {M0_MISSION_SUMMARY.ownerLabel}</span>
+                      <span className="badge badge-danger">
+                        {M0_MISSION_SUMMARY.blockedIntegrationNote}
+                      </span>
+                      <span className="badge badge-attention">
+                        {M0_MISSION_SUMMARY.staleDocumentNote}
+                      </span>
+                      <span className="badge badge-unknown">
+                        Coût : est. {M0_MISSION_SUMMARY.cost.estimatedUsd} / eng.{" "}
+                        {M0_MISSION_SUMMARY.cost.committedUsd} / conf.{" "}
+                        {M0_MISSION_SUMMARY.cost.confirmedUsd}
+                        {M0_MISSION_SUMMARY.cost.hasUnknownUsage ? " (+ usage inconnu)" : ""}
+                      </span>
+                    </div>
+                  </section>
+                ) : (
+                  <section
+                    className="mission-header-card"
+                    aria-labelledby="mission-heading"
+                    data-testid="connected-home-summary"
+                  >
+                    {connectionState === "disconnected" ? (
+                      <>
+                        <h2 id="mission-heading" className="mission-title">
+                          Daemon Unleash déconnecté
+                        </h2>
+                        <p className="mission-objective">
+                          Impossible de joindre le daemon local via <code>unleash.ipc.v2</code>.
+                          Aucune métrique de mission ou de coût n&apos;est fabriquée hors connexion.
+                        </p>
+                        <div className="status-strip" role="alert">
+                          <span className="badge badge-danger">
+                            Déconnecté — données indisponibles
+                          </span>
+                          <span className="badge badge-unknown">Coût : indisponible</span>
+                          <Button className="control-button" onPress={refreshConnectedHome}>
+                            Réessayer la connexion
+                          </Button>
+                        </div>
+                      </>
+                    ) : connectionState === "connecting" ? (
+                      <>
+                        <h2 id="mission-heading" className="mission-title">
+                          Connexion au daemon Unleash…
+                        </h2>
+                        <p className="mission-objective">
+                          Chargement de l&apos;état réel du daemon et de l&apos;accueil projet.
+                        </p>
+                        <div className="status-strip" role="status">
+                          <span className="badge">Synchronisation initiale en cours</span>
+                          <span className="badge">Coût : en attente</span>
+                        </div>
+                      </>
+                    ) : connectionState === "daemon non prêt" ? (
+                      <>
+                        <h2 id="mission-heading" className="mission-title">
+                          Daemon en transition (
+                          {daemonStatus.state === "ready" ? daemonStatus.data.mode : "non prêt"})
+                        </h2>
+                        <p className="mission-objective">
+                          Les projections d&apos;accueil seront lues dès le passage du daemon à
+                          l&apos;état <code>ready</code>.
+                        </p>
+                        <div className="status-strip" role="status">
+                          <span className="badge badge-attention">
+                            En attente d&apos;état ready
+                          </span>
+                          <span className="badge">Coût : en attente</span>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <h2 id="mission-heading" className="mission-title">
+                          {primaryConnectedMission
+                            ? primaryConnectedMission.title
+                            : (overviewSummary?.projectsCount ??
+                                  connectedProjectsDir.projects.length) === 0
+                              ? "Aucun projet ni mission active"
+                              : `Accueil connecté — ${String(overviewSummary?.projectsCount ?? connectedProjectsDir.projects.length)} projet(s)`}
+                        </h2>
+                        <p className="mission-objective">
+                          {primaryConnectedMission
+                            ? `Mission ${primaryConnectedMission.state} · propriétaire : ${primaryConnectedMission.ownerRef} (${primaryConnectedMission.ownerKind}) · complétion : ${primaryConnectedMission.completionPolicy}`
+                            : "Aucune mission active dans la projection daemon. Créez un projet ou appliquez un démarrage guidé Q-20 ci-dessous."}
+                        </p>
+                        <div className="status-strip">
+                          <span className="badge">
+                            Projets :{" "}
+                            {String(
+                              overviewSummary?.projectsCount ??
+                                connectedProjectsDir.projects.length,
+                            )}{" "}
+                            · Goals : {String(overviewSummary?.activeGoalsCount ?? 0)} · Missions :{" "}
+                            {String(overviewSummary?.activeMissionsCount ?? 0)} · Runs :{" "}
+                            {String(overviewSummary?.activeRunsCount ?? 0)}
+                          </span>
+                          {effectivePool ? (
+                            <span className="badge badge-attention">
+                              Pool global : {effectivePool.activeSlots}/
+                              {effectivePool.configuredLimit} (max {effectivePool.hardMaxLimit})
+                            </span>
+                          ) : (
+                            <span className="badge">Pool global : indisponible</span>
+                          )}
+                          <span
+                            className={`badge ${
+                              (overviewSummary?.alerts.length ?? 0) > 0 ? "badge-danger" : ""
+                            }`}
+                          >
+                            Alertes : {String(overviewSummary?.alerts.length ?? 0)}
+                          </span>
+                          <span className="badge badge-unknown">{connectedCostLabel}</span>
+                        </div>
+                      </>
+                    )}
+                  </section>
+                )}
 
                 <OverviewSpace
                   transport={transport}
                   daemonStatus={daemonStatus}
                   onNavigateSpace={selectSpace}
-                  autoLoad={false}
+                  autoLoad={!effectiveDemoMode && daemonReady}
+                  onMutation={refreshConnectedHome}
                 />
 
                 <AgentTreePanel
-                  agents={agents}
-                  pool={M0_MISSION_SUMMARY.pool}
-                  selectedAgentId={selectedAgent?.id ?? null}
+                  agents={effectiveAgents}
+                  pool={effectivePool}
+                  loading={shouldFetchConnectedHome && connectedAgentsRead.state === "loading"}
+                  errorMessage={
+                    shouldFetchConnectedHome && connectedAgentsRead.state === "error"
+                      ? `Agents indisponibles${connectedAgentsRead.code ? ` (${connectedAgentsRead.code})` : ""}`
+                      : null
+                  }
+                  selectedAgentId={effectiveSelectedAgent?.id ?? null}
                   onSelectAgent={(agent) => {
-                    setSelectedAgent(agent);
+                    setUserSelectedAgent(agent);
                     setLiveStatus(`Agent sélectionné : ${agent.name}`);
                   }}
                 />
 
                 <TimelinePanel
+                  transport={transport}
+                  demoMode={effectiveDemoMode}
+                  enabled={daemonReady}
+                  connectionStatus={connectionState}
+                  projectId={selectedProjectId}
                   totalEvents={eventTotalCount}
                   laggingCount={0}
                   selectedEventId={selectedEvent?.envelope.event_id ?? null}
@@ -481,22 +848,53 @@ export function App({
                     setSelectedEvent(item);
                     setLiveStatus(`Événement sélectionné : #${String(item.envelope.sequence)}`);
                   }}
+                  refreshSignal={connectedAttempt}
                 />
 
-                <DiffAndReportPanel diff={diff} reportAst={reportAst} />
+                <DiffAndReportPanel
+                  diff={effectiveDiff}
+                  reportAst={effectiveReportAst}
+                  diffErrorLabel={
+                    shouldFetchConnectedHome &&
+                    connectedDiffReq !== null &&
+                    connectedDiffRead.state === "error"
+                      ? `Diff indisponible${connectedDiffRead.code ? ` (${connectedDiffRead.code})` : ""}`
+                      : null
+                  }
+                  diffEmptyLabel={
+                    !effectiveDemoMode && !daemonReady
+                      ? "Diff indisponible tant que le daemon n'est pas connecté."
+                      : "Aucun diff d'espace de travail disponible (aucun dépôt ou worktree ciblé)."
+                  }
+                  reportEmptyLabel={
+                    !effectiveDemoMode && !daemonReady
+                      ? "Rapport indisponible tant que le daemon n'est pas connecté."
+                      : "Aucun rapport généré par le daemon."
+                  }
+                />
 
-                <TerminalPanel terminal={M0_TERMINAL_INITIAL} transport={transport} />
+                <TerminalPanel
+                  terminal={effectiveTerminal}
+                  transport={transport}
+                  emptyLabel={
+                    !effectiveDemoMode && !daemonReady
+                      ? "Terminal indisponible tant que le daemon n'est pas connecté."
+                      : "Aucun terminal PTY actif rattaché au daemon."
+                  }
+                />
               </>
             ) : null}
 
             {activeSpace === "agents" ? (
               <AgentsSpace
                 transport={transport}
-                agents={agents}
-                pool={M0_MISSION_SUMMARY.pool}
-                selectedAgentId={selectedAgent?.id ?? null}
+                {...(effectiveDemoMode ? { agents: effectiveAgents } : {})}
+                pool={effectivePool}
+                demoMode={effectiveDemoMode}
+                daemonReady={effectiveDemoMode || daemonReady}
+                selectedAgentId={effectiveSelectedAgent?.id ?? null}
                 onSelectAgent={(agent) => {
-                  setSelectedAgent(agent);
+                  setUserSelectedAgent(agent);
                   setLiveStatus(`Agent sélectionné : ${agent.name}`);
                 }}
               />
@@ -505,12 +903,24 @@ export function App({
             {activeSpace === "conversations" ? <MissionsSpace transport={transport} /> : null}
 
             {activeSpace === "workspaces" ? (
-              <WorkspacesSpace transport={transport} diff={diff} reportAst={reportAst} />
+              <WorkspacesSpace
+                transport={transport}
+                {...(effectiveDemoMode
+                  ? { diff: demoDiff, reportAst: effectiveReportAst }
+                  : initialReportAst
+                    ? { reportAst: initialReportAst }
+                    : {})}
+                demoMode={effectiveDemoMode}
+                daemonReady={effectiveDemoMode || daemonReady}
+              />
             ) : null}
 
             {activeSpace === "workflows" ? (
               <WorkflowsSpace
                 transport={transport}
+                demoMode={effectiveDemoMode}
+                daemonReady={effectiveDemoMode || daemonReady}
+                connectionStatus={connectionState}
                 totalEvents={eventTotalCount}
                 laggingCount={0}
                 selectedEventId={selectedEvent?.envelope.event_id ?? null}
@@ -518,19 +928,39 @@ export function App({
                   setSelectedEvent(item);
                   setLiveStatus(`Événement sélectionné : #${String(item.envelope.sequence)}`);
                 }}
+                onApplied={refreshConnectedHome}
               />
             ) : null}
 
             {activeSpace === "skills" ? <StudioSpace transport={transport} /> : null}
 
             {activeSpace === "knowledge" ? (
-              <KnowledgeSpace transport={transport} diff={diff} reportAst={reportAst} />
+              <KnowledgeSpace
+                transport={transport}
+                {...(effectiveDemoMode
+                  ? { diff: demoDiff, reportAst: effectiveReportAst }
+                  : initialReportAst
+                    ? { reportAst: initialReportAst }
+                    : {})}
+                demoMode={effectiveDemoMode}
+                daemonReady={effectiveDemoMode || daemonReady}
+              />
             ) : null}
 
             {activeSpace === "activity" ? (
               <>
-                <TerminalsSpace transport={transport} showActivityHeading />
+                <TerminalsSpace
+                  transport={transport}
+                  demoMode={effectiveDemoMode}
+                  daemonReady={effectiveDemoMode || daemonReady}
+                  showActivityHeading
+                />
                 <TimelinePanel
+                  transport={transport}
+                  demoMode={effectiveDemoMode}
+                  enabled={daemonReady}
+                  connectionStatus={connectionState}
+                  projectId={selectedProjectId}
                   totalEvents={eventTotalCount}
                   laggingCount={0}
                   selectedEventId={selectedEvent?.envelope.event_id ?? null}
@@ -538,13 +968,20 @@ export function App({
                     setSelectedEvent(item);
                     setLiveStatus(`Événement sélectionné : #${String(item.envelope.sequence)}`);
                   }}
+                  refreshSignal={connectedAttempt}
                 />
                 <AgentTreePanel
-                  agents={agents}
-                  pool={M0_MISSION_SUMMARY.pool}
-                  selectedAgentId={selectedAgent?.id ?? null}
+                  agents={effectiveAgents}
+                  pool={effectivePool}
+                  loading={shouldFetchConnectedHome && connectedAgentsRead.state === "loading"}
+                  errorMessage={
+                    shouldFetchConnectedHome && connectedAgentsRead.state === "error"
+                      ? `Agents indisponibles${connectedAgentsRead.code ? ` (${connectedAgentsRead.code})` : ""}`
+                      : null
+                  }
+                  selectedAgentId={effectiveSelectedAgent?.id ?? null}
                   onSelectAgent={(agent) => {
-                    setSelectedAgent(agent);
+                    setUserSelectedAgent(agent);
                     setLiveStatus(`Agent sélectionné : ${agent.name}`);
                   }}
                 />
@@ -552,7 +989,16 @@ export function App({
             ) : null}
 
             {activeSpace === "reports" ? (
-              <ReportsSpace transport={transport} diff={diff} reportAst={reportAst} />
+              <ReportsSpace
+                transport={transport}
+                {...(effectiveDemoMode
+                  ? { diff: demoDiff, reportAst: effectiveReportAst }
+                  : initialReportAst
+                    ? { reportAst: initialReportAst }
+                    : {})}
+                demoMode={effectiveDemoMode}
+                daemonReady={effectiveDemoMode || daemonReady}
+              />
             ) : null}
 
             {activeSpace === "settings" ? <SettingsSpace transport={transport} /> : null}
@@ -560,11 +1006,11 @@ export function App({
         </main>
 
         {hasInspector ? (
-          <InspectorPanel selectedAgent={selectedAgent} selectedEvent={selectedEvent} />
+          <InspectorPanel selectedAgent={effectiveSelectedAgent} selectedEvent={selectedEvent} />
         ) : null}
       </div>
 
-      {showsMissionFixture ? (
+      {effectiveDemoMode && activeSpace === "overview" ? (
         <footer className="footer-bar">
           <span>OVPT Unleash — 10 espaces complets (Tauri 2 + React 19 + TS strict)</span>
           <span className="mono">
