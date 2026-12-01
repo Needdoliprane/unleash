@@ -1568,6 +1568,22 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
             op.as_str()
         );
 
+        if *op == OperationName::ApplyGuidedSetup {
+            // CommandRefused doit invalider la vérification : ré-envoi immédiat bloqué (fail-closed)
+            handle_terminal_event(&mut state, ctrl('s'), transport);
+            assert!(drain(&mut cmd_rx).is_empty());
+            assert!(
+                state
+                    .status_line
+                    .contains("Valider puis prévisualiser avant d'appliquer")
+            );
+            if let Some(draft) = state.spaces.overview_meta.guided_draft.as_mut() {
+                draft.validation_id = Some(Uuid::from_u128(0xABCD_0002).to_string());
+                draft.validation_status = Some(String::from("valid"));
+                draft.preview_digest = Some(String::from(ALT_DIGEST));
+            }
+        }
+
         // 4. Re-soumettre et simuler Receipt::Completed -> déclenche une lecture de rafraîchissement
         handle_terminal_event(&mut state, ctrl('s'), transport);
         if state
@@ -2911,7 +2927,7 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
     handle_terminal_event(&mut sk_state, Event::Paste(custom_s.clone()), transport);
     handle_terminal_event(&mut sk_state, key(KeyCode::Enter), transport);
     handle_terminal_event(&mut sk_state, ctrl('s'), transport);
-    let sk_env = next_sent_command(&mut cmd_rx);
+    let sk_env = next_sent_command_ctx(&mut cmd_rx, "edited:RequestSkillEvaluation", &sk_state);
     assert_eq!(sk_env.aggregate_id, custom);
     let sk_p: RequestSkillEvaluationPayload =
         serde_json::from_value(Value::Object(sk_env.payload)).unwrap();
@@ -2935,7 +2951,7 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
     let _ = drain(&mut cmd_rx);
     handle_terminal_event(&mut auto_state, key(KeyCode::Char('d')), transport);
     handle_terminal_event(&mut auto_state, key(KeyCode::Char('y')), transport);
-    let d_env = next_sent_command(&mut cmd_rx);
+    let d_env = next_sent_command_ctx(&mut cmd_rx, "auto:EvaluateAutomationDraft", &auto_state);
     assert_eq!(d_env.command_type, "EvaluateAutomationDraft");
     assert_eq!(d_env.aggregate_id, eval_draft);
     assert_eq!(d_env.expected_revision, Revision::new(3));
@@ -2948,6 +2964,12 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
     assert_eq!(d_p.draft_revision, Some(3));
     assert!(d_p.automation_mode.is_some());
 
+    apply_backend_update_with_transport(
+        &mut auto_state,
+        completed_receipt(d_env.command_id, d_env.aggregate_id, 4, 29, None),
+        transport,
+    );
+    let _ = drain(&mut cmd_rx);
     apply_backend_update_with_transport(
         &mut auto_state,
         BackendUpdate::QueryAnswered {
@@ -2966,7 +2988,7 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
     );
     handle_terminal_event(&mut auto_state, key(KeyCode::Char('c')), transport);
     handle_terminal_event(&mut auto_state, key(KeyCode::Char('y')), transport);
-    let acc_env = next_sent_command(&mut cmd_rx);
+    let acc_env = next_sent_command_ctx(&mut cmd_rx, "auto:AcceptStep", &auto_state);
     assert_eq!(acc_env.command_type, "AcceptStep");
     assert_eq!(acc_env.aggregate_id, eval_step);
     let acc_p: AcceptStepPayload = serde_json::from_value(Value::Object(acc_env.payload)).unwrap();
