@@ -19,29 +19,47 @@ mod workflow_run;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use unleash_client::{ClientConfig, ClientError, CommandCorrelationQueue, UnleashClient};
+use unleash_client::{
+    ClientConfig, ClientError, CommandCorrelationQueue, EventStreamReader, UnleashClient,
+};
 use unleash_domain::{
-    ActorId, AgentId, AgentLevel, AuthorityGeneration, BackupId, CommandId, DaemonMode, EvidenceId,
-    InvocationId, MissionId, PoolId, RequestId, Revision, Sha256Digest, WaitReason,
+    ActorId, AgentId, AgentLevel, AuthorityGeneration, BackupId, CommandId, DaemonEpoch, DaemonMode,
+    EvidenceId, InvocationId, InvocationState, LeaseId, MissionId, PoolId, RequestId,
+    ReservationId, Revision, Sha256Digest, WaitReason,
 };
 use unleash_platform::{
     PlatformError, current_boot_identity, effective_uid, inspect_process_identity,
 };
-use unleash_protocol::dto::{GetOverviewResponse, InvocationProjection, ListInvocationsResponse};
+use unleash_protocol::dto::{GetOverviewResponse, ListInvocationsResponse};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, ProtocolVersion, QueryEnvelope, ReasonCode,
-    ReceiptState, SubscribeEventsFrame, SubscribeEventsRequest,
+    ClientKind, CommandEnvelope, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState,
+    SubscribeEventsFrame, SubscribeEventsRequest,
 };
 use unleash_store::{
-    CapsuleCoverage, ExecutionCheckpointProofs, ExecutionPoolParams, StoreConfig, UnleashStore,
-    WriteCriticality,
+    CapsuleCoverage, ExecutionCheckpointObservation, ExecutionPoolParams, StoreConfig,
+    UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+struct InvAttemptView {
+    state: String,
+    daemon_epoch: u64,
+    fence: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct InvView {
+    state: String,
+    revision: u64,
+    attempts: Vec<InvAttemptView>,
+}
 
 const WORKER_1: AgentId = AgentId::from_u128(0xA101_0001);
 const WORKER_2: AgentId = AgentId::from_u128(0xA101_0002);
@@ -763,8 +781,8 @@ async fn wait_for_invocation_state(
     inv_id: InvocationId,
     expected_state: &str,
     seq: &mut u128,
-) -> InvocationProjection {
-    tokio::time::timeout(OP_TIMEOUT, async {
+) -> InvView {
+    let fut = async {
         loop {
             let res = client
                 .query(&qry_env(
@@ -775,15 +793,16 @@ async fn wait_for_invocation_state(
                 ))
                 .await
                 .unwrap();
-            let proj: InvocationProjection = serde_json::from_value(res.result).unwrap();
+            let proj: InvView = serde_json::from_value(res.result).unwrap();
             if proj.state == expected_state {
                 return proj;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timeout waiting for invocation {inv_id} state={expected_state}"))
+    };
+    tokio::time::timeout(OP_TIMEOUT, fut)
+        .await
+        .unwrap_or_else(|_| panic!("timeout waiting for invocation {inv_id} state={expected_state}"))
 }
 
 // ============================================================================
@@ -944,7 +963,7 @@ async fn fun001_restore_waits_for_active_worker_before_snapshotting_and_captures
         ))
         .await
         .unwrap();
-    let inv_proj: InvocationProjection = serde_json::from_value(inv_after.result).unwrap();
+    let inv_proj: InvView = serde_json::from_value(inv_after.result).unwrap();
     assert_eq!(
         inv_proj.state, "reconciling",
         "FUN-001: drained worker must commit reconciling BEFORE snapshot"
@@ -1107,9 +1126,10 @@ async fn fun001_restore_blocks_on_unneutralized_worker_without_early_snapshot() 
         "FUN-001: early source snapshot must NOT exist when blocked"
     );
 
-    // Let hung test script exit cleanly before shutting down test dir.
+    // Let hung test script exit cleanly before shutting down daemon and test dir.
     let _ = std::fs::write(&gate_file, b"release");
     drop(cli);
+    let _ = handle.shutdown_graceful("unneutralized worker test done").await;
 }
 
 #[tokio::test]
@@ -1344,7 +1364,7 @@ async fn fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_a
         list_proj
             .items
             .iter()
-            .any(|item| item.invocation_id == inv1 && item.state == "reconciling")
+            .any(|item| item.invocation_id == inv1 && item.state == InvocationState::Reconciling)
     );
 
     // Verify SubscribeEvents delivered InvocationReconciling.
@@ -1385,7 +1405,7 @@ async fn fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_a
         "FUN-007: admission slot MUST remain held in reconciling until checkpoint proofs attest exit/disposal"
     );
 
-    let inv2_proj: InvocationProjection = serde_json::from_value(
+    let inv2_proj: InvView = serde_json::from_value(
         cli.query(&qry_env(
             &mut seq,
             Some(seed.project_id),
@@ -1408,9 +1428,41 @@ async fn fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_a
     // After daemon shutdown (or via store port), prove slot cannot be released prematurely without 4 proofs,
     // and DOES release strictly after record_execution_checkpoint + complete_execution_checkpoint!
     let store = UnleashStore::open(store_config(&data)).unwrap();
-    let res_id = proj.attempts[0].reservation_id.unwrap();
-    let lease_id = proj.attempts[0].lease_id.unwrap();
-    let attempt_id = proj.attempts[0].attempt_id;
+    let (res_id, lease_id, boot_identity): (ReservationId, LeaseId, String) = store
+        .read_snapshot(|conn, _| {
+            let (res_s, att_s): (String, String) = conn.query_row(
+                "SELECT c.reservation_id, o.attempt_id
+                 FROM capacity_reservations c
+                 JOIN execution_reservation_owners o ON o.reservation_id = c.reservation_id
+                 WHERE o.invocation_id = ?1 AND c.state IN ('held', 'reconciling')
+                 ORDER BY c.created_at_ms DESC LIMIT 1",
+                [inv1.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let lease_s: String = conn.query_row(
+                "SELECT lease_id FROM resource_leases
+                 WHERE owner_id = ?1 AND state != 'released'
+                 ORDER BY rowid DESC LIMIT 1",
+                [&att_s],
+                |r| r.get(0),
+            )
+            .or_else(|_| {
+                conn.query_row(
+                    "SELECT lease_id FROM resource_leases
+                     WHERE owner_id = ?1 AND state != 'released'
+                     ORDER BY rowid DESC LIMIT 1",
+                    [inv1.to_string()],
+                    |r| r.get(0),
+                )
+            })?;
+            let boot: String = conn.query_row(
+                "SELECT boot_identity FROM daemon_state WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((res_s.parse()?, lease_s.parse()?, boot))
+        })
+        .unwrap();
     let fence = proj.attempts[0].fence;
 
     assert!(
@@ -1447,20 +1499,21 @@ async fn fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_a
             source_field: "proof".to_owned(),
         })
         .unwrap();
-    let proofs = ExecutionCheckpointProofs {
-        authority_generation: auth,
-        daemon_epoch: proj.attempts[0].daemon_epoch,
-        fence,
+    let proofs = ExecutionCheckpointObservation {
         reservation_id: res_id,
-        lease_id,
         unit: unleash_store::AdmissionUnit::Invocation(inv1),
-        attempt_id: Some(attempt_id),
+        unit_revision: Revision::new(proj.revision),
+        lease_id,
+        authority_generation: auth,
+        daemon_epoch: DaemonEpoch::new(proj.attempts[0].daemon_epoch),
+        fence,
+        boot_identity,
         checkpoint_published: EvidenceId::from_u128(0xE007_0001),
         local_model_quiescent: EvidenceId::from_u128(0xE007_0002),
         continuation_neutralized: EvidenceId::from_u128(0xE007_0003),
         resources_disposed: EvidenceId::from_u128(0xE007_0004),
     };
-    let proof_rows = [
+    let proof_rows: [(&str, EvidenceId); 4] = [
         ("checkpoint-published", proofs.checkpoint_published),
         ("local-model-quiescent", proofs.local_model_quiescent),
         ("continuation-neutralized", proofs.continuation_neutralized),
@@ -1770,7 +1823,7 @@ trait SubscribeExt {
     async fn next_events_only_timeout_helper_or_next_frame(&mut self) -> Option<SubscribeEventsFrame>;
 }
 
-impl SubscribeExt for unleash_client::EventSubscription {
+impl SubscribeExt for EventStreamReader {
     async fn next_events_only_timeout_helper_or_next_frame(&mut self) -> Option<SubscribeEventsFrame> {
         self.next_frame().await.ok().flatten()
     }
