@@ -200,6 +200,36 @@ fn connected_populated_state() -> TuiState {
     state
 }
 
+fn next_sent_command_ctx(
+    rx: &mut mpsc::Receiver<BackendCommand>,
+    ctx: &str,
+    state: &TuiState,
+) -> CommandEnvelope {
+    let cmds = drain(rx);
+    let sent: Vec<CommandEnvelope> = cmds
+        .into_iter()
+        .filter_map(|c| match c {
+            BackendCommand::SendCommand { envelope } => Some(envelope),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent.len(),
+        1,
+        "[{ctx}] exactement une mutation SendCommand attendue, trouvé : {sent:?} (status={:?}, val_err={:?}, ipc_err={:?})",
+        state.status_line,
+        state
+            .command_drawer
+            .as_ref()
+            .and_then(|d| d.validation_error.as_deref()),
+        state
+            .command_drawer
+            .as_ref()
+            .and_then(|d| d.last_ipc_error.as_deref()),
+    );
+    sent.into_iter().next().unwrap()
+}
+
 fn next_sent_command(rx: &mut mpsc::Receiver<BackendCommand>) -> CommandEnvelope {
     let cmds = drain(rx);
     let sent: Vec<CommandEnvelope> = cmds
@@ -627,9 +657,9 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
     render_once(&mut term80, &mut state).unwrap();
     let s80 = buffer_text(&term80);
     assert!(
-        s80.contains("Brouillon, Validation & Apercu Q-20")
+        s80.contains("Brouillon, Validation & Aperçu Q-20")
             && (s80.contains("Validation : valid") || s80.contains("validation"))
-            && (s80.contains("Creer mission finale") || s80.contains("replay")),
+            && (s80.contains("Créer mission finale") || s80.contains("replay")),
         "Q-20 brouillon, validation et aperçu doivent rester visibles en 80x24 :\n{s80}"
     );
     state.capabilities.linear_reader_mode = true;
@@ -1506,7 +1536,7 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
             handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
         }
 
-        let env = next_sent_command(&mut cmd_rx);
+        let env = next_sent_command_ctx(&mut cmd_rx, &format!("submit1:{}", op.as_str()), &state);
         assert_eq!(env.command_type, op.as_str());
         parse_valid_command_payload(*op, &env);
 
@@ -1547,7 +1577,7 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
         {
             handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
         }
-        let env2 = next_sent_command(&mut cmd_rx);
+        let env2 = next_sent_command_ctx(&mut cmd_rx, &format!("submit2:{}", op.as_str()), &state);
         assert!(
             state
                 .command_drawer
@@ -2760,7 +2790,7 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
             {
                 handle_terminal_event(&mut st, key(KeyCode::Char('y')), transport);
             }
-            next_sent_command(&mut cmd_rx)
+            next_sent_command_ctx(&mut cmd_rx, &format!("edited:{}:{}", op.as_str(), field_key), &st)
         };
 
     let custom = Uuid::from_u128(0xDEAD_BEEF_CAFE_0001);
