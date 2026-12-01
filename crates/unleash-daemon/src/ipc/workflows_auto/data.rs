@@ -1534,3 +1534,214 @@ fn push_named_columns(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use unleash_domain::{ActorId, ProjectId, RequestId, Revision};
+    use unleash_protocol::{ClientKind, ClientUploadSegment, ProtocolVersion};
+    use unleash_testkit::local_test_dir;
+
+    use super::*;
+    use crate::auth::{AuthenticatedSession, Capability};
+    use crate::ipc::{CLIENT_UPLOAD_TTL, ConnectionUploads, UploadMemoryBudget};
+
+    fn upload_test_session(actor_ref: &str) -> AuthenticatedSession {
+        let mut capabilities = HashSet::new();
+        capabilities.insert(Capability::Administer);
+        capabilities.insert(Capability::ManageProjects);
+        AuthenticatedSession {
+            peer_creds: unleash_platform::PeerCredentials {
+                uid: 1000,
+                gid: 1000,
+                pid: Some(42),
+            },
+            client_kind: ClientKind::Cli,
+            actor_ref: actor_ref.to_owned(),
+            actor_id: ActorId::new(actor_ref).unwrap(),
+            capabilities,
+            allowed_projects: None,
+        }
+    }
+
+    fn test_import_params(
+        auth: AuthorityGeneration,
+        session: &AuthenticatedSession,
+        project_id: ProjectId,
+        cid: CommandId,
+        bytes: &[u8],
+        slot: ConnectionUploadSlot,
+    ) -> ImportParams {
+        let sha256 = Sha256Digest::from_bytes(bytes);
+        let cmd_clone = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x5EC5_0001),
+            command_id: cid,
+            authority_generation: auth,
+            actor_ref: Some(session.actor_ref.clone()),
+            project_id: Some(project_id),
+            aggregate_id: cid.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("ImportAutomationData"),
+            payload: match json!({
+                "source": {
+                    "kind": "client_upload",
+                    "byte_length": bytes.len(),
+                    "sha256": sha256
+                }
+            }) {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            },
+        };
+        let (wire_digest, record_hex) = wire_digest_and_hex(&cmd_clone).unwrap();
+        ImportParams {
+            cid,
+            req_id: cmd_clone.request_id,
+            auth,
+            actor_id: session.actor_id.clone(),
+            allowed_projects: None,
+            cmd_clone,
+            wire_digest,
+            project_id,
+            data_revision_id: format!("dr-{record_hex}"),
+            source: AutomationDataSource::ClientUpload {
+                byte_length: u64::try_from(bytes.len()).unwrap(),
+                sha256,
+            },
+            connection_upload: Some(slot),
+            sb_opt: None,
+            parent_opt: None,
+            corr_ref: None,
+            parsed_schema: None,
+            schema_hash: Sha256Digest::from_bytes(b"unleash.csv.schema.default.v1"),
+            parser_profile_name: String::from("rfc4180"),
+            parse_profile: CsvParseProfile::default(),
+        }
+    }
+
+    #[test]
+    fn sec005_upload_memory_reservation_held_across_parse_and_sqlite_persistence_and_released_on_drop()
+     {
+        let dir = local_test_dir("sec005-upload-budget").unwrap();
+        let store = Arc::new(
+            UnleashStore::open(unleash_store::StoreConfig::new(dir.path())).unwrap(),
+        );
+        let auth = store.active_authority_generation().unwrap();
+        let session = upload_test_session("uid:1000");
+        store
+            .register_principal(&session.actor_ref, "user", session.actor_id.as_str())
+            .unwrap();
+        let project_id = ProjectId::from_u128(0x5EC5_1001);
+        store
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                tx.execute(
+                    "INSERT INTO projects (project_id, name, weight, state, revision, created_at_ms)
+                     VALUES (?1, 'sec005', 1, 'active', 0, ?2)",
+                    params![project_id.to_string(), now.as_i64()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let csv_bytes = b"id,amount\n1,42\n";
+        let budget = UploadMemoryBudget::new(20);
+        let mut uploads =
+            ConnectionUploads::new(session.actor_id.clone(), budget.clone(), CLIENT_UPLOAD_TTL);
+        let now = Instant::now();
+        let cid_ok = CommandId::from_u128(0x5EC5_2001);
+        let seg0 = ClientUploadSegment::from_bytes(cid_ok, 0, 2, 0, &csv_bytes[..7]).unwrap();
+        let seg1 = ClientUploadSegment::from_bytes(cid_ok, 1, 2, 7, &csv_bytes[7..]).unwrap();
+        uploads.push_segment(&session, &seg0, now).unwrap();
+        uploads.push_segment(&session, &seg1, now).unwrap();
+        assert_eq!(budget.current_bytes(), csv_bytes.len());
+
+        let slot = uploads
+            .take_for_command(&session.actor_id, cid_ok, now)
+            .unwrap();
+        assert_eq!(budget.current_bytes(), csv_bytes.len());
+
+        let (writer_entered_tx, writer_entered_rx) = mpsc::channel();
+        let (writer_release_tx, writer_release_rx) = mpsc::channel();
+        let hold_store = Arc::clone(&store);
+        let holder = std::thread::spawn(move || {
+            hold_store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |_, _| {
+                    writer_entered_tx.send(()).unwrap();
+                    writer_release_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        writer_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        let params_ok =
+            test_import_params(auth, &session, project_id, cid_ok, csv_bytes, slot);
+        let import_store = Arc::clone(&store);
+        let importer =
+            std::thread::spawn(move || import_automation_data_blocking(&import_store, params_ok));
+
+        // Give importer time to pass CSV parsing and block inside SQLite persistence.
+        let mut conn2 =
+            ConnectionUploads::new(session.actor_id.clone(), budget.clone(), CLIENT_UPLOAD_TTL);
+        let cid_competing = CommandId::from_u128(0x5EC5_2002);
+        let seg_big =
+            ClientUploadSegment::from_bytes(cid_competing, 0, 1, 0, b"1234567890").unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert_eq!(
+                budget.current_bytes(),
+                csv_bytes.len(),
+                "SEC-005: upload reservation dropped before SQLite persistence completed!"
+            );
+            if Instant::now() >= wait_deadline {
+                break;
+            }
+            if conn2.push_segment(&session, &seg_big, now).is_ok() {
+                panic!("SEC-005: competing upload succeeded because first upload reservation dropped early");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let backpressure_err = conn2.push_segment(&session, &seg_big, now).unwrap_err();
+        assert_eq!(backpressure_err.reason_code, Some(ReasonCode::Backpressure));
+
+        writer_release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let commit = importer.join().unwrap().unwrap();
+        assert!(!commit.replayed);
+        assert_eq!(
+            budget.current_bytes(),
+            0,
+            "budget must return strictly to 0 after SQLite persistence finishes"
+        );
+
+        // Error path (malformed CSV) must also hold across rejection and release strictly to 0.
+        let bad_csv = b"id,id\n1,2\n";
+        let cid_bad = CommandId::from_u128(0x5EC5_2003);
+        let seg_bad = ClientUploadSegment::from_bytes(cid_bad, 0, 1, 0, bad_csv).unwrap();
+        conn2.push_segment(&session, &seg_bad, now).unwrap();
+        assert_eq!(budget.current_bytes(), bad_csv.len());
+        let bad_slot = conn2
+            .take_for_command(&session.actor_id, cid_bad, now)
+            .unwrap();
+        let params_bad =
+            test_import_params(auth, &session, project_id, cid_bad, bad_csv, bad_slot);
+        let bad_err = import_automation_data_blocking(&store, params_bad).unwrap_err();
+        assert_eq!(bad_err.reason_code, Some(ReasonCode::AutomationInputInvalid));
+        assert_eq!(budget.current_bytes(), 0);
+
+        Arc::into_inner(store).unwrap().shutdown().unwrap();
+    }
+}
