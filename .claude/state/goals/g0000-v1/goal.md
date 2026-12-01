@@ -6,10 +6,10 @@
 - Options : merge=oui, dry-run=non
 
 ## Objectif reformulé
-Réaliser et qualifier la V1 complète distribuable et open source (Apache-2.0) d'OVPT Unleash sur la branche `dev` (poussée sur `origin` sans toucher `main`), en enchaînant les jalons M0 à M7 dans l'ordre du chemin critique : noyau durable Rust, 19 features (F001–F019), 239 exigences reliées à leurs tests `T-…` et preuves réelles `qualification/evidence/EV-….json`, parité GUI (Tauri 2 + React/TS) / TUI (Ratatui/Crossterm) / CLI sur les 58 groupes `PAR-…`, campagnes de pannes, sécurité et préparation de distribution/packaging.
+Réaliser et qualifier la V1 complète distribuable et open source (Apache-2.0) d'OVPT Unleash sur la branche `dev` (poussée sur `origin` sans toucher `main`), en enchaînant les jalons M0 à M7 dans l'ordre du chemin critique : noyau durable Rust, 19 features (F001–F019), 240 exigences reliées à leurs tests `T-…` et preuves réelles `qualification/evidence/EV-….json`, parité GUI (Tauri 2 + React/TS) / TUI (Ratatui/Crossterm) / CLI sur les 58 groupes `PAR-…`, campagnes de pannes, sécurité et préparation de distribution/packaging.
 
 ## Rattachement
-Jalons : M0 → M7 — Features : F001–F019 — Exigences : 239 REQ — Invariants : INV-001..INV-065 — Gates : GATE-ARCH, GATE-RUST, GATE-UI, GATE-AUTH, GATE-AUTOMATION, GATE-LOCAL, GATE-GUIDED, EXT-*
+Jalons : M0 → M7 — Features : F001–F019 — Exigences : 240 REQ — Invariants : INV-001..INV-065 — Gates : GATE-ARCH, GATE-RUST, GATE-UI, GATE-AUTH, GATE-AUTOMATION, GATE-LOCAL, GATE-GUIDED, EXT-*
 
 ### Exécution Rust sur le poste
 
@@ -64,13 +64,13 @@ Appliquer les [skills de Matt Pocock](https://github.com/mattpocock/skills) à c
 À [G7](../../../dev/goal-protocol.md#7-clôture-et-rapport), combiner `retro` et `retex` en utilisant les preuves du jalon et leurs entrées de retour d’expérience.
 
 ## Critères de terminé
-- [ ] Jalons M0 à M7 sortis avec rapports `qualification/m0/exit.md` .. `qualification/m7/exit.md`
-- [ ] 19 features (F001–F019) implémentées (tests `T-F…` écrits avant implémentation) et acceptées sur preuves réelles dans `qualification/evidence/`
+- [ ] Jalons M0 à M7 sortis avec rapports `qualification/m0/exit.md` .. `qualification/m7/exit.md` *(8/8 rapports rédigés : 3/8 clos M0–M2, 5/8 `blocked` M3–M7 sur portes externes `EXT-*` et compléments `EV-*`)*
+- [ ] 19 features (F001–F019) implémentées (tests `T-F…` écrits avant implémentation) et acceptées sur preuves réelles dans `qualification/evidence/` *(état courant `dev@f4122395` : `136/240 passed`, `104/240 not_run`, `0 failed`)*
 - [ ] Scénarios de recette A–O, T, U, W, X, Y, Z passés sur doubles/runtime local (limites externes tracées sans dissimulation)
-- [ ] Matrice de parité GUI/TUI/CLI (58 groupes `PAR-…`) vérifiée à 100 % y compris par test CI généré depuis `.claude/catalog/operations.json`
-- [ ] Packaging macOS/Ubuntu, `unleash-update`, SBOM et conformité Apache-2.0 (`LICENSE`, `NOTICE`, `cargo deny check`) prêts
-- [ ] Gates `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, `cargo doc -D warnings`, `cargo deny check`, `gui-renderer` et `validate.py` (`0 errors`) vertes sur `dev` poussée sur `origin`
-- [ ] Inventaire exact des pièces externes attendues (`EXT-GUARD`, `EXT-MODEL`, `EXT-MODEL-LOCAL`, `EXT-BROWSER`, `EXT-DOC`, `EXT-OS`, `EXT-OSS`, `EXT-DIST`, `gh auth`) consigné avec procédure de release prête
+- [x] Matrice de parité GUI/TUI/CLI (58 groupes `PAR-…`) vérifiée à 100 % y compris par test CI généré depuis `.claude/catalog/operations.json`
+- [ ] Packaging macOS/Ubuntu, `unleash-update`, SBOM et conformité Apache-2.0 (`LICENSE`, `NOTICE`, `cargo deny check`) prêts *(socle `unleash-update`, SBOM `1 134` composants, `THIRD-PARTY-LICENSES` et `source-package.py` prêts ; signature Developer ID / `.deb` sous `EXT-DIST` / `EXT-OSS`)*
+- [x] Gates `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, `cargo doc -D warnings`, `cargo deny check`, `gui-renderer` et `validate.py` (`0 errors`) vertes sur `dev` poussée sur `origin`
+- [x] Inventaire exact des pièces externes attendues (`EXT-GUARD`, `EXT-MODEL`, `EXT-MODEL-LOCAL`, `EXT-BROWSER`, `EXT-DOC`, `EXT-OS`, `EXT-OSS`, `EXT-DIST`, `gh auth`) consigné avec procédure de release prête
 
 ## Hors périmètre (sans secrets / pièces externes non fournies)
 - Signature et notarisation Apple réelle (`EXT-DIST`), enregistrements OAuth Google/Microsoft officiels (`EXT-DOC`), comptes Drive/OneDrive/Notion réels (`EXT-DOC`), service AI-Guard réel (`EXT-GUARD`), qualification des profils modèles intelligents (`gpt-6.1-sol`, `claude-fable-5-2`) et push/tag/release sur `main`.
@@ -97,11 +97,11 @@ Appliquer les [skills de Matt Pocock](https://github.com/mattpocock/skills) à c
 | g0001-m0 | M0 | Workspace Cargo, contrats partagés (domain, protocol, testkit) & 5 spikes (SQLite, UI, Runtime, Contrats/Connaissance, Navigateur) | `qualification/m0/exit.md` | done |
 | g0002-m1 | M1 | Cœur durable & autorité locale : F001, F002 complet, F017 broker interne, squelette F018 | `qualification/m1/exit.md` | done |
 | g0003-m2 | M2 | Exécutions, router modèles API/locaux & processus : F003, F011, F012 | `qualification/m2/exit.md` | done |
-| g0004-m3 | M3 | Workflows, contrats, compétences, hiérarchie & automatisations : F005, F008, F006, F007, F004, F019 | `qualification/m3/exit.md` | in_progress |
-| g0005-m4 | M4 | Travail réel dans les repositories : F010, F009, enrichissement F016 | `qualification/m4/exit.md` | in_progress |
-| g0006-m5 | M5 | Expérience complète & connecteurs : F013, F014 (10 espaces), F015 (10 espaces), F016, parcours guidé Q-20 | `qualification/m5/exit.md` | pending |
-| g0007-m6 | M6 | Sécurité, isolation `strict` Q-05 et adaptateur AI-Guard F017 | `qualification/m6/exit.md` | pending |
-| g0008-m7 | M7 | Recette A–Z, F018 pannes/restauration, `unleash-update`, packaging macOS/Ubuntu, SBOM, OSS | `qualification/m7/exit.md` | pending |
+| g0004-m3 | M3 | Workflows, contrats, compétences, hiérarchie & automatisations : F005, F008, F006, F007, F004, F019 | `qualification/m3/exit.md` | blocked |
+| g0005-m4 | M4 | Travail réel dans les repositories : F010, F009, enrichissement F016 | `qualification/m4/exit.md` | blocked |
+| g0006-m5 | M5 | Expérience complète & connecteurs : F013, F014 (10 espaces), F015 (10 espaces), F016, parcours guidé Q-20 | `qualification/m5/exit.md` | blocked |
+| g0007-m6 | M6 | Sécurité, isolation `strict` Q-05 et adaptateur AI-Guard F017 | `qualification/m6/exit.md` | blocked |
+| g0008-m7 | M7 | Recette A–Z, F018 pannes/restauration, `unleash-update`, packaging macOS/Ubuntu, SBOM, OSS | `qualification/m7/exit.md` | blocked |
 
 ## Résultat
 M0 est clos. M1 a été publié sur `origin/dev@8598866` avec 369 tests Rust, 7 tests renderer et les contrôles locaux verts. Le retrait physique et Git de t02 est vérifié le 23 novembre. La CI distante reste ouverte sur le correctif publié en `b7c73bb`. M2 compte 13 lots intégrés sur 16 sur `goal/g0003-m2`. V014 prépare l’entrée durable et `5f251ad` intègre son exécution IPC. Le vrai PTY est repris après perte de l’ACK lors du test C5, et le daemon nominal expose la séquence confirmée depuis le reçu natif. `a6a3968` ajoute l’envoi binaire par la CLI, vérifié sur les vrais binaires et après reprise. La campagne locale passe 637 tests Rust et trois essais CLI distincts sans échec. Les autres opérations du terminal, les sondes fournisseur, la preuve runtime de charge mixte et la matrice Q-19 restent ouvertes.
@@ -182,3 +182,13 @@ La lignée M3 (`goal/g0004-m3@42b39952`, jalon M3) est fusionnée dans la ligné
 ## Suite M2 (30 novembre 2026)
 
 Le 30 novembre, ROOT (Antigravity) reconstruit le banc Docker partagé (avec registre hors ligne SQLx), rétablit la CI `dev` 5/5 au vert sur la publication n° 5 (`3f821942`, exécution `46507656945` incluant `Rust (macos-latest)`), puis publie la publication n° 6 (`c7213412` : réveil automatique F003 `REQ-AGENT-011`, skills Matt Pocock dans `.agents/skills/`, flux cloud F012-C S1–S3, `unleash dev seed` et retrait complet de l'héritage `no-legacy-store` schéma 23 ; 11/11 gates Docker vertes, 1 025 tests + 30 tests de fixture, 0 échec) et clôture M2 (`dev@e4b6c702` : `remote-placement`, `f011-close`, `f003-close`, `f012-context-v2`, 11/11 gates Docker). Décision consignée pour `unleash dev seed` : l'écart « sans workflow ni run » est accepté jusqu'à l'exposition publique de la publication de workflow (réconciliation M3+M4 sur M2 final). [Journal](journal.md#30-novembre-2026-2130-utc--ci-5-verte-55-et-publication-n-6-sur-dev-c7213412)
+
+## Socle technique V1 vérifié 5/5 en CI et qualification M3–M7 (1er décembre 2026)
+
+Sur `origin/dev@f4122395e4fc45180173c4296d53972e8767bb90` (exécution CI GitHub Actions [`46656756009`](https://github.com/Needdoliprane/unleash/actions/runs/46656756009), `5/5` jobs `success`), le socle technique V1 complet est intégré et vert en CI :
+- **Rust (`ubuntu-latest` + `macos-latest`)** : `1 526` tests campagne + `43` fixture sur Ubuntu (`1 558` campagne + `47` fixture sur macOS ARM64), `0` échec ; **`204 / 204`** opérations IPC routées sur vrai daemon UDS (`t_v1_ipc_204_completeness`) ; **`58 / 58`** groupes `PAR-…` et `200 / 200` opérations client à parité (`t_v1_parity_58_groups`) ; schéma SQLite ADR-23 `CURRENT_SCHEMA_VERSION = 33` (`136` tables `STRICT`, `t_v1_schema_complete`).
+- **GUI Renderer & Dépendances & Dossier** : `9` suites / `73` tests Vitest (`typecheck`, `eslint`, `vite build`, zéro dérive `ts-rs`), `cargo deny check` vert, `validate.py` à `0 errors, 0 warnings` (`33` unittest).
+- **Packaging & Updater** : `unleash-update` (`20` tests), `GuiUpdaterPolicy` & `secret_bridge` (`KeyringPort`), SBOM CycloneDX 1.5 (`1 134` composants) et `THIRD-PARTY-LICENSES`, `tools/source-package.py` (`16` tests packaging/SBOM), workflow `.github/workflows/release-package.yml` candidat non signé.
+- **Preuves `EV-*.json` et rapports M3–M7 (`INV-048` / `INV-026`)** : `136 passed, 104 not_run, 0 failed` sur les `240` exigences (`82` `passed` + `99` `not_run` générés pour M3–M7 depuis les journaux `46656756009`), rapports [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md) .. [`qualification/m7/exit.md`](../../../../qualification/m7/exit.md) et [`RETEX-016`](../../../dev/retours-experience.md#retex-016--portabilité-xnu-macos-drivers---ignored-et-motifs-de-revue-wave-3b).
+- **Portes externes et compléments restants avant release V1** : `EXT-GUARD`, `EXT-DOC`, `EXT-OS` (incl. câblage UDS↔TCP / `--seccomp <fd>` sous Linux dans `unleash-process-host` pour `QualifiedHostIsolationProbe`, backend trousseau OS + dialogue natif GUI, WebView/VoiceOver/Orca, `ext4`, `systemd --user`/`launchd`), `EXT-DIST`, `EXT-OSS`, `EXT-BROWSER`, `EXT-MODEL`, `EXT-MODEL-LOCAL`, test UX non-développeur `Q-20`, plus la couverture nominative `t_fnnn_mmm_*` des lignes restées `not_run`.
+

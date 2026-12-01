@@ -1992,3 +1992,8 @@ lease de cible, le dispatch durable et la comparaison d’OID,
 avec refus si la cible est checkout et conservation d’une
 issue indéterminée. Le checkout revenu à M3 est disponible
 pour son propriétaire.
+
+## 1er décembre 2026 — Consolidation M4 sur `dev@f4122395` et passage `blocked` sur portes externes
+
+- **Intégration et CI `5/5` (`46656756009`)** : le socle M4 (`F009`, `F010`) est intégré sur `dev@f4122395e4fc45180173c4296d53972e8767bb90` et passe en CI (`t_f009_discovery_receipt_ipc` `11`, `t_f010_list_worktrees_ipc` `2`, `t_f010_prepare_integration_ipc` `3`, `t_v1_store_2c` `8`, `t_v1_ipc_3b_d` `7`, `21` unitaires `unleash_daemon` (`13` `git_inspector::tests` + `8` `worktree_inventory::tests`) et `7` `unleash_protocol::worktrees::tests`).
+- **Preuves `EV-*` et statut `blocked` (`INV-048`)** : [`qualification/m4/exit.md`](../../../../qualification/m4/exit.md) établi (`6 passed, 18 not_run, 0 failed` sur `24` lignes M4). Jalon passé de `in_progress` à `blocked` dans l'attente du raccordement nominatif éventuel des `18` lignes `not_run` et des portes externes `EXT-OS` (`ext4`, crash FS) et `EXT-MODEL` (scénarios polyglottes `A, C..G, L`).

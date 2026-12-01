@@ -2,17 +2,17 @@
   "evidence_id": "EV-F017-005",
   "test_id": "T-F017-005",
   "requirement_id": "REQ-SEC-005",
-  "commit": "aa5bd7f498f21a6ea3aadb65feea83769bed2808",
-  "command": "cargo test --locked --offline --workspace --all-features --no-fail-fast --quiet",
+  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
+  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
   "environment": {
-    "os": "macOS 27.2.1 arm64",
-    "rustc": "rustc 1.94.1"
+    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
+    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
   },
   "result": "passed",
-  "observed_at": "2026-11-18T17:14:53Z",
+  "observed_at": "2026-12-01T13:56:10Z",
   "artifacts": [
     "crates/unleash-action-broker/tests/t_f017_005_scopes_isolation.rs",
-    "crates/unleash-daemon/tests/t_m1_request_backup_ipc.rs"
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs"
   ],
-  "limits": "Périmètre interne M1. Scénarios de scope, TOCTOU et obligations sur fixtures. Le mode strict indisponible est refusé par le vrai parcours backup avant dispatch. Installation d’un backend strict réel réservée à M6."
+  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (nom du test) : 6, dont 6 « ok » en campagne CI. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 6 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 6 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F017-005 du dossier (tests.md) demande : « T-F017-005 | AC-F017-005 ; REQ-SEC-005 | TOCTOU, parent traversal et backend incomplet ; mode strict sans backend → IsolationUnavailable avant lancement ; mode standard affiché non confiné. | EV-F017-005 : assertions, journal causal, versions et artefacts ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte. Rattachements proposés hors convention, non comptés : 6 (voir le rapport latéral)."
 }
