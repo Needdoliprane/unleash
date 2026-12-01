@@ -243,10 +243,18 @@ export function decodeConnectedMissions(value: unknown): ConnectedMissionSummary
 }
 
 function normalizeAgentLevel(raw: string | null): "N+2" | "N+1" | "N" {
-  if (raw === "N+2" || raw === "N+1" || raw === "N") {
-    return raw;
+  switch (raw) {
+    case "n_plus2":
+    case "N+2":
+      return "N+2";
+    case "n_plus1":
+    case "N+1":
+      return "N+1";
+    case "n":
+    case "N":
+    default:
+      return "N";
   }
-  return "N";
 }
 
 function normalizeLogicalState(raw: string | null): LogicalAgentState {

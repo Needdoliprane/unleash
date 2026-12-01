@@ -193,16 +193,24 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
             items: [
               {
                 agent_id: "agent-lead",
-                level: "N+2",
+                level: "n_plus2",
                 organization_parent_id: null,
                 project_id: PROJECT_ID,
                 state: "active",
                 revision: 1,
               },
               {
-                agent_id: "agent-worker",
-                level: "N",
+                agent_id: "agent-manager",
+                level: "n_plus1",
                 organization_parent_id: "agent-lead",
+                project_id: PROJECT_ID,
+                state: "eligible",
+                revision: 1,
+              },
+              {
+                agent_id: "agent-worker",
+                level: "n",
+                organization_parent_id: "agent-manager",
                 project_id: PROJECT_ID,
                 state: "dormant",
                 revision: 1,
@@ -293,9 +301,14 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
     expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
       /Coût : est\. 2\.35 \/ eng\. 1\.10 \/ conf\. 0\.95/i,
     );
-    expect(screen.getByText(/Arbre hiérarchique des agents \(2 logiques\)/)).toBeInTheDocument();
-    expect(await screen.findByTestId("agent-row-agent-lead")).toBeInTheDocument();
-    expect(screen.getByTestId("agent-row-agent-worker")).toBeInTheDocument();
+    expect(screen.getByText(/Arbre hiérarchique des agents \(3 logiques\)/)).toBeInTheDocument();
+    expect(
+      within(await screen.findByTestId("agent-row-agent-lead")).getByText("N+2"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("agent-row-agent-manager")).getByText("N+1"),
+    ).toBeInTheDocument();
+    expect(within(screen.getByTestId("agent-row-agent-worker")).getByText("N")).toBeInTheDocument();
 
     expect(await screen.findByText(/Timeline des événements \(3\)/)).toBeInTheDocument();
     expect(screen.getByTestId("event-row-11")).toHaveTextContent(/Mission Atlas initialisée/);

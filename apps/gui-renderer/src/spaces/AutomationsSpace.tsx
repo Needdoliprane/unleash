@@ -13,6 +13,7 @@ import {
   asRecord,
   decodeRecordList,
   extractErrorDetails,
+  isSuccessReceiptState,
   readNumber,
   readOptionalNumber,
   readOptionalString,
@@ -44,7 +45,7 @@ type SetupPreviewState =
   | { readonly status: "ready"; readonly data: Record<string, unknown> }
   | { readonly status: "error"; readonly message: string };
 
-type ValidationStatusKind = "valid" | "invalid" | "needs_prerequisites" | "receipt_only";
+type ValidationStatusKind = "valid" | "invalid" | "needs_prerequisites" | "unknown";
 
 type ValidationDiagnosticItem = {
   readonly code: string;
@@ -65,6 +66,13 @@ type StaleRecoveryError = {
   readonly code: string | null;
   readonly reasonCode: string | null;
   readonly message: string;
+};
+
+type GuidedReceiptRejection = {
+  readonly operation: string;
+  readonly state: CommandReceipt["state"];
+  readonly receiptId: string;
+  readonly resultRef: string | null;
 };
 
 const Q20_TEMPLATE_META: Readonly<Record<string, { label: string; summary: string }>> = {
@@ -251,10 +259,15 @@ function extractPreviewRevision(data: Record<string, unknown>): number | null {
 function isGuidedStaleError(details: {
   code: string | null;
   reasonCode: string | null;
+  retryClass: string | null;
   message: string;
 }): boolean {
   const reasonUpper = details.reasonCode?.toUpperCase() ?? "";
-  if (reasonUpper === "APPLIED_DRAFT_IMMUTABLE") {
+  if (
+    details.code === "OutcomeUnknown" ||
+    details.retryClass === "after_reconciliation" ||
+    reasonUpper === "APPLIED_DRAFT_IMMUTABLE"
+  ) {
     return false;
   }
   if (
@@ -317,9 +330,11 @@ export function AutomationsSpace({
   const [draftContentHash, setDraftContentHash] = useState<string | null>(null);
   const [validationId, setValidationId] = useState<string | null>(null);
   const [validationReport, setValidationReport] = useState<ValidationReportSummary | null>(null);
+  const [validationQueryError, setValidationQueryError] = useState<string | null>(null);
   const [previewDigest, setPreviewDigest] = useState<string | null>(null);
   const [setupPreview, setSetupPreview] = useState<SetupPreviewState>({ status: "idle" });
   const [appliedReceipt, setAppliedReceipt] = useState<CommandReceipt | null>(null);
+  const [receiptRejection, setReceiptRejection] = useState<GuidedReceiptRejection | null>(null);
   const [staleRecoveryError, setStaleRecoveryError] = useState<StaleRecoveryError | null>(null);
   const [recovering, setRecovering] = useState(false);
   const [automationId, setAutomationId] = useState<string | null>(null);
@@ -349,6 +364,9 @@ export function AutomationsSpace({
   const cmd = useSpaceCommand(
     transport,
     (operation, receipt) => {
+      if (!isSuccessReceiptState(receipt.state)) {
+        return;
+      }
       if (operation === "CreateGuidedSetupDraft") {
         const nextRev = receipt.new_revision > 0 ? receipt.new_revision : 1;
         setDraftId(receipt.aggregate_id || draftId);
@@ -357,9 +375,11 @@ export function AutomationsSpace({
         setHasUnsavedEdits(false);
         setValidationId(null);
         setValidationReport(null);
+        setValidationQueryError(null);
         setPreviewDigest(null);
         setSetupPreview({ status: "idle" });
         setAppliedReceipt(null);
+        setReceiptRejection(null);
         setStaleRecoveryError(null);
       } else if (operation === "SaveGuidedSetupDraft") {
         const nextRev = receipt.new_revision > 0 ? receipt.new_revision : setupDraftRevision + 1;
@@ -367,13 +387,16 @@ export function AutomationsSpace({
         setHasUnsavedEdits(false);
         setValidationId(null);
         setValidationReport(null);
+        setValidationQueryError(null);
         setPreviewDigest(null);
         setSetupPreview({ status: "idle" });
+        setReceiptRejection(null);
         setStaleRecoveryError(null);
       } else if (operation === "ValidateGuidedSetup") {
         if (receipt.new_revision > 0) {
           setSetupDraftRevision(receipt.new_revision);
         }
+        setReceiptRejection(null);
         setStaleRecoveryError(null);
       } else if (operation === "ApplyGuidedSetup") {
         if (receipt.new_revision > 0) {
@@ -381,6 +404,7 @@ export function AutomationsSpace({
         }
         setDraftState("applied");
         setAppliedReceipt(receipt);
+        setReceiptRejection(null);
         setStaleRecoveryError(null);
         onApplied?.(receipt);
       }
@@ -401,13 +425,34 @@ export function AutomationsSpace({
       ) {
         setValidationId(null);
         setValidationReport(null);
+        setValidationQueryError(null);
         setPreviewDigest(null);
+        setReceiptRejection(null);
         setStaleRecoveryError({
           code: details.code,
           reasonCode: details.reasonCode,
           message: details.message,
         });
       }
+    },
+    (operation, receipt) => {
+      if (
+        operation === "CreateGuidedSetupDraft" ||
+        operation === "SaveGuidedSetupDraft" ||
+        operation === "ValidateGuidedSetup" ||
+        operation === "ApplyGuidedSetup"
+      ) {
+        if (operation === "ApplyGuidedSetup") {
+          setAppliedReceipt(null);
+        }
+        setReceiptRejection({
+          operation,
+          state: receipt.state,
+          receiptId: receipt.receipt_id,
+          resultRef: receipt.result_ref ?? null,
+        });
+      }
+      refresh();
     },
   );
 
@@ -430,8 +475,10 @@ export function AutomationsSpace({
     (markUnsaved: boolean) => {
       setValidationId(null);
       setValidationReport(null);
+      setValidationQueryError(null);
       setPreviewDigest(null);
       setSetupPreview({ status: "idle" });
+      setReceiptRejection(null);
       setStaleRecoveryError(null);
       if (markUnsaved && draftState === "draft") {
         setHasUnsavedEdits(true);
@@ -453,8 +500,10 @@ export function AutomationsSpace({
       setHasUnsavedEdits(false);
       setValidationId(null);
       setValidationReport(null);
+      setValidationQueryError(null);
       setPreviewDigest(null);
       setSetupPreview({ status: "idle" });
+      setReceiptRejection(null);
       setStaleRecoveryError(null);
     },
     [draftState, setupDraftRevision],
@@ -548,6 +597,8 @@ export function AutomationsSpace({
       targetDraftId: string,
       expectedRevision: number,
     ): Promise<{ validationId: string; effectiveRevision: number } | null> => {
+      setValidationQueryError(null);
+      setReceiptRejection(null);
       const receipt = await cmd.submitReceipt("ValidateGuidedSetup", {
         projectId,
         aggregateId: targetDraftId,
@@ -579,14 +630,14 @@ export function AutomationsSpace({
         const resolvedValidationId = readOptionalString(valRec, "validation_id") ?? receiptValId;
         const rawStatus = readOptionalString(valRec, "status");
         const status: ValidationStatusKind =
-          rawStatus === "invalid" || rawStatus === "needs_prerequisites" || rawStatus === "valid"
+          rawStatus === "valid" || rawStatus === "invalid" || rawStatus === "needs_prerequisites"
             ? rawStatus
-            : "valid";
+            : "unknown";
         const contentHash = readOptionalString(valRec, "content_hash");
         if (contentHash) {
           setDraftContentHash(contentHash);
         }
-        const diagnostics = Array.isArray(valRec.diagnostics)
+        const parsedDiagnostics = Array.isArray(valRec.diagnostics)
           ? valRec.diagnostics.flatMap((entry) => {
               const d = asOptionalRecord(entry);
               if (!d) {
@@ -602,24 +653,33 @@ export function AutomationsSpace({
               ];
             })
           : [];
+        const diagnostics =
+          status === "unknown" && parsedDiagnostics.length === 0
+            ? [
+                {
+                  code: "VALIDATION_STATUS_UNKNOWN",
+                  path: "status",
+                  severity: "error",
+                  message: `Statut de validation absent ou inconnu (${rawStatus ?? "absent"}) — application bloquée.`,
+                },
+              ]
+            : parsedDiagnostics;
         const missingPrerequisites = Array.isArray(valRec.missing_prerequisites)
           ? valRec.missing_prerequisites.filter((p): p is string => typeof p === "string")
           : [];
         setValidationId(resolvedValidationId);
         setValidationReport({ status, diagnostics, missingPrerequisites });
-        return resolvedValidationId
+        setValidationQueryError(null);
+        return status === "valid" && resolvedValidationId !== null
           ? { validationId: resolvedValidationId, effectiveRevision: effectiveRev }
           : null;
-      } catch {
-        if (receiptValId) {
-          setValidationId(receiptValId);
-          setValidationReport({
-            status: "receipt_only",
-            diagnostics: [],
-            missingPrerequisites: [],
-          });
-          return { validationId: receiptValId, effectiveRevision: effectiveRev };
-        }
+      } catch (error) {
+        const details = extractErrorDetails(error);
+        setValidationId(null);
+        setValidationReport(null);
+        setValidationQueryError(
+          `Lecture de validation impossible (${details.message}) — application bloquée.`,
+        );
         return null;
       }
     },
@@ -735,7 +795,9 @@ export function AutomationsSpace({
     setRecovering(true);
     setValidationId(null);
     setValidationReport(null);
+    setValidationQueryError(null);
     setPreviewDigest(null);
+    setReceiptRejection(null);
     let assumeCleanSave = !hasUnsavedEdits;
     try {
       let currentRev = setupDraftRevision;
@@ -785,8 +847,7 @@ export function AutomationsSpace({
   ]);
 
   const isRealEvalTarget = evalTarget === "live" || evalTarget === "test_service";
-  const isValidationPassing =
-    validationReport?.status === "valid" || validationReport?.status === "receipt_only";
+  const isValidationPassing = validationReport?.status === "valid" && validationQueryError === null;
   const canSaveDraft = draftState === "draft" && setupDraftRevision > 0 && !formValidationError;
   const canValidate =
     draftState === "draft" && setupDraftRevision > 0 && !hasUnsavedEdits && !formValidationError;
@@ -872,11 +933,13 @@ export function AutomationsSpace({
             {hasUnsavedEdits ? (
               <span className="badge badge-attention">Modifications non enregistrées</span>
             ) : null}
-            {validationId ? (
+            {validationQueryError ? (
+              <span className="badge badge-danger">Validation en échec</span>
+            ) : validationId ? (
               <span
                 className={`badge mono ${isValidationPassing ? "badge-success" : "badge-danger"}`}
               >
-                validation_id={validationId} ({validationReport?.status ?? "valid"})
+                validation_id={validationId} ({validationReport?.status ?? "unknown"})
               </span>
             ) : (
               <span className="badge">Validation requise</span>
@@ -1101,9 +1164,11 @@ export function AutomationsSpace({
                   setDraftContentHash(null);
                   setValidationId(null);
                   setValidationReport(null);
+                  setValidationQueryError(null);
                   setPreviewDigest(null);
                   setSetupPreview({ status: "idle" });
                   setAppliedReceipt(null);
+                  setReceiptRejection(null);
                   setStaleRecoveryError(null);
                 }}
               >
@@ -1111,6 +1176,16 @@ export function AutomationsSpace({
               </Button>
             ) : null}
           </div>
+
+          {validationQueryError ? (
+            <div
+              className="space-error-box space-mt-3"
+              role="alert"
+              data-testid="guided-validation-error"
+            >
+              <span>{validationQueryError}</span>
+            </div>
+          ) : null}
 
           {validationReport &&
           (validationReport.diagnostics.length > 0 ||
@@ -1167,7 +1242,24 @@ export function AutomationsSpace({
             </div>
           ) : null}
 
-          {appliedReceipt ? (
+          {receiptRejection ? (
+            <div
+              className="space-error-box space-mt-3"
+              role="alert"
+              data-testid="guided-receipt-rejected-alert"
+            >
+              <div>
+                <strong>
+                  Commande {receiptRejection.operation} non appliquée ({receiptRejection.state})
+                </strong>{" "}
+                <span className="mono">
+                  {receiptRejection.resultRef ?? receiptRejection.receiptId}
+                </span>
+              </div>
+            </div>
+          ) : null}
+
+          {appliedReceipt && isSuccessReceiptState(appliedReceipt.state) ? (
             <div
               className="space-receipt-card space-mt-3"
               role="status"

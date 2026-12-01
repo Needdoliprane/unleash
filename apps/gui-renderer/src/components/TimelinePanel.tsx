@@ -34,8 +34,6 @@ type TimelinePanelProps = {
   refreshSignal?: number;
 };
 
-const NOOP_READ = (v: unknown): unknown => v;
-
 function DemoTimelinePanel({
   totalEvents,
   pageSize,
@@ -337,8 +335,6 @@ function ConnectedTimelinePanel({
     decodeSearchEventsPage,
     effectiveAttempt,
   );
-  // Keep hook signature consistent when transport is undefined (never executes since request is null).
-  useIpcRead(dummyTransport, "GetDaemonStatus", null, NOOP_READ, effectiveAttempt);
 
   useEffect(() => {
     if (!shouldRead || !transport) {

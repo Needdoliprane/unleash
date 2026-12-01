@@ -224,10 +224,15 @@ export function extractErrorDetails(error: unknown): {
   };
 }
 
+export function isSuccessReceiptState(state: CommandReceipt["state"]): boolean {
+  return state === "accepted" || state === "completed";
+}
+
 export function useSpaceCommand(
   transport: TransportAdapter,
   onAfterReceipt?: (operation: OperationName, receipt: CommandReceipt) => void,
   onError?: (operation: OperationName, details: ReturnType<typeof extractErrorDetails>) => void,
+  onNonSuccessReceipt?: (operation: OperationName, receipt: CommandReceipt) => void,
 ) {
   const [state, setState] = useState<SpaceCommandState>({ kind: "idle" });
   const inFlight = useRef(false);
@@ -242,8 +247,12 @@ export function useSpaceCommand(
       try {
         const receipt = await transport.submitCommand(operation, command);
         setState({ kind: "receipt", operation, receipt, command });
-        onAfterReceipt?.(operation, receipt);
-        return receipt.state === "accepted" || receipt.state === "completed" ? receipt : null;
+        if (isSuccessReceiptState(receipt.state)) {
+          onAfterReceipt?.(operation, receipt);
+          return receipt;
+        }
+        onNonSuccessReceipt?.(operation, receipt);
+        return null;
       } catch (error) {
         const details = extractErrorDetails(error);
         if (details.code === "StaleFence" || details.reasonCode === "STALE_AUTHORITY_GENERATION") {
@@ -288,7 +297,7 @@ export function useSpaceCommand(
         inFlight.current = false;
       }
     },
-    [onAfterReceipt, onError, transport],
+    [onAfterReceipt, onError, onNonSuccessReceipt, transport],
   );
 
   const submitReceipt = useCallback(

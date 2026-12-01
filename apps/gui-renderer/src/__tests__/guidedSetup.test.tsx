@@ -2,7 +2,7 @@
 
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AutomationsSpace } from "../spaces/AutomationsSpace";
 import { OverviewSpace } from "../spaces/OverviewSpace";
 import type { CommandReceipt, EventCursor, QueryResponse } from "../ipc/types";
@@ -456,5 +456,212 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
         preview_digest: DIGEST_V2,
       },
     });
+  });
+
+  it("ne transitionne pas vers applied et n'appelle pas onApplied si ApplyGuidedSetup retourne blocked ou rejected", async () => {
+    const user = userEvent.setup();
+    let nextReceiptState: CommandReceipt["state"] = "blocked";
+    let draftId = "";
+    const onApplied = vi.fn();
+
+    const transport = new FixtureTransport({
+      queries: {
+        ListGuidedTemplates: () => Promise.resolve(okQuery(TEMPLATES)),
+        SearchAutomations: () => Promise.resolve(okQuery([])),
+        GetGuidedSetupDraft: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              revision: 1,
+              state: "draft",
+              content_hash: CONTENT_HASH_V1,
+            }),
+          ),
+        GetGuidedSetupValidation: () =>
+          Promise.resolve(
+            okQuery({
+              validation_id: VALIDATION_ID_V1,
+              draft_id: draftId,
+              draft_revision: 1,
+              content_hash: CONTENT_HASH_V1,
+              preview_digest: DIGEST_V1,
+              status: "valid",
+              diagnostics: [],
+              missing_prerequisites: [],
+            }),
+          ),
+        GetSetupPreview: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              template_id: "template.reconcile-csv",
+              draft_revision: 1,
+              preview_digest: DIGEST_V1,
+            }),
+          ),
+      },
+      commands: {
+        CreateGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          draftId = aggregate_id;
+          return okReceipt(command_id, aggregate_id, 1);
+        },
+        ValidateGuidedSetup: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, 1, `guided-validation:${VALIDATION_ID_V1}`),
+        ApplyGuidedSetup: ({ command_id, aggregate_id }) => ({
+          ...okReceipt(command_id, aggregate_id, 1, null),
+          state: nextReceiptState,
+        }),
+      },
+    });
+
+    render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} onApplied={onApplied} />);
+    await screen.findByText(/template\.reconcile-csv/);
+
+    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
+    await user.click(screen.getByRole("button", { name: /Valider le setup/i }));
+    await user.click(screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i }));
+
+    const applyBtn = screen.getByRole("button", { name: /Appliquer sans StartRun implicite/i });
+    await waitFor(() => {
+      expect(applyBtn).toBeEnabled();
+    });
+
+    // Reçu "blocked"
+    await user.click(applyBtn);
+    const blockedAlert = await screen.findByTestId("guided-receipt-rejected-alert");
+    expect(blockedAlert).toHaveTextContent(/blocked/i);
+    expect(screen.queryByTestId("guided-applied-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/rev 1 \(draft\)/i);
+    expect(onApplied).not.toHaveBeenCalled();
+
+    // Reçu "rejected"
+    nextReceiptState = "rejected";
+    await user.click(applyBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-receipt-rejected-alert")).toHaveTextContent(/rejected/i);
+    });
+    expect(screen.queryByTestId("guided-applied-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/rev 1 \(draft\)/i);
+    expect(onApplied).not.toHaveBeenCalled();
+  });
+
+  it("échoue fermé sur GetGuidedSetupValidation (invalid, needs_prerequisites, statut inconnu, erreur IPC) et n'invalide pas sur OutcomeUnknown", async () => {
+    const user = userEvent.setup();
+    let draftId = "";
+    let validationBehavior: { kind: "ok"; status: string; missing?: string[] } | { kind: "error" } =
+      {
+        kind: "ok",
+        status: "needs_prerequisites",
+        missing: ["provider_profile"],
+      };
+
+    const transport = new FixtureTransport({
+      queries: {
+        ListGuidedTemplates: () => Promise.resolve(okQuery(TEMPLATES)),
+        SearchAutomations: () => Promise.resolve(okQuery([])),
+        GetGuidedSetupDraft: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              revision: 1,
+              state: "draft",
+              content_hash: CONTENT_HASH_V1,
+            }),
+          ),
+        GetGuidedSetupValidation: () => {
+          if (validationBehavior.kind === "error") {
+            return Promise.reject(new Error("GetGuidedSetupValidation indisponible"));
+          }
+          return Promise.resolve(
+            okQuery({
+              validation_id: VALIDATION_ID_V1,
+              draft_id: draftId,
+              draft_revision: 1,
+              content_hash: CONTENT_HASH_V1,
+              preview_digest: DIGEST_V1,
+              status: validationBehavior.status,
+              diagnostics: [],
+              missing_prerequisites: validationBehavior.missing ?? [],
+            }),
+          );
+        },
+        GetSetupPreview: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: draftId,
+              template_id: "template.reconcile-csv",
+              draft_revision: 1,
+              preview_digest: DIGEST_V1,
+            }),
+          ),
+      },
+      commands: {
+        CreateGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          draftId = aggregate_id;
+          return okReceipt(command_id, aggregate_id, 1);
+        },
+        ValidateGuidedSetup: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, 1, `guided-validation:${VALIDATION_ID_V1}`),
+        ApplyGuidedSetup: () =>
+          Promise.reject(
+            Object.assign(new Error("Timeout réseau pendant ApplyGuidedSetup"), {
+              code: "OutcomeUnknown",
+              retry_class: "after_reconciliation",
+            }),
+          ),
+      },
+    });
+
+    render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
+    await screen.findByText(/template\.reconcile-csv/);
+
+    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
+    await user.click(screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i }));
+
+    const validateBtn = screen.getByRole("button", { name: /Valider le setup/i });
+    const applyBtn = screen.getByRole("button", { name: /Appliquer sans StartRun implicite/i });
+
+    // 1. status = "needs_prerequisites" -> Apply bloqué
+    await user.click(validateBtn);
+    const diagBox = await screen.findByTestId("guided-validation-diagnostics");
+    expect(diagBox).toHaveTextContent(/needs_prerequisites/i);
+    expect(diagBox).toHaveTextContent(/provider_profile/);
+    expect(applyBtn).toBeDisabled();
+
+    // 2. status inconnu -> fail-closed (VALIDATION_STATUS_UNKNOWN), Apply bloqué
+    validationBehavior = { kind: "ok", status: "unexpected_status" };
+    await user.click(validateBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-validation-diagnostics")).toHaveTextContent(
+        /VALIDATION_STATUS_UNKNOWN/,
+      );
+    });
+    expect(applyBtn).toBeDisabled();
+
+    // 3. GetGuidedSetupValidation en erreur IPC -> erreur role="alert", pas de "receipt_only", Apply bloqué
+    validationBehavior = { kind: "error" };
+    await user.click(validateBtn);
+    const valError = await screen.findByTestId("guided-validation-error");
+    expect(valError).toHaveTextContent(/GetGuidedSetupValidation indisponible/i);
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(
+      /Validation en échec/i,
+    );
+    expect(applyBtn).toBeDisabled();
+
+    // 4. Validation valide puis Apply échoue en OutcomeUnknown -> pas d'alerte staleRecoveryError
+    validationBehavior = { kind: "ok", status: "valid" };
+    await user.click(validateBtn);
+    await waitFor(() => {
+      expect(applyBtn).toBeEnabled();
+    });
+    await user.click(applyBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("automations-command-feedback")).toHaveTextContent(
+        /OutcomeUnknown/i,
+      );
+    });
+    expect(screen.queryByTestId("guided-setup-recovery-alert")).not.toBeInTheDocument();
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(VALIDATION_ID_V1);
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(DIGEST_V1);
   });
 });
