@@ -1837,7 +1837,7 @@ fn t_v1_store_2d_adversarial_idempotency_authority_and_atomic_cas() -> TestResul
             row.get(0)
         })?;
         let p: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM object_pins WHERE state = 'active'",
+            "SELECT COUNT(*) FROM object_pins WHERE state != 'released'",
             [],
             |row| row.get(0),
         )?;
