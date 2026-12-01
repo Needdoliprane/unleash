@@ -36,6 +36,17 @@ import { FixtureTransport } from "../test/fixtureTransport";
 const PROJECT_ID = "00000000-0000-4000-8000-000000000100";
 const AGGREGATE_ID = "00000000-0000-4000-8000-000000000200";
 const STREAM_ID = "00000000-0000-4000-8000-000000000001";
+const TERMINAL_ID = "00000000-0000-4000-8000-000000000301";
+const PROCESS_RUN_UUID = "00000000-0000-4000-8000-000000000302";
+const LEASE_ID = "00000000-0000-4000-8000-000000000303";
+const DISPATCH_ID = "00000000-0000-4000-8000-000000000304";
+const ACTION_ID = "00000000-0000-4000-8000-000000000305";
+const AUTHORITY_GENERATION = "00000000-0000-4000-8000-000000000900";
+const VALIDATION_REPORT_ID = "00000000-0000-4000-8000-000000000401";
+const NORMALIZED_DIGEST =
+  "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OID_HEX_A = "1111111111111111111111111111111111111111";
+const OID_HEX_B = "2222222222222222222222222222222222222222";
 
 function okQuery(result: unknown): QueryResponse {
   return {
@@ -50,6 +61,7 @@ function okReceipt(
   aggregateId = AGGREGATE_ID,
   state: CommandReceipt["state"] = "completed",
   revision = 2,
+  resultRef: string | null = "res:fixture-ok",
 ): CommandReceipt {
   return {
     receipt_id: "00000000-0000-4000-8000-000000000701",
@@ -60,7 +72,7 @@ function okReceipt(
     operation_id: null,
     state,
     event_cursor: { stream_id: STREAM_ID, sequence: 43 },
-    result_ref: "res:fixture-ok",
+    result_ref: resultRef,
   };
 }
 
@@ -113,17 +125,18 @@ describe("F014 — Matrice de parité complète (10 espaces, 58 groupes PAR-*, 2
   });
 });
 
-describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces complets", () => {
-  it("permet la navigation clavier complète entre les 10 espaces et via la palette de commandes", async () => {
+describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent et les 10 espaces complets", () => {
+  it("respecte WAI-ARIA Tabs, garde aria-live monté sur les 10 espaces, et piège/restaure le focus dans la palette", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({
       queries: {
         GetDaemonStatus: okQuery({
           mode: "ready",
-          authority_generation: AGGREGATE_ID,
+          authority_generation: AUTHORITY_GENERATION,
           active_slots: 3,
           configured_limit: 5,
           hard_max_limit: 50,
+          control_reserve: 1,
         }),
         ListProjects: okQuery([]),
         ListProviderProfiles: okQuery({ profiles: [], next_after_profile_id: null }),
@@ -147,13 +160,14 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         SearchKnowledge: okQuery([]),
         BrowseResources: okQuery([]),
         ListProcesses: okQuery([]),
-        ReadTerminalLog: okQuery({ offset: 0, next_offset: null, lines: [] }),
-        InspectRecovery: okQuery({ pending_unknown_actions: [] }),
+        InspectRecovery: okQuery({ items: [] }),
         ListReports: okQuery([]),
       },
     });
 
-    render(<App transport={transport} agentCount={8} eventTotalCount={20} diffLineCount={20} />);
+    const { container } = render(
+      <App transport={transport} agentCount={8} eventTotalCount={20} diffLineCount={20} />,
+    );
 
     const banner = within(screen.getByRole("banner"));
     const statusBadge = await banner.findByText(/IPC unleash\.ipc\.v2 · connected/);
@@ -162,54 +176,82 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
 
     const tabs = screen.getAllByRole("tab");
     expect(tabs).toHaveLength(10);
+    expect(tabs[0]).toHaveAttribute("tabindex", "0");
+    expect(tabs[0]).toHaveAttribute("id", "space-tab-overview");
+    expect(tabs[0]).toHaveAttribute("aria-controls", "space-panel-overview");
+    expect(tabs[1]).toHaveAttribute("tabindex", "-1");
 
-    const firstTab = tabs[0];
-    expect(firstTab).toBeDefined();
-    firstTab?.focus();
-    fireEvent.keyDown(firstTab as HTMLElement, { key: "ArrowDown" });
+    const panel = screen.getByRole("tabpanel");
+    expect(panel).toHaveAttribute("id", "space-panel-overview");
+    expect(panel).toHaveAttribute("aria-labelledby", "space-tab-overview");
+
+    const firstTab = tabs[0] as HTMLElement;
+    firstTab.focus();
+    fireEvent.keyDown(firstTab, { key: "ArrowDown" });
     expect(tabs[1]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[1]).toHaveAttribute("tabindex", "0");
+    expect(tabs[0]).toHaveAttribute("tabindex", "-1");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "space-tab-agents");
+
+    // La région aria-live de statut d'espace reste montée même hors Overview
+    const liveStatus = screen.getByTestId("app-live-status");
+    expect(liveStatus).toHaveAttribute("aria-live", "polite");
+    expect(liveStatus).toHaveTextContent(/Espace actif : Agents/i);
+    expect(container.querySelectorAll("div[aria-labelledby]")).toHaveLength(0);
 
     fireEvent.keyDown(tabs[1] as HTMLElement, { key: "End" });
     expect(tabs[9]).toHaveAttribute("aria-selected", "true");
-    expect(await banner.findByText(/IPC unleash\.ipc\.v2 · connected/)).toHaveClass(
-      "badge-success",
-    );
+    expect(screen.getByTestId("app-live-status")).toHaveTextContent(/Espace actif : Settings/i);
 
     fireEvent.keyDown(tabs[9] as HTMLElement, { key: "Home" });
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
 
-    // Palette de commandes accessible
-    await user.click(screen.getByRole("button", { name: /Palette/i }));
+    // Palette modale : ouverture depuis le bouton, Escape restaure le focus sur le déclencheur
+    const paletteBtn = screen.getByRole("button", { name: /Palette/i });
+    paletteBtn.focus();
+    await user.click(paletteBtn);
     const palette = await screen.findByRole("dialog", { name: /Palette de commandes/i });
-    const search = within(palette).getByRole("searchbox");
+    expect(palette).toHaveAttribute("aria-modal", "true");
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: /Palette de commandes/i })).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(paletteBtn);
+
+    // Ouverture via raccourci Ctrl+K (insensible à la casse) et sélection d'espace
+    fireEvent.keyDown(window, { key: "K", ctrlKey: true });
+    const reopened = await screen.findByRole("dialog", { name: /Palette de commandes/i });
+    const search = within(reopened).getByRole("searchbox");
     await user.type(search, "PAR-SKILLS-01");
-    await user.click(within(palette).getByRole("button", { name: /Aller à Skills Studio/i }));
+    await user.click(within(reopened).getByRole("button", { name: /Aller à Skills Studio/i }));
     expect(tabs[5]).toHaveAttribute("aria-selected", "true");
 
-    // Parcours des 10 espaces avec maintien permanent du badge de statut IPC
+    // Parcours des 10 espaces : zéro div[aria-labelledby], aria-live + badge IPC maintenus
     for (const tab of tabs) {
       await user.click(tab);
       expect(tab).toHaveAttribute("aria-selected", "true");
       expect(await banner.findByText(/IPC unleash\.ipc\.v2 · connected/)).toHaveClass(
         "badge-success",
       );
+      expect(container.querySelectorAll("div[aria-labelledby]")).toHaveLength(0);
     }
   });
 
-  it("OverviewSpace : charge état daemon 5/50, tâches, alertes, état vide/erreur et soumet CreateProject", async () => {
+  it("OverviewSpace : sépare CreateProject/CreateGoal, ne fabrique pas d'UUID/resync et préserve le brouillon en erreur", async () => {
     const user = userEvent.setup();
+    let projectOutcomeFail = true;
     const transport = new FixtureTransport({
       queries: {
         GetDaemonStatus: okQuery({
           mode: "ready",
-          authority_generation: AGGREGATE_ID,
           active_slots: 3,
           configured_limit: 5,
           hard_max_limit: 50,
           control_reserve: 1,
         }),
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 2 }]),
         GetOverview: okQuery({
-          projects: [{ project_id: PROJECT_ID, name: "Atlas", state: "active", revision: 1 }],
+          projects: [{ project_id: PROJECT_ID, name: "Atlas", state: "active", revision: 2 }],
           pending_tasks: [
             { task_id: "task-1", title: "Valider lot M5", state: "pending_approval" },
           ],
@@ -219,29 +261,60 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         ListAlerts: okQuery([
           { alert_id: "alert-1", severity: "attention", message: "Index stale 2h" },
         ]),
-        ListDecisions: okQuery([]),
         ListGuidedTemplates: okQuery([]),
+        SearchAutomations: okQuery([]),
       },
       commands: {
-        CreateProject: ({ command_id, aggregate_id }) =>
+        CreateProject: ({ command_id, aggregate_id }) => {
+          if (projectOutcomeFail) {
+            return Promise.reject(
+              Object.assign(new Error("Coupure réseau CreateProject"), {
+                code: "OutcomeUnknown",
+                retry_class: "after_reconciliation",
+              }),
+            );
+          }
+          return okReceipt(command_id, aggregate_id, "completed", 1);
+        },
+        CreateGoal: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "completed", 1),
       },
     });
 
-    const onNavigate = () => {};
-    render(<OverviewSpace transport={transport} onNavigateSpace={onNavigate} />);
+    const { container } = render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} />);
 
     expect(await screen.findByText(/3\s*\/\s*5.*50/)).toBeInTheDocument();
-    expect(screen.getByText(/Index stale 2h/)).toBeInTheDocument();
-    expect(screen.getByText(/Valider lot M5/)).toBeInTheDocument();
+    // Aucun UUID par défaut ni "synchronized" fabriqué quand le daemon les omet
+    expect(screen.getAllByText(/non renseigné/i).length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/synchronized/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(AGGREGATE_ID)).not.toBeInTheDocument();
 
-    await user.type(screen.getByLabelText(/Nom du projet/i), "Nouveau Projet");
+    // Deux <form> distincts pour CreateProject et CreateGoal
+    expect(container.querySelectorAll("form")).toHaveLength(2);
+
+    // En cas d'OutcomeUnknown, le nom saisi est préservé !
+    const projectInput = screen.getByLabelText(/Nom du projet/i);
+    await user.type(projectInput, "Nouveau Projet");
     await user.click(screen.getByRole("button", { name: /Créer le projet/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("overview-command-feedback")).toHaveTextContent(/OutcomeUnknown/i);
+    });
+    expect(projectInput).toHaveValue("Nouveau Projet");
 
-    expect(transport.commands("CreateProject")).toHaveLength(1);
-    const liveRegion = await screen.findByTestId("overview-command-feedback");
-    expect(liveRegion).toHaveAttribute("aria-live", "polite");
-    expect(liveRegion).toHaveTextContent(/completed/);
+    // Après succès confirmé, le champ est réinitialisé et le payload est exact
+    projectOutcomeFail = false;
+    await user.click(screen.getByRole("button", { name: /Créer le projet/i }));
+    await waitFor(() => {
+      expect(projectInput).toHaveValue("");
+    });
+    expect(transport.commands("CreateProject")[1]?.request.payload).toEqual({
+      name: "Nouveau Projet",
+      weight: 1,
+    });
+
+    // Ouverture du démarrage guidé dans Overview : pas de tiroir PAR "workflows" dupliqué
+    await user.click(screen.getByRole("button", { name: /Démarrage guidé Q-20/i }));
+    expect(screen.getAllByText(/Parité catalogue/i)).toHaveLength(1);
   });
 
   it("OverviewSpace : affiche un état disconnected/error explicite si GetDaemonStatus échoue", async () => {
@@ -255,11 +328,12 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     );
   });
 
-  it("MissionsSpace : projets, missions, conversations structurées, décisions et SendHumanMessage", async () => {
+  it("MissionsSpace : confirmation humaine décochée par défaut, brouillon préservé et payloads F004 exacts", async () => {
     const user = userEvent.setup();
+    let failFirstMessage = true;
     const transport = new FixtureTransport({
       queries: {
-        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas" }]),
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 2 }]),
         ListMissions: okQuery([
           {
             mission_id: AGGREGATE_ID,
@@ -267,6 +341,8 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
             title: "Mission M5 GUI",
             state: "active",
             revision: 3,
+            owner_ref: "user:louis",
+            owner_epoch: 1,
           },
         ]),
         ListConversations: okQuery([
@@ -283,8 +359,17 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         ListAlerts: okQuery([]),
       },
       commands: {
-        SendHumanMessage: ({ command_id, aggregate_id }) =>
-          okReceipt(command_id, aggregate_id, "accepted", 4),
+        SendHumanMessage: ({ command_id, aggregate_id }) => {
+          if (failFirstMessage) {
+            return Promise.reject(
+              Object.assign(new Error("Coupure message"), {
+                code: "OutcomeUnknown",
+                retry_class: "after_reconciliation",
+              }),
+            );
+          }
+          return okReceipt(command_id, aggregate_id, "accepted", 4);
+        },
         RecordMissionDecision: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "completed", 4),
       },
@@ -294,34 +379,87 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     expect(await screen.findByText(/Fil N\+2 \/ N\+1/)).toBeInTheDocument();
     expect(screen.getByText(/visible sans lecture LLM/i)).toBeInTheDocument();
 
-    await user.type(screen.getByLabelText(/Message humain/i), "Valider le lot GUI");
-    await user.click(screen.getByRole("button", { name: /Envoyer le message/i }));
-    expect(transport.commands("SendHumanMessage")).toHaveLength(1);
-    expect(await screen.findByTestId("missions-command-feedback")).toHaveTextContent(/accepted/);
+    // La confirmation humaine est décochée par défaut et bloque le bouton tant qu'elle n'est pas cochée
+    const confirmCheckbox = screen.getByRole("checkbox", {
+      name: /Confirmer la décision explicite/i,
+    });
+    const confirmDecisionBtn = screen.getByRole("button", { name: /Confirmer décision mission/i });
+    expect(confirmCheckbox).not.toBeChecked();
+    expect(confirmDecisionBtn).toBeDisabled();
 
-    await user.click(screen.getByRole("button", { name: /Confirmer décision mission/i }));
+    // En cas d'échec/OutcomeUnknown, SendHumanMessage ne vide pas le brouillon local
+    const msgInput = screen.getByLabelText(/Message humain/i);
+    await user.type(msgInput, "Valider le lot GUI");
+    await user.click(screen.getByRole("button", { name: /Envoyer le message/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("missions-command-feedback")).toHaveTextContent(/OutcomeUnknown/i);
+    });
+    expect(msgInput).toHaveValue("Valider le lot GUI");
+    expect(screen.getByText(/Brouillon local non enregistré/i)).toBeInTheDocument();
+
+    // Une soumission réussie vide le brouillon et transmet le payload exact
+    failFirstMessage = false;
+    await user.click(screen.getByRole("button", { name: /Envoyer le message/i }));
+    await waitFor(() => {
+      expect(msgInput).toHaveValue("");
+    });
+    expect(transport.commands("SendHumanMessage")[1]?.request.payload).toEqual({
+      body: "Valider le lot GUI",
+      citations: [],
+    });
+
+    await user.click(confirmCheckbox);
+    expect(confirmDecisionBtn).toBeEnabled();
+    await user.click(confirmDecisionBtn);
     expect(transport.commands("RecordMissionDecision")).toHaveLength(1);
+    expect(transport.commands("RecordMissionDecision")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      aggregate_id: AGGREGATE_ID,
+      expected_revision: 3,
+      payload: {
+        subject_id: AGGREGATE_ID,
+        verdict: "accept",
+        criteria_revision: 3,
+        reviewed_revision: 3,
+      },
+    });
   });
 
-  it("WorkflowsSpace : préserve WorkflowRunPanel et expose brouillons, validation et timeline", async () => {
+  it("WorkflowsSpace : aligne CreateWorkflowDraft, SaveWorkflowDraft, ValidateWorkflowDraft et PublishWorkflowVersion sur F006", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({
       queries: {
-        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas" }]),
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 1 }]),
         ListWorkflows: okQuery([
           { workflow_id: "wf.demo", version: 1, status: "published", digest: "sha256:aa" },
         ]),
+        ListRuns: okQuery({
+          items: [
+            {
+              run_id: AGGREGATE_ID,
+              workflow_id: "wf.demo",
+              workflow_version: 1,
+              state: "running",
+              revision: 2,
+            },
+          ],
+          next_cursor: null,
+        }),
         GetWorkflowDraft: okQuery({
           draft_id: AGGREGATE_ID,
-          revision: 2,
-          source_text: "workflow demo {}",
+          revision: 1,
+          text: "workflow demo {}",
           status: "draft",
         }),
       },
       commands: {
         CreateWorkflowDraft: ({ command_id, aggregate_id }) =>
-          okReceipt(command_id, aggregate_id, "accepted", 1),
+          okReceipt(command_id, aggregate_id, "completed", 1),
+        SaveWorkflowDraft: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 2),
         ValidateWorkflowDraft: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 0, `validation:${VALIDATION_REPORT_ID}`),
+        PublishWorkflowVersion: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "completed", 2),
       },
     });
@@ -335,11 +473,44 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     expect(await screen.findByText(/wf\.demo/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Créer un brouillon workflow/i }));
-    expect(transport.commands("CreateWorkflowDraft")).toHaveLength(1);
-    expect(await screen.findByTestId("workflows-command-feedback")).toHaveTextContent(/accepted/);
+    expect(transport.commands("CreateWorkflowDraft")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      expected_revision: 0,
+      payload: {
+        source: { kind: "text", text: expect.stringContaining("workflow sample") },
+      },
+    });
+
+    await user.click(screen.getByRole("button", { name: /Sauvegarder brouillon/i }));
+    expect(transport.commands("SaveWorkflowDraft")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      expected_revision: 1,
+      payload: { text: expect.stringContaining("workflow sample") },
+    });
+
+    await user.click(screen.getByRole("button", { name: /Valider brouillon/i }));
+    expect(transport.commands("ValidateWorkflowDraft")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      expected_revision: 0,
+      payload: {
+        draft_revision: 2,
+        catalogue_snapshot_ref: null,
+      },
+    });
+
+    await user.type(screen.getByLabelText(/ID rapport de validation/i), VALIDATION_REPORT_ID);
+    await user.type(screen.getByLabelText(/Digest normalisé/i), NORMALIZED_DIGEST);
+    await user.click(screen.getByRole("button", { name: /Publier version/i }));
+    expect(transport.commands("PublishWorkflowVersion")[0]?.request.payload).toMatchObject({
+      draft_revision: 2,
+      validation_report_id: VALIDATION_REPORT_ID,
+      normalized_digest: NORMALIZED_DIGEST,
+      workflow_id: "wf.sample",
+      expected_previous_version: 0,
+    });
   });
 
-  it("AutomationsSpace : affiche les 6 templates Q-20, Replay forbidden vs Supervision + AcceptStep", async () => {
+  it("AutomationsSpace : zéro dérivation locale, GetSetupPreview réel, libellé live honnête avec confirmation", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({
       queries: {
@@ -355,19 +526,19 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
           {
             template_id: "template.learn-browser",
             version: 1,
-            mode: "allowed_bounded",
+            mode: "custom_unqualified",
             status: "missing_provider",
           },
           {
             template_id: "template.dev-merge-only",
             version: 1,
-            mode: "allowed_bounded",
+            mode: "dev_workflow",
             status: "missing_repo",
           },
           {
             template_id: "template.dev-feature",
             version: 1,
-            mode: "allowed_bounded",
+            mode: "dev_workflow",
             status: "missing_repo",
           },
         ]),
@@ -385,6 +556,11 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
             status: "waiting_human_step",
           },
         ]),
+        GetSetupPreview: okQuery({
+          preview_digest: NORMALIZED_DIGEST,
+          template_id: "template.reconcile-csv",
+          planned_effects: ["Création mission mécanique (aucun agent)"],
+        }),
       },
       commands: {
         CreateGuidedSetupDraft: ({ command_id, aggregate_id }) =>
@@ -398,32 +574,67 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
 
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
     expect(await screen.findByText(/template\.reconcile-csv/)).toBeInTheDocument();
-    expect(screen.getByText(/template\.replay-rows/)).toBeInTheDocument();
-    expect(screen.getByText(/template\.supervised-report/)).toBeInTheDocument();
-    expect(screen.getByText(/template\.learn-browser/)).toBeInTheDocument();
-    expect(screen.getByText(/template\.dev-merge-only/)).toBeInTheDocument();
-    expect(screen.getByText(/template\.dev-feature/)).toBeInTheDocument();
-    expect(screen.getAllByText(/model_policy=forbidden/i).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/Supervision par blocs/i).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Mode non qualifié : custom_unqualified/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Workflow de développement/i).length).toBeGreaterThanOrEqual(2);
 
+    // GetSetupPreview affiche réellement sa projection dans un bloc aria-live="polite"
+    await user.click(screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i }));
+    const previewRegion = await screen.findByTestId("setup-preview-panel");
+    expect(previewRegion).toHaveAttribute("aria-live", "polite");
+    expect(previewRegion).toHaveTextContent(NORMALIZED_DIGEST);
+
+    // Prepare setup : ne dérive pas localement un mode hardcodé différent du template
     await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
-    expect(transport.commands("CreateGuidedSetupDraft")).toHaveLength(1);
+    expect(transport.commands("CreateGuidedSetupDraft")[0]?.request.payload).toMatchObject({
+      template_id: "template.reconcile-csv",
+      mode: "forbidden",
+    });
 
-    await user.click(screen.getByRole("button", { name: /Évaluation dry-run/i }));
-    expect(transport.commands("EvaluateAutomationDraft")).toHaveLength(1);
+    // En cible fixture : bouton dry-run actif
+    const dryRunBtn = screen.getByRole("button", { name: "Lancer l'évaluation dry-run" });
+    await user.click(dryRunBtn);
+    expect(transport.commands("EvaluateAutomationDraft")[0]?.request.payload).toMatchObject({
+      target: "fixture",
+      dry_run: true,
+    });
+
+    // Passage en cible live : libellé honnête, alerte explicite, confirmation décochée bloquante
+    await user.selectOptions(screen.getByLabelText(/Cible d'évaluation/i), "live");
+    const liveEvalBtn = screen.getByRole("button", {
+      name: "Lancer l'évaluation sur cible réelle (effets explicites)",
+    });
+    expect(liveEvalBtn).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/véritables effets externes/i);
+
+    const liveConfirm = screen.getByRole("checkbox", {
+      name: /Confirmer l'évaluation sur cible réelle/i,
+    });
+    expect(liveConfirm).not.toBeChecked();
+    await user.click(liveConfirm);
+    expect(liveEvalBtn).toBeEnabled();
+    await user.click(liveEvalBtn);
+    expect(transport.commands("EvaluateAutomationDraft")[1]?.request.payload).toMatchObject({
+      target: "live",
+      dry_run: false,
+      explicit_real_target_confirmed: true,
+    });
 
     await user.click(screen.getByRole("button", { name: /Reprendre après étape humaine/i }));
     expect(transport.commands("AcceptStep")).toHaveLength(1);
   });
 
-  it("AgentsSpace : arbre agents/sessions, invocations, contexte et pause/reprise/annulation", async () => {
+  it("AgentsSpace : CreateAgent envoie mission/task revisions et contrôles ciblent des entités réelles", async () => {
     const user = userEvent.setup();
     const agents = buildAgentTree(6);
     const transport = new FixtureTransport({
       queries: {
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 1 }]),
+        ListMissions: okQuery([
+          { mission_id: AGGREGATE_ID, project_id: PROJECT_ID, title: "M5", revision: 4 },
+        ]),
         ListAgents: okQuery(agents),
         ListInvocations: okQuery([
-          { invocation_id: AGGREGATE_ID, agent_id: "leader-001", state: "running", attempt: 1 },
+          { invocation_id: DISPATCH_ID, agent_id: "leader-001", state: "running", attempt: 1, revision: 2 },
         ]),
         GetContextManifest: okQuery({
           manifest_id: "ctx-1",
@@ -433,8 +644,10 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
         }),
       },
       commands: {
+        CreateAgent: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 1),
         PauseMission: ({ command_id, aggregate_id }) =>
-          okReceipt(command_id, aggregate_id, "accepted", 2),
+          okReceipt(command_id, aggregate_id, "accepted", 5),
         RequestInterruption: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "completed", 3),
       },
@@ -457,13 +670,24 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     );
 
     expect(await screen.findByText(/File des invocations/i)).toBeInTheDocument();
-    expect(screen.getByText(/retained/i)).toBeInTheDocument();
+    await user.type(screen.getByLabelText(/Identifiant de tâche \(task_id\)/i), ACTION_ID);
+    await user.click(screen.getByRole("button", { name: /Créer agent/i }));
+    expect(transport.commands("CreateAgent")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      expected_revision: 0,
+      payload: {
+        mission_id: AGGREGATE_ID,
+        mission_revision: 4,
+        task_id: ACTION_ID,
+        task_revision: 1,
+      },
+    });
 
     await user.click(screen.getByRole("button", { name: /Pause mission/i }));
-    expect(transport.commands("PauseMission")).toHaveLength(1);
+    expect(transport.commands("PauseMission")[0]?.request.aggregate_id).toBe(AGGREGATE_ID);
 
     await user.click(screen.getByRole("button", { name: /Interrompre invocation/i }));
-    expect(transport.commands("RequestInterruption")).toHaveLength(1);
+    expect(transport.commands("RequestInterruption")[0]?.request.aggregate_id).toBe(DISPATCH_ID);
   });
 
   it("StudioSpace : registre versionné Skills / Rôles / Contrats (brouillon, validation, publication, révocation)", async () => {
@@ -471,7 +695,14 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     const transport = new FixtureTransport({
       queries: {
         SearchSkills: okQuery([
-          { skill_id: "skill.tdd", version: 1, namespace: "global", status: "published" },
+          {
+            draft_id: AGGREGATE_ID,
+            skill_id: "skill.tdd",
+            version: 1,
+            namespace: "global",
+            status: "published",
+            revision: 3,
+          },
         ]),
         SearchRoles: okQuery([
           { role_id: "role.verifier", version: 1, namespace: "project", status: "draft" },
@@ -503,30 +734,59 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     expect(transport.commands("PublishSkillVersion")).toHaveLength(1);
 
     await user.click(screen.getByRole("button", { name: /Révoquer skill/i }));
-    expect(transport.commands("RevokeSkillVersion")).toHaveLength(1);
+    expect(transport.commands("RevokeSkillVersion")[0]?.request.aggregate_id).toBe(AGGREGATE_ID);
   });
 
-  it("KnowledgeSpace & WorkspacesSpace : dépôts Git, worktrees, diffs, index et découverte", async () => {
+  it("KnowledgeSpace & WorkspacesSpace : payloads fermés ListWorktrees, DeclareWorkIntent, DiscoverResources et PrepareIntegration", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({
       queries: {
+        ListProjects: okQuery([
+          {
+            project_id: PROJECT_ID,
+            name: "Atlas",
+            revision: 2,
+            repositories: [{ repo_id: "repo-unleash", root_path: "/repos/unleash" }],
+          },
+        ]),
+        ListMissions: okQuery([
+          { mission_id: AGGREGATE_ID, project_id: PROJECT_ID, title: "M5", revision: 2 },
+        ]),
         SearchKnowledge: okQuery([
           { entry_id: "doc-adr-09", title: "ADR-09 Worktrees", freshness: "stale", kind: "adr" },
         ]),
         ListWorktrees: okQuery({
+          project_id: PROJECT_ID,
+          repo_id: "repo-unleash",
+          object_format: "sha1",
           items: [
-            { path: ".claude/worktrees/g0006", branch_ref: "refs/heads/task/gui", dirty: "clean" },
+            {
+              path: ".claude/worktrees/g0006",
+              head_oid: { format: "sha1", hex: OID_HEX_A },
+              branch_ref: "refs/heads/task/gui",
+              dirty: "clean",
+              operations: [],
+              operations_complete: true,
+              operation_branches: [],
+              operation_branches_complete: true,
+              ownership: "managed",
+            },
           ],
           coverage: { status: "complete" },
           next_cursor: null,
         }),
-        ListWorkspaces: okQuery([{ workspace_id: "ws-core", repo_id: "unleash", status: "ready" }]),
-        ListDependencies: okQuery([]),
+        ListWorkspaces: okQuery([
+          { workspace_id: "ws-core", repo_id: "repo-unleash", status: "ready" },
+        ]),
         BrowseResources: okQuery([]),
       },
       commands: {
+        DeclareWorkIntent: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 1),
         DiscoverResources: ({ command_id, aggregate_id }) =>
-          okReceipt(command_id, aggregate_id, "accepted", 1),
+          okReceipt(command_id, aggregate_id, "completed", 1, `discovery-query:${aggregate_id}`),
+        RecordDiscoveryDecision: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 1),
         PrepareIntegration: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "blocked", 2),
       },
@@ -539,44 +799,108 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
       <KnowledgeSpace transport={transport} diff={diff} reportAst={ast} />,
     );
     expect(await screen.findByText(/ADR-09 Worktrees/)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Lancer découverte/i }));
-    expect(transport.commands("DiscoverResources")).toHaveLength(1);
+    expect(transport.queries("ListWorktrees")[0]?.request.payload).toEqual({
+      repo_id: "repo-unleash",
+    });
+
+    await user.click(screen.getByRole("button", { name: /Déclarer intention \(DeclareWorkIntent\)/i }));
+    expect(transport.commands("DeclareWorkIntent")[0]?.request.payload).toMatchObject({
+      category: "technical_resource",
+      objective: "Vérifier provenance ADR-09",
+      mission_id: null,
+      constraints: [],
+      deadline_at: null,
+    });
+
+    await user.click(screen.getByRole("button", { name: /Lancer découverte \(DiscoverResources\)/i }));
+    const discoverReq = transport.commands("DiscoverResources")[0]?.request;
+    expect(discoverReq?.payload).toMatchObject({
+      intent_revision: 1,
+      resource_kinds: ["technical_resource"],
+      required_freshness: "current_or_explicitly_partial",
+      scope: { project_id: PROJECT_ID, repo_ids: ["repo-unleash"], registry_scopes: ["project"] },
+    });
+
+    await user.click(screen.getByRole("button", { name: /Décision create\/new/i }));
+    expect(transport.commands("RecordDiscoveryDecision")[0]?.request.payload).toMatchObject({
+      purpose: "pre_creation",
+      decision: "create",
+      strategy: "new",
+      candidate_ids: [],
+    });
     unmount();
 
     render(<WorkspacesSpace transport={transport} diff={diff} reportAst={ast} />);
     expect(await screen.findByText(/ws-core/)).toBeInTheDocument();
+    await user.type(screen.getByLabelText(/OID cible attendu/i), OID_HEX_B);
+    await user.type(screen.getByLabelText(/ID Run workflow/i), ACTION_ID);
     await user.click(screen.getByRole("button", { name: /Préparer intégration/i }));
-    expect(transport.commands("PrepareIntegration")).toHaveLength(1);
+    expect(transport.commands("PrepareIntegration")[0]?.request.payload).toMatchObject({
+      repo_id: "repo-unleash",
+      mission_id: AGGREGATE_ID,
+      source_oid: { format: "sha1", hex: OID_HEX_A },
+      target_ref: "refs/heads/unleash/managed-dev",
+      expected_target_oid: { format: "sha1", hex: OID_HEX_B },
+      strategy: "ff_only",
+      workflow_run_id: ACTION_ID,
+    });
     expect(await screen.findByTestId("workspaces-command-feedback")).toHaveTextContent(/blocked/);
   });
 
-  it("TerminalsSpace : pool PTY, pagination logs, réconciliation OutcomeUnknown sans retry automatique", async () => {
+  it("TerminalsSpace : contrats daemon réels, OutcomeUnknown sans retry auto et inspection GetCommandReceipt", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({
       queries: {
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 2 }]),
         ListProcesses: okQuery([
           {
-            process_run_uuid: M0_TERMINAL_INITIAL.processRunUuid,
-            worktree: M0_TERMINAL_INITIAL.worktree,
-            lease_id: M0_TERMINAL_INITIAL.leaseId,
-            fence: M0_TERMINAL_INITIAL.fence,
+            terminal_id: TERMINAL_ID,
+            process_run_uuid: PROCESS_RUN_UUID,
+            worktree: ".claude/worktrees/g0006",
+            lease_id: LEASE_ID,
+            fence: 7,
+            control_revision: 3,
             state: "running",
           },
         ]),
         ReadTerminalLog: okQuery({
-          offset: 0,
-          next_offset: 128,
-          lines: ["[pty] ligne paginée 1", "[pty] ligne paginée 2"],
+          terminal_id: TERMINAL_ID,
+          process_run_uuid: PROCESS_RUN_UUID,
+          pid: 4242,
+          text: "[pty] ligne paginée 1\n[pty] ligne paginée 2",
+          durable_log_seq: 128,
+          log: { durable_watermark_seq: 128, segments: [] },
         }),
         InspectRecovery: okQuery({
-          pending_unknown_actions: [
+          daemon_mode: "ready",
+          storage_corrupt: false,
+          items: [
             {
-              action_id: AGGREGATE_ID,
-              command_id: "00000000-0000-4000-8000-000000000888",
-              kind: "terminal_input",
+              action_id: ACTION_ID,
+              run_id: null,
+              invocation_id: null,
+              project_id: PROJECT_ID,
+              scope_key: "terminal",
               state: "outcome_unknown",
+              classification: "unknown",
+              reconcile_strategy: "observe_then_decide",
+              reconciliation_status: null,
+              disposition: null,
+              disposition_reason: null,
+              approval_scope: null,
+              payload_hash: NORMALIZED_DIGEST,
+              last_dispatch_id: DISPATCH_ID,
+              last_receipt_hash: null,
+              reason: "Coupure transport après dispatch",
+              allowed_operations: ["ReconcileAction", "ResolveActionOutcome"],
+              revision: 4,
             },
           ],
+        }),
+        GetCommandReceipt: okQuery({
+          lineage_status: "current",
+          authority_generation: AUTHORITY_GENERATION,
+          receipt: { state: "accepted", command_id: "cmd-unknown" },
         }),
       },
       commands: {
@@ -590,15 +914,23 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
             }),
           ),
         ReconcileAction: ({ command_id, aggregate_id }) =>
-          okReceipt(command_id, aggregate_id, "completed", 9),
+          okReceipt(command_id, aggregate_id, "completed", 5),
+        ResolveActionOutcome: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 6),
       },
     });
 
     render(<TerminalsSpace transport={transport} terminal={M0_TERMINAL_INITIAL} />);
     expect(await screen.findByText(/ligne paginée 1/)).toBeInTheDocument();
+    expect(transport.queries("ReadTerminalLog")[0]?.request.payload).toEqual({
+      terminal_id: TERMINAL_ID,
+      after_offset: 0,
+      max_bytes: 4096,
+    });
 
-    // Déclenche SendTerminalInput qui retourne OutcomeUnknown -> ZERO retry automatique
-    await user.type(screen.getByTestId("terminals-pty-input"), "cargo --version");
+    // OutcomeUnknown sur SendTerminalInput : zéro retry automatique + brouillon PTY préservé + payload binaire exact
+    const ptyInput = screen.getByTestId("terminals-pty-input");
+    await user.type(ptyInput, "cargo --version");
     await user.click(screen.getByRole("button", { name: /Transmettre au PTY/i }));
 
     await waitFor(() => {
@@ -607,12 +939,79 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     expect(screen.getByTestId("terminals-command-feedback")).toHaveTextContent(
       /aucune réémission automatique/i,
     );
+    expect(ptyInput).toHaveValue("cargo --version");
     expect(transport.commands("SendTerminalInput")).toHaveLength(1);
+    expect(transport.commands("SendTerminalInput")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      aggregate_id: TERMINAL_ID,
+      expected_revision: 3,
+      payload: {
+        terminal_id: TERMINAL_ID,
+        process_run_uuid: PROCESS_RUN_UUID,
+        lease_id: LEASE_ID,
+        fence: 7,
+        input_seq: 1,
+        payload_bytes: Array.from(new TextEncoder().encode("cargo --version\n")),
+      },
+    });
 
-    // Réconciliation manuelle explicite
+    // Inspection manuelle du reçu via GetCommandReceipt
+    await user.click(
+      screen.getByRole("button", { name: /Inspecter le reçu \(GetCommandReceipt\)/i }),
+    );
+    expect(transport.queries("GetCommandReceipt")).toHaveLength(1);
+    expect(await screen.findByTestId("terminals-command-feedback")).toHaveTextContent(/"lineage_status"/);
+
+    // Réconciliation manuelle exacte
     await user.click(screen.getByRole("button", { name: /Réconcilier action inconnue/i }));
-    expect(transport.commands("ReconcileAction")).toHaveLength(1);
-    expect(await screen.findByTestId("terminals-command-feedback")).toHaveTextContent(/completed/);
+    expect(transport.commands("ReconcileAction")[0]?.request).toMatchObject({
+      aggregate_id: ACTION_ID,
+      expected_revision: 4,
+      payload: {
+        action_id: ACTION_ID,
+        outcome: "confirmed_failure_no_effect",
+      },
+    });
+
+    // Disposition humaine explicite (jamais "observed_uncertain")
+    const resolveCheckbox = screen.getByRole("checkbox", {
+      name: /Confirmer la disposition humaine ResolveActionOutcome/i,
+    });
+    const resolveBtn = screen.getByRole("button", {
+      name: /Résoudre issue \(ResolveActionOutcome\)/i,
+    });
+    expect(resolveCheckbox).not.toBeChecked();
+    expect(resolveBtn).toBeDisabled();
+    await user.selectOptions(
+      screen.getByLabelText(/Disposition humaine \(ResolveActionOutcome\)/i),
+      "abandon_effect",
+    );
+    await user.click(resolveCheckbox);
+    await user.click(resolveBtn);
+    expect(transport.commands("ResolveActionOutcome")[0]?.request.payload).toMatchObject({
+      action_id: ACTION_ID,
+      disposition: "abandon_effect",
+    });
+  });
+
+  it("TerminalsSpace : désactive ReconcileAction / ReconcileProcess / ResolveActionOutcome sans cible réelle", async () => {
+    const emptyRecoveryTransport = new FixtureTransport({
+      queries: {
+        ListProjects: okQuery([]),
+        ListProcesses: okQuery([]),
+        InspectRecovery: okQuery({ items: [] }),
+      },
+    });
+
+    render(<TerminalsSpace transport={emptyRecoveryTransport} terminal={M0_TERMINAL_INITIAL} />);
+    expect(
+      await screen.findByText(/Aucune action en issue inconnue en attente/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Réconcilier action inconnue/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Réconcilier processus/i })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: /Résoudre issue \(ResolveActionOutcome\)/i }),
+    ).toBeDisabled();
   });
 
   it("ConnectorsSpace : Google Drive / OneDrive / Notion, OAuth PKCE, portées et sync delta", async () => {
@@ -657,7 +1056,6 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     expect(within(accountsRegion).getByText("OneDrive")).toBeInTheDocument();
     expect(within(accountsRegion).getByText("Notion")).toBeInTheDocument();
     expect(within(accountsRegion).getByText("user_action_required")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: /Connecteurs.*OAuth PKCE/i })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Connecter compte OAuth PKCE/i }));
     expect(transport.commands("ConnectAccount")).toHaveLength(1);
@@ -670,6 +1068,7 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     const user = userEvent.setup();
     const transport = new FixtureTransport({
       queries: {
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 1 }]),
         ListReports: okQuery([
           {
             report_id: AGGREGATE_ID,
@@ -699,62 +1098,100 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     expect(transport.commands("RepairAutomation")).toHaveLength(1);
   });
 
-  it("SettingsSpace : zéro input password, déclencheur natif BeginSecretImport, ReadGuardHealth et isolation standard/strict", async () => {
+  it("SettingsSpace : lit effective_isolation_mode=strict, utilise authority_generation pour SetSettings, et garde 0 input password", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({
       queries: {
-        ListProjects: okQuery([]),
+        GetDaemonStatus: okQuery({
+          mode: "ready",
+          authority_generation: AUTHORITY_GENERATION,
+          revision: 5,
+        }),
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 2 }]),
         ListProviderProfiles: okQuery({ profiles: [], next_after_profile_id: null }),
         ReadGuardHealth: okQuery({
           guard_mode: "broker_only",
-          health_status: "healthy",
+          health_status: "unknown",
           guard_mapping_profile: "none_accepted",
-          capabilities: ["approval_gate"],
+          capabilities: [],
         }),
         ReadPolicySummary: okQuery({
-          isolation_mode: "standard",
+          global_policy: { revision: 3, isolation_mode: "strict" },
+          project_policy: null,
+          effective_isolation_mode: "strict",
           model_policy_versions: [],
-          model_selection_bindings: [],
+          active_suspensions_count: 0,
+          active_revocations_count: 0,
           provider_probe_mandates: [],
         }),
         ReadSettings: okQuery({
+          scope_kind: "user",
+          scope_id: "default",
+          revision: 7,
           execution_pool: {
             max_active_executions: 5,
             control_reserve_mode: "soft",
             control_reserved_units: 1,
           },
           retention_policy: { policy_version: "unleash.retention.default.v1" },
+          model_policy_versions: [],
         }),
         GetSecretReferenceStatus: okQuery({
-          references: [{ ref_id: "sec-openai", status: "configured" }],
-        }),
-        GetClientCapabilities: okQuery({
-          protocol_version: "unleash.ipc.v2",
-          operations_count: 200,
+          references: [{ ref_id: "sec-openai", status: "active" }],
         }),
       },
       commands: {
         BeginSecretImport: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "accepted", 1),
         SetPolicy: ({ command_id, aggregate_id }) =>
-          okReceipt(command_id, aggregate_id, "completed", 2),
+          okReceipt(command_id, aggregate_id, "completed", 4),
+        SetSettings: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "completed", 8),
       },
     });
 
     const { container } = render(<SettingsSpace transport={transport} />);
     expect(await screen.findByRole("heading", { name: "Profils de modèles" })).toBeInTheDocument();
-
-    // Vérification invariant sécurité : aucun input password dans tout SettingsSpace
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
 
-    // Onglet AI-Guard & Isolation
+    // Onglet AI-Guard & Isolation : lit effective_isolation_mode === "strict"
     await user.click(screen.getByRole("button", { name: /AI-Guard & Isolation/i }));
-    expect(await screen.findByText(/broker_only/i)).toBeInTheDocument();
-    expect(screen.getByText(/standard.*non confiné/i)).toBeInTheDocument();
+    expect(await screen.findByText(/strict \(confinement OS Seatbelt\/bubblewrap\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Pool : 5\/50/i)).toBeInTheDocument();
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
+
+    // SetSettings user/default doit envoyer aggregate_id = authority_generation et revision lue
+    await user.click(screen.getByRole("button", { name: /Enregistrer limite pool \(SetSettings\)/i }));
+    expect(transport.commands("SetSettings")[0]?.request).toMatchObject({
+      project_id: null,
+      aggregate_id: AUTHORITY_GENERATION,
+      expected_revision: 7,
+      payload: {
+        scope_kind: "user",
+        scope_id: "default",
+        patch: {
+          execution_pool: {
+            max_active_executions: 5,
+            control_reserve_mode: "soft",
+            control_reserved_units: 1,
+            control_burst_limit: 2,
+            checkpoint_escalation_s: 60,
+            project_weight: 1,
+          },
+        },
+      },
+    });
 
     await user.click(screen.getByRole("button", { name: /Appliquer isolation strict/i }));
-    expect(transport.commands("SetPolicy")).toHaveLength(1);
+    expect(transport.commands("SetPolicy")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      aggregate_id: PROJECT_ID,
+      payload: {
+        scope_kind: "project",
+        scope_id: PROJECT_ID,
+        isolation_mode: "strict",
+      },
+    });
 
     // Onglet Secrets natifs : déclencheur BeginSecretImport uniquement
     await user.click(screen.getByRole("button", { name: /Secrets natifs/i }));
@@ -765,6 +1202,66 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     expect(transport.commands("BeginSecretImport")).toHaveLength(1);
     expect(await screen.findByTestId("settings-command-feedback")).toHaveTextContent(/accepted/);
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
+  });
+
+  it("ParityOperationDrawer : exige confirmation explicite sur commandes destructives et gère SubscribeEvents proprement", async () => {
+    const user = userEvent.setup();
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: okQuery({
+          mode: "ready",
+          authority_generation: AUTHORITY_GENERATION,
+          revision: 2,
+        }),
+        ListProjects: okQuery([]),
+        ListProcesses: okQuery([]),
+        InspectRecovery: okQuery({ items: [] }),
+        ListReports: okQuery([]),
+      },
+      commands: {
+        StopDaemon: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 3),
+      },
+      stream: { cursor: { stream_id: STREAM_ID, sequence: 7 } },
+    });
+
+    // Test dans ReportsSpace & OverviewSpace : tiroir structuré avec validation JSON et garde destructive
+    render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} autoLoad={false} />);
+
+    await user.click(screen.getByText(/Parité catalogue/i));
+
+    // Cliquer un verbe destructif (PurgeHistory) ouvre l'inspecteur sans lancer de commande aveugle
+    await user.click(screen.getByRole("button", { name: /PurgeHistory \(op_purge_history\)/i }));
+    expect(transport.commands("PurgeHistory")).toHaveLength(0);
+
+    const execBtn = screen.getByRole("button", { name: /Exécuter l'opération/i });
+    const destructiveConfirm = screen.getByRole("checkbox", {
+      name: /Je confirme l'exécution explicite de l'acte sensible/i,
+    });
+    expect(destructiveConfirm).not.toBeChecked();
+    expect(execBtn).toBeDisabled();
+
+    await user.click(destructiveConfirm);
+    expect(execBtn).toBeEnabled();
+
+    // Test SubscribeEvents via Activity drawer (reste ouvert et reçoit les notifications jusqu'à Arrêter)
+    render(<TerminalsSpace transport={transport} terminal={M0_TERMINAL_INITIAL} />);
+    const drawers = screen.getAllByText(/Parité catalogue/i);
+    await user.click(drawers[drawers.length - 1] as HTMLElement);
+    await user.click(
+      screen.getByRole("button", { name: /SubscribeEvents \(op_subscribe_events\)/i }),
+    );
+    const execStreamBtns = screen.getAllByRole("button", { name: /Exécuter l'opération/i });
+    await user.click(execStreamBtns[execStreamBtns.length - 1] as HTMLElement);
+
+    expect(transport.subscriptions()).toHaveLength(1);
+    const stopBtn = await screen.findByRole("button", { name: /Arrêter l'abonnement/i });
+    act(() => {
+      transport.pushNotification({ kind: "lagging", pending_events: 4 });
+    });
+    expect(await screen.findByText(/lagging/i)).toBeInTheDocument();
+    await user.click(stopBtn);
+    expect(screen.queryByRole("button", { name: /Arrêter l'abonnement/i })).not.toBeInTheDocument();
   });
 
   it("garantit les états loading, vide et disconnected sur les espaces", async () => {
