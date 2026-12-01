@@ -2553,14 +2553,29 @@ fn normative_dossier_examples_and_gui_tui_payloads_deserialize_strictly() {
     assert_eq!(tui_eval_auto.template_id.as_deref(), Some("tpl-1"));
     assert_eq!(tui_eval_auto.model_policy, Some(ModelPolicy::Forbidden));
 
-    let tui_accept_step: AcceptStepPayload =
-        from_json_str_strict(r#"{"step_reason":"Validation TUI"}"#)
-            .expect("payload TUI AcceptStep avec alias step_reason");
+    let tui_accept_step: AcceptStepPayload = from_json_str_strict(r#"{"reason":"Validation TUI"}"#)
+        .expect("payload TUI AcceptStep avec nom canonique reason");
     assert_eq!(tui_accept_step.reason.as_deref(), Some("Validation TUI"));
+    assert!(
+        from_json_str_strict::<AcceptStepPayload>(r#"{"step_reason":"Validation TUI"}"#).is_err(),
+        "l'ancien alias silencieux step_reason doit être rejeté en v2"
+    );
 
-    let tui_repair: RepairAutomationPayload = from_json_str_strict(r#"{"report_id":"rep-42"}"#)
-        .expect("payload TUI RepairAutomation avec alias report_id");
+    let tui_repair: RepairAutomationPayload =
+        from_json_str_strict(r#"{"source_report_id":"rep-42"}"#)
+            .expect("payload TUI RepairAutomation avec nom canonique source_report_id");
     assert_eq!(tui_repair.source_report_id.as_deref(), Some("rep-42"));
+    assert!(
+        from_json_str_strict::<RepairAutomationPayload>(r#"{"report_id":"rep-42"}"#).is_err(),
+        "l'ancien alias silencieux report_id doit être rejeté sur RepairAutomation en v2"
+    );
+    assert!(
+        from_json_str_strict::<ImportAutomationDataPayload>(
+            r#"{"source":{"kind":"project_file","path":"a.csv"},"parent_data_revision_id":"dr-0"}"#
+        )
+        .is_err(),
+        "l'ancien alias silencieux parent_data_revision_id doit être rejeté en v2"
+    );
 
     let ag_id = AgentId::from_u128(99);
     let tui_interrupt: RequestInterruptionPayload =

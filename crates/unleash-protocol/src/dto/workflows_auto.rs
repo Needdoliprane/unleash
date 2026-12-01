@@ -123,11 +123,7 @@ pub struct AcceptStepPayload {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_ids: Vec<EvidenceId>,
     /// Motif explicite d'acceptation.
-    #[serde(
-        default,
-        alias = "step_reason",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -499,11 +495,7 @@ pub struct ImportAutomationDataPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_binding_id: Option<String>,
     /// Référence de révision parente en cas de correction par nouvelle révision (`F019/interfaces.md`).
-    #[serde(
-        default,
-        alias = "parent_data_revision_id",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_data_revision_ref: Option<String>,
     /// Référence de provenance de correction (`automation_data_revisions.correction_provenance_ref`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -541,8 +533,8 @@ pub struct RepairAutomationPayload {
     /// Version source à réparer dans un nouveau brouillon séparé.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_automation_version_id: Option<String>,
-    /// Rapport d'incident observé motivant la réparation (`source_report_id` ou `report_id`).
-    #[serde(default, alias = "report_id", skip_serializing_if = "Option::is_none")]
+    /// Rapport d'incident observé motivant la réparation (`source_report_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_report_id: Option<String>,
     /// Run d'origine de l'incident.
     #[serde(default, skip_serializing_if = "Option::is_none")]

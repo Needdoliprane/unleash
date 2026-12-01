@@ -317,9 +317,13 @@ fn queue_report_command(state: &mut TuiState, op: OperationName, consequence: &s
         state.status_line = String::from("Aucun rapport sélectionné");
         return;
     };
+    let report_field = match op {
+        OperationName::RepairAutomation => "source_report_id",
+        _ => "report_id",
+    };
     let mut payload = Map::new();
     payload.insert(
-        String::from("report_id"),
+        String::from(report_field),
         Value::String(rep.report_id.clone()),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;

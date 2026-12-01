@@ -785,7 +785,7 @@ fn queue_accept_human_checkpoint(state: &mut TuiState) {
     };
     let mut payload = Map::new();
     payload.insert(
-        String::from("step_reason"),
+        String::from("reason"),
         Value::String(String::from("AUTOMATION_HUMAN_STEP_REQUIRED")),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;

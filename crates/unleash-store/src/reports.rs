@@ -1552,7 +1552,7 @@ fn escape_html(input: &str) -> String {
 }
 
 fn is_sensitive_key(key: &str) -> bool {
-    const PATTERNS: [&str; 15] = [
+    const PATTERNS: [&str; 21] = [
         "secret",
         "token",
         "password",
@@ -1566,6 +1566,12 @@ fn is_sensitive_key(key: &str) -> bool {
         "private-key",
         "access_key",
         "access-key",
+        "code_verifier",
+        "code-verifier",
+        "auth_code",
+        "auth-code",
+        "signing_key",
+        "signing-key",
         "bearer",
         "cookie",
     ];
@@ -1620,11 +1626,15 @@ fn redact_url_credentials(input: &str) -> String {
         out.push_str(rest.get(..after_scheme).unwrap_or(""));
         rest = rest.get(after_scheme..).unwrap_or("");
         let authority_end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ',' | ';')
+            })
             .unwrap_or(rest.len());
         let authority = rest.get(..authority_end).unwrap_or("");
         if let Some(at_pos) = authority.rfind('@')
-            && authority.get(..at_pos).is_some_and(|u| u.contains(':'))
+            && authority.get(..at_pos).is_some_and(|u| !u.is_empty())
+            && authority.get(at_pos + 1..).is_some_and(|h| !h.is_empty())
         {
             out.push_str("[REDACTED]@");
             out.push_str(authority.get(at_pos + 1..).unwrap_or(""));
@@ -1635,12 +1645,23 @@ fn redact_url_credentials(input: &str) -> String {
     out
 }
 
-fn is_token_char(ch: char) -> bool {
+const fn is_secret_token_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '+' | '/' | '=')
 }
 
+fn starts_with_sensitive_kv_assignment(slice: &str) -> bool {
+    let key_len = slice
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
+        .last()
+        .map_or(0, |(idx, c)| idx + c.len_utf8());
+    key_len > 0
+        && slice.get(key_len..key_len + 1) == Some("=")
+        && slice.get(..key_len).is_some_and(is_sensitive_kv_key)
+}
+
 fn redact_prefixed_tokens(input: &str) -> String {
-    const PREFIXES: [&str; 10] = [
+    const PREFIXES: [&str; 16] = [
         "sk-",
         "ghp_",
         "gho_",
@@ -1651,6 +1672,12 @@ fn redact_prefixed_tokens(input: &str) -> String {
         "AKIA",
         "xoxb-",
         "xoxp-",
+        "glpat-",
+        "secret_",
+        "ntn_",
+        "ya29.",
+        "AIza",
+        "eyJ",
     ];
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -1667,12 +1694,30 @@ fn redact_prefixed_tokens(input: &str) -> String {
             let after = slice.get(7..).unwrap_or("");
             let tok_len = after
                 .char_indices()
-                .take_while(|(_, c)| is_token_char(*c))
+                .take_while(|(_, c)| is_secret_token_char(*c))
                 .last()
                 .map_or(0, |(idx, c)| idx + c.len_utf8());
             if tok_len >= 4 {
                 out.push_str("Bearer [REDACTED]");
                 i += 7 + tok_len;
+                continue;
+            }
+        }
+        // `Basic <token>` (insensible à la casse)
+        if slice.len() >= 6
+            && slice
+                .get(..6)
+                .is_some_and(|h| h.eq_ignore_ascii_case("basic "))
+        {
+            let after = slice.get(6..).unwrap_or("");
+            let tok_len = after
+                .char_indices()
+                .take_while(|(_, c)| is_secret_token_char(*c))
+                .last()
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            if tok_len >= 6 {
+                out.push_str("Basic [REDACTED]");
+                i += 6 + tok_len;
                 continue;
             }
         }
@@ -1682,14 +1727,15 @@ fn redact_prefixed_tokens(input: &str) -> String {
                     .get(..i)
                     .and_then(|head| head.chars().next_back())
                     .is_none_or(|c| !c.is_ascii_alphanumeric());
-            if prev_ok {
+            if prev_ok && !starts_with_sensitive_kv_assignment(slice) {
                 let after = slice.get(prefix.len()..).unwrap_or("");
                 let tok_len = after
                     .char_indices()
-                    .take_while(|(_, c)| is_token_char(*c))
+                    .take_while(|(_, c)| is_secret_token_char(*c))
                     .last()
                     .map_or(0, |(idx, c)| idx + c.len_utf8());
-                if tok_len >= 4 {
+                let min_len = if *prefix == "eyJ" { 16 } else { 4 };
+                if tok_len >= min_len {
                     out.push_str("[REDACTED]");
                     i += prefix.len() + tok_len;
                     continue;
@@ -1706,39 +1752,77 @@ fn redact_prefixed_tokens(input: &str) -> String {
     out
 }
 
+fn is_sensitive_kv_key(key: &str) -> bool {
+    let norm = key.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "api_key"
+            | "apikey"
+            | "token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "cookie"
+            | "code_verifier"
+            | "auth_code"
+    ) || [
+        "_token",
+        "_secret",
+        "_password",
+        "_passwd",
+        "_api_key",
+        "_apikey",
+        "_key",
+        "_credential",
+        "_credentials",
+    ]
+    .iter()
+    .any(|suffix| norm.ends_with(suffix))
+}
+
 fn redact_inline_kv_secrets(input: &str) -> String {
-    const KEYS: [&str; 10] = [
-        "api_key=",
-        "apikey=",
-        "api-key=",
-        "token=",
-        "secret=",
-        "password=",
-        "passwd=",
-        "access_key=",
-        "private_key=",
-        "authorization=",
-    ];
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while let Some(slice) = input.get(i..) {
         if slice.is_empty() {
             break;
         }
-        let matched = KEYS.iter().find(|k| {
-            slice
-                .get(..k.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(k))
-        });
-        if let Some(key_eq) = matched {
-            let prev_ok = i == 0
-                || input
-                    .get(..i)
-                    .and_then(|head| head.chars().next_back())
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
-            if prev_ok {
-                let original_key = slice.get(..key_eq.len()).unwrap_or(key_eq);
-                let after = slice.get(key_eq.len()..).unwrap_or("");
+        let prev_ok = i == 0
+            || input
+                .get(..i)
+                .and_then(|head| head.chars().next_back())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        if prev_ok {
+            let key_len = slice
+                .char_indices()
+                .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
+                .last()
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            if key_len > 0
+                && slice.get(key_len..key_len + 1) == Some("=")
+                && let Some(key) = slice.get(..key_len)
+                && is_sensitive_kv_key(key)
+            {
+                let after = slice.get(key_len + 1..).unwrap_or("");
+                out.push_str(key);
+                out.push('=');
+                if let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'')
+                    && let Some(after_q) = after.get(1..)
+                    && let Some(end_q) = after_q.find(quote)
+                    && !after_q
+                        .get(..end_q)
+                        .is_some_and(|s| s.contains('\n') || s.contains('\r'))
+                {
+                    out.push(quote);
+                    out.push_str("[REDACTED]");
+                    out.push(quote);
+                    i += key_len + 1 + 1 + end_q + 1;
+                    continue;
+                }
                 let val_len = after
                     .char_indices()
                     .take_while(|(_, c)| {
@@ -1746,9 +1830,8 @@ fn redact_inline_kv_secrets(input: &str) -> String {
                     })
                     .last()
                     .map_or(0, |(idx, c)| idx + c.len_utf8());
-                out.push_str(original_key);
                 out.push_str("[REDACTED]");
-                i += key_eq.len() + val_len;
+                i += key_len + 1 + val_len;
                 continue;
             }
         }
@@ -2555,4 +2638,54 @@ fn map_event_row(
             correlation_id,
         })
     })())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        redact_inline_kv_secrets, redact_prefixed_tokens, redact_secrets_in_text,
+        redact_url_credentials,
+    };
+
+    #[test]
+    fn redacts_compound_inline_kv_secrets_including_hyphens_and_quotes() {
+        let sample = "refresh_token=rt_1 access_token=at_2 client_secret=cs_3 auth_token=au_4 session_secret=ss_5 custom-api-key=ak_6 svc_credentials=cr_7 signing_key=\"sk val\" mode=json count=5";
+        assert_eq!(
+            redact_inline_kv_secrets(sample),
+            "refresh_token=[REDACTED] access_token=[REDACTED] client_secret=[REDACTED] auth_token=[REDACTED] session_secret=[REDACTED] custom-api-key=[REDACTED] svc_credentials=[REDACTED] signing_key=\"[REDACTED]\" mode=json count=5"
+        );
+        assert_eq!(
+            redact_secrets_in_text("secret_token=st_1234"),
+            "secret_token=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_extended_prefixed_tokens() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0In0.sig";
+        let input = format!(
+            "notion_old=secret_abcd1234 notion=ntn_12345678 gauth=ya29.a0AfB_test gapi=AIzaSyDummyKey123 jwt={jwt} basic=Basic dXNlcjpwYXNz"
+        );
+        let out = redact_prefixed_tokens(&input);
+        assert_eq!(
+            out,
+            "notion_old=[REDACTED] notion=[REDACTED] gauth=[REDACTED] gapi=[REDACTED] jwt=[REDACTED] basic=Basic [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_url_credentials_with_or_without_colon() {
+        assert_eq!(
+            redact_url_credentials("https://secret_token@host/path"),
+            "https://[REDACTED]@host/path"
+        );
+        assert_eq!(
+            redact_url_credentials("https://user:pass@host.example:8443/repo?a=1"),
+            "https://[REDACTED]@host.example:8443/repo?a=1"
+        );
+        assert_eq!(
+            redact_url_credentials("https://host.example/no-creds"),
+            "https://host.example/no-creds"
+        );
+    }
 }
