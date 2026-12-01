@@ -1,0 +1,7181 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Tiroir/formulaire interactif 100 % clavier pour les mutations client (`FUN-002`, `FUN-004`,
+//! `58` groupes `PAR-*`) : édition guidée `Q-20` et exécution typée des `107` commandes client
+//! hors import secret (`BeginSecretImport` restant géré par [`crate::state::InputMode::SecretEntry`]).
+
+use std::collections::BTreeMap;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use serde_json::{Map, Value, json};
+use unleash_domain::{ProjectId, Revision};
+use unleash_protocol::{OperationName, ReceiptState};
+use uuid::Uuid;
+
+use crate::backend::BackendUpdate;
+use crate::sanitize::sanitize_single_line;
+use crate::spaces::overview::CommandOutcome;
+use crate::spaces::overview_panel::GuidedSetupDraftState;
+use crate::spaces::settings::{
+    ExecutionPoolView, build_set_provider_profile_payload, provider_profile_preset,
+};
+use crate::spaces::theme::{
+    CommandTarget, ConfirmStep, DispatchAttempt, PendingConfirmation, TrackedMutation,
+    dispatch_tracked_command, draw_confirmation_overlay, format_ipc_error, format_ui_text,
+    ovpt_accent_style, ovpt_muted_style, request_query, sanitize_lines, step_confirmation,
+};
+use crate::spaces::{KeyFlow, Transport, fit};
+use crate::state::TuiState;
+use crate::ui::border_set;
+
+const FALLBACK_UUID_A: &str = "11111111-1111-4111-8111-111111111111";
+const FALLBACK_UUID_B: &str = "22222222-2222-4222-8222-222222222222";
+const FALLBACK_UUID_C: &str = "33333333-3333-4333-8333-333333333333";
+const DEFAULT_SHA256: &str =
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+const DEFAULT_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Cible d'exécution du tiroir de commande clavier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandFormTarget {
+    /// Édition locale d'un brouillon de démarrage guidé (`Overview -> DashboardAndOnboarding`).
+    GuidedDraftEdit,
+    /// Exécution typée d'une commande protocole du catalogue client (`!= BeginSecretImport`).
+    Operation(OperationName),
+}
+
+/// Type de validation inline appliqué à un champ du formulaire clavier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    /// Chaîne libre (mono-ligne assainie).
+    Text,
+    /// Identifiant UUID non nul si requis.
+    Uuid,
+    /// Empreinte SHA-256 préfixée `sha256:<64 hex>`.
+    Sha256,
+    /// Entier signé borné.
+    Int {
+        /// Borne minimale incluse.
+        min: i64,
+        /// Borne maximale incluse.
+        max: i64,
+    },
+    /// Booléen (`true` / `false`).
+    Bool,
+    /// Énumération fermée sélectionnable par cycle (`Espace` / `Gauche` / `Droite`).
+    Enum(&'static [&'static str]),
+    /// Liste de valeurs séparées par des virgules.
+    CsvList,
+}
+
+/// Champ éditable au clavier dans le formulaire d'exécution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandFormField {
+    /// Clé technique du paramètre.
+    pub key: &'static str,
+    /// Libellé lisible.
+    pub label: &'static str,
+    /// Type de validation inline.
+    pub kind: FieldKind,
+    /// Indique si une valeur non vide est obligatoire avant envoi.
+    pub required: bool,
+    /// Tampon courant de saisie.
+    pub value: String,
+    /// Aide concise sur le format attendu.
+    pub help: &'static str,
+}
+
+/// État du tiroir/formulaire d'exécution clavier de commandes (`FUN-002`, `FUN-004`).
+#[derive(Debug, Clone)]
+pub struct CommandFormState {
+    /// Cible (`GuidedDraftEdit` ou `OperationName`).
+    pub target: CommandFormTarget,
+    /// Titre affiché en bordure du tiroir.
+    pub title: String,
+    /// Résumé opérationnel de la commande et de ses effets.
+    pub summary: String,
+    /// Périmètre projet pré-lié (optionnel pour les opérations globales).
+    pub project_id: Option<ProjectId>,
+    /// Agrégat cible par défaut pour l'enveloppe.
+    pub aggregate_id: Uuid,
+    /// Révision attendue pour l'enveloppe.
+    pub expected_revision: Revision,
+    /// Indique si une confirmation explicite `y/Entrée` est demandée avant envoi.
+    pub requires_confirmation: bool,
+    /// Liste ordonnée des champs éditables.
+    pub fields: Vec<CommandFormField>,
+    /// Index focalisé (`fields.len()` désigne le bouton `[Soumettre]`).
+    pub focused_field: usize,
+    /// Vrai lorsque le champ focalisé capture les touches de saisie.
+    pub editing_field: bool,
+    /// Vrai dès qu'un champ a été modifié par l'utilisateur.
+    pub dirty: bool,
+    /// Dernière erreur de validation locale bloquante.
+    pub validation_error: Option<String>,
+    /// Dernière erreur IPC structurée retournée par le daemon.
+    pub last_ipc_error: Option<String>,
+    /// Confirmation explicite en attente avant soumission.
+    pub pending_confirm: Option<PendingConfirmation>,
+    /// Dernière intention émise depuis ce tiroir.
+    pub tracked_command: Option<TrackedMutation>,
+}
+
+struct CommandSpec {
+    summary: &'static str,
+    project_id: Option<ProjectId>,
+    aggregate_id: Uuid,
+    expected_revision: Revision,
+    requires_confirmation: bool,
+    fields: Vec<CommandFormField>,
+}
+
+impl CommandFormState {
+    /// Retourne l'opération protocole visée si ce formulaire cible une commande IPC.
+    #[must_use]
+    pub const fn target_operation(&self) -> Option<OperationName> {
+        match self.target {
+            CommandFormTarget::GuidedDraftEdit => None,
+            CommandFormTarget::Operation(op) => Some(op),
+        }
+    }
+
+    /// Ouvre le formulaire d'édition locale d'un brouillon guidé (`Overview -> 'e'`).
+    #[must_use]
+    pub fn open_guided_draft_edit(draft: &GuidedSetupDraftState) -> Self {
+        let fields = vec![
+            txt(
+                "name",
+                "Nom du brouillon",
+                &draft.name,
+                true,
+                "Libellé lisible",
+            ),
+            txt(
+                "goal",
+                "Objectif (goal)",
+                &draft.goal,
+                true,
+                "Obligatoire pour ValidateGuidedSetup",
+            ),
+            csv_f(
+                "completion_criteria",
+                "Critères de fin",
+                &draft.completion_criteria.join(", "),
+                true,
+                "Séparés par des virgules",
+            ),
+            csv_f(
+                "sources",
+                "Sources déclarées",
+                &draft.sources.join(", "),
+                false,
+                "Chemins/connecteurs séparés par virgules",
+            ),
+            enum_f(
+                "model_policy",
+                "Politique modèle",
+                &draft.model_policy,
+                &["forbidden", "allowed_bounded"],
+                "forbidden = Replay sans appel modèle",
+            ),
+        ];
+        Self {
+            target: CommandFormTarget::GuidedDraftEdit,
+            title: format!("Édition brouillon guidé ({})", draft.template_id),
+            summary: String::from(
+                "Toute modification locale invalide validation_id et preview_digest ('w': Save, 't': Validate, 'p': Preview)",
+            ),
+            project_id: draft.project_id,
+            aggregate_id: draft.draft_id.unwrap_or_else(Uuid::nil),
+            expected_revision: draft.expected_revision,
+            requires_confirmation: false,
+            fields,
+            focused_field: 0,
+            editing_field: false,
+            dirty: false,
+            validation_error: None,
+            last_ipc_error: draft.last_error.clone(),
+            pending_confirm: None,
+            tracked_command: None,
+        }
+    }
+
+    /// Construit un formulaire clavier exécutable pour toute commande client non secrète.
+    #[must_use]
+    pub fn open_operation(state: &TuiState, op: OperationName) -> Option<Self> {
+        if op.kind() != unleash_protocol::OperationKind::Command
+            || !op.is_exposed_to_gui()
+            || op == OperationName::BeginSecretImport
+        {
+            return None;
+        }
+        let spec = build_spec(state, op)?;
+        Some(Self {
+            target: CommandFormTarget::Operation(op),
+            title: op.as_str().to_owned(),
+            summary: spec.summary.to_owned(),
+            project_id: spec.project_id,
+            aggregate_id: spec.aggregate_id,
+            expected_revision: spec.expected_revision,
+            requires_confirmation: spec.requires_confirmation,
+            fields: spec.fields,
+            focused_field: 0,
+            editing_field: false,
+            dirty: false,
+            validation_error: if op == OperationName::ApplyGuidedSetup {
+                guided_apply_precondition_error(state)
+            } else {
+                None
+            },
+            last_ipc_error: None,
+            pending_confirm: None,
+            tracked_command: None,
+        })
+    }
+
+    /// Gère les touches clavier dans le tiroir d'exécution de commande.
+    pub(crate) fn handle_key(
+        state: &mut TuiState,
+        key: KeyEvent,
+        transport: Transport<'_>,
+    ) -> KeyFlow {
+        let Some(drawer) = state.command_drawer.as_mut() else {
+            return KeyFlow::Unhandled;
+        };
+        match step_confirmation(
+            &mut drawer.pending_confirm,
+            key,
+            &state.connection,
+            state.authority_generation,
+            &mut drawer.tracked_command,
+            transport,
+            &mut state.status_line,
+        ) {
+            ConfirmStep::Confirmed { .. } => {
+                drawer.last_ipc_error = None;
+                drawer.validation_error = None;
+                return KeyFlow::Handled;
+            }
+            ConfirmStep::Cancelled | ConfirmStep::Blocked | ConfirmStep::AwaitingDecision => {
+                return KeyFlow::Handled;
+            }
+            ConfirmStep::NonePending => {}
+        }
+
+        let has_ctrl_alt = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            drawer.editing_field = false;
+            submit_drawer(state, transport);
+            return KeyFlow::Handled;
+        }
+
+        if drawer.editing_field {
+            return handle_editing_field_key(state, key, has_ctrl_alt);
+        }
+
+        if !has_ctrl_alt && !drawer.dirty && matches!(key.code, KeyCode::Char('0'..='9')) {
+            state.command_drawer = None;
+            return KeyFlow::Unhandled;
+        }
+
+        handle_field_select_key(state, key, has_ctrl_alt, transport)
+    }
+
+    /// Gère le collage contrôlé dans le champ actif du tiroir.
+    pub(crate) fn handle_paste(state: &mut TuiState, pasted: &str) {
+        let Some(drawer) = state.command_drawer.as_mut() else {
+            return;
+        };
+        if !drawer.editing_field {
+            return;
+        }
+        if let Some(field) = drawer.fields.get_mut(drawer.focused_field) {
+            let clean = sanitize_single_line(&pasted.replace(['\r', '\n'], " "));
+            field.value.push_str(&clean);
+            drawer.dirty = true;
+            drawer.validation_error = None;
+            sync_guided_edit_if_needed(state);
+        }
+    }
+
+    /// Projette un reçu ou un refus backend pour la commande issue du tiroir et lance les lectures.
+    pub(crate) fn apply_update(
+        state: &mut TuiState,
+        update: &BackendUpdate,
+        transport: Transport<'_>,
+    ) -> Option<String> {
+        let fallback_proj = state.spaces.overview.selected_project;
+        let (status_line, outcome_op, completed_ctx, failed_guided) = {
+            let drawer = state.command_drawer.as_mut()?;
+            let target_op = drawer.target_operation();
+            let drawer_proj = drawer.project_id.or(fallback_proj);
+            let tracked = drawer.tracked_command.as_mut()?;
+            if !tracked.apply_backend_update(update) {
+                return None;
+            }
+            let status_line = tracked.status_line();
+            let outcome = classify_drawer_outcome(drawer, target_op, drawer_proj, &status_line);
+            (status_line, target_op, outcome.0, outcome.1)
+        };
+
+        state.status_line.clone_from(&status_line);
+        if let Some((op, proj, agg, new_rev, result_ref, envelope)) = completed_ctx {
+            sync_context_after_completed(state, op, agg, new_rev, result_ref.as_deref(), &envelope);
+            emit_refresh_queries(transport, op, proj, agg, new_rev);
+            state.command_drawer = None;
+        } else if let (Some(op), Some(err_msg)) = (outcome_op, failed_guided) {
+            invalidate_guided_draft_on_failure(state, op, &err_msg);
+        }
+        Some(status_line)
+    }
+
+    /// Dessine le tiroir d'exécution clavier en superposition centrée (`120x40` & `80x24`).
+    pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+        let Some(drawer) = &state.command_drawer else {
+            return;
+        };
+        let caps = &state.capabilities;
+        let width = area
+            .width
+            .saturating_sub(4)
+            .min(92)
+            .max(24.min(area.width))
+            .min(area.width);
+        let height = area
+            .height
+            .saturating_sub(2)
+            .min(28)
+            .max(12.min(area.height))
+            .min(area.height);
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(width)) / 2,
+            area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        );
+        frame.render_widget(Clear, popup);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_set(border_set(caps.ascii_only))
+            .border_style(ovpt_accent_style(caps.no_color))
+            .title(format_ui_text(
+                &format!(
+                    " Commande : {} (rev {}) ",
+                    drawer.title,
+                    drawer.expected_revision.as_u64()
+                ),
+                caps.ascii_only,
+            ));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(4),
+                Constraint::Length(2),
+            ])
+            .split(inner);
+        let (Some(hdr_r), Some(list_r), Some(ftr_r)) = (
+            chunks.first().copied(),
+            chunks.get(1).copied(),
+            chunks.get(2).copied(),
+        ) else {
+            return;
+        };
+
+        let header_lines = vec![
+            Line::from(fit(&drawer.summary, hdr_r.width, caps)),
+            Line::from(fit(
+                &format!(
+                    "Cible : agg={} · projet={}",
+                    drawer.aggregate_id,
+                    drawer
+                        .project_id
+                        .map_or_else(|| String::from("global"), |p| p.to_string())
+                ),
+                hdr_r.width,
+                caps,
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(sanitize_lines(header_lines, caps.ascii_only)),
+            hdr_r,
+        );
+
+        draw_fields_list(frame, list_r, drawer, caps);
+
+        let ftr_lines = drawer_footer_lines(drawer, ftr_r.width, caps);
+        frame.render_widget(
+            Paragraph::new(sanitize_lines(ftr_lines, caps.ascii_only)).wrap(Wrap { trim: true }),
+            ftr_r,
+        );
+
+        if let Some(confirm) = &drawer.pending_confirm {
+            draw_confirmation_overlay(frame, area, confirm, caps);
+        }
+    }
+
+    /// Rendu linéaire accessible du tiroir d'exécution clavier.
+    #[must_use]
+    pub fn linear_lines(&self) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            Line::from(format!(
+                "Formulaire : {} (rev {})",
+                self.title,
+                self.expected_revision.as_u64()
+            )),
+            Line::from(self.summary.clone()),
+        ];
+        for (idx, field) in self.fields.iter().enumerate() {
+            let mark = if idx == self.focused_field {
+                "> "
+            } else {
+                "  "
+            };
+            let edit = if idx == self.focused_field && self.editing_field {
+                " [SAISIE]"
+            } else {
+                ""
+            };
+            lines.push(Line::from(format!(
+                "{mark}{}{}: {}{}",
+                field.label,
+                if field.required { "*" } else { "" },
+                field.value,
+                edit
+            )));
+        }
+        let submit_mark = if self.focused_field == self.fields.len() {
+            "> "
+        } else {
+            "  "
+        };
+        lines.push(Line::from(format!("{submit_mark}[Soumettre Ctrl+S]")));
+        if let Some(err) = &self.validation_error {
+            lines.push(Line::from(format!("[BLOQUE] Validation : {err}")));
+        }
+        if let Some(err) = &self.last_ipc_error {
+            lines.push(Line::from(format!("[BLOQUE] Refus daemon : {err}")));
+        }
+        if let Some(tracked) = &self.tracked_command {
+            lines.push(Line::from(tracked.status_line()));
+        }
+        if let Some(confirm) = &self.pending_confirm {
+            lines.push(Line::from(confirm.banner_line()));
+        }
+        lines
+    }
+}
+
+type CompletedDrawerCtx = (
+    OperationName,
+    Option<ProjectId>,
+    Uuid,
+    Revision,
+    Option<String>,
+    unleash_protocol::CommandEnvelope,
+);
+
+fn classify_drawer_outcome(
+    drawer: &mut CommandFormState,
+    target_op: Option<OperationName>,
+    drawer_proj: Option<ProjectId>,
+    status_line: &str,
+) -> (Option<CompletedDrawerCtx>, Option<String>) {
+    let Some(tracked) = drawer.tracked_command.as_ref() else {
+        return (None, None);
+    };
+    let mut completed_ctx = None;
+    let mut failed_guided = None;
+    let mut refusal = None;
+    let mut next_rev = None;
+    let mut clear_ipc_err = false;
+    match &tracked.outcome {
+        CommandOutcome::Receipted(receipt) => {
+            clear_ipc_err = true;
+            next_rev = Some(receipt.new_revision);
+            if receipt.state == ReceiptState::Completed {
+                completed_ctx = target_op.map(|op| {
+                    (
+                        op,
+                        drawer_proj,
+                        receipt.aggregate_id,
+                        receipt.new_revision,
+                        receipt.result_ref.clone(),
+                        tracked.envelope.clone(),
+                    )
+                });
+            } else if matches!(
+                receipt.state,
+                ReceiptState::Blocked | ReceiptState::Rejected
+            ) {
+                failed_guided = Some(status_line.to_owned());
+            }
+        }
+        CommandOutcome::Refused(err) => {
+            let msg = format_ipc_error(err);
+            failed_guided = Some(msg.clone());
+            refusal = Some((msg, err.current_revision));
+        }
+        CommandOutcome::NotSent { reason } | CommandOutcome::OutcomeUnknown { reason } => {
+            clear_ipc_err = true;
+            failed_guided = Some(reason.clone());
+        }
+        CommandOutcome::AwaitingReceipt => {}
+    }
+    if clear_ipc_err {
+        drawer.last_ipc_error = None;
+    }
+    if let Some(rev) = next_rev {
+        drawer.expected_revision = rev;
+    }
+    if let Some((err_text, opt_rev)) = refusal {
+        drawer.last_ipc_error = Some(err_text);
+        if let Some(rev) = opt_rev {
+            drawer.expected_revision = rev;
+        }
+    }
+    (completed_ctx, failed_guided)
+}
+
+fn invalidate_guided_draft_on_failure(state: &mut TuiState, op: OperationName, err_msg: &str) {
+    if !matches!(
+        op,
+        OperationName::ValidateGuidedSetup | OperationName::ApplyGuidedSetup
+    ) {
+        return;
+    }
+    if let Some(draft) = state.spaces.overview_meta.guided_draft.as_mut() {
+        draft.invalidate_verification();
+        draft.last_error = Some(format!(
+            "{err_msg} — Valider puis prévisualiser avant d'appliquer"
+        ));
+    }
+}
+
+fn guided_apply_precondition_error(state: &TuiState) -> Option<String> {
+    let draft = state.spaces.overview_meta.guided_draft.as_ref();
+    if draft
+        .and_then(crate::spaces::overview_panel::GuidedSetupDraftState::ready_for_apply)
+        .is_some()
+    {
+        None
+    } else {
+        Some(String::from(
+            "Valider puis prévisualiser avant d'appliquer (Create -> Validate -> Preview requis)",
+        ))
+    }
+}
+
+fn draw_fields_list(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    drawer: &CommandFormState,
+    caps: &crate::terminal::TerminalCapabilities,
+) {
+    let total = drawer.fields.len() + 1;
+    let rows_avail = usize::from(area.height).max(1);
+    let start = drawer
+        .focused_field
+        .saturating_add(1)
+        .saturating_sub(rows_avail)
+        .min(total.saturating_sub(rows_avail));
+
+    let mut items = Vec::new();
+    for idx in start..(start + rows_avail).min(total) {
+        let is_focus = idx == drawer.focused_field;
+        if let Some(field) = drawer.fields.get(idx) {
+            let marker = if is_focus { ">" } else { " " };
+            let req = if field.required { "*" } else { "" };
+            let cursor_mark = if is_focus && drawer.editing_field {
+                "_"
+            } else {
+                ""
+            };
+            let line = format!(
+                "{marker} {}{req}: {}{cursor_mark}",
+                field.label, field.value
+            );
+            let style = if is_focus {
+                ovpt_accent_style(caps.no_color)
+            } else {
+                ratatui::style::Style::default()
+            };
+            items.push(ListItem::new(fit(&line, area.width, caps)).style(style));
+        } else {
+            let marker = if is_focus { ">" } else { " " };
+            let action = match drawer.target {
+                CommandFormTarget::GuidedDraftEdit => "[Appliquer modifications (Esc puis w)]",
+                CommandFormTarget::Operation(_) => "[Soumettre commande (Ctrl+S)]",
+            };
+            let style = if is_focus {
+                ovpt_accent_style(caps.no_color)
+            } else {
+                ratatui::style::Style::default().add_modifier(Modifier::BOLD)
+            };
+            items.push(
+                ListItem::new(fit(&format!("{marker} {action}"), area.width, caps)).style(style),
+            );
+        }
+    }
+    frame.render_widget(List::new(items), area);
+}
+
+fn drawer_footer_lines(
+    drawer: &CommandFormState,
+    width: u16,
+    caps: &crate::terminal::TerminalCapabilities,
+) -> Vec<Line<'static>> {
+    let line1 = if let Some(err) = &drawer.validation_error {
+        Line::from(fit(&format!("[BLOQUE] {err}"), width, caps))
+    } else if let Some(err) = &drawer.last_ipc_error {
+        Line::from(fit(&format!("[BLOQUE] Daemon : {err}"), width, caps))
+    } else if let Some(tracked) = &drawer.tracked_command {
+        Line::from(fit(&tracked.status_line(), width, caps))
+    } else {
+        let help = drawer
+            .fields
+            .get(drawer.focused_field)
+            .map_or("Entrée / Ctrl+S pour soumettre", |f| f.help);
+        Line::from(Span::styled(
+            fit(&format!("Aide : {help}"), width, caps),
+            ovpt_muted_style(caps.no_color),
+        ))
+    };
+    let line2_txt = if drawer.editing_field {
+        "SAISIE ACTIVE · Entrée/Esc: valider champ · RetourArr: effacer · Ctrl+S: soumettre"
+    } else {
+        "Tab/Haut/Bas: champ · Entrée: éditer · Espace: basculer · Ctrl+S: soumettre · Esc: fermer"
+    };
+    let line2 = Line::from(Span::styled(
+        fit(line2_txt, width, caps),
+        ovpt_muted_style(caps.no_color),
+    ));
+    vec![line1, line2]
+}
+
+fn handle_editing_field_key(state: &mut TuiState, key: KeyEvent, has_ctrl_alt: bool) -> KeyFlow {
+    let Some(drawer) = state.command_drawer.as_mut() else {
+        return KeyFlow::Unhandled;
+    };
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter => {
+            drawer.editing_field = false;
+            sync_guided_edit_if_needed(state);
+            KeyFlow::Handled
+        }
+        KeyCode::Tab => {
+            drawer.editing_field = false;
+            let count = drawer.fields.len() + 1;
+            drawer.focused_field = (drawer.focused_field + 1) % count;
+            sync_guided_edit_if_needed(state);
+            KeyFlow::Handled
+        }
+        KeyCode::BackTab => {
+            drawer.editing_field = false;
+            let count = drawer.fields.len() + 1;
+            drawer.focused_field = (drawer.focused_field + count - 1) % count;
+            sync_guided_edit_if_needed(state);
+            KeyFlow::Handled
+        }
+        KeyCode::Backspace if !has_ctrl_alt => {
+            if let Some(field) = drawer.fields.get_mut(drawer.focused_field) {
+                field.value.pop();
+                drawer.dirty = true;
+                drawer.validation_error = None;
+                sync_guided_edit_if_needed(state);
+            }
+            KeyFlow::Handled
+        }
+        KeyCode::Char(c) if !has_ctrl_alt => {
+            if let Some(field) = drawer.fields.get_mut(drawer.focused_field)
+                && !c.is_control()
+            {
+                field.value.push(c);
+                drawer.dirty = true;
+                drawer.validation_error = None;
+                sync_guided_edit_if_needed(state);
+            }
+            KeyFlow::Handled
+        }
+        _ => KeyFlow::Handled,
+    }
+}
+
+fn handle_field_select_key(
+    state: &mut TuiState,
+    key: KeyEvent,
+    has_ctrl_alt: bool,
+    transport: Transport<'_>,
+) -> KeyFlow {
+    let Some(drawer) = state.command_drawer.as_mut() else {
+        return KeyFlow::Unhandled;
+    };
+    if has_ctrl_alt {
+        return KeyFlow::Handled;
+    }
+    let count = drawer.fields.len() + 1;
+    match key.code {
+        KeyCode::Esc => {
+            state.command_drawer = None;
+            state.status_line = String::from("Formulaire fermé");
+            KeyFlow::Handled
+        }
+        KeyCode::Tab | KeyCode::Down | KeyCode::Char('j') => {
+            drawer.focused_field = (drawer.focused_field + 1) % count;
+            KeyFlow::Handled
+        }
+        KeyCode::BackTab | KeyCode::Up | KeyCode::Char('k') => {
+            drawer.focused_field = (drawer.focused_field + count - 1) % count;
+            KeyFlow::Handled
+        }
+        KeyCode::Left => {
+            cycle_enum_or_bool(drawer, false);
+            sync_guided_edit_if_needed(state);
+            KeyFlow::Handled
+        }
+        KeyCode::Right | KeyCode::Char(' ') => {
+            cycle_enum_or_bool(drawer, true);
+            sync_guided_edit_if_needed(state);
+            KeyFlow::Handled
+        }
+        KeyCode::Enter | KeyCode::Char('e') => {
+            if drawer.focused_field >= drawer.fields.len() {
+                submit_drawer(state, transport);
+            } else if let Some(field) = drawer.fields.get(drawer.focused_field) {
+                if matches!(field.kind, FieldKind::Bool | FieldKind::Enum(_)) {
+                    cycle_enum_or_bool(drawer, true);
+                    sync_guided_edit_if_needed(state);
+                } else {
+                    drawer.editing_field = true;
+                }
+            }
+            KeyFlow::Handled
+        }
+        KeyCode::Char('x') => {
+            submit_drawer(state, transport);
+            KeyFlow::Handled
+        }
+        _ => KeyFlow::Handled,
+    }
+}
+
+fn cycle_enum_or_bool(drawer: &mut CommandFormState, forward: bool) {
+    let Some(field) = drawer.fields.get_mut(drawer.focused_field) else {
+        return;
+    };
+    match field.kind {
+        FieldKind::Bool => {
+            field.value = if field.value.trim() == "true" {
+                String::from("false")
+            } else {
+                String::from("true")
+            };
+            drawer.dirty = true;
+            drawer.validation_error = None;
+        }
+        FieldKind::Enum(opts) if !opts.is_empty() => {
+            let cur = opts
+                .iter()
+                .position(|o| *o == field.value.trim())
+                .unwrap_or(0);
+            let next = if forward {
+                (cur + 1) % opts.len()
+            } else {
+                (cur + opts.len() - 1) % opts.len()
+            };
+            if let Some(choice) = opts.get(next) {
+                field.value = (*choice).to_owned();
+                drawer.dirty = true;
+                drawer.validation_error = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sync_guided_edit_if_needed(state: &mut TuiState) {
+    let Some(drawer) = &state.command_drawer else {
+        return;
+    };
+    if drawer.target != CommandFormTarget::GuidedDraftEdit || !drawer.dirty {
+        return;
+    }
+    let map = field_map(&drawer.fields);
+    let name = map.get("name").cloned().unwrap_or_default();
+    let goal = map.get("goal").cloned().unwrap_or_default();
+    let criteria = parse_csv(map.get("completion_criteria").map_or("", String::as_str));
+    let sources = parse_csv(map.get("sources").map_or("", String::as_str));
+    let model_policy = map
+        .get("model_policy")
+        .cloned()
+        .unwrap_or_else(|| String::from("forbidden"));
+    if let Some(draft) = state.spaces.overview_meta.guided_draft.as_mut() {
+        draft.mark_edited(&name, &goal, criteria, sources, &model_policy);
+    }
+}
+
+fn submit_drawer(state: &mut TuiState, transport: Transport<'_>) {
+    let pool = state.spaces.settings.execution_pool.clone();
+    let connection = state.connection.clone();
+    let authority_generation = state.authority_generation;
+    let apply_precond_err = guided_apply_precondition_error(state);
+
+    let Some(drawer) = state.command_drawer.as_mut() else {
+        return;
+    };
+    if drawer.target == CommandFormTarget::Operation(OperationName::ApplyGuidedSetup)
+        && let Some(err) = apply_precond_err
+    {
+        drawer.validation_error = Some(err.clone());
+        state.status_line = format!("[BLOQUE] {err}");
+        return;
+    }
+    if let Err(err) = validate_drawer_fields(&drawer.fields) {
+        drawer.validation_error = Some(err.clone());
+        state.status_line = format!("[BLOQUE] Validation formulaire : {err}");
+        return;
+    }
+    drawer.validation_error = None;
+
+    match drawer.target {
+        CommandFormTarget::GuidedDraftEdit => {
+            sync_guided_edit_if_needed(state);
+            state.command_drawer = None;
+            state.status_line = String::from(
+                "Modifications locales appliquées (w: Save · t: Validate · p: Preview)",
+            );
+        }
+        CommandFormTarget::Operation(op) => {
+            let (project_id, aggregate_id, expected_revision, payload) =
+                build_command_envelope_parts(&pool, drawer, op);
+            drawer.project_id = project_id;
+            drawer.aggregate_id = aggregate_id;
+            drawer.expected_revision = expected_revision;
+
+            if drawer.requires_confirmation {
+                let confirm = PendingConfirmation::new(
+                    op,
+                    aggregate_id.to_string(),
+                    drawer.summary.clone(),
+                    project_id,
+                    aggregate_id,
+                    expected_revision,
+                    payload,
+                );
+                state.status_line = confirm.banner_line();
+                drawer.pending_confirm = Some(confirm);
+            } else {
+                match dispatch_tracked_command(
+                    &connection,
+                    authority_generation,
+                    drawer.tracked_command.as_ref(),
+                    transport,
+                    CommandTarget {
+                        operation: op,
+                        label: aggregate_id.to_string(),
+                        project_id,
+                        aggregate_id,
+                        expected_revision,
+                    },
+                    payload,
+                ) {
+                    DispatchAttempt::Sent(tracked) => {
+                        drawer.last_ipc_error = None;
+                        drawer.validation_error = None;
+                        state.status_line = tracked.status_line();
+                        drawer.tracked_command = Some(*tracked);
+                    }
+                    DispatchAttempt::Blocked(reason) => {
+                        drawer.validation_error = Some(reason.clone());
+                        state.status_line = reason;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_drawer_fields(fields: &[CommandFormField]) -> Result<(), String> {
+    for field in fields {
+        let trimmed = field.value.trim();
+        if field.required && trimmed.is_empty() {
+            return Err(format!("champ obligatoire manquant : {}", field.label));
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        match field.kind {
+            FieldKind::Uuid => {
+                let u = Uuid::parse_str(trimmed)
+                    .map_err(|_| format!("{} doit être un UUID valide", field.label))?;
+                if field.required && u.is_nil() {
+                    return Err(format!("{} ne peut pas être nul", field.label));
+                }
+            }
+            FieldKind::Sha256 => {
+                let hex = trimmed
+                    .strip_prefix("sha256:")
+                    .ok_or_else(|| format!("{} doit commencer par sha256:", field.label))?;
+                if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    return Err(format!(
+                        "{} doit contenir exactement 64 hex minuscules après sha256:",
+                        field.label
+                    ));
+                }
+            }
+            FieldKind::Int { min, max } => {
+                let n = trimmed
+                    .parse::<i64>()
+                    .map_err(|_| format!("{} doit être un entier", field.label))?;
+                if !(min..=max).contains(&n) {
+                    return Err(format!("{} hors plage [{min}..={max}]", field.label));
+                }
+            }
+            FieldKind::Bool => {
+                if !matches!(trimmed, "true" | "false") {
+                    return Err(format!("{} doit valoir true ou false", field.label));
+                }
+            }
+            FieldKind::Enum(opts) => {
+                if !opts.contains(&trimmed) {
+                    return Err(format!(
+                        "{} invalide (attendu : {})",
+                        field.label,
+                        opts.join("/")
+                    ));
+                }
+            }
+            FieldKind::Text | FieldKind::CsvList => {}
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Constructeurs concis de champs & lecture contextuelle
+// ---------------------------------------------------------------------------
+
+fn txt(
+    key: &'static str,
+    label: &'static str,
+    value: &str,
+    required: bool,
+    help: &'static str,
+) -> CommandFormField {
+    CommandFormField {
+        key,
+        label,
+        kind: FieldKind::Text,
+        required,
+        value: value.to_owned(),
+        help,
+    }
+}
+
+fn uuid_f(
+    key: &'static str,
+    label: &'static str,
+    value: &str,
+    required: bool,
+    help: &'static str,
+) -> CommandFormField {
+    CommandFormField {
+        key,
+        label,
+        kind: FieldKind::Uuid,
+        required,
+        value: value.to_owned(),
+        help,
+    }
+}
+
+fn sha_f(
+    key: &'static str,
+    label: &'static str,
+    value: &str,
+    required: bool,
+    help: &'static str,
+) -> CommandFormField {
+    CommandFormField {
+        key,
+        label,
+        kind: FieldKind::Sha256,
+        required,
+        value: value.to_owned(),
+        help,
+    }
+}
+
+fn int_f(
+    key: &'static str,
+    label: &'static str,
+    value: i64,
+    min: i64,
+    max: i64,
+    required: bool,
+    help: &'static str,
+) -> CommandFormField {
+    CommandFormField {
+        key,
+        label,
+        kind: FieldKind::Int { min, max },
+        required,
+        value: value.to_string(),
+        help,
+    }
+}
+
+fn bool_f(
+    key: &'static str,
+    label: &'static str,
+    value: bool,
+    help: &'static str,
+) -> CommandFormField {
+    CommandFormField {
+        key,
+        label,
+        kind: FieldKind::Bool,
+        required: true,
+        value: if value {
+            String::from("true")
+        } else {
+            String::from("false")
+        },
+        help,
+    }
+}
+
+fn enum_f(
+    key: &'static str,
+    label: &'static str,
+    value: &str,
+    opts: &'static [&'static str],
+    help: &'static str,
+) -> CommandFormField {
+    CommandFormField {
+        key,
+        label,
+        kind: FieldKind::Enum(opts),
+        required: true,
+        value: value.to_owned(),
+        help,
+    }
+}
+
+fn csv_f(
+    key: &'static str,
+    label: &'static str,
+    value: &str,
+    required: bool,
+    help: &'static str,
+) -> CommandFormField {
+    CommandFormField {
+        key,
+        label,
+        kind: FieldKind::CsvList,
+        required,
+        value: value.to_owned(),
+        help,
+    }
+}
+
+fn field_map(fields: &[CommandFormField]) -> BTreeMap<&'static str, String> {
+    fields
+        .iter()
+        .map(|f| (f.key, f.value.trim().to_owned()))
+        .collect()
+}
+
+fn parse_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn str_or(map: &BTreeMap<&'static str, String>, key: &'static str, fallback: &str) -> String {
+    map.get(key)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+fn opt_str(map: &BTreeMap<&'static str, String>, key: &'static str) -> Option<String> {
+    map.get(key).filter(|s| !s.is_empty()).cloned()
+}
+
+fn int_or(map: &BTreeMap<&'static str, String>, key: &'static str, fallback: i64) -> i64 {
+    map.get(key)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(fallback)
+}
+
+fn u64_or(map: &BTreeMap<&'static str, String>, key: &'static str, fallback: u64) -> u64 {
+    map.get(key)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(fallback)
+}
+
+fn bool_or(map: &BTreeMap<&'static str, String>, key: &'static str, fallback: bool) -> bool {
+    match map.get(key).map(String::as_str) {
+        Some("true") => true,
+        Some("false") => false,
+        _ => fallback,
+    }
+}
+
+fn uuid_or(map: &BTreeMap<&'static str, String>, key: &'static str, fallback: Uuid) -> Uuid {
+    map.get(key)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .filter(|u| !u.is_nil())
+        .unwrap_or(fallback)
+}
+
+fn fallback_uuid_a() -> Uuid {
+    FALLBACK_UUID_A.parse().unwrap_or_else(|_| Uuid::nil())
+}
+
+fn fallback_uuid_b() -> Uuid {
+    FALLBACK_UUID_B.parse().unwrap_or_else(|_| Uuid::nil())
+}
+
+fn fallback_uuid_c() -> Uuid {
+    FALLBACK_UUID_C.parse().unwrap_or_else(|_| Uuid::nil())
+}
+
+fn ctx_project_or_fallback(state: &TuiState) -> ProjectId {
+    state
+        .spaces
+        .overview
+        .selected_project
+        .unwrap_or_else(|| ProjectId::from_uuid(fallback_uuid_a()))
+}
+
+fn ctx_project_rev(state: &TuiState, pid: ProjectId) -> Revision {
+    state
+        .spaces
+        .overview
+        .projects
+        .iter()
+        .find(|p| p.project_id == pid)
+        .map_or(Revision::new(1), |p| p.revision)
+}
+
+fn ctx_mission(state: &TuiState) -> (Uuid, Revision) {
+    state
+        .spaces
+        .overview
+        .missions
+        .iter()
+        .find(|m| Some(m.mission_id) == state.spaces.overview.selected_mission)
+        .or_else(|| state.spaces.overview.missions.first())
+        .map_or_else(
+            || (fallback_uuid_b(), Revision::new(1)),
+            |m| (m.mission_id.as_uuid(), m.revision),
+        )
+}
+
+fn ctx_run(state: &TuiState) -> (Uuid, Revision) {
+    state.workflows.selected_run().map_or_else(
+        || (fallback_uuid_b(), Revision::new(1)),
+        |(_, r, rev)| (r.as_uuid(), rev),
+    )
+}
+
+fn ctx_repo_id(state: &TuiState) -> String {
+    state
+        .spaces
+        .workspaces
+        .repo_id
+        .as_deref()
+        .or_else(|| {
+            state
+                .spaces
+                .workspaces
+                .repositories
+                .first()
+                .map(String::as_str)
+        })
+        .unwrap_or("repo-default")
+        .to_owned()
+}
+
+fn ctx_lineage(state: &TuiState) -> Uuid {
+    state
+        .authority_generation
+        .map_or_else(fallback_uuid_a, |a| a.as_uuid())
+}
+
+// ---------------------------------------------------------------------------
+// Spécifications des 107 commandes client (`FUN-004`, 58 PAR-*)
+// ---------------------------------------------------------------------------
+
+fn build_spec(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    spec_projects(state, op)
+        .or_else(|| spec_goal_create(state, op))
+        .or_else(|| spec_goal_revise(state, op))
+        .or_else(|| spec_goal_decision(state, op))
+        .or_else(|| spec_mission_assign_or_state(state, op))
+        .or_else(|| spec_mission_revise(state, op))
+        .or_else(|| spec_mission_decision(state, op))
+        .or_else(|| spec_guided_setup_create(state, op))
+        .or_else(|| spec_guided_setup_save(state, op))
+        .or_else(|| spec_guided_setup_verify_apply(state, op))
+        .or_else(|| build_spec_ops(state, op))
+}
+
+fn build_spec_ops(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    spec_prepare_integration(state, op)
+        .or_else(|| spec_workspace_publish_and_retire(state, op))
+        .or_else(|| spec_workspace_dependency(state, op))
+        .or_else(|| spec_agent_assign(state, op))
+        .or_else(|| spec_agent_control(state, op))
+        .or_else(|| spec_conversations(state, op))
+        .or_else(|| spec_workflow_draft_edit(state, op))
+        .or_else(|| spec_workflow_draft_verify(state, op))
+        .or_else(|| spec_workflow_publish(state, op))
+        .or_else(|| spec_run_lifecycle(state, op))
+        .or_else(|| spec_run_decisions(state, op))
+        .or_else(|| spec_run_controls(state, op))
+        .or_else(|| spec_automation_draft_edit(state, op))
+        .or_else(|| spec_automation_draft_eval(state, op))
+        .or_else(|| spec_automation_design_pub(state, op))
+        .or_else(|| spec_automation_versions(state, op))
+        .or_else(|| spec_automation_data(state, op))
+        .or_else(|| spec_skill_drafts(state, op))
+        .or_else(|| spec_skill_eval_pub(state, op))
+        .or_else(|| spec_role_drafts(state, op))
+        .or_else(|| spec_role_versions(state, op))
+        .or_else(|| spec_knowledge_intent(state, op))
+        .or_else(|| spec_knowledge_decision(state, op))
+        .or_else(|| spec_knowledge_receipt(state, op))
+        .or_else(|| spec_knowledge_index_assign(state, op))
+        .or_else(|| spec_knowledge_watch_refresh(state, op))
+        .or_else(|| spec_reports(state, op))
+        .or_else(|| spec_terminal_acquire(state, op))
+        .or_else(|| spec_terminal_input(state, op))
+        .or_else(|| spec_terminal_resize_release(state, op))
+        .or_else(|| spec_terminals_process(state, op))
+        .or_else(|| spec_connectors(state, op))
+        .or_else(|| spec_providers(state, op))
+        .or_else(|| spec_policy_and_settings(state, op))
+        .or_else(|| spec_secrets_specs(state, op))
+        .or_else(|| spec_action_approval_spec(state, op))
+        .or_else(|| spec_action_reconcile_outcome(state, op))
+        .or_else(|| spec_authority_subjects(state, op))
+        .or_else(|| spec_declassification(state, op))
+        .or_else(|| spec_backups(state, op))
+        .or_else(|| spec_admin_ops(state, op))
+}
+
+fn spec_projects(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let proj_rev = ctx_project_rev(state, pid);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::CreateProject => {
+            let new_pid = ProjectId::from_uuid(fresh);
+            CommandSpec {
+                summary: "Créer un nouveau projet avec nom et poids d'ordonnancement (1..=10)",
+                project_id: Some(new_pid),
+                aggregate_id: new_pid.as_uuid(),
+                expected_revision: Revision::INITIAL,
+                requires_confirmation: false,
+                fields: vec![
+                    txt(
+                        "name",
+                        "Nom du projet",
+                        "Nouveau projet",
+                        true,
+                        "Obligatoire non vide",
+                    ),
+                    int_f(
+                        "weight",
+                        "Poids (1..10)",
+                        5,
+                        1,
+                        10,
+                        true,
+                        "Priorité relative du projet",
+                    ),
+                ],
+            }
+        }
+        OperationName::ReviseProject => CommandSpec {
+            summary: "Réviser nom, description et poids du projet sélectionné",
+            project_id: Some(pid),
+            aggregate_id: pid.as_uuid(),
+            expected_revision: proj_rev,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "name",
+                    "Nom du projet",
+                    state
+                        .spaces
+                        .overview
+                        .projects
+                        .iter()
+                        .find(|p| p.project_id == pid)
+                        .map_or("Alpha", |p| p.name.as_str()),
+                    true,
+                    "Nom mis à jour",
+                ),
+                txt(
+                    "description",
+                    "Description",
+                    "Projet supervisé Unleash",
+                    false,
+                    "Texte descriptif",
+                ),
+                int_f("weight", "Poids (1..10)", 5, 1, 10, true, "Entier 1..=10"),
+                txt(
+                    "primary_root_path",
+                    "Racine principale",
+                    "",
+                    false,
+                    "Chemin absolu optionnel",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_goal_create(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::CreateGoal {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let fresh = crate::backend::fresh_uuid();
+    Some(CommandSpec {
+        summary: "Créer un goal rattaché au projet actif",
+        project_id: Some(pid),
+        aggregate_id: fresh,
+        expected_revision: Revision::INITIAL,
+        requires_confirmation: false,
+        fields: vec![
+            txt(
+                "title",
+                "Titre du goal",
+                "Objectif principal V1",
+                true,
+                "Mandat non vide",
+            ),
+            enum_f(
+                "completion_policy",
+                "Politique clôture",
+                "mechanical",
+                &["mechanical", "human", "owner_agent"],
+                "Condition de fin",
+            ),
+            txt(
+                "definition_ref",
+                "Référence définition",
+                "goal.v1",
+                true,
+                "Ex. goal.v1",
+            ),
+            csv_f(
+                "criteria",
+                "Critères de fin",
+                "Preuves vérifiées",
+                false,
+                "Séparés par virgules",
+            ),
+            int_f(
+                "priority",
+                "Priorité (1..10)",
+                5,
+                1,
+                10,
+                true,
+                "Entier 1..=10",
+            ),
+        ],
+    })
+}
+
+fn spec_goal_revise(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::ReviseGoal {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let goal = state
+        .spaces
+        .overview_meta
+        .goals
+        .get(state.spaces.overview_meta.selected_goal);
+    let gid = goal
+        .and_then(|g| g.goal_id.parse::<Uuid>().ok())
+        .unwrap_or(fallback_uuid_a());
+    let rev = goal.map_or(Revision::new(1), |g| g.revision);
+    Some(CommandSpec {
+        summary: "Réviser le goal sélectionné sans affecter les runs engagés",
+        project_id: Some(pid),
+        aggregate_id: gid,
+        expected_revision: rev,
+        requires_confirmation: false,
+        fields: vec![
+            uuid_f(
+                "goal_id",
+                "ID du goal",
+                &gid.to_string(),
+                true,
+                "UUID du goal cible",
+            ),
+            txt(
+                "definition_ref",
+                "Réf définition",
+                "",
+                false,
+                "Référence non vide (optionnelle)",
+            ),
+            enum_f(
+                "completion_policy",
+                "Politique clôture",
+                "mechanical",
+                &["mechanical", "human", "owner_agent"],
+                "Politique cible",
+            ),
+            txt(
+                "reason",
+                "Motif",
+                "Révision opérateur TUI",
+                true,
+                "Justification",
+            ),
+        ],
+    })
+}
+
+fn spec_goal_decision(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::RecordGoalDecision {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let goal = state
+        .spaces
+        .overview_meta
+        .goals
+        .get(state.spaces.overview_meta.selected_goal);
+    let gid = goal
+        .and_then(|g| g.goal_id.parse::<Uuid>().ok())
+        .unwrap_or(fallback_uuid_a());
+    let rev = goal.map_or(Revision::new(1), |g| g.revision);
+    Some(CommandSpec {
+        summary: "Enregistrer une décision humaine explicite sur un goal",
+        project_id: Some(pid),
+        aggregate_id: gid,
+        expected_revision: rev,
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f(
+                "subject_id",
+                "ID du goal",
+                &gid.to_string(),
+                true,
+                "UUID du goal",
+            ),
+            enum_f(
+                "verdict",
+                "Verdict",
+                "accept",
+                &["accept", "rework", "escalate", "fail", "approved"],
+                "Décision typée",
+            ),
+            int_f(
+                "criteria_revision",
+                "Rév critères",
+                1,
+                1,
+                999_999,
+                true,
+                "Révision critères",
+            ),
+            int_f(
+                "reviewed_revision",
+                "Rév revue",
+                1,
+                1,
+                999_999,
+                true,
+                "Révision examinée",
+            ),
+            bool_f(
+                "confirmed_explicitly",
+                "Confirmation explicite",
+                true,
+                "true requis",
+            ),
+            txt(
+                "reason",
+                "Motif",
+                "Décision humaine TUI",
+                true,
+                "Justification",
+            ),
+        ],
+    })
+}
+
+fn spec_mission_assign_or_state(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let (mission_id, mission_rev) = ctx_mission(state);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::AssignMission => CommandSpec {
+            summary: "Affecter une nouvelle mission sur le projet actif",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                enum_f(
+                    "completion_policy",
+                    "Politique clôture",
+                    "mechanical",
+                    &["mechanical", "human", "owner_agent"],
+                    "Politique de clôture",
+                ),
+                enum_f(
+                    "state",
+                    "État initial",
+                    "active",
+                    &["active", "ready"],
+                    "État initial",
+                ),
+                uuid_f(
+                    "goal_id",
+                    "ID du goal lié",
+                    "",
+                    false,
+                    "UUID optionnel du goal",
+                ),
+            ],
+        },
+        OperationName::PauseMission
+        | OperationName::ResumeMission
+        | OperationName::CancelMission => CommandSpec {
+            summary: "Demander une transition d'état sur la mission sélectionnée",
+            project_id: Some(pid),
+            aggregate_id: mission_id,
+            expected_revision: mission_rev,
+            requires_confirmation: op == OperationName::CancelMission,
+            fields: vec![
+                uuid_f(
+                    "mission_id",
+                    "ID mission",
+                    &mission_id.to_string(),
+                    true,
+                    "UUID mission",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Transition demandée par l'opérateur",
+                    false,
+                    "Motif optionnel",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_mission_revise(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::ReviseMission {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let (mission_id, mission_rev) = ctx_mission(state);
+    Some(CommandSpec {
+        summary: "Réviser le mandat ou la politique de la mission sélectionnée",
+        project_id: Some(pid),
+        aggregate_id: mission_id,
+        expected_revision: mission_rev,
+        requires_confirmation: false,
+        fields: vec![
+            uuid_f(
+                "mission_id",
+                "ID mission",
+                &mission_id.to_string(),
+                true,
+                "UUID mission",
+            ),
+            uuid_f(
+                "leader_agent_id",
+                "Agent leader",
+                "",
+                false,
+                "UUID agent leader optionnel",
+            ),
+            enum_f(
+                "completion_policy",
+                "Politique clôture",
+                "mechanical",
+                &["mechanical", "human", "owner_agent"],
+                "Politique",
+            ),
+            txt(
+                "reason",
+                "Motif",
+                "Révision mandat depuis TUI",
+                true,
+                "Justification",
+            ),
+        ],
+    })
+}
+
+fn spec_mission_decision(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::RecordMissionDecision {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let (mission_id, mission_rev) = ctx_mission(state);
+    Some(CommandSpec {
+        summary: "Enregistrer une décision explicite sur la mission sélectionnée",
+        project_id: Some(pid),
+        aggregate_id: mission_id,
+        expected_revision: mission_rev,
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f(
+                "subject_id",
+                "ID mission",
+                &mission_id.to_string(),
+                true,
+                "UUID mission",
+            ),
+            enum_f(
+                "verdict",
+                "Verdict",
+                "accept",
+                &["accept", "rework", "escalate", "fail", "approved"],
+                "Verdict",
+            ),
+            int_f(
+                "criteria_revision",
+                "Rév critères",
+                1,
+                1,
+                999_999,
+                true,
+                "Révision critères",
+            ),
+            int_f(
+                "reviewed_revision",
+                "Rév revue",
+                1,
+                1,
+                999_999,
+                true,
+                "Révision examinée",
+            ),
+            bool_f(
+                "confirmed_explicitly",
+                "Confirmation explicite",
+                true,
+                "true requis",
+            ),
+            txt(
+                "reason",
+                "Motif",
+                "Décision mission TUI",
+                true,
+                "Justification",
+            ),
+        ],
+    })
+}
+
+fn spec_guided_setup_create(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::CreateGuidedSetupDraft {
+        return None;
+    }
+    let fresh = crate::backend::fresh_uuid();
+    let tpl = state
+        .spaces
+        .overview_meta
+        .templates
+        .get(state.spaces.overview_meta.selected_template);
+    let tid = tpl.map_or("template.reconcile-csv", |t| t.id.as_str());
+    let title = tpl.map_or("Rapprocher deux CSV", |t| t.title.as_str());
+    let policy = tpl.map_or("forbidden", |t| t.model_policy.as_str());
+    Some(CommandSpec {
+        summary: "Créer un brouillon de démarrage guidé Q-20",
+        project_id: state.spaces.overview.selected_project,
+        aggregate_id: fresh,
+        expected_revision: Revision::INITIAL,
+        requires_confirmation: false,
+        fields: vec![
+            txt(
+                "template_id",
+                "Template Q-20",
+                tid,
+                true,
+                "Ex. template.reconcile-csv",
+            ),
+            txt("name", "Nom", title, true, "Libellé du brouillon"),
+            txt("goal", "Objectif", title, true, "Objectif non vide requis"),
+            csv_f(
+                "completion_criteria",
+                "Critères de fin",
+                "Preuves enregistrées",
+                true,
+                "Séparés par virgules",
+            ),
+            enum_f(
+                "model_policy",
+                "Politique modèle",
+                policy,
+                &["forbidden", "allowed_bounded"],
+                "forbidden = Replay",
+            ),
+        ],
+    })
+}
+
+fn spec_guided_setup_save(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::SaveGuidedSetupDraft {
+        return None;
+    }
+    let draft = state.spaces.overview_meta.guided_draft.as_ref();
+    let did = draft
+        .and_then(|d| d.draft_id)
+        .unwrap_or_else(fallback_uuid_a);
+    let rev = draft.map_or(Revision::new(1), |d| d.expected_revision);
+    Some(CommandSpec {
+        summary: "Enregistrer une révision du brouillon guidé (invalide validation/aperçu)",
+        project_id: draft
+            .and_then(|d| d.project_id)
+            .or(state.spaces.overview.selected_project),
+        aggregate_id: did,
+        expected_revision: rev,
+        requires_confirmation: false,
+        fields: vec![
+            uuid_f(
+                "draft_id",
+                "ID brouillon",
+                &did.to_string(),
+                true,
+                "UUID du brouillon",
+            ),
+            txt(
+                "name",
+                "Nom",
+                draft.map_or("Rapprocher deux CSV", |d| d.name.as_str()),
+                true,
+                "Libellé",
+            ),
+            txt(
+                "goal",
+                "Objectif",
+                draft.map_or("Rapprocher deux CSV", |d| d.goal.as_str()),
+                true,
+                "Objectif",
+            ),
+            csv_f(
+                "completion_criteria",
+                "Critères de fin",
+                "Preuves enregistrées",
+                true,
+                "Critères",
+            ),
+            enum_f(
+                "model_policy",
+                "Politique modèle",
+                draft.map_or("forbidden", |d| d.model_policy.as_str()),
+                &["forbidden", "allowed_bounded"],
+                "Politique modèle",
+            ),
+        ],
+    })
+}
+
+fn spec_guided_setup_verify_apply(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    match op {
+        OperationName::ValidateGuidedSetup => Some(spec_guided_setup_validate(state)),
+        OperationName::ApplyGuidedSetup => Some(spec_guided_setup_apply(state)),
+        _ => None,
+    }
+}
+
+fn spec_guided_setup_validate(state: &TuiState) -> CommandSpec {
+    let draft = state.spaces.overview_meta.guided_draft.as_ref();
+    let did = draft
+        .and_then(|d| d.draft_id)
+        .unwrap_or_else(fallback_uuid_a);
+    let rev = draft.map_or(Revision::new(1), |d| d.expected_revision);
+    CommandSpec {
+        summary: "Valider le brouillon guidé pour produire validation_id",
+        project_id: draft
+            .and_then(|d| d.project_id)
+            .or(state.spaces.overview.selected_project),
+        aggregate_id: did,
+        expected_revision: rev,
+        requires_confirmation: false,
+        fields: vec![
+            uuid_f(
+                "draft_id",
+                "ID brouillon",
+                &did.to_string(),
+                true,
+                "UUID du brouillon",
+            ),
+            txt(
+                "template_id",
+                "Template Q-20",
+                draft.map_or("template.reconcile-csv", |d| d.template_id.as_str()),
+                true,
+                "Template attendu",
+            ),
+        ],
+    }
+}
+
+fn spec_guided_setup_apply(state: &TuiState) -> CommandSpec {
+    let draft = state.spaces.overview_meta.guided_draft.as_ref();
+    let did_opt = draft.and_then(|d| d.draft_id);
+    let did_str = did_opt.map_or_else(String::new, |d| d.to_string());
+    let did = did_opt.unwrap_or_else(Uuid::nil);
+    let rev = draft.map_or(Revision::INITIAL, |d| d.expected_revision);
+    let vid = draft.and_then(|d| d.validation_id.as_deref()).unwrap_or("");
+    let prev = draft
+        .and_then(|d| d.preview_digest.as_deref())
+        .unwrap_or("");
+    let ch = draft.and_then(|d| d.content_hash.as_deref()).unwrap_or("");
+    CommandSpec {
+        summary: "Appliquer le brouillon validé et prévisualisé sans StartRun",
+        project_id: draft
+            .and_then(|d| d.project_id)
+            .or(state.spaces.overview.selected_project),
+        aggregate_id: did,
+        expected_revision: rev,
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f("draft_id", "ID brouillon", &did_str, true, "UUID brouillon"),
+            int_f(
+                "draft_revision",
+                "Révision brouillon",
+                i64::try_from(rev.as_u64()).unwrap_or(0),
+                0,
+                999_999,
+                true,
+                "Révision exacte du brouillon validé",
+            ),
+            sha_f(
+                "content_hash",
+                "Empreinte contenu",
+                ch,
+                false,
+                "sha256:... optionnel",
+            ),
+            txt(
+                "template_id",
+                "Template Q-20",
+                draft.map_or("template.reconcile-csv", |d| d.template_id.as_str()),
+                true,
+                "Template",
+            ),
+            uuid_f(
+                "validation_id",
+                "validation_id",
+                vid,
+                true,
+                "Obtenu via ValidateGuidedSetup + GetGuidedSetupValidation",
+            ),
+            sha_f(
+                "preview_digest",
+                "preview_digest",
+                prev,
+                true,
+                "Obtenu via GetSetupPreview",
+            ),
+            enum_f(
+                "model_policy",
+                "Politique modèle",
+                draft.map_or("forbidden", |d| d.model_policy.as_str()),
+                &["forbidden", "allowed_bounded"],
+                "Politique modèle",
+            ),
+        ],
+    }
+}
+
+fn spec_prepare_integration(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::PrepareIntegration {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let (mission_id, _) = ctx_mission(state);
+    let (run_id, _) = ctx_run(state);
+    let repo_id = ctx_repo_id(state);
+    let fresh = crate::backend::fresh_uuid();
+    let target_ref = state
+        .spaces
+        .workspaces
+        .integration
+        .as_ref()
+        .and_then(|i| i.managed_target_branch.clone())
+        .unwrap_or_else(|| String::from("refs/heads/unleash-integration"));
+    Some(CommandSpec {
+        summary: "Préparer un candidat d'intégration Git sans checkout implicite",
+        project_id: Some(pid),
+        aggregate_id: fresh,
+        expected_revision: Revision::INITIAL,
+        requires_confirmation: true,
+        fields: vec![
+            txt("repo_id", "ID dépôt", &repo_id, true, "Dépôt enregistré"),
+            uuid_f(
+                "mission_id",
+                "Mission",
+                &mission_id.to_string(),
+                true,
+                "UUID mission",
+            ),
+            uuid_f(
+                "workflow_run_id",
+                "Run",
+                &run_id.to_string(),
+                true,
+                "UUID run",
+            ),
+            txt("source_oid", "OID source", DEFAULT_OID, true, "40 hex Git"),
+            txt(
+                "target_ref",
+                "Ref cible",
+                &target_ref,
+                true,
+                "refs/heads/...",
+            ),
+            txt(
+                "expected_target_oid",
+                "OID cible attendu",
+                DEFAULT_OID,
+                true,
+                "40 hex Git",
+            ),
+            enum_f(
+                "strategy",
+                "Stratégie",
+                "ff_only",
+                &["ff_only", "merge_commit_or_ff", "rebase_then_ff"],
+                "Stratégie Git",
+            ),
+        ],
+    })
+}
+
+fn spec_workspace_publish_and_retire(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    match op {
+        OperationName::PublishIntegration => Some(spec_publish_integration(state, pid)),
+        OperationName::RetireWorktree => Some(spec_retire_worktree(state, pid)),
+        _ => None,
+    }
+}
+
+fn spec_publish_integration(state: &TuiState, pid: ProjectId) -> CommandSpec {
+    let repo_id = ctx_repo_id(state);
+    let integ_id = state
+        .spaces
+        .workspaces
+        .integration
+        .as_ref()
+        .and_then(|i| i.integration_id.parse::<Uuid>().ok())
+        .unwrap_or_else(fallback_uuid_a);
+    let target_ref = state
+        .spaces
+        .workspaces
+        .integration
+        .as_ref()
+        .and_then(|i| i.managed_target_branch.clone())
+        .unwrap_or_else(|| String::from("refs/heads/unleash-integration"));
+    CommandSpec {
+        summary: "Publier l'intégration préparée vers la référence cible",
+        project_id: Some(pid),
+        aggregate_id: integ_id,
+        expected_revision: Revision::new(1),
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f(
+                "candidate_id",
+                "ID candidat",
+                &integ_id.to_string(),
+                false,
+                "UUID candidat d'intégration",
+            ),
+            txt(
+                "target_ref",
+                "Ref cible",
+                &target_ref,
+                true,
+                "refs/heads/...",
+            ),
+            txt("repo_id", "ID dépôt", &repo_id, false, "Dépôt"),
+            txt(
+                "reason",
+                "Motif",
+                "Publication TUI",
+                false,
+                "Motif optionnel",
+            ),
+        ],
+    }
+}
+
+fn spec_retire_worktree(state: &TuiState, pid: ProjectId) -> CommandSpec {
+    let wt = state
+        .spaces
+        .workspaces
+        .worktrees
+        .get(state.spaces.workspaces.selected_worktree);
+    let wt_uuid = wt
+        .and_then(|w| w.worktree_id.parse::<Uuid>().ok())
+        .filter(|u| !u.is_nil())
+        .unwrap_or_else(fallback_uuid_a);
+    let wid_str = wt_uuid.to_string();
+    CommandSpec {
+        summary: "Retirer proprement un worktree Git géré",
+        project_id: Some(pid),
+        aggregate_id: wt_uuid,
+        expected_revision: wt.map_or(Revision::new(1), |w| w.revision),
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f(
+                "worktree_id",
+                "ID worktree",
+                &wid_str,
+                true,
+                "UUID du worktree",
+            ),
+            txt(
+                "path",
+                "Chemin",
+                wt.map_or(".", |w| w.path.as_str()),
+                false,
+                "Chemin local",
+            ),
+            enum_f(
+                "retention_policy",
+                "Rétention branche",
+                "keep_branch",
+                &["keep_branch", "archive", "delete_if_merged"],
+                "Politique",
+            ),
+            txt(
+                "reason",
+                "Motif",
+                "Retrait demandé depuis TUI",
+                false,
+                "Justification",
+            ),
+        ],
+    }
+}
+
+fn spec_workspace_dependency(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::RequestDependency {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let (mission_id, _) = ctx_mission(state);
+    let fresh = crate::backend::fresh_uuid();
+    Some(CommandSpec {
+        summary: "Déclarer une dépendance inter-missions producteur -> consommateur",
+        project_id: Some(pid),
+        aggregate_id: fresh,
+        expected_revision: Revision::INITIAL,
+        requires_confirmation: false,
+        fields: vec![
+            uuid_f(
+                "producer_mission_id",
+                "Mission productrice",
+                &mission_id.to_string(),
+                true,
+                "UUID producteur",
+            ),
+            uuid_f(
+                "consumer_mission_id",
+                "Mission consommatrice",
+                FALLBACK_UUID_C,
+                true,
+                "UUID distinct",
+            ),
+            txt(
+                "expected_resource_ref",
+                "Ressource attendue",
+                "artifact:build",
+                true,
+                "Référence livrable",
+            ),
+        ],
+    })
+}
+
+fn spec_agent_assign(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let (mission_id, mission_rev) = ctx_mission(state);
+    let agent = state
+        .spaces
+        .agents
+        .entries
+        .get(state.spaces.agents.selected_agent);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::CreateAgent => {
+            let task = state.spaces.agents.ready_task.as_ref();
+            CommandSpec {
+                summary: "Créer un agent logique et sa session durable sur une tâche prête",
+                project_id: Some(pid),
+                aggregate_id: fresh,
+                expected_revision: Revision::INITIAL,
+                requires_confirmation: false,
+                fields: vec![
+                    uuid_f(
+                        "mission_id",
+                        "Mission",
+                        &task
+                            .map_or(mission_id, |t| t.mission_id.as_uuid())
+                            .to_string(),
+                        true,
+                        "UUID mission",
+                    ),
+                    int_f(
+                        "mission_revision",
+                        "Rév mission",
+                        i64::try_from(
+                            task.map_or(mission_rev.as_u64(), |t| t.mission_revision.as_u64()),
+                        )
+                        .unwrap_or(1),
+                        1,
+                        999_999,
+                        true,
+                        "Révision mission",
+                    ),
+                    uuid_f(
+                        "task_id",
+                        "ID tâche",
+                        &task.map_or_else(fallback_uuid_c, |t| t.task_id).to_string(),
+                        true,
+                        "UUID tâche prête",
+                    ),
+                    int_f(
+                        "task_revision",
+                        "Rév tâche",
+                        i64::try_from(task.map_or(1, |t| t.task_revision.as_u64())).unwrap_or(1),
+                        1,
+                        999_999,
+                        true,
+                        "Révision tâche",
+                    ),
+                ],
+            }
+        }
+        OperationName::AssignTask => {
+            let aid = agent
+                .and_then(|a| a.agent_id.parse::<Uuid>().ok())
+                .unwrap_or_else(fallback_uuid_a);
+            let tid = state
+                .spaces
+                .agents
+                .ready_task
+                .as_ref()
+                .map_or_else(fallback_uuid_c, |t| t.task_id);
+            CommandSpec {
+                summary: "Affecter une tâche prête à un agent logique",
+                project_id: Some(pid),
+                aggregate_id: tid,
+                expected_revision: Revision::new(1),
+                requires_confirmation: false,
+                fields: vec![uuid_f(
+                    "agent_id",
+                    "ID agent",
+                    &aid.to_string(),
+                    true,
+                    "UUID de l'agent",
+                )],
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn spec_agent_control(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let agent = state
+        .spaces
+        .agents
+        .entries
+        .get(state.spaces.agents.selected_agent);
+
+    Some(match op {
+        OperationName::RequestInterruption => {
+            let inv_id = state
+                .spaces
+                .agents
+                .invocations
+                .get(state.spaces.agents.selected_invocation)
+                .and_then(|i| i.invocation_id.parse::<Uuid>().ok())
+                .unwrap_or_else(fallback_uuid_b);
+            CommandSpec {
+                summary: "Demander l'interruption coopérative de l'invocation sélectionnée",
+                project_id: Some(pid),
+                aggregate_id: inv_id,
+                expected_revision: Revision::new(1),
+                requires_confirmation: true,
+                fields: vec![
+                    enum_f(
+                        "target_kind",
+                        "Type cible",
+                        "invocation",
+                        &["invocation", "attempt", "mission"],
+                        "Cible",
+                    ),
+                    uuid_f(
+                        "invocation_id",
+                        "ID cible",
+                        &inv_id.to_string(),
+                        true,
+                        "UUID cible",
+                    ),
+                    txt(
+                        "reason",
+                        "Motif",
+                        "Interruption demandée par l'opérateur",
+                        true,
+                        "Justification",
+                    ),
+                ],
+            }
+        }
+        OperationName::RequestAgentReassignment => {
+            let aid = agent
+                .and_then(|a| a.agent_id.parse::<Uuid>().ok())
+                .unwrap_or_else(fallback_uuid_a);
+            CommandSpec {
+                summary: "Réaffecter l'agent au prochain point sûr",
+                project_id: Some(pid),
+                aggregate_id: aid,
+                expected_revision: agent.map_or(Revision::new(1), |a| a.revision),
+                requires_confirmation: true,
+                fields: vec![
+                    uuid_f("agent_id", "ID agent", &aid.to_string(), true, "UUID agent"),
+                    txt(
+                        "reason",
+                        "Motif",
+                        "Réaffectation manuelle TUI",
+                        true,
+                        "Justification",
+                    ),
+                ],
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn spec_conversations(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let agent = state
+        .spaces
+        .agents
+        .entries
+        .get(state.spaces.agents.selected_agent);
+    let conv = state
+        .spaces
+        .conversations
+        .threads
+        .get(state.spaces.conversations.selected_thread);
+
+    Some(match op {
+        OperationName::SendHumanMessage => {
+            let cid = conv.map_or(FALLBACK_UUID_A, |c| c.thread_id.as_str());
+            let agg = cid.parse::<Uuid>().unwrap_or_else(|_| fallback_uuid_a());
+            let draft_body = if state.spaces.conversations.draft_message.trim().is_empty() {
+                "Point d'étape opérateur depuis TUI"
+            } else {
+                state.spaces.conversations.draft_message.trim()
+            };
+            CommandSpec {
+                summary: "Envoyer un message structuré dans le fil humain (ne vaut jamais ReviseMission)",
+                project_id: Some(pid),
+                aggregate_id: agg,
+                expected_revision: conv.map_or(Revision::new(1), |c| c.revision),
+                requires_confirmation: false,
+                fields: vec![
+                    txt("conversation_id", "ID conversation", cid, true, "Fil cible"),
+                    txt(
+                        "body",
+                        "Message",
+                        draft_body,
+                        true,
+                        "Contenu texte non vide",
+                    ),
+                    csv_f(
+                        "citations",
+                        "Citations",
+                        "",
+                        false,
+                        "evidence:... / report:...",
+                    ),
+                ],
+            }
+        }
+        OperationName::RequestContextCompaction => {
+            let sid = agent
+                .and_then(|a| a.session_id.as_deref())
+                .and_then(|s| s.parse::<Uuid>().ok())
+                .filter(|u| !u.is_nil())
+                .unwrap_or_else(fallback_uuid_a);
+            CommandSpec {
+                summary: "Demander une compaction explicite du manifeste de contexte",
+                project_id: Some(pid),
+                aggregate_id: sid,
+                expected_revision: agent.map_or(Revision::new(1), |a| a.revision),
+                requires_confirmation: false,
+                fields: vec![
+                    uuid_f(
+                        "session_id",
+                        "ID session",
+                        &sid.to_string(),
+                        true,
+                        "UUID session durable",
+                    ),
+                    enum_f(
+                        "reason",
+                        "Motif",
+                        "operator_request",
+                        &["operator_request", "token_pressure"],
+                        "Motif",
+                    ),
+                ],
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn spec_workflow_draft_edit(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let wf = &state.spaces.automations.workflow_draft;
+    let draft_uuid = wf
+        .draft_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .unwrap_or_else(fallback_uuid_a);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::CreateWorkflowDraft => CommandSpec {
+            summary: "Créer un brouillon de workflow manuel",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![txt(
+                "text",
+                "Source workflow",
+                &wf.draft_text,
+                false,
+                "YAML/JSON workflow",
+            )],
+        },
+        OperationName::SaveWorkflowDraft => CommandSpec {
+            summary: "Enregistrer le texte courant du brouillon workflow",
+            project_id: Some(pid),
+            aggregate_id: draft_uuid,
+            expected_revision: wf.draft_revision.max(Revision::new(1)),
+            requires_confirmation: false,
+            fields: vec![txt(
+                "text",
+                "Texte brouillon",
+                &wf.draft_text,
+                false,
+                "Contenu conservé tel quel",
+            )],
+        },
+        OperationName::DraftWorkflowFromIntent => CommandSpec {
+            summary: "Générer un brouillon workflow depuis une intention textuelle",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "intent_text",
+                    "Intention",
+                    "Automatiser le contrôle quotidien",
+                    true,
+                    "Description non vide",
+                ),
+                txt(
+                    "target_workflow_id",
+                    "ID workflow cible",
+                    &wf.workflow_id,
+                    false,
+                    "Identifiant logique",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_workflow_draft_verify(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let wf = &state.spaces.automations.workflow_draft;
+    let draft_uuid = wf
+        .draft_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .unwrap_or_else(fallback_uuid_a);
+    let rev_num = i64::try_from(wf.draft_revision.as_u64().max(1)).unwrap_or(1);
+
+    Some(match op {
+        OperationName::ValidateWorkflowDraft | OperationName::NormalizeWorkflowDraft => {
+            let summary = if op == OperationName::ValidateWorkflowDraft {
+                "Valider syntaxe et contrats du brouillon workflow sans créer de run"
+            } else {
+                "Normaliser l'AST du brouillon workflow"
+            };
+            CommandSpec {
+                summary,
+                project_id: Some(pid),
+                aggregate_id: draft_uuid,
+                expected_revision: wf.draft_revision.max(Revision::new(1)),
+                requires_confirmation: false,
+                fields: vec![
+                    uuid_f(
+                        "draft_id",
+                        "ID brouillon",
+                        &draft_uuid.to_string(),
+                        true,
+                        "UUID brouillon",
+                    ),
+                    int_f(
+                        "draft_revision",
+                        "Révision brouillon",
+                        rev_num,
+                        1,
+                        999_999,
+                        true,
+                        "Révision >= 1",
+                    ),
+                ],
+            }
+        }
+        OperationName::SimulateWorkflow => CommandSpec {
+            summary: "Simuler la trajectoire workflow sans outil réel",
+            project_id: Some(pid),
+            aggregate_id: draft_uuid,
+            expected_revision: wf.draft_revision.max(Revision::new(1)),
+            requires_confirmation: false,
+            fields: vec![
+                uuid_f(
+                    "draft_id",
+                    "ID brouillon",
+                    &draft_uuid.to_string(),
+                    true,
+                    "UUID brouillon",
+                ),
+                txt(
+                    "scenario_name",
+                    "Scénario",
+                    "nominal",
+                    false,
+                    "Nom du scénario",
+                ),
+                int_f(
+                    "seed",
+                    "Graine",
+                    42,
+                    0,
+                    i64::MAX,
+                    false,
+                    "Graine déterministe",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_workflow_publish(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::PublishWorkflowVersion {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let wf = &state.spaces.automations.workflow_draft;
+    let draft_uuid = wf
+        .draft_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .unwrap_or_else(fallback_uuid_a);
+    let vid = wf
+        .validation_report_id
+        .as_deref()
+        .unwrap_or(FALLBACK_UUID_B);
+    let dig = wf.normalized_digest.as_deref().unwrap_or(DEFAULT_SHA256);
+    Some(CommandSpec {
+        summary: "Publier une version immuable du workflow validé",
+        project_id: Some(pid),
+        aggregate_id: draft_uuid,
+        expected_revision: wf.draft_revision.max(Revision::new(1)),
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f(
+                "draft_id",
+                "ID brouillon",
+                &draft_uuid.to_string(),
+                true,
+                "UUID brouillon",
+            ),
+            int_f(
+                "draft_revision",
+                "Rév brouillon",
+                i64::try_from(wf.draft_revision.as_u64().max(1)).unwrap_or(1),
+                1,
+                999_999,
+                true,
+                "Révision >= 1",
+            ),
+            uuid_f(
+                "validation_report_id",
+                "ID validation",
+                vid,
+                true,
+                "Rapport de validation",
+            ),
+            sha_f(
+                "normalized_digest",
+                "Digest normalisé",
+                dig,
+                true,
+                "sha256:...",
+            ),
+            txt(
+                "workflow_id",
+                "ID workflow",
+                &wf.workflow_id,
+                true,
+                "Minuscules [a-z0-9._-]+",
+            ),
+            int_f(
+                "expected_previous_version",
+                "Version préc.",
+                0,
+                0,
+                999_999,
+                true,
+                "0 initial",
+            ),
+        ],
+    })
+}
+
+fn spec_run_lifecycle(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let (mission_id, _) = ctx_mission(state);
+    let (run_id, run_rev) = ctx_run(state);
+    let wf = &state.spaces.automations.workflow_draft;
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::CreateRun => CommandSpec {
+            summary: "Créer un run opérationnel à partir d'une version publiée (sans StartRun)",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                uuid_f(
+                    "mission_id",
+                    "Mission",
+                    &mission_id.to_string(),
+                    true,
+                    "UUID mission",
+                ),
+                txt(
+                    "workflow_id",
+                    "ID workflow publié",
+                    &wf.workflow_id,
+                    true,
+                    "Identifiant workflow",
+                ),
+                int_f(
+                    "version",
+                    "Version publiée",
+                    1,
+                    1,
+                    999_999,
+                    true,
+                    "Numéro de version",
+                ),
+                sha_f(
+                    "digest",
+                    "Digest version",
+                    DEFAULT_SHA256,
+                    true,
+                    "sha256:...",
+                ),
+                txt(
+                    "selection_reason",
+                    "Motif sélection",
+                    "Lancement depuis TUI",
+                    true,
+                    "Motif",
+                ),
+                sha_f(
+                    "scope_ref",
+                    "Digest portée",
+                    DEFAULT_SHA256,
+                    true,
+                    "sha256:...",
+                ),
+            ],
+        },
+        OperationName::StartRun => CommandSpec {
+            summary: "Démarrer le run préparé (consomme une place d'admission)",
+            project_id: Some(pid),
+            aggregate_id: run_id,
+            expected_revision: run_rev,
+            requires_confirmation: true,
+            fields: vec![uuid_f(
+                "run_id",
+                "ID run",
+                &run_id.to_string(),
+                true,
+                "UUID du run cible",
+            )],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_run_decisions(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let (run_id, run_rev) = ctx_run(state);
+    let step_id = state
+        .spaces
+        .automations
+        .dry_run
+        .as_ref()
+        .and_then(|d| d.step_id.as_deref())
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .filter(|u| !u.is_nil())
+        .unwrap_or_else(fallback_uuid_a);
+
+    Some(match op {
+        OperationName::AcceptStep => CommandSpec {
+            summary: "Accepter explicitement une étape humaine suspendue",
+            project_id: Some(pid),
+            aggregate_id: step_id,
+            expected_revision: run_rev,
+            requires_confirmation: true,
+            fields: vec![
+                uuid_f(
+                    "step_id",
+                    "ID étape",
+                    &step_id.to_string(),
+                    true,
+                    "UUID exact step_instances.step_id",
+                ),
+                uuid_f(
+                    "run_id",
+                    "ID run",
+                    &run_id.to_string(),
+                    false,
+                    "UUID du run optionnel",
+                ),
+                int_f(
+                    "step_attempt",
+                    "Tentative étape",
+                    1,
+                    1,
+                    999,
+                    false,
+                    "Numéro de tentative",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "AUTOMATION_HUMAN_STEP_REQUIRED",
+                    true,
+                    "Motif explicite",
+                ),
+            ],
+        },
+        OperationName::RequestCorrection => CommandSpec {
+            summary: "Demander une correction bornée sur une étape / checkpoint du run",
+            project_id: Some(pid),
+            aggregate_id: step_id,
+            expected_revision: run_rev,
+            requires_confirmation: true,
+            fields: vec![
+                uuid_f(
+                    "step_id",
+                    "ID étape",
+                    &step_id.to_string(),
+                    true,
+                    "UUID étape exacte",
+                ),
+                uuid_f(
+                    "run_id",
+                    "ID run",
+                    &run_id.to_string(),
+                    false,
+                    "UUID run optionnel",
+                ),
+                txt(
+                    "instructions",
+                    "Instructions",
+                    "Vérifier les assertions avant poursuite",
+                    true,
+                    "Instructions bornées",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Correction demandée depuis TUI",
+                    false,
+                    "Motif",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_run_controls(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let (run_id, run_rev) = ctx_run(state);
+
+    Some(match op {
+        OperationName::PauseRun | OperationName::ResumeRun | OperationName::CancelRun => {
+            CommandSpec {
+                summary: "Contrôler l'exécution du run sélectionné",
+                project_id: Some(pid),
+                aggregate_id: run_id,
+                expected_revision: run_rev,
+                requires_confirmation: op == OperationName::CancelRun,
+                fields: vec![
+                    uuid_f("run_id", "ID run", &run_id.to_string(), true, "UUID du run"),
+                    txt(
+                        "reason",
+                        "Motif",
+                        "Contrôle opérateur TUI",
+                        false,
+                        "Justification",
+                    ),
+                ],
+            }
+        }
+        OperationName::BindRole => CommandSpec {
+            summary: "Lier un rôle versionné à un slot du workflow",
+            project_id: Some(pid),
+            aggregate_id: run_id,
+            expected_revision: run_rev,
+            requires_confirmation: false,
+            fields: vec![
+                uuid_f("run_id", "ID run", &run_id.to_string(), false, "UUID run"),
+                txt("slot_id", "Slot workflow", "reviewer", true, "Nom du slot"),
+                uuid_f(
+                    "role_version_id",
+                    "ID version rôle",
+                    FALLBACK_UUID_C,
+                    false,
+                    "UUID registre",
+                ),
+                txt(
+                    "justification",
+                    "Justification",
+                    "Adéquation vérifiée",
+                    false,
+                    "Justification",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_automation_draft_edit(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let draft_uuid = state
+        .spaces
+        .automations
+        .workflow_draft
+        .draft_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .unwrap_or_else(fallback_uuid_a);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::CreateAutomationDraft => CommandSpec {
+            summary: "Créer un brouillon d'automatisation réutilisable",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "entry_id",
+                    "ID automatisation",
+                    "auto.reconcile.csv",
+                    true,
+                    "Identifiant logique",
+                ),
+                enum_f(
+                    "origin_kind",
+                    "Origine",
+                    "manual",
+                    &["manual", "learn", "repair", "derived"],
+                    "Origine",
+                ),
+                enum_f(
+                    "mode",
+                    "Mode",
+                    "replay",
+                    &["replay", "supervised"],
+                    "replay vs supervised",
+                ),
+                txt(
+                    "content",
+                    "Contenu",
+                    "steps: []",
+                    false,
+                    "Définition YAML/JSON",
+                ),
+            ],
+        },
+        OperationName::SaveAutomationDraft => CommandSpec {
+            summary: "Enregistrer les modifications d'un brouillon d'automatisation",
+            project_id: Some(pid),
+            aggregate_id: draft_uuid,
+            expected_revision: Revision::new(1),
+            requires_confirmation: false,
+            fields: vec![
+                txt("content", "Contenu", "steps: []", false, "Contenu complet"),
+                txt("reason", "Motif", "Sauvegarde TUI", false, "Motif"),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_automation_draft_eval(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let draft_uuid = state
+        .spaces
+        .automations
+        .workflow_draft
+        .draft_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .unwrap_or_else(fallback_uuid_a);
+    let draft_rev = state
+        .spaces
+        .automations
+        .workflow_draft
+        .draft_revision
+        .as_u64()
+        .max(1);
+    match op {
+        OperationName::ValidateAutomationDraft => {
+            Some(spec_validate_automation_draft(pid, draft_uuid, draft_rev))
+        }
+        OperationName::EvaluateAutomationDraft => {
+            Some(spec_evaluate_automation_draft(pid, draft_uuid, draft_rev))
+        }
+        _ => None,
+    }
+}
+
+fn spec_validate_automation_draft(pid: ProjectId, draft_uuid: Uuid, draft_rev: u64) -> CommandSpec {
+    CommandSpec {
+        summary: "Valider un brouillon d'automatisation",
+        project_id: Some(pid),
+        aggregate_id: draft_uuid,
+        expected_revision: Revision::new(draft_rev),
+        requires_confirmation: false,
+        fields: vec![
+            uuid_f(
+                "draft_id",
+                "ID brouillon",
+                &draft_uuid.to_string(),
+                true,
+                "UUID brouillon",
+            ),
+            int_f(
+                "draft_revision",
+                "Révision",
+                i64::try_from(draft_rev).unwrap_or(1),
+                1,
+                999_999,
+                true,
+                "Révision",
+            ),
+        ],
+    }
+}
+
+fn spec_evaluate_automation_draft(pid: ProjectId, draft_uuid: Uuid, draft_rev: u64) -> CommandSpec {
+    CommandSpec {
+        summary: "Évaluer un brouillon d'automatisation (dry-run / fixture / live)",
+        project_id: Some(pid),
+        aggregate_id: draft_uuid,
+        expected_revision: Revision::new(draft_rev),
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f(
+                "draft_id",
+                "ID brouillon",
+                &draft_uuid.to_string(),
+                true,
+                "UUID brouillon",
+            ),
+            int_f(
+                "draft_revision",
+                "Révision brouillon",
+                i64::try_from(draft_rev).unwrap_or(1),
+                1,
+                999_999,
+                true,
+                "Révision attendue",
+            ),
+            enum_f(
+                "automation_mode",
+                "Mode exécution",
+                "replay",
+                &["replay", "supervised"],
+                "replay/supervised",
+            ),
+            txt(
+                "template_id",
+                "Template",
+                "template.reconcile-csv",
+                false,
+                "Template Q-20",
+            ),
+            enum_f(
+                "target",
+                "Cible",
+                "fixture",
+                &["simulation", "fixture", "test_service", "live"],
+                "Catégorie cible",
+            ),
+            enum_f(
+                "model_policy",
+                "Politique modèle",
+                "forbidden",
+                &["forbidden", "allowed_bounded"],
+                "Politique",
+            ),
+        ],
+    }
+}
+
+fn spec_automation_design_pub(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let fresh = crate::backend::fresh_uuid();
+    let draft_uuid = state
+        .spaces
+        .automations
+        .workflow_draft
+        .draft_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .unwrap_or_else(fallback_uuid_a);
+
+    Some(match op {
+        OperationName::LearnAutomation => CommandSpec {
+            summary: "Lancer une conception assistée LearnAutomation bornée",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: true,
+            fields: vec![
+                txt(
+                    "target_ref",
+                    "Cible conception",
+                    "demo.learn.csv",
+                    true,
+                    "Cible autorisée",
+                ),
+                enum_f(
+                    "model_policy",
+                    "Politique modèle",
+                    "allowed_bounded",
+                    &["forbidden", "allowed_bounded"],
+                    "Politique",
+                ),
+                int_f(
+                    "budget_micros",
+                    "Budget (µUSD)",
+                    2_000_000,
+                    0,
+                    100_000_000,
+                    false,
+                    "Plafond micro-dollars",
+                ),
+            ],
+        },
+        OperationName::PublishAutomationVersion => CommandSpec {
+            summary: "Publier une version immuable d'automatisation",
+            project_id: Some(pid),
+            aggregate_id: draft_uuid,
+            expected_revision: Revision::new(1),
+            requires_confirmation: true,
+            fields: vec![
+                uuid_f(
+                    "draft_id",
+                    "ID brouillon",
+                    &draft_uuid.to_string(),
+                    true,
+                    "UUID brouillon",
+                ),
+                int_f(
+                    "draft_revision",
+                    "Rév brouillon",
+                    1,
+                    1,
+                    999_999,
+                    true,
+                    "Révision",
+                ),
+                txt(
+                    "release_notes",
+                    "Notes",
+                    "Publication V1 depuis TUI",
+                    false,
+                    "Notes",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_automation_versions(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::DeprecateAutomationVersion | OperationName::RevokeAutomationVersion => {
+            CommandSpec {
+                summary: "Déprécier ou révoquer une version d'automatisation publiée",
+                project_id: Some(pid),
+                aggregate_id: fallback_uuid_b(),
+                expected_revision: Revision::new(1),
+                requires_confirmation: true,
+                fields: vec![
+                    txt(
+                        "automation_version_id",
+                        "ID version",
+                        "auto.reconcile.csv@1",
+                        true,
+                        "Version cible",
+                    ),
+                    txt(
+                        "reason",
+                        "Motif",
+                        "Cycle de vie version TUI",
+                        true,
+                        "Justification obligatoire",
+                    ),
+                ],
+            }
+        }
+        OperationName::RepairAutomation => CommandSpec {
+            summary: "Ouvrir un nouveau brouillon de réparation séparée mandatée",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: true,
+            fields: vec![
+                txt(
+                    "source_automation_version_id",
+                    "Version source",
+                    "auto.reconcile.csv@1",
+                    false,
+                    "Version à réparer",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Réparation suite incident observé",
+                    true,
+                    "Justification",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_automation_data(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::ImportAutomationData => CommandSpec {
+            summary: "Importer des données CSV/JSON immuables pour automatisation",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "path",
+                    "Chemin relatif projet",
+                    "data/input.csv",
+                    true,
+                    "Chemin relatif autorisé",
+                ),
+                txt("schema_ref", "Schéma validation", "", false, "Optionnel"),
+            ],
+        },
+        OperationName::ValidateAutomationData => CommandSpec {
+            summary: "Valider une révision immuable de données contre une automatisation",
+            project_id: Some(pid),
+            aggregate_id: fallback_uuid_a(),
+            expected_revision: Revision::new(1),
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "data_revision_id",
+                    "ID révision données",
+                    "data-rev-1",
+                    true,
+                    "Révision immuable",
+                ),
+                txt(
+                    "automation_version_id",
+                    "Version automatisation",
+                    "auto.reconcile.csv@1",
+                    true,
+                    "Version cible",
+                ),
+                enum_f(
+                    "automation_mode",
+                    "Mode",
+                    "replay",
+                    &["replay", "supervised"],
+                    "Mode visé",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_skill_drafts(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let studio_entry = state
+        .spaces
+        .studio
+        .entries
+        .get(state.spaces.studio.selected);
+    let entry_id = studio_entry.map_or("skill.example", |e| e.id.as_str());
+    let entry_rev = studio_entry.map_or(Revision::new(1), |e| e.revision);
+    let agg = entry_id
+        .parse::<Uuid>()
+        .unwrap_or_else(|_| fallback_uuid_a());
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::CreateSkillDraft => CommandSpec {
+            summary: "Créer un brouillon de Skill dans le Studio",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "skill_id",
+                    "ID Skill",
+                    entry_id,
+                    true,
+                    "Identifiant logique",
+                ),
+                txt(
+                    "content",
+                    "Contenu",
+                    "name: skill\nversion: 1\n",
+                    true,
+                    "Définition du skill",
+                ),
+            ],
+        },
+        OperationName::SaveSkillDraft => CommandSpec {
+            summary: "Sauvegarder le brouillon du Skill sélectionné",
+            project_id: Some(pid),
+            aggregate_id: agg,
+            expected_revision: entry_rev,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "skill_id",
+                    "ID Skill",
+                    entry_id,
+                    false,
+                    "Identifiant logique",
+                ),
+                txt(
+                    "content",
+                    "Contenu",
+                    studio_entry.map_or("name: skill\n", |e| e.draft_content.as_str()),
+                    true,
+                    "Contenu",
+                ),
+                txt("reason", "Motif", "Édition Studio TUI", false, "Motif"),
+            ],
+        },
+        OperationName::ValidateSkill => CommandSpec {
+            summary: "Valider les contrats du Skill sélectionné",
+            project_id: Some(pid),
+            aggregate_id: agg,
+            expected_revision: entry_rev,
+            requires_confirmation: false,
+            fields: vec![txt(
+                "artifact_id",
+                "ID Skill",
+                entry_id,
+                true,
+                "Identifiant skill",
+            )],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_skill_eval_pub(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let studio_entry = state
+        .spaces
+        .studio
+        .entries
+        .get(state.spaces.studio.selected);
+    let entry_id = studio_entry.map_or("skill.example", |e| e.id.as_str());
+    let entry_rev = studio_entry.map_or(Revision::new(1), |e| e.revision);
+    let agg = entry_id
+        .parse::<Uuid>()
+        .unwrap_or_else(|_| fallback_uuid_a());
+
+    Some(match op {
+        OperationName::RequestSkillEvaluation => CommandSpec {
+            summary: "Demander une évaluation reproductible de Skill sur corpus",
+            project_id: Some(pid),
+            aggregate_id: agg,
+            expected_revision: entry_rev,
+            requires_confirmation: false,
+            fields: vec![
+                uuid_f(
+                    "draft_id",
+                    "ID brouillon Skill",
+                    &agg.to_string(),
+                    false,
+                    "UUID du brouillon (ou laisser vide pour registry_version_id)",
+                ),
+                uuid_f(
+                    "registry_version_id",
+                    "ID version registre",
+                    "",
+                    false,
+                    "UUID version publiée optionnel",
+                ),
+                sha_f(
+                    "content_digest",
+                    "Digest contenu",
+                    DEFAULT_SHA256,
+                    true,
+                    "sha256:...",
+                ),
+                txt(
+                    "corpus_ref",
+                    "Référence corpus",
+                    "corpus.default",
+                    true,
+                    "Corpus d'évaluation",
+                ),
+                enum_f(
+                    "mode",
+                    "Mode",
+                    "replay",
+                    &["replay", "supervised"],
+                    "Mode autorisé",
+                ),
+            ],
+        },
+        OperationName::PublishSkillVersion
+        | OperationName::DeprecateSkillVersion
+        | OperationName::RevokeSkillVersion => CommandSpec {
+            summary: "Gérer le cycle de vie publié du Skill sélectionné",
+            project_id: Some(pid),
+            aggregate_id: agg,
+            expected_revision: entry_rev,
+            requires_confirmation: true,
+            fields: vec![
+                txt(
+                    "artifact_id",
+                    "ID Skill",
+                    entry_id,
+                    true,
+                    "Identifiant skill",
+                ),
+                txt(
+                    "version",
+                    "Version",
+                    studio_entry.map_or("1", |e| e.version.as_str()),
+                    false,
+                    "Version",
+                ),
+                txt("reason", "Motif", "Décision registre TUI", false, "Motif"),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_role_drafts(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let studio_entry = state
+        .spaces
+        .studio
+        .entries
+        .get(state.spaces.studio.selected);
+    let entry_id = studio_entry.map_or("role.reviewer", |e| e.id.as_str());
+    let entry_rev = studio_entry.map_or(Revision::new(1), |e| e.revision);
+    let agg = entry_id
+        .parse::<Uuid>()
+        .unwrap_or_else(|_| fallback_uuid_b());
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::CreateRoleDraft => CommandSpec {
+            summary: "Créer un brouillon de Rôle composé de Skills",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "role_id",
+                    "ID Rôle",
+                    "role.reviewer",
+                    true,
+                    "Identifiant logique",
+                ),
+                csv_f(
+                    "skills",
+                    "Skills liés",
+                    "skill.review",
+                    false,
+                    "Séparés par virgules",
+                ),
+                txt(
+                    "content",
+                    "Contenu",
+                    "role: reviewer\n",
+                    false,
+                    "Définition du rôle",
+                ),
+            ],
+        },
+        OperationName::SaveRoleDraft => CommandSpec {
+            summary: "Sauvegarder le brouillon du Rôle sélectionné",
+            project_id: Some(pid),
+            aggregate_id: agg,
+            expected_revision: entry_rev,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "role_id",
+                    "ID Rôle",
+                    "role.reviewer",
+                    false,
+                    "Identifiant logique",
+                ),
+                csv_f("skills", "Skills", "skill.review", false, "Skills liés"),
+                txt("content", "Contenu", "role: reviewer\n", false, "Contenu"),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_role_versions(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let studio_entry = state
+        .spaces
+        .studio
+        .entries
+        .get(state.spaces.studio.selected);
+    let entry_id = studio_entry.map_or("role.reviewer", |e| e.id.as_str());
+    let entry_rev = studio_entry.map_or(Revision::new(1), |e| e.revision);
+    let agg = entry_id
+        .parse::<Uuid>()
+        .unwrap_or_else(|_| fallback_uuid_b());
+
+    Some(match op {
+        OperationName::ValidateRole => CommandSpec {
+            summary: "Valider les contrats du Rôle sélectionné",
+            project_id: Some(pid),
+            aggregate_id: agg,
+            expected_revision: entry_rev,
+            requires_confirmation: false,
+            fields: vec![txt(
+                "artifact_id",
+                "ID Rôle",
+                "role.reviewer",
+                true,
+                "Identifiant rôle",
+            )],
+        },
+        OperationName::PublishRoleVersion
+        | OperationName::DeprecateRoleVersion
+        | OperationName::RevokeRoleVersion => CommandSpec {
+            summary: "Gérer le cycle de vie publié du Rôle sélectionné",
+            project_id: Some(pid),
+            aggregate_id: agg,
+            expected_revision: entry_rev,
+            requires_confirmation: true,
+            fields: vec![
+                txt(
+                    "artifact_id",
+                    "ID Rôle",
+                    "role.reviewer",
+                    true,
+                    "Identifiant rôle",
+                ),
+                txt("version", "Version", "1", false, "Version"),
+                txt("reason", "Motif", "Décision registre TUI", false, "Motif"),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_knowledge_intent(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let intent = state.spaces.knowledge.active_intent;
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::DeclareWorkIntent => CommandSpec {
+            summary: "Déclarer une intention de travail préalable à la création/discovery",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                enum_f(
+                    "category",
+                    "Catégorie",
+                    "technical_resource",
+                    &[
+                        "skill",
+                        "role",
+                        "workflow",
+                        "automation",
+                        "technical_resource",
+                    ],
+                    "Type",
+                ),
+                txt(
+                    "objective",
+                    "Objectif",
+                    "Vérifier ressources existantes",
+                    true,
+                    "Texte non vide",
+                ),
+            ],
+        },
+        OperationName::DiscoverResources => {
+            let (iid, irev) = intent.unwrap_or((fallback_uuid_a(), 1));
+            CommandSpec {
+                summary: "Rechercher les ressources existantes liées à l'intention active",
+                project_id: Some(pid),
+                aggregate_id: fresh,
+                expected_revision: Revision::INITIAL,
+                requires_confirmation: false,
+                fields: vec![
+                    uuid_f(
+                        "intent_id",
+                        "ID intention",
+                        &iid.to_string(),
+                        true,
+                        "UUID intention",
+                    ),
+                    int_f(
+                        "intent_revision",
+                        "Rév intention",
+                        i64::try_from(irev).unwrap_or(1),
+                        1,
+                        999_999,
+                        true,
+                        "Révision >= 1",
+                    ),
+                    txt("query", "Requête", "*", true, "Motif de recherche"),
+                ],
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn spec_knowledge_decision(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::RecordDiscoveryDecision {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let intent = state.spaces.knowledge.active_intent;
+    let fresh = crate::backend::fresh_uuid();
+    let (iid, irev) = intent.unwrap_or((fallback_uuid_a(), 1));
+    let qid = state
+        .spaces
+        .knowledge
+        .last_query_id
+        .filter(|q| *q != iid)
+        .unwrap_or_else(fallback_uuid_b);
+    Some(CommandSpec {
+        summary: "Enregistrer la décision pré-création durable (create / new)",
+        project_id: Some(pid),
+        aggregate_id: fresh,
+        expected_revision: Revision::INITIAL,
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f(
+                "intent_id",
+                "ID intention",
+                &iid.to_string(),
+                true,
+                "UUID intention",
+            ),
+            int_f(
+                "intent_revision",
+                "Rév intention",
+                i64::try_from(irev).unwrap_or(1),
+                1,
+                999_999,
+                true,
+                "Révision",
+            ),
+            uuid_f(
+                "query_id",
+                "ID requête",
+                &qid.to_string(),
+                true,
+                "Distinct de intent_id",
+            ),
+            txt(
+                "justification",
+                "Justification",
+                "Création justifiée après inspection",
+                true,
+                "Motif non vide",
+            ),
+            int_f(
+                "expected_catalog_revision",
+                "Rév catalogue",
+                i64::try_from(state.spaces.knowledge.catalog_revision).unwrap_or(0),
+                0,
+                999_999,
+                true,
+                "Révision catalogue",
+            ),
+        ],
+    })
+}
+
+fn spec_knowledge_receipt(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::AttachDiscoveryReceipt {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    Some(CommandSpec {
+        summary: "Rattacher un reçu de discovery immuable à une cible",
+        project_id: Some(pid),
+        aggregate_id: fallback_uuid_a(),
+        expected_revision: Revision::new(1),
+        requires_confirmation: false,
+        fields: vec![
+            uuid_f(
+                "discovery_receipt_id",
+                "ID reçu discovery",
+                FALLBACK_UUID_C,
+                true,
+                "UUID du reçu",
+            ),
+            enum_f(
+                "use_kind",
+                "Nature d'usage",
+                "authorization",
+                &[
+                    "authorization",
+                    "creation_observation",
+                    "completion_revalidation",
+                ],
+                "Usage",
+            ),
+            txt(
+                "target_kind",
+                "Type cible",
+                "workflow",
+                true,
+                "workflow/skill/role",
+            ),
+            txt(
+                "target_id",
+                "ID cible",
+                "demo.workflow",
+                true,
+                "Identifiant cible",
+            ),
+        ],
+    })
+}
+
+fn spec_knowledge_index_assign(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::RebuildIndex => CommandSpec {
+            summary: "Reconstruire l'index local de connaissances",
+            project_id: Some(pid),
+            aggregate_id: pid.as_uuid(),
+            expected_revision: Revision::new(1),
+            requires_confirmation: true,
+            fields: vec![
+                enum_f(
+                    "scope",
+                    "Portée",
+                    "project",
+                    &["all", "project", "snapshot"],
+                    "Portée",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Réindexation manuelle TUI",
+                    false,
+                    "Motif",
+                ),
+            ],
+        },
+        OperationName::AssignResource => CommandSpec {
+            summary: "Affecter une ressource documentaire épinglée",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "connector_account_id",
+                    "Compte connecteur",
+                    "acc-default",
+                    true,
+                    "Compte source",
+                ),
+                txt("resource_id", "ID ressource", "res-1", true, "Ressource"),
+                enum_f(
+                    "access_mode",
+                    "Accès",
+                    "read_only",
+                    &["read_only", "read_snapshot_pinned"],
+                    "Mode accès",
+                ),
+            ],
+        },
+        OperationName::AssignDocumentScope => CommandSpec {
+            summary: "Déclarer une portée documentaire (dossier/racine autorisée)",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "root",
+                    "Racine documentaire",
+                    "/Specs",
+                    true,
+                    "Chemin racine",
+                ),
+                enum_f(
+                    "access_mode",
+                    "Accès",
+                    "read_only",
+                    &["read_only", "read_snapshot_pinned"],
+                    "Mode accès",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_knowledge_watch_refresh(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::ConfigureWatch => CommandSpec {
+            summary: "Configurer la fréquence bornée de veille d'un connecteur (30..=86400s)",
+            project_id: Some(pid),
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "connector_account_id",
+                    "Compte connecteur",
+                    "acc-default",
+                    true,
+                    "Compte surveillé",
+                ),
+                int_f(
+                    "poll_interval_s",
+                    "Intervalle (s)",
+                    300,
+                    30,
+                    86_400,
+                    true,
+                    "30..=86400 secondes",
+                ),
+                enum_f(
+                    "state",
+                    "État",
+                    "active",
+                    &["active", "paused"],
+                    "État veille",
+                ),
+            ],
+        },
+        OperationName::RemoveAssignment => CommandSpec {
+            summary: "Retirer une affectation documentaire existante",
+            project_id: Some(pid),
+            aggregate_id: fallback_uuid_a(),
+            expected_revision: Revision::new(1),
+            requires_confirmation: true,
+            fields: vec![
+                txt(
+                    "assignment_id",
+                    "ID affectation",
+                    FALLBACK_UUID_A,
+                    true,
+                    "Affectation cible",
+                ),
+                txt("reason", "Motif", "Retrait TUI", false, "Motif"),
+            ],
+        },
+        OperationName::RefreshResource => CommandSpec {
+            summary: "Rafraîchir une ressource ou un compte documentaire",
+            project_id: Some(pid),
+            aggregate_id: fallback_uuid_a(),
+            expected_revision: Revision::new(1),
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "connector_account_id",
+                    "Compte connecteur",
+                    "acc-default",
+                    false,
+                    "Compte",
+                ),
+                txt("resource_id", "ID ressource", "res-1", false, "Ressource"),
+                enum_f(
+                    "mode",
+                    "Mode",
+                    "delta_sync",
+                    &["delta_sync", "snapshot_refresh"],
+                    "Synchronisation",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_reports(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    match op {
+        OperationName::CreateReportSnapshot => Some(spec_create_report_snapshot(pid)),
+        OperationName::ExportReport => Some(spec_export_report(state, pid)),
+        OperationName::ExportBundle => Some(spec_export_bundle(pid)),
+        _ => None,
+    }
+}
+
+fn spec_create_report_snapshot(pid: ProjectId) -> CommandSpec {
+    CommandSpec {
+        summary: "Générer un snapshot transactionnel de rapport sans synthèse modèle implicite",
+        project_id: Some(pid),
+        aggregate_id: crate::backend::fresh_uuid(),
+        expected_revision: Revision::INITIAL,
+        requires_confirmation: false,
+        fields: vec![
+            enum_f(
+                "scope",
+                "Portée",
+                "project",
+                &["project", "run", "mission", "automation"],
+                "Portée",
+            ),
+            enum_f(
+                "subject_kind",
+                "Type sujet",
+                "project",
+                &["project", "run", "mission", "automation"],
+                "Catégorie sujet",
+            ),
+            txt(
+                "subject_id",
+                "ID sujet",
+                &pid.to_string(),
+                false,
+                "Identifiant sujet",
+            ),
+            enum_f(
+                "format",
+                "Format",
+                "json",
+                &["json", "markdown", "html"],
+                "Format",
+            ),
+        ],
+    }
+}
+
+fn spec_export_report(state: &TuiState, pid: ProjectId) -> CommandSpec {
+    let rep = state
+        .spaces
+        .reports
+        .reports
+        .get(state.spaces.reports.selected);
+    let agg = rep
+        .and_then(|r| r.report_id.parse::<Uuid>().ok())
+        .filter(|u| !u.is_nil())
+        .unwrap_or_else(fallback_uuid_a);
+    let rid = agg.to_string();
+    CommandSpec {
+        summary: "Exporter le rapport sélectionné avec ses références de preuves",
+        project_id: Some(pid),
+        aggregate_id: agg,
+        expected_revision: rep.map_or(Revision::new(1), |r| r.revision),
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f("report_id", "ID rapport", &rid, true, "UUID rapport cible"),
+            enum_f(
+                "format",
+                "Format",
+                "markdown",
+                &["json", "markdown", "html"],
+                "Format export",
+            ),
+            bool_f(
+                "include_evidence_refs",
+                "Inclure preuves",
+                true,
+                "true/false",
+            ),
+        ],
+    }
+}
+
+fn spec_export_bundle(pid: ProjectId) -> CommandSpec {
+    CommandSpec {
+        summary: "Exporter un bundle versionné et ses dépendances",
+        project_id: Some(pid),
+        aggregate_id: fallback_uuid_a(),
+        expected_revision: Revision::new(1),
+        requires_confirmation: true,
+        fields: vec![
+            txt(
+                "kind",
+                "Type entité",
+                "workflow_version",
+                true,
+                "workflow_version/skill/role",
+            ),
+            txt("id", "ID cible", "demo.workflow", true, "Identifiant exact"),
+            enum_f(
+                "format",
+                "Format",
+                "json",
+                &["json", "markdown", "html"],
+                "Format",
+            ),
+            bool_f(
+                "include_dependencies",
+                "Inclure dépendances",
+                true,
+                "true/false",
+            ),
+        ],
+    }
+}
+
+fn spec_terminal_acquire(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::AcquireTerminal {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let proj_rev = ctx_project_rev(state, pid).as_u64().max(1);
+    let (mission_id, _) = ctx_mission(state);
+    let proc_entry = state
+        .spaces
+        .terminals
+        .processes
+        .get(state.spaces.terminals.selected_process);
+    let fresh = crate::backend::fresh_uuid();
+    let tid = proc_entry.map_or(FALLBACK_UUID_A, |p| p.terminal_id.as_str());
+    let prun = proc_entry.map_or(FALLBACK_UUID_B, |p| p.process_run_uuid.as_str());
+    let (mode, agg) = if let Some(p) = proc_entry {
+        (
+            "registered",
+            p.terminal_id
+                .parse::<Uuid>()
+                .unwrap_or_else(|_| fallback_uuid_a()),
+        )
+    } else {
+        ("new_allocation", fresh)
+    };
+    Some(CommandSpec {
+        summary: "Acquérir un bail PTY exclusif ou allouer un terminal supervisé",
+        project_id: Some(pid),
+        aggregate_id: agg,
+        expected_revision: proc_entry.map_or(Revision::INITIAL, |p| p.revision),
+        requires_confirmation: false,
+        fields: vec![
+            enum_f(
+                "mode",
+                "Mode",
+                mode,
+                &["registered", "new_allocation"],
+                "Enregistré vs nouveau",
+            ),
+            uuid_f(
+                "terminal_id",
+                "ID terminal",
+                tid,
+                false,
+                "Requis si registered",
+            ),
+            uuid_f(
+                "process_run_uuid",
+                "UUID exécution",
+                prun,
+                false,
+                "Requis si registered",
+            ),
+            uuid_f(
+                "mission_id",
+                "ID mission",
+                &mission_id.to_string(),
+                false,
+                "UUID mission active (si new_allocation)",
+            ),
+            int_f(
+                "scope_revision",
+                "Rév projet",
+                i64::try_from(proj_rev).unwrap_or(1),
+                1,
+                999_999,
+                false,
+                "Révision projet attendue",
+            ),
+            txt(
+                "program",
+                "Programme",
+                "/bin/sh",
+                false,
+                "Chemin absolu si new_allocation",
+            ),
+            txt("cwd", "Répertoire", ".", false, "Sous-répertoire projet"),
+        ],
+    })
+}
+
+fn spec_terminal_input(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::SendTerminalInput {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let proc_entry = state
+        .spaces
+        .terminals
+        .processes
+        .get(state.spaces.terminals.selected_process);
+    let tid = proc_entry.map_or(FALLBACK_UUID_A, |p| p.terminal_id.as_str());
+    let prun = proc_entry.map_or(FALLBACK_UUID_B, |p| p.process_run_uuid.as_str());
+    let lid = proc_entry
+        .and_then(|p| p.lease_id.as_deref())
+        .unwrap_or(FALLBACK_UUID_C);
+    Some(CommandSpec {
+        summary: "Envoyer une entrée PTY sous lease et fence (aucun retry automatique)",
+        project_id: Some(pid),
+        aggregate_id: tid.parse::<Uuid>().unwrap_or_else(|_| fallback_uuid_a()),
+        expected_revision: proc_entry.map_or(Revision::new(1), |p| p.revision),
+        requires_confirmation: false,
+        fields: vec![
+            uuid_f("terminal_id", "ID terminal", tid, true, "UUID terminal"),
+            uuid_f(
+                "process_run_uuid",
+                "UUID exécution",
+                prun,
+                true,
+                "UUID processus",
+            ),
+            uuid_f("lease_id", "ID lease", lid, true, "Lease actif"),
+            int_f(
+                "fence",
+                "Fence",
+                i64::try_from(proc_entry.map_or(1, |p| p.fence.max(1))).unwrap_or(1),
+                1,
+                i64::MAX,
+                true,
+                "Barrière",
+            ),
+            txt(
+                "input",
+                "Texte à envoyer",
+                "status\n",
+                true,
+                "Encodé en octets UTF-8",
+            ),
+        ],
+    })
+}
+
+fn spec_terminal_resize_release(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let proc_entry = state
+        .spaces
+        .terminals
+        .processes
+        .get(state.spaces.terminals.selected_process);
+    let tid = proc_entry.map_or(FALLBACK_UUID_A, |p| p.terminal_id.as_str());
+    let prun = proc_entry.map_or(FALLBACK_UUID_B, |p| p.process_run_uuid.as_str());
+    let lid = proc_entry
+        .and_then(|p| p.lease_id.as_deref())
+        .unwrap_or(FALLBACK_UUID_C);
+    let agg = tid.parse::<Uuid>().unwrap_or_else(|_| fallback_uuid_a());
+    let rev = proc_entry.map_or(Revision::new(1), |p| p.revision);
+    let fence = i64::try_from(proc_entry.map_or(1, |p| p.fence.max(1))).unwrap_or(1);
+    let base_fields = || {
+        vec![
+            uuid_f("terminal_id", "ID terminal", tid, true, "UUID terminal"),
+            uuid_f(
+                "process_run_uuid",
+                "UUID exécution",
+                prun,
+                true,
+                "UUID processus",
+            ),
+            uuid_f("lease_id", "ID lease", lid, true, "Lease actif"),
+            int_f("fence", "Fence", fence, 1, i64::MAX, true, "Barrière"),
+        ]
+    };
+
+    match op {
+        OperationName::ResizeTerminal => {
+            let mut fields = base_fields();
+            fields.push(int_f("rows", "Lignes", 24, 5, 200, true, "Hauteur PTY"));
+            fields.push(int_f("cols", "Colonnes", 100, 20, 400, true, "Largeur PTY"));
+            Some(CommandSpec {
+                summary: "Redimensionner le PTY sous lease et fence détenus",
+                project_id: Some(pid),
+                aggregate_id: agg,
+                expected_revision: rev,
+                requires_confirmation: false,
+                fields,
+            })
+        }
+        OperationName::ReleaseTerminal => Some(CommandSpec {
+            summary: "Libérer le lease exclusif sans arrêter le processus",
+            project_id: Some(pid),
+            aggregate_id: agg,
+            expected_revision: rev,
+            requires_confirmation: false,
+            fields: base_fields(),
+        }),
+        _ => None,
+    }
+}
+
+fn spec_terminals_process(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let proc_entry = state
+        .spaces
+        .terminals
+        .processes
+        .get(state.spaces.terminals.selected_process);
+    let uncertain = state
+        .spaces
+        .terminals
+        .uncertain_actions
+        .get(state.spaces.terminals.selected_uncertain);
+
+    Some(match op {
+        OperationName::StopProcess => {
+            let tid = proc_entry.map_or(FALLBACK_UUID_A, |p| p.terminal_id.as_str());
+            CommandSpec {
+                summary: "Arrêter proprement le processus supervisé sélectionné",
+                project_id: Some(pid),
+                aggregate_id: tid.parse::<Uuid>().unwrap_or_else(|_| fallback_uuid_a()),
+                expected_revision: proc_entry.map_or(Revision::new(1), |p| p.revision),
+                requires_confirmation: true,
+                fields: vec![
+                    uuid_f("terminal_id", "ID terminal", tid, false, "Terminal"),
+                    txt("reason", "Motif", "Arrêt demandé depuis TUI", true, "Motif"),
+                ],
+            }
+        }
+        OperationName::ReconcileProcess => {
+            let tid = proc_entry.map_or(FALLBACK_UUID_A, |p| p.terminal_id.as_str());
+            let prun = proc_entry.map_or(FALLBACK_UUID_B, |p| p.process_run_uuid.as_str());
+            let dispatch = uncertain
+                .and_then(|u| u.last_dispatch_id.as_deref())
+                .unwrap_or(FALLBACK_UUID_C);
+            CommandSpec {
+                summary: "Attester une libération PTY incertaine sans retry aveugle",
+                project_id: Some(pid),
+                aggregate_id: tid.parse::<Uuid>().unwrap_or_else(|_| fallback_uuid_a()),
+                expected_revision: proc_entry.map_or(Revision::new(1), |p| p.revision),
+                requires_confirmation: true,
+                fields: vec![
+                    uuid_f(
+                        "terminal_id",
+                        "ID terminal",
+                        tid,
+                        true,
+                        "UUID terminal non nul",
+                    ),
+                    uuid_f(
+                        "process_run_uuid",
+                        "UUID exécution",
+                        prun,
+                        true,
+                        "UUID run physique",
+                    ),
+                    uuid_f(
+                        "source_action_id",
+                        "ID action source",
+                        FALLBACK_UUID_A,
+                        true,
+                        "UUID action",
+                    ),
+                    uuid_f(
+                        "source_dispatch_id",
+                        "ID dispatch source",
+                        dispatch,
+                        true,
+                        "UUID dispatch",
+                    ),
+                ],
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn spec_connectors(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let conn = state
+        .spaces
+        .settings
+        .connectors
+        .get(state.spaces.settings.selected_connector);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::ConnectAccount => CommandSpec {
+            summary: "Initier la connexion OAuth PKCE ou SecretRef d'un connecteur",
+            project_id: state.spaces.overview.selected_project,
+            aggregate_id: conn
+                .and_then(|c| c.account_id.parse::<Uuid>().ok())
+                .unwrap_or(fresh),
+            expected_revision: conn.map_or(Revision::INITIAL, |c| c.revision),
+            requires_confirmation: true,
+            fields: vec![
+                enum_f(
+                    "provider",
+                    "Fournisseur",
+                    conn.map_or("google_drive", |c| c.provider.as_str()),
+                    &["google_drive", "microsoft_graph", "notion", "mcp"],
+                    "Fournisseur",
+                ),
+                txt(
+                    "auth_mode",
+                    "Mode auth",
+                    conn.map_or("oauth_pkce", |c| c.auth_mode.as_str()),
+                    false,
+                    "oauth_pkce/internal_token_secret_ref",
+                ),
+            ],
+        },
+        OperationName::CancelAccountConnection
+        | OperationName::DisconnectAccount
+        | OperationName::TestConnectorAccount => {
+            let cid = conn.map_or("acc-default", |c| c.account_id.as_str());
+            CommandSpec {
+                summary: "Gérer ou tester la connexion du compte connecteur sélectionné",
+                project_id: state.spaces.overview.selected_project,
+                aggregate_id: cid.parse::<Uuid>().unwrap_or_else(|_| fallback_uuid_a()),
+                expected_revision: conn.map_or(Revision::new(1), |c| c.revision),
+                requires_confirmation: op != OperationName::TestConnectorAccount,
+                fields: vec![
+                    txt("account_id", "ID compte", cid, true, "Identifiant compte"),
+                    txt("reason", "Motif", "Action connecteur TUI", false, "Motif"),
+                ],
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn spec_providers(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let prof = state
+        .spaces
+        .settings
+        .providers
+        .get(state.spaces.settings.selected_provider);
+    match op {
+        OperationName::SetProviderProfile => Some(spec_set_provider_profile(state, prof)),
+        OperationName::TestProviderProfile => Some(spec_test_provider_profile(state, prof)),
+        _ => None,
+    }
+}
+
+fn spec_set_provider_profile(
+    state: &TuiState,
+    prof: Option<&crate::spaces::settings::ProviderProfileView>,
+) -> CommandSpec {
+    let agg = prof
+        .and_then(|p| p.profile_id.parse::<Uuid>().ok())
+        .unwrap_or_else(crate::backend::fresh_uuid);
+    CommandSpec {
+        summary: "Enregistrer ou mettre à jour un profil fournisseur (zéro clé secrète en clair)",
+        project_id: state.spaces.overview.selected_project,
+        aggregate_id: agg,
+        expected_revision: prof.map_or(Revision::INITIAL, |p| p.revision),
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f(
+                "profile_id",
+                "ID profil",
+                &agg.to_string(),
+                false,
+                "UUID cible de profil",
+            ),
+            enum_f(
+                "provider_kind",
+                "Fournisseur",
+                prof.map_or("ollama", |p| p.provider_kind.as_str()),
+                &[
+                    "ollama",
+                    "lmstudio",
+                    "llama_cpp",
+                    "openai_compatible",
+                    "openai",
+                    "anthropic",
+                ],
+                "Kind",
+            ),
+            txt(
+                "model",
+                "Modèle",
+                prof.map_or("qwen3", |p| p.model.as_str()),
+                true,
+                "Identifiant modèle",
+            ),
+            enum_f(
+                "locality",
+                "Localité",
+                "local_only",
+                &["local_only", "approved_remote"],
+                "local_only interdit repli cloud",
+            ),
+            txt(
+                "secret_ref",
+                "SecretRef",
+                prof.and_then(|p| p.secret_ref.as_deref()).unwrap_or(""),
+                false,
+                "Référence opaque",
+            ),
+        ],
+    }
+}
+
+fn spec_test_provider_profile(
+    state: &TuiState,
+    prof: Option<&crate::spaces::settings::ProviderProfileView>,
+) -> CommandSpec {
+    CommandSpec {
+        summary: "Valider passivement la configuration du profil fournisseur",
+        project_id: state.spaces.overview.selected_project,
+        aggregate_id: prof
+            .and_then(|p| p.profile_id.parse::<Uuid>().ok())
+            .unwrap_or_else(fallback_uuid_a),
+        expected_revision: prof.map_or(Revision::new(1), |p| p.revision),
+        requires_confirmation: false,
+        fields: vec![
+            txt(
+                "profile_id",
+                "ID profil",
+                prof.map_or(FALLBACK_UUID_A, |p| p.profile_id.as_str()),
+                true,
+                "Profil",
+            ),
+            int_f(
+                "profile_version",
+                "Version",
+                i64::try_from(prof.map_or(1, |p| p.profile_version)).unwrap_or(1),
+                1,
+                999,
+                true,
+                "Version",
+            ),
+            enum_f(
+                "locality",
+                "Localité",
+                "local_only",
+                &["local_only", "approved_remote"],
+                "Localité",
+            ),
+        ],
+    }
+}
+
+fn spec_policy_and_settings(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let lineage = ctx_lineage(state);
+
+    Some(match op {
+        OperationName::SetPolicy => CommandSpec {
+            summary: "Basculer la politique de sécurité et d'isolation effective",
+            project_id: None,
+            aggregate_id: lineage,
+            expected_revision: state.spaces.settings.policy_revision,
+            requires_confirmation: true,
+            fields: vec![
+                enum_f(
+                    "isolation_mode",
+                    "Isolation",
+                    "strict",
+                    &["standard", "strict"],
+                    "standard vs strict",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Changement explicite depuis TUI",
+                    true,
+                    "Justification",
+                ),
+            ],
+        },
+        OperationName::ConfigureGuard => CommandSpec {
+            summary: "Configurer AI-Guard (broker_only ou garde supervisé)",
+            project_id: None,
+            aggregate_id: lineage,
+            expected_revision: state.spaces.settings.policy_revision,
+            requires_confirmation: true,
+            fields: vec![txt(
+                "reason",
+                "Motif",
+                "Configuration AI-Guard TUI",
+                true,
+                "Justification",
+            )],
+        },
+        OperationName::SetSettings => CommandSpec {
+            summary: "Régler la capacité d'admission (défaut 5 / plafond 50) et la réserve contrôle",
+            project_id: None,
+            aggregate_id: lineage,
+            expected_revision: state.spaces.settings.settings_revision,
+            requires_confirmation: true,
+            fields: vec![
+                int_f(
+                    "max_active_executions",
+                    "Slots admission (1..50)",
+                    i64::try_from(state.spaces.settings.execution_pool_limit.unwrap_or(5))
+                        .unwrap_or(5),
+                    1,
+                    50,
+                    true,
+                    "Défaut 5, max 50",
+                ),
+                enum_f(
+                    "control_reserve_mode",
+                    "Mode réserve",
+                    &state.spaces.settings.execution_pool.control_reserve_mode,
+                    &["soft", "hard"],
+                    "soft/hard",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_secrets_specs(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let prof = state
+        .spaces
+        .settings
+        .providers
+        .get(state.spaces.settings.selected_provider);
+    let fresh = crate::backend::fresh_uuid();
+
+    Some(match op {
+        OperationName::SetSecretReference => CommandSpec {
+            summary: "Lier une référence opaque SecretRef déjà importée",
+            project_id: state.spaces.overview.selected_project,
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                txt(
+                    "opaque_secret_ref",
+                    "SecretRef opaque",
+                    "secretref:local:1",
+                    true,
+                    "Jamais de valeur en clair",
+                ),
+                txt(
+                    "target_kind",
+                    "Type cible",
+                    "provider_profile",
+                    true,
+                    "provider_profile/connector_account",
+                ),
+                txt(
+                    "target_id",
+                    "ID cible",
+                    prof.map_or("default", |p| p.profile_id.as_str()),
+                    true,
+                    "Cible",
+                ),
+            ],
+        },
+        OperationName::RevokeSecretReference => CommandSpec {
+            summary: "Révoquer une référence opaque SecretRef",
+            project_id: state.spaces.overview.selected_project,
+            aggregate_id: fallback_uuid_a(),
+            expected_revision: Revision::new(1),
+            requires_confirmation: true,
+            fields: vec![
+                txt(
+                    "secret_ref_id",
+                    "ID SecretRef",
+                    "secretref:local:1",
+                    true,
+                    "Référence",
+                ),
+                enum_f(
+                    "revocation",
+                    "Portée",
+                    "local_only",
+                    &["local_only", "local_and_remote"],
+                    "Portée",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Révocation demandée par l'opérateur",
+                    false,
+                    "Motif",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_action_approval_spec(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::ResolveActionApproval {
+        return None;
+    }
+    Some(CommandSpec {
+        summary: "Approuver ou refuser une action externe AI-Guard sur digest exact",
+        project_id: state.spaces.overview.selected_project,
+        aggregate_id: fallback_uuid_a(),
+        expected_revision: Revision::new(1),
+        requires_confirmation: true,
+        fields: vec![
+            uuid_f(
+                "action_id",
+                "ID action",
+                FALLBACK_UUID_A,
+                true,
+                "UUID action",
+            ),
+            txt(
+                "approval_scope",
+                "Périmètre",
+                "external_dispatch",
+                true,
+                "Portée exacte",
+            ),
+            sha_f(
+                "payload_digest",
+                "Digest payload",
+                DEFAULT_SHA256,
+                true,
+                "sha256:...",
+            ),
+            enum_f(
+                "decision",
+                "Décision",
+                "approve",
+                &["approve", "deny"],
+                "approve/deny",
+            ),
+            txt(
+                "reason",
+                "Motif",
+                "Revue humaine AI-Guard",
+                true,
+                "Justification",
+            ),
+        ],
+    })
+}
+
+fn spec_action_reconcile_outcome(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let uncertain = state
+        .spaces
+        .terminals
+        .uncertain_actions
+        .get(state.spaces.terminals.selected_uncertain);
+    let aid = uncertain
+        .and_then(|u| u.action_id.parse::<Uuid>().ok())
+        .unwrap_or_else(fallback_uuid_a);
+    let rev = uncertain.map_or(Revision::new(1), |u| u.revision);
+
+    Some(match op {
+        OperationName::ReconcileAction => CommandSpec {
+            summary: "Réconcilier manuellement une action OutcomeUnknown sans retry aveugle",
+            project_id: Some(pid),
+            aggregate_id: aid,
+            expected_revision: rev,
+            requires_confirmation: true,
+            fields: vec![
+                uuid_f(
+                    "action_id",
+                    "ID action",
+                    &aid.to_string(),
+                    true,
+                    "UUID action",
+                ),
+                enum_f(
+                    "outcome",
+                    "Issue observée",
+                    "unknown",
+                    &[
+                        "confirmed_success",
+                        "confirmed_failure_no_effect",
+                        "still_running",
+                        "conflict",
+                        "unknown",
+                        "observation_unavailable",
+                    ],
+                    "Observation",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Inspection humaine sans retry auto",
+                    true,
+                    "Justification",
+                ),
+            ],
+        },
+        OperationName::ResolveActionOutcome => CommandSpec {
+            summary: "Statuer explicitement sur une issue incertaine documentée",
+            project_id: Some(pid),
+            aggregate_id: aid,
+            expected_revision: rev,
+            requires_confirmation: true,
+            fields: vec![
+                uuid_f(
+                    "action_id",
+                    "ID action",
+                    &aid.to_string(),
+                    true,
+                    "UUID action",
+                ),
+                enum_f(
+                    "disposition",
+                    "Disposition",
+                    "acknowledge_unknown",
+                    &[
+                        "acknowledge_unknown",
+                        "confirmed_external_failure",
+                        "compensated",
+                    ],
+                    "Disposition",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Disposition humaine enregistrée",
+                    true,
+                    "Justification",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_authority_subjects(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let pid = ctx_project_or_fallback(state);
+    let lineage = ctx_lineage(state);
+
+    Some(match op {
+        OperationName::ResumeRecoveredInvocation => CommandSpec {
+            summary: "Reprendre une invocation récupérée après neutralisation vérifiée",
+            project_id: Some(pid),
+            aggregate_id: fallback_uuid_b(),
+            expected_revision: Revision::new(1),
+            requires_confirmation: true,
+            fields: vec![
+                uuid_f(
+                    "invocation_id",
+                    "ID invocation",
+                    FALLBACK_UUID_B,
+                    true,
+                    "UUID invocation",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Neutralisation vérifiée avant reprise",
+                    true,
+                    "Justification",
+                ),
+            ],
+        },
+        OperationName::SuspendSubject
+        | OperationName::ResumeSubject
+        | OperationName::RevokeSubject => CommandSpec {
+            summary: "Suspendre, reprendre ou révoquer l'autorité d'un sujet",
+            project_id: None,
+            aggregate_id: lineage,
+            expected_revision: Revision::new(1),
+            requires_confirmation: true,
+            fields: vec![
+                txt(
+                    "subject_kind",
+                    "Type sujet",
+                    "agent",
+                    true,
+                    "agent/principal/project",
+                ),
+                txt(
+                    "subject_id",
+                    "ID sujet",
+                    FALLBACK_UUID_A,
+                    true,
+                    "Identifiant cible",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Décision sécurité opérateur",
+                    true,
+                    "Justification",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_declassification(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    if op != OperationName::RecordDeclassificationDecision {
+        return None;
+    }
+    let pid = ctx_project_or_fallback(state);
+    let fresh = crate::backend::fresh_uuid();
+    Some(CommandSpec {
+        summary: "Enregistrer une décision humaine immuable de déclassification",
+        project_id: Some(pid),
+        aggregate_id: fresh,
+        expected_revision: Revision::INITIAL,
+        requires_confirmation: true,
+        fields: vec![
+            txt(
+                "source_ref",
+                "Source",
+                "doc:local",
+                true,
+                "Référence source",
+            ),
+            txt(
+                "transformation",
+                "Transformation",
+                "redaction_pii",
+                true,
+                "Transformation",
+            ),
+            txt(
+                "destination",
+                "Destination",
+                "approved_remote",
+                true,
+                "Destination",
+            ),
+            sha_f(
+                "content_digest",
+                "Digest",
+                DEFAULT_SHA256,
+                true,
+                "sha256:...",
+            ),
+            txt("scope", "Portée", "project", true, "Portée"),
+            int_f(
+                "valid_until_ms",
+                "Validité (ms UTC)",
+                4_102_444_800_000,
+                1_700_000_000_000,
+                i64::MAX,
+                true,
+                "Horodatage futur en millisecondes UTC",
+            ),
+            txt(
+                "justification",
+                "Justification",
+                "Revue humaine complète",
+                true,
+                "Obligatoire",
+            ),
+        ],
+    })
+}
+
+fn spec_backups(_state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let fresh = crate::backend::fresh_uuid();
+    Some(match op {
+        OperationName::RequestBackup => CommandSpec {
+            summary: "Déclencher une sauvegarde transactionnelle cohérente du ledger",
+            project_id: None,
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: true,
+            fields: vec![],
+        },
+        OperationName::ValidateBackup => CommandSpec {
+            summary: "Vérifier l'intégrité d'un manifeste de sauvegarde",
+            project_id: None,
+            aggregate_id: fallback_uuid_a(),
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: false,
+            fields: vec![
+                uuid_f(
+                    "backup_id",
+                    "ID sauvegarde",
+                    FALLBACK_UUID_A,
+                    false,
+                    "UUID sauvegarde",
+                ),
+                txt(
+                    "manifest_path",
+                    "Chemin manifeste",
+                    "backup/manifest.json",
+                    false,
+                    "Chemin autorisé",
+                ),
+            ],
+        },
+        OperationName::RestoreBackup => CommandSpec {
+            summary: "Restaurer une sauvegarde validée (maintenance exclusive + nouvelle lignée)",
+            project_id: None,
+            aggregate_id: fallback_uuid_a(),
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: true,
+            fields: vec![
+                uuid_f(
+                    "backup_id",
+                    "ID sauvegarde",
+                    FALLBACK_UUID_A,
+                    false,
+                    "UUID sauvegarde",
+                ),
+                bool_f(
+                    "confirm_exclusive_recovery",
+                    "Confirmer restauration exclusive",
+                    true,
+                    "true obligatoire",
+                ),
+                txt(
+                    "reason",
+                    "Motif",
+                    "Restauration opérateur",
+                    false,
+                    "Justification",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn spec_admin_ops(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
+    let lineage = ctx_lineage(state);
+    let fresh = crate::backend::fresh_uuid();
+    Some(match op {
+        OperationName::PurgeHistory => CommandSpec {
+            summary: "Purger l'historique conformément aux bornes minimales de rétention",
+            project_id: None,
+            aggregate_id: fresh,
+            expected_revision: Revision::INITIAL,
+            requires_confirmation: true,
+            fields: vec![txt(
+                "reason",
+                "Motif",
+                "Purge contrôlée depuis TUI",
+                true,
+                "Obligatoire",
+            )],
+        },
+        OperationName::StopDaemon => CommandSpec {
+            summary: "Arrêter proprement le daemon utilisateur (drain contrôlé)",
+            project_id: None,
+            aggregate_id: lineage,
+            expected_revision: state.draft_base_revision,
+            requires_confirmation: true,
+            fields: vec![
+                txt(
+                    "reason",
+                    "Motif",
+                    "Arrêt daemon demandé depuis TUI",
+                    false,
+                    "Motif optionnel",
+                ),
+                int_f(
+                    "drain_timeout_ms",
+                    "Délai drain (ms)",
+                    5000,
+                    100,
+                    60_000,
+                    false,
+                    "Millisecondes",
+                ),
+            ],
+        },
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Construction exacte de CommandEnvelope (payloads stricts)
+// ---------------------------------------------------------------------------
+
+fn build_command_envelope_parts(
+    pool: &ExecutionPoolView,
+    drawer: &CommandFormState,
+    op: OperationName,
+) -> (Option<ProjectId>, Uuid, Revision, Map<String, Value>) {
+    let map = field_map(&drawer.fields);
+    let mut payload = Map::new();
+    let project_id = drawer.project_id;
+    let mut aggregate_id = drawer.aggregate_id;
+    let mut expected_revision = drawer.expected_revision;
+
+    let _ = payload_overview(op, &map, &mut aggregate_id, project_id, &mut payload)
+        || payload_goals(op, &map, &mut aggregate_id, &mut payload)
+        || payload_missions(op, &map, &mut aggregate_id, &mut payload)
+        || payload_guided_setup(
+            op,
+            &map,
+            &mut aggregate_id,
+            &mut expected_revision,
+            &mut payload,
+        )
+        || payload_git_integration(op, &map, &mut aggregate_id, &mut payload)
+        || payload_worktrees_and_deps(op, &map, &mut aggregate_id, &mut payload)
+        || payload_agents_and_conv(op, &map, &mut aggregate_id, &mut payload)
+        || payload_workflow_drafts(op, &map, &mut aggregate_id, &mut payload)
+        || payload_workflow_publish_sim(op, &map, &mut aggregate_id, &mut payload)
+        || payload_workflow_runs(op, &map, &mut aggregate_id, &mut payload)
+        || payload_workflow_run_steps(op, &map, &mut aggregate_id, &mut payload)
+        || payload_automation_drafts(
+            op,
+            &map,
+            &mut aggregate_id,
+            &mut expected_revision,
+            &mut payload,
+        )
+        || payload_automation_lifecycle(
+            op,
+            &map,
+            &mut aggregate_id,
+            &mut expected_revision,
+            &mut payload,
+        )
+        || payload_skills(op, &map, &mut aggregate_id, &mut payload)
+        || payload_roles(op, &map, &mut payload)
+        || payload_discovery_intent(op, &map, project_id, &mut payload)
+        || payload_discovery_decision(op, &map, &mut payload)
+        || payload_knowledge_sources(op, &map, &mut aggregate_id, project_id, &mut payload)
+        || payload_reports(op, &map, &mut aggregate_id, &mut payload)
+        || payload_terminal_acquire(op, &map, &mut aggregate_id, project_id, &mut payload)
+        || payload_terminal_stop_reconcile(op, &map, &mut aggregate_id, &mut payload)
+        || payload_terminal_lease_io(op, &map, &mut aggregate_id, &mut payload)
+        || payload_connectors(op, &map, &mut aggregate_id, &mut payload)
+        || payload_providers(op, &map, &mut aggregate_id, &mut payload)
+        || payload_policy_and_settings(pool, op, &map, &mut payload)
+        || payload_secrets(op, &map, &mut aggregate_id, &mut payload)
+        || payload_actions(op, &map, &mut aggregate_id, &mut payload)
+        || payload_authority_subjects(op, &map, &mut aggregate_id, &mut payload)
+        || payload_backup_and_admin(op, &map, &mut aggregate_id, &mut payload);
+
+    (project_id, aggregate_id, expected_revision, payload)
+}
+
+fn payload_overview(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    project_id: Option<ProjectId>,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::CreateProject => {
+            payload.insert(
+                String::from("name"),
+                Value::String(str_or(map, "name", "Projet")),
+            );
+            payload.insert(
+                String::from("weight"),
+                Value::from(int_or(map, "weight", 5)),
+            );
+            if let Some(pid) = project_id {
+                *aggregate_id = pid.as_uuid();
+            }
+        }
+        OperationName::ReviseProject => {
+            payload.insert(
+                String::from("name"),
+                Value::String(str_or(map, "name", "Alpha")),
+            );
+            payload.insert(
+                String::from("description"),
+                Value::String(str_or(map, "description", "")),
+            );
+            payload.insert(
+                String::from("weight"),
+                Value::from(int_or(map, "weight", 5)),
+            );
+            payload.insert(
+                String::from("primary_root_path"),
+                opt_str(map, "primary_root_path").map_or(Value::Null, Value::String),
+            );
+            payload.insert(String::from("sources"), Value::Array(Vec::new()));
+            payload.insert(String::from("repositories"), Value::Array(Vec::new()));
+            payload.insert(String::from("settings_json"), Value::Object(Map::new()));
+            if let Some(pid) = project_id {
+                *aggregate_id = pid.as_uuid();
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_goals(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::CreateGoal => {
+            payload.insert(
+                String::from("title"),
+                Value::String(str_or(map, "title", "Goal V1")),
+            );
+            payload.insert(
+                String::from("completion_policy"),
+                Value::String(str_or(map, "completion_policy", "mechanical")),
+            );
+            payload.insert(
+                String::from("definition_ref"),
+                Value::String(str_or(map, "definition_ref", "goal.v1")),
+            );
+            let crit = parse_csv(map.get("criteria").map_or("", String::as_str));
+            if !crit.is_empty() {
+                payload.insert(String::from("criteria"), json!(crit));
+            }
+            payload.insert(
+                String::from("priority"),
+                Value::from(int_or(map, "priority", 5)),
+            );
+        }
+        OperationName::ReviseGoal => {
+            if let Some(id) = opt_str(map, "goal_id").and_then(|s| Uuid::parse_str(&s).ok()) {
+                *aggregate_id = id;
+            }
+            if let Some(dref) = opt_str(map, "definition_ref") {
+                payload.insert(String::from("definition_ref"), Value::String(dref));
+            }
+            if let Some(c) = opt_str(map, "completion_policy") {
+                payload.insert(String::from("completion_policy"), Value::String(c));
+            }
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::RecordGoalDecision | OperationName::RecordMissionDecision => {
+            let sid = str_or(map, "subject_id", &aggregate_id.to_string());
+            if let Ok(id) = sid.parse::<Uuid>() {
+                *aggregate_id = id;
+            }
+            payload.insert(String::from("subject_id"), Value::String(sid));
+            payload.insert(
+                String::from("verdict"),
+                Value::String(str_or(map, "verdict", "accept")),
+            );
+            payload.insert(
+                String::from("criteria_revision"),
+                Value::from(u64_or(map, "criteria_revision", 1)),
+            );
+            payload.insert(
+                String::from("reviewed_revision"),
+                Value::from(u64_or(map, "reviewed_revision", 1)),
+            );
+            payload.insert(
+                String::from("confirmed_explicitly"),
+                Value::Bool(bool_or(map, "confirmed_explicitly", true)),
+            );
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_missions(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::AssignMission => {
+            payload.insert(
+                String::from("completion_policy"),
+                Value::String(str_or(map, "completion_policy", "mechanical")),
+            );
+            payload.insert(
+                String::from("state"),
+                Value::String(str_or(map, "state", "active")),
+            );
+            if let Some(gid) = opt_str(map, "goal_id") {
+                payload.insert(String::from("goal_id"), Value::String(gid));
+            }
+        }
+        OperationName::ReviseMission => {
+            *aggregate_id = uuid_or(map, "mission_id", *aggregate_id);
+            if let Some(la) = opt_str(map, "leader_agent_id") {
+                payload.insert(String::from("leader_agent_id"), Value::String(la));
+            }
+            if let Some(cp) = opt_str(map, "completion_policy") {
+                payload.insert(String::from("completion_policy"), Value::String(cp));
+            }
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::PauseMission
+        | OperationName::ResumeMission
+        | OperationName::CancelMission => {
+            *aggregate_id = uuid_or(map, "mission_id", *aggregate_id);
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_guided_setup(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    expected_revision: &mut Revision,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::CreateGuidedSetupDraft => {
+            payload.insert(
+                String::from("template_id"),
+                Value::String(str_or(map, "template_id", "template.reconcile-csv")),
+            );
+            payload.insert(
+                String::from("name"),
+                Value::String(str_or(map, "name", "Rapprocher deux CSV")),
+            );
+            payload.insert(
+                String::from("goal"),
+                Value::String(str_or(map, "goal", "Rapprocher deux CSV")),
+            );
+            payload.insert(
+                String::from("completion_criteria"),
+                json!(parse_csv(
+                    map.get("completion_criteria")
+                        .map_or("Preuves enregistrées", String::as_str)
+                )),
+            );
+            payload.insert(
+                String::from("model_policy"),
+                Value::String(str_or(map, "model_policy", "forbidden")),
+            );
+        }
+        OperationName::SaveGuidedSetupDraft => {
+            *aggregate_id = uuid_or(map, "draft_id", *aggregate_id);
+            payload.insert(
+                String::from("name"),
+                Value::String(str_or(map, "name", "Brouillon guidé")),
+            );
+            payload.insert(
+                String::from("goal"),
+                Value::String(str_or(map, "goal", "Objectif")),
+            );
+            payload.insert(
+                String::from("completion_criteria"),
+                json!(parse_csv(
+                    map.get("completion_criteria")
+                        .map_or("Preuves enregistrées", String::as_str)
+                )),
+            );
+            payload.insert(
+                String::from("model_policy"),
+                Value::String(str_or(map, "model_policy", "forbidden")),
+            );
+        }
+        OperationName::ValidateGuidedSetup => {
+            let did = str_or(map, "draft_id", &aggregate_id.to_string());
+            if let Ok(u) = did.parse::<Uuid>() {
+                *aggregate_id = u;
+            }
+            payload.insert(String::from("draft_id"), Value::String(did));
+            payload.insert(
+                String::from("template_id"),
+                Value::String(str_or(map, "template_id", "template.reconcile-csv")),
+            );
+        }
+        OperationName::ApplyGuidedSetup => {
+            payload_guided_apply(map, aggregate_id, expected_revision, payload);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_guided_apply(
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    expected_revision: &mut Revision,
+    payload: &mut Map<String, Value>,
+) {
+    if let Some(did) = opt_str(map, "draft_id") {
+        if let Ok(u) = did.parse::<Uuid>()
+            && !u.is_nil()
+        {
+            *aggregate_id = u;
+        }
+        payload.insert(String::from("draft_id"), Value::String(did));
+    }
+    let rev = u64_or(map, "draft_revision", expected_revision.as_u64());
+    *expected_revision = Revision::new(rev);
+    payload.insert(String::from("draft_revision"), Value::from(rev));
+    if let Some(ch) = opt_str(map, "content_hash") {
+        payload.insert(String::from("content_hash"), Value::String(ch));
+    }
+    payload.insert(
+        String::from("template_id"),
+        Value::String(str_or(map, "template_id", "template.reconcile-csv")),
+    );
+    if let Some(vid) = opt_str(map, "validation_id") {
+        payload.insert(String::from("validation_id"), Value::String(vid));
+    }
+    if let Some(prev) = opt_str(map, "preview_digest") {
+        payload.insert(String::from("preview_digest"), Value::String(prev));
+    }
+    payload.insert(
+        String::from("model_policy"),
+        Value::String(str_or(map, "model_policy", "forbidden")),
+    );
+}
+
+fn payload_git_integration(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::PrepareIntegration => {
+            let source_hex = str_or(map, "source_oid", DEFAULT_OID);
+            let target_hex = str_or(map, "expected_target_oid", DEFAULT_OID);
+            let source_fmt = if source_hex.len() == 64 {
+                "sha256"
+            } else {
+                "sha1"
+            };
+            let target_fmt = if target_hex.len() == 64 {
+                "sha256"
+            } else {
+                "sha1"
+            };
+            payload.insert(
+                String::from("repo_id"),
+                Value::String(str_or(map, "repo_id", "repo-default")),
+            );
+            payload.insert(
+                String::from("mission_id"),
+                Value::String(str_or(map, "mission_id", FALLBACK_UUID_B)),
+            );
+            payload.insert(
+                String::from("source_oid"),
+                json!({ "format": source_fmt, "hex": source_hex }),
+            );
+            payload.insert(
+                String::from("target_ref"),
+                Value::String(str_or(map, "target_ref", "refs/heads/unleash-integration")),
+            );
+            payload.insert(
+                String::from("expected_target_oid"),
+                json!({ "format": target_fmt, "hex": target_hex }),
+            );
+            payload.insert(
+                String::from("strategy"),
+                Value::String(str_or(map, "strategy", "ff_only")),
+            );
+            payload.insert(
+                String::from("workflow_run_id"),
+                Value::String(str_or(map, "workflow_run_id", FALLBACK_UUID_B)),
+            );
+            payload.insert(
+                String::from("policy_version"),
+                Value::String(String::from("unleash.git.v1")),
+            );
+            payload.insert(
+                String::from("required_validation_ids"),
+                Value::Array(Vec::new()),
+            );
+        }
+        OperationName::PublishIntegration => {
+            if let Some(cid) = opt_str(map, "candidate_id") {
+                if let Ok(u) = cid.parse::<Uuid>()
+                    && !u.is_nil()
+                {
+                    *aggregate_id = u;
+                }
+                payload.insert(String::from("candidate_id"), Value::String(cid));
+            }
+            payload.insert(
+                String::from("target_ref"),
+                Value::String(str_or(map, "target_ref", "refs/heads/unleash-integration")),
+            );
+            if let Some(r) = opt_str(map, "repo_id") {
+                payload.insert(String::from("repo_id"), Value::String(r));
+            }
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_worktrees_and_deps(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::RetireWorktree => {
+            *aggregate_id = uuid_or(map, "worktree_id", *aggregate_id);
+            payload.insert(
+                String::from("worktree_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            if let Some(p) = opt_str(map, "path") {
+                payload.insert(String::from("path"), Value::String(p));
+            }
+            if let Some(rp) = opt_str(map, "retention_policy") {
+                payload.insert(String::from("retention_policy"), Value::String(rp));
+            }
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::RequestDependency => {
+            payload.insert(
+                String::from("producer_mission_id"),
+                Value::String(str_or(map, "producer_mission_id", FALLBACK_UUID_B)),
+            );
+            payload.insert(
+                String::from("consumer_mission_id"),
+                Value::String(str_or(map, "consumer_mission_id", FALLBACK_UUID_C)),
+            );
+            payload.insert(
+                String::from("expected_resource_ref"),
+                Value::String(str_or(map, "expected_resource_ref", "artifact:build")),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_agents_and_conv(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::CreateAgent => {
+            payload.insert(
+                String::from("mission_id"),
+                Value::String(str_or(map, "mission_id", FALLBACK_UUID_B)),
+            );
+            payload.insert(
+                String::from("mission_revision"),
+                Value::from(u64_or(map, "mission_revision", 1)),
+            );
+            payload.insert(
+                String::from("task_id"),
+                Value::String(str_or(map, "task_id", FALLBACK_UUID_C)),
+            );
+            payload.insert(
+                String::from("task_revision"),
+                Value::from(u64_or(map, "task_revision", 1)),
+            );
+        }
+        OperationName::AssignTask => {
+            payload.insert(
+                String::from("agent_id"),
+                Value::String(str_or(map, "agent_id", FALLBACK_UUID_A)),
+            );
+        }
+        OperationName::RequestInterruption => {
+            let tid = str_or(map, "invocation_id", &aggregate_id.to_string());
+            if let Ok(u) = tid.parse::<Uuid>() {
+                *aggregate_id = u;
+            }
+            payload.insert(
+                String::from("target_kind"),
+                Value::String(str_or(map, "target_kind", "invocation")),
+            );
+            payload.insert(String::from("target_id"), Value::String(tid));
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "Interruption TUI")),
+            );
+        }
+        OperationName::RequestAgentReassignment => {
+            *aggregate_id = uuid_or(map, "agent_id", *aggregate_id);
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "Réaffectation TUI")),
+            );
+        }
+        OperationName::SendHumanMessage => {
+            payload.insert(
+                String::from("conversation_id"),
+                Value::String(str_or(map, "conversation_id", FALLBACK_UUID_A)),
+            );
+            payload.insert(
+                String::from("body"),
+                Value::String(str_or(map, "body", "Message TUI")),
+            );
+            let cit = parse_csv(map.get("citations").map_or("", String::as_str));
+            if !cit.is_empty() {
+                payload.insert(String::from("citations"), json!(cit));
+            }
+        }
+        OperationName::RequestContextCompaction => {
+            *aggregate_id = uuid_or(map, "session_id", *aggregate_id);
+            payload.insert(
+                String::from("session_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "operator_request")),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_workflow_drafts(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::CreateWorkflowDraft => {
+            payload.insert(
+                String::from("source"),
+                json!({ "kind": "text", "text": map.get("text").cloned().unwrap_or_default() }),
+            );
+        }
+        OperationName::SaveWorkflowDraft => {
+            payload.insert(
+                String::from("text"),
+                Value::String(map.get("text").cloned().unwrap_or_default()),
+            );
+        }
+        OperationName::ValidateWorkflowDraft => {
+            let did = str_or(map, "draft_id", &aggregate_id.to_string());
+            if let Ok(u) = did.parse::<Uuid>() {
+                *aggregate_id = u;
+            }
+            payload.insert(String::from("draft_id"), Value::String(did));
+            payload.insert(
+                String::from("draft_revision"),
+                Value::from(u64_or(map, "draft_revision", 1)),
+            );
+            payload.insert(String::from("catalogue_snapshot_ref"), Value::Null);
+        }
+        OperationName::NormalizeWorkflowDraft => {
+            let did = str_or(map, "draft_id", &aggregate_id.to_string());
+            if let Ok(u) = did.parse::<Uuid>() {
+                *aggregate_id = u;
+            }
+            payload.insert(String::from("draft_id"), Value::String(did));
+            payload.insert(
+                String::from("draft_revision"),
+                Value::from(u64_or(map, "draft_revision", 1)),
+            );
+        }
+        OperationName::DraftWorkflowFromIntent => {
+            payload.insert(
+                String::from("intent_text"),
+                Value::String(str_or(map, "intent_text", "Workflow TUI")),
+            );
+            if let Some(t) = opt_str(map, "target_workflow_id") {
+                payload.insert(String::from("target_workflow_id"), Value::String(t));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_workflow_publish_sim(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::SimulateWorkflow => {
+            let did = str_or(map, "draft_id", &aggregate_id.to_string());
+            if let Ok(u) = did.parse::<Uuid>() {
+                *aggregate_id = u;
+            }
+            payload.insert(String::from("draft_id"), Value::String(did));
+            if let Some(s) = opt_str(map, "scenario_name") {
+                payload.insert(String::from("scenario_name"), Value::String(s));
+            }
+            payload.insert(String::from("seed"), Value::from(u64_or(map, "seed", 42)));
+        }
+        OperationName::PublishWorkflowVersion => {
+            let did = str_or(map, "draft_id", &aggregate_id.to_string());
+            if let Ok(u) = did.parse::<Uuid>() {
+                *aggregate_id = u;
+            }
+            payload.insert(String::from("draft_id"), Value::String(did));
+            payload.insert(
+                String::from("draft_revision"),
+                Value::from(u64_or(map, "draft_revision", 1)),
+            );
+            payload.insert(
+                String::from("validation_report_id"),
+                Value::String(str_or(map, "validation_report_id", FALLBACK_UUID_B)),
+            );
+            payload.insert(
+                String::from("normalized_digest"),
+                Value::String(str_or(map, "normalized_digest", DEFAULT_SHA256)),
+            );
+            payload.insert(
+                String::from("workflow_id"),
+                Value::String(str_or(map, "workflow_id", "demo.workflow")),
+            );
+            payload.insert(
+                String::from("expected_previous_version"),
+                Value::from(u64_or(map, "expected_previous_version", 0)),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_workflow_runs(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::CreateRun => {
+            payload.insert(
+                String::from("mission_id"),
+                Value::String(str_or(map, "mission_id", FALLBACK_UUID_B)),
+            );
+            payload.insert(
+                String::from("source"),
+                json!({
+                    "kind": "workflow_version",
+                    "id": str_or(map, "workflow_id", "demo.workflow"),
+                    "version": u64_or(map, "version", 1),
+                    "digest": str_or(map, "digest", DEFAULT_SHA256),
+                }),
+            );
+            payload.insert(
+                String::from("purpose"),
+                Value::String(String::from("operational")),
+            );
+            payload.insert(String::from("predecessor_run_id"), Value::Null);
+            payload.insert(
+                String::from("selection_reason"),
+                Value::String(str_or(map, "selection_reason", "Lancement TUI")),
+            );
+            payload.insert(
+                String::from("scope_ref"),
+                Value::String(str_or(map, "scope_ref", DEFAULT_SHA256)),
+            );
+        }
+        OperationName::StartRun => {
+            *aggregate_id = uuid_or(map, "run_id", *aggregate_id);
+        }
+        OperationName::PauseRun | OperationName::ResumeRun | OperationName::CancelRun => {
+            let rid = str_or(map, "run_id", &aggregate_id.to_string());
+            if let Ok(u) = rid.parse::<Uuid>() {
+                *aggregate_id = u;
+            }
+            payload.insert(String::from("run_id"), Value::String(rid));
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_workflow_run_steps(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::AcceptStep => {
+            *aggregate_id = uuid_or(map, "step_id", *aggregate_id);
+            payload.insert(
+                String::from("step_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            if let Some(rid) = opt_str(map, "run_id") {
+                payload.insert(String::from("run_id"), Value::String(rid));
+            }
+            payload.insert(
+                String::from("step_attempt"),
+                Value::from(u64_or(map, "step_attempt", 1)),
+            );
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::RequestCorrection => {
+            *aggregate_id = uuid_or(map, "step_id", *aggregate_id);
+            payload.insert(
+                String::from("step_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            if let Some(rid) = opt_str(map, "run_id") {
+                payload.insert(String::from("run_id"), Value::String(rid));
+            }
+            payload.insert(
+                String::from("instructions"),
+                Value::String(str_or(map, "instructions", "Vérifier avant reprise")),
+            );
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::BindRole => {
+            *aggregate_id = uuid_or(map, "run_id", *aggregate_id);
+            payload.insert(
+                String::from("run_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            payload.insert(
+                String::from("slot_id"),
+                Value::String(str_or(map, "slot_id", "reviewer")),
+            );
+            if let Some(rvid) = opt_str(map, "role_version_id") {
+                payload.insert(String::from("role_version_id"), Value::String(rvid));
+            }
+            if let Some(j) = opt_str(map, "justification") {
+                payload.insert(String::from("justification"), Value::String(j));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_automation_drafts(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    expected_revision: &mut Revision,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::CreateAutomationDraft => {
+            payload.insert(
+                String::from("entry_id"),
+                Value::String(str_or(map, "entry_id", "auto.reconcile.csv")),
+            );
+            payload.insert(
+                String::from("origin_kind"),
+                Value::String(str_or(map, "origin_kind", "manual")),
+            );
+            payload.insert(
+                String::from("supported_modes"),
+                json!([str_or(map, "mode", "replay")]),
+            );
+            if let Some(c) = opt_str(map, "content") {
+                payload.insert(String::from("content"), Value::String(c));
+            }
+        }
+        OperationName::SaveAutomationDraft => {
+            if let Some(c) = opt_str(map, "content") {
+                payload.insert(String::from("content"), Value::String(c));
+            }
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::ValidateAutomationDraft => {
+            *aggregate_id = uuid_or(map, "draft_id", *aggregate_id);
+            let rev = u64_or(map, "draft_revision", expected_revision.as_u64().max(1));
+            *expected_revision = Revision::new(rev);
+            payload.insert(
+                String::from("draft_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            payload.insert(String::from("draft_revision"), Value::from(rev));
+        }
+        OperationName::EvaluateAutomationDraft => {
+            *aggregate_id = uuid_or(map, "draft_id", *aggregate_id);
+            let rev = u64_or(map, "draft_revision", expected_revision.as_u64().max(1));
+            *expected_revision = Revision::new(rev);
+            payload.insert(
+                String::from("draft_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            payload.insert(String::from("draft_revision"), Value::from(rev));
+            payload.insert(
+                String::from("automation_mode"),
+                Value::String(str_or(map, "automation_mode", "replay")),
+            );
+            if let Some(t) = opt_str(map, "template_id") {
+                payload.insert(String::from("template_id"), Value::String(t));
+            }
+            payload.insert(
+                String::from("target"),
+                Value::String(str_or(map, "target", "fixture")),
+            );
+            payload.insert(
+                String::from("model_policy"),
+                Value::String(str_or(map, "model_policy", "forbidden")),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_automation_lifecycle(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    expected_revision: &mut Revision,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::LearnAutomation => {
+            payload.insert(
+                String::from("target_ref"),
+                Value::String(str_or(map, "target_ref", "demo.learn.csv")),
+            );
+            payload.insert(
+                String::from("model_policy"),
+                Value::String(str_or(map, "model_policy", "allowed_bounded")),
+            );
+            payload.insert(
+                String::from("budget_micros"),
+                Value::from(u64_or(map, "budget_micros", 2_000_000)),
+            );
+        }
+        OperationName::PublishAutomationVersion => {
+            *aggregate_id = uuid_or(map, "draft_id", *aggregate_id);
+            let rev = u64_or(map, "draft_revision", expected_revision.as_u64().max(1));
+            *expected_revision = Revision::new(rev);
+            payload.insert(
+                String::from("draft_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            payload.insert(String::from("draft_revision"), Value::from(rev));
+            if let Some(n) = opt_str(map, "release_notes") {
+                payload.insert(String::from("release_notes"), Value::String(n));
+            }
+        }
+        OperationName::DeprecateAutomationVersion | OperationName::RevokeAutomationVersion => {
+            payload.insert(
+                String::from("automation_version_id"),
+                Value::String(str_or(map, "automation_version_id", "auto.reconcile.csv@1")),
+            );
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "Décision TUI")),
+            );
+        }
+        OperationName::ImportAutomationData => {
+            payload.insert(
+                String::from("source"),
+                json!({ "kind": "project_file", "path": str_or(map, "path", "data/input.csv") }),
+            );
+            if let Some(sr) = opt_str(map, "schema_ref") {
+                payload.insert(String::from("schema_ref"), Value::String(sr));
+            }
+        }
+        OperationName::ValidateAutomationData => {
+            payload.insert(
+                String::from("data_revision_id"),
+                Value::String(str_or(map, "data_revision_id", "data-rev-1")),
+            );
+            payload.insert(
+                String::from("automation_version_id"),
+                Value::String(str_or(map, "automation_version_id", "auto.reconcile.csv@1")),
+            );
+            payload.insert(
+                String::from("automation_mode"),
+                Value::String(str_or(map, "automation_mode", "replay")),
+            );
+        }
+        OperationName::RepairAutomation => {
+            if let Some(v) = opt_str(map, "source_automation_version_id") {
+                payload.insert(
+                    String::from("source_automation_version_id"),
+                    Value::String(v),
+                );
+            }
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_skills(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::CreateSkillDraft => {
+            payload.insert(
+                String::from("skill_id"),
+                Value::String(str_or(map, "skill_id", "skill.example")),
+            );
+            payload.insert(
+                String::from("content"),
+                Value::String(str_or(map, "content", "name: skill\n")),
+            );
+        }
+        OperationName::SaveSkillDraft => {
+            if let Some(s) = opt_str(map, "skill_id") {
+                payload.insert(String::from("skill_id"), Value::String(s));
+            }
+            payload.insert(
+                String::from("content"),
+                Value::String(str_or(map, "content", "name: skill\n")),
+            );
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::RequestSkillEvaluation => {
+            let draft_opt = opt_str(map, "draft_id");
+            let reg_opt = opt_str(map, "registry_version_id");
+            if let Some(ref did) = draft_opt {
+                if let Ok(u) = did.parse::<Uuid>()
+                    && !u.is_nil()
+                {
+                    *aggregate_id = u;
+                }
+                payload.insert(String::from("draft_id"), Value::String(did.clone()));
+            }
+            if let Some(ref rvid) = reg_opt {
+                if draft_opt.is_none()
+                    && let Ok(u) = rvid.parse::<Uuid>()
+                    && !u.is_nil()
+                {
+                    *aggregate_id = u;
+                }
+                payload.insert(
+                    String::from("registry_version_id"),
+                    Value::String(rvid.clone()),
+                );
+            }
+            if draft_opt.is_none() && reg_opt.is_none() {
+                payload.insert(
+                    String::from("draft_id"),
+                    Value::String(aggregate_id.to_string()),
+                );
+            }
+            payload.insert(
+                String::from("content_digest"),
+                Value::String(str_or(map, "content_digest", DEFAULT_SHA256)),
+            );
+            payload.insert(
+                String::from("corpus_ref"),
+                Value::String(str_or(map, "corpus_ref", "corpus.default")),
+            );
+            payload.insert(
+                String::from("mode"),
+                Value::String(str_or(map, "mode", "replay")),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_roles(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::ValidateSkill | OperationName::ValidateRole => {
+            payload.insert(
+                String::from("artifact_id"),
+                Value::String(str_or(map, "artifact_id", "artifact.v1")),
+            );
+            if let Some(v) = opt_str(map, "version") {
+                payload.insert(String::from("version"), Value::String(v));
+            }
+        }
+        OperationName::PublishSkillVersion
+        | OperationName::DeprecateSkillVersion
+        | OperationName::RevokeSkillVersion
+        | OperationName::PublishRoleVersion
+        | OperationName::DeprecateRoleVersion
+        | OperationName::RevokeRoleVersion => {
+            payload.insert(
+                String::from("artifact_id"),
+                Value::String(str_or(map, "artifact_id", "artifact.v1")),
+            );
+            if let Some(v) = opt_str(map, "version") {
+                payload.insert(String::from("version"), Value::String(v));
+            }
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::CreateRoleDraft => {
+            payload.insert(
+                String::from("role_id"),
+                Value::String(str_or(map, "role_id", "role.reviewer")),
+            );
+            payload.insert(
+                String::from("skills"),
+                json!(parse_csv(map.get("skills").map_or("", String::as_str))),
+            );
+            if let Some(c) = opt_str(map, "content") {
+                payload.insert(String::from("content"), Value::String(c));
+            }
+        }
+        OperationName::SaveRoleDraft => {
+            if let Some(id) = opt_str(map, "role_id") {
+                payload.insert(String::from("role_id"), Value::String(id));
+            }
+            payload.insert(
+                String::from("skills"),
+                json!(parse_csv(map.get("skills").map_or("", String::as_str))),
+            );
+            if let Some(c) = opt_str(map, "content") {
+                payload.insert(String::from("content"), Value::String(c));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_discovery_intent(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    project_id: Option<ProjectId>,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::DeclareWorkIntent => {
+            payload.insert(
+                String::from("category"),
+                Value::String(str_or(map, "category", "technical_resource")),
+            );
+            payload.insert(
+                String::from("objective"),
+                Value::String(str_or(map, "objective", "Vérifier ressources")),
+            );
+            payload.insert(String::from("mission_id"), Value::Null);
+            payload.insert(String::from("constraints"), Value::Array(Vec::new()));
+            payload.insert(String::from("deadline_at"), Value::Null);
+        }
+        OperationName::DiscoverResources => {
+            let pid = project_id.unwrap_or_else(|| ProjectId::from_uuid(fallback_uuid_a()));
+            payload.insert(
+                String::from("intent_id"),
+                Value::String(str_or(map, "intent_id", FALLBACK_UUID_A)),
+            );
+            payload.insert(
+                String::from("intent_revision"),
+                Value::from(u64_or(map, "intent_revision", 1)),
+            );
+            payload.insert(
+                String::from("resource_kinds"),
+                json!(["technical_resource", "function"]),
+            );
+            payload.insert(
+                String::from("query"),
+                Value::String(str_or(map, "query", "*")),
+            );
+            payload.insert(
+                String::from("scope"),
+                json!({
+                    "project_id": pid,
+                    "repo_ids": [],
+                    "source_binding_ids": [],
+                    "registry_scopes": ["project", "global"]
+                }),
+            );
+            payload.insert(String::from("consumer_context_ref"), Value::Null);
+            payload.insert(String::from("include_unmerged"), Value::Bool(false));
+            payload.insert(
+                String::from("required_freshness"),
+                Value::String(String::from("current_or_explicitly_partial")),
+            );
+            payload.insert(String::from("limit"), Value::from(20u64));
+            payload.insert(String::from("opaque_cursor"), Value::Null);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_discovery_decision(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::RecordDiscoveryDecision => {
+            let iid = str_or(map, "intent_id", FALLBACK_UUID_A);
+            let qid = str_or(map, "query_id", FALLBACK_UUID_B);
+            payload.insert(String::from("intent_id"), Value::String(iid));
+            payload.insert(
+                String::from("intent_revision"),
+                Value::from(u64_or(map, "intent_revision", 1)),
+            );
+            payload.insert(String::from("query_ids"), json!([qid]));
+            payload.insert(
+                String::from("purpose"),
+                Value::String(String::from("pre_creation")),
+            );
+            payload.insert(
+                String::from("decision"),
+                Value::String(String::from("create")),
+            );
+            payload.insert(String::from("strategy"), Value::String(String::from("new")));
+            payload.insert(String::from("candidate_ids"), Value::Array(Vec::new()));
+            payload.insert(
+                String::from("justification"),
+                Value::String(str_or(map, "justification", "Justification TUI")),
+            );
+            payload.insert(String::from("target_resource_id"), Value::Null);
+            payload.insert(String::from("target_version_ref"), Value::Null);
+            payload.insert(String::from("supersedes_receipt_id"), Value::Null);
+            payload.insert(String::from("creation_use_id"), Value::Null);
+            payload.insert(
+                String::from("expected_catalog_revision"),
+                Value::from(u64_or(map, "expected_catalog_revision", 0)),
+            );
+        }
+        OperationName::AttachDiscoveryReceipt => {
+            payload.insert(
+                String::from("discovery_receipt_id"),
+                Value::String(str_or(map, "discovery_receipt_id", FALLBACK_UUID_C)),
+            );
+            payload.insert(
+                String::from("use_kind"),
+                Value::String(str_or(map, "use_kind", "authorization")),
+            );
+            payload.insert(
+                String::from("target_kind"),
+                Value::String(str_or(map, "target_kind", "workflow")),
+            );
+            payload.insert(
+                String::from("target_id"),
+                Value::String(str_or(map, "target_id", "demo.workflow")),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_knowledge_sources(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    project_id: Option<ProjectId>,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::RebuildIndex => {
+            payload.insert(
+                String::from("scope"),
+                Value::String(str_or(map, "scope", "project")),
+            );
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::AssignResource => {
+            let pid = project_id.unwrap_or_else(|| ProjectId::from_uuid(fallback_uuid_a()));
+            payload.insert(
+                String::from("connector_account_id"),
+                Value::String(str_or(map, "connector_account_id", "acc-default")),
+            );
+            payload.insert(
+                String::from("resource_id"),
+                Value::String(str_or(map, "resource_id", "res-1")),
+            );
+            payload.insert(
+                String::from("owner_type"),
+                Value::String(String::from("project")),
+            );
+            payload.insert(String::from("owner_id"), Value::String(pid.to_string()));
+            payload.insert(
+                String::from("access_mode"),
+                Value::String(str_or(map, "access_mode", "read_only")),
+            );
+            payload.insert(
+                String::from("revision_policy"),
+                Value::String(String::from("latest_at_activation")),
+            );
+        }
+        OperationName::AssignDocumentScope => {
+            payload.insert(
+                String::from("root"),
+                Value::String(str_or(map, "root", "/Specs")),
+            );
+            payload.insert(
+                String::from("access_mode"),
+                Value::String(str_or(map, "access_mode", "read_only")),
+            );
+        }
+        OperationName::ConfigureWatch => {
+            payload.insert(
+                String::from("connector_account_id"),
+                Value::String(str_or(map, "connector_account_id", "acc-default")),
+            );
+            payload.insert(String::from("scope"), Value::Object(Map::new()));
+            payload.insert(
+                String::from("poll_interval_s"),
+                Value::from(u64_or(map, "poll_interval_s", 300)),
+            );
+            payload.insert(
+                String::from("state"),
+                Value::String(str_or(map, "state", "active")),
+            );
+        }
+        OperationName::RemoveAssignment => {
+            *aggregate_id = uuid_or(map, "assignment_id", *aggregate_id);
+            payload.insert(
+                String::from("assignment_id"),
+                Value::String(str_or(map, "assignment_id", FALLBACK_UUID_A)),
+            );
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::RefreshResource => {
+            if let Some(c) = opt_str(map, "connector_account_id") {
+                payload.insert(String::from("connector_account_id"), Value::String(c));
+            }
+            if let Some(r) = opt_str(map, "resource_id") {
+                payload.insert(String::from("resource_id"), Value::String(r));
+            }
+            payload.insert(
+                String::from("mode"),
+                Value::String(str_or(map, "mode", "delta_sync")),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_reports(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::CreateReportSnapshot => {
+            let scope = str_or(map, "scope", "project");
+            let subject_kind = str_or(map, "subject_kind", &scope);
+            payload.insert(String::from("scope"), Value::String(scope));
+            payload.insert(String::from("subject_kind"), Value::String(subject_kind));
+            if let Some(s) = opt_str(map, "subject_id") {
+                payload.insert(String::from("subject_id"), Value::String(s));
+            }
+            payload.insert(
+                String::from("format"),
+                Value::String(str_or(map, "format", "json")),
+            );
+        }
+        OperationName::ExportReport => {
+            *aggregate_id = uuid_or(map, "report_id", *aggregate_id);
+            payload.insert(
+                String::from("report_id"),
+                Value::String(str_or(map, "report_id", &aggregate_id.to_string())),
+            );
+            payload.insert(
+                String::from("format"),
+                Value::String(str_or(map, "format", "markdown")),
+            );
+            payload.insert(
+                String::from("include_evidence_refs"),
+                Value::Bool(bool_or(map, "include_evidence_refs", true)),
+            );
+        }
+        OperationName::ExportBundle => {
+            payload.insert(
+                String::from("target_ref"),
+                json!({
+                    "kind": str_or(map, "kind", "workflow_version"),
+                    "id": str_or(map, "id", "demo.workflow")
+                }),
+            );
+            payload.insert(
+                String::from("format"),
+                Value::String(str_or(map, "format", "json")),
+            );
+            payload.insert(
+                String::from("include_dependencies"),
+                Value::Bool(bool_or(map, "include_dependencies", true)),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_terminal_acquire(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    project_id: Option<ProjectId>,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    if op != OperationName::AcquireTerminal {
+        return false;
+    }
+    let scope_rev = u64_or(map, "scope_revision", 1);
+    if map.get("mode").map(String::as_str) == Some("registered") {
+        let tid = str_or(map, "terminal_id", FALLBACK_UUID_A);
+        if let Ok(u) = tid.parse::<Uuid>() {
+            *aggregate_id = u;
+        }
+        payload.insert(String::from("terminal_id"), Value::String(tid));
+        payload.insert(
+            String::from("process_run_uuid"),
+            Value::String(str_or(map, "process_run_uuid", FALLBACK_UUID_B)),
+        );
+        payload.insert(String::from("scope_revision"), Value::from(scope_rev));
+        payload.insert(
+            String::from("control_mode"),
+            Value::String(String::from("exclusive")),
+        );
+    } else {
+        let pid = project_id.unwrap_or_else(|| ProjectId::from_uuid(fallback_uuid_a()));
+        payload.insert(
+            String::from("mission_id"),
+            Value::String(str_or(map, "mission_id", FALLBACK_UUID_B)),
+        );
+        payload.insert(String::from("invocation_id"), Value::Null);
+        payload.insert(
+            String::from("purpose_key"),
+            Value::String(String::from("tui_interactive")),
+        );
+        payload.insert(
+            String::from("reuse_policy"),
+            Value::String(String::from("reuse_compatible")),
+        );
+        payload.insert(String::from("scope_id"), Value::String(pid.to_string()));
+        payload.insert(String::from("scope_revision"), Value::from(scope_rev));
+        payload.insert(String::from("worktree_id"), Value::Null);
+        payload.insert(String::from("cwd"), Value::String(str_or(map, "cwd", ".")));
+        payload.insert(
+            String::from("program"),
+            Value::String(str_or(map, "program", "/bin/sh")),
+        );
+        payload.insert(String::from("arguments"), Value::Array(Vec::new()));
+        payload.insert(
+            String::from("environment_profile_id"),
+            Value::String(String::from("default")),
+        );
+        payload.insert(String::from("pty"), json!({ "rows": 24, "cols": 80 }));
+        payload.insert(
+            String::from("readiness"),
+            json!({ "kind": "process_started", "timeout_ms": 5000 }),
+        );
+    }
+    true
+}
+
+fn payload_terminal_stop_reconcile(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::StopProcess => {
+            if let Some(t) = opt_str(map, "terminal_id") {
+                if let Ok(u) = t.parse::<Uuid>()
+                    && !u.is_nil()
+                {
+                    *aggregate_id = u;
+                }
+                payload.insert(String::from("terminal_id"), Value::String(t));
+            }
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::ReconcileProcess => {
+            let tid = str_or(map, "terminal_id", FALLBACK_UUID_A);
+            if let Ok(u) = tid.parse::<Uuid>() {
+                *aggregate_id = u;
+            }
+            payload.insert(
+                String::from("kind"),
+                Value::String(String::from("attest_terminal_release")),
+            );
+            payload.insert(String::from("terminal_id"), Value::String(tid));
+            payload.insert(
+                String::from("process_run_uuid"),
+                Value::String(str_or(map, "process_run_uuid", FALLBACK_UUID_B)),
+            );
+            payload.insert(
+                String::from("source_action_id"),
+                Value::String(str_or(map, "source_action_id", FALLBACK_UUID_A)),
+            );
+            payload.insert(
+                String::from("source_dispatch_id"),
+                Value::String(str_or(map, "source_dispatch_id", FALLBACK_UUID_C)),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_terminal_lease_io(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    if !matches!(
+        op,
+        OperationName::SendTerminalInput
+            | OperationName::ResizeTerminal
+            | OperationName::ReleaseTerminal
+    ) {
+        return false;
+    }
+    let tid = str_or(map, "terminal_id", FALLBACK_UUID_A);
+    if let Ok(u) = tid.parse::<Uuid>() {
+        *aggregate_id = u;
+    }
+    payload.insert(String::from("terminal_id"), Value::String(tid));
+    payload.insert(
+        String::from("process_run_uuid"),
+        Value::String(str_or(map, "process_run_uuid", FALLBACK_UUID_B)),
+    );
+    payload.insert(
+        String::from("lease_id"),
+        Value::String(str_or(map, "lease_id", FALLBACK_UUID_C)),
+    );
+    payload.insert(String::from("fence"), Value::from(u64_or(map, "fence", 1)));
+    match op {
+        OperationName::SendTerminalInput => {
+            payload.insert(String::from("input_seq"), Value::from(1u64));
+            let bytes = str_or(map, "input", "\n").into_bytes();
+            payload.insert(String::from("payload_bytes"), Value::from(bytes));
+        }
+        OperationName::ResizeTerminal => {
+            payload.insert(String::from("rows"), Value::from(u64_or(map, "rows", 24)));
+            payload.insert(String::from("cols"), Value::from(u64_or(map, "cols", 100)));
+        }
+        _ => {}
+    }
+    true
+}
+
+fn payload_connectors(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::ConnectAccount => {
+            payload.insert(
+                String::from("provider"),
+                Value::String(str_or(map, "provider", "google_drive")),
+            );
+            if let Some(m) = opt_str(map, "auth_mode") {
+                payload.insert(String::from("auth_mode"), Value::String(m));
+            }
+        }
+        OperationName::CancelAccountConnection => {
+            *aggregate_id = uuid_or(map, "account_id", *aggregate_id);
+            payload.insert(
+                String::from("connection_id"),
+                Value::String(str_or(map, "account_id", "acc-default")),
+            );
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::DisconnectAccount | OperationName::TestConnectorAccount => {
+            *aggregate_id = uuid_or(map, "account_id", *aggregate_id);
+            payload.insert(
+                String::from("connector_account_id"),
+                Value::String(str_or(map, "account_id", "acc-default")),
+            );
+            if op == OperationName::DisconnectAccount
+                && let Some(r) = opt_str(map, "reason")
+            {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_providers(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::SetProviderProfile => {
+            *aggregate_id = uuid_or(map, "profile_id", *aggregate_id);
+            let kind = str_or(map, "provider_kind", "ollama");
+            let model = str_or(map, "model", "qwen3");
+            let locality = str_or(map, "locality", "local_only");
+            let preset = provider_profile_preset(&kind);
+            let auth = match opt_str(map, "secret_ref") {
+                Some(sr) => json!({ "kind": "secret_ref", "secret_ref": sr }),
+                None => json!({ "kind": "none" }),
+            };
+            *payload = build_set_provider_profile_payload(kind, model, auth, &locality, &preset);
+        }
+        OperationName::TestProviderProfile => {
+            *aggregate_id = uuid_or(map, "profile_id", *aggregate_id);
+            payload.insert(
+                String::from("profile_id"),
+                Value::String(str_or(map, "profile_id", &aggregate_id.to_string())),
+            );
+            payload.insert(
+                String::from("profile_version"),
+                Value::from(u64_or(map, "profile_version", 1)),
+            );
+            payload.insert(
+                String::from("phase"),
+                Value::String(String::from("validate_config")),
+            );
+            payload.insert(String::from("capability_set"), Value::Array(Vec::new()));
+            payload.insert(
+                String::from("limits"),
+                json!({
+                    "timeout_ms": 5000,
+                    "max_calls": 1,
+                    "max_output_tokens": 64,
+                    "max_cost_usd_micros": 0
+                }),
+            );
+            payload.insert(
+                String::from("locality"),
+                Value::String(str_or(map, "locality", "local_only")),
+            );
+            payload.insert(
+                String::from("mandate_ref"),
+                Value::String(String::from("tui:manual_validation")),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_policy_and_settings(
+    pool: &ExecutionPoolView,
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::SetPolicy => {
+            payload.insert(
+                String::from("scope_kind"),
+                Value::String(String::from("global")),
+            );
+            payload.insert(
+                String::from("scope_id"),
+                Value::String(String::from("global")),
+            );
+            payload.insert(
+                String::from("isolation_mode"),
+                Value::String(str_or(map, "isolation_mode", "strict")),
+            );
+            payload.insert(
+                String::from("policy_version"),
+                Value::String(String::from("unleash.security.v1")),
+            );
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "TUI")),
+            );
+        }
+        OperationName::ConfigureGuard => {
+            payload.insert(
+                String::from("config"),
+                json!({
+                    "config_id": "default",
+                    "guard_mode": "broker_only",
+                    "endpoint": null,
+                    "transport": "none",
+                    "secret_ref_id": null,
+                    "evaluate_timeout_ms": 2000,
+                    "health_check_interval_s": 30,
+                    "decision_cache_max_age_s": 300,
+                    "fallback_policy_ref": null,
+                    "guard_mapping_profile": "none_accepted",
+                    "reason": str_or(map, "reason", "Configuration AI-Guard TUI")
+                }),
+            );
+        }
+        OperationName::SetSettings => {
+            payload.insert(
+                String::from("scope_kind"),
+                Value::String(String::from("user")),
+            );
+            payload.insert(
+                String::from("scope_id"),
+                Value::String(String::from("default")),
+            );
+            payload.insert(
+                String::from("patch"),
+                json!({
+                    "confirm_retention_shortening": false,
+                    "execution_pool": {
+                        "max_active_executions": u64_or(map, "max_active_executions", 5),
+                        "control_reserve_mode": str_or(map, "control_reserve_mode", "soft"),
+                        "control_reserved_units": pool.control_reserved_units,
+                        "control_burst_limit": pool.control_burst_limit,
+                        "checkpoint_escalation_s": pool.checkpoint_escalation_s,
+                        "project_weight": pool.project_weight
+                    }
+                }),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_secrets(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::SetSecretReference => {
+            *aggregate_id = uuid_or(map, "target_id", *aggregate_id);
+            payload.insert(
+                String::from("opaque_secret_ref"),
+                Value::String(str_or(map, "opaque_secret_ref", "secretref:local:1")),
+            );
+            payload.insert(
+                String::from("target_kind"),
+                Value::String(str_or(map, "target_kind", "provider_profile")),
+            );
+            payload.insert(
+                String::from("target_id"),
+                Value::String(str_or(map, "target_id", "default")),
+            );
+        }
+        OperationName::RevokeSecretReference => {
+            *aggregate_id = uuid_or(map, "secret_ref_id", *aggregate_id);
+            payload.insert(
+                String::from("secret_ref_id"),
+                Value::String(str_or(map, "secret_ref_id", "secretref:local:1")),
+            );
+            payload.insert(
+                String::from("revocation"),
+                Value::String(str_or(map, "revocation", "local_only")),
+            );
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_actions(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::ResolveActionApproval => {
+            *aggregate_id = uuid_or(map, "action_id", *aggregate_id);
+            payload.insert(
+                String::from("action_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            payload.insert(
+                String::from("approval_scope"),
+                Value::String(str_or(map, "approval_scope", "external_dispatch")),
+            );
+            payload.insert(
+                String::from("payload_digest"),
+                Value::String(str_or(map, "payload_digest", DEFAULT_SHA256)),
+            );
+            payload.insert(
+                String::from("decision"),
+                Value::String(str_or(map, "decision", "approve")),
+            );
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "Approbation TUI")),
+            );
+        }
+        OperationName::ReconcileAction => {
+            *aggregate_id = uuid_or(map, "action_id", *aggregate_id);
+            payload.insert(
+                String::from("action_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            payload.insert(
+                String::from("outcome"),
+                Value::String(str_or(map, "outcome", "unknown")),
+            );
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "Réconciliation TUI")),
+            );
+        }
+        OperationName::ResolveActionOutcome => {
+            *aggregate_id = uuid_or(map, "action_id", *aggregate_id);
+            payload.insert(
+                String::from("action_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            payload.insert(
+                String::from("disposition"),
+                Value::String(str_or(map, "disposition", "acknowledge_unknown")),
+            );
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "Disposition TUI")),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_authority_subjects(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::ResumeRecoveredInvocation => {
+            *aggregate_id = uuid_or(map, "invocation_id", *aggregate_id);
+            payload.insert(
+                String::from("invocation_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "Reprise contrôlée")),
+            );
+        }
+        OperationName::SuspendSubject
+        | OperationName::ResumeSubject
+        | OperationName::RevokeSubject => {
+            *aggregate_id = uuid_or(map, "subject_id", *aggregate_id);
+            payload.insert(
+                String::from("subject_kind"),
+                Value::String(str_or(map, "subject_kind", "agent")),
+            );
+            payload.insert(
+                String::from("subject_id"),
+                Value::String(str_or(map, "subject_id", FALLBACK_UUID_A)),
+            );
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "Décision sécurité TUI")),
+            );
+        }
+        OperationName::RecordDeclassificationDecision => {
+            payload.insert(
+                String::from("sources"),
+                json!([{
+                    "source_ref": str_or(map, "source_ref", "doc:local"),
+                    "policy_before": "project",
+                    "policy_after": "approved_remote"
+                }]),
+            );
+            payload.insert(
+                String::from("transformation"),
+                Value::String(str_or(map, "transformation", "redaction_pii")),
+            );
+            payload.insert(
+                String::from("destination"),
+                Value::String(str_or(map, "destination", "approved_remote")),
+            );
+            payload.insert(
+                String::from("content_digest"),
+                Value::String(str_or(map, "content_digest", DEFAULT_SHA256)),
+            );
+            payload.insert(
+                String::from("scope"),
+                Value::String(str_or(map, "scope", "project")),
+            );
+            payload.insert(
+                String::from("valid_until_ms"),
+                Value::from(int_or(map, "valid_until_ms", 4_102_444_800_000)),
+            );
+            payload.insert(
+                String::from("justification"),
+                Value::String(str_or(map, "justification", "Revue humaine")),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn payload_backup_and_admin(
+    op: OperationName,
+    map: &BTreeMap<&'static str, String>,
+    aggregate_id: &mut Uuid,
+    payload: &mut Map<String, Value>,
+) -> bool {
+    match op {
+        OperationName::RequestBackup => {}
+        OperationName::ValidateBackup => {
+            *aggregate_id = uuid_or(map, "backup_id", *aggregate_id);
+            if let Some(b) = opt_str(map, "backup_id") {
+                payload.insert(String::from("backup_id"), Value::String(b));
+            }
+            if let Some(p) = opt_str(map, "manifest_path") {
+                payload.insert(String::from("manifest_path"), Value::String(p));
+            }
+        }
+        OperationName::RestoreBackup => {
+            *aggregate_id = uuid_or(map, "backup_id", *aggregate_id);
+            if let Some(b) = opt_str(map, "backup_id") {
+                payload.insert(String::from("backup_id"), Value::String(b));
+            }
+            payload.insert(
+                String::from("confirm_exclusive_recovery"),
+                Value::Bool(bool_or(map, "confirm_exclusive_recovery", true)),
+            );
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+        }
+        OperationName::PurgeHistory => {
+            payload.insert(
+                String::from("scope_kind"),
+                Value::String(String::from("user")),
+            );
+            payload.insert(
+                String::from("scope_id"),
+                Value::String(String::from("default")),
+            );
+            payload.insert(
+                String::from("reason"),
+                Value::String(str_or(map, "reason", "Purge contrôlée")),
+            );
+        }
+        OperationName::StopDaemon => {
+            if let Some(r) = opt_str(map, "reason") {
+                payload.insert(String::from("reason"), Value::String(r));
+            }
+            if let Some(ms) = map
+                .get("drain_timeout_ms")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                payload.insert(String::from("drain_timeout_ms"), Value::from(ms));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn sync_context_after_completed(
+    state: &mut TuiState,
+    op: OperationName,
+    agg: Uuid,
+    rev: Revision,
+    result_ref: Option<&str>,
+    envelope: &unleash_protocol::CommandEnvelope,
+) {
+    match op {
+        OperationName::CreateProject => {
+            let pid = ProjectId::from_uuid(agg);
+            state.spaces.overview.selected_project = Some(pid);
+        }
+        OperationName::CreateGuidedSetupDraft => {
+            let tpl = state
+                .spaces
+                .overview_meta
+                .templates
+                .get(state.spaces.overview_meta.selected_template)
+                .cloned();
+            if let Some(t) = tpl {
+                let mut draft = GuidedSetupDraftState::from_template(&t, envelope.project_id);
+                if let Some(n) = envelope.payload.get("name").and_then(Value::as_str) {
+                    draft.name = sanitize_single_line(n);
+                }
+                if let Some(g) = envelope.payload.get("goal").and_then(Value::as_str) {
+                    draft.goal = sanitize_single_line(g);
+                }
+                draft.draft_id = Some(agg);
+                draft.expected_revision = rev;
+                draft.draft_state = String::from("draft");
+                state.spaces.overview_meta.guided_draft = Some(draft);
+            }
+        }
+        OperationName::SaveGuidedSetupDraft => {
+            if let Some(draft) = state.spaces.overview_meta.guided_draft.as_mut() {
+                draft.expected_revision = rev;
+                draft.dirty = false;
+                draft.invalidate_verification();
+            }
+        }
+        OperationName::ValidateGuidedSetup => {
+            if let Some(draft) = state.spaces.overview_meta.guided_draft.as_mut() {
+                draft.expected_revision = rev;
+                draft.preview_digest = None;
+                draft.preview = None;
+                draft.validation_status = None;
+                draft.validation_errors.clear();
+                draft.missing_prerequisites.clear();
+                if let Some(vid) = result_ref.and_then(|r| r.strip_prefix("guided-validation:")) {
+                    draft.validation_id = Some(vid.to_owned());
+                }
+            }
+        }
+        OperationName::ApplyGuidedSetup => {
+            if let Some(draft) = state.spaces.overview_meta.guided_draft.as_mut() {
+                draft.expected_revision = rev;
+                draft.draft_state = String::from("applied");
+            }
+        }
+        OperationName::CreateWorkflowDraft | OperationName::SaveWorkflowDraft => {
+            state.spaces.automations.workflow_draft.draft_id = Some(agg.to_string());
+            state.spaces.automations.workflow_draft.draft_revision = rev;
+        }
+        OperationName::DeclareWorkIntent => {
+            state.spaces.knowledge.active_intent = Some((agg, rev.as_u64().max(1)));
+        }
+        OperationName::DiscoverResources => {
+            state.spaces.knowledge.last_query_id = Some(agg);
+        }
+        _ => {}
+    }
+}
+
+fn emit_refresh_queries(
+    transport: Transport<'_>,
+    op: OperationName,
+    project_id: Option<ProjectId>,
+    aggregate_id: Uuid,
+    new_revision: Revision,
+) {
+    match op {
+        OperationName::CreateProject
+        | OperationName::ReviseProject
+        | OperationName::CreateGoal
+        | OperationName::ReviseGoal
+        | OperationName::RecordGoalDecision
+        | OperationName::AssignMission
+        | OperationName::ReviseMission
+        | OperationName::RecordMissionDecision
+        | OperationName::PauseMission
+        | OperationName::ResumeMission
+        | OperationName::CancelMission
+        | OperationName::ApplyGuidedSetup => {
+            let _ = request_query(transport, OperationName::GetStateSnapshot, None, Map::new());
+            let _ = request_query(
+                transport,
+                OperationName::GetOverview,
+                project_id,
+                Map::new(),
+            );
+            let _ = request_query(transport, OperationName::ListGoals, project_id, Map::new());
+        }
+        OperationName::CreateGuidedSetupDraft | OperationName::SaveGuidedSetupDraft => {
+            let mut q = Map::new();
+            q.insert(
+                String::from("draft_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            let _ = request_query(transport, OperationName::GetGuidedSetupDraft, project_id, q);
+        }
+        OperationName::ValidateGuidedSetup => {
+            let mut q = Map::new();
+            q.insert(
+                String::from("draft_id"),
+                Value::String(aggregate_id.to_string()),
+            );
+            let _ = request_query(
+                transport,
+                OperationName::GetGuidedSetupValidation,
+                project_id,
+                q,
+            );
+        }
+        _ => emit_refresh_queries_collab(transport, op, project_id, aggregate_id, new_revision),
+    }
+}
+
+fn emit_refresh_queries_collab(
+    transport: Transport<'_>,
+    op: OperationName,
+    project_id: Option<ProjectId>,
+    aggregate_id: Uuid,
+    new_revision: Revision,
+) {
+    match op {
+        OperationName::PrepareIntegration
+        | OperationName::PublishIntegration
+        | OperationName::RetireWorktree
+        | OperationName::RequestDependency => {
+            let _ = request_query(
+                transport,
+                OperationName::ListWorkspaces,
+                project_id,
+                Map::new(),
+            );
+            let _ = request_query(
+                transport,
+                OperationName::ListDependencies,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::CreateAgent
+        | OperationName::AssignTask
+        | OperationName::RequestInterruption
+        | OperationName::RequestAgentReassignment
+        | OperationName::RequestContextCompaction => {
+            let _ = request_query(transport, OperationName::ListAgents, project_id, Map::new());
+            let _ = request_query(
+                transport,
+                OperationName::ListInvocations,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::SendHumanMessage => {
+            let _ = request_query(
+                transport,
+                OperationName::ListConversations,
+                project_id,
+                Map::new(),
+            );
+            let _ = request_query(
+                transport,
+                OperationName::ListDecisions,
+                project_id,
+                Map::new(),
+            );
+        }
+        _ => emit_refresh_queries_secondary(transport, op, project_id, aggregate_id, new_revision),
+    }
+}
+
+fn emit_refresh_queries_secondary(
+    transport: Transport<'_>,
+    op: OperationName,
+    project_id: Option<ProjectId>,
+    aggregate_id: Uuid,
+    new_revision: Revision,
+) {
+    match op {
+        OperationName::CreateWorkflowDraft
+        | OperationName::SaveWorkflowDraft
+        | OperationName::ValidateWorkflowDraft
+        | OperationName::NormalizeWorkflowDraft
+        | OperationName::DraftWorkflowFromIntent
+        | OperationName::SimulateWorkflow
+        | OperationName::PublishWorkflowVersion
+        | OperationName::CreateRun
+        | OperationName::StartRun
+        | OperationName::PauseRun
+        | OperationName::ResumeRun
+        | OperationName::CancelRun
+        | OperationName::AcceptStep
+        | OperationName::RequestCorrection
+        | OperationName::BindRole => {
+            let _ = request_query(
+                transport,
+                OperationName::ListWorkflows,
+                project_id,
+                Map::new(),
+            );
+            let _ = request_query(
+                transport,
+                OperationName::GetOverview,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::CreateAutomationDraft
+        | OperationName::SaveAutomationDraft
+        | OperationName::ValidateAutomationDraft
+        | OperationName::EvaluateAutomationDraft
+        | OperationName::LearnAutomation
+        | OperationName::PublishAutomationVersion
+        | OperationName::DeprecateAutomationVersion
+        | OperationName::RevokeAutomationVersion
+        | OperationName::ImportAutomationData
+        | OperationName::ValidateAutomationData
+        | OperationName::RepairAutomation => {
+            let _ = request_query(
+                transport,
+                OperationName::SearchAutomations,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::CreateSkillDraft
+        | OperationName::SaveSkillDraft
+        | OperationName::ValidateSkill
+        | OperationName::RequestSkillEvaluation
+        | OperationName::PublishSkillVersion
+        | OperationName::DeprecateSkillVersion
+        | OperationName::RevokeSkillVersion => {
+            let _ = request_query(
+                transport,
+                OperationName::SearchSkills,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::CreateRoleDraft
+        | OperationName::SaveRoleDraft
+        | OperationName::ValidateRole
+        | OperationName::PublishRoleVersion
+        | OperationName::DeprecateRoleVersion
+        | OperationName::RevokeRoleVersion => {
+            let _ = request_query(
+                transport,
+                OperationName::SearchRoles,
+                project_id,
+                Map::new(),
+            );
+        }
+        _ => emit_refresh_queries_ops(transport, op, project_id, aggregate_id, new_revision),
+    }
+}
+
+fn emit_refresh_queries_ops(
+    transport: Transport<'_>,
+    op: OperationName,
+    project_id: Option<ProjectId>,
+    aggregate_id: Uuid,
+    new_revision: Revision,
+) {
+    match op {
+        OperationName::DeclareWorkIntent
+        | OperationName::DiscoverResources
+        | OperationName::RecordDiscoveryDecision
+        | OperationName::AttachDiscoveryReceipt
+        | OperationName::RebuildIndex
+        | OperationName::AssignResource
+        | OperationName::AssignDocumentScope
+        | OperationName::ConfigureWatch
+        | OperationName::RemoveAssignment
+        | OperationName::RefreshResource => {
+            let _ = request_query(
+                transport,
+                OperationName::SearchKnowledge,
+                project_id,
+                Map::new(),
+            );
+            let _ = request_query(
+                transport,
+                OperationName::ListAssignments,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::CreateReportSnapshot
+        | OperationName::ExportReport
+        | OperationName::ExportBundle => {
+            let _ = request_query(
+                transport,
+                OperationName::ListReports,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::AcquireTerminal
+        | OperationName::SendTerminalInput
+        | OperationName::ResizeTerminal
+        | OperationName::ReleaseTerminal
+        | OperationName::StopProcess
+        | OperationName::ReconcileProcess => {
+            let _ = request_query(
+                transport,
+                OperationName::ListProcesses,
+                project_id,
+                Map::new(),
+            );
+            let _ = request_query(
+                transport,
+                OperationName::DiscoverTerminals,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::SetProviderProfile
+        | OperationName::TestProviderProfile
+        | OperationName::ConnectAccount
+        | OperationName::CancelAccountConnection
+        | OperationName::DisconnectAccount
+        | OperationName::TestConnectorAccount
+        | OperationName::SetPolicy
+        | OperationName::ConfigureGuard
+        | OperationName::SetSettings
+        | OperationName::SetSecretReference
+        | OperationName::RevokeSecretReference
+        | OperationName::BeginSecretImport => {
+            crate::spaces::settings::emit_settings_refresh_for_op(
+                transport,
+                op,
+                project_id,
+                aggregate_id,
+                new_revision,
+            );
+        }
+        _ => {
+            let _ = request_query(transport, OperationName::GetDaemonStatus, None, Map::new());
+            let _ = request_query(transport, OperationName::InspectRecovery, None, Map::new());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommandFormState;
+    use crate::state::TuiState;
+    use crate::terminal::TerminalCapabilities;
+    use unleash_protocol::{OperationKind, OperationName};
+
+    #[test]
+    fn all_107_non_secret_client_commands_build_valid_forms() {
+        let state = TuiState::new(TerminalCapabilities::default());
+        let mut count = 0usize;
+        for op in OperationName::all_operations() {
+            if op.kind() == OperationKind::Command
+                && op.is_exposed_to_gui()
+                && *op != OperationName::BeginSecretImport
+            {
+                let form = CommandFormState::open_operation(&state, *op)
+                    .unwrap_or_else(|| panic!("formulaire manquant pour {}", op.as_str()));
+                assert_eq!(form.target_operation(), Some(*op));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 107);
+    }
+}

@@ -618,7 +618,7 @@ fn read_style(state: &TuiState) -> Style {
 }
 
 fn hints_line() -> String {
-    String::from("p: pause · i: détail · ?: aide")
+    String::from("c: créer projet · G: créer goal · p: pause · g: Q-20 · i: détail · ?: aide")
 }
 
 fn detail_lines(state: &TuiState) -> Vec<Line<'static>> {
@@ -808,8 +808,25 @@ pub(super) fn handle_navigation_key(
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
     match key.code {
         KeyCode::Char('p') if plain => request(state, MissionAction::Pause, transport),
+        KeyCode::Char('c') if plain => {
+            open_overview_command_drawer(state, OperationName::CreateProject)
+        }
+        KeyCode::Char('G') if plain => {
+            open_overview_command_drawer(state, OperationName::CreateGoal)
+        }
         _ => KeyFlow::Unhandled,
     }
+}
+
+fn open_overview_command_drawer(state: &mut TuiState, op: OperationName) -> KeyFlow {
+    if let Some(drawer) = crate::spaces::command_form::CommandFormState::open_operation(state, op) {
+        state.status_line = format!(
+            "Formulaire {} — Tab: champ · Entrée: éditer · Ctrl+S: soumettre · Esc: fermer",
+            op.as_str()
+        );
+        state.command_drawer = Some(drawer);
+    }
+    KeyFlow::Handled
 }
 
 /// Lignes courtes d'une liste, avec la sélection marquée.

@@ -75,7 +75,9 @@ fn draw_inner(frame: &mut Frame<'_>, state: &mut TuiState, area: Rect) {
 
     draw_footer(frame, footer_area, state);
 
-    if state.mode == InputMode::Palette {
+    if state.mode == InputMode::Navigation && state.command_drawer.is_some() {
+        spaces::command_form::CommandFormState::draw(frame, area, state);
+    } else if state.mode == InputMode::Palette {
         draw_palette_overlay(frame, area, state);
     } else if state.mode == InputMode::Help {
         draw_help_overlay(frame, area, state);
@@ -216,6 +218,11 @@ fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         lines.extend(shell::linear_lines(state));
     } else {
         lines.extend(spaces::linear_lines(state, area));
+        if state.mode == InputMode::Navigation
+            && let Some(drawer) = &state.command_drawer
+        {
+            lines.extend(drawer.linear_lines());
+        }
     }
     lines.push(Line::from(format!(
         "Statut: {}",

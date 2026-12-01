@@ -13,6 +13,7 @@ use ratatui::text::Line;
 use serde_json::{Map, Value, json};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::OperationName;
+use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::editor::TuiEditor;
@@ -159,16 +160,24 @@ pub const Q20_CATALOG: [CatalogTemplateQ20; 6] = [
 pub struct GuidedTemplateEntry {
     /// Identifiant canonique (`template.reconcile-csv`, etc.).
     pub id: String,
-    /// Titre lisible.
+    /// Identifiant versionné du template (`template.reconcile-csv@1`).
+    pub version_id: String,
+    /// Empreinte SHA-256 du template si fournie par le catalogue daemon.
+    pub digest: Option<String>,
+    /// Titre lisible (`label` ou `title`).
     pub title: String,
     /// Politique de modèle (`forbidden` ou `allowed_bounded`).
     pub model_policy: String,
+    /// Mode guidé d'origine (`forbidden`, `supervised`, `dev_workflow`).
+    pub mode: String,
     /// Indique si ce template est recommandé par défaut sur un profil vierge.
     pub recommended_default: bool,
     /// Détail ou notes de politique/plafond.
     pub details: String,
     /// Prérequis éventuellement manquants (jamais masqués).
     pub missing_prerequisites: Vec<String>,
+    /// Sources requises déclarées par le template.
+    pub required_sources: Vec<String>,
 }
 
 /// Construit le catalogue `Q-20` initial à partir de l'unique table canonique [`Q20_CATALOG`].
@@ -178,8 +187,15 @@ pub fn default_q20_templates() -> Vec<GuidedTemplateEntry> {
         .iter()
         .map(|tpl| GuidedTemplateEntry {
             id: tpl.id.to_owned(),
+            version_id: format!("{}@1", tpl.id),
+            digest: None,
             title: tpl.summary.to_owned(),
             model_policy: tpl.policy.as_str().to_owned(),
+            mode: if tpl.policy == AutomationModelPolicy::Forbidden {
+                String::from("forbidden")
+            } else {
+                String::from("supervised")
+            },
             recommended_default: tpl.default_recommended,
             details: tpl.details.to_owned(),
             missing_prerequisites: tpl
@@ -187,50 +203,89 @@ pub fn default_q20_templates() -> Vec<GuidedTemplateEntry> {
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
+            required_sources: Vec::new(),
         })
         .collect()
+}
+
+fn str_list_field(item: &Value, key: &str) -> Vec<String> {
+    item.get(key)
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(sanitize_single_line)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Analyse la réponse `ListGuidedTemplates` sans jamais supposer d'éléments manquants.
 pub(crate) fn parse_guided_templates(result: &Value) -> Option<Vec<GuidedTemplateEntry>> {
     let arr = result
-        .get("templates")
+        .get("items")
         .and_then(Value::as_array)
+        .or_else(|| result.get("templates").and_then(Value::as_array))
         .or_else(|| result.as_array())?;
     let parsed: Vec<GuidedTemplateEntry> = arr
         .iter()
         .filter_map(|item| {
             let id = item.get("template_id").and_then(Value::as_str)?;
-            let title = item.get("title").and_then(Value::as_str).unwrap_or(id);
-            let model_policy = item
-                .get("model_policy")
+            let version = item.get("version").and_then(Value::as_u64).unwrap_or(1);
+            let version_id = item
+                .get("template_version_id")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("{id}@{version}"), sanitize_single_line);
+            let digest = item
+                .get("digest")
+                .and_then(Value::as_str)
+                .map(sanitize_single_line);
+            let title = item
+                .get("label")
+                .or_else(|| item.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            let mode = item
+                .get("mode")
+                .or_else(|| item.get("model_policy"))
                 .and_then(Value::as_str)
                 .unwrap_or("forbidden");
+            let model_policy =
+                item.get("model_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or(match mode {
+                        "forbidden" | "replay_forbidden" | "replay" => "forbidden",
+                        _ => "allowed_bounded",
+                    });
             let recommended = item
                 .get("recommended")
                 .and_then(Value::as_bool)
                 .unwrap_or(id == "template.reconcile-csv");
             let details = item
-                .get("details")
+                .get("description")
+                .or_else(|| item.get("details"))
                 .and_then(Value::as_str)
                 .unwrap_or("Catalogue Q-20 lu depuis le daemon");
-            let missing = item
-                .get("missing_prerequisites")
-                .and_then(Value::as_array)
-                .map(|list| {
-                    list.iter()
-                        .filter_map(Value::as_str)
-                        .map(sanitize_single_line)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+            let missing = if item.get("missing_prerequisites").is_some() {
+                str_list_field(item, "missing_prerequisites")
+            } else if status == "needs_prerequisites" {
+                str_list_field(item, "prerequisites")
+            } else {
+                Vec::new()
+            };
+            let required_sources = str_list_field(item, "required_sources");
             Some(GuidedTemplateEntry {
                 id: sanitize_single_line(id),
+                version_id,
+                digest,
                 title: sanitize_single_line(title),
                 model_policy: sanitize_single_line(model_policy),
+                mode: sanitize_single_line(mode),
                 recommended_default: recommended,
                 details: sanitize_single_line(details),
                 missing_prerequisites: missing,
+                required_sources,
             })
         })
         .collect();
@@ -246,6 +301,10 @@ pub(crate) fn parse_guided_templates(result: &Value) -> Option<Vec<GuidedTemplat
 pub struct DryRunSummary {
     /// Identifiant du draft évalué.
     pub draft_id: String,
+    /// Identifiant de l'étape humaine suspendue (`step_instances.step_id`) si présent.
+    pub step_id: Option<String>,
+    /// Identifiant du run associé si présent.
+    pub run_id: Option<String>,
     /// Cible déclarée (`fixture`, `test`, `live`).
     pub target: String,
     /// Verdict (`ready`, `invalid_csv`, `waiting_evidence`).
@@ -504,93 +563,104 @@ impl AutomationsState {
                     self.selected_template = 0;
                     self.load_state = SpaceLoadState::Ready;
                 }
-                None
             }
-            OperationName::SearchAutomations => {
-                if let Some(arr) = result
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array())
-                {
-                    self.published_automations = arr
-                        .iter()
-                        .filter_map(|item| item.get("automation_id").and_then(Value::as_str))
-                        .map(sanitize_single_line)
-                        .collect();
-                    self.load_state = SpaceLoadState::Ready;
-                }
-                None
-            }
-            OperationName::GetAutomationDataRevision => {
-                self.csv_revision_digest = result
-                    .get("digest")
-                    .and_then(Value::as_str)
-                    .map(sanitize_single_line);
-                if let Some(errs) = result.get("errors").and_then(Value::as_array) {
-                    self.csv_diagnostics = errs
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(sanitize_single_line)
-                        .collect();
-                }
-                self.load_state = SpaceLoadState::Ready;
-                None
-            }
-            OperationName::GetAutomationEvaluation => {
-                self.dry_run = Some(DryRunSummary {
-                    draft_id: result
-                        .get("draft_id")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("draft"), sanitize_single_line),
-                    target: result
-                        .get("target")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("fixture"), sanitize_single_line),
-                    verdict: result
-                        .get("verdict")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("pending"), sanitize_single_line),
-                    detail: result
-                        .get("detail")
-                        .and_then(Value::as_str)
-                        .map_or_else(String::new, sanitize_single_line),
-                    revision: Revision::new(
-                        result.get("revision").and_then(Value::as_u64).unwrap_or(0),
-                    ),
-                });
-                self.load_state = SpaceLoadState::Ready;
-                None
-            }
-            OperationName::GetWorkflowDraft => {
-                if let Some(id) = result.get("draft_id").and_then(Value::as_str) {
-                    self.workflow_draft.draft_id = Some(sanitize_single_line(id));
-                }
-                if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
-                    self.workflow_draft.draft_revision = Revision::new(rev);
-                }
-                if let Some(text) = result.get("text").and_then(Value::as_str) {
-                    text.clone_into(&mut self.workflow_draft.draft_text);
-                }
-                self.load_state = SpaceLoadState::Ready;
-                None
-            }
-            OperationName::GetWorkflowValidation => {
-                self.workflow_draft.validation_report_id = result
-                    .get("validation_report_id")
-                    .and_then(Value::as_str)
-                    .map(sanitize_single_line);
-                self.workflow_draft.normalized_digest = result
-                    .get("normalized_digest")
-                    .and_then(Value::as_str)
-                    .map(sanitize_single_line);
-                if let Some(st) = result.get("status").and_then(Value::as_str) {
-                    self.workflow_draft.validation_status = sanitize_single_line(st);
-                }
-                self.load_state = SpaceLoadState::Ready;
-                None
-            }
-            _ => None,
+            OperationName::SearchAutomations => self.project_search_automations(result),
+            OperationName::GetAutomationDataRevision => self.project_data_revision(result),
+            OperationName::GetAutomationEvaluation => self.project_dry_run_evaluation(result),
+            OperationName::GetWorkflowDraft => self.project_workflow_draft(result),
+            OperationName::GetWorkflowValidation => self.project_workflow_validation(result),
+            _ => {}
         }
+        None
+    }
+
+    fn project_search_automations(&mut self, result: &Value) {
+        if let Some(arr) = result
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        {
+            self.published_automations = arr
+                .iter()
+                .filter_map(|item| item.get("automation_id").and_then(Value::as_str))
+                .map(sanitize_single_line)
+                .collect();
+            self.load_state = SpaceLoadState::Ready;
+        }
+    }
+
+    fn project_data_revision(&mut self, result: &Value) {
+        self.csv_revision_digest = result
+            .get("digest")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
+        if let Some(errs) = result.get("errors").and_then(Value::as_array) {
+            self.csv_diagnostics = errs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(sanitize_single_line)
+                .collect();
+        }
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_dry_run_evaluation(&mut self, result: &Value) {
+        self.dry_run = Some(DryRunSummary {
+            draft_id: result
+                .get("draft_id")
+                .and_then(Value::as_str)
+                .map_or_else(|| String::from("draft"), sanitize_single_line),
+            step_id: result
+                .get("step_id")
+                .and_then(Value::as_str)
+                .map(sanitize_single_line),
+            run_id: result
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(sanitize_single_line),
+            target: result
+                .get("target")
+                .and_then(Value::as_str)
+                .map_or_else(|| String::from("fixture"), sanitize_single_line),
+            verdict: result
+                .get("verdict")
+                .and_then(Value::as_str)
+                .map_or_else(|| String::from("pending"), sanitize_single_line),
+            detail: result
+                .get("detail")
+                .and_then(Value::as_str)
+                .map_or_else(String::new, sanitize_single_line),
+            revision: Revision::new(result.get("revision").and_then(Value::as_u64).unwrap_or(0)),
+        });
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_workflow_draft(&mut self, result: &Value) {
+        if let Some(id) = result.get("draft_id").and_then(Value::as_str) {
+            self.workflow_draft.draft_id = Some(sanitize_single_line(id));
+        }
+        if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
+            self.workflow_draft.draft_revision = Revision::new(rev);
+        }
+        if let Some(text) = result.get("text").and_then(Value::as_str) {
+            text.clone_into(&mut self.workflow_draft.draft_text);
+        }
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_workflow_validation(&mut self, result: &Value) {
+        self.workflow_draft.validation_report_id = result
+            .get("validation_report_id")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
+        self.workflow_draft.normalized_digest = result
+            .get("normalized_digest")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
+        if let Some(st) = result.get("status").and_then(Value::as_str) {
+            self.workflow_draft.validation_status = sanitize_single_line(st);
+        }
+        self.load_state = SpaceLoadState::Ready;
     }
 }
 
@@ -752,8 +822,38 @@ fn queue_dry_run_evaluation(state: &mut TuiState) {
         state.status_line = String::from("Aucun gabarit Q-20 sélectionné pour dry-run");
         return;
     };
+    let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
+    let draft = &state.spaces.automations.workflow_draft;
+    let draft_id_opt = draft
+        .draft_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .filter(|u| !u.is_nil());
+    let aggregate_id = draft_id_opt.unwrap_or_else(|| resolve_aggregate_id(None, project_id));
+    let expected_rev = if draft_id_opt.is_some() {
+        draft.draft_revision
+    } else {
+        state.draft_base_revision
+    };
+    let automation_mode = if tpl.model_policy == AutomationModelPolicy::Forbidden.as_str() {
+        "replay"
+    } else {
+        "supervised"
+    };
     let mut payload = Map::new();
+    payload.insert(
+        String::from("draft_id"),
+        Value::String(aggregate_id.to_string()),
+    );
+    payload.insert(
+        String::from("draft_revision"),
+        Value::from(expected_rev.as_u64().max(1)),
+    );
     payload.insert(String::from("template_id"), Value::String(tpl.id.clone()));
+    payload.insert(
+        String::from("automation_mode"),
+        Value::String(String::from(automation_mode)),
+    );
     payload.insert(
         String::from("target"),
         Value::String(String::from("fixture")),
@@ -762,15 +862,13 @@ fn queue_dry_run_evaluation(state: &mut TuiState) {
         String::from("model_policy"),
         Value::String(tpl.model_policy),
     );
-    let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = resolve_aggregate_id(None, project_id);
     let confirm = PendingConfirmation::new(
         OperationName::EvaluateAutomationDraft,
         tpl.id,
         "Évaluer en dry-run sur cible fixture sans effet réel ni StartRun",
         project_id,
         aggregate_id,
-        state.draft_base_revision,
+        expected_rev,
         payload,
     );
     state.status_line = confirm.banner_line();
@@ -783,19 +881,41 @@ fn queue_accept_human_checkpoint(state: &mut TuiState) {
             String::from("Aucun checkpoint humain en attente (AUTOMATION_HUMAN_STEP_REQUIRED)");
         return;
     };
+    let Some(step_uuid) = eval
+        .step_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .filter(|u| !u.is_nil())
+    else {
+        state.status_line =
+            String::from("AcceptStep bloqué : aucun step_id UUID valide dans le dernier dry-run");
+        return;
+    };
     let mut payload = Map::new();
+    payload.insert(
+        String::from("step_id"),
+        Value::String(step_uuid.to_string()),
+    );
+    if let Some(rid) = eval
+        .run_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .filter(|u| !u.is_nil())
+    {
+        payload.insert(String::from("run_id"), Value::String(rid.to_string()));
+    }
+    payload.insert(String::from("step_attempt"), Value::from(1u64));
     payload.insert(
         String::from("reason"),
         Value::String(String::from("AUTOMATION_HUMAN_STEP_REQUIRED")),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = resolve_aggregate_id(Some(&eval.draft_id), project_id);
     let confirm = PendingConfirmation::new(
         OperationName::AcceptStep,
-        eval.draft_id,
+        step_uuid.to_string(),
         "Accepter explicitement l'étape humaine suspendue (AcceptStep)",
         project_id,
-        aggregate_id,
+        step_uuid,
         eval.revision,
         payload,
     );
@@ -1003,8 +1123,12 @@ fn dry_run_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
     }
     if let Some(eval) = &auto.dry_run {
         lines.push(Line::from(format!(
-            "Dry-run {} (cible {}) : {} — {}",
-            eval.draft_id, eval.target, eval.verdict, eval.detail
+            "Dry-run {} (cible {}, step {}) : {} — {}",
+            eval.draft_id,
+            eval.target,
+            eval.step_id.as_deref().unwrap_or("-"),
+            eval.verdict,
+            eval.detail
         )));
     } else {
         lines.push(Line::from(

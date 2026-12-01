@@ -138,6 +138,13 @@ impl Workflows {
         });
     }
 
+    pub(crate) fn selected_run(&self) -> Option<(ProjectId, RunId, unleash_domain::Revision)> {
+        let page = self.page.as_ref()?;
+        let runs = page.runs.ready()?;
+        let item = runs.items.get(page.selection)?;
+        Some((page.project.id, item.run_id, item.revision))
+    }
+
     pub(crate) fn projects_read(
         &mut self,
         result: Result<(Value, Option<EventCursor>), String>,

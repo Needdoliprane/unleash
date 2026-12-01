@@ -212,6 +212,8 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
     auto.csv_revision_digest = Some(String::from("sha256:csvrev01"));
     auto.dry_run = Some(DryRunSummary {
         draft_id: String::from("draft-csv"),
+        run_id: None,
+        step_id: None,
         target: String::from("fixture"),
         verdict: String::from("waiting_evidence"),
         detail: String::from("AUTOMATION_HUMAN_STEP_REQUIRED"),
