@@ -874,7 +874,7 @@ fn run_supervised_dry_run(
     };
     let mut sup_gate = match ModelDispatchGate::bounded(
         ExecutionMode::SupervisedBlocks,
-        budget.max_supervisor_calls,
+        u64::from(budget.max_supervisor_calls),
         budget.max_cost_microusd,
         &mut dry_sup_port,
     ) {

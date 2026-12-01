@@ -192,15 +192,29 @@ impl EffectBarrierRegistry {
     /// ou [`AutomationError::ContractViolation`] s'il a déjà abouti à `ObservedSuccess`.
     pub fn ensure_dispatchable(&self, effect_key: &str) -> Result<(), AutomationError> {
         match self.effects.get(effect_key) {
-            Some(ActionState::OutcomeUnknown | ActionState::InFlight) => {
-                Err(AutomationError::UnresolvedEffect {
-                    effect_key: self.preferred_reconcile_key(effect_key),
-                })
-            }
+            Some(
+                ActionState::Dispatching
+                | ActionState::InFlight
+                | ActionState::OutcomeUnknown
+                | ActionState::CancelRequested,
+            ) => Err(AutomationError::UnresolvedEffect {
+                effect_key: self.preferred_reconcile_key(effect_key),
+            }),
             Some(ActionState::ObservedSuccess) => Err(AutomationError::ContractViolation {
                 reason: format!("effet `{effect_key}` déjà confirmé réussi ; répétition interdite"),
             }),
-            _ => Ok(()),
+            Some(ActionState::Denied) => Err(AutomationError::PermissionDenied {
+                reason: format!("effet `{effect_key}` formellement refusé"),
+            }),
+            None
+            | Some(
+                ActionState::Prepared
+                | ActionState::Authorizing
+                | ActionState::ApprovalRequired
+                | ActionState::Authorized
+                | ActionState::ObservedFailure
+                | ActionState::Cancelled,
+            ) => Ok(()),
         }
     }
 
@@ -764,12 +778,17 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
         ));
     }
 
-    // Pré-contrôle strict : tout effet `OutcomeUnknown` ou `InFlight` sur le jeu fourni bloque
+    // Pré-contrôle strict : tout effet `OutcomeUnknown` / en vol sur le jeu fourni bloque
     // immédiatement avant la moindre invocation externe (`REQ-AUTO-011`, R1).
     for item_effect_key in &item_keys {
         if matches!(
             effect_barrier.state(item_effect_key),
-            Some(ActionState::OutcomeUnknown | ActionState::InFlight)
+            Some(
+                ActionState::Dispatching
+                    | ActionState::InFlight
+                    | ActionState::OutcomeUnknown
+                    | ActionState::CancelRequested
+            )
         ) {
             return Err(AutomationError::UnresolvedEffect {
                 effect_key: effect_barrier.preferred_reconcile_key(item_effect_key),
@@ -798,12 +817,30 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
                     batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
                     continue;
                 }
-                Some(ActionState::OutcomeUnknown | ActionState::InFlight) => {
+                Some(
+                    ActionState::Dispatching
+                    | ActionState::InFlight
+                    | ActionState::OutcomeUnknown
+                    | ActionState::CancelRequested,
+                ) => {
                     return Err(AutomationError::UnresolvedEffect {
                         effect_key: effect_barrier.preferred_reconcile_key(item_effect_key),
                     });
                 }
-                None | Some(ActionState::ObservedFailure) => {}
+                Some(ActionState::Denied) => {
+                    return Err(AutomationError::PermissionDenied {
+                        reason: format!("effet `{item_effect_key}` formellement refusé"),
+                    });
+                }
+                None
+                | Some(
+                    ActionState::Prepared
+                    | ActionState::Authorizing
+                    | ActionState::ApprovalRequired
+                    | ActionState::Authorized
+                    | ActionState::ObservedFailure
+                    | ActionState::Cancelled,
+                ) => {}
             }
 
             let outcome = action_port.execute_item(body_step_id, item_index, item, scope_key)?;

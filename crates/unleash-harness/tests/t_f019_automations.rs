@@ -2231,9 +2231,7 @@ fn t_f019_001_replay_vs_supervised_block_frequency_and_decisions() {
         .expect("ConfirmedSuccess sans échec partiel place le bloc en attente de réobservation");
     assert_eq!(ses_mech.next_block_index(), 0);
     assert!(ses_mech.completed_blocks().is_empty());
-    let obs_after_reconcile = ses_mech
-        .last_observation()
-        .expect("observation conservée");
+    let obs_after_reconcile = ses_mech.last_observation().expect("observation conservée");
     assert_eq!(obs_after_reconcile.outcome, ObservationOutcome::Unknown);
     assert!(!obs_after_reconcile.safe_to_continue);
     assert!(matches!(

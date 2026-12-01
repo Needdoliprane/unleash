@@ -1199,7 +1199,10 @@ impl SupervisionSession {
             &self.state,
             SupervisionState::SuspendedFailure { code, .. } if code == "REOBSERVATION_REQUIRED"
         ) || (self.any_confirmed_success_in_block
-            && matches!(self.state, SupervisionState::AwaitingSupervisorDecision { .. }));
+            && matches!(
+                self.state,
+                SupervisionState::AwaitingSupervisorDecision { .. }
+            ));
         if !awaiting_reobs {
             return Err(AutomationError::ContractViolation {
                 reason: "aucune réobservation de bloc réconcilié attendue dans l'état courant"
@@ -1211,8 +1214,9 @@ impl SupervisionSession {
             || observation.outcome == ObservationOutcome::Unknown
         {
             return Err(AutomationError::ContractViolation {
-                reason: "la réobservation après réconciliation exige une issue et des effets connus"
-                    .to_owned(),
+                reason:
+                    "la réobservation après réconciliation exige une issue et des effets connus"
+                        .to_owned(),
             });
         }
         if self.iterations_used >= self.budget.max_iterations {
