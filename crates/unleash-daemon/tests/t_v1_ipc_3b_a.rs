@@ -1164,7 +1164,10 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
             json!({"repo_id": "repo-a", "base_ref": "HEAD~1", "target_ref": "HEAD", "page_size": 200}),
         )
         .await;
-    assert!(diff_large.truncated, "diff > 512 KiB doit marquer truncated=true (M3)");
+    assert!(
+        diff_large.truncated,
+        "diff > 512 KiB doit marquer truncated=true (M3)"
+    );
 
     let (_, diff_snaps): (_, GetWorkspaceDiffResponse) = h
         .query_ok(
@@ -1329,12 +1332,21 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         }),
     );
     let run_stop_rcpt = h.admin.send_command(&cmd_stop_by_run).await.unwrap();
-    assert_eq!(run_stop_rcpt.aggregate_id.to_string(), proc_run_target.process_id);
+    assert_eq!(
+        run_stop_rcpt.aggregate_id.to_string(),
+        proc_run_target.process_id
+    );
 
     // Vérifier qu'une erreur RPC process-host journalise et crée une alerte visible (E7)
     let term_a_broken = TerminalId::from_u128(0x3ba2_0095);
     let proc_broken = h
-        .acquire_live_terminal(PROJECT_A, fx.mission_a, term_a_broken, 2, "shell-broken-host")
+        .acquire_live_terminal(
+            PROJECT_A,
+            fx.mission_a,
+            term_a_broken,
+            2,
+            "shell-broken-host",
+        )
         .await;
     if let Some(ref host_id) = proc_broken.host_id {
         let sock_path = h
@@ -1358,7 +1370,12 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
     );
     h.admin.send_command(&cmd_stop_broken).await.unwrap();
     let (_, alerts_after_host_err): (_, ListAlertsResponse) = h
-        .query_ok(true, "ListAlerts", Some(PROJECT_A), json!({"state": "active"}))
+        .query_ok(
+            true,
+            "ListAlerts",
+            Some(PROJECT_A),
+            json!({"state": "active"}),
+        )
         .await;
     assert!(
         alerts_after_host_err
@@ -1520,7 +1537,10 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(live_objs, 1, "seule la compaction réussie doit laisser une référence CAS live (B2)");
+    assert_eq!(
+        live_objs, 1,
+        "seule la compaction réussie doit laisser une référence CAS live (B2)"
+    );
 }
 
 struct SecurityFixtureIds {
@@ -2295,7 +2315,11 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
     // Créer une copie corrompue (violation FK) dans backups/ pour tester check_fk = true sur RestoreBackup (E4)
     let corrupt_bkp_id = BackupId::from_u128(0x3ba5_0099);
     let src_dir = h.data.path().join("backups").join(backup_id.to_string());
-    let bad_dir = h.data.path().join("backups").join(corrupt_bkp_id.to_string());
+    let bad_dir = h
+        .data
+        .path()
+        .join("backups")
+        .join(corrupt_bkp_id.to_string());
     std::fs::create_dir_all(&bad_dir).unwrap();
     for entry in std::fs::read_dir(&src_dir).unwrap() {
         let entry = entry.unwrap();
@@ -2519,9 +2543,11 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
     // Vérifier persistance SQLite de daemon_state.mode = 'read_only_recovery' + restore_requests (E4)
     let ro = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let db_mode: String = ro
-        .query_row("SELECT mode FROM daemon_state WHERE singleton = 1", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT mode FROM daemon_state WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(db_mode, "read_only_recovery");
     let rr_state: String = ro
@@ -2716,22 +2742,102 @@ async fn adversarial_lineage_first_cross_evidence_and_resume_guards_ipc() {
 
     // E1 : Toutes les commandes doivent rejeter authority_generation obsolète EN PREMIER (avant NotFound/Scope/InvalidArg)
     let stale_cases = vec![
-        ("StopProcess", Some(PROJECT_A), missing_id, json!({"process_id": missing_id})),
-        ("RetireWorktree", Some(PROJECT_A), missing_id, json!({"worktree_id": missing_id.to_string()})),
-        ("RequestContextCompaction", Some(PROJECT_A), missing_id, json!({"session_id": missing_id})),
-        ("BeginSecretImport", Some(PROJECT_A), missing_id, json!({"namespace": "n", "purpose": "p", "target_kind": "k"})),
-        ("SetSecretReference", Some(PROJECT_A), missing_id, json!({"opaque_secret_ref": "keychain://x/y", "target_kind": "k", "target_id": "t"})),
-        ("RevokeSecretReference", Some(PROJECT_A), missing_id, json!({"secret_ref_id": missing_id.to_string()})),
-        ("ValidateBackup", None, missing_id, json!({"backup_id": missing_id})),
-        ("RestoreBackup", None, missing_id, json!({"backup_id": missing_id, "confirm_exclusive_recovery": false})),
-        ("ResolveActionApproval", Some(PROJECT_A), missing_id, json!({"action_id": missing_id, "approval_scope": "s", "payload_digest": Sha256Digest::from_bytes(b"p").as_prefixed_str(), "decision": "approve", "reason": "r"})),
-        ("ReconcileAction", Some(PROJECT_A), missing_id, json!({"action_id": missing_id, "outcome": "observation_unavailable", "reason": "r"})),
-        ("ResolveActionOutcome", Some(PROJECT_A), missing_id, json!({"action_id": missing_id, "disposition": "abandon_effect", "reason": "r"})),
-        ("ResumeRecoveredInvocation", Some(PROJECT_A), missing_id, json!({"invocation_id": missing_id, "reason": "r"})),
-        ("SuspendSubject", Some(PROJECT_A), missing_id, json!({"subject_kind": "agent", "reason": "r"})),
-        ("ResumeSubject", Some(PROJECT_A), missing_id, json!({"subject_kind": "agent", "reason": "r"})),
-        ("RevokeSubject", Some(PROJECT_A), missing_id, json!({"subject_kind": "agent", "reason": "r"})),
-        ("RecordDeclassificationDecision", Some(PROJECT_A), missing_id, json!({"sources": [{"source_ref": "project:3ba00001", "policy_before": "confidential", "policy_after": "project"}], "transformation": "redact", "destination": "profile:x", "content_digest": Sha256Digest::from_bytes(b"c").as_prefixed_str(), "scope": "session", "valid_until_ms": 4_102_444_800_000_i64, "justification": "j"})),
+        (
+            "StopProcess",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"process_id": missing_id}),
+        ),
+        (
+            "RetireWorktree",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"worktree_id": missing_id.to_string()}),
+        ),
+        (
+            "RequestContextCompaction",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"session_id": missing_id}),
+        ),
+        (
+            "BeginSecretImport",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"namespace": "n", "purpose": "p", "target_kind": "k"}),
+        ),
+        (
+            "SetSecretReference",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"opaque_secret_ref": "keychain://x/y", "target_kind": "k", "target_id": "t"}),
+        ),
+        (
+            "RevokeSecretReference",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"secret_ref_id": missing_id.to_string()}),
+        ),
+        (
+            "ValidateBackup",
+            None,
+            missing_id,
+            json!({"backup_id": missing_id}),
+        ),
+        (
+            "RestoreBackup",
+            None,
+            missing_id,
+            json!({"backup_id": missing_id, "confirm_exclusive_recovery": false}),
+        ),
+        (
+            "ResolveActionApproval",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"action_id": missing_id, "approval_scope": "s", "payload_digest": Sha256Digest::from_bytes(b"p").as_prefixed_str(), "decision": "approve", "reason": "r"}),
+        ),
+        (
+            "ReconcileAction",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"action_id": missing_id, "outcome": "observation_unavailable", "reason": "r"}),
+        ),
+        (
+            "ResolveActionOutcome",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"action_id": missing_id, "disposition": "abandon_effect", "reason": "r"}),
+        ),
+        (
+            "ResumeRecoveredInvocation",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"invocation_id": missing_id, "reason": "r"}),
+        ),
+        (
+            "SuspendSubject",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"subject_kind": "agent", "reason": "r"}),
+        ),
+        (
+            "ResumeSubject",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"subject_kind": "agent", "reason": "r"}),
+        ),
+        (
+            "RevokeSubject",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"subject_kind": "agent", "reason": "r"}),
+        ),
+        (
+            "RecordDeclassificationDecision",
+            Some(PROJECT_A),
+            missing_id,
+            json!({"sources": [{"source_ref": "project:3ba00001", "policy_before": "confidential", "policy_after": "project"}], "transformation": "redact", "destination": "profile:x", "content_digest": Sha256Digest::from_bytes(b"c").as_prefixed_str(), "scope": "session", "valid_until_ms": 4_102_444_800_000_i64, "justification": "j"}),
+        ),
     ];
     for (verb, proj, agg, payload) in stale_cases {
         let mut cmd = h.build_cmd(verb, proj, agg, Revision::INITIAL, payload);

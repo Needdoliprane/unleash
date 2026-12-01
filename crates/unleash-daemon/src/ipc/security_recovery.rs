@@ -1227,16 +1227,17 @@ fn resolve_secret_reference_metadata_conn(
                     .parse::<ProjectId>()
                     .is_ok_and(|p| allowed_set.contains(&p)))
         {
-            return Ok(Err(
-                not_found_projection("Référence secrète introuvable ou masquée").with_command_id(cid),
-            ));
+            return Ok(Err(not_found_projection(
+                "Référence secrète introuvable ou masquée",
+            )
+            .with_command_id(cid)));
         }
         if let Some(pid) = cmd_project {
             if ex_sk != "project" || ex_sid != pid.to_string() {
-                return Ok(Err(
-                    not_found_projection("Référence secrète introuvable ou masquée")
-                        .with_command_id(cid),
-                ));
+                return Ok(Err(not_found_projection(
+                    "Référence secrète introuvable ou masquée",
+                )
+                .with_command_id(cid)));
             }
         } else if ex_sk == "project" && (scope_kind != "project" || scope_id != ex_sid) {
             return Ok(Err(invalid_command_arg(
@@ -1889,7 +1890,8 @@ async fn handle_validate_backup(
             WireCommandPreflight::Replay(replay) => return Ok(replay),
             WireCommandPreflight::Proceed(d) => d,
         };
-    let backup_id = validate_global_backup_command(session, cmd, payload.backup_id, "ValidateBackup")?;
+    let backup_id =
+        validate_global_backup_command(session, cmd, payload.backup_id, "ValidateBackup")?;
     let store = Arc::clone(&state.store);
     let actor_id = session.actor_id.clone();
     let actor_ref = session.actor_ref.clone();
@@ -2190,7 +2192,8 @@ async fn handle_restore_backup(
             WireCommandPreflight::Replay(replay) => return Ok(replay),
             WireCommandPreflight::Proceed(d) => d,
         };
-    let backup_id = validate_global_backup_command(session, cmd, payload.backup_id, "RestoreBackup")?;
+    let backup_id =
+        validate_global_backup_command(session, cmd, payload.backup_id, "RestoreBackup")?;
     if !payload.confirm_exclusive_recovery {
         return Err(invalid_command_arg(
             cid,
@@ -2566,16 +2569,11 @@ async fn handle_reconcile_action(
 
     let precheck = tokio::task::spawn_blocking(move || {
         store.read_snapshot(move |conn, _ctx| {
-            let entity_proj = match resolve_action_project_conn(
-                conn,
-                cid,
-                aid,
-                cmd_proj,
-                allowed.as_ref(),
-            )? {
-                Ok(p) => p,
-                Err(ipc) => return Ok(Err(ipc)),
-            };
+            let entity_proj =
+                match resolve_action_project_conn(conn, cid, aid, cmd_proj, allowed.as_ref())? {
+                    Ok(p) => p,
+                    Err(ipc) => return Ok(Err(ipc)),
+                };
             Ok(Ok(resolve_reconcile_evidence_conn(
                 conn,
                 outcome,
@@ -2859,24 +2857,27 @@ fn precheck_resume_invocation_conn(
         )
         .optional()?;
     let Some((proj_opt, stored_man_id)) = inv_row else {
-        return Ok(Err(
-            not_found_projection("Invocation introuvable ou masquée").with_command_id(cid)
-        ));
+        return Ok(Err(not_found_projection(
+            "Invocation introuvable ou masquée",
+        )
+        .with_command_id(cid)));
     };
     let entity_proj = parse_opt_project_id(proj_opt.as_deref())?;
     if let Some(allowed_set) = allowed
         && !entity_proj.is_some_and(|p| allowed_set.contains(&p))
     {
-        return Ok(Err(
-            not_found_projection("Invocation introuvable ou masquée").with_command_id(cid)
-        ));
+        return Ok(Err(not_found_projection(
+            "Invocation introuvable ou masquée",
+        )
+        .with_command_id(cid)));
     }
     if let Some(pid) = cmd_proj
         && entity_proj != Some(pid)
     {
-        return Ok(Err(
-            not_found_projection("Invocation introuvable ou masquée").with_command_id(cid)
-        ));
+        return Ok(Err(not_found_projection(
+            "Invocation introuvable ou masquée",
+        )
+        .with_command_id(cid)));
     }
 
     if let Some(expected_man) = ctx_man
@@ -3217,9 +3218,7 @@ async fn resolve_subject_kind_and_ownership(
     eff_scope_kind: &str,
     eff_scope_id: &str,
 ) -> Result<SubjectKind, IpcError> {
-    let explicit_kind = raw_kind
-        .map(|s| parse_subject_kind(s, cid))
-        .transpose()?;
+    let explicit_kind = raw_kind.map(|s| parse_subject_kind(s, cid)).transpose()?;
     let store = Arc::clone(&state.store);
     let sid_lookup = subject_id.to_owned();
     let agg_s = agg_id.to_string();
@@ -3243,19 +3242,17 @@ async fn resolve_subject_kind_and_ownership(
             };
             let effective = match explicit_kind {
                 Some(k) => Some(k),
-                None => inferred
-                    .as_deref()
-                    .and_then(|raw| match raw {
-                        "agent" => Some(SubjectKind::Agent),
-                        "actor" => Some(SubjectKind::Actor),
-                        "provider_account" => Some(SubjectKind::ProviderAccount),
-                        "connector_account" => Some(SubjectKind::ConnectorAccount),
-                        "skill" => Some(SubjectKind::Skill),
-                        "automation" => Some(SubjectKind::Automation),
-                        "client" => Some(SubjectKind::Client),
-                        "workflow" => Some(SubjectKind::Workflow),
-                        _ => None,
-                    }),
+                None => inferred.as_deref().and_then(|raw| match raw {
+                    "agent" => Some(SubjectKind::Agent),
+                    "actor" => Some(SubjectKind::Actor),
+                    "provider_account" => Some(SubjectKind::ProviderAccount),
+                    "connector_account" => Some(SubjectKind::ConnectorAccount),
+                    "skill" => Some(SubjectKind::Skill),
+                    "automation" => Some(SubjectKind::Automation),
+                    "client" => Some(SubjectKind::Client),
+                    "workflow" => Some(SubjectKind::Workflow),
+                    _ => None,
+                }),
             };
             let ok = match effective {
                 Some(k) => check_subject_entity_project_conn(conn, k, &sid_lookup, &sk_c, &sid_c)?,
@@ -3423,7 +3420,9 @@ fn check_resolved_ref_allowed(
             if allowed.is_some() && cmd_project.is_none() {
                 return Err(access_denied_cmd(
                     cid,
-                    &format!("Référence globale '{ref_label}' interdite sans contexte projet autorisé"),
+                    &format!(
+                        "Référence globale '{ref_label}' interdite sans contexte projet autorisé"
+                    ),
                 ));
             }
             Ok(None)
@@ -3579,12 +3578,18 @@ fn verify_declassification_authorization_conn(
             if let Some(cp) = cmd_project
                 && obj_pid != cp
             {
-                return Err(not_found_projection("Objet content_digest introuvable ou masqué").with_command_id(cid));
+                return Err(
+                    not_found_projection("Objet content_digest introuvable ou masqué")
+                        .with_command_id(cid),
+                );
             }
             if let Some(allowed_set) = allowed
                 && !allowed_set.contains(&obj_pid)
             {
-                return Err(not_found_projection("Objet content_digest introuvable ou masqué").with_command_id(cid));
+                return Err(
+                    not_found_projection("Objet content_digest introuvable ou masqué")
+                        .with_command_id(cid),
+                );
             }
             touched_projects.insert(obj_pid);
         }
@@ -3745,29 +3750,30 @@ async fn handle_record_declassification_decision(
     let sources_check = sources.clone();
     let dest_check = payload.destination.clone();
     let digest_check = payload.content_digest;
-    let (authorized_on_sources, authorized_on_destination) = tokio::task::spawn_blocking(move || {
-        let snap = store_check
-            .read_snapshot(move |conn, _ctx| {
-                Ok(verify_declassification_authorization_conn(
-                    conn,
-                    cid,
-                    cmd_proj,
-                    allowed.as_ref(),
-                    &sources_check,
-                    &dest_check,
-                    digest_check,
-                ))
-            })
-            .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
-        snap
-    })
-    .await
-    .map_err(|_| {
-        internal_ipc_error(
-            "Vérification autorisation RecordDeclassificationDecision interrompue",
-            Some(cid),
-        )
-    })??;
+    let (authorized_on_sources, authorized_on_destination) =
+        tokio::task::spawn_blocking(move || {
+            let snap = store_check
+                .read_snapshot(move |conn, _ctx| {
+                    Ok(verify_declassification_authorization_conn(
+                        conn,
+                        cid,
+                        cmd_proj,
+                        allowed.as_ref(),
+                        &sources_check,
+                        &dest_check,
+                        digest_check,
+                    ))
+                })
+                .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+            snap
+        })
+        .await
+        .map_err(|_| {
+            internal_ipc_error(
+                "Vérification autorisation RecordDeclassificationDecision interrompue",
+                Some(cid),
+            )
+        })??;
 
     super::ensure_principal_registered(&state.store, session).await?;
     let req = RecordDeclassificationDecisionRequest {

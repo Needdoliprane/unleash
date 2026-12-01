@@ -1680,8 +1680,9 @@ fn read_wire_sidecar(
         Err(err) => return Err(StoreError::Io(err)),
     }
     let bytes = std::fs::read(&path).map_err(StoreError::Io)?;
-    let record = serde_json::from_slice::<WireDigestSidecarRecord>(&bytes)
-        .map_err(|e| StoreError::StorageCorrupt(format!("sidecar digest filaire corrompu : {e}")))?;
+    let record = serde_json::from_slice::<WireDigestSidecarRecord>(&bytes).map_err(|e| {
+        StoreError::StorageCorrupt(format!("sidecar digest filaire corrompu : {e}"))
+    })?;
     Ok(Some(record))
 }
 
@@ -1871,10 +1872,12 @@ pub(super) async fn record_wire_sidecar_blocking(
     let data_root = store.config().data_root.clone();
     let actor = actor_id.clone();
     let cmd_cloned = cmd.clone();
-    tokio::task::spawn_blocking(move || write_wire_sidecar(&data_root, &actor, &cmd_cloned, wire_digest))
-        .await
-        .map_err(|_| internal_ipc_error("Enregistrement digest filaire interrompu", Some(cid)))?
-        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))
+    tokio::task::spawn_blocking(move || {
+        write_wire_sidecar(&data_root, &actor, &cmd_cloned, wire_digest)
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Enregistrement digest filaire interrompu", Some(cid)))?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))
 }
 
 /// Vérifie qu'une entité rattachée à `entity_project` est visible par la session et `query.project_id`.
@@ -5152,7 +5155,9 @@ fn validate_stop_process_target(
 ) -> Result<(), IpcError> {
     let cid = cmd.command_id;
     if target.project_id != Some(cmd_project) {
-        return Err(not_found_projection("Processus cible introuvable ou masqué").with_command_id(cid));
+        return Err(
+            not_found_projection("Processus cible introuvable ou masqué").with_command_id(cid),
+        );
     }
     if let Some(expected_term) = payload.terminal_id
         && target.terminal_id != Some(expected_term)
@@ -5271,7 +5276,9 @@ async fn handle_stop_process_command(
     .await
     .map_err(|_| internal_ipc_error("Lecture cible StopProcess interrompue", Some(cid)))?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?
-    .ok_or_else(|| not_found_projection("Processus cible introuvable ou masqué").with_command_id(cid))?;
+    .ok_or_else(|| {
+        not_found_projection("Processus cible introuvable ou masqué").with_command_id(cid)
+    })?;
 
     validate_stop_process_target(cmd, cmd_project, &payload, &target)?;
 
@@ -5484,7 +5491,10 @@ async fn signal_process_host_stop_if_present(
                 summary: detail,
                 reason_code: Some(String::from("HOST_RPC_FAILED")),
                 evidence_ref: None,
-                allowed_operations: vec![String::from("StopProcess"), String::from("ReconcileProcess")],
+                allowed_operations: vec![
+                    String::from("StopProcess"),
+                    String::from("ReconcileProcess"),
+                ],
             })
         })
         .await;
@@ -5504,29 +5514,34 @@ async fn preflight_retire_worktree(
 ) -> Result<(String, String), IpcError> {
     let store_read = Arc::clone(&state.store);
     let wt_str = worktree_id.to_string();
-    let wt_meta_opt = tokio::task::spawn_blocking(move || {
-        store_read.read_snapshot(move |conn, _ctx| {
-            conn.query_row(
+    let wt_meta_opt =
+        tokio::task::spawn_blocking(move || {
+            store_read.read_snapshot(move |conn, _ctx| {
+                conn.query_row(
                 "SELECT project_id, canonical_path, state FROM worktrees WHERE worktree_id = ?1",
                 [&wt_str],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
             )
             .optional()
             .map_err(StoreError::from_rusqlite)
+            })
         })
-    })
-    .await
-    .map_err(|_| internal_ipc_error("Lecture worktree RetireWorktree interrompue", Some(cid)))?
-    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+        .await
+        .map_err(|_| internal_ipc_error("Lecture worktree RetireWorktree interrompue", Some(cid)))?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
     let Some((wt_proj_s, wt_canonical_path, wt_state)) = wt_meta_opt else {
-        return Err(not_found_projection("Worktree cible introuvable ou masqué").with_command_id(cid));
+        return Err(
+            not_found_projection("Worktree cible introuvable ou masqué").with_command_id(cid)
+        );
     };
     let wt_proj: ProjectId = wt_proj_s
         .parse()
         .map_err(|e: unleash_domain::IdValidationError| invalid_command_arg(cid, &e.to_string()))?;
     if wt_proj != cmd_project {
-        return Err(not_found_projection("Worktree cible introuvable ou masqué").with_command_id(cid));
+        return Err(
+            not_found_projection("Worktree cible introuvable ou masqué").with_command_id(cid)
+        );
     }
     if let Some(cp) = client_path {
         let same_raw = cp == wt_canonical_path;
@@ -5912,10 +5927,8 @@ async fn handle_request_context_compaction_command(
             Ok(commit) => Ok(commit),
             Err(err) => {
                 if let Some((pin_id, owned_ref)) = published {
-                    let _ = store.retire_owned_object_reference(
-                        owned_ref,
-                        "rollback_compaction_failed",
-                    );
+                    let _ = store
+                        .retire_owned_object_reference(owned_ref, "rollback_compaction_failed");
                     let _ = store.release_pin(&pin_id);
                 }
                 Err(err)
