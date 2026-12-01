@@ -1748,7 +1748,7 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     }
 
     let confinement = StrictIsolationSpec {
-        profile_kind: IsolationProfileKind::WorkspaceCommand,
+        profile_kind: IsolationProfileKind::LocalManagedService,
         assigned_write_roots: vec![work_dir.clone(), tmp_dir],
         data_root,
         socket_dir,
@@ -1787,7 +1787,7 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
         resource_kind: ResourceKind::Service,
         isolation_mode: IsolationMode::Strict,
         strict_spec: Some(confinement.clone()),
-        isolation_profile_kind: Some(IsolationProfileKind::WorkspaceCommand),
+        isolation_profile_kind: Some(IsolationProfileKind::LocalManagedService),
         control_secret_path: secret_path,
         canaries_secret_path: None,
         max_segment_bytes: 4096,
@@ -1853,6 +1853,7 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     // 2. Sélectivité réseau du profil rendu : écriture, lectures et réseau hors mandat refusés,
     //    le seul port du proxy d'egress autorisé reste joignable.
     let proxy_profile = StrictIsolationSpec {
+        profile_kind: IsolationProfileKind::WorkspaceCommand,
         egress_proxy_addr: Some(allowed_addr),
         profile_output_dir: prof_dir.clone(),
         ..confinement.clone()
