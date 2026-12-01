@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unleash_domain::{ModelPolicy, Sha256Digest};
 
+use crate::ast::{NodeKind, TaskType};
 use crate::contract::{OnUnknown, RuleResult, RuleSeverity, VerdictStatus, evaluate_completion};
 use crate::profile::Profile;
 use crate::templates::{
@@ -20,11 +21,12 @@ use super::replay::{
     execute_reconcile_csv,
 };
 use super::supervision::{
-    BlockSpec, EffectState, ObservationReport, SupervisionBudget, SupervisionSession,
-    SupervisionState, SupervisorDecision,
+    BlockSpec, CheckpointPolicy, EffectState, ObservationReport, SupervisionBudget,
+    SupervisionSession, SupervisionState, SupervisorDecision,
 };
 use super::{
-    AutomationError, ExecutionMode, ModelDispatchGate, NullModelPort, canonical_jcs_digest,
+    AutomationError, ExecutionMode, ModelCallOutcome, ModelCallPort, ModelCallRequest,
+    ModelDispatchGate, ModelRequestKind, NullModelPort, canonical_jcs_digest,
     validate_workflow_mode,
 };
 
@@ -366,8 +368,9 @@ pub fn evaluate_automation_draft(
         }
     };
 
-    // 2. Cohérence mode / politique modèle
-    let mode_ok = request.requested_mode.required_model_policy() == request.requested_model_policy
+    // 2. Cohérence mode / politique modèle (+ distinction strictement interne d'AgentWorkflow)
+    let mode_ok = request.requested_mode == spec.default_mode
+        && request.requested_mode.required_model_policy() == request.requested_model_policy
         && spec.model_policy == request.requested_model_policy;
     if mode_ok {
         checks.push(check_pass(
@@ -384,8 +387,11 @@ pub fn evaluate_automation_draft(
             "Cohérence mode et politique modèle",
             "AUTOMATION_MODE_POLICY_MISMATCH",
             format!(
-                "Incompatibilité entre mode `{}`, politique demandée `{}` et template `{}`",
-                request.requested_mode, request.requested_model_policy, spec.model_policy
+                "Incompatibilité entre mode `{}`, mode du template `{}`, politique demandée `{}` et template `{}`",
+                request.requested_mode,
+                spec.default_mode,
+                request.requested_model_policy,
+                spec.model_policy
             ),
         ));
     }
@@ -528,7 +534,10 @@ pub fn evaluate_automation_draft(
     } else {
         VerdictStatus::Fail
     };
-    let publish_eligible = overall_verdict == VerdictStatus::Pass && contradictions.is_empty();
+    let publish_eligible = overall_verdict == VerdictStatus::Pass
+        && contradictions.is_empty()
+        && request.requested_mode.is_publishable_automation_mode()
+        && spec.default_mode.is_publishable_automation_mode();
 
     let summary = build_human_summary(request, overall_verdict, publish_eligible);
     let schema_version = "unleash.automation-evaluation.v1".to_owned();
@@ -578,6 +587,30 @@ pub fn evaluate_automation_draft(
         summary,
         report_digest,
     })
+}
+
+/// Évalue un brouillon spécifiquement en vue de `PublishAutomationVersion` /
+/// `CreateRun(automation_version)` (`REQ-AUTO-001`, `REQ-AUTO-002`, `R6`).
+///
+/// Refuse immédiatement `ExecutionMode::AgentWorkflow` (réservé aux workflows internes et
+/// de conception comme `LearnAutomation` ou les tâches `dev.*`).
+///
+/// # Errors
+/// Retourne [`AutomationError::ModePolicyMismatch`] si le mode ou le template relève de
+/// `ExecutionMode::AgentWorkflow`, ou les erreurs de [`evaluate_automation_draft`].
+pub fn evaluate_automation_for_publication(
+    request: &AutomationEvaluationRequest,
+) -> Result<AutomationEvaluationReport, AutomationError> {
+    let spec = GuidedTemplateCatalog::get(request.template_id);
+    if !request.requested_mode.is_publishable_automation_mode()
+        || !spec.default_mode.is_publishable_automation_mode()
+    {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "ExecutionMode::AgentWorkflow est réservé aux workflows internes/de conception et refusé pour PublishAutomationVersion/CreateRun(automation_version)"
+                .to_owned(),
+        });
+    }
+    evaluate_automation_draft(request)
 }
 
 fn run_dry_run_sample(
@@ -770,6 +803,32 @@ fn run_replay_rows_dry_run(
     }
 }
 
+struct DryRunSupervisorPort<'a> {
+    decisions: &'a [SupervisorDecision],
+    cursor: usize,
+}
+
+impl ModelCallPort for DryRunSupervisorPort<'_> {
+    fn invoke(&mut self, _request: &ModelCallRequest) -> Result<ModelCallOutcome, AutomationError> {
+        let decision =
+            self.decisions
+                .get(self.cursor)
+                .ok_or_else(|| AutomationError::ContractViolation {
+                    reason: "décision de fixture manquante pour le checkpoint supervisé".to_owned(),
+                })?;
+        self.cursor += 1;
+        let payload =
+            serde_json::to_value(decision).map_err(|err| AutomationError::ContractViolation {
+                reason: format!("sérialisation impossible de décision dry-run : {err}"),
+            })?;
+        Ok(ModelCallOutcome {
+            payload,
+            cost_microusd: 0,
+            output_tokens: 0,
+        })
+    }
+}
+
 fn run_supervised_dry_run(
     request: &AutomationEvaluationRequest,
     params: &GuidedTemplateParams,
@@ -785,7 +844,7 @@ fn run_supervised_dry_run(
 ) {
     let (blocks, observations, decisions, budget) = sample;
     if let Some(fail_check) =
-        validate_supervised_sample_inputs(params, compiled, observations, budget)
+        validate_supervised_sample_inputs(params, compiled, blocks, observations, budget)
     {
         checks.push(fail_check);
         return;
@@ -809,8 +868,25 @@ fn run_supervised_dry_run(
         }
     };
 
+    let mut dry_sup_port = DryRunSupervisorPort {
+        decisions,
+        cursor: 0,
+    };
+    let mut sup_gate = match ModelDispatchGate::bounded(
+        ExecutionMode::SupervisedBlocks,
+        budget.max_supervisor_calls,
+        budget.max_cost_microusd,
+        &mut dry_sup_port,
+    ) {
+        Ok(gate) => gate,
+        Err(err) => {
+            checks.push(dry_run_fail(err.reason_code(), err.to_string()));
+            return;
+        }
+    };
+
     let fence = session.fence();
-    let mut dec_iter = decisions.iter();
+    let mut dec_idx = 0_usize;
     for obs in observations {
         if obs.effect_state == EffectState::Known {
             counters.external_effects_count = counters
@@ -825,14 +901,14 @@ fn run_supervised_dry_run(
             session.state(),
             SupervisionState::AwaitingSupervisorDecision { .. }
         ) {
-            let Some(decision) = dec_iter.next() else {
-                checks.push(dry_run_fail(
-                    "CONTRACT_REJECTED",
-                    "décision de fixture manquante pour le checkpoint supervisé".to_owned(),
-                ));
-                return;
+            let call_req = ModelCallRequest {
+                kind: ModelRequestKind::TextGeneration,
+                caller_step: format!("dry_run.leader_decision.{dec_idx}"),
+                request_ref: format!("dry-run-dec-{dec_idx}"),
+                estimated_cost_microusd: 0,
             };
-            if let Err(err) = session.apply_supervisor_decision(fence, decision.clone()) {
+            dec_idx += 1;
+            if let Err(err) = session.invoke_supervisor(fence, &mut sup_gate, &call_req) {
                 checks.push(dry_run_fail(err.reason_code(), err.to_string()));
                 return;
             }
@@ -854,8 +930,9 @@ fn run_supervised_dry_run(
         "dry_run_execution",
         "Simulation dry-run sur échantillons",
         format!(
-            "Dry-run supervisé terminé ({} blocs simulés, {} effet externe)",
+            "Dry-run supervisé terminé ({} blocs simulés, {} appel(s) superviseur de fixture, {} effet externe)",
             session.completed_blocks().len(),
+            session.supervisor_calls_used(),
             counters.external_effects_count
         ),
     ));
@@ -864,6 +941,7 @@ fn run_supervised_dry_run(
 fn validate_supervised_sample_inputs(
     params: &GuidedTemplateParams,
     compiled: &crate::templates::CompiledTemplateWorkflow,
+    blocks: &[BlockSpec],
     observations: &[ObservationReport],
     budget: &SupervisionBudget,
 ) -> Option<EvaluationCheckVerdict> {
@@ -872,6 +950,33 @@ fn validate_supervised_sample_inputs(
             "CONTRACT_REJECTED",
             "au moins une observation de bloc est requise pour simuler un scénario supervisé"
                 .to_owned(),
+        ));
+    }
+    let requires_leader_decision = compiled.definition.body().walk().any(|node| {
+        matches!(
+            node.kind(),
+            NodeKind::Task(task) if task.task_type() == TaskType::LeaderDecision
+        )
+    });
+    if requires_leader_decision
+        && !blocks
+            .iter()
+            .any(|b| b.checkpoint_policy == CheckpointPolicy::LeaderReview)
+    {
+        return Some(dry_run_fail(
+            "CONTRACT_REJECTED",
+            "au moins un bloc LeaderReview est requis lorsque la définition impose leader_decision"
+                .to_owned(),
+        ));
+    }
+    let max_step_activations = compiled.definition.budget().max_step_activations().get();
+    if budget.max_iterations == 0 || u64::from(budget.max_iterations) > max_step_activations {
+        return Some(dry_run_fail(
+            "SUPERVISION_BUDGET_EXHAUSTED",
+            format!(
+                "budget d'itérations d'échantillon hors plafond compilé ({}/{})",
+                budget.max_iterations, max_step_activations
+            ),
         ));
     }
     let (max_calls, max_cost) = match params {
@@ -935,7 +1040,9 @@ fn build_human_summary(
         ExecutionMode::SupervisedBlocks => {
             "Superviser aux étapes prévues (allowed_bounded)".to_owned()
         }
-        ExecutionMode::AgentWorkflow => "Workflow agentique borné (allowed_bounded)".to_owned(),
+        ExecutionMode::AgentWorkflow => {
+            "Workflow agentique interne (conception uniquement, non publiable)".to_owned()
+        }
     };
     let headline = match verdict {
         VerdictStatus::Pass if publish_eligible => {

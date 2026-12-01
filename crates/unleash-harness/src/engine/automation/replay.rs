@@ -2,7 +2,7 @@
 //! Exécuteur déterministe de replay sans modèle (`INV-059`, `INV-060`), itération bornée
 //! `for_each` (`workflow-data-iteration.md`) et rapprochement `template.reconcile-csv`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 
 use serde::{Deserialize, Serialize};
@@ -178,24 +178,48 @@ pub trait ReplayActionPort {
 #[serde(deny_unknown_fields)]
 pub struct EffectBarrierRegistry {
     effects: BTreeMap<String, ActionState>,
+    #[serde(default)]
+    aliases: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    logical_aliases: BTreeMap<String, String>,
 }
 
 impl EffectBarrierRegistry {
-    /// Vérifie qu'une clé logique d'effet peut être dispatchée.
+    /// Vérifie qu'une clé logique d'effet peut être dispatchée individuellement.
     ///
     /// # Errors
-    /// Retourne [`AutomationError::UnresolvedEffect`] si l'effet est `OutcomeUnknown`, ou
-    /// [`AutomationError::ContractViolation`] s'il a déjà abouti à `ObservedSuccess`.
+    /// Retourne [`AutomationError::UnresolvedEffect`] si l'effet est `OutcomeUnknown` ou `InFlight`,
+    /// ou [`AutomationError::ContractViolation`] s'il a déjà abouti à `ObservedSuccess`.
     pub fn ensure_dispatchable(&self, effect_key: &str) -> Result<(), AutomationError> {
         match self.effects.get(effect_key) {
-            Some(ActionState::OutcomeUnknown) => Err(AutomationError::UnresolvedEffect {
-                effect_key: effect_key.to_owned(),
-            }),
+            Some(ActionState::OutcomeUnknown | ActionState::InFlight) => {
+                Err(AutomationError::UnresolvedEffect {
+                    effect_key: self.preferred_reconcile_key(effect_key),
+                })
+            }
             Some(ActionState::ObservedSuccess) => Err(AutomationError::ContractViolation {
                 reason: format!("effet `{effect_key}` déjà confirmé réussi ; répétition interdite"),
             }),
             _ => Ok(()),
         }
+    }
+
+    /// Lie bidirectionnellement deux clés d'effet (par exemple une clé d'item et un alias logique)
+    /// afin que `reconcile` mette à jour toutes les clés corrélées.
+    pub fn link_alias(&mut self, key_a: &str, key_b: &str) {
+        if key_a == key_b {
+            return;
+        }
+        let _ = self
+            .aliases
+            .entry(key_a.to_owned())
+            .or_default()
+            .insert(key_b.to_owned());
+        let _ = self
+            .aliases
+            .entry(key_b.to_owned())
+            .or_default()
+            .insert(key_a.to_owned());
     }
 
     /// Marque un effet comme `OutcomeUnknown` jusqu'à réconciliation explicite.
@@ -205,6 +229,26 @@ impl EffectBarrierRegistry {
             .insert(effect_key.into(), ActionState::OutcomeUnknown);
     }
 
+    /// Marque simultanément une clé d'item et son alias logique comme `OutcomeUnknown` en les liant.
+    pub fn mark_unknown_with_alias(
+        &mut self,
+        item_key: impl Into<String>,
+        logical_key: impl Into<String>,
+    ) {
+        let item_key = item_key.into();
+        let logical_key = logical_key.into();
+        let _ = self
+            .effects
+            .insert(item_key.clone(), ActionState::OutcomeUnknown);
+        let _ = self
+            .effects
+            .insert(logical_key.clone(), ActionState::OutcomeUnknown);
+        if item_key != logical_key {
+            self.link_alias(&item_key, &logical_key);
+            let _ = self.logical_aliases.insert(item_key, logical_key);
+        }
+    }
+
     /// Marque un effet comme observé réussi.
     pub fn mark_succeeded(&mut self, effect_key: impl Into<String>) {
         let _ = self
@@ -212,7 +256,46 @@ impl EffectBarrierRegistry {
             .insert(effect_key.into(), ActionState::ObservedSuccess);
     }
 
-    /// Applique une réconciliation explicite sur un effet bloqué (`REQ-AUTO-011`).
+    /// Retourne la clé logique préférée (ou la clé d'item à défaut) pour guider la réconciliation.
+    #[must_use]
+    pub fn preferred_reconcile_key(&self, effect_key: &str) -> String {
+        self.logical_aliases
+            .get(effect_key)
+            .cloned()
+            .unwrap_or_else(|| effect_key.to_owned())
+    }
+
+    /// Liste triée des clés d'effets actuellement bloquées (`OutcomeUnknown` ou `InFlight`).
+    #[must_use]
+    pub fn pending_unknown_keys(&self) -> Vec<String> {
+        self.effects
+            .iter()
+            .filter(|(_, state)| {
+                matches!(state, ActionState::OutcomeUnknown | ActionState::InFlight)
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    fn connected_keys(&self, root: &str) -> Vec<String> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        let _ = visited.insert(root.to_owned());
+        queue.push_back(root.to_owned());
+        while let Some(current) = queue.pop_front() {
+            if let Some(neighbors) = self.aliases.get(&current) {
+                for next in neighbors {
+                    if visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        visited.into_iter().collect()
+    }
+
+    /// Applique une réconciliation explicite sur un effet bloqué et propage aux clés liées
+    /// (`REQ-AUTO-011`).
     ///
     /// # Errors
     /// Retourne [`AutomationError::UnresolvedEffect`] si l'issue reste `Unknown` ou `Conflict`,
@@ -232,20 +315,23 @@ impl EffectBarrierRegistry {
                 reason: format!("l'effet `{effect_key}` n'est pas en attente de réconciliation"),
             });
         }
+        let component = self.connected_keys(effect_key);
         let next = match outcome {
             ReconcileOutcome::ConfirmedSuccess => ActionState::ObservedSuccess,
             ReconcileOutcome::ConfirmedFailureNoEffect => ActionState::ObservedFailure,
             ReconcileOutcome::StillRunning => ActionState::InFlight,
             ReconcileOutcome::Conflict | ReconcileOutcome::Unknown => {
-                let _ = self
-                    .effects
-                    .insert(effect_key.to_owned(), ActionState::OutcomeUnknown);
+                for key in component {
+                    let _ = self.effects.insert(key, ActionState::OutcomeUnknown);
+                }
                 return Err(AutomationError::UnresolvedEffect {
                     effect_key: effect_key.to_owned(),
                 });
             }
         };
-        let _ = self.effects.insert(effect_key.to_owned(), next);
+        for key in component {
+            let _ = self.effects.insert(key, next);
+        }
         Ok(next)
     }
 
@@ -659,45 +745,101 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
         });
     }
 
+    let mut item_occurrences: BTreeMap<Sha256Digest, usize> = BTreeMap::new();
+    let mut item_keys = Vec::with_capacity(items.len());
+    for item in items {
+        let item_digest = canonical_jcs_digest(item)?;
+        let occurrence = {
+            let entry = item_occurrences.entry(item_digest).or_insert(0);
+            let cur = *entry;
+            *entry += 1;
+            cur
+        };
+        item_keys.push(format!(
+            "{}:{}:{}:{}",
+            definition.workflow_id().as_str(),
+            body_step_id,
+            item_digest,
+            occurrence
+        ));
+    }
+
+    // Pré-contrôle strict : tout effet `OutcomeUnknown` ou `InFlight` sur le jeu fourni bloque
+    // immédiatement avant la moindre invocation externe (`REQ-AUTO-011`, R1).
+    for item_effect_key in &item_keys {
+        if matches!(
+            effect_barrier.state(item_effect_key),
+            Some(ActionState::OutcomeUnknown | ActionState::InFlight)
+        ) {
+            return Err(AutomationError::UnresolvedEffect {
+                effect_key: effect_barrier.preferred_reconcile_key(item_effect_key),
+            });
+        }
+    }
+
     let mut batches = Vec::new();
     let mut completed_count = 0_usize;
     let total_batches = items.len().div_ceil(batch_size);
 
-    for (batch_idx, chunk) in items.chunks(batch_size).enumerate() {
+    for (batch_idx, (chunk, key_chunk)) in items
+        .chunks(batch_size)
+        .zip(item_keys.chunks(batch_size))
+        .enumerate()
+    {
         let start_index = batch_idx * batch_size;
         let end_exclusive = start_index + chunk.len();
         let mut batch_digests = Vec::with_capacity(chunk.len());
 
-        for (offset, item) in chunk.iter().enumerate() {
+        for (offset, (item, item_effect_key)) in chunk.iter().zip(key_chunk.iter()).enumerate() {
             let item_index = start_index + offset;
-            // Clé logique dérivée du digest canonique de l'item (résiste au réordonnancement CSV, E1).
-            let item_digest = canonical_jcs_digest(item)?;
-            let item_effect_key = format!(
-                "{}:{}:{}",
-                definition.workflow_id().as_str(),
-                body_step_id,
-                item_digest
-            );
-            effect_barrier.ensure_dispatchable(&item_effect_key)?;
+            match effect_barrier.state(item_effect_key) {
+                Some(ActionState::ObservedSuccess) => {
+                    completed_count += 1;
+                    batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
+                    continue;
+                }
+                Some(ActionState::OutcomeUnknown | ActionState::InFlight) => {
+                    return Err(AutomationError::UnresolvedEffect {
+                        effect_key: effect_barrier.preferred_reconcile_key(item_effect_key),
+                    });
+                }
+                None | Some(ActionState::ObservedFailure) => {}
+            }
 
             let outcome = action_port.execute_item(body_step_id, item_index, item, scope_key)?;
-            validate_target_observation(&outcome.target)?;
+
+            // R1 : évaluer EffectStatus::Unknown puis mutation_count > 0 AVANT validate_target_observation.
+            if let EffectStatus::Unknown { effect_key } = outcome.effect {
+                effect_barrier.mark_unknown_with_alias(item_effect_key.as_str(), &effect_key);
+                return Err(AutomationError::UnresolvedEffect { effect_key });
+            }
+            if let Err(target_err) = validate_target_observation(&outcome.target) {
+                if outcome.mutation_count > 0 {
+                    effect_barrier.mark_unknown(item_effect_key.as_str());
+                }
+                return Err(target_err);
+            }
 
             match outcome.effect {
                 EffectStatus::Succeeded => {
-                    effect_barrier.mark_succeeded(&item_effect_key);
+                    effect_barrier.mark_succeeded(item_effect_key.as_str());
                     completed_count += 1;
                     batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
                 }
                 EffectStatus::BusinessMismatch { detail } => {
-                    if outcome.mutation_count > 0 {
-                        effect_barrier.mark_unknown(&item_effect_key);
-                    }
-                    return Err(AutomationError::BusinessPostconditionFailed { detail });
+                    let locked_effect_key = if outcome.mutation_count > 0 {
+                        effect_barrier.mark_unknown(item_effect_key.as_str());
+                        Some(item_effect_key.clone())
+                    } else {
+                        None
+                    };
+                    return Err(AutomationError::BusinessPostconditionFailed {
+                        detail,
+                        locked_effect_key,
+                    });
                 }
                 EffectStatus::Unknown { effect_key } => {
-                    effect_barrier.mark_unknown(&item_effect_key);
-                    effect_barrier.mark_unknown(&effect_key);
+                    effect_barrier.mark_unknown_with_alias(item_effect_key.as_str(), &effect_key);
                     return Err(AutomationError::UnresolvedEffect { effect_key });
                 }
             }
@@ -711,7 +853,16 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
             item_results_digest: canonical_jcs_digest(&batch_digests)?,
         };
         if let Some(after_node) = fe.after_batch() {
-            action_port.execute_batch_hook(after_node.id().as_str(), &summary)?;
+            let batch_key = format!(
+                "{}:{}:batch:{}",
+                definition.workflow_id().as_str(),
+                after_node.id().as_str(),
+                summary.item_results_digest
+            );
+            if effect_barrier.state(&batch_key) != Some(ActionState::ObservedSuccess) {
+                action_port.execute_batch_hook(after_node.id().as_str(), &summary)?;
+                effect_barrier.mark_succeeded(batch_key);
+            }
         }
         batches.push(summary);
     }

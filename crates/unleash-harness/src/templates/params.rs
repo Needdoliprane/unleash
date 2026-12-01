@@ -761,6 +761,12 @@ const fn is_unicode_format_char(ch: char) -> bool {
             | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 
@@ -842,12 +848,12 @@ pub fn contains_literal_secret(text: &str) -> bool {
             return true;
         }
     }
-    // Détecte des identifiants dans toute URL présente (`scheme://user:pass@host`).
+    // Détecte des identifiants dans toute URL présente (`scheme://user[:pass]@host`).
     for (scheme_end, _) in text.match_indices("://") {
         let after_scheme = text.get(scheme_end + 3..).unwrap_or("");
         let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
         if let Some((userinfo, _host)) = authority.split_once('@')
-            && userinfo.contains(':')
+            && !userinfo.is_empty()
         {
             return true;
         }

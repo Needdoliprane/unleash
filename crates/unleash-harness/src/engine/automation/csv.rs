@@ -155,9 +155,8 @@ struct NormalizedRevisionPayload<'a> {
 #[must_use]
 pub fn neutralize_spreadsheet_cell(value: &str) -> String {
     if value
-        .trim_start()
+        .trim_start_matches([' ', '\n'])
         .starts_with(['=', '+', '-', '@', '\t', '\r'])
-        || value.starts_with(['\t', '\r'])
     {
         format!("'{value}")
     } else {

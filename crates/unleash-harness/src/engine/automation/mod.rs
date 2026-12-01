@@ -27,11 +27,15 @@ pub const fn domain_model_policy(policy: AstModelPolicy) -> ModelPolicy {
     }
 }
 
-/// Mode d'exécution d'une automatisation publiée (`INV-060`).
+/// Mode d'exécution d'une automatisation (`INV-060`).
 ///
-/// Sépare explicitement le replay déterministe sans modèle (`ModelPolicy::Forbidden`)
-/// de la supervision par blocs bornés avec checkpoints et `leader_decision`
-/// (`ModelPolicy::AllowedBounded`).
+/// Sépare explicitement :
+/// - `DeterministicReplay` (`replay`, `model_policy=forbidden`) et `SupervisedBlocks` (`supervised`,
+///   `model_policy=allowed_bounded`), seuls modes admissibles pour `PublishAutomationVersion` et
+///   `CreateRun(automation_version)` ;
+/// - `AgentWorkflow` (`agent_workflow`, `model_policy=allowed_bounded`), strictement réservé aux
+///   workflows internes/de conception (`LearnAutomation`, jobs `dev.*`) et refusé à la publication
+///   d'une `automation_version` opérationnelle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExecutionMode {
     /// Exécution purement mécanique, sans aucun appel modèle transitif (`replay`).
@@ -40,7 +44,8 @@ pub enum ExecutionMode {
     /// Exécution par blocs mécaniques alternant avec des checkpoints `leader_decision` bornés (`supervised`).
     #[serde(rename = "supervised")]
     SupervisedBlocks,
-    /// Workflow agentique borné sans checkpoints `leader_decision` par blocs (`agent_workflow`).
+    /// Workflow agentique borné réservé aux usages internes/de conception sans checkpoints par blocs ;
+    /// interdit pour `PublishAutomationVersion` et `CreateRun(automation_version)` (`agent_workflow`).
     #[serde(rename = "agent_workflow")]
     AgentWorkflow,
 }
@@ -63,6 +68,13 @@ impl ExecutionMode {
             Self::DeterministicReplay => ModelPolicy::Forbidden,
             Self::SupervisedBlocks | Self::AgentWorkflow => ModelPolicy::AllowedBounded,
         }
+    }
+
+    /// Indique si ce mode est admissible pour `PublishAutomationVersion` et
+    /// `CreateRun(automation_version)` (`DeterministicReplay` ou `SupervisedBlocks` uniquement).
+    #[must_use]
+    pub const fn is_publishable_automation_mode(self) -> bool {
+        matches!(self, Self::DeterministicReplay | Self::SupervisedBlocks)
     }
 }
 
@@ -177,6 +189,8 @@ pub enum AutomationError {
     BusinessPostconditionFailed {
         /// Écart métier constaté.
         detail: String,
+        /// Clé d'effet éventuellement verrouillée (`OutcomeUnknown`) si une mutation a eu lieu.
+        locked_effect_key: Option<String>,
     },
     /// Effet externe potentiellement accompli au statut inconnu.
     #[error("effet externe non résolu (`outcome_unknown`) pour `{effect_key}`")]
@@ -315,6 +329,18 @@ impl AutomationError {
             | Self::IsolationUnavailable { .. }
             | Self::BundleUnavailable { .. }
             | Self::ContractViolation { .. } => RetryClass::AfterHumanDecision,
+        }
+    }
+
+    /// Clé logique d'effet éventuellement verrouillée à réconcilier avant toute reprise.
+    #[must_use]
+    pub fn locked_effect_key(&self) -> Option<&str> {
+        match self {
+            Self::UnresolvedEffect { effect_key } => Some(effect_key.as_str()),
+            Self::BusinessPostconditionFailed {
+                locked_effect_key, ..
+            } => locked_effect_key.as_deref(),
+            _ => None,
         }
     }
 }

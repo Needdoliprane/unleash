@@ -182,9 +182,9 @@ fn t_f019_002_q20_catalog_lists_all_six_templates_and_recommends_deterministical
         .find(|f| f.name == "max_llm_calls")
         .expect("champ max_llm_calls présent");
     assert!(
-        llm_field.label.contains("(= 1)"),
+        llm_field.description.contains("(= 1)"),
         "le libellé max_llm_calls doit préciser `(= 1)` : {}",
-        llm_field.label
+        llm_field.description
     );
     assert!(!ExecutionMode::AgentWorkflow.is_publishable_automation_mode());
     assert!(ExecutionMode::DeterministicReplay.is_publishable_automation_mode());

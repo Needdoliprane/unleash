@@ -495,7 +495,7 @@ fn build_spec(id: GuidedTemplateId) -> GuidedTemplateSpec {
                     "max_llm_calls",
                     TemplateFieldKind::Integer,
                     true,
-                    "Plafond d'appels de supervision",
+                    "Plafond d'appels de supervision (= 1)",
                 ),
                 field(
                     "max_cost_microusd",

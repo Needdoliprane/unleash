@@ -420,6 +420,8 @@ pub struct SupervisionCheckpoint {
     pub unresolved_effects: Vec<String>,
     /// Indique si au moins un effet réconcilié du bloc courant a été confirmé réussi.
     pub any_confirmed_success_in_block: bool,
+    /// Indique si au moins un effet réconcilié du bloc courant a été confirmé en échec (`ConfirmedFailureNoEffect`).
+    pub any_confirmed_failure_in_block: bool,
     /// Empreinte SHA-256 RFC 8785 d'intégrité du checkpoint.
     pub checkpoint_digest: Sha256Digest,
 }
@@ -448,6 +450,7 @@ struct CheckpointDigestPayload<'a> {
     approved_gates: &'a [String],
     unresolved_effects: &'a [String],
     any_confirmed_success_in_block: bool,
+    any_confirmed_failure_in_block: bool,
 }
 
 impl SupervisionCheckpoint {
@@ -477,6 +480,7 @@ impl SupervisionCheckpoint {
             approved_gates: &self.approved_gates,
             unresolved_effects: &self.unresolved_effects,
             any_confirmed_success_in_block: self.any_confirmed_success_in_block,
+            any_confirmed_failure_in_block: self.any_confirmed_failure_in_block,
         };
         canonical_jcs_digest(&payload).is_ok_and(|digest| digest == self.checkpoint_digest)
     }
@@ -507,6 +511,7 @@ pub struct SupervisionSession {
     approved_gates: BTreeSet<String>,
     unresolved_effects: BTreeSet<String>,
     any_confirmed_success_in_block: bool,
+    any_confirmed_failure_in_block: bool,
 }
 
 impl SupervisionSession {
@@ -571,6 +576,7 @@ impl SupervisionSession {
             approved_gates: BTreeSet::new(),
             unresolved_effects: BTreeSet::new(),
             any_confirmed_success_in_block: false,
+            any_confirmed_failure_in_block: false,
         })
     }
 
@@ -602,6 +608,12 @@ impl SupervisionSession {
     #[must_use]
     pub const fn supervisor_calls_used(&self) -> u32 {
         self.supervisor_calls_used
+    }
+
+    /// Dernière observation enregistrée sur le bloc courant ou précédent.
+    #[must_use]
+    pub const fn last_observation(&self) -> Option<&ObservationReport> {
+        self.last_observation.as_ref()
     }
 
     /// Exécute et observe le bloc courant sous `fence`.
@@ -709,7 +721,10 @@ impl SupervisionSession {
                     reason: reason.clone(),
                 };
                 self.last_observation = Some(observation);
-                return Err(AutomationError::BusinessPostconditionFailed { detail: reason });
+                return Err(AutomationError::BusinessPostconditionFailed {
+                    detail: reason,
+                    locked_effect_key: None,
+                });
             }
             self.enter_leader_review(block, observation);
             return Ok(());
@@ -725,7 +740,10 @@ impl SupervisionSession {
                         reason: reason.clone(),
                     };
                     self.last_observation = Some(observation);
-                    return Err(AutomationError::BusinessPostconditionFailed { detail: reason });
+                    return Err(AutomationError::BusinessPostconditionFailed {
+                        detail: reason,
+                        locked_effect_key: None,
+                    });
                 }
                 let obs_digest = canonical_jcs_digest(&observation)?;
                 self.seal_block(block, obs_digest, None);
@@ -1071,6 +1089,8 @@ impl SupervisionSession {
             ReconcileOutcome::ConfirmedSuccess | ReconcileOutcome::ConfirmedFailureNoEffect => {
                 if outcome == ReconcileOutcome::ConfirmedSuccess {
                     self.any_confirmed_success_in_block = true;
+                } else {
+                    self.any_confirmed_failure_in_block = true;
                 }
                 let _ = self.unresolved_effects.remove(action_ref);
                 if self.unresolved_effects.is_empty() {
@@ -1094,6 +1114,8 @@ impl SupervisionSession {
 
     fn finish_block_reconciliation(&mut self) -> Result<(), AutomationError> {
         if !self.any_confirmed_success_in_block {
+            self.any_confirmed_success_in_block = false;
+            self.any_confirmed_failure_in_block = false;
             self.state = SupervisionState::Ready;
             return Ok(());
         }
@@ -1102,15 +1124,12 @@ impl SupervisionSession {
                 reason: "bloc introuvable après réconciliation".to_owned(),
             });
         };
-        if let Some(obs) = self.last_observation.as_mut()
-            && obs.effect_state == EffectState::Unknown
-        {
-            obs.effect_state = EffectState::Known;
-            if obs.outcome == ObservationOutcome::Unknown {
-                obs.outcome = ObservationOutcome::Observed;
-                if obs.mandatory_assertions_passed {
-                    obs.safe_to_continue = true;
-                }
+        if let Some(obs) = self.last_observation.as_mut() {
+            if obs.effect_state == EffectState::Unknown {
+                obs.effect_state = EffectState::Known;
+            }
+            if self.any_confirmed_failure_in_block || obs.outcome == ObservationOutcome::Unknown {
+                obs.safe_to_continue = false;
             }
         }
         match block.checkpoint_policy {
@@ -1128,22 +1147,86 @@ impl SupervisionSession {
             CheckpointPolicy::MechanicalOnly => {
                 let Some(obs) = self.last_observation.clone() else {
                     return Err(AutomationError::ContractViolation {
-                        reason: "observation manquante pour sceller le bloc réconcilié".to_owned(),
+                        reason: "observation manquante pour clôturer le bloc réconcilié".to_owned(),
                     });
                 };
-                if obs.mandatory_assertions_passed && obs.safe_to_continue {
+                if !self.any_confirmed_failure_in_block
+                    && obs.outcome == ObservationOutcome::Observed
+                    && obs.mandatory_assertions_passed
+                    && obs.safe_to_continue
+                {
                     let obs_digest = canonical_jcs_digest(&obs)?;
                     self.seal_block(&block, obs_digest, None);
                 } else {
+                    let code = if self.any_confirmed_failure_in_block {
+                        "PARTIAL_EFFECT_FAILURE".to_owned()
+                    } else if obs.outcome == ObservationOutcome::Unknown {
+                        "REOBSERVATION_REQUIRED".to_owned()
+                    } else {
+                        "BUSINESS_POSTCONDITION_FAILED".to_owned()
+                    };
                     self.state = SupervisionState::SuspendedFailure {
                         block_index: self.next_block_index,
-                        code: "BUSINESS_POSTCONDITION_FAILED".to_owned(),
+                        code,
                         reason: obs.reason,
                     };
                 }
             }
         }
         Ok(())
+    }
+
+    /// Réobserve explicitement les postconditions d'un bloc dont les effets incertains ont tous
+    /// été confirmés réussis après réconciliation (`REOBSERVATION_REQUIRED`), sans ré-exécuter
+    /// les actions mécaniques déjà acquises (`REQ-AUTO-011`, `R2`).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si le fence est périmé, s'il y a eu échec partiel, si l'état
+    /// n'attend pas de réobservation ou si la nouvelle observation reste incertaine/invalide.
+    pub fn reobserve_reconciled_block(
+        &mut self,
+        fence: u64,
+        observation: ObservationReport,
+    ) -> Result<(), AutomationError> {
+        self.check_fence(fence)?;
+        if self.any_confirmed_failure_in_block {
+            return Err(AutomationError::ContractViolation {
+                reason: "réobservation directe interdite après échec partiel d'un effet réconcilié"
+                    .to_owned(),
+            });
+        }
+        let awaiting_reobs = matches!(
+            &self.state,
+            SupervisionState::SuspendedFailure { code, .. } if code == "REOBSERVATION_REQUIRED"
+        ) || (self.any_confirmed_success_in_block
+            && matches!(self.state, SupervisionState::AwaitingSupervisorDecision { .. }));
+        if !awaiting_reobs {
+            return Err(AutomationError::ContractViolation {
+                reason: "aucune réobservation de bloc réconcilié attendue dans l'état courant"
+                    .to_owned(),
+            });
+        }
+        observation.validate()?;
+        if observation.effect_state == EffectState::Unknown
+            || observation.outcome == ObservationOutcome::Unknown
+        {
+            return Err(AutomationError::ContractViolation {
+                reason: "la réobservation après réconciliation exige une issue et des effets connus"
+                    .to_owned(),
+            });
+        }
+        if self.iterations_used >= self.budget.max_iterations {
+            return Err(AutomationError::SupervisionBudgetExhausted {
+                reason: "plafond max_iterations atteint".to_owned(),
+            });
+        }
+        let Some(block) = self.blocks.get(self.next_block_index).cloned() else {
+            return Err(AutomationError::ContractViolation {
+                reason: "bloc introuvable lors de la réobservation".to_owned(),
+            });
+        };
+        self.iterations_used += 1;
+        self.record_block_observation(&block, observation)
     }
 
     /// Produit un checkpoint durable sérialisable avec empreinte RFC 8785 (`REQ-AUTO-012`).
@@ -1177,6 +1260,7 @@ impl SupervisionSession {
             approved_gates: &approved_gates,
             unresolved_effects: &unresolved_effects,
             any_confirmed_success_in_block: self.any_confirmed_success_in_block,
+            any_confirmed_failure_in_block: self.any_confirmed_failure_in_block,
         })?;
         Ok(SupervisionCheckpoint {
             schema_version,
@@ -1201,6 +1285,7 @@ impl SupervisionSession {
             approved_gates,
             unresolved_effects,
             any_confirmed_success_in_block: self.any_confirmed_success_in_block,
+            any_confirmed_failure_in_block: self.any_confirmed_failure_in_block,
             checkpoint_digest,
         })
     }
@@ -1250,6 +1335,7 @@ impl SupervisionSession {
             approved_gates: checkpoint.approved_gates.into_iter().collect(),
             unresolved_effects: checkpoint.unresolved_effects.into_iter().collect(),
             any_confirmed_success_in_block: checkpoint.any_confirmed_success_in_block,
+            any_confirmed_failure_in_block: checkpoint.any_confirmed_failure_in_block,
         })
     }
 
@@ -1276,6 +1362,7 @@ impl SupervisionSession {
             fence: self.fence,
         });
         self.any_confirmed_success_in_block = false;
+        self.any_confirmed_failure_in_block = false;
         self.next_block_index += 1;
         if self.next_block_index >= self.blocks.len() {
             self.state = SupervisionState::Completed {
