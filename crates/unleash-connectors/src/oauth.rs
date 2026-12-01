@@ -1336,11 +1336,7 @@ fn validate_oidc_claims(
         &config.expected_audience,
     )?;
 
-    let issuer = claims.iss.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-        ConnectorError::Unauthorized {
-            reason: "claim OIDC 'iss' absent".to_owned(),
-        }
-    })?;
+    let issuer = require_claim(claims.iss, "claim OIDC 'iss' absent")?;
 
     match config.provider {
         ConnectorProvider::GoogleDrive => {
@@ -1355,8 +1351,15 @@ fn validate_oidc_claims(
     }
 }
 
+fn require_claim(raw: Option<String>, error_reason: &str) -> Result<String, ConnectorError> {
+    raw.filter(|val| !val.trim().is_empty())
+        .ok_or_else(|| ConnectorError::Unauthorized {
+            reason: error_reason.to_owned(),
+        })
+}
+
 fn validate_google_oidc_claims(
-    raw_sub: Option<String>,
+    subject_claim: Option<String>,
     issuer: String,
     exp: u64,
     config: &OidcValidationConfig,
@@ -1370,12 +1373,7 @@ fn validate_google_oidc_claims(
             reason: format!("émetteur Google OIDC invalide : {issuer}"),
         });
     }
-    let sub =
-        raw_sub
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ConnectorError::Unauthorized {
-                reason: "claim Google OIDC 'sub' absent".to_owned(),
-            })?;
+    let sub = require_claim(subject_claim, "claim Google OIDC 'sub' absent")?;
     let binding = ProviderPrincipalBinding::new(
         ConnectorProvider::GoogleDrive,
         issuer.clone(),
@@ -1393,28 +1391,18 @@ fn validate_google_oidc_claims(
 }
 
 fn validate_onedrive_oidc_claims(
-    raw_tid: Option<String>,
-    raw_oid: Option<String>,
+    tenant_claim: Option<String>,
+    object_id_claim: Option<String>,
     issuer: String,
     exp: u64,
     config: &OidcValidationConfig,
 ) -> Result<ValidatedOidcIdentity, ConnectorError> {
-    let tid =
-        raw_tid
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ConnectorError::Unauthorized {
-                reason: "claim Microsoft OIDC 'tid' absent".to_owned(),
-            })?;
-    let oid =
-        raw_oid
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ConnectorError::Unauthorized {
-                reason: "claim Microsoft OIDC 'oid' absent".to_owned(),
-            })?;
+    let tenant_id = require_claim(tenant_claim, "claim Microsoft OIDC 'tid' absent")?;
+    let object_id = require_claim(object_id_claim, "claim Microsoft OIDC 'oid' absent")?;
     let expected_issuer = config
         .expected_issuer
         .clone()
-        .unwrap_or_else(|| format!("https://login.microsoftonline.com/{tid}/v2.0"));
+        .unwrap_or_else(|| format!("https://login.microsoftonline.com/{tenant_id}/v2.0"));
     if issuer != expected_issuer {
         return Err(ConnectorError::Unauthorized {
             reason: format!(
@@ -1426,13 +1414,13 @@ fn validate_onedrive_oidc_claims(
         ConnectorProvider::OneDrive,
         issuer.clone(),
         PrincipalSubjectType::User,
-        oid.clone(),
-        Some(tid.clone()),
+        object_id.clone(),
+        Some(tenant_id.clone()),
     )?;
     Ok(ValidatedOidcIdentity {
         binding,
-        subject: oid,
-        tenant_id: Some(tid),
+        subject: object_id,
+        tenant_id: Some(tenant_id),
         issuer,
         expires_at_secs: exp,
     })
