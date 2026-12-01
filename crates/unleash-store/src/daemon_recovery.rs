@@ -4,15 +4,22 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{Transaction, params};
 use serde_json::{Map, Value};
-use unleash_domain::{DaemonInstanceId, DaemonMode, Sequence, TimestampMs, transition_daemon_mode};
+use unleash_domain::{
+    DaemonInstanceId, DaemonMode, Revision, Sequence, TimestampMs, transition_daemon_mode,
+};
 use unleash_protocol::{
-    EventCausation, EventCausationKind, EventEnvelope, Sensitivity, canonical_sha256,
+    CommandReceipt, EventCausation, EventCausationKind, EventCursor, EventEnvelope, ReceiptState,
+    Sensitivity, canonical_sha256,
 };
 use uuid::Uuid;
 
 use crate::{
     DaemonStateRow, StoreConfig, StoreError, UnleashStore, WriteCriticality,
-    commands::read_daemon_state_tx, ensure_global_execution_pool_tx,
+    commands::read_daemon_state_tx,
+    ensure_global_execution_pool_tx,
+    restore::{
+        MaintenanceRestoreManifest, read_restore_barrier_manifest, remove_restore_barrier_file,
+    },
     terminal_allocations::recover_undispatched_terminal_releases_tx,
 };
 
@@ -215,28 +222,36 @@ impl UnleashStore {
         let config = self.config().clone();
         let ready_event_id = config.id_generator.new_uuid();
 
-        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
-            let row = read_daemon_state_tx(tx)?;
-            let mut events = classification::classify_recovery_tx(
-                tx,
-                &config,
-                &row,
-                started_event_id,
-                process_verdicts,
-                now_ms,
-            )?;
-            let (row, completed) = Self::finish_daemon_recovery_tx(
-                tx,
-                &config,
-                row,
-                previous_mode,
-                ready_event_id,
-                started_event_id,
-                now_ms,
-            )?;
-            events.extend(completed);
-            Ok((row, events))
-        })
+        let (row, events) =
+            self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
+                let row = read_daemon_state_tx(tx)?;
+                let mut events = classification::classify_recovery_tx(
+                    tx,
+                    &config,
+                    &row,
+                    started_event_id,
+                    process_verdicts,
+                    now_ms,
+                )?;
+                let (barrier_events, keep_read_only_recovery) =
+                    reconcile_interrupted_restore_barrier_tx(tx, &config, &row, now_ms)?;
+                events.extend(barrier_events);
+                let (row, completed) = Self::finish_daemon_recovery_tx(
+                    tx,
+                    &config,
+                    row,
+                    previous_mode,
+                    keep_read_only_recovery,
+                    ready_event_id,
+                    started_event_id,
+                    now_ms,
+                )?;
+                events.extend(completed);
+                Ok((row, events))
+            })?;
+        // Retirer le fichier barrière uniquement après l'engagement durable en SQLite.
+        remove_restore_barrier_file(&self.config().maintenance_dir)?;
+        Ok((row, events))
     }
 
     /// Termine la récupération dans la transaction de classification en cours.
@@ -246,20 +261,26 @@ impl UnleashStore {
     /// # Errors
     /// Retourne une erreur si la transition ou la persistance échoue. L'appelant
     /// doit propager cette erreur pour annuler la transaction de classification.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Conserve la signature interne de transition finale enrichie par la barrière restore"
+    )]
     fn finish_daemon_recovery_tx(
         tx: &Transaction<'_>,
         config: &StoreConfig,
         mut row: DaemonStateRow,
         previous_mode: DaemonMode,
+        keep_read_only_recovery: bool,
         ready_event_id: Uuid,
         started_event_id: Uuid,
         now_ms: TimestampMs,
     ) -> Result<(DaemonStateRow, Vec<EventEnvelope>), StoreError> {
-        let target_mode = if previous_mode == DaemonMode::ReadOnlyRecovery {
-            DaemonMode::ReadOnlyRecovery
-        } else {
-            DaemonMode::Ready
-        };
+        let target_mode =
+            if previous_mode == DaemonMode::ReadOnlyRecovery || keep_read_only_recovery {
+                DaemonMode::ReadOnlyRecovery
+            } else {
+                DaemonMode::Ready
+            };
         let next_mode = transition_daemon_mode(row.mode, target_mode)?;
         let next_revision = row.revision.next();
 
@@ -288,6 +309,235 @@ impl UnleashStore {
         )?);
         Ok((row, events))
     }
+}
+
+fn reconcile_interrupted_restore_barrier_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    row: &DaemonStateRow,
+    now_ms: TimestampMs,
+) -> Result<(Vec<EventEnvelope>, bool), StoreError> {
+    let barrier_opt = read_restore_barrier_manifest(&config.maintenance_dir)?;
+    let has_active_restore_row: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM restore_requests
+             WHERE state IN ('requested', 'neutralizing', 'capsule_ready', 'handed_over')
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "UPDATE restore_requests
+         SET state = 'blocked',
+             blocked_reason = COALESCE(blocked_reason, 'restauration interrompue pendant la reprise'),
+             capsule_object_hash = NULL,
+             revision = revision + 1
+         WHERE state IN ('requested', 'neutralizing', 'capsule_ready')",
+        [],
+    )?;
+    let keep_read_only_recovery = barrier_opt.is_some() || has_active_restore_row;
+    let mut events = Vec::new();
+    if let Some(ref barrier) = barrier_opt
+        && barrier.source_authority_generation == row.authority_generation
+        && let Some(ev) = record_interrupted_barrier_blocked_tx(tx, config, row, barrier, now_ms)?
+    {
+        events.push(ev);
+    }
+    Ok((events, keep_read_only_recovery))
+}
+
+fn insert_interrupted_barrier_receipt_and_request_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    row: &DaemonStateRow,
+    barrier: &MaintenanceRestoreManifest,
+    seq: Sequence,
+    blocked_reason: &str,
+    now_ms: TimestampMs,
+) -> Result<(), StoreError> {
+    let restore_id_str = barrier.restore_id.to_string();
+    let receipt_id_str = barrier.command_receipt_id.to_string();
+    let cmd_id_str = barrier.command_id.to_string();
+    let auth_str = row.authority_generation.to_string();
+    let ts =
+        DateTime::<Utc>::from_timestamp_millis(now_ms.as_i64()).unwrap_or(DateTime::UNIX_EPOCH);
+    let receipt = CommandReceipt {
+        receipt_id: barrier.command_receipt_id,
+        command_id: barrier.command_id,
+        accepted_at: ts,
+        aggregate_id: barrier.restore_id.as_uuid(),
+        new_revision: Revision::new(1),
+        operation_id: None,
+        state: ReceiptState::Blocked,
+        event_cursor: EventCursor::new(row.stream_id, seq),
+        result_ref: Some(format!("restore:{restore_id_str}")),
+    };
+    let receipt_json = serde_json::to_string(&receipt)?;
+    let retained_until_ms = now_ms.as_i64().saturating_add(
+        i64::from(config.default_receipt_retention_days).saturating_mul(86_400_000),
+    );
+    let seq_i64 = i64::try_from(seq.as_u64()).unwrap_or(0);
+    tx.execute(
+        "INSERT INTO command_receipts
+         (actor_id, command_id, authority_generation, receipt_id, request_id,
+          command_type, command_digest, aggregate_id, state, response_state,
+          response_json, response_retained_until_ms, first_event_seq, last_event_seq,
+          committed_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'RestoreBackup', ?6, ?7, 'blocked', 'full',
+                 ?8, ?9, ?10, ?10, ?11)",
+        params![
+            barrier.actor_id,
+            cmd_id_str,
+            auth_str,
+            receipt_id_str,
+            restore_id_str,
+            barrier.command_digest.as_prefixed_str(),
+            restore_id_str,
+            receipt_json,
+            retained_until_ms,
+            seq_i64,
+            now_ms.as_i64(),
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO restore_requests
+         (restore_id, command_receipt_id, backup_id, source_authority_generation,
+          state, blocked_reason, capsule_object_hash, revision)
+         VALUES (?1, ?2, ?3, ?4, 'blocked', ?5, NULL, 1)",
+        params![
+            restore_id_str,
+            receipt_id_str,
+            barrier.backup_id.to_string(),
+            auth_str,
+            blocked_reason,
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_interrupted_barrier_event_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    row: &DaemonStateRow,
+    barrier: &MaintenanceRestoreManifest,
+    blocked_reason: &str,
+    now_ms: TimestampMs,
+) -> Result<EventEnvelope, StoreError> {
+    let restore_id_str = barrier.restore_id.to_string();
+    let cmd_id_str = barrier.command_id.to_string();
+    let receipt_id_str = barrier.command_receipt_id.to_string();
+    let payload = serde_json::Map::from_iter([
+        (
+            "restore_id".to_owned(),
+            Value::String(restore_id_str.clone()),
+        ),
+        (
+            "backup_id".to_owned(),
+            Value::String(barrier.backup_id.to_string()),
+        ),
+        (
+            "source_authority_generation".to_owned(),
+            Value::String(row.authority_generation.to_string()),
+        ),
+        (
+            "blocked_reason".to_owned(),
+            Value::String(blocked_reason.to_owned()),
+        ),
+    ]);
+    let payload_val = Value::Object(payload.clone());
+    let payload_json = serde_json::to_string(&payload_val)?;
+    let payload_hash = canonical_sha256(&payload_val)?;
+    let event_id = config.id_generator.new_uuid();
+    let event_rev: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(aggregate_revision), 0) + 1
+         FROM events WHERE aggregate_type = 'restore_request' AND aggregate_id = ?1",
+        [&restore_id_str],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO events
+         (event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
+          event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms,
+          recorded_at_ms, payload_json, payload_state, payload_hash, sensitivity,
+          command_actor_id, command_id, causation_kind, causation_id, causation_receipt_id,
+          correlation_id)
+         VALUES (?1, ?2, 'restore_request', ?3, ?4, 0, 'RestorationBlocked', 1, NULL, ?5, ?5,
+                 ?6, ?6, ?7, 'full', ?8, 'restricted', ?5, ?9, 'command', ?10, ?10, ?3)",
+        params![
+            event_id.to_string(),
+            row.stream_id.to_string(),
+            restore_id_str,
+            event_rev,
+            barrier.actor_id,
+            now_ms.as_i64(),
+            payload_json,
+            payload_hash.as_prefixed_str(),
+            cmd_id_str,
+            receipt_id_str,
+        ],
+    )?;
+    let seq = Sequence::new(u64::try_from(tx.last_insert_rowid()).unwrap_or(0));
+    let ts =
+        DateTime::<Utc>::from_timestamp_millis(now_ms.as_i64()).unwrap_or(DateTime::UNIX_EPOCH);
+    Ok(EventEnvelope {
+        event_id,
+        stream_id: row.stream_id,
+        sequence: seq,
+        event_type: String::from("RestorationBlocked"),
+        schema_version: 1,
+        occurred_at: ts,
+        recorded_at: ts,
+        project_id: None,
+        aggregate_id: barrier.restore_id.as_uuid(),
+        aggregate_revision: Revision::new(u64::try_from(event_rev).unwrap_or(1)),
+        actor_ref: barrier.actor_id.clone(),
+        correlation_id: barrier.restore_id.as_uuid(),
+        causation: EventCausation {
+            kind: EventCausationKind::Command,
+            id: receipt_id_str,
+        },
+        command_id: Some(barrier.command_id),
+        payload_hash,
+        payload,
+        sensitivity: Sensitivity::Restricted,
+    })
+}
+
+fn record_interrupted_barrier_blocked_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    row: &DaemonStateRow,
+    barrier: &MaintenanceRestoreManifest,
+    now_ms: TimestampMs,
+) -> Result<Option<EventEnvelope>, StoreError> {
+    let cmd_id_str = barrier.command_id.to_string();
+    let restore_id_str = barrier.restore_id.to_string();
+    let rcpt_already: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM command_receipts WHERE actor_id = ?1 AND command_id = ?2)",
+        params![barrier.actor_id, cmd_id_str],
+        |r| r.get(0),
+    )?;
+    let req_already: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM restore_requests WHERE restore_id = ?1)",
+        [&restore_id_str],
+        |r| r.get(0),
+    )?;
+    if rcpt_already || req_already {
+        return Ok(None);
+    }
+
+    let blocked_reason = "restauration interrompue pendant la neutralisation avant complétion";
+    let ev = insert_interrupted_barrier_event_tx(tx, config, row, barrier, blocked_reason, now_ms)?;
+    insert_interrupted_barrier_receipt_and_request_tx(
+        tx,
+        config,
+        row,
+        barrier,
+        ev.sequence,
+        blocked_reason,
+        now_ms,
+    )?;
+    Ok(Some(ev))
 }
 
 #[derive(Clone, Copy)]
@@ -395,4 +645,220 @@ fn append_recovery_event(
         payload,
         sensitivity: Sensitivity::Public,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::ReceiptInspectionOutcome;
+    use crate::restore::{
+        RESTORE_BARRIER_FILENAME, RestoreRequestState, write_restore_barrier_manifest,
+    };
+    use unleash_domain::{ActorId, BackupId, CommandId, ReceiptId, RestoreId, Sha256Digest};
+
+    fn bootstrap_ready_store(dir: &std::path::Path) -> (UnleashStore, DaemonStateRow) {
+        let store = UnleashStore::open(StoreConfig::new(dir)).unwrap();
+        let (_, prev, ev) = store
+            .enter_daemon_recovery("boot-0", DaemonInstanceId::from_u128(0xD001))
+            .unwrap();
+        let (row, _) = store
+            .finish_daemon_recovery(prev, ev.event_id, Vec::new())
+            .unwrap();
+        assert_eq!(row.mode, DaemonMode::Ready);
+        (store, row)
+    }
+
+    fn make_test_barrier(
+        auth: unleash_domain::AuthorityGeneration,
+        actor: &str,
+        seed: u128,
+    ) -> MaintenanceRestoreManifest {
+        MaintenanceRestoreManifest {
+            restore_id: RestoreId::from_uuid(Uuid::from_u128(seed + 1)),
+            command_receipt_id: ReceiptId::from_uuid(Uuid::from_u128(seed + 2)),
+            actor_id: actor.to_owned(),
+            command_id: CommandId::from_u128(seed + 3),
+            command_digest: Sha256Digest::from_bytes(b"restore-cmd-digest"),
+            backup_id: BackupId::from_uuid(Uuid::from_u128(seed + 4)),
+            source_authority_generation: auth,
+            state: RestoreRequestState::Neutralizing,
+            blocked_reason: None,
+            updated_at_ms: TimestampMs::new(1_000),
+            history: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn interrupted_draining_restore_barrier_recovers_into_read_only_recovery_with_blocked_receipt()
+    {
+        let dir = unleash_testkit::local_test_dir("draining-barrier-recovery").unwrap();
+        let (store, ready_row) = bootstrap_ready_store(dir.path());
+        let actor_id = ActorId::new("user:crash-restore").unwrap();
+        let barrier = make_test_barrier(
+            ready_row.authority_generation,
+            actor_id.as_str(),
+            0xABCD_0000,
+        );
+
+        store
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+                tx.execute(
+                    "UPDATE daemon_state SET mode = 'draining', revision = revision + 1 WHERE singleton = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        write_restore_barrier_manifest(&store.config().maintenance_dir, &barrier).unwrap();
+        assert!(
+            store
+                .config()
+                .maintenance_dir
+                .join(RESTORE_BARRIER_FILENAME)
+                .exists()
+        );
+
+        let (_, prev1, ev1) = store
+            .enter_daemon_recovery("boot-1", DaemonInstanceId::from_u128(0xD002))
+            .unwrap();
+        assert_eq!(prev1, DaemonMode::Draining);
+        let (final_row, recovery_events) = store
+            .finish_daemon_recovery(prev1, ev1.event_id, Vec::new())
+            .unwrap();
+        assert_eq!(
+            final_row.mode,
+            DaemonMode::ReadOnlyRecovery,
+            "crashed restore barrier MUST recover into ReadOnlyRecovery, NEVER Ready"
+        );
+        assert!(
+            recovery_events
+                .iter()
+                .any(|e| e.event_type == "RestorationBlocked")
+        );
+
+        let ReceiptInspectionOutcome::Full(ins) = store
+            .inspect_command_receipt(&actor_id, barrier.command_id)
+            .unwrap()
+        else {
+            panic!("expected full blocked receipt after interrupted restore recovery");
+        };
+        assert_eq!(ins.receipt.state, ReceiptState::Blocked);
+        assert_eq!(ins.receipt.receipt_id, barrier.command_receipt_id);
+
+        let rr_state: String = store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT state FROM restore_requests WHERE restore_id = ?1",
+                    [barrier.restore_id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(rr_state, "blocked");
+        assert!(
+            read_restore_barrier_manifest(&store.config().maintenance_dir)
+                .unwrap()
+                .is_none()
+        );
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn handed_over_restore_with_stale_barrier_stays_read_only_without_overwriting() {
+        let dir = unleash_testkit::local_test_dir("handed-over-barrier-recovery").unwrap();
+        let (store, ready_row) = bootstrap_ready_store(dir.path());
+        let actor_id = ActorId::new("user:handed").unwrap();
+        let barrier = make_test_barrier(
+            ready_row.authority_generation,
+            actor_id.as_str(),
+            0xEEEE_0000,
+        );
+
+        let rcpt = CommandReceipt {
+            receipt_id: barrier.command_receipt_id,
+            command_id: barrier.command_id,
+            accepted_at: DateTime::UNIX_EPOCH,
+            aggregate_id: barrier.restore_id.as_uuid(),
+            new_revision: Revision::new(1),
+            operation_id: None,
+            state: ReceiptState::Accepted,
+            event_cursor: EventCursor::new(ready_row.stream_id, Sequence::new(1)),
+            result_ref: Some(format!("restore:{}", barrier.restore_id)),
+        };
+        let rcpt_json = serde_json::to_string(&rcpt).unwrap();
+        let b_clone = barrier.clone();
+        store
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
+                tx.execute(
+                    "INSERT INTO command_receipts
+                     (actor_id, command_id, authority_generation, receipt_id, request_id,
+                      command_type, command_digest, aggregate_id, state, response_state,
+                      response_json, response_retained_until_ms, first_event_seq, last_event_seq,
+                      committed_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'RestoreBackup', ?6, ?7, 'accepted', 'full',
+                             ?8, ?9, 1, 1, ?10)",
+                    params![
+                        b_clone.actor_id,
+                        b_clone.command_id.to_string(),
+                        ready_row.authority_generation.to_string(),
+                        b_clone.command_receipt_id.to_string(),
+                        b_clone.restore_id.to_string(),
+                        b_clone.command_digest.as_prefixed_str(),
+                        b_clone.restore_id.to_string(),
+                        rcpt_json,
+                        now_ms.as_i64() + 1_000_000,
+                        now_ms.as_i64(),
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO restore_requests
+                     (restore_id, command_receipt_id, backup_id, source_authority_generation,
+                      state, blocked_reason, capsule_object_hash, revision)
+                     VALUES (?1, ?2, ?3, ?4, 'handed_over', NULL, NULL, 1)",
+                    params![
+                        b_clone.restore_id.to_string(),
+                        b_clone.command_receipt_id.to_string(),
+                        b_clone.backup_id.to_string(),
+                        ready_row.authority_generation.to_string(),
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE daemon_state SET mode = 'read_only_recovery', revision = revision + 1 WHERE singleton = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        write_restore_barrier_manifest(&store.config().maintenance_dir, &barrier).unwrap();
+
+        let (_, prev1, ev1) = store
+            .enter_daemon_recovery("boot-1", DaemonInstanceId::from_u128(0xE002))
+            .unwrap();
+        let (final_row, recovery_events) = store
+            .finish_daemon_recovery(prev1, ev1.event_id, Vec::new())
+            .unwrap();
+        assert_eq!(final_row.mode, DaemonMode::ReadOnlyRecovery);
+        assert!(
+            !recovery_events
+                .iter()
+                .any(|e| e.event_type == "RestorationBlocked")
+        );
+        let rr_state: String = store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT state FROM restore_requests WHERE restore_id = ?1",
+                    [barrier.restore_id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(rr_state, "handed_over");
+        assert!(
+            read_restore_barrier_manifest(&store.config().maintenance_dir)
+                .unwrap()
+                .is_none()
+        );
+        store.shutdown().unwrap();
+    }
 }

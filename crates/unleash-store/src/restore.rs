@@ -465,6 +465,49 @@ pub struct RestoreActivationResult {
     pub capsule_object_hash: Sha256Digest,
 }
 
+/// Nom du fichier privé de barrière de restauration engagée avant neutralisation.
+pub const RESTORE_BARRIER_FILENAME: &str = "restore-barrier.json";
+
+/// Écrit de manière atomique et durable (`0600` sous `0700`) le manifeste privé de barrière
+/// de restauration hors base (`restore-barrier.json`), sans polluer `restore-manifest.json`.
+///
+/// # Errors
+/// Retourne [`StoreError`] si le dossier ou l'écriture durable échoue.
+pub fn write_restore_barrier_manifest(
+    maintenance_dir: &Path,
+    manifest: &MaintenanceRestoreManifest,
+) -> Result<(), StoreError> {
+    fs::create_dir_all(maintenance_dir)?;
+    set_dir_permissions_0700(maintenance_dir)?;
+    let path = maintenance_dir.join(RESTORE_BARRIER_FILENAME);
+    let bytes = serde_json::to_vec_pretty(manifest)?;
+    write_atomic_durable(&path, &bytes, 0o600)?;
+    Ok(())
+}
+
+/// Lit le manifeste privé de barrière de restauration (`restore-barrier.json`) s'il existe.
+///
+/// # Errors
+/// Retourne [`StoreError`] si la vérification propriétaire/permissions `0600` ou le décodage échoue.
+pub fn read_restore_barrier_manifest(
+    maintenance_dir: &Path,
+) -> Result<Option<MaintenanceRestoreManifest>, StoreError> {
+    read_manifest_file(maintenance_dir, RESTORE_BARRIER_FILENAME)
+}
+
+/// Retire le fichier de barrière de restauration s'il existe et synchronise son répertoire parent.
+///
+/// # Errors
+/// Retourne [`StoreError`] en cas d'erreur d'entrée-sortie autre que l'absence du fichier.
+pub fn remove_restore_barrier_file(maintenance_dir: &Path) -> Result<(), StoreError> {
+    let path = maintenance_dir.join(RESTORE_BARRIER_FILENAME);
+    match fs::remove_file(&path) {
+        Ok(()) => sync_parent_dir(&path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StoreError::Io(err)),
+    }
+}
+
 fn write_maintenance_manifest(
     maintenance_dir: &Path,
     manifest: &MaintenanceRestoreManifest,
@@ -501,12 +544,12 @@ fn write_maintenance_manifest(
     Ok(())
 }
 
-/// Lit l'historique interne complet depuis un fd qualifié, borné par son étendue fstat.
-pub(crate) fn read_maintenance_manifest(
+fn read_manifest_file(
     maintenance_dir: &Path,
+    filename: &str,
 ) -> Result<Option<MaintenanceRestoreManifest>, StoreError> {
     use std::io::Read;
-    let path = maintenance_dir.join("restore-manifest.json");
+    let path = maintenance_dir.join(filename);
     let Some(file) = open_private_file(&path, maintenance_owner_uid())? else {
         return Ok(None);
     };
@@ -526,6 +569,16 @@ pub(crate) fn read_maintenance_manifest(
         ));
     }
     Ok(Some(parsed))
+}
+
+/// Lit l'historique interne complet depuis un fd qualifié, borné par son étendue fstat.
+///
+/// # Errors
+/// Retourne [`StoreError`] si la vérification propriétaire/permissions `0600` ou le décodage échoue.
+pub fn read_maintenance_manifest(
+    maintenance_dir: &Path,
+) -> Result<Option<MaintenanceRestoreManifest>, StoreError> {
+    read_manifest_file(maintenance_dir, "restore-manifest.json")
 }
 
 fn maintenance_owner_uid() -> u32 {

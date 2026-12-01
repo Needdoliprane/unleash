@@ -706,6 +706,16 @@ fn insert_default_source_binding_if_absent(
     let target_owned = target_ref.to_owned();
     store
         .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let mode_str: String = tx.query_row(
+                "SELECT mode FROM daemon_state WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            if !matches!(mode_str.as_str(), "ready" | "degraded") {
+                return Err(StoreError::RecoveryInProgress(format!(
+                    "ImportAutomationData refusé en mode '{mode_str}'"
+                )));
+            }
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT project_id FROM source_bindings WHERE source_binding_id = ?1",
@@ -729,6 +739,14 @@ fn insert_default_source_binding_if_absent(
 
 fn cleanup_orphan_source_binding(store: &UnleashStore, sb_id: String) {
     let _ = store.execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+        let mode_str: String = tx.query_row(
+            "SELECT mode FROM daemon_state WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        if mode_str == "read_only_recovery" {
+            return Ok(());
+        }
         let _ = tx.execute(
             "DELETE FROM source_bindings
              WHERE source_binding_id = ?1
@@ -1788,6 +1806,62 @@ mod tests {
             Some(ReasonCode::AutomationInputInvalid)
         );
         assert_eq!(budget.assembled_upload_bytes_reserved(), 0);
+
+        Arc::into_inner(store).unwrap().shutdown().unwrap();
+    }
+
+    #[test]
+    fn default_source_binding_insert_rejects_draining_and_read_only_recovery() {
+        let dir = local_test_dir("fun001-source-binding-mode-guard").unwrap();
+        let store =
+            Arc::new(UnleashStore::open(unleash_store::StoreConfig::new(dir.path())).unwrap());
+        let project_id = ProjectId::from_u128(0x5EC5_3001);
+        store
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                tx.execute(
+                    "INSERT INTO projects (project_id, name, weight, state, revision, created_at_ms)
+                     VALUES (?1, 'mode-guard', 1, 'active', 0, ?2)",
+                    params![project_id.to_string(), now.as_i64()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        for mode_str in ["draining", "read_only_recovery"] {
+            let mode_owned = mode_str.to_owned();
+            store
+                .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+                    tx.execute(
+                        "UPDATE daemon_state SET mode = ?1 WHERE singleton = 1",
+                        [&mode_owned],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let sb_id = format!("sb-mode-{mode_str}");
+            let cid = CommandId::from_u128(0x5EC5_3002);
+            let err = insert_default_source_binding_if_absent(
+                &store,
+                &sb_id,
+                project_id,
+                "project_file",
+                "data/in.csv",
+                cid,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.reason_code,
+                Some(ReasonCode::RecoveryInProgress),
+                "mode '{mode_str}' must reject default source_binding insert"
+            );
+            let row_cnt: i64 = store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row("SELECT COUNT(*) FROM source_bindings", [], |r| r.get(0))?)
+                })
+                .unwrap();
+            assert_eq!(row_cnt, 0);
+        }
 
         Arc::into_inner(store).unwrap().shutdown().unwrap();
     }

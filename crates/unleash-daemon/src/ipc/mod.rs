@@ -465,8 +465,27 @@ pub(crate) struct SocketAccess {
     permits: Arc<Semaphore>,
     accepting: AtomicBool,
     restore_barrier: AtomicBool,
+    non_restore_active: AtomicUsize,
+    non_restore_drained: Notify,
     shutdown: Notify,
     upload_budget: UploadMemoryBudget,
+}
+
+pub(crate) struct NonRestoreMutationGuard<'a> {
+    access: &'a SocketAccess,
+}
+
+impl Drop for NonRestoreMutationGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .access
+            .non_restore_active
+            .fetch_sub(1, Ordering::SeqCst)
+            == 1
+        {
+            self.access.non_restore_drained.notify_waiters();
+        }
+    }
 }
 
 impl SocketAccess {
@@ -476,17 +495,39 @@ impl SocketAccess {
             permits: Arc::new(Semaphore::new(max_connections.max(1))),
             accepting: AtomicBool::new(true),
             restore_barrier: AtomicBool::new(false),
+            non_restore_active: AtomicUsize::new(0),
+            non_restore_drained: Notify::new(),
             shutdown: Notify::new(),
             upload_budget: UploadMemoryBudget::new(MAX_GLOBAL_UPLOAD_BUFFER_BYTES),
         }
     }
 
     pub(crate) fn is_restore_barrier_active(&self) -> bool {
-        self.restore_barrier.load(Ordering::Acquire)
+        self.restore_barrier.load(Ordering::SeqCst)
     }
 
     pub(crate) fn set_restore_barrier(&self, active: bool) {
-        self.restore_barrier.store(active, Ordering::Release);
+        self.restore_barrier.store(active, Ordering::SeqCst);
+    }
+
+    pub(crate) fn begin_non_restore_mutation(&self) -> Option<NonRestoreMutationGuard<'_>> {
+        self.non_restore_active.fetch_add(1, Ordering::SeqCst);
+        let guard = NonRestoreMutationGuard { access: self };
+        if self.restore_barrier.load(Ordering::SeqCst) {
+            drop(guard);
+            return None;
+        }
+        Some(guard)
+    }
+
+    pub(crate) async fn wait_non_restore_mutations_drained(&self) {
+        loop {
+            let notified = self.non_restore_drained.notified();
+            if self.non_restore_active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
@@ -1583,20 +1624,24 @@ pub(super) fn has_only_keys(value: &Value, keys: &[&str]) -> bool {
         .is_some_and(|object| object.keys().all(|key| keys.contains(&key.as_str())))
 }
 
+fn restore_barrier_rejected_error(cmd: &CommandEnvelope) -> IpcError {
+    IpcError::from_reason(
+        ReasonCode::RecoveryInProgress,
+        format!(
+            "Commande '{}' refusée : barrière de restauration active",
+            cmd.command_type
+        ),
+    )
+    .with_command_id(cmd.command_id)
+}
+
 fn validate_command_mode(
     restore_barrier: bool,
     mode: DaemonMode,
     cmd: &CommandEnvelope,
 ) -> Result<(), IpcError> {
     if restore_barrier {
-        return Err(IpcError::from_reason(
-            ReasonCode::RecoveryInProgress,
-            format!(
-                "Commande '{}' refusée : barrière de restauration active",
-                cmd.command_type
-            ),
-        )
-        .with_command_id(cmd.command_id));
+        return Err(restore_barrier_rejected_error(cmd));
     }
     if mode == DaemonMode::Starting
         || (mode == DaemonMode::Recovering && cmd.command_type != "StopDaemon")
@@ -1633,6 +1678,28 @@ fn mutation_backpressure(command: CommandId) -> IpcError {
     .with_command_id(command)
 }
 
+async fn execute_guarded_command(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+    permit: &Arc<OwnedSemaphorePermit>,
+    upload_slot: Option<ConnectionUploadSlot>,
+) -> Result<DispatchResponse, IpcError> {
+    let scoped_upload = (cmd.command_type == "ImportAutomationData")
+        .then_some(upload_slot)
+        .flatten();
+    if scoped_upload.is_some() {
+        PENDING_COMMAND_UPLOAD
+            .scope(
+                Mutex::new(scoped_upload),
+                dispatch_operation(state, session, DispatchRequest::Command { cmd, permit }),
+            )
+            .await
+    } else {
+        dispatch_operation(state, session, DispatchRequest::Command { cmd, permit }).await
+    }
+}
+
 /// Retourne `true` si le hook `PostCommitAction::DropConnection` demande de couper la connexion sans réponse.
 async fn handle_command_frame(
     stream: &mut UnixStream,
@@ -1666,37 +1733,19 @@ async fn handle_command_frame(
         return false;
     };
     let permit = Arc::new(in_flight_permit);
-
-    let scoped_upload = if cmd.command_type == "ImportAutomationData" {
-        upload_slot
-    } else {
+    let non_restore_guard = if cmd.command_type == "RestoreBackup" {
         None
-    };
-    let dispatch_res = if scoped_upload.is_some() {
-        PENDING_COMMAND_UPLOAD
-            .scope(
-                Mutex::new(scoped_upload),
-                dispatch_operation(
-                    state,
-                    session,
-                    DispatchRequest::Command {
-                        cmd: &cmd,
-                        permit: &permit,
-                    },
-                ),
-            )
-            .await
     } else {
-        dispatch_operation(
-            state,
-            session,
-            DispatchRequest::Command {
-                cmd: &cmd,
-                permit: &permit,
-            },
-        )
-        .await
+        let Some(guard) = state.access.begin_non_restore_mutation() else {
+            let ipc = restore_barrier_rejected_error(&cmd);
+            let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+            return false;
+        };
+        Some(guard)
     };
+
+    let dispatch_res = execute_guarded_command(state, session, &cmd, &permit, upload_slot).await;
+    drop(non_restore_guard);
 
     let receipt = match dispatch_res {
         Ok(DispatchResponse::Command(receipt)) => receipt,
@@ -2624,5 +2673,34 @@ mod tests {
             assert_eq!(err.code, ErrorCode::CapabilityDenied);
             assert_eq!(err.reason_code, Some(ReasonCode::OperationNotAuthorized));
         }
+    }
+
+    #[tokio::test]
+    async fn socket_access_drains_pre_barrier_non_restore_mutations_and_blocks_post_barrier() {
+        let access = Arc::new(SocketAccess::new(
+            crate::DaemonConfig::default().auth_verifier,
+            4,
+        ));
+        let pre_guard = access.begin_non_restore_mutation().unwrap();
+        access.set_restore_barrier(true);
+        assert!(access.begin_non_restore_mutation().is_none());
+
+        let waiter = tokio::spawn({
+            let access = Arc::clone(&access);
+            async move {
+                access.wait_non_restore_mutations_drained().await;
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        drop(pre_guard);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("drain waiter must wake when final pre-barrier guard drops")
+            .unwrap();
+
+        access.set_restore_barrier(false);
+        assert!(access.begin_non_restore_mutation().is_some());
     }
 }

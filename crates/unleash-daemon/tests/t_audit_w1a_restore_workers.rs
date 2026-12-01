@@ -38,8 +38,8 @@ use unleash_platform::{
 };
 use unleash_protocol::dto::{GetOverviewResponse, ListInvocationsResponse};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState,
-    SubscribeEventsFrame, SubscribeEventsRequest,
+    ClientKind, CommandEnvelope, CommandReceiptInspection, ProtocolVersion, QueryEnvelope,
+    ReasonCode, ReceiptState, SubscribeEventsFrame, SubscribeEventsRequest,
 };
 use unleash_store::{
     CapsuleCoverage, ExecutionCheckpointObservation, ExecutionPoolParams, StoreConfig,
@@ -123,10 +123,23 @@ impl Drop for PidCleanupGuard {
 }
 
 fn find_python3() -> PathBuf {
-    for candidate in ["/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3"] {
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            return path;
+    for candidate in [
+        "/usr/bin/python3",
+        "/usr/local/bin/python3",
+        "/bin/python3",
+        "python3",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_absolute() {
+            if p.is_file() {
+                return p.to_path_buf();
+            }
+        } else if let Some(found) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(p))
+                .find(|full| full.is_file())
+        }) {
+            return found;
         }
     }
     panic!("python3 binary required on POSIX host/container for deterministic test workers");
@@ -1114,6 +1127,22 @@ async fn fun001_restore_blocks_on_unneutralized_worker_without_early_snapshot() 
         "FUN-001: early source snapshot must NOT exist when blocked"
     );
 
+    let rcpt_resp = cli
+        .query(&qry_env(
+            &mut seq,
+            None,
+            "GetCommandReceipt",
+            json!({"command_id": restore_cmd.command_id}),
+        ))
+        .await
+        .unwrap();
+    let inspected: CommandReceiptInspection = serde_json::from_value(rcpt_resp.result).unwrap();
+    assert_eq!(
+        inspected.receipt.state,
+        ReceiptState::Blocked,
+        "FUN-001: GetCommandReceipt must report ReceiptState::Blocked on RestorationBlocked"
+    );
+
     // Let hung test script exit cleanly before shutting down daemon and test dir.
     let _ = std::fs::write(&gate_file, b"release");
     drop(cli);
@@ -1277,11 +1306,234 @@ async fn fun001_restore_blocks_on_inflight_sqlite_action_dispatch_without_early_
     assert_eq!(act_disp_cnt, 1, "active dispatch must never be retried");
     assert_eq!(act_state, "dispatching");
     assert_eq!(db_mode, "read_only_recovery");
+    let rcpt_db_state: String = ro
+        .query_row(
+            "SELECT state FROM command_receipts WHERE command_id = ?1",
+            [restore_cmd.command_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rcpt_db_state, "blocked");
     drop(ro);
+
+    let rcpt_q = cli
+        .query(&qry_env(
+            &mut seq,
+            None,
+            "GetCommandReceipt",
+            json!({"command_id": restore_cmd.command_id}),
+        ))
+        .await
+        .unwrap();
+    let inspected: CommandReceiptInspection = serde_json::from_value(rcpt_q.result).unwrap();
+    assert_eq!(
+        inspected.receipt.state,
+        ReceiptState::Blocked,
+        "FUN-001: GetCommandReceipt must report Blocked when SQLite dispatch blocks restore"
+    );
 
     drop(cli);
     handle
         .shutdown_graceful("fun001 dispatch block done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn fun001_restore_accepted_from_read_only_recovery_after_blocked_and_rejects_after_handover()
+{
+    let dir = local_test_dir("fun001-ro-retry-after-block").unwrap();
+    let data = dir.path().join("data");
+    let rdv = dir.path().join("rdv");
+    let seed = blocking({
+        let data = data.clone();
+        move || seed_workflow_store(&data, false)
+    })
+    .await;
+    let handle = start_in_process_daemon(data.clone(), rdv).await;
+    let mut cli = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "fun001-ro-retry",
+    ))
+    .await
+    .unwrap();
+    let auth = cli.hello().authority_generation;
+    let mut seq = 0x4500_u128;
+
+    let (bkp_id, manifest_digest) = request_and_validate_backup(&mut cli, auth, &mut seq).await;
+
+    // Seed an active dispatch to force the initial RestoreBackup into RestorationBlocked + ReadOnlyRecovery.
+    let db_path = data.join("unleash-authority.db");
+    let act_id = Uuid::from_u128(0xD15B_0001).to_string();
+    let disp_id = Uuid::from_u128(0xD15B_0002).to_string();
+    blocking({
+        let db_path = db_path.clone();
+        let act_id = act_id.clone();
+        let disp_id = disp_id.clone();
+        let proj = seed.project_id.to_string();
+        move || {
+            let conn = Connection::open(db_path).unwrap();
+            let epoch: i64 = conn
+                .query_row(
+                    "SELECT daemon_epoch FROM daemon_state WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                 VALUES('p-audit', 'system', 'system:audit', 'active', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO actions(
+                    action_id, origin_kind, control_principal_id, project_id, action_type,
+                    payload_hash, policy_revision, authority_generation, daemon_epoch, fence,
+                    state, reconcile_strategy, revision, created_at_ms, updated_at_ms
+                 ) VALUES (?1, 'control_plane', 'p-audit', ?2, 'external.webhook',
+                    'sha256:0000000000000000000000000000000000000000000000000000000000000001',
+                    1, ?3, ?4, 1, 'dispatching', 'observe_then_decide', 1, 100, 100)",
+                rusqlite::params![act_id, proj, auth.to_string(), epoch],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO action_dispatches(
+                    dispatch_id, action_id, ordinal, adapter_id, request_hash,
+                    started_at_ms, ended_at_ms, transport_state, receipt_hash
+                 ) VALUES (?1, ?2, 1, 'adapter-audit',
+                    'sha256:0000000000000000000000000000000000000000000000000000000000000002',
+                    100, NULL, 'dispatch_committed', NULL)",
+                rusqlite::params![disp_id, act_id],
+            )
+            .unwrap();
+        }
+    })
+    .await;
+
+    let cmd_blocked = cmd_env(
+        auth,
+        &mut seq,
+        None,
+        bkp_id.as_uuid(),
+        Revision::INITIAL,
+        "RestoreBackup",
+        json!({
+            "backup_id": bkp_id,
+            "expected_manifest_digest": manifest_digest,
+            "confirm_exclusive_recovery": true,
+            "reason": "initial restore blocked while dispatch active"
+        }),
+    );
+    let err1 = cli.send_command(&cmd_blocked).await.unwrap_err();
+    match err1 {
+        ClientError::Remote(ipc) => {
+            assert_eq!(ipc.reason_code, Some(ReasonCode::RestorationBlocked));
+        }
+        other => panic!("expected RestorationBlocked, got {other:?}"),
+    }
+    let st_after_blk = cli
+        .query(&qry_env(&mut seq, None, "GetDaemonStatus", json!({})))
+        .await
+        .unwrap();
+    let mode_blk: DaemonMode = serde_json::from_value(st_after_blk.result["mode"].clone()).unwrap();
+    assert_eq!(mode_blk, DaemonMode::ReadOnlyRecovery);
+
+    let rcpt1 = cli
+        .query(&qry_env(
+            &mut seq,
+            None,
+            "GetCommandReceipt",
+            json!({"command_id": cmd_blocked.command_id}),
+        ))
+        .await
+        .unwrap();
+    let ins1: CommandReceiptInspection = serde_json::from_value(rcpt1.result).unwrap();
+    assert_eq!(ins1.receipt.state, ReceiptState::Blocked);
+
+    // Reconcile action & finalize dispatch, then retry RestoreBackup WITH A NEW COMMAND from ReadOnlyRecovery!
+    let rec_rcpt = cli
+        .send_command(&cmd_env(
+            auth,
+            &mut seq,
+            Some(seed.project_id),
+            Uuid::parse_str(&act_id).unwrap(),
+            Revision::new(1),
+            "ReconcileAction",
+            json!({
+                "action_id": act_id,
+                "outcome": "confirmed_failure_no_effect",
+                "reason": "reconciled offline before retrying restore"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rec_rcpt.state, ReceiptState::Completed);
+
+    blocking({
+        let db_path = db_path.clone();
+        let disp_id = disp_id.clone();
+        move || {
+            let conn = Connection::open(db_path).unwrap();
+            conn.execute(
+                "UPDATE action_dispatches SET ended_at_ms = 200, transport_state = 'response_failed'
+                 WHERE dispatch_id = ?1",
+                [disp_id],
+            )
+            .unwrap();
+        }
+    })
+    .await;
+
+    let cmd_retry = cmd_env(
+        auth,
+        &mut seq,
+        None,
+        bkp_id.as_uuid(),
+        Revision::INITIAL,
+        "RestoreBackup",
+        json!({
+            "backup_id": bkp_id,
+            "expected_manifest_digest": manifest_digest,
+            "confirm_exclusive_recovery": true,
+            "reason": "retry restore from read_only_recovery once reconciled"
+        }),
+    );
+    let rcpt2 = cli.send_command(&cmd_retry).await.unwrap();
+    assert_eq!(rcpt2.state, ReceiptState::Accepted);
+    assert!(
+        unleash_store::restore::read_restore_barrier_manifest(&data.join("maintenance"))
+            .unwrap()
+            .is_none()
+    );
+
+    // Third RestoreBackup after handed_over MUST still be rejected!
+    let cmd_third = cmd_env(
+        auth,
+        &mut seq,
+        None,
+        bkp_id.as_uuid(),
+        Revision::INITIAL,
+        "RestoreBackup",
+        json!({
+            "backup_id": bkp_id,
+            "expected_manifest_digest": manifest_digest,
+            "confirm_exclusive_recovery": true,
+            "reason": "third restore must be rejected after handover"
+        }),
+    );
+    let err3 = cli.send_command(&cmd_third).await.unwrap_err();
+    match err3 {
+        ClientError::Remote(ipc) => {
+            assert_eq!(ipc.reason_code, Some(ReasonCode::RecoveryInProgress));
+        }
+        other => panic!("expected RecoveryInProgress after handover, got {other:?}"),
+    }
+
+    drop(cli);
+    handle
+        .shutdown_graceful("fun001 ro retry done")
         .await
         .unwrap();
 }
