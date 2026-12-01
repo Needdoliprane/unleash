@@ -3,27 +3,37 @@
 //! worktrees F010 (`integration_publications`, `worktrees`, `workspaces`).
 //!
 //! Garanti par construction :
-//! - aucune issue `outcome_unknown` (sur l'action, la publication existante ou le statut de
-//!   réconciliation) n'est jamais promue en succès (`published`) ;
-//! - toute publication vérifie le candidat immuable, sa révision, le bail `resource_leases` et
-//!   son epoch (`StaleFence` si obsolète) ;
+//! - l'idempotence via `command_receipts` stocke un [`CommandReceipt`] canonique inspectable par
+//!   `inspect_command_receipt` et exclut `request_id` du digest canonique ;
+//! - machine d'états stricte : les états terminaux (`published`, `failed`, `reconciled`) sont
+//!   immuables ; une issue `outcome_unknown` n'autorise que `outcome_unknown` ou `reconciled`
+//!   avec preuve disponible et statut conclusif (jamais `published`, `failed`, `intended` ou
+//!   `in_flight`) ; `published` exige `effect_observed` (ou `None`), `action.state = observed_success`
+//!   et `observed_new_oid == candidate.new_oid` ;
+//! - toute publication vérifie le candidat immuable, sa révision, le bail `resource_leases`
+//!   (`authority_generation`, `daemon_epoch`, `expires_at_ms`, `fence`, `resource_fences.last_fence`,
+//!   `resource_key`) et la cohérence exacte de la ligne `actions` ;
 //! - le retrait d'un worktree (`RetireWorktree`) vérifie la révision optimiste, l'idempotence,
-//!   l'absence de processus actif (`ACTIVE_PROCESS`) et l'absence de travail non committé
-//!   (`DIRTY_WORKTREE`), puis retire atomiquement les `workspaces` rattachés.
+//!   l'état non `needs_reconciliation`, l'absence de tout processus non `exited` (`ACTIVE_PROCESS`)
+//!   et l'absence de travail sale (`DIRTY_WORKTREE`), puis retire atomiquement les `workspaces` liés.
 
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unleash_domain::{
     ActionId, ActorId, AuthorityGeneration, CommandId, EvidenceId, LeaseId, ProjectId, ReceiptId,
-    RequestId, Revision, TimestampMs, WorktreeId,
+    RequestId, Revision, Sequence, Sha256Digest, TimestampMs, WorktreeId,
 };
-use unleash_protocol::{EventCursor, GitObjectId, ReasonCode, canonical_sha256};
+use unleash_protocol::{
+    CommandReceipt, EventCursor, GitObjectId, ReasonCode, ReceiptState, canonical_sha256,
+};
+use uuid::Uuid;
 
 use crate::commands::{ensure_command_write_mode, read_daemon_state_tx};
 use crate::integration_candidates::{
-    IntegrationCandidateId, IntegrationTargetPrecondition, read_integration_candidate_conn,
+    IntegrationCandidateId, IntegrationCandidateRecord, IntegrationTargetPrecondition,
+    read_integration_candidate_conn,
 };
 use crate::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
 
@@ -35,7 +45,7 @@ pub struct IntegrationCommandContext {
     pub actor_id: ActorId,
     /// Identifiant de commande idempotent (`PRIMARY KEY (actor_id, command_id)`).
     pub command_id: CommandId,
-    /// Identifiant de requête IPC de transport.
+    /// Identifiant de requête IPC de transport (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Lignée d'autorité active exigée pour la mutation.
     pub authority_generation: AuthorityGeneration,
@@ -49,13 +59,13 @@ pub enum IntegrationPublicationState {
     Intended,
     /// Effet de publication en cours d'exécution.
     InFlight,
-    /// Publication confirmée avec succès.
+    /// Publication confirmée avec succès (état terminal immuable).
     Published,
-    /// Publication en échec avéré.
+    /// Publication en échec avéré (état terminal immuable).
     Failed,
-    /// Issue de publication inconnue (jamais promue en succès sans réconciliation).
+    /// Issue de publication inconnue (seule issue permise ensuite : `outcome_unknown` ou `reconciled`).
     OutcomeUnknown,
-    /// Issue précédemment incertaine réconciliée par observation probante.
+    /// Issue précédemment incertaine réconciliée par observation probante (état terminal immuable).
     Reconciled,
 }
 
@@ -71,6 +81,10 @@ impl IntegrationPublicationState {
             Self::OutcomeUnknown => "outcome_unknown",
             Self::Reconciled => "reconciled",
         }
+    }
+
+    const fn is_terminal(self) -> bool {
+        matches!(self, Self::Published | Self::Failed | Self::Reconciled)
     }
 
     const fn event_type(self) -> &'static str {
@@ -100,11 +114,11 @@ impl IntegrationPublicationState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitReconciliationStatus {
-    /// L'effet exact a été observé sur la cible.
+    /// L'effet exact a été observé sur la cible (seul statut compatible avec `published`).
     EffectObserved,
-    /// L'état cible souhaité est déjà présent.
+    /// L'état cible souhaité est déjà présent (admissible en réconciliation, jamais pour `published`).
     DesiredStatePresent,
-    /// Le commit candidat est déjà inclus dans la cible.
+    /// Le commit candidat est déjà inclus dans la cible (admissible en réconciliation, jamais pour `published`).
     CandidateIncluded,
     /// La cible a divergé par rapport au candidat.
     TargetDiverged,
@@ -231,7 +245,7 @@ pub struct PublishIntegrationRequest {
     pub reconciliation_status: Option<GitReconciliationStatus>,
     /// Ancien OID observé éventuel.
     pub observed_old_oid: Option<GitObjectId>,
-    /// Nouvel OID observé éventuel.
+    /// Nouvel OID observé éventuel (obligatoire et égal à `candidate.new_oid` pour `published`).
     pub observed_new_oid: Option<GitObjectId>,
     /// Preuve durable éventuelle dans `evidence`.
     pub evidence_id: Option<EvidenceId>,
@@ -281,7 +295,7 @@ pub struct WorktreeRecord {
     pub repo_id: String,
     /// Chemin canonique du worktree.
     pub canonical_path: String,
-    /// État du worktree (`active`, `retired`, etc.).
+    /// État du worktree (`active`, `needs_reconciliation`, `retired`, etc.).
     pub state: String,
     /// Révision optimiste.
     pub revision: Revision,
@@ -309,7 +323,7 @@ pub struct WorktreeProjection {
     pub worktree: WorktreeRecord,
     /// Identifiants des espaces de travail (`workspaces`) rattachés à ce worktree.
     pub linked_workspace_ids: Vec<String>,
-    /// Nombre de processus actifs encore rattachés à ce worktree.
+    /// Nombre de processus non `exited` encore rattachés à ce worktree.
     pub active_process_count: u64,
     /// Watermark `SQLite` de la vue lectrice.
     pub watermark: EventCursor,
@@ -407,17 +421,24 @@ pub struct WorkspaceDiffProjection {
     pub watermark: EventCursor,
 }
 
+struct ReplayedReceipt {
+    receipt: CommandReceipt,
+    aggregate_id: String,
+}
+
 impl UnleashStore {
     /// Enregistre ou met à jour une publication d'intégration dans `integration_publications`
     /// (`PublishIntegration`, F010).
     ///
-    /// Ne promeut jamais une issue `outcome_unknown` en succès (`published`).
+    /// Ne promeut jamais une issue `outcome_unknown` en succès (`published`), verrouille les états
+    /// terminaux et vérifie l'intégralité du bail (`daemon_epoch`, `expires_at_ms`, `last_fence`,
+    /// `resource_key`) et de l'action broker.
     ///
     /// # Errors
     /// Refuse un candidat absent ou de révision divergente, une cible/dépôt incompatible, un bail
-    /// absent/inactif ou d'epoch obsolète (`StaleFence`), une tentative de promotion d'une issue
-    /// `outcome_unknown` en succès (`ActionOutcomeUnknown`), une preuve absente ou un conflit
-    /// d'idempotence/révision.
+    /// absent/inactif/expiré ou d'epoch obsolète (`StaleFence`), une action incompatible, une
+    /// mutation d'état terminal (`TerminalImmutable`), une violation des gardes `outcome_unknown`
+    /// (`ActionOutcomeUnknown`), une preuve absente ou un conflit d'idempotence/révision.
     pub fn publish_integration(
         &self,
         request: PublishIntegrationRequest,
@@ -429,7 +450,14 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "PublishIntegration", digest)?
             {
-                return Ok(replayed);
+                let publication =
+                    read_publication_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("publication absente au rejeu".to_owned())
+                    })?;
+                return Ok(IntegrationPublicationResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    publication,
+                });
             }
             tx_publish_integration(tx, &config, now, &request, digest)
         })
@@ -439,9 +467,9 @@ impl UnleashStore {
     /// rattachés comme `retired`.
     ///
     /// # Errors
-    /// Refuse un worktree absent, déjà retiré, une révision obsolète, un processus actif
-    /// (`ResourceBusy/ACTIVE_PROCESS`), un worktree sale (`ResourceBusy/DIRTY_WORKTREE`) ou un
-    /// conflit d'idempotence.
+    /// Refuse un worktree absent, déjà retiré, en `needs_reconciliation` (`GitOutcomeUnknown`),
+    /// une révision obsolète, tout processus non `exited` (`ResourceBusy/ACTIVE_PROCESS`), un
+    /// worktree sale (`ResourceBusy/DIRTY_WORKTREE`) ou un conflit d'idempotence.
     pub fn retire_worktree(
         &self,
         request: RetireWorktreeRequest,
@@ -453,13 +481,13 @@ impl UnleashStore {
             let digest = compute_digest("RetireWorktree", &request)?;
             if let Some(replayed) = check_replay_tx(tx, &request.command, "RetireWorktree", digest)?
             {
-                return Ok(replayed);
+                return replay_retire_worktree_tx(tx, request.project_id, &replayed);
             }
             tx_retire_worktree(tx, &config, now, &request, digest)
         })
     }
 
-    /// Lit l'état durable d'un worktree, ses espaces de travail et ses processus actifs
+    /// Lit l'état durable d'un worktree, ses espaces de travail et ses processus non `exited`
     /// (`GetWorktree`, F010).
     ///
     /// # Errors
@@ -481,7 +509,7 @@ impl UnleashStore {
             let active_count_i64: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM processes
                   WHERE worktree_id = ?1
-                    AND state IN ('prepared', 'live', 'suspect', 'unknown')",
+                    AND state != 'exited'",
                 [&wt_str],
                 |row| row.get(0),
             )?;
@@ -530,14 +558,14 @@ impl UnleashStore {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique PublishIntegration (vérification candidat/bail/outcome_unknown, upsert, événement et reçu)"
+    reason = "Transaction atomique PublishIntegration (vérifications candidat/bail/action/machine d'états/outcome_unknown, upsert, événement et reçu)"
 )]
 fn tx_publish_integration(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
     req: &PublishIntegrationRequest,
-    digest: unleash_domain::Sha256Digest,
+    digest: Sha256Digest,
 ) -> Result<IntegrationPublicationResult, StoreError> {
     let candidate = read_integration_candidate_conn(tx, req.project_id, req.candidate_id)?;
     ensure_revision(
@@ -552,14 +580,13 @@ fn tx_publish_integration(
         });
     }
 
-    validate_lease_for_publish_tx(tx, req.lease_id, req.lease_epoch)?;
-    let action_state = read_action_state_tx(tx, req.action_id)?;
-    validate_outcome_unknown_invariants(
+    validate_lease_for_publish_tx(tx, now, &candidate, req.lease_id, req.lease_epoch)?;
+    let action_state = validate_action_for_publish_tx(
+        tx,
         req.action_id,
-        &action_state,
-        req.state,
-        req.reconciliation_status,
-        req.evidence_id,
+        req.project_id,
+        req.lease_id,
+        req.lease_epoch,
     )?;
 
     if let Some(evidence_id) = req.evidence_id {
@@ -575,6 +602,9 @@ fn tx_publish_integration(
         }
     }
 
+    let current = read_publication_conn(tx, &req.publication_id)?;
+    validate_publication_state_machine(current.as_ref(), &candidate, &action_state, req)?;
+
     let old_oid_json = req
         .observed_old_oid
         .as_ref()
@@ -588,44 +618,8 @@ fn tx_publish_integration(
     let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
     let project_str = req.project_id.to_string();
 
-    let (next_rev, created_at_ms) = if let Some(current) =
-        read_publication_conn(tx, &req.publication_id)?
-    {
-        ensure_revision(
-            current.revision,
-            req.expected_revision,
-            req.command.command_id,
-        )?;
-        if current.candidate_id != req.candidate_id
-            || current.project_id != req.project_id
-            || current.action_id != req.action_id
-        {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::ContractRejected),
-                message: "candidat, projet et action d'une publication sont immuables".to_owned(),
-            });
-        }
-        if current.state == IntegrationPublicationState::OutcomeUnknown
-            && req.state == IntegrationPublicationState::Published
-        {
-            return Err(StoreError::ActionOutcomeUnknown {
-                action_id: req.action_id,
-                detail: "une publication en outcome_unknown ne peut jamais être promue directement en published ; réconciliation obligatoire".to_owned(),
-            });
-        }
-        if current.state == IntegrationPublicationState::OutcomeUnknown
-            && req.state == IntegrationPublicationState::Reconciled
-            && (req.evidence_id.is_none()
-                || !req
-                    .reconciliation_status
-                    .is_some_and(GitReconciliationStatus::is_conclusive_for_reconciliation))
-        {
-            return Err(StoreError::ActionOutcomeUnknown {
-                action_id: req.action_id,
-                detail: "la réconciliation d'une issue outcome_unknown exige un statut conclusif et une preuve durable".to_owned(),
-            });
-        }
-        let rev = current.revision.next();
+    let (next_rev, created_at_ms) = if let Some(existing) = current {
+        let rev = existing.revision.next();
         tx.execute(
             "UPDATE integration_publications
                 SET lease_id = ?1,
@@ -655,13 +649,9 @@ fn tx_publish_integration(
                 req.publication_id,
             ],
         )?;
-        (rev, current.created_at_ms)
+        (rev, existing.created_at_ms)
     } else {
-        ensure_revision(
-            Revision::INITIAL,
-            req.expected_revision,
-            req.command.command_id,
-        )?;
+        ensure_candidate_has_no_blocking_publication_tx(tx, req.candidate_id, req.action_id)?;
         let rev = Revision::new(1);
         tx.execute(
             "INSERT INTO integration_publications(
@@ -720,10 +710,6 @@ fn tx_publish_integration(
         created_at_ms,
         updated_at_ms: now,
     };
-    let result = IntegrationPublicationResult {
-        receipt_id,
-        publication,
-    };
     let payload = json!({
         "publication_id": req.publication_id,
         "candidate_id": req.candidate_id.to_string(),
@@ -755,22 +741,26 @@ fn tx_publish_integration(
         "PublishIntegration",
         digest,
         &req.publication_id,
+        next_rev,
         Some(seq),
-        &result,
+        Some(format!("integration-publication:{}", req.publication_id)),
     )?;
-    Ok(result)
+    Ok(IntegrationPublicationResult {
+        receipt_id,
+        publication,
+    })
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique RetireWorktree (gardes dirty/processus actif, retrait worktree+workspaces, événement et reçu)"
+    reason = "Transaction atomique RetireWorktree (gardes needs_reconciliation/dirty/processus non exited, retrait worktree+workspaces, événement et reçu)"
 )]
 fn tx_retire_worktree(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
     req: &RetireWorktreeRequest,
-    digest: unleash_domain::Sha256Digest,
+    digest: Sha256Digest,
 ) -> Result<RetireWorktreeResult, StoreError> {
     let mut worktree = read_worktree_conn(tx, req.project_id, req.worktree_id)?;
     ensure_revision(
@@ -782,6 +772,15 @@ fn tx_retire_worktree(
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::TerminalImmutable),
             message: format!("worktree '{}' déjà retiré", req.worktree_id),
+        });
+    }
+    if worktree.state == "needs_reconciliation" {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::GitOutcomeUnknown),
+            message: format!(
+                "worktree '{}' en état needs_reconciliation ; réconciliation obligatoire avant retrait",
+                req.worktree_id
+            ),
         });
     }
     if req.is_dirty {
@@ -797,7 +796,7 @@ fn tx_retire_worktree(
     let active_processes: i64 = tx.query_row(
         "SELECT COUNT(*) FROM processes
           WHERE worktree_id = ?1
-            AND state IN ('prepared', 'live', 'suspect', 'unknown')",
+            AND state != 'exited'",
         [&wt_str],
         |row| row.get(0),
     )?;
@@ -805,7 +804,7 @@ fn tx_retire_worktree(
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::ActiveProcess),
             message: format!(
-                "worktree '{}' encore utilisé par {active_processes} processus actif(s)",
+                "worktree '{}' encore lié à {active_processes} processus non terminé(s)",
                 req.worktree_id
             ),
         });
@@ -843,11 +842,6 @@ fn tx_retire_worktree(
     let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
     let project_str = req.project_id.to_string();
 
-    let result = RetireWorktreeResult {
-        receipt_id,
-        worktree,
-        retired_workspace_ids: retired_workspace_ids.clone(),
-    };
     let payload = json!({
         "worktree_id": wt_str,
         "reason": req.reason,
@@ -876,10 +870,54 @@ fn tx_retire_worktree(
         "RetireWorktree",
         digest,
         &wt_str,
+        next_rev,
         Some(seq),
-        &result,
+        Some(format!("worktree:{wt_str}")),
     )?;
-    Ok(result)
+    Ok(RetireWorktreeResult {
+        receipt_id,
+        worktree,
+        retired_workspace_ids,
+    })
+}
+
+fn replay_retire_worktree_tx(
+    tx: &Transaction<'_>,
+    project_id: ProjectId,
+    replayed: &ReplayedReceipt,
+) -> Result<RetireWorktreeResult, StoreError> {
+    let worktree_id: WorktreeId = replayed.aggregate_id.parse()?;
+    let worktree = read_worktree_conn(tx, project_id, worktree_id)?;
+    let event_payload: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM events
+              WHERE causation_receipt_id = ?1
+                AND event_type = 'WorktreeRetired'
+              LIMIT 1",
+            [replayed.receipt.receipt_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let retired_workspace_ids = event_payload
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+        .transpose()?
+        .and_then(|v| {
+            v.get("retired_workspace_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
+    Ok(RetireWorktreeResult {
+        receipt_id: replayed.receipt.receipt_id,
+        worktree,
+        retired_workspace_ids,
+    })
 }
 
 // ============================================================================
@@ -978,10 +1016,7 @@ fn read_workspace_diff_conn(
         active_snapshot,
         candidate_diff,
         has_diff_reference: snapshot_changed || candidate_changed,
-        watermark: EventCursor::new(
-            unleash_domain::StreamId::from_u128(0),
-            unleash_domain::Sequence::new(0),
-        ),
+        watermark: EventCursor::new(unleash_domain::StreamId::from_u128(0), Sequence::new(0)),
     })
 }
 
@@ -1108,7 +1143,7 @@ fn read_candidate_diff_ref_conn(
             .optional()?;
         if let Some(id_str) = latest_id {
             let parsed = id_str
-                .parse::<uuid::Uuid>()
+                .parse::<Uuid>()
                 .map_err(|_| StoreError::StorageCorrupt("candidate_id UUID invalide".to_owned()))?;
             Some(read_integration_candidate_conn(
                 conn,
@@ -1242,7 +1277,7 @@ fn map_publication_row(
 
     Ok((|| {
         let cand_uuid = cand_raw
-            .parse::<uuid::Uuid>()
+            .parse::<Uuid>()
             .map_err(|_| StoreError::StorageCorrupt("candidate_id UUID invalide".to_owned()))?;
         let reconciliation_status = recon_raw
             .as_deref()
@@ -1285,7 +1320,7 @@ fn map_publication_row(
 }
 
 // ============================================================================
-// Gardes F010, idempotence, événements et helpers serde
+// Gardes F010, machine d'états, idempotence, événements et helpers serde
 // ============================================================================
 
 fn validate_publish_request(req: &PublishIntegrationRequest) -> Result<(), StoreError> {
@@ -1306,18 +1341,42 @@ fn validate_publish_request(req: &PublishIntegrationRequest) -> Result<(), Store
 
 fn validate_lease_for_publish_tx(
     tx: &Transaction<'_>,
+    now: TimestampMs,
+    candidate: &IntegrationCandidateRecord,
     lease_id: LeaseId,
     expected_epoch: u64,
 ) -> Result<(), StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
-    let row: Option<(String, i64, String)> = tx
+    let row: Option<(String, String, String, i64, i64, i64, String)> = tx
         .query_row(
-            "SELECT authority_generation, fence, state FROM resource_leases WHERE lease_id = ?1",
+            "SELECT authority_generation, resource_kind, resource_key, daemon_epoch, fence,
+                    expires_at_ms, state
+               FROM resource_leases
+              WHERE lease_id = ?1",
             [lease_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((auth_gen, fence_i64, state)) = row else {
+    let Some((
+        auth_gen,
+        resource_kind,
+        resource_key,
+        daemon_epoch_i64,
+        fence_i64,
+        expires_ms,
+        state,
+    )) = row
+    else {
         return Err(StoreError::StaleFence {
             message: format!("bail '{lease_id}' introuvable"),
         });
@@ -1327,9 +1386,31 @@ fn validate_lease_for_publish_tx(
             message: format!("bail '{lease_id}' issu d'une autre lignée d'autorité"),
         });
     }
+    let lease_daemon_epoch = i64_to_u64(daemon_epoch_i64, "resource_leases.daemon_epoch")?;
+    if lease_daemon_epoch != daemon.daemon_epoch.as_u64() {
+        return Err(StoreError::StaleFence {
+            message: format!(
+                "bail '{lease_id}' d'une époque daemon obsolète ({lease_daemon_epoch} != {})",
+                daemon.daemon_epoch.as_u64()
+            ),
+        });
+    }
     if state != "held" {
         return Err(StoreError::StaleFence {
             message: format!("bail '{lease_id}' n'est pas détenu (état '{state}')"),
+        });
+    }
+    if expires_ms <= now.as_i64() {
+        return Err(StoreError::StaleFence {
+            message: format!("bail '{lease_id}' expiré"),
+        });
+    }
+    let expected_resource_key = format!("{}:{}", candidate.repo_id, candidate.target.ref_name);
+    if resource_key != expected_resource_key {
+        return Err(StoreError::StaleFence {
+            message: format!(
+                "bail '{lease_id}' couvre '{resource_key}' au lieu de '{expected_resource_key}'"
+            ),
         });
     }
     let current_fence = i64_to_u64(fence_i64, "resource_leases.fence")?;
@@ -1340,79 +1421,198 @@ fn validate_lease_for_publish_tx(
             ),
         });
     }
+    let last_fence_i64: i64 = tx.query_row(
+        "SELECT last_fence FROM resource_fences
+          WHERE authority_generation = ?1 AND resource_kind = ?2 AND resource_key = ?3",
+        params![auth_gen, resource_kind, resource_key],
+        |r| r.get(0),
+    )?;
+    let last_fence = i64_to_u64(last_fence_i64, "resource_fences.last_fence")?;
+    if current_fence < last_fence {
+        return Err(StoreError::StaleFence {
+            message: format!(
+                "fence du bail '{lease_id}' ({current_fence}) inférieur à last_fence ({last_fence})"
+            ),
+        });
+    }
     Ok(())
 }
 
-fn read_action_state_tx(tx: &Transaction<'_>, action_id: ActionId) -> Result<String, StoreError> {
-    tx.query_row(
-        "SELECT state FROM actions WHERE action_id = ?1",
-        [action_id.to_string()],
-        |row| row.get(0),
-    )
-    .optional()?
-    .ok_or_else(|| StoreError::NotFound("action de publication".to_owned()))
-}
-
-fn validate_outcome_unknown_invariants(
+fn validate_action_for_publish_tx(
+    tx: &Transaction<'_>,
     action_id: ActionId,
-    action_state: &str,
-    requested_state: IntegrationPublicationState,
-    reconciliation_status: Option<GitReconciliationStatus>,
-    evidence_id: Option<EvidenceId>,
-) -> Result<(), StoreError> {
-    if reconciliation_status == Some(GitReconciliationStatus::OutcomeUnknown)
-        && matches!(
-            requested_state,
-            IntegrationPublicationState::Published | IntegrationPublicationState::Reconciled
+    project_id: ProjectId,
+    lease_id: LeaseId,
+    lease_epoch: u64,
+) -> Result<String, StoreError> {
+    let daemon = read_daemon_state_tx(tx)?;
+    let row: Option<(String, String, Option<String>, i64, Option<String>)> = tx
+        .query_row(
+            "SELECT state, authority_generation, resource_lease_id, fence, project_id
+               FROM actions
+              WHERE action_id = ?1",
+            [action_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-    {
-        return Err(StoreError::ActionOutcomeUnknown {
-            action_id,
-            detail: "reconciliation_status=outcome_unknown interdit les états published/reconciled"
-                .to_owned(),
+        .optional()?;
+    let Some((state, act_auth, act_lease, act_fence_i64, act_project)) = row else {
+        return Err(StoreError::NotFound("action de publication".to_owned()));
+    };
+    if act_auth != daemon.authority_generation.to_string() {
+        return Err(StoreError::StaleFence {
+            message: format!("action '{action_id}' hors lignée d'autorité active"),
         });
     }
-    if matches!(
-        reconciliation_status,
-        Some(
-            GitReconciliationStatus::TargetDiverged
-                | GitReconciliationStatus::ObservationUnavailable
-        )
-    ) && requested_state == IntegrationPublicationState::Published
-    {
+    if act_lease.as_deref() != Some(lease_id.to_string().as_str()) {
+        return Err(StoreError::StaleFence {
+            message: format!("action '{action_id}' non liée au bail '{lease_id}'"),
+        });
+    }
+    let act_fence = i64_to_u64(act_fence_i64, "actions.fence")?;
+    if act_fence != lease_epoch {
+        return Err(StoreError::StaleFence {
+            message: format!(
+                "fence d'action '{action_id}' ({act_fence}) différent de lease_epoch ({lease_epoch})"
+            ),
+        });
+    }
+    if act_project.as_deref() != Some(project_id.to_string().as_str()) {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::ContractRejected),
-            message: "reconciliation_status non concluant interdit l'état published".to_owned(),
+            message: format!("action '{action_id}' n'appartient pas au projet '{project_id}'"),
         });
     }
-    if action_state == "outcome_unknown" {
-        if requested_state == IntegrationPublicationState::Published {
+    Ok(state)
+}
+
+fn ensure_candidate_has_no_blocking_publication_tx(
+    tx: &Transaction<'_>,
+    candidate_id: IntegrationCandidateId,
+    action_id: ActionId,
+) -> Result<(), StoreError> {
+    let blocking_state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM integration_publications
+              WHERE candidate_id = ?1 AND state IN ('outcome_unknown', 'published')
+              LIMIT 1",
+            [candidate_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match blocking_state.as_deref() {
+        Some("outcome_unknown") => Err(StoreError::ActionOutcomeUnknown {
+            action_id,
+            detail: format!(
+                "le candidat '{candidate_id}' possède déjà une publication outcome_unknown à réconcilier"
+            ),
+        }),
+        Some("published") => Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: format!("le candidat '{candidate_id}' a déjà été publié"),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn validate_publication_state_machine(
+    current: Option<&IntegrationPublicationRecord>,
+    candidate: &IntegrationCandidateRecord,
+    action_state: &str,
+    req: &PublishIntegrationRequest,
+) -> Result<(), StoreError> {
+    if let Some(existing) = current {
+        ensure_revision(
+            existing.revision,
+            req.expected_revision,
+            req.command.command_id,
+        )?;
+        if existing.state.is_terminal() {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: format!(
+                    "publication '{}' déjà terminale ({})",
+                    req.publication_id,
+                    existing.state.as_str()
+                ),
+            });
+        }
+        if existing.candidate_id != req.candidate_id
+            || existing.project_id != req.project_id
+            || existing.action_id != req.action_id
+        {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: "candidat, projet et action d'une publication sont immuables".to_owned(),
+            });
+        }
+    } else {
+        ensure_revision(
+            Revision::INITIAL,
+            req.expected_revision,
+            req.command.command_id,
+        )?;
+    }
+
+    let in_outcome_unknown = current
+        .is_some_and(|c| c.state == IntegrationPublicationState::OutcomeUnknown)
+        || action_state == "outcome_unknown"
+        || req.reconciliation_status == Some(GitReconciliationStatus::OutcomeUnknown);
+
+    if in_outcome_unknown {
+        let valid_stay_unknown = req.state == IntegrationPublicationState::OutcomeUnknown
+            && matches!(
+                req.reconciliation_status,
+                None | Some(GitReconciliationStatus::OutcomeUnknown)
+            );
+        let valid_reconcile = req.state == IntegrationPublicationState::Reconciled
+            && req.evidence_id.is_some()
+            && req
+                .reconciliation_status
+                .is_some_and(GitReconciliationStatus::is_conclusive_for_reconciliation);
+        if !valid_stay_unknown && !valid_reconcile {
             return Err(StoreError::ActionOutcomeUnknown {
-                action_id,
-                detail: "une action en outcome_unknown ne peut jamais être promue en published"
+                action_id: req.action_id,
+                detail: "une issue outcome_unknown n'autorise que outcome_unknown ou reconciled avec preuve durable et statut conclusif".to_owned(),
+            });
+        }
+    }
+
+    if req.state == IntegrationPublicationState::Published {
+        if !matches!(
+            req.reconciliation_status,
+            None | Some(GitReconciliationStatus::EffectObserved)
+        ) {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: "l'état published n'est admis qu'avec reconciliation_status=effect_observed (ou absent)".to_owned(),
+            });
+        }
+        if action_state != "observed_success" {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: format!(
+                    "l'état published exige une action en observed_success (actuel : '{action_state}')"
+                ),
+            });
+        }
+        if req.observed_new_oid.as_ref() != Some(&candidate.new_oid) {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: "l'état published exige observed_new_oid égal à candidate.new_oid"
                     .to_owned(),
             });
         }
-        if requested_state == IntegrationPublicationState::Reconciled
-            && (evidence_id.is_none()
-                || !reconciliation_status
-                    .is_some_and(GitReconciliationStatus::is_conclusive_for_reconciliation))
-        {
-            return Err(StoreError::ActionOutcomeUnknown {
-                action_id,
-                detail: "réconciliation requise avec preuve durable et statut conclusif pour une action outcome_unknown".to_owned(),
-            });
-        }
     }
+
     Ok(())
 }
 
-fn check_replay_tx<T: DeserializeOwned>(
+fn check_replay_tx(
     tx: &Transaction<'_>,
     cmd: &IntegrationCommandContext,
     command_type: &str,
-    digest: unleash_domain::Sha256Digest,
-) -> Result<Option<T>, StoreError> {
+    digest: Sha256Digest,
+) -> Result<Option<ReplayedReceipt>, StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
     ensure_command_write_mode(&daemon)?;
     if cmd.authority_generation != daemon.authority_generation {
@@ -1422,10 +1622,18 @@ fn check_replay_tx<T: DeserializeOwned>(
             command_id: Some(cmd.command_id),
         });
     }
-    let existing: Option<(String, String, String, String, Option<String>, String)> = tx
+    let existing: Option<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+    )> = tx
         .query_row(
             "SELECT receipt_id, command_type, command_digest, response_state, response_json,
-                    authority_generation
+                    authority_generation, aggregate_id
                FROM command_receipts
               WHERE actor_id = ?1 AND command_id = ?2",
             params![cmd.actor_id.as_str(), cmd.command_id.to_string()],
@@ -1437,12 +1645,20 @@ fn check_replay_tx<T: DeserializeOwned>(
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((receipt_id, existing_type, existing_digest, response_state, response_json, auth_gen)) =
-        existing
+    let Some((
+        receipt_id,
+        existing_type,
+        existing_digest,
+        response_state,
+        response_json,
+        auth_gen,
+        aggregate_id,
+    )) = existing
     else {
         return Ok(None);
     };
@@ -1462,8 +1678,11 @@ fn check_replay_tx<T: DeserializeOwned>(
     }
     let raw = response_json
         .ok_or_else(|| StoreError::InvariantViolation("reçu full sans response_json".to_owned()))?;
-    let parsed: T = serde_json::from_str(&raw)?;
-    Ok(Some(parsed))
+    let receipt: CommandReceipt = serde_json::from_str(&raw)?;
+    Ok(Some(ReplayedReceipt {
+        receipt,
+        aggregate_id,
+    }))
 }
 
 #[expect(
@@ -1523,22 +1742,45 @@ fn append_event_tx(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Écriture atomique du reçu de commande avec métadonnées d'idempotence et rétention"
+    reason = "Écriture atomique du reçu CommandReceipt canonique compatible inspect_command_receipt"
 )]
-fn record_receipt_tx<T: Serialize>(
+fn record_receipt_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
     cmd: &IntegrationCommandContext,
     receipt_id: ReceiptId,
     command_type: &str,
-    digest: unleash_domain::Sha256Digest,
+    digest: Sha256Digest,
     aggregate_id: &str,
+    new_revision: Revision,
     event_seq: Option<i64>,
-    response: &T,
+    result_ref: Option<String>,
 ) -> Result<(), StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
-    let response_json = serde_json::to_string(response)?;
+    let cursor_seq = if let Some(seq) = event_seq {
+        i64_to_u64(seq, "events.sequence")?
+    } else {
+        let max_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
+            [daemon.stream_id.to_string()],
+            |row| row.get(0),
+        )?;
+        i64_to_u64(max_seq, "events.sequence")?
+    };
+    let receipt = CommandReceipt {
+        receipt_id,
+        command_id: cmd.command_id,
+        accepted_at: DateTime::<Utc>::from_timestamp_millis(now.as_i64())
+            .unwrap_or(DateTime::UNIX_EPOCH),
+        aggregate_id: aggregate_uuid(aggregate_id),
+        new_revision,
+        operation_id: None,
+        state: ReceiptState::Completed,
+        event_cursor: EventCursor::new(daemon.stream_id, Sequence::new(cursor_seq)),
+        result_ref,
+    };
+    let response_json = serde_json::to_string(&receipt)?;
     let retained_until_ms = now.as_i64().saturating_add(
         i64::from(config.default_receipt_retention_days).saturating_mul(86_400_000),
     );
@@ -1566,13 +1808,29 @@ fn record_receipt_tx<T: Serialize>(
     Ok(())
 }
 
+fn aggregate_uuid(aggregate_id: &str) -> Uuid {
+    if let Ok(parsed) = Uuid::parse_str(aggregate_id) {
+        return parsed;
+    }
+    let raw = Sha256Digest::from_bytes(aggregate_id.as_bytes());
+    let mut out = [0_u8; 16];
+    for (dst, src) in out.iter_mut().zip(raw.as_raw_bytes().iter()) {
+        *dst = *src;
+    }
+    Uuid::from_bytes(out)
+}
+
 fn compute_digest<T: Serialize>(
     command_type: &str,
     request: &T,
-) -> Result<unleash_domain::Sha256Digest, StoreError> {
+) -> Result<Sha256Digest, StoreError> {
+    let mut req_val = serde_json::to_value(request)?;
+    if let Some(cmd_obj) = req_val.get_mut("command").and_then(Value::as_object_mut) {
+        cmd_obj.remove("request_id");
+    }
     let value = json!({
         "command_type": command_type,
-        "request": serde_json::to_value(request)?,
+        "request": req_val,
     });
     Ok(canonical_sha256(&value)?)
 }

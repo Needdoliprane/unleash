@@ -3,22 +3,25 @@
 //! (`discovery_uses`, `dependency_edges`, `source_snapshots`, `index_generations`, `workspaces`).
 //!
 //! Les commandes passent par le writer unique `SQLite`, garantissent l'idempotence via
-//! `command_receipts`, la révision optimiste et l'émission atomique dans `events`.
-//! `discovery_uses` est strictement append-only ; `rebuild_index` bascule l'ancienne génération
-//! `active` en `previous` dans la même transaction afin de satisfaire
+//! `command_receipts` (au format canonique [`CommandReceipt`] avec digest excluant `request_id`),
+//! la révision optimiste et l'émission atomique dans `events`.
+//! `discovery_uses` est strictement append-only et fail-closed vis-à-vis de
+//! `discovery_receipt_details` ; `rebuild_index` rétrograde les anciennes générations `previous`
+//! en `obsolete` et l'ancienne `active` en `previous` dans la même transaction afin de satisfaire
 //! `idx_index_generations_one_active`.
 
 use std::collections::{HashSet, VecDeque};
 
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unleash_domain::{
     ActionId, ActorId, AuthorityGeneration, CommandId, EvidenceId, MissionId, ProjectId, ReceiptId,
-    RequestId, Revision, Sha256Digest, TimestampMs,
+    RequestId, Revision, Sequence, Sha256Digest, TimestampMs,
 };
-use unleash_protocol::{EventCursor, ReasonCode, canonical_sha256};
+use unleash_protocol::{CommandReceipt, EventCursor, ReasonCode, ReceiptState, canonical_sha256};
+use uuid::Uuid;
 
 use crate::commands::{ensure_command_write_mode, read_daemon_state_conn, read_daemon_state_tx};
 use crate::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
@@ -36,7 +39,7 @@ pub struct KnowledgeCommandContext {
     pub actor_id: ActorId,
     /// Identifiant de commande idempotent (`PRIMARY KEY (actor_id, command_id)`).
     pub command_id: CommandId,
-    /// Identifiant de requête IPC de transport.
+    /// Identifiant de requête IPC de transport (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Lignée d'autorité active exigée pour la mutation.
     pub authority_generation: AuthorityGeneration,
@@ -46,7 +49,7 @@ pub struct KnowledgeCommandContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoveryUseKind {
-    /// Autorisation durable avant effet.
+    /// Autorisation durable avant effet (au plus une par reçu de découverte).
     Authorization,
     /// Observation d'un effet de création.
     CreationObservation,
@@ -72,6 +75,17 @@ impl DiscoveryUseKind {
             Self::CompletionRevalidation => "DiscoveryClosureChecked",
         }
     }
+
+    fn parse(raw: &str) -> Result<Self, StoreError> {
+        match raw {
+            "authorization" => Ok(Self::Authorization),
+            "creation_observation" => Ok(Self::CreationObservation),
+            "completion_revalidation" => Ok(Self::CompletionRevalidation),
+            other => Err(StoreError::StorageCorrupt(format!(
+                "discovery_uses.use_kind inconnu : {other}"
+            ))),
+        }
+    }
 }
 
 /// État d'une arête de dépendance entre missions (`dependency_edges.state`).
@@ -80,11 +94,11 @@ impl DiscoveryUseKind {
 pub enum DependencyEdgeState {
     /// En attente de satisfaction par la mission productrice.
     Pending,
-    /// Condition satisfaite et prouvée.
+    /// Condition satisfaite et prouvée (état terminal).
     Satisfied,
     /// Dépendance bloquée.
     Blocked,
-    /// Dépendance annulée.
+    /// Dépendance annulée (état terminal).
     Cancelled,
 }
 
@@ -98,6 +112,10 @@ impl DependencyEdgeState {
             Self::Blocked => "blocked",
             Self::Cancelled => "cancelled",
         }
+    }
+
+    const fn is_terminal(self) -> bool {
+        matches!(self, Self::Satisfied | Self::Cancelled)
     }
 
     fn parse(raw: &str) -> Result<Self, StoreError> {
@@ -254,6 +272,19 @@ impl IndexGenerationState {
             Self::Failed => "failed",
         }
     }
+
+    fn parse(raw: &str) -> Result<Self, StoreError> {
+        match raw {
+            "building" => Ok(Self::Building),
+            "active" => Ok(Self::Active),
+            "previous" => Ok(Self::Previous),
+            "obsolete" => Ok(Self::Obsolete),
+            "failed" => Ok(Self::Failed),
+            other => Err(StoreError::StorageCorrupt(format!(
+                "index_generations.state inconnu : {other}"
+            ))),
+        }
+    }
 }
 
 /// Nature d'un espace de travail logique (`workspaces.kind`).
@@ -344,7 +375,7 @@ pub enum KnowledgeEntityKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequiredFreshness {
-    /// Exige une génération d'index `active` alignée sur le dernier snapshot vivant.
+    /// Exige une génération d'index `active` alignée sur le dernier snapshot vivant et le flux courant.
     Current,
     /// Autorise une réponse partielle/périmée avec limites explicites.
     CurrentOrExplicitlyPartial,
@@ -354,9 +385,9 @@ pub enum RequiredFreshness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KnowledgeFreshnessStatus {
-    /// Index actif aligné sur le dernier snapshot vivant du projet.
+    /// Index actif aligné sur le dernier snapshot vivant du projet et sur le flux courant.
     Current,
-    /// Index actif en retard sur un snapshot vivant plus récent.
+    /// Index actif en retard, snapshot tombstoné ou flux différent.
     Stale,
     /// Aucune génération d'index active pour ce projet.
     Unavailable,
@@ -536,15 +567,15 @@ pub struct AttachDiscoveryReceiptRequest {
     pub command: KnowledgeCommandContext,
     /// Identifiant unique attribué à cet usage.
     pub use_id: String,
-    /// Reçu de découverte existant dans `discovery_receipts`.
+    /// Reçu de découverte existant dans `discovery_receipts` et `discovery_receipt_details`.
     pub discovery_receipt_id: String,
     /// Projet propriétaire.
     pub project_id: ProjectId,
     /// Nature de l'usage.
     pub use_kind: DiscoveryUseKind,
-    /// Usage prédécesseur optionnel (ex. autorisation préalable).
+    /// Usage prédécesseur optionnel (doit appartenir au même reçu et au même projet).
     pub predecessor_use_id: Option<String>,
-    /// Action broker éventuellement rattachée.
+    /// Action broker éventuellement rattachée (même projet et même lignée d'autorité).
     pub action_id: Option<ActionId>,
     /// Nature de la cible logique.
     pub target_kind: String,
@@ -590,7 +621,7 @@ pub struct RequestDependencyRequest {
     pub condition: Value,
     /// État cible (`pending`, `satisfied`, `blocked`, `cancelled`).
     pub state: DependencyEdgeState,
-    /// Preuve de satisfaction éventuelle dans `evidence`.
+    /// Preuve de satisfaction disponible dans `evidence` (obligatoire pour `state = satisfied`).
     pub satisfied_evidence_id: Option<EvidenceId>,
     /// Révision attendue (`0` lors de la création).
     pub expected_revision: Revision,
@@ -626,7 +657,7 @@ pub struct RebuildIndexRequest {
     pub source_generation: u64,
     /// Cohérence de capture.
     pub consistency: SourceSnapshotConsistency,
-    /// Objet manifeste éventuel déjà présent dans `object_records`.
+    /// Objet manifeste `live` éventuel déjà présent dans `object_records`.
     pub manifest_object_hash: Option<Sha256Digest>,
     /// Révision de politique observée.
     pub policy_revision: Revision,
@@ -790,12 +821,23 @@ pub struct KnowledgeSearchResult {
     pub watermark: EventCursor,
 }
 
+struct ReplayedReceipt {
+    receipt: CommandReceipt,
+    aggregate_id: String,
+}
+
 impl UnleashStore {
     /// Enregistre en mode append-only un usage de reçu dans `discovery_uses` (`AttachDiscoveryReceipt`, F009).
     ///
+    /// Fail-closed : exige la ligne autoritative correspondante dans `discovery_receipt_details`
+    /// pour le même projet et non expirée (`valid_until_ms >= now`), vérifie l'appartenance exacte
+    /// de `predecessor_use_id` et `action_id`, et impose l'unicité de `use_kind = authorization`
+    /// par reçu.
+    ///
     /// # Errors
-    /// Refuse un reçu ou projet absent, une incohérence de projet, un prédécesseur invalide, une
-    /// collision sur `use_id` (immuable) ou un conflit d'idempotence/lignée.
+    /// Refuse un reçu, détail ou projet absent, une incohérence de projet/lignée, un reçu expiré
+    /// (`ReceiptValidationExpired`), un double `Authorization`, un prédécesseur ou une action
+    /// incompatibles, une collision sur `use_id` ou un conflit d'idempotence.
     pub fn attach_discovery_receipt(
         &self,
         request: AttachDiscoveryReceiptRequest,
@@ -807,7 +849,14 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "AttachDiscoveryReceipt", digest)?
             {
-                return Ok(replayed);
+                let discovery_use = read_discovery_use_conn(tx, &replayed.aggregate_id)?
+                    .ok_or_else(|| {
+                        StoreError::StorageCorrupt("discovery_uses absent au rejeu".to_owned())
+                    })?;
+                return Ok(DiscoveryUseResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    discovery_use,
+                });
             }
             tx_attach_discovery_receipt(tx, &config, now, &request, digest)
         })
@@ -816,11 +865,13 @@ impl UnleashStore {
     /// Crée ou met à jour une arête dans `dependency_edges` (`RequestDependency`, F009).
     ///
     /// Rejette toute auto-dépendance (`producer == consumer`) ainsi que tout cycle transitif avec
-    /// `ContractViolation/DEPENDENCY_CYCLE`.
+    /// `ContractViolation/DEPENDENCY_CYCLE`, exige une preuve disponible pour `Satisfied` et
+    /// verrouille les états terminaux `Satisfied`/`Cancelled`.
     ///
     /// # Errors
-    /// Refuse une auto-dépendance ou un cycle (`DependencyCycle`), des missions absentes ou hors
-    /// projet, une preuve absente, un conflit de révision ou d'idempotence.
+    /// Refuse une auto-dépendance ou un cycle (`DependencyCycle`), un conflit de révision, une
+    /// transition depuis un état terminal (`TerminalImmutable`), `Satisfied` sans preuve
+    /// disponible, des missions absentes/hors projet ou un conflit d'idempotence.
     pub fn request_dependency(
         &self,
         request: RequestDependencyRequest,
@@ -841,18 +892,26 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "RequestDependency", digest)?
             {
-                return Ok(replayed);
+                let dependency =
+                    read_dependency_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("dépendance absente au rejeu".to_owned())
+                    })?;
+                return Ok(DependencyEdgeResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    dependency,
+                });
             }
             tx_request_dependency(tx, &config, now, &request, digest)
         })
     }
 
     /// Crée un snapshot de source et active atomiquement une nouvelle génération d'index
-    /// (`RebuildIndex`, F009), en rétrogradant l'ancienne génération `active` en `previous`.
+    /// (`RebuildIndex`, F009), en rétrogradant d'abord les générations `previous` en `obsolete`
+    /// puis l'ancienne `active` en `previous`.
     ///
     /// # Errors
-    /// Refuse un projet absent, un objet manifeste absent, un espace de travail hors projet ou
-    /// retiré, un conflit de révision sur la génération active ou un conflit d'idempotence.
+    /// Refuse un projet absent, un objet manifeste absent ou non `live`, un espace de travail hors
+    /// projet ou retiré, un conflit de révision sur la génération active ou un conflit d'idempotence.
     pub fn rebuild_index(
         &self,
         request: RebuildIndexRequest,
@@ -862,7 +921,7 @@ impl UnleashStore {
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let digest = compute_digest("RebuildIndex", &request)?;
             if let Some(replayed) = check_replay_tx(tx, &request.command, "RebuildIndex", digest)? {
-                return Ok(replayed);
+                return replay_rebuild_index_tx(tx, &replayed);
             }
             tx_rebuild_index(tx, &config, now, &request, digest)
         })
@@ -981,7 +1040,7 @@ impl UnleashStore {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique AttachDiscoveryReceipt (gardes projet/prédécesseur, insert append-only, événement et reçu)"
+    reason = "Transaction atomique AttachDiscoveryReceipt (contrôles fail-closed details/valid_until/predecessor/action/unicité authorization, insert, événement et reçu)"
 )]
 fn tx_attach_discovery_receipt(
     tx: &Transaction<'_>,
@@ -990,6 +1049,7 @@ fn tx_attach_discovery_receipt(
     req: &AttachDiscoveryReceiptRequest,
     digest: Sha256Digest,
 ) -> Result<DiscoveryUseResult, StoreError> {
+    let daemon = read_daemon_state_tx(tx)?;
     ensure_project_exists_tx(tx, req.project_id)?;
     let receipt_exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM discovery_receipts WHERE discovery_receipt_id = ?1)",
@@ -999,38 +1059,59 @@ fn tx_attach_discovery_receipt(
     if !receipt_exists {
         return Err(StoreError::NotFound("reçu de découverte".to_owned()));
     }
-    let detail_project: Option<String> = tx
+
+    // E4 fail-closed : exige la ligne autoritative `discovery_receipt_details`
+    let detail_row: Option<(String, i64)> = tx
         .query_row(
-            "SELECT project_id FROM discovery_receipt_details WHERE discovery_receipt_id = ?1",
+            "SELECT project_id, valid_until_ms
+               FROM discovery_receipt_details
+              WHERE discovery_receipt_id = ?1",
             [&req.discovery_receipt_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some(bound_proj) = detail_project
-        && bound_proj != req.project_id.to_string()
-    {
+    let Some((bound_proj, valid_until_ms)) = detail_row else {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DiscoveryEvidenceMissing),
+            message: format!(
+                "détails autoritatifs manquants dans discovery_receipt_details pour '{}'",
+                req.discovery_receipt_id
+            ),
+        });
+    };
+    let project_str = req.project_id.to_string();
+    if bound_proj != project_str {
         return Err(StoreError::ScopeDenied {
             reason: Some(ReasonCode::DiscoveryOriginMismatch),
             message: "le reçu de découverte appartient à un autre projet".to_owned(),
         });
     }
+    if valid_until_ms < now.as_i64() {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ReceiptValidationExpired),
+            message: format!("reçu de découverte '{}' expiré", req.discovery_receipt_id),
+        });
+    }
+
     if let Some(pred_id) = &req.predecessor_use_id {
         if pred_id == &req.use_id {
             return Err(invalid_arg("predecessor_use_id ne peut pas égaler use_id"));
         }
-        let pred_project: Option<String> = tx
+        let pred_row: Option<(String, String)> = tx
             .query_row(
-                "SELECT project_id FROM discovery_uses WHERE use_id = ?1",
+                "SELECT discovery_receipt_id, project_id FROM discovery_uses WHERE use_id = ?1",
                 [pred_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match pred_project {
-            Some(proj) if proj == req.project_id.to_string() => {}
+        match pred_row {
+            Some((pred_rcpt, pred_proj))
+                if pred_proj == project_str && pred_rcpt == req.discovery_receipt_id => {}
             Some(_) => {
                 return Err(StoreError::ScopeDenied {
                     reason: Some(ReasonCode::DiscoveryOriginMismatch),
-                    message: "predecessor_use_id appartient à un autre projet".to_owned(),
+                    message: "predecessor_use_id appartient à un autre reçu ou un autre projet"
+                        .to_owned(),
                 });
             }
             None => {
@@ -1040,16 +1121,48 @@ fn tx_attach_discovery_receipt(
             }
         }
     }
+
     if let Some(action_id) = req.action_id {
-        let action_exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM actions WHERE action_id = ?1)",
-            [action_id.to_string()],
-            |row| row.get(0),
-        )?;
-        if !action_exists {
+        let action_row: Option<(Option<String>, String)> = tx
+            .query_row(
+                "SELECT project_id, authority_generation FROM actions WHERE action_id = ?1",
+                [action_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((act_proj, act_auth)) = action_row else {
             return Err(StoreError::NotFound("action broker".to_owned()));
+        };
+        if act_proj.as_deref() != Some(project_str.as_str())
+            || act_auth != daemon.authority_generation.to_string()
+        {
+            return Err(StoreError::ScopeDenied {
+                reason: Some(ReasonCode::DiscoveryOriginMismatch),
+                message: "action_id hors projet ou hors lignée d'autorité active".to_owned(),
+            });
         }
     }
+
+    if req.use_kind == DiscoveryUseKind::Authorization {
+        let already_authorized: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM discovery_uses
+                 WHERE discovery_receipt_id = ?1 AND use_kind = 'authorization'
+             )",
+            [&req.discovery_receipt_id],
+            |row| row.get(0),
+        )?;
+        if already_authorized {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: format!(
+                    "le reçu '{}' possède déjà une autorisation d'usage exclusive",
+                    req.discovery_receipt_id
+                ),
+            });
+        }
+    }
+
     let use_exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM discovery_uses WHERE use_id = ?1)",
         [&req.use_id],
@@ -1073,7 +1186,6 @@ fn tx_attach_discovery_receipt(
         .map(serde_json::to_string)
         .transpose()?;
     let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
-    let project_str = req.project_id.to_string();
 
     tx.execute(
         "INSERT INTO discovery_uses(
@@ -1115,10 +1227,6 @@ fn tx_attach_discovery_receipt(
         command_receipt_id: receipt_id,
         recorded_at_ms: now,
     };
-    let result = DiscoveryUseResult {
-        receipt_id,
-        discovery_use,
-    };
     let event_rev =
         next_event_aggregate_revision_tx(tx, "discovery_receipt", &req.discovery_receipt_id)?;
     let payload = json!({
@@ -1150,15 +1258,19 @@ fn tx_attach_discovery_receipt(
         "AttachDiscoveryReceipt",
         digest,
         &req.use_id,
+        Revision::new(1),
         Some(seq),
-        &result,
+        Some(format!("discovery-use:{}", req.use_id)),
     )?;
-    Ok(result)
+    Ok(DiscoveryUseResult {
+        receipt_id,
+        discovery_use,
+    })
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique RequestDependency (détection cycle, upsert, événement et reçu)"
+    reason = "Transaction atomique RequestDependency (révision/terminal avant cycle, preuve disponible pour Satisfied, upsert, événement et reçu)"
 )]
 fn tx_request_dependency(
     tx: &Transaction<'_>,
@@ -1170,15 +1282,58 @@ fn tx_request_dependency(
     ensure_project_exists_tx(tx, req.project_id)?;
     ensure_mission_in_project_tx(tx, req.producer_mission_id, req.project_id)?;
     ensure_mission_in_project_tx(tx, req.consumer_mission_id, req.project_id)?;
+
+    let existing = read_dependency_conn(tx, &req.dependency_id)?;
+    if let Some(current) = &existing {
+        ensure_revision(
+            current.revision,
+            req.expected_revision,
+            req.command.command_id,
+        )?;
+        if current.state.is_terminal() {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: format!(
+                    "dépendance '{}' déjà terminale ({})",
+                    req.dependency_id,
+                    current.state.as_str()
+                ),
+            });
+        }
+        if current.project_id != req.project_id
+            || current.producer_mission_id != req.producer_mission_id
+            || current.consumer_mission_id != req.consumer_mission_id
+        {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: "les extrémités d'une arête de dépendance sont immuables".to_owned(),
+            });
+        }
+    } else {
+        ensure_revision(
+            Revision::INITIAL,
+            req.expected_revision,
+            req.command.command_id,
+        )?;
+    }
+
+    if req.state == DependencyEdgeState::Satisfied && req.satisfied_evidence_id.is_none() {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceUnavailable),
+            message: "state=satisfied exige un satisfied_evidence_id disponible".to_owned(),
+        });
+    }
     if let Some(evidence_id) = req.satisfied_evidence_id {
-        let ev_exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM evidence WHERE evidence_id = ?1)",
+        let ev_available: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM evidence WHERE evidence_id = ?1 AND availability = 'available'
+             )",
             [evidence_id.to_string()],
             |row| row.get(0),
         )?;
-        if !ev_exists {
+        if !ev_available {
             return Err(StoreError::EvidenceUnavailable(format!(
-                "preuve de dépendance '{evidence_id}' introuvable"
+                "preuve de dépendance '{evidence_id}' absente ou indisponible"
             )));
         }
     }
@@ -1204,25 +1359,10 @@ fn tx_request_dependency(
     let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
     let project_str = req.project_id.to_string();
 
-    let (next_rev, created_at_ms, event_type) =
-        if let Some(current) = read_dependency_conn(tx, &req.dependency_id)? {
-            ensure_revision(
-                current.revision,
-                req.expected_revision,
-                req.command.command_id,
-            )?;
-            if current.project_id != req.project_id
-                || current.producer_mission_id != req.producer_mission_id
-                || current.consumer_mission_id != req.consumer_mission_id
-            {
-                return Err(StoreError::ContractViolation {
-                    reason: Some(ReasonCode::ContractRejected),
-                    message: "les extrémités d'une arête de dépendance sont immuables".to_owned(),
-                });
-            }
-            let rev = current.revision.next();
-            tx.execute(
-                "UPDATE dependency_edges
+    let (next_rev, created_at_ms, event_type) = if let Some(current) = existing {
+        let rev = current.revision.next();
+        tx.execute(
+            "UPDATE dependency_edges
                 SET expected_resource_ref = ?1,
                     condition_json = ?2,
                     state = ?3,
@@ -1230,55 +1370,50 @@ fn tx_request_dependency(
                     revision = ?5,
                     updated_at_ms = ?6
               WHERE dependency_id = ?7",
-                params![
-                    req.expected_resource_ref,
-                    condition_json,
-                    req.state.as_str(),
-                    req.satisfied_evidence_id.map(|id| id.to_string()),
-                    rev_to_i64(rev)?,
-                    now.as_i64(),
-                    req.dependency_id,
-                ],
-            )?;
-            let ev_type = if req.state == DependencyEdgeState::Satisfied {
-                "DependencySatisfied"
-            } else {
-                "DependencyUpdated"
-            };
-            (rev, current.created_at_ms, ev_type)
+            params![
+                req.expected_resource_ref,
+                condition_json,
+                req.state.as_str(),
+                req.satisfied_evidence_id.map(|id| id.to_string()),
+                rev_to_i64(rev)?,
+                now.as_i64(),
+                req.dependency_id,
+            ],
+        )?;
+        let ev_type = if req.state == DependencyEdgeState::Satisfied {
+            "DependencySatisfied"
         } else {
-            ensure_revision(
-                Revision::INITIAL,
-                req.expected_revision,
-                req.command.command_id,
-            )?;
-            let rev = Revision::new(1);
-            tx.execute(
-                "INSERT INTO dependency_edges(
+            "DependencyUpdated"
+        };
+        (rev, current.created_at_ms, ev_type)
+    } else {
+        let rev = Revision::new(1);
+        tx.execute(
+            "INSERT INTO dependency_edges(
                 dependency_id, project_id, producer_mission_id, consumer_mission_id,
                 expected_resource_ref, condition_json, state, satisfied_evidence_id, revision,
                 created_at_ms, updated_at_ms
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
-                params![
-                    req.dependency_id,
-                    project_str,
-                    req.producer_mission_id.to_string(),
-                    req.consumer_mission_id.to_string(),
-                    req.expected_resource_ref,
-                    condition_json,
-                    req.state.as_str(),
-                    req.satisfied_evidence_id.map(|id| id.to_string()),
-                    rev_to_i64(rev)?,
-                    now.as_i64(),
-                ],
-            )?;
-            let ev_type = if req.state == DependencyEdgeState::Satisfied {
-                "DependencySatisfied"
-            } else {
-                "DependencyAdded"
-            };
-            (rev, now, ev_type)
+            params![
+                req.dependency_id,
+                project_str,
+                req.producer_mission_id.to_string(),
+                req.consumer_mission_id.to_string(),
+                req.expected_resource_ref,
+                condition_json,
+                req.state.as_str(),
+                req.satisfied_evidence_id.map(|id| id.to_string()),
+                rev_to_i64(rev)?,
+                now.as_i64(),
+            ],
+        )?;
+        let ev_type = if req.state == DependencyEdgeState::Satisfied {
+            "DependencySatisfied"
+        } else {
+            "DependencyAdded"
         };
+        (rev, now, ev_type)
+    };
 
     let dependency = DependencyEdgeRecord {
         dependency_id: req.dependency_id.clone(),
@@ -1292,10 +1427,6 @@ fn tx_request_dependency(
         revision: next_rev,
         created_at_ms,
         updated_at_ms: now,
-    };
-    let result = DependencyEdgeResult {
-        receipt_id,
-        dependency,
     };
     let payload = json!({
         "dependency_id": req.dependency_id,
@@ -1325,15 +1456,19 @@ fn tx_request_dependency(
         "RequestDependency",
         digest,
         &req.dependency_id,
+        next_rev,
         Some(seq),
-        &result,
+        Some(format!("dependency-edge:{}", req.dependency_id)),
     )?;
-    Ok(result)
+    Ok(DependencyEdgeResult {
+        receipt_id,
+        dependency,
+    })
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique RebuildIndex (snapshot, bascule active->previous, workspace, événements et reçu)"
+    reason = "Transaction atomique RebuildIndex (snapshot, manifest live, bascule previous->obsolete et active->previous, workspace, événements et reçu)"
 )]
 fn tx_rebuild_index(
     tx: &Transaction<'_>,
@@ -1344,14 +1479,16 @@ fn tx_rebuild_index(
 ) -> Result<RebuildIndexResult, StoreError> {
     ensure_project_exists_tx(tx, req.project_id)?;
     if let Some(manifest_hash) = req.manifest_object_hash {
-        let obj_exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM object_records WHERE object_hash = ?1)",
+        let obj_live: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM object_records WHERE object_hash = ?1 AND state = 'live'
+             )",
             [manifest_hash.as_prefixed_str()],
             |row| row.get(0),
         )?;
-        if !obj_exists {
+        if !obj_live {
             return Err(StoreError::EvidenceUnavailable(format!(
-                "manifest_object_hash '{manifest_hash}' introuvable dans object_records"
+                "manifest_object_hash '{manifest_hash}' absent ou non live dans object_records"
             )));
         }
     }
@@ -1433,6 +1570,16 @@ fn tx_rebuild_index(
             now.as_i64(),
             req.retained_until_ms.map(|ts| ts.as_i64()),
         ],
+    )?;
+
+    // M6 : rétrograder les anciennes `previous` en `obsolete` avant de passer `active` en `previous`
+    tx.execute(
+        "UPDATE index_generations
+            SET state = 'obsolete',
+                revision = revision + 1,
+                updated_at_ms = ?1
+          WHERE project_id = ?2 AND state = 'previous'",
+        params![now.as_i64(), project_str],
     )?;
 
     let previous_generation_id = if let Some((prev_id, prev_rev_i64)) = active_prev {
@@ -1523,12 +1670,6 @@ fn tx_rebuild_index(
         updated_at_ms: now,
         command_receipt_id: Some(receipt_id),
     };
-    let result = RebuildIndexResult {
-        receipt_id,
-        snapshot,
-        generation,
-        previous_generation_id: previous_generation_id.clone(),
-    };
 
     let snap_payload = json!({
         "snapshot_id": req.snapshot_id,
@@ -1576,16 +1717,92 @@ fn tx_rebuild_index(
         "RebuildIndex",
         digest,
         &req.generation_id,
+        gen_rev,
         Some(first_seq),
         Some(last_seq),
-        &result,
+        Some(format!("index-generation:{}", req.generation_id)),
     )?;
-    Ok(result)
+    Ok(RebuildIndexResult {
+        receipt_id,
+        snapshot,
+        generation,
+        previous_generation_id,
+    })
+}
+
+fn replay_rebuild_index_tx(
+    tx: &Transaction<'_>,
+    replayed: &ReplayedReceipt,
+) -> Result<RebuildIndexResult, StoreError> {
+    let generation = read_index_generation_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+        StoreError::StorageCorrupt("index_generation absente au rejeu".to_owned())
+    })?;
+    let snapshot = read_snapshot_conn(tx, &generation.snapshot_id)?
+        .ok_or_else(|| StoreError::StorageCorrupt("source_snapshot absent au rejeu".to_owned()))?;
+    let prev_payload: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM events
+              WHERE causation_receipt_id = ?1
+                AND event_type = 'IndexGenerationPublished'
+              LIMIT 1",
+            [replayed.receipt.receipt_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let previous_generation_id = prev_payload
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+        .transpose()?
+        .and_then(|v| {
+            v.get("previous_generation_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
+    Ok(RebuildIndexResult {
+        receipt_id: replayed.receipt.receipt_id,
+        snapshot,
+        generation,
+        previous_generation_id,
+    })
 }
 
 // ============================================================================
 // Lectures SQLite
 // ============================================================================
+
+fn read_discovery_use_conn(
+    conn: &Connection,
+    use_id: &str,
+) -> Result<Option<DiscoveryUseRecord>, StoreError> {
+    conn.query_row(
+        "SELECT use_id, discovery_receipt_id, project_id, use_kind, predecessor_use_id,
+                action_id, target_kind, target_id, target_version, target_digest,
+                before_cursor_json, after_cursor_json, command_receipt_id, recorded_at_ms
+           FROM discovery_uses
+          WHERE use_id = ?1",
+        [use_id],
+        map_discovery_use_row,
+    )
+    .optional()?
+    .transpose()
+}
+
+fn read_index_generation_conn(
+    conn: &Connection,
+    generation_id: &str,
+) -> Result<Option<IndexGenerationRecord>, StoreError> {
+    conn.query_row(
+        "SELECT generation_id, project_id, snapshot_id, index_db_relpath, analyzer_profile_json,
+                watermark_stream_id, watermark_sequence, state, revision, created_at_ms,
+                activated_at_ms, updated_at_ms, command_receipt_id
+           FROM index_generations
+          WHERE generation_id = ?1",
+        [generation_id],
+        map_index_generation_row,
+    )
+    .optional()?
+    .transpose()
+}
 
 fn read_dependency_conn(
     conn: &Connection,
@@ -1771,7 +1988,7 @@ fn read_search_knowledge_conn(
         KnowledgeFreshnessStatus::Current => KnowledgeCoverageStatus::Complete,
         KnowledgeFreshnessStatus::Stale => {
             limitations.push(
-                "index_generation active en retard sur le dernier snapshot vivant".to_owned(),
+                "index_generation active en retard, tombstonée ou sur un flux différent".to_owned(),
             );
             KnowledgeCoverageStatus::Stale
         }
@@ -1794,13 +2011,24 @@ fn compute_project_index_freshness_conn(
     conn: &Connection,
     project_str: &str,
 ) -> Result<KnowledgeIndexFreshness, StoreError> {
-    let active: Option<(String, String, String, i64)> = conn
+    let daemon = read_daemon_state_conn(conn)?;
+    let active: Option<(String, String, String, i64, String)> = conn
         .query_row(
-            "SELECT generation_id, snapshot_id, watermark_stream_id, watermark_sequence
-               FROM index_generations
-              WHERE project_id = ?1 AND state = 'active'",
+            "SELECT g.generation_id, g.snapshot_id, g.watermark_stream_id, g.watermark_sequence,
+                    s.state
+               FROM index_generations g
+               JOIN source_snapshots s ON s.snapshot_id = g.snapshot_id
+              WHERE g.project_id = ?1 AND g.state = 'active'",
             [project_str],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
     let latest_live_snapshot_id: Option<String> = conn
@@ -1815,7 +2043,7 @@ fn compute_project_index_freshness_conn(
         )
         .optional()?;
 
-    let Some((gen_id, active_snap_id, stream_id, seq_i64)) = active else {
+    let Some((gen_id, active_snap_id, stream_id, seq_i64, snap_state)) = active else {
         return Ok(KnowledgeIndexFreshness {
             status: KnowledgeFreshnessStatus::Unavailable,
             active_generation_id: None,
@@ -1825,9 +2053,13 @@ fn compute_project_index_freshness_conn(
             watermark_sequence: None,
         });
     };
-    let status = match latest_live_snapshot_id.as_deref() {
-        Some(latest) if latest != active_snap_id.as_str() => KnowledgeFreshnessStatus::Stale,
-        _ => KnowledgeFreshnessStatus::Current,
+    let is_current = snap_state == "live"
+        && latest_live_snapshot_id.as_deref() == Some(active_snap_id.as_str())
+        && stream_id == daemon.stream_id.to_string();
+    let status = if is_current {
+        KnowledgeFreshnessStatus::Current
+    } else {
+        KnowledgeFreshnessStatus::Stale
     };
     Ok(KnowledgeIndexFreshness {
         status,
@@ -1927,11 +2159,9 @@ fn collect_discovery_matches(
     let mut stmt = conn.prepare(
         "SELECT DISTINCT r.discovery_receipt_id, r.decision, r.content_hash, r.created_at_ms
            FROM discovery_receipts r
-           LEFT JOIN discovery_receipt_details d
+           JOIN discovery_receipt_details d
              ON d.discovery_receipt_id = r.discovery_receipt_id
-           LEFT JOIN discovery_uses u
-             ON u.discovery_receipt_id = r.discovery_receipt_id
-          WHERE d.project_id = ?1 OR u.project_id = ?1
+          WHERE d.project_id = ?1
           ORDER BY r.created_at_ms DESC, r.discovery_receipt_id ASC",
     )?;
     let rows = stmt
@@ -2009,6 +2239,89 @@ fn matches_needle(needle: &str, fields: &[&str]) -> bool {
 // ============================================================================
 // Mapping SQL -> DTO
 // ============================================================================
+
+fn map_discovery_use_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<DiscoveryUseRecord, StoreError>> {
+    let use_id: String = row.get(0)?;
+    let discovery_receipt_id: String = row.get(1)?;
+    let project_raw: String = row.get(2)?;
+    let use_kind_raw: String = row.get(3)?;
+    let predecessor_use_id: Option<String> = row.get(4)?;
+    let action_raw: Option<String> = row.get(5)?;
+    let target_kind: String = row.get(6)?;
+    let target_id: String = row.get(7)?;
+    let target_version: Option<String> = row.get(8)?;
+    let target_digest: Option<String> = row.get(9)?;
+    let before_raw: Option<String> = row.get(10)?;
+    let after_raw: Option<String> = row.get(11)?;
+    let receipt_raw: String = row.get(12)?;
+    let recorded_ms: i64 = row.get(13)?;
+
+    Ok((|| {
+        Ok(DiscoveryUseRecord {
+            use_id,
+            discovery_receipt_id,
+            project_id: project_raw.parse()?,
+            use_kind: DiscoveryUseKind::parse(&use_kind_raw)?,
+            predecessor_use_id,
+            action_id: action_raw
+                .as_deref()
+                .map(str::parse::<ActionId>)
+                .transpose()?,
+            target_kind,
+            target_id,
+            target_version,
+            target_digest,
+            before_cursor: before_raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+            after_cursor: after_raw.as_deref().map(serde_json::from_str).transpose()?,
+            command_receipt_id: receipt_raw.parse()?,
+            recorded_at_ms: TimestampMs::new(recorded_ms),
+        })
+    })())
+}
+
+fn map_index_generation_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<IndexGenerationRecord, StoreError>> {
+    let generation_id: String = row.get(0)?;
+    let project_raw: String = row.get(1)?;
+    let snapshot_id: String = row.get(2)?;
+    let index_db_relpath: String = row.get(3)?;
+    let analyzer_raw: String = row.get(4)?;
+    let watermark_stream_id: String = row.get(5)?;
+    let watermark_seq_i64: i64 = row.get(6)?;
+    let state_raw: String = row.get(7)?;
+    let rev_i64: i64 = row.get(8)?;
+    let created_ms: i64 = row.get(9)?;
+    let activated_ms: Option<i64> = row.get(10)?;
+    let updated_ms: i64 = row.get(11)?;
+    let receipt_raw: Option<String> = row.get(12)?;
+
+    Ok((|| {
+        Ok(IndexGenerationRecord {
+            generation_id,
+            project_id: project_raw.parse()?,
+            snapshot_id,
+            index_db_relpath,
+            analyzer_profile: serde_json::from_str(&analyzer_raw)?,
+            watermark_stream_id,
+            watermark_sequence: i64_to_u64(watermark_seq_i64, "watermark_sequence")?,
+            state: IndexGenerationState::parse(&state_raw)?,
+            revision: i64_to_rev(rev_i64)?,
+            created_at_ms: TimestampMs::new(created_ms),
+            activated_at_ms: activated_ms.map(TimestampMs::new),
+            updated_at_ms: TimestampMs::new(updated_ms),
+            command_receipt_id: receipt_raw
+                .as_deref()
+                .map(str::parse::<ReceiptId>)
+                .transpose()?,
+        })
+    })())
+}
 
 fn map_dependency_row(
     row: &rusqlite::Row<'_>,
@@ -2223,12 +2536,12 @@ fn validate_rebuild_index_request(req: &RebuildIndexRequest) -> Result<(), Store
     Ok(())
 }
 
-fn check_replay_tx<T: DeserializeOwned>(
+fn check_replay_tx(
     tx: &Transaction<'_>,
     cmd: &KnowledgeCommandContext,
     command_type: &str,
     digest: Sha256Digest,
-) -> Result<Option<T>, StoreError> {
+) -> Result<Option<ReplayedReceipt>, StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
     ensure_command_write_mode(&daemon)?;
     if cmd.authority_generation != daemon.authority_generation {
@@ -2238,10 +2551,18 @@ fn check_replay_tx<T: DeserializeOwned>(
             command_id: Some(cmd.command_id),
         });
     }
-    let existing: Option<(String, String, String, String, Option<String>, String)> = tx
+    let existing: Option<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+    )> = tx
         .query_row(
             "SELECT receipt_id, command_type, command_digest, response_state, response_json,
-                    authority_generation
+                    authority_generation, aggregate_id
                FROM command_receipts
               WHERE actor_id = ?1 AND command_id = ?2",
             params![cmd.actor_id.as_str(), cmd.command_id.to_string()],
@@ -2253,12 +2574,20 @@ fn check_replay_tx<T: DeserializeOwned>(
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((receipt_id, existing_type, existing_digest, response_state, response_json, auth_gen)) =
-        existing
+    let Some((
+        receipt_id,
+        existing_type,
+        existing_digest,
+        response_state,
+        response_json,
+        auth_gen,
+        aggregate_id,
+    )) = existing
     else {
         return Ok(None);
     };
@@ -2278,8 +2607,11 @@ fn check_replay_tx<T: DeserializeOwned>(
     }
     let raw = response_json
         .ok_or_else(|| StoreError::InvariantViolation("reçu full sans response_json".to_owned()))?;
-    let parsed: T = serde_json::from_str(&raw)?;
-    Ok(Some(parsed))
+    let receipt: CommandReceipt = serde_json::from_str(&raw)?;
+    Ok(Some(ReplayedReceipt {
+        receipt,
+        aggregate_id,
+    }))
 }
 
 #[expect(
@@ -2339,9 +2671,9 @@ fn append_event_tx(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Écriture atomique du reçu de commande avec un seul événement"
+    reason = "Écriture atomique du reçu CommandReceipt avec un seul événement"
 )]
-fn record_receipt_tx<T: Serialize>(
+fn record_receipt_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
@@ -2350,8 +2682,9 @@ fn record_receipt_tx<T: Serialize>(
     command_type: &str,
     digest: Sha256Digest,
     aggregate_id: &str,
+    new_revision: Revision,
     event_seq: Option<i64>,
-    response: &T,
+    result_ref: Option<String>,
 ) -> Result<(), StoreError> {
     record_receipt_range_tx(
         tx,
@@ -2362,17 +2695,18 @@ fn record_receipt_tx<T: Serialize>(
         command_type,
         digest,
         aggregate_id,
+        new_revision,
         event_seq,
         event_seq,
-        response,
+        result_ref,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Écriture atomique du reçu de commande avec bornes d'événements"
+    reason = "Écriture atomique du reçu CommandReceipt canonique compatible inspect_command_receipt"
 )]
-fn record_receipt_range_tx<T: Serialize>(
+fn record_receipt_range_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
@@ -2381,12 +2715,35 @@ fn record_receipt_range_tx<T: Serialize>(
     command_type: &str,
     digest: Sha256Digest,
     aggregate_id: &str,
+    new_revision: Revision,
     first_seq: Option<i64>,
     last_seq: Option<i64>,
-    response: &T,
+    result_ref: Option<String>,
 ) -> Result<(), StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
-    let response_json = serde_json::to_string(response)?;
+    let cursor_seq = if let Some(seq) = last_seq {
+        i64_to_u64(seq, "events.sequence")?
+    } else {
+        let max_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
+            [daemon.stream_id.to_string()],
+            |row| row.get(0),
+        )?;
+        i64_to_u64(max_seq, "events.sequence")?
+    };
+    let receipt = CommandReceipt {
+        receipt_id,
+        command_id: cmd.command_id,
+        accepted_at: DateTime::<Utc>::from_timestamp_millis(now.as_i64())
+            .unwrap_or(DateTime::UNIX_EPOCH),
+        aggregate_id: aggregate_uuid(aggregate_id),
+        new_revision,
+        operation_id: None,
+        state: ReceiptState::Completed,
+        event_cursor: EventCursor::new(daemon.stream_id, Sequence::new(cursor_seq)),
+        result_ref,
+    };
+    let response_json = serde_json::to_string(&receipt)?;
     let retained_until_ms = now.as_i64().saturating_add(
         i64::from(config.default_receipt_retention_days).saturating_mul(86_400_000),
     );
@@ -2415,6 +2772,18 @@ fn record_receipt_range_tx<T: Serialize>(
     Ok(())
 }
 
+fn aggregate_uuid(aggregate_id: &str) -> Uuid {
+    if let Ok(parsed) = Uuid::parse_str(aggregate_id) {
+        return parsed;
+    }
+    let raw = Sha256Digest::from_bytes(aggregate_id.as_bytes());
+    let mut out = [0_u8; 16];
+    for (dst, src) in out.iter_mut().zip(raw.as_raw_bytes().iter()) {
+        *dst = *src;
+    }
+    Uuid::from_bytes(out)
+}
+
 fn next_event_aggregate_revision_tx(
     tx: &Transaction<'_>,
     aggregate_type: &str,
@@ -2434,9 +2803,13 @@ fn compute_digest<T: Serialize>(
     command_type: &str,
     request: &T,
 ) -> Result<Sha256Digest, StoreError> {
+    let mut req_val = serde_json::to_value(request)?;
+    if let Some(cmd_obj) = req_val.get_mut("command").and_then(Value::as_object_mut) {
+        cmd_obj.remove("request_id");
+    }
     let value = json!({
         "command_type": command_type,
-        "request": serde_json::to_value(request)?,
+        "request": req_val,
     });
     Ok(canonical_sha256(&value)?)
 }

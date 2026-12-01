@@ -4,19 +4,22 @@
 //! `connector_assignments` et `connector_watches`).
 //!
 //! Toutes les commandes passent par le writer unique `SQLite`, vérifient la lignée d'autorité,
-//! l'idempotence via `command_receipts`, la révision optimiste et inscrivent leurs événements
-//! dans `events` dans la même transaction. Aucun secret brut n'est jamais stocké : seule la
-//! référence `secret_ref_id` vers `secret_references` est persistée.
+//! l'idempotence via `command_receipts` (au format canonique [`CommandReceipt`] inspectable par
+//! `inspect_command_receipt`, avec un digest excluant `request_id`), la révision optimiste et
+//! inscrivent leurs événements dans `events` dans la même transaction. Aucun secret brut n'est
+//! jamais stocké : seule la référence `secret_ref_id` vers une entrée `active` de
+//! `secret_references` est persistée.
 
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unleash_domain::{
-    ActorId, AuthorityGeneration, CommandId, EvidenceId, ReceiptId, RequestId, Revision,
+    ActorId, AuthorityGeneration, CommandId, EvidenceId, ReceiptId, RequestId, Revision, Sequence,
     Sha256Digest, TimestampMs,
 };
-use unleash_protocol::{EventCursor, ReasonCode, canonical_sha256};
+use unleash_protocol::{CommandReceipt, EventCursor, ReasonCode, ReceiptState, canonical_sha256};
+use uuid::Uuid;
 
 use crate::commands::{ensure_command_write_mode, read_daemon_state_conn, read_daemon_state_tx};
 use crate::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
@@ -38,7 +41,7 @@ pub struct ConnectorCommandContext {
     pub actor_id: ActorId,
     /// Identifiant de commande idempotent (`PRIMARY KEY (actor_id, command_id)`).
     pub command_id: CommandId,
-    /// Identifiant de requête IPC de transport.
+    /// Identifiant de requête IPC de transport (exclu du digest d'idempotence).
     pub request_id: RequestId,
     /// Lignée d'autorité active exigée pour la mutation.
     pub authority_generation: AuthorityGeneration,
@@ -341,9 +344,9 @@ impl ConnectorConnectionInitialState {
 pub enum ConnectorResourceAccessState {
     /// Ressource accessible.
     Accessible,
-    /// Accès révoqué.
+    /// Accès révoqué (jamais divulguée en lecture ni affectée).
     Revoked,
-    /// Accès non vérifié.
+    /// Accès non vérifié (jamais divulguée en lecture ni affectée).
     Unverified,
     /// Ressource absente ou masquée (jamais divulguée en lecture).
     MissingOrHidden,
@@ -526,7 +529,7 @@ impl ConnectorAccessMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectorRevisionPolicy {
-    /// Dernière révision connue lors de l'activation.
+    /// Dernière révision connue lors de l'activation (`pinned_snapshot_id` doit être `None`).
     LatestAtActivation,
     /// Révision épinglée à un `pinned_snapshot_id` précis.
     PinnedRevision,
@@ -897,7 +900,7 @@ pub struct CompleteAccountConnectionRequest {
     pub expected_account_revision: Option<Revision>,
     /// Identité fournisseur vérifiée à lier de manière immuable.
     pub principal_binding: ProviderPrincipalBinding,
-    /// Référence opaque de secret déjà enregistrée dans `secret_references`.
+    /// Référence opaque de secret `active` déjà enregistrée dans `secret_references`.
     pub secret_ref_id: Option<String>,
     /// Scopes effectivement consentis.
     pub consented_scopes: Vec<String>,
@@ -977,7 +980,7 @@ pub struct AssignResourceRequest {
     pub access_mode: ConnectorAccessMode,
     /// Politique de révision.
     pub revision_policy: ConnectorRevisionPolicy,
-    /// Snapshot épinglé (requis si `revision_policy = pinned_revision`).
+    /// Snapshot épinglé (requis si `revision_policy = pinned_revision`, interdit sinon).
     pub pinned_snapshot_id: Option<String>,
     /// Révision attendue (`0` pour création).
     pub expected_revision: Revision,
@@ -1003,7 +1006,7 @@ pub struct AssignDocumentScopeRequest {
     pub access_mode: ConnectorAccessMode,
     /// Politique de révision.
     pub revision_policy: ConnectorRevisionPolicy,
-    /// Snapshot épinglé éventuel.
+    /// Snapshot épinglé (requis si `revision_policy = pinned_revision`, interdit sinon).
     pub pinned_snapshot_id: Option<String>,
     /// Révision attendue (`0` pour création).
     pub expected_revision: Revision,
@@ -1039,7 +1042,7 @@ pub struct ConfigureWatchRequest {
     pub command: ConnectorCommandContext,
     /// Identifiant de la surveillance.
     pub watch_id: String,
-    /// Compte connecteur surveillé.
+    /// Compte connecteur surveillé (doit être `active`).
     pub connector_account_id: String,
     /// Portée `JSON` objet de la surveillance.
     pub scope: Value,
@@ -1075,15 +1078,15 @@ pub struct RefreshResourceRequest {
     pub command: ConnectorCommandContext,
     /// Identifiant interne de la ressource.
     pub resource_id: String,
-    /// Compte connecteur ayant observé la ressource.
+    /// Compte connecteur ayant observé la ressource (doit être `active`).
     pub connector_account_id: String,
     /// Fournisseur documentaire (doit correspondre au compte).
     pub provider_kind: ConnectorProviderKind,
     /// Nature de la ressource.
     pub resource_kind: String,
-    /// Identifiant natif côté fournisseur.
+    /// Identifiant natif côté fournisseur (immuable sur un `resource_id` existant).
     pub provider_object_id: String,
-    /// Conteneur éventuel côté fournisseur.
+    /// Conteneur éventuel côté fournisseur (immuable sur un `resource_id` existant).
     pub container_id: Option<String>,
     /// Titre observé.
     pub title: String,
@@ -1097,7 +1100,7 @@ pub struct RefreshResourceRequest {
     pub revision_hint: Option<String>,
     /// Capacités observées sur la ressource.
     pub capabilities: Vec<String>,
-    /// État d'accès observé.
+    /// État d'accès observé (`revoked` révoque atomiquement les affectations actives).
     pub access_state: ConnectorResourceAccessState,
     /// Horodatage d'observation des permissions (ms UTC).
     pub permissions_observed_at_ms: TimestampMs,
@@ -1111,7 +1114,7 @@ pub struct RefreshResourceRequest {
     pub extraction_version: String,
     /// Cohérence de capture canonique.
     pub capture_consistency: CaptureConsistency,
-    /// Taille originale en octets.
+    /// Taille originale en octets (doit égaler `object_records.byte_length`).
     pub byte_count: u64,
     /// Preuve éventuelle dans `evidence`.
     pub evidence_ref: Option<EvidenceId>,
@@ -1133,7 +1136,7 @@ pub struct RefreshResourceResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowseResourcesQuery {
-    /// Compte connecteur à parcourir.
+    /// Compte connecteur `active` à parcourir.
     pub connector_account_id: String,
     /// Filtre optionnel sur le conteneur.
     pub container_id: Option<String>,
@@ -1149,7 +1152,7 @@ pub struct BrowseResourcesQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchResourcesQuery {
-    /// Compte connecteur optionnel.
+    /// Compte connecteur optionnel (s'il est fourni, doit être `active`).
     pub connector_account_id: Option<String>,
     /// Fournisseur optionnel.
     pub provider_kind: Option<ConnectorProviderKind>,
@@ -1167,7 +1170,7 @@ pub struct SearchResourcesQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorResourcePage {
-    /// Ressources visibles de la page courante (jamais `missing_or_hidden`).
+    /// Ressources `accessible` d'un compte `active` uniquement.
     pub items: Vec<ConnectorResourceRecord>,
     /// Curseur opaque de la page suivante s'il reste des résultats.
     pub opaque_next_cursor: Option<String>,
@@ -1285,12 +1288,18 @@ pub struct ConnectorAccountPage {
     pub watermark: EventCursor,
 }
 
+struct ReplayedReceipt {
+    receipt: CommandReceipt,
+    aggregate_id: String,
+}
+
 impl UnleashStore {
     /// Crée ou met à jour une tentative de connexion connecteur (`ConnectAccount`, F013).
     ///
     /// # Errors
     /// Refuse une lignée obsolète, un conflit d'idempotence ou de révision, un profil BYO sans
-    /// `profile_ref`, un compte de réauthentification incompatible ou une expiration invalide.
+    /// `profile_ref`, une mutation de `provider_kind`/`client_profile`/`profile_ref` sur une
+    /// connexion existante, un compte de réauthentification incompatible ou une expiration invalide.
     pub fn connect_account(
         &self,
         request: ConnectAccountRequest,
@@ -1301,7 +1310,14 @@ impl UnleashStore {
             let digest = compute_digest("ConnectAccount", &request)?;
             if let Some(replayed) = check_replay_tx(tx, &request.command, "ConnectAccount", digest)?
             {
-                return Ok(replayed);
+                let connection =
+                    read_connection_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("connexion absente au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorConnectionResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    connection,
+                });
             }
             tx_connect_account(tx, &config, now, &request, digest)
         })
@@ -1314,7 +1330,7 @@ impl UnleashStore {
     ///
     /// # Errors
     /// Refuse une connexion absente, fermée ou expirée, un changement d'identité fournisseur
-    /// (`AccountIdentityMismatch`), une référence de secret inexistante, ou un conflit de
+    /// (`AccountIdentityMismatch`), une référence de secret absente ou inactive, ou un conflit de
     /// révision/idempotence.
     pub fn complete_account_connection(
         &self,
@@ -1331,7 +1347,14 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "CompleteAccountConnection", digest)?
             {
-                return Ok(replayed);
+                let account =
+                    read_connector_account_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("compte absent au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorAccountResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    account,
+                });
             }
             tx_complete_account_connection(tx, &config, now, &request, digest)
         })
@@ -1353,7 +1376,14 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "CancelAccountConnection", digest)?
             {
-                return Ok(replayed);
+                let connection =
+                    read_connection_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("connexion absente au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorConnectionResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    connection,
+                });
             }
             tx_cancel_account_connection(tx, &config, now, &request, digest)
         })
@@ -1374,7 +1404,14 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "DisconnectAccount", digest)?
             {
-                return Ok(replayed);
+                let account =
+                    read_connector_account_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("compte absent au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorAccountResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    account,
+                });
             }
             tx_disconnect_account(tx, &config, now, &request, digest)
         })
@@ -1395,17 +1432,25 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "TestConnectorAccount", digest)?
             {
-                return Ok(replayed);
+                let account =
+                    read_connector_account_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("compte absent au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorAccountResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    account,
+                });
             }
             tx_test_connector_account(tx, &config, now, &request, digest)
         })
     }
 
-    /// Affecte une ressource individuelle à une entité (`AssignResource`, F013).
+    /// Affecte une ressource individuelle accessible à une entité (`AssignResource`, F013).
     ///
     /// # Errors
-    /// Refuse un compte inactif, une ressource absente ou d'un autre compte, une politique
-    /// `pinned_revision` sans snapshot compatible, ou un conflit de révision/idempotence.
+    /// Refuse un compte inactif, une ressource absente ou non `accessible`, une réactivation
+    /// d'affectation `removed`/`access_revoked`, une incohérence `revision_policy`/`access_mode`,
+    /// ou un conflit de révision/idempotence.
     pub fn assign_resource(
         &self,
         request: AssignResourceRequest,
@@ -1419,7 +1464,14 @@ impl UnleashStore {
             let digest = compute_digest("AssignResource", &request)?;
             if let Some(replayed) = check_replay_tx(tx, &request.command, "AssignResource", digest)?
             {
-                return Ok(replayed);
+                let assignment =
+                    read_assignment_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("affectation absente au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorAssignmentResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    assignment,
+                });
             }
             tx_assign_resource(tx, &config, now, &request, digest)
         })
@@ -1428,8 +1480,9 @@ impl UnleashStore {
     /// Affecte une portée documentaire à une entité (`AssignDocumentScope`, F013).
     ///
     /// # Errors
-    /// Refuse un descripteur non-objet, un compte inactif, un snapshot épinglé invalide ou un
-    /// conflit de révision/idempotence.
+    /// Refuse un descripteur non-objet, un compte inactif, une réactivation d'affectation
+    /// `removed`/`access_revoked`, une incohérence `revision_policy`/`access_mode` ou un conflit
+    /// de révision/idempotence.
     pub fn assign_document_scope(
         &self,
         request: AssignDocumentScopeRequest,
@@ -1444,7 +1497,14 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "AssignDocumentScope", digest)?
             {
-                return Ok(replayed);
+                let assignment =
+                    read_assignment_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("affectation absente au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorAssignmentResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    assignment,
+                });
             }
             tx_assign_document_scope(tx, &config, now, &request, digest)
         })
@@ -1465,7 +1525,14 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "RemoveAssignment", digest)?
             {
-                return Ok(replayed);
+                let assignment =
+                    read_assignment_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("affectation absente au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorAssignmentResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    assignment,
+                });
             }
             tx_remove_assignment(tx, &config, now, &request, digest)
         })
@@ -1474,7 +1541,7 @@ impl UnleashStore {
     /// Crée ou met à jour une surveillance de fraîcheur (`ConfigureWatch`, F013).
     ///
     /// # Errors
-    /// Refuse `poll_interval_s` hors `[30..=86400]`, un compte absent ou déconnecté, une portée
+    /// Refuse `poll_interval_s` hors `[30..=86400]`, un compte absent ou non `active`, une portée
     /// non-objet ou un conflit de révision/idempotence.
     pub fn configure_watch(
         &self,
@@ -1496,18 +1563,26 @@ impl UnleashStore {
             let digest = compute_digest("ConfigureWatch", &request)?;
             if let Some(replayed) = check_replay_tx(tx, &request.command, "ConfigureWatch", digest)?
             {
-                return Ok(replayed);
+                let watch = read_watch_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                    StoreError::StorageCorrupt("watch absent au rejeu".to_owned())
+                })?;
+                return Ok(ConnectorWatchResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    watch,
+                });
             }
             tx_configure_watch(tx, &config, now, &request, digest)
         })
     }
 
     /// Met à jour `connector_resources` et crée un snapshot immuable `connector_resource_snapshots`
-    /// (`RefreshResource`, F013).
+    /// (`RefreshResource`, F013). Si `access_state == Revoked`, bascule atomiquement les
+    /// `connector_assignments` actives de la ressource en `access_revoked`.
     ///
     /// # Errors
-    /// Refuse un compte absent/déconnecté ou de fournisseur divergent, un objet `content_hash`
-    /// absent ou non `live`, une preuve absente ou un conflit d'idempotence.
+    /// Refuse un compte absent/non `active` ou de fournisseur divergent, une mutation de
+    /// `(provider_object_id, container_id)` sur un `resource_id` existant, un objet `content_hash`
+    /// absent/non `live` ou de taille divergente, une preuve absente ou un conflit d'idempotence.
     pub fn refresh_resource(
         &self,
         request: RefreshResourceRequest,
@@ -1519,17 +1594,36 @@ impl UnleashStore {
             if let Some(replayed) =
                 check_replay_tx(tx, &request.command, "RefreshResource", digest)?
             {
-                return Ok(replayed);
+                let resource =
+                    read_resource_any_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("ressource absente au rejeu".to_owned())
+                    })?;
+                let snap_id = replayed
+                    .receipt
+                    .result_ref
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("connector-snapshot:"))
+                    .ok_or_else(|| {
+                        StoreError::StorageCorrupt("result_ref snapshot absent au rejeu".to_owned())
+                    })?;
+                let snapshot = read_snapshot_conn(tx, snap_id)?.ok_or_else(|| {
+                    StoreError::StorageCorrupt("snapshot absent au rejeu".to_owned())
+                })?;
+                return Ok(RefreshResourceResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    resource,
+                    snapshot,
+                });
             }
             tx_refresh_resource(tx, &config, now, &request, digest)
         })
     }
 
-    /// Parcourt les ressources locales observées d'un compte (`BrowseResources`, F013).
+    /// Parcourt les ressources `accessible` d'un compte `active` (`BrowseResources`, F013).
     ///
     /// # Errors
     /// Refuse un `connector_account_id` vide, une limite ou un curseur invalide, ou un compte
-    /// inexistant.
+    /// inexistant ou non `active`.
     pub fn browse_resources(
         &self,
         query: BrowseResourcesQuery,
@@ -1538,14 +1632,7 @@ impl UnleashStore {
         let limit = parse_limit(query.limit)?;
         let offset = parse_cursor(query.opaque_cursor.as_deref())?;
         let snapshot = self.project_snapshot(move |conn| {
-            let account_exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM connector_accounts WHERE connector_account_id = ?1)",
-                [&query.connector_account_id],
-                |row| row.get(0),
-            )?;
-            if !account_exists {
-                return Err(StoreError::NotFound("compte connecteur".to_owned()));
-            }
+            let _ = ensure_active_account_conn(conn, &query.connector_account_id)?;
             read_browse_resources_conn(conn, &query, limit, offset)
         })?;
         let (items, next_cursor, observed_at_ms) = snapshot.value;
@@ -1559,10 +1646,11 @@ impl UnleashStore {
         })
     }
 
-    /// Recherche dans les ressources locales visibles (`SearchResources`, F013).
+    /// Recherche dans les ressources `accessible` appartenant à un compte `active` (`SearchResources`, F013).
     ///
     /// # Errors
-    /// Refuse une limite ou un curseur invalide, ou une erreur de lecture `SQLite`.
+    /// Refuse une limite ou un curseur invalide, un compte explicitement filtré absent/inactif,
+    /// ou une erreur de lecture `SQLite`.
     pub fn search_resources(
         &self,
         query: SearchResourcesQuery,
@@ -1570,6 +1658,9 @@ impl UnleashStore {
         let limit = parse_limit(query.limit)?;
         let offset = parse_cursor(query.opaque_cursor.as_deref())?;
         let snapshot = self.project_snapshot(move |conn| {
+            if let Some(account_id) = &query.connector_account_id {
+                let _ = ensure_active_account_conn(conn, account_id)?;
+            }
             read_search_resources_conn(conn, &query, limit, offset)
         })?;
         let (items, next_cursor, observed_at_ms) = snapshot.value;
@@ -1583,15 +1674,16 @@ impl UnleashStore {
         })
     }
 
-    /// Lit une ressource visible et son dernier snapshot (`GetResource`, F013).
+    /// Lit une ressource `accessible` d'un compte `active` et son dernier snapshot (`GetResource`, F013).
     ///
     /// # Errors
-    /// Retourne [`StoreError::NotFound`] si la ressource est absente ou `missing_or_hidden`.
+    /// Retourne [`StoreError::NotFound`] si la ressource est absente ou `missing_or_hidden`, et
+    /// [`StoreError::CapabilityDenied`] si son accès ou son compte parent est révoqué/non vérifié/inactif.
     pub fn get_resource(&self, resource_id: &str) -> Result<ConnectorResourceDetail, StoreError> {
         validate_non_empty(resource_id, "resource_id")?;
         let target = resource_id.to_owned();
         let snapshot = self.project_snapshot(move |conn| {
-            let resource = read_visible_resource_conn(conn, &target)?;
+            let resource = read_accessible_resource_conn(conn, &target)?;
             let latest_snapshot = read_latest_snapshot_conn(conn, &target)?;
             Ok((resource, latest_snapshot))
         })?;
@@ -1602,11 +1694,13 @@ impl UnleashStore {
         })
     }
 
-    /// Retourne la projection de prévisualisation d'une ressource (`PreviewResource`, F013).
+    /// Retourne la projection de prévisualisation d'une ressource `accessible` d'un compte `active`
+    /// (`PreviewResource`, F013).
     ///
     /// # Errors
-    /// Retourne [`StoreError::NotFound`] si la ressource ou le snapshot est absent/masqué, ou
-    /// [`StoreError::EvidenceUnavailable`] si aucun snapshot matérialisé n'existe encore.
+    /// Retourne [`StoreError::NotFound`] si la ressource ou le snapshot est absent/masqué,
+    /// [`StoreError::CapabilityDenied`] si la ressource ou le compte parent est révoqué/non
+    /// vérifié/inactif, ou [`StoreError::EvidenceUnavailable`] si aucun snapshot n'existe.
     pub fn preview_resource(
         &self,
         query: PreviewResourceQuery,
@@ -1746,26 +1840,38 @@ fn tx_connect_account(
         .transpose()?;
     let target_state = req.initial_state.to_connection_state();
 
-    let (new_rev, created_at_ms) =
-        if let Some(current) = read_connection_conn(tx, &req.connection_id)? {
-            ensure_revision(
-                current.revision,
-                req.expected_revision,
-                req.command.command_id,
-            )?;
-            if !current.state.is_open() {
-                return Err(StoreError::ContractViolation {
-                    reason: Some(ReasonCode::TerminalImmutable),
-                    message: format!(
-                        "connexion '{}' déjà terminale ({})",
-                        req.connection_id,
-                        current.state.as_str()
-                    ),
+    let (new_rev, created_at_ms, created_by_actor) = if let Some(current) =
+        read_connection_conn(tx, &req.connection_id)?
+    {
+        ensure_revision(
+            current.revision,
+            req.expected_revision,
+            req.command.command_id,
+        )?;
+        if !current.state.is_open() {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: format!(
+                    "connexion '{}' déjà terminale ({})",
+                    req.connection_id,
+                    current.state.as_str()
+                ),
+            });
+        }
+        if current.provider_kind != req.provider_kind
+            || current.client_profile != req.client_profile
+            || current.profile_ref != req.profile_ref
+        {
+            return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ContractRejected),
+                    message:
+                        "provider_kind, client_profile et profile_ref sont immuables sur une connexion existante"
+                            .to_owned(),
                 });
-            }
-            let next_rev = current.revision.next();
-            tx.execute(
-                "UPDATE connector_account_connections
+        }
+        let next_rev = current.revision.next();
+        tx.execute(
+            "UPDATE connector_account_connections
                 SET connector_account_id = ?1,
                     requested_scopes_json = ?2,
                     state = ?3,
@@ -1776,53 +1882,53 @@ fn tx_connect_account(
                     revision = ?8,
                     updated_at_ms = ?9
               WHERE connection_id = ?10",
-                params![
-                    req.connector_account_id,
-                    scopes_json,
-                    target_state.as_str(),
-                    req.consent_url,
-                    remediation_json,
-                    receipt_id.to_string(),
-                    req.expires_at_ms.as_i64(),
-                    rev_to_i64(next_rev)?,
-                    now.as_i64(),
-                    req.connection_id,
-                ],
-            )?;
-            (next_rev, current.created_at_ms)
-        } else {
-            ensure_revision(
-                Revision::INITIAL,
-                req.expected_revision,
-                req.command.command_id,
-            )?;
-            let next_rev = Revision::new(1);
-            tx.execute(
-                "INSERT INTO connector_account_connections(
+            params![
+                req.connector_account_id,
+                scopes_json,
+                target_state.as_str(),
+                req.consent_url,
+                remediation_json,
+                receipt_id.to_string(),
+                req.expires_at_ms.as_i64(),
+                rev_to_i64(next_rev)?,
+                now.as_i64(),
+                req.connection_id,
+            ],
+        )?;
+        (next_rev, current.created_at_ms, current.created_by_actor)
+    } else {
+        ensure_revision(
+            Revision::INITIAL,
+            req.expected_revision,
+            req.command.command_id,
+        )?;
+        let next_rev = Revision::new(1);
+        tx.execute(
+            "INSERT INTO connector_account_connections(
                 connection_id, connector_account_id, provider_kind, client_profile, profile_ref,
                 requested_scopes_json, state, consent_url, remediation_json, failure_reason_code,
                 command_receipt_id, expires_at_ms, created_by_actor, revision, created_at_ms,
                 updated_at_ms
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12, ?13, ?14, ?14)",
-                params![
-                    req.connection_id,
-                    req.connector_account_id,
-                    req.provider_kind.as_str(),
-                    req.client_profile.as_str(),
-                    req.profile_ref,
-                    scopes_json,
-                    target_state.as_str(),
-                    req.consent_url,
-                    remediation_json,
-                    receipt_id.to_string(),
-                    req.expires_at_ms.as_i64(),
-                    req.command.actor_id.as_str(),
-                    rev_to_i64(next_rev)?,
-                    now.as_i64(),
-                ],
-            )?;
-            (next_rev, now)
-        };
+            params![
+                req.connection_id,
+                req.connector_account_id,
+                req.provider_kind.as_str(),
+                req.client_profile.as_str(),
+                req.profile_ref,
+                scopes_json,
+                target_state.as_str(),
+                req.consent_url,
+                remediation_json,
+                receipt_id.to_string(),
+                req.expires_at_ms.as_i64(),
+                req.command.actor_id.as_str(),
+                rev_to_i64(next_rev)?,
+                now.as_i64(),
+            ],
+        )?;
+        (next_rev, now, req.command.actor_id.to_string())
+    };
 
     let connection = ConnectorConnectionRecord {
         connection_id: req.connection_id.clone(),
@@ -1837,14 +1943,10 @@ fn tx_connect_account(
         failure_reason_code: None,
         command_receipt_id: Some(receipt_id),
         expires_at_ms: req.expires_at_ms,
-        created_by_actor: req.command.actor_id.to_string(),
+        created_by_actor,
         revision: new_rev,
         created_at_ms,
         updated_at_ms: now,
-    };
-    let result = ConnectorConnectionResult {
-        receipt_id,
-        connection,
     };
     let event_payload = json!({
         "connection_id": req.connection_id,
@@ -1874,12 +1976,20 @@ fn tx_connect_account(
         "ConnectAccount",
         digest,
         &req.connection_id,
+        new_rev,
         Some(seq),
-        &result,
+        Some(format!("connector-connection:{}", req.connection_id)),
     )?;
-    Ok(result)
+    Ok(ConnectorConnectionResult {
+        receipt_id,
+        connection,
+    })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Finalisation atomique de connexion, vérification de secret actif et liaison d'identité F013"
+)]
 fn tx_complete_account_connection(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -1920,7 +2030,7 @@ fn tx_complete_account_connection(
         });
     }
     if let Some(secret_ref_id) = &req.secret_ref_id {
-        ensure_secret_reference_exists(tx, secret_ref_id)?;
+        ensure_active_secret_reference_tx(tx, secret_ref_id)?;
     }
 
     let binding_digest = req
@@ -1951,10 +2061,6 @@ fn tx_complete_account_connection(
         ],
     )?;
 
-    let result = ConnectorAccountResult {
-        receipt_id,
-        account: account.clone(),
-    };
     let event_payload = json!({
         "connection_id": req.connection_id,
         "connector_account_id": account.connector_account_id,
@@ -1985,10 +2091,17 @@ fn tx_complete_account_connection(
         "CompleteAccountConnection",
         digest,
         &account.connector_account_id,
+        account.revision,
         Some(seq),
-        &result,
+        Some(format!(
+            "connector-account:{}",
+            account.connector_account_id
+        )),
     )?;
-    Ok(result)
+    Ok(ConnectorAccountResult {
+        receipt_id,
+        account,
+    })
 }
 
 fn upsert_bound_connector_account_tx(
@@ -2148,10 +2261,6 @@ fn tx_cancel_account_connection(
     current.revision = next_rev;
     current.updated_at_ms = now;
 
-    let result = ConnectorConnectionResult {
-        receipt_id,
-        connection: current,
-    };
     let payload = json!({
         "connection_id": req.connection_id,
         "state": "cancelled",
@@ -2179,10 +2288,14 @@ fn tx_cancel_account_connection(
         "CancelAccountConnection",
         digest,
         &req.connection_id,
+        next_rev,
         Some(seq),
-        &result,
+        Some(format!("connector-connection:{}", req.connection_id)),
     )?;
-    Ok(result)
+    Ok(ConnectorConnectionResult {
+        receipt_id,
+        connection: current,
+    })
 }
 
 fn tx_disconnect_account(
@@ -2219,10 +2332,6 @@ fn tx_disconnect_account(
     current.revision = next_rev;
     current.updated_at_ms = now;
 
-    let result = ConnectorAccountResult {
-        receipt_id,
-        account: current,
-    };
     let payload = json!({
         "connector_account_id": req.connector_account_id,
         "state": "disconnected",
@@ -2249,10 +2358,14 @@ fn tx_disconnect_account(
         "DisconnectAccount",
         digest,
         &req.connector_account_id,
+        next_rev,
         Some(seq),
-        &result,
+        Some(format!("connector-account:{}", req.connector_account_id)),
     )?;
-    Ok(result)
+    Ok(ConnectorAccountResult {
+        receipt_id,
+        account: current,
+    })
 }
 
 fn tx_test_connector_account(
@@ -2306,10 +2419,6 @@ fn tx_test_connector_account(
     current.revision = next_rev;
     current.updated_at_ms = now;
 
-    let result = ConnectorAccountResult {
-        receipt_id,
-        account: current,
-    };
     let payload = json!({
         "connector_account_id": req.connector_account_id,
         "state": next_state.as_str(),
@@ -2337,15 +2446,19 @@ fn tx_test_connector_account(
         "TestConnectorAccount",
         digest,
         &req.connector_account_id,
+        next_rev,
         Some(seq),
-        &result,
+        Some(format!("connector-account:{}", req.connector_account_id)),
     )?;
-    Ok(result)
+    Ok(ConnectorAccountResult {
+        receipt_id,
+        account: current,
+    })
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique AssignResource (déduplication, upsert, événement et reçu)"
+    reason = "Transaction atomique AssignResource (gardes d'accès, déduplication, upsert, événement et reçu)"
 )]
 fn tx_assign_resource(
     tx: &Transaction<'_>,
@@ -2354,18 +2467,18 @@ fn tx_assign_resource(
     req: &AssignResourceRequest,
     digest: Sha256Digest,
 ) -> Result<ConnectorAssignmentResult, StoreError> {
-    ensure_active_account_tx(tx, &req.connector_account_id)?;
+    let _ = ensure_active_account_conn(tx, &req.connector_account_id)?;
     let resource = read_resource_any_conn(tx, &req.resource_id)?
         .ok_or_else(|| StoreError::NotFound("ressource connecteur".to_owned()))?;
-    if resource.connector_account_id != req.connector_account_id
-        || resource.access_state == ConnectorResourceAccessState::MissingOrHidden
-    {
+    if resource.connector_account_id != req.connector_account_id {
         return Err(StoreError::NotFound("ressource connecteur".to_owned()));
     }
-    validate_assignment_snapshot_tx(
+    ensure_resource_accessible(&resource)?;
+    validate_assignment_policy_and_snapshot_tx(
         tx,
         &req.connector_account_id,
         Some(&req.resource_id),
+        req.access_mode,
         req.revision_policy,
         req.pinned_snapshot_id.as_deref(),
     )?;
@@ -2378,6 +2491,7 @@ fn tx_assign_resource(
                 req.expected_revision,
                 req.command.command_id,
             )?;
+            ensure_assignment_mutable(&existing)?;
             if existing.target_kind != ConnectorTargetKind::Resource
                 || existing.connector_account_id != req.connector_account_id
             {
@@ -2428,10 +2542,6 @@ fn tx_assign_resource(
                 req.owner_type,
                 &req.owner_id,
             )? {
-                let result = ConnectorAssignmentResult {
-                    receipt_id,
-                    assignment: duplicate.clone(),
-                };
                 record_receipt_tx(
                     tx,
                     config,
@@ -2441,10 +2551,14 @@ fn tx_assign_resource(
                     "AssignResource",
                     digest,
                     &duplicate.assignment_id,
+                    duplicate.revision,
                     None,
-                    &result,
+                    Some(format!("connector-assignment:{}", duplicate.assignment_id)),
                 )?;
-                return Ok(result);
+                return Ok(ConnectorAssignmentResult {
+                    receipt_id,
+                    assignment: duplicate,
+                });
             }
             let next_rev = Revision::new(1);
             tx.execute(
@@ -2472,10 +2586,6 @@ fn tx_assign_resource(
             (inserted, next_rev)
         };
 
-    let result = ConnectorAssignmentResult {
-        receipt_id,
-        assignment: assignment.clone(),
-    };
     let payload = json!({
         "assignment_id": assignment.assignment_id,
         "target_kind": "resource",
@@ -2506,10 +2616,14 @@ fn tx_assign_resource(
         "AssignResource",
         digest,
         &assignment.assignment_id,
+        event_rev,
         Some(seq),
-        &result,
+        Some(format!("connector-assignment:{}", assignment.assignment_id)),
     )?;
-    Ok(result)
+    Ok(ConnectorAssignmentResult {
+        receipt_id,
+        assignment,
+    })
 }
 
 #[expect(
@@ -2523,11 +2637,12 @@ fn tx_assign_document_scope(
     req: &AssignDocumentScopeRequest,
     digest: Sha256Digest,
 ) -> Result<ConnectorAssignmentResult, StoreError> {
-    ensure_active_account_tx(tx, &req.connector_account_id)?;
-    validate_assignment_snapshot_tx(
+    let _ = ensure_active_account_conn(tx, &req.connector_account_id)?;
+    validate_assignment_policy_and_snapshot_tx(
         tx,
         &req.connector_account_id,
         None,
+        req.access_mode,
         req.revision_policy,
         req.pinned_snapshot_id.as_deref(),
     )?;
@@ -2542,6 +2657,7 @@ fn tx_assign_document_scope(
             req.expected_revision,
             req.command.command_id,
         )?;
+        ensure_assignment_mutable(&existing)?;
         if existing.target_kind != ConnectorTargetKind::DocumentScope
             || existing.connector_account_id != req.connector_account_id
         {
@@ -2587,34 +2703,30 @@ fn tx_assign_document_scope(
         )?;
         let next_rev = Revision::new(1);
         tx.execute(
-            "INSERT INTO connector_assignments(
+                "INSERT INTO connector_assignments(
                 assignment_id, connector_account_id, target_kind, resource_id,
                 scope_descriptor_json, owner_type, owner_id, access_mode, revision_policy,
                 pinned_snapshot_id, state, revision, created_at_ms, updated_at_ms
              ) VALUES(?1, ?2, 'document_scope', NULL, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?10)",
-            params![
-                req.assignment_id,
-                req.connector_account_id,
-                scope_json,
-                req.owner_type.as_str(),
-                req.owner_id,
-                req.access_mode.as_str(),
-                req.revision_policy.as_str(),
-                req.pinned_snapshot_id,
-                rev_to_i64(next_rev)?,
-                now.as_i64(),
-            ],
-        )?;
+                params![
+                    req.assignment_id,
+                    req.connector_account_id,
+                    scope_json,
+                    req.owner_type.as_str(),
+                    req.owner_id,
+                    req.access_mode.as_str(),
+                    req.revision_policy.as_str(),
+                    req.pinned_snapshot_id,
+                    rev_to_i64(next_rev)?,
+                    now.as_i64(),
+                ],
+            )?;
         let inserted = read_assignment_conn(tx, &req.assignment_id)?.ok_or_else(|| {
             StoreError::StorageCorrupt("affectation introuvable après insert".to_owned())
         })?;
         (inserted, next_rev)
     };
 
-    let result = ConnectorAssignmentResult {
-        receipt_id,
-        assignment: assignment.clone(),
-    };
     let payload = json!({
         "assignment_id": assignment.assignment_id,
         "target_kind": "document_scope",
@@ -2644,10 +2756,14 @@ fn tx_assign_document_scope(
         "AssignDocumentScope",
         digest,
         &assignment.assignment_id,
+        event_rev,
         Some(seq),
-        &result,
+        Some(format!("connector-assignment:{}", assignment.assignment_id)),
     )?;
-    Ok(result)
+    Ok(ConnectorAssignmentResult {
+        receipt_id,
+        assignment,
+    })
 }
 
 fn tx_remove_assignment(
@@ -2684,10 +2800,6 @@ fn tx_remove_assignment(
     current.revision = next_rev;
     current.updated_at_ms = now;
 
-    let result = ConnectorAssignmentResult {
-        receipt_id,
-        assignment: current,
-    };
     let payload = json!({
         "assignment_id": req.assignment_id,
         "state": "removed",
@@ -2714,15 +2826,19 @@ fn tx_remove_assignment(
         "RemoveAssignment",
         digest,
         &req.assignment_id,
+        next_rev,
         Some(seq),
-        &result,
+        Some(format!("connector-assignment:{}", req.assignment_id)),
     )?;
-    Ok(result)
+    Ok(ConnectorAssignmentResult {
+        receipt_id,
+        assignment: current,
+    })
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique ConfigureWatch (upsert borné, événement et reçu)"
+    reason = "Transaction atomique ConfigureWatch (garde compte actif, upsert borné, événement et reçu)"
 )]
 fn tx_configure_watch(
     tx: &Transaction<'_>,
@@ -2731,14 +2847,7 @@ fn tx_configure_watch(
     req: &ConfigureWatchRequest,
     digest: Sha256Digest,
 ) -> Result<ConnectorWatchResult, StoreError> {
-    let account = read_connector_account_conn(tx, &req.connector_account_id)?
-        .ok_or_else(|| StoreError::NotFound("compte connecteur".to_owned()))?;
-    if account.state == ConnectorAccountState::Disconnected {
-        return Err(StoreError::CapabilityDenied {
-            reason: ReasonCode::ConnectorAuthRequired,
-            message: "impossible de configurer un watch sur un compte déconnecté".to_owned(),
-        });
-    }
+    let _ = ensure_active_account_conn(tx, &req.connector_account_id)?;
     let scope_json = serde_json::to_string(&req.scope)?;
     let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
 
@@ -2819,7 +2928,6 @@ fn tx_configure_watch(
         revision: next_rev,
         updated_at_ms: now,
     };
-    let result = ConnectorWatchResult { receipt_id, watch };
     let payload = json!({
         "watch_id": req.watch_id,
         "connector_account_id": req.connector_account_id,
@@ -2848,15 +2956,16 @@ fn tx_configure_watch(
         "ConfigureWatch",
         digest,
         &req.watch_id,
+        next_rev,
         Some(seq),
-        &result,
+        Some(format!("connector-watch:{}", req.watch_id)),
     )?;
-    Ok(result)
+    Ok(ConnectorWatchResult { receipt_id, watch })
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique RefreshResource (upsert ressource, snapshot immuable, événement et reçu)"
+    reason = "Transaction atomique RefreshResource (garde compte actif, immutabilité identité ressource, snapshot, bascule access_revoked, événement et reçu)"
 )]
 fn tx_refresh_resource(
     tx: &Transaction<'_>,
@@ -2865,14 +2974,7 @@ fn tx_refresh_resource(
     req: &RefreshResourceRequest,
     digest: Sha256Digest,
 ) -> Result<RefreshResourceResult, StoreError> {
-    let account = read_connector_account_conn(tx, &req.connector_account_id)?
-        .ok_or_else(|| StoreError::NotFound("compte connecteur".to_owned()))?;
-    if account.state == ConnectorAccountState::Disconnected {
-        return Err(StoreError::CapabilityDenied {
-            reason: ReasonCode::ConnectorAuthRequired,
-            message: "impossible de rafraîchir une ressource sur un compte déconnecté".to_owned(),
-        });
-    }
+    let account = ensure_active_account_conn(tx, &req.connector_account_id)?;
     if account.provider_kind != req.provider_kind {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::ContractRejected),
@@ -2880,7 +2982,7 @@ fn tx_refresh_resource(
                 .to_owned(),
         });
     }
-    ensure_live_object_tx(tx, req.content_hash)?;
+    ensure_live_object_with_size_tx(tx, req.content_hash, req.byte_count)?;
     if let Some(evidence_id) = req.evidence_ref {
         let ev_exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM evidence WHERE evidence_id = ?1)",
@@ -2904,25 +3006,31 @@ fn tx_refresh_resource(
                 message: "une ressource ne peut pas changer de compte connecteur".to_owned(),
             });
         }
+        if existing.provider_object_id != req.provider_object_id
+            || existing.container_id != req.container_id
+        {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message:
+                    "provider_object_id et container_id sont immuables pour un resource_id existant"
+                        .to_owned(),
+            });
+        }
         tx.execute(
             "UPDATE connector_resources
                 SET resource_kind = ?1,
-                    provider_object_id = ?2,
-                    container_id = ?3,
-                    title = ?4,
-                    mime_type = ?5,
-                    parent_refs_json = ?6,
-                    display_url = ?7,
-                    revision_hint = ?8,
-                    capabilities_json = ?9,
-                    access_state = ?10,
-                    permissions_observed_at_ms = ?11,
-                    updated_at_ms = ?12
-              WHERE resource_id = ?13",
+                    title = ?2,
+                    mime_type = ?3,
+                    parent_refs_json = ?4,
+                    display_url = ?5,
+                    revision_hint = ?6,
+                    capabilities_json = ?7,
+                    access_state = ?8,
+                    permissions_observed_at_ms = ?9,
+                    updated_at_ms = ?10
+              WHERE resource_id = ?11",
             params![
                 req.resource_kind,
-                req.provider_object_id,
-                req.container_id,
                 req.title,
                 req.mime_type,
                 parent_refs_json,
@@ -2960,6 +3068,17 @@ fn tx_refresh_resource(
                 req.permissions_observed_at_ms.as_i64(),
                 now.as_i64(),
             ],
+        )?;
+    }
+
+    if req.access_state == ConnectorResourceAccessState::Revoked {
+        tx.execute(
+            "UPDATE connector_assignments
+                SET state = 'access_revoked',
+                    revision = revision + 1,
+                    updated_at_ms = ?1
+              WHERE resource_id = ?2 AND state = 'active'",
+            params![now.as_i64(), req.resource_id],
         )?;
     }
 
@@ -3027,11 +3146,6 @@ fn tx_refresh_resource(
         evidence_ref: req.evidence_ref,
         observed_at_ms: now,
     };
-    let result = RefreshResourceResult {
-        receipt_id,
-        resource,
-        snapshot,
-    };
 
     let event_rev = next_event_aggregate_revision_tx(tx, "connector_resource", &req.resource_id)?;
     let event_type = if req.access_state == ConnectorResourceAccessState::Revoked {
@@ -3068,10 +3182,15 @@ fn tx_refresh_resource(
         "RefreshResource",
         digest,
         &req.resource_id,
+        event_rev,
         Some(seq),
-        &result,
+        Some(format!("connector-snapshot:{}", req.snapshot_id)),
     )?;
-    Ok(result)
+    Ok(RefreshResourceResult {
+        receipt_id,
+        resource,
+        snapshot,
+    })
 }
 
 // ============================================================================
@@ -3085,15 +3204,17 @@ fn read_browse_resources_conn(
     offset: usize,
 ) -> Result<(Vec<ConnectorResourceRecord>, Option<String>, TimestampMs), StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT resource_id, connector_account_id, provider_kind, resource_kind,
-                provider_object_id, container_id, title, mime_type, parent_refs_json,
-                display_url, revision_hint, capabilities_json, access_state,
-                permissions_observed_at_ms, updated_at_ms
-           FROM connector_resources
-          WHERE connector_account_id = ?1
-            AND access_state != 'missing_or_hidden'
-            AND (?2 IS NULL OR container_id = ?2)
-          ORDER BY title ASC, resource_id ASC",
+        "SELECT r.resource_id, r.connector_account_id, r.provider_kind, r.resource_kind,
+                r.provider_object_id, r.container_id, r.title, r.mime_type, r.parent_refs_json,
+                r.display_url, r.revision_hint, r.capabilities_json, r.access_state,
+                r.permissions_observed_at_ms, r.updated_at_ms
+           FROM connector_resources r
+           JOIN connector_accounts a ON a.connector_account_id = r.connector_account_id
+          WHERE r.connector_account_id = ?1
+            AND a.state = 'active'
+            AND r.access_state = 'accessible'
+            AND (?2 IS NULL OR r.container_id = ?2)
+          ORDER BY r.title ASC, r.resource_id ASC",
     )?;
     let rows = stmt
         .query_map(
@@ -3127,16 +3248,18 @@ fn read_search_resources_conn(
     let needle = query.query.trim().to_lowercase();
     let provider_str = query.provider_kind.map(|p| p.as_str().to_owned());
     let mut stmt = conn.prepare(
-        "SELECT resource_id, connector_account_id, provider_kind, resource_kind,
-                provider_object_id, container_id, title, mime_type, parent_refs_json,
-                display_url, revision_hint, capabilities_json, access_state,
-                permissions_observed_at_ms, updated_at_ms
-           FROM connector_resources
-          WHERE access_state != 'missing_or_hidden'
-            AND (?1 IS NULL OR connector_account_id = ?1)
-            AND (?2 IS NULL OR provider_kind = ?2)
-            AND (?3 IS NULL OR resource_kind = ?3)
-          ORDER BY title ASC, resource_id ASC",
+        "SELECT r.resource_id, r.connector_account_id, r.provider_kind, r.resource_kind,
+                r.provider_object_id, r.container_id, r.title, r.mime_type, r.parent_refs_json,
+                r.display_url, r.revision_hint, r.capabilities_json, r.access_state,
+                r.permissions_observed_at_ms, r.updated_at_ms
+           FROM connector_resources r
+           JOIN connector_accounts a ON a.connector_account_id = r.connector_account_id
+          WHERE a.state = 'active'
+            AND r.access_state = 'accessible'
+            AND (?1 IS NULL OR r.connector_account_id = ?1)
+            AND (?2 IS NULL OR r.provider_kind = ?2)
+            AND (?3 IS NULL OR r.resource_kind = ?3)
+          ORDER BY r.title ASC, r.resource_id ASC",
     )?;
     let rows = stmt
         .query_map(
@@ -3185,7 +3308,7 @@ fn read_preview_resource_conn(
     ),
     StoreError,
 > {
-    let resource = read_visible_resource_conn(conn, &query.resource_id)?;
+    let resource = read_accessible_resource_conn(conn, &query.resource_id)?;
     let snapshot = if let Some(snap_id) = &query.snapshot_id {
         let found = read_snapshot_conn(conn, snap_id)?
             .ok_or_else(|| StoreError::NotFound("snapshot de ressource".to_owned()))?;
@@ -3223,9 +3346,6 @@ fn read_preview_resource_conn(
     }
     if obj_state != "live" {
         warnings.push(format!("object_state={obj_state}"));
-    }
-    if resource.access_state != ConnectorResourceAccessState::Accessible {
-        warnings.push(format!("access_state={}", resource.access_state.as_str()));
     }
 
     Ok((
@@ -3354,7 +3474,7 @@ fn read_resource_any_conn(
     .transpose()
 }
 
-fn read_visible_resource_conn(
+fn read_accessible_resource_conn(
     conn: &Connection,
     resource_id: &str,
 ) -> Result<ConnectorResourceRecord, StoreError> {
@@ -3364,6 +3484,8 @@ fn read_visible_resource_conn(
     if res.access_state == ConnectorResourceAccessState::MissingOrHidden {
         return Err(StoreError::NotFound("ressource connecteur".to_owned()));
     }
+    let _ = ensure_active_account_conn(conn, &res.connector_account_id)?;
+    ensure_resource_accessible(&res)?;
     Ok(res)
 }
 
@@ -3747,11 +3869,14 @@ fn validate_refresh_resource_request(req: &RefreshResourceRequest) -> Result<(),
     Ok(())
 }
 
-fn ensure_active_account_tx(tx: &Transaction<'_>, account_id: &str) -> Result<(), StoreError> {
-    let account = read_connector_account_conn(tx, account_id)?
+fn ensure_active_account_conn(
+    conn: &Connection,
+    account_id: &str,
+) -> Result<ConnectorAccountRecord, StoreError> {
+    let account = read_connector_account_conn(conn, account_id)?
         .ok_or_else(|| StoreError::NotFound("compte connecteur".to_owned()))?;
     match account.state {
-        ConnectorAccountState::Active => Ok(()),
+        ConnectorAccountState::Active => Ok(account),
         ConnectorAccountState::AccessRevoked => Err(StoreError::CapabilityDenied {
             reason: ReasonCode::ConnectorAccessRevoked,
             message: format!("accès révoqué sur le compte '{account_id}'"),
@@ -3776,17 +3901,74 @@ fn ensure_active_account_tx(tx: &Transaction<'_>, account_id: &str) -> Result<()
     }
 }
 
-fn validate_assignment_snapshot_tx(
+fn ensure_resource_accessible(resource: &ConnectorResourceRecord) -> Result<(), StoreError> {
+    match resource.access_state {
+        ConnectorResourceAccessState::Accessible => Ok(()),
+        ConnectorResourceAccessState::Revoked => Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::ConnectorAccessRevoked,
+            message: format!("accès révoqué pour la ressource '{}'", resource.resource_id),
+        }),
+        ConnectorResourceAccessState::Unverified => Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::ConnectorAccessUnverified,
+            message: format!(
+                "accès non vérifié pour la ressource '{}'",
+                resource.resource_id
+            ),
+        }),
+        ConnectorResourceAccessState::MissingOrHidden => {
+            Err(StoreError::NotFound("ressource connecteur".to_owned()))
+        }
+    }
+}
+
+fn ensure_assignment_mutable(existing: &ConnectorAssignmentRecord) -> Result<(), StoreError> {
+    match existing.state {
+        ConnectorAssignmentState::Active => Ok(()),
+        ConnectorAssignmentState::Removed => Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: format!(
+                "impossible de réactiver l'affectation retirée '{}'",
+                existing.assignment_id
+            ),
+        }),
+        ConnectorAssignmentState::AccessRevoked => Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::ConnectorAccessRevoked,
+            message: format!(
+                "impossible de réactiver l'affectation révoquée '{}'",
+                existing.assignment_id
+            ),
+        }),
+    }
+}
+
+fn validate_assignment_policy_and_snapshot_tx(
     tx: &Transaction<'_>,
     account_id: &str,
     expected_resource_id: Option<&str>,
+    access_mode: ConnectorAccessMode,
     revision_policy: ConnectorRevisionPolicy,
     pinned_snapshot_id: Option<&str>,
 ) -> Result<(), StoreError> {
-    if revision_policy == ConnectorRevisionPolicy::PinnedRevision && pinned_snapshot_id.is_none() {
-        return Err(invalid_arg(
-            "revision_policy=pinned_revision exige un pinned_snapshot_id",
-        ));
+    match revision_policy {
+        ConnectorRevisionPolicy::LatestAtActivation => {
+            if pinned_snapshot_id.is_some() {
+                return Err(invalid_arg(
+                    "revision_policy=latest_at_activation interdit pinned_snapshot_id",
+                ));
+            }
+            if access_mode == ConnectorAccessMode::ReadSnapshotPinned {
+                return Err(invalid_arg(
+                    "access_mode=read_snapshot_pinned exige revision_policy=pinned_revision",
+                ));
+            }
+        }
+        ConnectorRevisionPolicy::PinnedRevision => {
+            if pinned_snapshot_id.is_none() {
+                return Err(invalid_arg(
+                    "revision_policy=pinned_revision exige un pinned_snapshot_id",
+                ));
+            }
+        }
     }
     if let Some(snap_id) = pinned_snapshot_id {
         let snap = read_snapshot_conn(tx, snap_id)?
@@ -3809,41 +3991,67 @@ fn validate_assignment_snapshot_tx(
     Ok(())
 }
 
-fn ensure_secret_reference_exists(
+fn ensure_active_secret_reference_tx(
     tx: &Transaction<'_>,
     secret_ref_id: &str,
 ) -> Result<(), StoreError> {
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM secret_references WHERE secret_ref_id = ?1)",
-        [secret_ref_id],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        return Err(StoreError::NotFound("référence de secret".to_owned()));
+    let status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM secret_references WHERE secret_ref_id = ?1",
+            [secret_ref_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match status.as_deref() {
+        Some("active") => Ok(()),
+        Some(other) => Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::SecretAccessDenied,
+            message: format!("référence de secret '{secret_ref_id}' non active (statut '{other}')"),
+        }),
+        None => Err(StoreError::NotFound("référence de secret".to_owned())),
     }
-    Ok(())
 }
 
-fn ensure_live_object_tx(tx: &Transaction<'_>, hash: Sha256Digest) -> Result<(), StoreError> {
-    let live: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM object_records WHERE object_hash = ?1 AND state = 'live')",
-        [hash.as_prefixed_str()],
-        |row| row.get(0),
-    )?;
-    if !live {
+fn ensure_live_object_with_size_tx(
+    tx: &Transaction<'_>,
+    hash: Sha256Digest,
+    expected_byte_count: u64,
+) -> Result<(), StoreError> {
+    let row: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT state, byte_length FROM object_records WHERE object_hash = ?1",
+            [hash.as_prefixed_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((state, byte_len_i64)) = row else {
         return Err(StoreError::EvidenceUnavailable(format!(
-            "objet '{hash}' absent ou non live dans object_records"
+            "objet '{hash}' absent de object_records"
+        )));
+    };
+    if state != "live" {
+        return Err(StoreError::EvidenceUnavailable(format!(
+            "objet '{hash}' non live dans object_records (état '{state}')"
         )));
     }
+    let stored_len = i64_to_u64(byte_len_i64, "object_records.byte_length")?;
+    if stored_len != expected_byte_count {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!(
+                "byte_count ({expected_byte_count}) diverge de object_records.byte_length ({stored_len})"
+            ),
+        });
+    }
     Ok(())
 }
 
-fn check_replay_tx<T: DeserializeOwned>(
+fn check_replay_tx(
     tx: &Transaction<'_>,
     cmd: &ConnectorCommandContext,
     command_type: &str,
     digest: Sha256Digest,
-) -> Result<Option<T>, StoreError> {
+) -> Result<Option<ReplayedReceipt>, StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
     ensure_command_write_mode(&daemon)?;
     if cmd.authority_generation != daemon.authority_generation {
@@ -3853,10 +4061,18 @@ fn check_replay_tx<T: DeserializeOwned>(
             command_id: Some(cmd.command_id),
         });
     }
-    let existing: Option<(String, String, String, String, Option<String>, String)> = tx
+    let existing: Option<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+    )> = tx
         .query_row(
             "SELECT receipt_id, command_type, command_digest, response_state, response_json,
-                    authority_generation
+                    authority_generation, aggregate_id
                FROM command_receipts
               WHERE actor_id = ?1 AND command_id = ?2",
             params![cmd.actor_id.as_str(), cmd.command_id.to_string()],
@@ -3868,12 +4084,20 @@ fn check_replay_tx<T: DeserializeOwned>(
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((receipt_id, existing_type, existing_digest, response_state, response_json, auth_gen)) =
-        existing
+    let Some((
+        receipt_id,
+        existing_type,
+        existing_digest,
+        response_state,
+        response_json,
+        auth_gen,
+        aggregate_id,
+    )) = existing
     else {
         return Ok(None);
     };
@@ -3893,8 +4117,11 @@ fn check_replay_tx<T: DeserializeOwned>(
     }
     let raw = response_json
         .ok_or_else(|| StoreError::InvariantViolation("reçu full sans response_json".to_owned()))?;
-    let parsed: T = serde_json::from_str(&raw)?;
-    Ok(Some(parsed))
+    let receipt: CommandReceipt = serde_json::from_str(&raw)?;
+    Ok(Some(ReplayedReceipt {
+        receipt,
+        aggregate_id,
+    }))
 }
 
 #[expect(
@@ -3955,9 +4182,9 @@ fn append_event_tx(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Écriture atomique du reçu de commande avec métadonnées d'idempotence et rétention"
+    reason = "Écriture atomique du reçu CommandReceipt canonique compatible inspect_command_receipt"
 )]
-fn record_receipt_tx<T: Serialize>(
+fn record_receipt_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
@@ -3966,11 +4193,34 @@ fn record_receipt_tx<T: Serialize>(
     command_type: &str,
     digest: Sha256Digest,
     aggregate_id: &str,
+    new_revision: Revision,
     event_seq: Option<i64>,
-    response: &T,
+    result_ref: Option<String>,
 ) -> Result<(), StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
-    let response_json = serde_json::to_string(response)?;
+    let cursor_seq = if let Some(seq) = event_seq {
+        i64_to_u64(seq, "events.sequence")?
+    } else {
+        let max_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
+            [daemon.stream_id.to_string()],
+            |row| row.get(0),
+        )?;
+        i64_to_u64(max_seq, "events.sequence")?
+    };
+    let receipt = CommandReceipt {
+        receipt_id,
+        command_id: cmd.command_id,
+        accepted_at: DateTime::<Utc>::from_timestamp_millis(now.as_i64())
+            .unwrap_or(DateTime::UNIX_EPOCH),
+        aggregate_id: aggregate_uuid(aggregate_id),
+        new_revision,
+        operation_id: None,
+        state: ReceiptState::Completed,
+        event_cursor: EventCursor::new(daemon.stream_id, Sequence::new(cursor_seq)),
+        result_ref,
+    };
+    let response_json = serde_json::to_string(&receipt)?;
     let retained_until_ms = now.as_i64().saturating_add(
         i64::from(config.default_receipt_retention_days).saturating_mul(86_400_000),
     );
@@ -3998,6 +4248,18 @@ fn record_receipt_tx<T: Serialize>(
     Ok(())
 }
 
+fn aggregate_uuid(aggregate_id: &str) -> Uuid {
+    if let Ok(parsed) = Uuid::parse_str(aggregate_id) {
+        return parsed;
+    }
+    let raw = Sha256Digest::from_bytes(aggregate_id.as_bytes());
+    let mut out = [0_u8; 16];
+    for (dst, src) in out.iter_mut().zip(raw.as_raw_bytes().iter()) {
+        *dst = *src;
+    }
+    Uuid::from_bytes(out)
+}
+
 fn next_event_aggregate_revision_tx(
     tx: &Transaction<'_>,
     aggregate_type: &str,
@@ -4017,9 +4279,13 @@ fn compute_digest<T: Serialize>(
     command_type: &str,
     request: &T,
 ) -> Result<Sha256Digest, StoreError> {
+    let mut req_val = serde_json::to_value(request)?;
+    if let Some(cmd_obj) = req_val.get_mut("command").and_then(Value::as_object_mut) {
+        cmd_obj.remove("request_id");
+    }
     let value = json!({
         "command_type": command_type,
-        "request": serde_json::to_value(request)?,
+        "request": req_val,
     });
     Ok(canonical_sha256(&value)?)
 }
