@@ -2605,7 +2605,7 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
     .await
     .unwrap();
 
-    // 2. Abonnement SubscribeEvents réel
+    // 2. Abonnement SubscribeEvents réel (draine activement le flux pour ne jamais saturer le buffer UDS 8 KiB sous macOS)
     let mut sub = EventStreamReader::subscribe(
         &client_cfg,
         &SubscribeEventsRequest {
@@ -2618,6 +2618,38 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
     )
     .await
     .unwrap();
+    let sub_task = tokio::spawn(async move {
+        let mut observed_types = BTreeSet::new();
+        let mut last_seq = 0_u64;
+        while !observed_types.contains("AutomationDataValidated") {
+            let frame = sub
+                .next_frame()
+                .await
+                .map_err(|err| {
+                    format!(
+                        "Erreur SubscribeEvents ({err}); observed={observed_types:?}, last_seq={last_seq}"
+                    )
+                })?
+                .ok_or_else(|| {
+                    format!(
+                        "Flux SubscribeEvents fermé avant AutomationDataValidated; observed={observed_types:?}, last_seq={last_seq}"
+                    )
+                })?;
+            if let SubscribeEventsFrame::Events { events, .. } = frame {
+                for ev in events {
+                    let s = ev.sequence.as_u64();
+                    if s <= last_seq {
+                        return Err(format!(
+                            "Séquence SubscribeEvents non monotone: {s} <= {last_seq}"
+                        ));
+                    }
+                    last_seq = s;
+                    observed_types.insert(ev.event_type);
+                }
+            }
+        }
+        Ok::<(BTreeSet<String>, u64), String>((observed_types, last_seq))
+    });
 
     // 3. Transfert réel ClientUploadSegment multi-segments (> 1 MiB, <= 10 MiB, <= 10_000 lignes)
     let mut csv_buf = String::from("id,label,amount\n");
@@ -3256,41 +3288,20 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
     assert_eq!(val_data_rcpt.state, ReceiptState::Completed);
 
     // 6. Vérifier que SubscribeEvents a reçu les événements réels du parcours Q-20 sans trou de séquence
-    let mut observed_types = BTreeSet::new();
-    let mut last_seq = 0_u64;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !observed_types.contains("AutomationDataValidated") {
-        let frame = tokio::time::timeout_at(deadline, sub.next_frame())
-            .await
-            .unwrap_or_else(|e| {
-                panic!(
-                    "Timeout attente SubscribeEvents ({e}); observed={observed_types:?}, last_seq={last_seq}, val_cursor={:?}",
-                    val_data_rcpt.event_cursor
-                )
-            })
-            .unwrap()
-            .unwrap_or_else(|| {
-                panic!(
-                    "Flux SubscribeEvents fermé avant AutomationDataValidated; observed={observed_types:?}, last_seq={last_seq}, val_cursor={:?}",
-                    val_data_rcpt.event_cursor
-                )
-            });
-        if let SubscribeEventsFrame::Events { events, .. } = frame {
-            for ev in events {
-                let s = ev.sequence.as_u64();
-                assert!(
-                    s > last_seq,
-                    "Séquence SubscribeEvents non monotone: {s} <= {last_seq}"
-                );
-                last_seq = s;
-                observed_types.insert(ev.event_type);
-            }
-        }
-    }
+    let (observed_types, _last_seq) = tokio::time::timeout(Duration::from_secs(10), sub_task)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "Timeout attente SubscribeEvents ({e}); val_cursor={:?}",
+                val_data_rcpt.event_cursor
+            )
+        })
+        .unwrap()
+        .unwrap_or_else(|msg| panic!("{msg}; val_cursor={:?}", val_data_rcpt.event_cursor));
     assert!(observed_types.contains("AutomationDataImported"));
     assert!(observed_types.contains("AutomationVersionPublished"));
     assert!(observed_types.contains("AutomationDataValidated"));
 
-    drop((sub, cli));
+    drop(cli);
     handle.shutdown_graceful("parcours Q-20 ok").await.unwrap();
 }
