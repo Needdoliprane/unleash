@@ -2,10 +2,14 @@
 //! Validation fermée et bornée des paramètres utilisateur des templates Q-20.
 
 use core::fmt;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::values::Identifier;
+
+fn serialize_identifier<S: Serializer>(id: &Identifier, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(id.as_str())
+}
 
 use super::{GuidedTemplateId, TemplateError};
 
@@ -333,12 +337,14 @@ impl ReconcileCsvParams {
 #[serde(deny_unknown_fields)]
 pub struct ReplayRowsParams {
     /// Identifiant de la procédure publiée à rejouer.
+    #[serde(serialize_with = "serialize_identifier")]
     pub procedure_id: Identifier,
     /// Version exacte de la procédure publiée.
     pub procedure_version: u64,
     /// Source de données CSV validée.
     pub data_source: ValidatedResourcePath,
     /// Clé de scope cible (`Identifier` conforme au DSL v1.2).
+    #[serde(serialize_with = "serialize_identifier")]
     pub target_scope: Identifier,
     /// Nombre maximal d'éléments (`1..=10_000`).
     pub max_items: u32,
@@ -458,6 +464,7 @@ impl LearnBrowserParams {
 #[serde(deny_unknown_fields)]
 pub struct DevMergeOnlyParams {
     /// Identifiant du dépôt enregistré.
+    #[serde(serialize_with = "serialize_identifier")]
     pub repository_id: Identifier,
     /// Demande de modification bornée.
     pub change_request: String,
@@ -489,6 +496,7 @@ impl DevMergeOnlyParams {
 #[serde(deny_unknown_fields)]
 pub struct DevFeatureParams {
     /// Identifiant du dépôt enregistré.
+    #[serde(serialize_with = "serialize_identifier")]
     pub repository_id: Identifier,
     /// Demande de modification côté API.
     pub api_change_request: String,
