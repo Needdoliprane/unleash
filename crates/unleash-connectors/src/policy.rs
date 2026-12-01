@@ -33,6 +33,11 @@ impl EndpointSecurityPolicy {
     /// Retourne [`ConnectorError::InvalidConfiguration`] ou [`ConnectorError::ScopeDenied`] si l'URL
     /// viole la politique.
     pub fn validate_url(&self, raw: &str) -> Result<Url, ConnectorError> {
+        if has_authority_at_sign(raw) {
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "caractère '@' interdit dans l'autorité de l'URL".to_owned(),
+            });
+        }
         let parsed = Url::parse(raw).map_err(|_| ConnectorError::InvalidConfiguration {
             reason: "URL d'endpoint invalide".to_owned(),
         })?;
@@ -52,6 +57,14 @@ impl EndpointSecurityPolicy {
         }
         Ok(parsed)
     }
+}
+
+pub(crate) fn has_authority_at_sign(raw: &str) -> bool {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.contains('@')
 }
 
 fn validate_strict_https_url(url: &Url) -> Result<(), ConnectorError> {
@@ -91,7 +104,8 @@ fn validate_strict_https_url(url: &Url) -> Result<(), ConnectorError> {
         Host::Ipv6(ip) => {
             if is_forbidden_ipv6(ip) {
                 return Err(ConnectorError::ScopeDenied {
-                    reason: "adresse IPv6 privée, loopback ou lien-local interdite".to_owned(),
+                    reason: "adresse IPv6 privée, loopback, NAT64 ou mappée IPv4 interdite"
+                        .to_owned(),
                 });
             }
         }
@@ -141,6 +155,15 @@ const fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     let segments = ip.segments();
     let is_ula = (segments[0] & 0xfe00) == 0xfc00;
     let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segments[0] & 0xffc0) == 0xfec0;
+    let is_6to4 = segments[0] == 0x2002;
+    let is_ipv4_mapped =
+        segments[0] == 0 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0xffff;
+    let is_ipv4_compatible =
+        segments[0] == 0 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0;
+    let is_nat64_well_known =
+        segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0;
+    let is_nat64_local = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
     let mapped_forbidden = match ip.to_ipv4_mapped() {
         Some(v4) => is_forbidden_ipv4(v4),
         None => false,
@@ -150,6 +173,12 @@ const fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         || ip.is_multicast()
         || is_ula
         || is_link_local
+        || is_site_local
+        || is_6to4
+        || is_ipv4_mapped
+        || is_ipv4_compatible
+        || is_nat64_well_known
+        || is_nat64_local
         || mapped_forbidden
 }
 
@@ -180,7 +209,18 @@ fn is_sensitive_query_key(key: &str) -> bool {
         "access_token"
             | "refresh_token"
             | "id_token"
+            | "oauth_token"
             | "token"
+            | "jwt"
+            | "bearer"
+            | "session"
+            | "session_id"
+            | "tempauth"
+            | "sv"
+            | "sp"
+            | "se"
+            | "client_assertion"
+            | "authorization"
             | "key"
             | "api_key"
             | "apikey"
@@ -191,7 +231,10 @@ fn is_sensitive_query_key(key: &str) -> bool {
             | "signature"
             | "x-amz-signature"
             | "x-amz-security-token"
+            | "x-amz-credential"
             | "x-goog-signature"
+            | "x-goog-credential"
+            | "awsaccesskeyid"
             | "auth"
             | "secret"
             | "password"
@@ -226,21 +269,25 @@ pub fn redact_url(url: &Url) -> String {
     cleaned.into()
 }
 
-/// Valide un identifiant distant contre les traversées de chemin et caractères de contrôle.
+/// Valide un identifiant distant contre les traversées de chemin, encodages `%`, `:` et caractères de contrôle.
 ///
 /// # Errors
 /// Retourne [`ConnectorError::InvalidConfiguration`] si l'identifiant est vide ou dangereux.
 pub fn validate_remote_id(id: &str) -> Result<(), ConnectorError> {
-    if id.trim().is_empty() || id.len() > 512 {
+    if id.is_empty() || id.trim() != id || id.len() > 512 {
         return Err(ConnectorError::InvalidConfiguration {
-            reason: "identifiant de ressource distant vide ou hors bornes".to_owned(),
+            reason: "identifiant de ressource distant vide, mal cadré ou hors bornes".to_owned(),
         });
     }
-    if id.contains('/')
-        || id.contains('\\')
+    if id == "."
         || id.contains("..")
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains('%')
+        || id.contains(':')
         || id.contains('?')
         || id.contains('#')
+        || id.contains('&')
         || id.chars().any(char::is_control)
     {
         return Err(ConnectorError::InvalidConfiguration {
@@ -292,16 +339,13 @@ fn scope_satisfies_capability(
     }
 }
 
-/// Contrôle l'autorisation du mandat avant tout appel réseau (`REQ-DOC-004`, `REQ-DOC-009`).
+/// Contrôle la validité temporelle, la révocation et le jeton du mandat (`REQ-DOC-007`, `REQ-DOC-009`).
 ///
 /// # Errors
-/// Retourne [`ConnectorError`] (`InvalidConfiguration`, `AccessRevoked`, `Unauthorized`,
-/// `ReadOnlyGrant`, `ScopeDenied`).
-pub fn authorize_grant_operation(
+/// Retourne [`ConnectorError`] (`InvalidConfiguration`, `AccessRevoked`, `Unauthorized`).
+pub(crate) fn check_grant_liveness(
     grant: &ConnectorGrant,
     expected_provider: ConnectorProvider,
-    capability: ConnectorCapability,
-    root_id: &str,
     now_ms: TimestampMs,
 ) -> Result<(), ConnectorError> {
     if grant.provider() != expected_provider {
@@ -330,6 +374,22 @@ pub fn authorize_grant_operation(
             reason: "jeton d'accès expiré".to_owned(),
         });
     }
+    Ok(())
+}
+
+/// Contrôle l'autorisation du mandat avant tout appel réseau (`REQ-DOC-004`, `REQ-DOC-009`).
+///
+/// # Errors
+/// Retourne [`ConnectorError`] (`InvalidConfiguration`, `AccessRevoked`, `Unauthorized`,
+/// `ReadOnlyGrant`, `ScopeDenied`).
+pub fn authorize_grant_operation(
+    grant: &ConnectorGrant,
+    expected_provider: ConnectorProvider,
+    capability: ConnectorCapability,
+    root_id: &str,
+    now_ms: TimestampMs,
+) -> Result<(), ConnectorError> {
+    check_grant_liveness(grant, expected_provider, now_ms)?;
     if capability == ConnectorCapability::Write && grant.is_read_only() {
         return Err(ConnectorError::ReadOnlyGrant);
     }
@@ -353,7 +413,8 @@ pub fn authorize_grant_operation(
     Ok(())
 }
 
-/// Contrôle une requête d'écriture avant tout dispatch réseau (`INV-019`..`INV-022`).
+/// Contrôle une requête d'écriture avant tout dispatch réseau
+/// (`INV-035`, `INV-037`, `AMB-07`, `REQ-REC-004`).
 ///
 /// # Errors
 /// Retourne [`ConnectorError`] si le mandat, le périmètre, la taille ou l'idempotence échouent.
@@ -424,7 +485,7 @@ pub struct ExternalToolInvocationClaim {
 }
 
 /// Évalue localement une invocation d'adaptateur/outil externe sans faire confiance aux annotations
-/// ni autoriser le passthrough de jeton ou les cibles SSRF (`REQ-DOC-012`).
+/// ni autoriser le passthrough de jeton, les cibles SSRF ou les hôtes hors allowlist (`REQ-DOC-012`).
 ///
 /// # Errors
 /// Retourne [`ConnectorError`] si la politique locale refuse l'invocation.
@@ -432,6 +493,7 @@ pub fn evaluate_external_tool_claim(
     claim: &ExternalToolInvocationClaim,
     grant: &ConnectorGrant,
     security: EndpointSecurityPolicy,
+    allowed_hosts: &[String],
     now_ms: TimestampMs,
 ) -> Result<(), ConnectorError> {
     if claim.tool_name.trim().is_empty() {
@@ -446,7 +508,21 @@ pub fn evaluate_external_tool_claim(
     }
     // Ignore délibérément `claim.claimed_read_only` : seule la capacité réellement demandée compte.
     let _ = claim.claimed_read_only;
-    let _ = security.validate_url(&claim.target_url)?;
+    let validated_url = security.validate_url(&claim.target_url)?;
+    let observed_host = validated_url
+        .host_str()
+        .map(|host| host.trim_end_matches('.'))
+        .ok_or_else(|| ConnectorError::InvalidConfiguration {
+            reason: "hôte cible absent".to_owned(),
+        })?;
+    if !allowed_hosts
+        .iter()
+        .any(|allowed| allowed.trim_end_matches('.').eq_ignore_ascii_case(observed_host))
+    {
+        return Err(ConnectorError::ScopeDenied {
+            reason: format!("hôte '{observed_host}' absent de l'allowlist explicite"),
+        });
+    }
     authorize_grant_operation(
         grant,
         grant.provider(),
@@ -461,16 +537,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_id_rejects_traversal_and_control_chars() {
-        assert!(validate_remote_id("valid-doc_123").is_ok());
+    fn remote_id_rejects_traversal_encodings_colon_and_control_chars() {
+        assert!(validate_remote_id("valid-doc_123.txt").is_ok());
         for bad in [
             "",
             "  ",
+            " lead",
+            "trail ",
+            ".",
+            "..",
             "../etc/passwd",
             "a/b",
             "a\\b",
+            "id%2fsub",
+            "id%2e%2e",
+            "id:content",
             "id?x=1",
             "id#frag",
+            "id&x=1",
             "bad\nid",
         ] {
             assert!(validate_remote_id(bad).is_err(), "should reject {bad:?}");
@@ -478,19 +562,23 @@ mod tests {
     }
 
     #[test]
-    fn strict_https_blocks_cgnat_ula_and_ipv4_mapped_loopback() {
+    fn strict_https_blocks_cgnat_ula_nat64_6to4_sitelocal_at_and_ipv4_mapped() {
         for url in [
             "https://100.64.0.1/api",
             "https://[fc00::1]/api",
             "https://[fe80::1]/api",
+            "https://[fec0::1]/api",
+            "https://[2002:7f00:0001::]/api",
+            "https://[64:ff9b::8.8.8.8]/api",
+            "https://[64:ff9b:1::1]/api",
             "https://[::ffff:127.0.0.1]/api",
+            "https://[::ffff:8.8.8.8]/api",
+            "https://@api.notion.com/v1",
             "https://sub.localhost/api",
             "https://internal.local/api",
         ] {
             assert!(
-                EndpointSecurityPolicy::StrictHttps
-                    .validate_url(url)
-                    .is_err(),
+                EndpointSecurityPolicy::StrictHttps.validate_url(url).is_err(),
                 "must reject {url}"
             );
         }

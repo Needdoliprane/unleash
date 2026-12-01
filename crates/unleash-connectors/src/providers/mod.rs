@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue};
 use unleash_domain::{ClockPort, Sha256Digest, TimestampMs};
 use url::Url;
 
@@ -20,8 +20,9 @@ use crate::policy::{
 };
 use crate::types::{
     CaptureConsistency, ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider,
-    DocumentListPage, DocumentMetadata, DocumentPayload, DocumentProvenance, DocumentTargetRequest,
-    ListDocumentsRequest, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
+    DocumentChangesPage, DocumentListPage, DocumentMetadata, DocumentPayload, DocumentProvenance,
+    DocumentTargetRequest, ListChangesRequest, ListDocumentsRequest, ReadDocumentRequest,
+    WriteDocumentRequest, WriteDocumentResult,
 };
 
 pub mod google_drive;
@@ -116,13 +117,32 @@ pub trait DocumentConnector: Send + Sync {
     fn provider(&self) -> ConnectorProvider;
 
     /// Parcourt ou recherche les documents sous une racine autorisée avec pagination opaque.
+    ///
+    /// # Sûreté à l'annulation
+    /// Lecture paginée idempotente sans effet externe ; l'annulation abandonne la requête HTTP
+    /// en cours sans muter l'état local ni distant.
     fn list_documents<'a>(
         &'a self,
         grant: &'a ConnectorGrant,
         request: ListDocumentsRequest,
     ) -> BoxFuture<'a, Result<DocumentListPage, ConnectorError>>;
 
+    /// Relève incrémentalement les changements et suppressions (`tombstones`) sous une racine
+    /// autorisée depuis un curseur opaque (`REQ-DOC-005`).
+    ///
+    /// # Sûreté à l'annulation
+    /// Lecture incrémentale idempotente sans effet externe ; le curseur précédent demeure valide
+    /// tant que l'appelant n'a pas persisté `next_cursor` après retour réussi.
+    fn list_changes<'a>(
+        &'a self,
+        grant: &'a ConnectorGrant,
+        request: ListChangesRequest,
+    ) -> BoxFuture<'a, Result<DocumentChangesPage, ConnectorError>>;
+
     /// Récupère et normalise les métadonnées d'un document précis.
+    ///
+    /// # Sûreté à l'annulation
+    /// Lecture idempotente sans effet externe ; l'annulation ferme simplement la requête HTTP.
     fn get_metadata<'a>(
         &'a self,
         grant: &'a ConnectorGrant,
@@ -130,6 +150,9 @@ pub trait DocumentConnector: Send + Sync {
     ) -> BoxFuture<'a, Result<DocumentMetadata, ConnectorError>>;
 
     /// Télécharge ou exporte le document en streaming borné avec `SHA-256` et provenance canonique.
+    ///
+    /// # Sûreté à l'annulation
+    /// Lecture en streaming borné en mémoire sans écriture partielle durable ni effet externe.
     fn read_document<'a>(
         &'a self,
         grant: &'a ConnectorGrant,
@@ -140,6 +163,11 @@ pub trait DocumentConnector: Send + Sync {
     ///
     /// Ne réessaye jamais automatiquement après envoi : toute interruption post-dispatch
     /// retourne [`ConnectorError::OutcomeUnknown`].
+    ///
+    /// # Sûreté à l'annulation
+    /// Effet externe non idempotent côté transport : une annulation après l'envoi HTTP laisse
+    /// l'issue inconnue (`INV-035`, `REQ-REC-004`) ; l'appelant doit persister l'intention avant
+    /// appel et réconcilier par la clé d'idempotence.
     fn write_document<'a>(
         &'a self,
         grant: &'a ConnectorGrant,
@@ -153,7 +181,22 @@ pub(crate) struct WriteDispatch<'a> {
     pub(crate) url: Url,
     pub(crate) body_bytes: Vec<u8>,
     pub(crate) content_type: &'a str,
+    pub(crate) operation: &'static str,
+    pub(crate) resource_hint: &'a str,
+    pub(crate) idempotency_key: &'a str,
+    pub(crate) expected_revision: Option<&'a str>,
     pub(crate) extra_headers: &'a [(HeaderName, HeaderValue)],
+}
+
+/// Résumé d'une écriture distante confirmée avant construction de [`WriteDocumentResult`].
+pub(crate) struct WriteResultParams {
+    pub(crate) remote_id: String,
+    pub(crate) remote_revision_or_etag: Option<String>,
+    pub(crate) content_sha256: Sha256Digest,
+    pub(crate) byte_len: usize,
+    pub(crate) written_at_ms: TimestampMs,
+    pub(crate) source_uri: String,
+    pub(crate) idempotency_key: String,
 }
 
 /// Contexte HTTP validé partagé par les trois adaptateurs de connecteur.
@@ -221,6 +264,7 @@ impl ValidatedConnectorBase {
         url: Url,
         extra_headers: &[(HeaderName, HeaderValue)],
         resource_hint: &str,
+        allow_cursor_400: bool,
     ) -> Result<T, ConnectorError> {
         let mut builder = apply_bearer_auth(self.client.get(url), grant.access_token());
         for (name, value) in extra_headers {
@@ -234,11 +278,12 @@ impl ValidatedConnectorBase {
         let (body, _, _) = execute_validated(
             &self.client,
             req,
-            RequestMode::Read,
+            RequestMode::Read { allow_cursor_400 },
             self.provider,
             resource_hint,
             None,
             MAX_METADATA_RESPONSE_BYTES,
+            self.clock.now_ms(),
         )
         .await?;
         serde_json::from_slice(&body).map_err(|_| ConnectorError::ContractViolation {
@@ -253,6 +298,7 @@ impl ValidatedConnectorBase {
         payload: &serde_json::Value,
         extra_headers: &[(HeaderName, HeaderValue)],
         resource_hint: &str,
+        allow_cursor_400: bool,
     ) -> Result<T, ConnectorError> {
         let body_bytes =
             serde_json::to_vec(payload).map_err(|_| ConnectorError::InvalidConfiguration {
@@ -272,11 +318,12 @@ impl ValidatedConnectorBase {
         let (body, _, _) = execute_validated(
             &self.client,
             req,
-            RequestMode::Read,
+            RequestMode::Read { allow_cursor_400 },
             self.provider,
             resource_hint,
             None,
             MAX_METADATA_RESPONSE_BYTES,
+            self.clock.now_ms(),
         )
         .await?;
         serde_json::from_slice(&body).map_err(|_| ConnectorError::ContractViolation {
@@ -304,11 +351,14 @@ impl ValidatedConnectorBase {
         execute_validated(
             &self.client,
             req,
-            RequestMode::Read,
+            RequestMode::Read {
+                allow_cursor_400: false,
+            },
             self.provider,
             resource_hint,
             None,
             max_bytes,
+            self.clock.now_ms(),
         )
         .await
     }
@@ -316,24 +366,18 @@ impl ValidatedConnectorBase {
     pub(crate) async fn dispatch_write(
         &self,
         grant: &ConnectorGrant,
-        request: &WriteDocumentRequest,
         dispatch: WriteDispatch<'_>,
     ) -> Result<(Vec<u8>, HeaderMap), ConnectorError> {
-        let operation = if request.target_id.is_some() {
-            "write_update"
-        } else {
-            "write_create"
-        };
         let mut builder = apply_bearer_auth(
             self.client.request(dispatch.method, dispatch.url),
             grant.access_token(),
         )
         .header(CONTENT_TYPE, dispatch.content_type)
-        .header("Idempotency-Key", request.idempotency_key.as_str())
+        .header("Idempotency-Key", dispatch.idempotency_key)
         .body(dispatch.body_bytes);
 
-        if let Some(expected_rev) = &request.expected_revision {
-            builder = builder.header("If-Match", expected_rev.as_str());
+        if let Some(expected_rev) = dispatch.expected_revision {
+            builder = builder.header("If-Match", expected_rev);
         }
         for (name, value) in dispatch.extra_headers {
             builder = builder.header(name, value);
@@ -345,22 +389,47 @@ impl ValidatedConnectorBase {
                 reason: "impossible de construire la requête d'écriture".to_owned(),
             })?;
 
-        let resource_hint = request
-            .target_id
-            .as_deref()
-            .unwrap_or(request.root_id.as_str());
         let (response_bytes, _, headers) = execute_validated(
             &self.client,
             built,
-            RequestMode::Write { operation },
+            RequestMode::Write {
+                operation: dispatch.operation,
+            },
             self.provider,
-            resource_hint,
-            request.expected_revision.clone(),
+            dispatch.resource_hint,
+            dispatch.expected_revision.map(str::to_owned),
             MAX_METADATA_RESPONSE_BYTES,
+            self.clock.now_ms(),
         )
         .await?;
 
         Ok((response_bytes, headers))
+    }
+
+    fn validate_paged_read(
+        &self,
+        grant: &ConnectorGrant,
+        root_id: &str,
+        container_id: Option<&str>,
+        page_size: usize,
+    ) -> Result<TimestampMs, ConnectorError> {
+        let now_ms = self.clock.now_ms();
+        authorize_grant_operation(
+            grant,
+            self.provider,
+            ConnectorCapability::Read,
+            root_id,
+            now_ms,
+        )?;
+        if let Some(cid) = container_id {
+            validate_remote_id(cid)?;
+        }
+        if page_size == 0 || page_size > 200 {
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "page_size doit être compris entre 1 et 200".to_owned(),
+            });
+        }
+        Ok(now_ms)
     }
 
     pub(crate) fn validate_list(
@@ -368,23 +437,25 @@ impl ValidatedConnectorBase {
         grant: &ConnectorGrant,
         request: &ListDocumentsRequest,
     ) -> Result<TimestampMs, ConnectorError> {
-        let now_ms = self.clock.now_ms();
-        authorize_grant_operation(
+        self.validate_paged_read(
             grant,
-            self.provider,
-            ConnectorCapability::Read,
             &request.root_id,
-            now_ms,
-        )?;
-        if let Some(container_id) = &request.container_id {
-            validate_remote_id(container_id)?;
-        }
-        if request.page_size == 0 || request.page_size > 200 {
-            return Err(ConnectorError::InvalidConfiguration {
-                reason: "page_size doit être compris entre 1 et 200".to_owned(),
-            });
-        }
-        Ok(now_ms)
+            request.container_id.as_deref(),
+            request.page_size,
+        )
+    }
+
+    pub(crate) fn validate_changes(
+        &self,
+        grant: &ConnectorGrant,
+        request: &ListChangesRequest,
+    ) -> Result<TimestampMs, ConnectorError> {
+        self.validate_paged_read(
+            grant,
+            &request.root_id,
+            request.container_id.as_deref(),
+            request.page_size,
+        )
     }
 
     pub(crate) fn validate_target(
@@ -450,6 +521,13 @@ impl ValidatedConnectorBase {
     }
 }
 
+pub(crate) fn url_without_query(url: &Url) -> Url {
+    let mut cleaned = url.clone();
+    cleaned.set_query(None);
+    cleaned.set_fragment(None);
+    cleaned
+}
+
 pub(crate) fn is_item_in_allowed_roots(
     grant: &ConnectorGrant,
     remote_id: &str,
@@ -461,14 +539,45 @@ pub(crate) fn is_item_in_allowed_roots(
             .any(|parent| grant.allowed_roots().contains(parent))
 }
 
-pub(crate) fn ensure_item_in_scope(
+pub(crate) fn is_item_in_root(
     grant: &ConnectorGrant,
+    root_id: &str,
+    remote_id: &str,
+    parent_ids: &[String],
+) -> bool {
+    is_item_in_allowed_roots(grant, remote_id, parent_ids)
+        && (remote_id == root_id || parent_ids.iter().any(|parent| parent == root_id))
+}
+
+pub(crate) fn ensure_item_in_root(
+    grant: &ConnectorGrant,
+    root_id: &str,
+    expected_container_id: Option<&str>,
     metadata: &DocumentMetadata,
 ) -> Result<(), ConnectorError> {
     if !is_item_in_allowed_roots(grant, &metadata.remote_id, &metadata.parent_ids) {
         return Err(ConnectorError::ScopeDenied {
             reason: format!(
                 "ressource '{}' hors des racines autorisées",
+                metadata.remote_id
+            ),
+        });
+    }
+    if metadata.remote_id != root_id && !metadata.parent_ids.iter().any(|p| p == root_id) {
+        return Err(ConnectorError::ScopeDenied {
+            reason: format!(
+                "ressource '{}' hors de la racine demandée '{root_id}'",
+                metadata.remote_id
+            ),
+        });
+    }
+    if let (Some(expected_container), Some(observed_container)) =
+        (expected_container_id, metadata.container_id.as_deref())
+        && expected_container != observed_container
+    {
+        return Err(ConnectorError::ScopeDenied {
+            reason: format!(
+                "ressource '{}' hors du conteneur attendu '{expected_container}'",
                 metadata.remote_id
             ),
         });
@@ -491,14 +600,15 @@ pub(crate) fn verify_expected_revision(
     Ok(())
 }
 
-pub(crate) fn filter_items_in_scope(
+pub(crate) fn filter_items_in_root(
     grant: &ConnectorGrant,
+    root_id: &str,
     items: Vec<DocumentMetadata>,
 ) -> (Vec<DocumentMetadata>, usize) {
     let mut allowed = Vec::with_capacity(items.len());
     let mut filtered = 0_usize;
     for item in items {
-        if is_item_in_allowed_roots(grant, &item.remote_id, &item.parent_ids) {
+        if is_item_in_root(grant, root_id, &item.remote_id, &item.parent_ids) {
             allowed.push(item);
         } else {
             filtered = filtered.saturating_add(1);
@@ -507,12 +617,9 @@ pub(crate) fn filter_items_in_scope(
     (allowed, filtered)
 }
 
-pub(crate) fn is_supported_content_mime(mime: Option<&str>) -> (bool, Option<String>) {
-    let Some(mime_str) = mime.map(str::trim).filter(|val| !val.is_empty()) else {
-        return (true, None);
-    };
-    let lower = mime_str.to_ascii_lowercase();
-    if lower.starts_with("text/")
+pub(crate) fn is_textual_mime(mime: &str) -> bool {
+    let lower = mime.trim().to_ascii_lowercase();
+    lower.starts_with("text/")
         || matches!(
             lower.as_str(),
             "application/json"
@@ -525,7 +632,13 @@ pub(crate) fn is_supported_content_mime(mime: Option<&str>) -> (bool, Option<Str
                 | "application/vnd.google-apps.spreadsheet"
                 | "application/vnd.google-apps.presentation"
         )
-    {
+}
+
+pub(crate) fn is_supported_content_mime(mime: Option<&str>) -> (bool, Option<String>) {
+    let Some(mime_str) = mime.map(str::trim).filter(|val| !val.is_empty()) else {
+        return (true, None);
+    };
+    if is_textual_mime(mime_str) {
         (true, None)
     } else {
         (
@@ -535,13 +648,55 @@ pub(crate) fn is_supported_content_mime(mime: Option<&str>) -> (bool, Option<Str
     }
 }
 
+pub(crate) fn validate_text_payload_utf8(
+    mime: Option<&str>,
+    bytes: &[u8],
+) -> Result<(), ConnectorError> {
+    if mime.is_some_and(is_textual_mime) && std::str::from_utf8(bytes).is_err() {
+        return Err(ConnectorError::UnsupportedFormat {
+            reason: "contenu textuel UTF-8 invalide".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_download_consistency(
+    meta: &DocumentMetadata,
+    download_headers: &HeaderMap,
+    expected_revision: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<CaptureConsistency, ConnectorError> {
+    let Some(meta_rev) = meta.remote_revision_or_etag.as_deref() else {
+        return Ok(CaptureConsistency::Unverified);
+    };
+    let observed_etag = download_headers
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|val| !val.is_empty());
+    let Some(download_etag) = observed_etag else {
+        return Ok(CaptureConsistency::BestEffortMultiRequest);
+    };
+    if download_etag.trim_matches('"') == meta_rev.trim_matches('"') {
+        Ok(CaptureConsistency::ImmutableVersionCoherent)
+    } else if expected_revision.is_some() {
+        Err(ConnectorError::RevisionConflict {
+            expected: Some(meta_rev.to_owned()),
+            observed: Some(download_etag.to_owned()),
+        })
+    } else {
+        warnings.push("ETag de téléchargement divergent de la révision des métadonnées".to_owned());
+        Ok(CaptureConsistency::Inconsistent)
+    }
+}
+
 pub(crate) fn build_provenance(
     metadata: &DocumentMetadata,
+    grant: &ConnectorGrant,
     content_sha256: Sha256Digest,
     byte_len: usize,
     retrieved_at_ms: TimestampMs,
     source_uri: String,
-    auth_generation: u64,
     capture_consistency: CaptureConsistency,
 ) -> DocumentProvenance {
     DocumentProvenance {
@@ -554,7 +709,8 @@ pub(crate) fn build_provenance(
         byte_len: u64::try_from(byte_len).unwrap_or(u64::MAX),
         retrieved_at_ms,
         source_uri,
-        auth_generation,
+        auth_generation: grant.auth_generation(),
+        binding_digest: grant.binding_digest(),
         capture_consistency,
         extraction_version: EXTRACTION_VERSION.to_owned(),
     }
@@ -563,22 +719,18 @@ pub(crate) fn build_provenance(
 pub(crate) fn build_write_result(
     provider: ConnectorProvider,
     grant: &ConnectorGrant,
-    remote_id: String,
-    remote_revision_or_etag: Option<String>,
-    request: &WriteDocumentRequest,
-    written_at_ms: TimestampMs,
-    source_uri: String,
+    params: WriteResultParams,
 ) -> WriteDocumentResult {
     WriteDocumentResult {
         provider,
         account_id: grant.account_id().to_owned(),
-        remote_id,
-        remote_revision_or_etag,
-        content_sha256: Sha256Digest::from_bytes(&request.body),
-        byte_len: u64::try_from(request.body.len()).unwrap_or(u64::MAX),
-        written_at_ms,
-        source_uri,
-        idempotency_key: request.idempotency_key.clone(),
+        remote_id: params.remote_id,
+        remote_revision_or_etag: params.remote_revision_or_etag,
+        content_sha256: params.content_sha256,
+        byte_len: u64::try_from(params.byte_len).unwrap_or(u64::MAX),
+        written_at_ms: params.written_at_ms,
+        source_uri: params.source_uri,
+        idempotency_key: params.idempotency_key,
     }
 }
 

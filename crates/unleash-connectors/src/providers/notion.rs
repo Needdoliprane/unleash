@@ -9,16 +9,17 @@ use serde_json::{Value, json};
 use unleash_domain::{Sha256Digest, TimestampMs};
 use url::Url;
 
+use crate::policy::check_grant_liveness;
 use crate::providers::{
     BoxFuture, ConnectorConfig, DocumentConnector, ValidatedConnectorBase, WriteDispatch,
-    build_payload, build_provenance, build_write_result, ensure_item_in_scope,
-    filter_items_in_scope, verify_expected_revision,
+    WriteResultParams, build_payload, build_provenance, build_write_result, ensure_item_in_root,
+    filter_items_in_root, is_item_in_root, url_without_query, verify_expected_revision,
 };
 use crate::types::{
     CaptureConsistency, ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider,
-    DocumentListPage, DocumentMetadata, DocumentPayload, DocumentTargetRequest,
-    ListDocumentsRequest, PrincipalSubjectType, ProviderPrincipalBinding, ReadDocumentRequest,
-    WriteDocumentRequest, WriteDocumentResult,
+    DocumentChangesPage, DocumentListPage, DocumentMetadata, DocumentPayload, DocumentTargetRequest,
+    ListChangesRequest, ListDocumentsRequest, PrincipalSubjectType, ProviderPrincipalBinding,
+    ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
 };
 
 const MAX_BLOCK_PAGES: usize = 64;
@@ -66,31 +67,24 @@ impl NotionConnector {
     /// [`ProviderPrincipalBinding`] (`AC-F013-008`, `R6`).
     ///
     /// # Errors
-    /// Retourne [`ConnectorError`] en cas de refus d'authentification ou de réponse invalide.
+    /// Retourne [`ConnectorError`] si le mandat est invalide/expiré/révoqué ou en cas de refus HTTP.
+    ///
+    /// # Sûreté à l'annulation
+    /// Lecture idempotente sans effet externe ; l'annulation abandonne simplement la requête HTTP.
     pub async fn verify_integration_identity(
         &self,
         grant: &ConnectorGrant,
     ) -> Result<ProviderPrincipalBinding, ConnectorError> {
-        if grant.provider() != ConnectorProvider::Notion {
-            return Err(ConnectorError::InvalidConfiguration {
-                reason: "mandat non Notion fourni à verify_integration_identity".to_owned(),
-            });
-        }
-        if grant.is_revoked() {
-            return Err(ConnectorError::AccessRevoked {
-                reason: "mandat Notion déjà révoqué".to_owned(),
-            });
-        }
-        if grant.access_token().is_empty() {
-            return Err(ConnectorError::Unauthorized {
-                reason: "token d'intégration Notion absent".to_owned(),
-            });
-        }
+        check_grant_liveness(grant, ConnectorProvider::Notion, self.base.clock.now_ms())?;
         let headers = self.version_headers()?;
         let url = self.base.endpoint_url(false, "users/me")?;
-        let user: RawNotionUser = self.base.get_json(grant, url, &headers, "users/me").await?;
+        let user: RawNotionUser = self
+            .base
+            .get_json(grant, url, &headers, "users/me", false)
+            .await?;
         let workspace = user.bot.and_then(|bot| bot.workspace_name);
-        let issuer = self.base.redact_uri(None, &self.base.base_url);
+        let clean_base = url_without_query(&self.base.base_url);
+        let issuer = self.base.redact_uri(None, &clean_base);
         ProviderPrincipalBinding::new(
             ConnectorProvider::Notion,
             issuer,
@@ -109,7 +103,11 @@ impl NotionConnector {
         let title =
             extract_page_title(raw.properties.as_ref()).unwrap_or_else(|| "Untitled".to_owned());
         let (container_id, parent_ids) = extract_parent_refs(raw.parent.as_ref());
-        let source_uri = Some(self.base.redact_uri(raw.url.as_deref(), fallback_url));
+        let clean_fallback = url_without_query(fallback_url);
+        let source_uri = Some(
+            self.base
+                .redact_uri(raw.url.as_deref(), &clean_fallback),
+        );
         let mut capabilities = vec![ConnectorCapability::Read];
         if !grant.is_read_only() {
             capabilities.push(ConnectorCapability::Write);
@@ -144,12 +142,108 @@ impl NotionConnector {
             .endpoint_url(false, &format!("pages/{}", request.document_id))?;
         let raw: RawNotionPage = self
             .base
-            .get_json(grant, url.clone(), &headers, &request.document_id)
+            .get_json(grant, url.clone(), &headers, &request.document_id, false)
             .await?;
         let meta = self.normalize_page(grant, raw, &url);
-        ensure_item_in_scope(grant, &meta)?;
+        ensure_item_in_root(
+            grant,
+            &request.root_id,
+            request.container_id.as_deref(),
+            &meta,
+        )?;
         Ok((meta, url))
     }
+
+    async fn render_page_blocks(
+        &self,
+        grant: &ConnectorGrant,
+        request: &ReadDocumentRequest,
+        headers: &[(HeaderName, HeaderValue)],
+        initial_revision: Option<&str>,
+    ) -> Result<(Vec<u8>, Vec<String>, CaptureConsistency), ConnectorError> {
+        let mut rendered = String::new();
+        let mut warnings = Vec::new();
+        let mut observed_edits = BTreeSet::new();
+        if let Some(page_edit) = initial_revision {
+            observed_edits.insert(page_edit.to_owned());
+        }
+
+        let mut cursor: Option<String> = None;
+        let mut pages_fetched = 0_usize;
+
+        loop {
+            pages_fetched = pages_fetched.saturating_add(1);
+            if pages_fetched > MAX_BLOCK_PAGES {
+                warnings.push("pagination Notion bornée atteinte avant la fin".to_owned());
+                break;
+            }
+
+            let mut url = self
+                .base
+                .endpoint_url(false, &format!("blocks/{}/children", request.document_id))?;
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("page_size", "100");
+                if let Some(cur) = &cursor {
+                    pairs.append_pair("start_cursor", cur);
+                }
+            }
+
+            let page: RawNotionBlockList = self
+                .base
+                .get_json(grant, url, headers, &request.document_id, false)
+                .await?;
+
+            for block in page.results {
+                if let Some(edited) = &block.last_edited_time {
+                    observed_edits.insert(edited.clone());
+                }
+                append_block_bounded(&block, &mut rendered, &mut warnings, request.max_bytes)?;
+            }
+
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+
+        let consistency = if observed_edits.len() > 1 {
+            warnings.push("révision modifiée pendant la pagination des blocs Notion".to_owned());
+            CaptureConsistency::Inconsistent
+        } else {
+            CaptureConsistency::Unverified
+        };
+
+        Ok((rendered.into_bytes(), warnings, consistency))
+    }
+}
+
+fn append_block_bounded(
+    block: &RawNotionBlock,
+    rendered: &mut String,
+    warnings: &mut Vec<String>,
+    max_bytes: usize,
+) -> Result<(), ConnectorError> {
+    let line = render_notion_block(block, warnings);
+    let sep_len = usize::from(!rendered.is_empty() && !line.is_empty());
+    let next_len = rendered
+        .len()
+        .saturating_add(sep_len)
+        .saturating_add(line.len());
+    if next_len > max_bytes {
+        return Err(ConnectorError::PayloadTooLarge {
+            max_bytes,
+            actual_bytes: Some(next_len),
+        });
+    }
+    if sep_len == 1 {
+        rendered.push('\n');
+    }
+    rendered.push_str(&line);
+    Ok(())
 }
 
 impl DocumentConnector for NotionConnector {
@@ -186,14 +280,22 @@ impl DocumentConnector for NotionConnector {
 
             let raw: RawNotionSearchList = self
                 .base
-                .post_json(grant, url.clone(), &body, &headers, &request.root_id)
+                .post_json(
+                    grant,
+                    url.clone(),
+                    &body,
+                    &headers,
+                    &request.root_id,
+                    request.cursor.is_some(),
+                )
                 .await?;
             let normalized: Vec<DocumentMetadata> = raw
                 .results
                 .into_iter()
                 .map(|page| self.normalize_page(grant, page, &url))
                 .collect();
-            let (items, filtered_out_of_scope_count) = filter_items_in_scope(grant, normalized);
+            let (items, filtered_out_of_scope_count) =
+                filter_items_in_root(grant, &request.root_id, normalized);
 
             Ok(DocumentListPage {
                 items,
@@ -201,6 +303,65 @@ impl DocumentConnector for NotionConnector {
                 has_more: raw.has_more,
                 observed_at_ms,
                 filtered_out_of_scope_count,
+            })
+        })
+    }
+
+    fn list_changes<'a>(
+        &'a self,
+        grant: &'a ConnectorGrant,
+        request: ListChangesRequest,
+    ) -> BoxFuture<'a, Result<DocumentChangesPage, ConnectorError>> {
+        Box::pin(async move {
+            let observed_at_ms = self.base.validate_changes(grant, &request)?;
+            let headers = self.version_headers()?;
+            let url = self.base.endpoint_url(false, "search")?;
+            let mut body = json!({
+                "page_size": request.page_size.min(100),
+                "filter": { "value": "page", "property": "object" },
+                "sort": { "direction": "descending", "timestamp": "last_edited_time" }
+            });
+            if let Some(cursor) = &request.cursor
+                && let Some(map) = body.as_object_mut()
+            {
+                map.insert("start_cursor".to_owned(), json!(cursor));
+            }
+
+            let raw: RawNotionSearchList = self
+                .base
+                .post_json(
+                    grant,
+                    url.clone(),
+                    &body,
+                    &headers,
+                    &request.root_id,
+                    request.cursor.is_some(),
+                )
+                .await?;
+
+            let mut changes = Vec::new();
+            let mut tombstones = Vec::new();
+            let mut filtered = 0_usize;
+
+            for page in raw.results {
+                let is_deleted = page.archived || page.in_trash;
+                let meta = self.normalize_page(grant, page, &url);
+                if !is_item_in_root(grant, &request.root_id, &meta.remote_id, &meta.parent_ids) {
+                    filtered = filtered.saturating_add(1);
+                } else if is_deleted {
+                    tombstones.push(meta.remote_id);
+                } else {
+                    changes.push(meta);
+                }
+            }
+
+            Ok(DocumentChangesPage {
+                changes,
+                tombstones,
+                next_cursor: raw.next_cursor,
+                has_more: raw.has_more,
+                observed_at_ms,
+                filtered_out_of_scope_count: filtered,
             })
         })
     }
@@ -236,88 +397,26 @@ impl DocumentConnector for NotionConnector {
                 meta.remote_revision_or_etag.as_deref(),
             )?;
 
-            let mut rendered = String::new();
-            let mut warnings = Vec::new();
-            let mut observed_edits = BTreeSet::new();
-            if let Some(page_edit) = &meta.remote_revision_or_etag {
-                observed_edits.insert(page_edit.clone());
-            }
+            let initial_rev = meta.remote_revision_or_etag.clone();
+            let (bytes, warnings, consistency) = self
+                .render_page_blocks(grant, &request, &headers, initial_rev.as_deref())
+                .await?;
 
-            let mut cursor: Option<String> = None;
-            let mut pages_fetched = 0_usize;
-
-            loop {
-                pages_fetched = pages_fetched.saturating_add(1);
-                if pages_fetched > MAX_BLOCK_PAGES {
-                    warnings.push("pagination Notion bornée atteinte avant la fin".to_owned());
-                    break;
-                }
-
-                let mut url = self
-                    .base
-                    .endpoint_url(false, &format!("blocks/{}/children", request.document_id))?;
-                {
-                    let mut pairs = url.query_pairs_mut();
-                    pairs.append_pair("page_size", "100");
-                    if let Some(cur) = &cursor {
-                        pairs.append_pair("start_cursor", cur);
-                    }
-                }
-
-                let page: RawNotionBlockList = self
-                    .base
-                    .get_json(grant, url, &headers, &request.document_id)
-                    .await?;
-
-                for block in page.results {
-                    if let Some(edited) = &block.last_edited_time {
-                        observed_edits.insert(edited.clone());
-                    }
-                    let line = render_notion_block(&block, &mut warnings);
-                    if !rendered.is_empty() && !line.is_empty() {
-                        rendered.push('\n');
-                    }
-                    rendered.push_str(&line);
-                    if rendered.len() > request.max_bytes {
-                        return Err(ConnectorError::PayloadTooLarge {
-                            max_bytes: request.max_bytes,
-                            actual_bytes: Some(rendered.len()),
-                        });
-                    }
-                }
-
-                if !page.has_more {
-                    break;
-                }
-                cursor = page.next_cursor;
-                if cursor.is_none() {
-                    break;
-                }
-            }
-
-            let bytes = rendered.into_bytes();
             let sha256 = Sha256Digest::from_bytes(&bytes);
             meta.byte_len = Some(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
 
-            let consistency = if observed_edits.len() > 1 {
-                warnings
-                    .push("révision modifiée pendant la pagination des blocs Notion".to_owned());
-                CaptureConsistency::Inconsistent
-            } else {
-                CaptureConsistency::Unverified
-            };
-
+            let clean_meta_fallback = url_without_query(&meta_url);
             let source_uri = meta
                 .source_uri
                 .clone()
-                .unwrap_or_else(|| self.base.redact_uri(None, &meta_url));
+                .unwrap_or_else(|| self.base.redact_uri(None, &clean_meta_fallback));
             let provenance = build_provenance(
                 &meta,
+                grant,
                 sha256,
                 bytes.len(),
                 retrieved_at_ms,
                 source_uri,
-                grant.auth_generation(),
                 consistency,
             );
             Ok(build_payload(meta, provenance, bytes, warnings))
@@ -331,8 +430,21 @@ impl DocumentConnector for NotionConnector {
     ) -> BoxFuture<'a, Result<WriteDocumentResult, ConnectorError>> {
         Box::pin(async move {
             let written_at_ms = self.base.validate_write(grant, &request)?;
-            let headers = self.version_headers()?;
+            if let Some(target_id) = &request.target_id {
+                let target_req = DocumentTargetRequest {
+                    root_id: request.root_id.clone(),
+                    document_id: target_id.clone(),
+                    container_id: request.container_id.clone(),
+                };
+                let _ = self.fetch_page_metadata(grant, &target_req).await?;
+            }
 
+            let headers = self.version_headers()?;
+            let operation = if request.target_id.is_some() {
+                "write_update"
+            } else {
+                "write_create"
+            };
             let (method, url, json_payload) = if let Some(target_id) = &request.target_id {
                 let url = self
                     .base
@@ -350,17 +462,30 @@ impl DocumentConnector for NotionConnector {
                     reason: "échec de sérialisation Notion".to_owned(),
                 }
             })?;
+            let content_sha256 = Sha256Digest::from_bytes(&request.body);
+            let byte_len = request.body.len();
+            let WriteDocumentRequest {
+                root_id,
+                target_id,
+                expected_revision,
+                idempotency_key,
+                ..
+            } = request;
 
+            let resource_hint = target_id.as_deref().unwrap_or(root_id.as_str());
             let (resp_bytes, _) = self
                 .base
                 .dispatch_write(
                     grant,
-                    &request,
                     WriteDispatch {
                         method,
                         url: url.clone(),
                         body_bytes: serialized,
                         content_type: "application/json",
+                        operation,
+                        resource_hint,
+                        idempotency_key: &idempotency_key,
+                        expected_revision: expected_revision.as_deref(),
                         extra_headers: &headers,
                     },
                 )
@@ -368,31 +493,44 @@ impl DocumentConnector for NotionConnector {
 
             let parsed: RawNotionWriteResponse =
                 serde_json::from_slice(&resp_bytes).map_err(|_| {
-                    ConnectorError::ContractViolation {
-                        reason: "réponse JSON écriture Notion invalide".to_owned(),
+                    ConnectorError::OutcomeUnknown {
+                        operation: operation.to_owned(),
+                        reason: "réponse JSON écriture Notion illisible après dispatch".to_owned(),
                     }
                 })?;
             let first_result = parsed.results.first();
             let remote_id = parsed
                 .id
-                .or_else(|| request.target_id.clone())
-                .or_else(|| first_result.and_then(|res| res.id.clone()))
-                .ok_or_else(|| ConnectorError::ContractViolation {
-                    reason: "identifiant absent de la réponse d'écriture Notion".to_owned(),
+                .filter(|id| !id.trim().is_empty())
+                .or(target_id)
+                .or_else(|| {
+                    first_result
+                        .and_then(|res| res.id.clone())
+                        .filter(|id| !id.trim().is_empty())
+                })
+                .ok_or_else(|| ConnectorError::OutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: "identifiant absent de la réponse d'écriture Notion après dispatch"
+                        .to_owned(),
                 })?;
             let rev = parsed
                 .last_edited_time
                 .or_else(|| first_result.and_then(|res| res.last_edited_time.clone()));
-            let source_uri = self.base.redact_uri(parsed.url.as_deref(), &url);
+            let clean_fallback = url_without_query(&url);
+            let source_uri = self.base.redact_uri(parsed.url.as_deref(), &clean_fallback);
 
             Ok(build_write_result(
                 ConnectorProvider::Notion,
                 grant,
-                remote_id,
-                rev,
-                &request,
-                written_at_ms,
-                source_uri,
+                WriteResultParams {
+                    remote_id,
+                    remote_revision_or_etag: rev,
+                    content_sha256,
+                    byte_len,
+                    written_at_ms,
+                    source_uri,
+                    idempotency_key,
+                },
             ))
         })
     }
@@ -555,6 +693,10 @@ struct RawNotionPage {
     url: Option<String>,
     parent: Option<RawNotionParent>,
     properties: Option<Value>,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    in_trash: bool,
 }
 
 #[derive(Deserialize)]

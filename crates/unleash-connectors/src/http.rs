@@ -4,9 +4,9 @@
 
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, HeaderMap, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, ETAG, HeaderMap, RETRY_AFTER};
 use sha2::{Digest, Sha256};
-use unleash_domain::Sha256Digest;
+use unleash_domain::{Sha256Digest, TimestampMs};
 use url::Url;
 
 use crate::policy::{EndpointSecurityPolicy, HttpTimeouts, redact_url};
@@ -17,7 +17,7 @@ pub(crate) const MAX_METADATA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestMode {
-    Read,
+    Read { allow_cursor_400: bool },
     Write { operation: &'static str },
 }
 
@@ -40,13 +40,92 @@ pub(crate) fn build_client(
         })
 }
 
-pub(crate) fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .map(|seconds| seconds.saturating_mul(1_000))
+pub(crate) fn parse_retry_after_ms(headers: &HeaderMap, now_ms: TimestampMs) -> Option<u64> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(seconds.saturating_mul(1_000));
+    }
+    let target_epoch_secs = parse_imf_fixdate_epoch_secs(raw)?;
+    let target_ms = target_epoch_secs.saturating_mul(1_000);
+    let delta = target_ms.saturating_sub(now_ms.as_i64()).max(0);
+    u64::try_from(delta).ok()
+}
+
+fn parse_imf_fixdate_epoch_secs(raw: &str) -> Option<i64> {
+    // Format RFC 9110 IMF-fixdate : "Wed, 21 Oct 2026 07:28:00 GMT"
+    let (day_name, rest) = raw.split_once(',')?;
+    if !matches!(
+        day_name.trim(),
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    ) {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let [day_s, month_s, year_s, time_s, tz] = parts.as_slice() else {
+        return None;
+    };
+    if *tz != "GMT" || day_s.len() != 2 || year_s.len() != 4 {
+        return None;
+    }
+    let day = day_s.parse::<u32>().ok()?;
+    let year = year_s.parse::<i64>().ok()?;
+    let month = match *month_s {
+        "Jan" => 1_u32,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    if year < 1970 || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let mut time_parts = time_s.split(':');
+    let hour = time_parts.next()?.parse::<u32>().ok()?;
+    let minute = time_parts.next()?.parse::<u32>().ok()?;
+    let second = time_parts.next()?.parse::<u32>().ok()?;
+    if time_parts.next().is_some() || hour >= 24 || minute >= 60 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .saturating_mul(86_400)
+        .saturating_add(i64::from(hour) * 3_600)
+        .saturating_add(i64::from(minute) * 60)
+        .saturating_add(i64::from(second.min(59)));
+    Some(secs)
+}
+
+const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+// Algorithme de Howard Hinnant convertissant une date grégorienne en jours depuis 1970-01-01.
+const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 pub(crate) fn sanitize_source_uri(
@@ -57,12 +136,13 @@ pub(crate) fn sanitize_source_uri(
     if let Some(candidate) = raw
         && let Ok(parsed) = Url::parse(candidate)
     {
-        if matches!(security, EndpointSecurityPolicy::StrictHttps)
-            && (parsed.scheme() == "https" || parsed.scheme() == "http")
-        {
-            return redact_url(&parsed);
-        }
-        if matches!(security, EndpointSecurityPolicy::LoopbackHttpForTest) {
+        let scheme_allowed = match security {
+            EndpointSecurityPolicy::StrictHttps => parsed.scheme() == "https",
+            EndpointSecurityPolicy::LoopbackHttpForTest => {
+                parsed.scheme() == "http" || parsed.scheme() == "https"
+            }
+        };
+        if scheme_allowed {
             return redact_url(&parsed);
         }
     }
@@ -76,6 +156,10 @@ pub(crate) fn apply_bearer_auth(
     builder.header(AUTHORIZATION, format!("Bearer {}", token.expose_secret()))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "contexte HTTP interne borné et unique pour les adaptateurs"
+)]
 pub(crate) async fn execute_validated(
     client: &reqwest::Client,
     request: reqwest::Request,
@@ -84,6 +168,7 @@ pub(crate) async fn execute_validated(
     resource_hint: &str,
     expected_revision: Option<String>,
     max_response_bytes: usize,
+    now_ms: TimestampMs,
 ) -> Result<(Vec<u8>, Sha256Digest, HeaderMap), ConnectorError> {
     tracing::debug!(
         provider = %provider,
@@ -97,7 +182,7 @@ pub(crate) async fn execute_validated(
             operation: operation.to_owned(),
             reason: sanitize_reqwest_error(&err),
         },
-        RequestMode::Read => ConnectorError::TransportUnavailable {
+        RequestMode::Read { .. } => ConnectorError::TransportUnavailable {
             reason: sanitize_reqwest_error(&err),
         },
     })?;
@@ -134,6 +219,7 @@ pub(crate) async fn execute_validated(
         mode,
         resource_hint,
         expected_revision,
+        now_ms,
     ))
 }
 
@@ -145,9 +231,17 @@ async fn read_bounded_stream(
     if let Some(declared) = response.content_length() {
         let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         if declared > max_u64 {
-            return Err(ConnectorError::PayloadTooLarge {
-                max_bytes,
-                actual_bytes: usize::try_from(declared).ok(),
+            return Err(match mode {
+                RequestMode::Write { operation } => ConnectorError::OutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: format!(
+                        "réponse d'écriture post-dispatch hors bornes (Content-Length={declared} > {max_bytes})"
+                    ),
+                },
+                RequestMode::Read { .. } => ConnectorError::PayloadTooLarge {
+                    max_bytes,
+                    actual_bytes: usize::try_from(declared).ok(),
+                },
             });
         }
     }
@@ -165,7 +259,7 @@ async fn read_bounded_stream(
                     sanitize_reqwest_error(&err)
                 ),
             },
-            RequestMode::Read => ConnectorError::TransportUnavailable {
+            RequestMode::Read { .. } => ConnectorError::TransportUnavailable {
                 reason: format!(
                     "interruption du flux de lecture : {}",
                     sanitize_reqwest_error(&err)
@@ -179,9 +273,17 @@ async fn read_bounded_stream(
 
         let next_total = total.saturating_add(chunk.len());
         if next_total > max_bytes {
-            return Err(ConnectorError::PayloadTooLarge {
-                max_bytes,
-                actual_bytes: Some(next_total),
+            return Err(match mode {
+                RequestMode::Write { operation } => ConnectorError::OutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: format!(
+                        "flux de réponse d'écriture post-dispatch supérieur à {max_bytes} octets"
+                    ),
+                },
+                RequestMode::Read { .. } => ConnectorError::PayloadTooLarge {
+                    max_bytes,
+                    actual_bytes: Some(next_total),
+                },
             });
         }
 
@@ -208,6 +310,10 @@ fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "classification HTTP centralisée avec horloge injectée"
+)]
 fn classify_http_error(
     provider: ConnectorProvider,
     status: u16,
@@ -216,8 +322,16 @@ fn classify_http_error(
     mode: RequestMode,
     resource_hint: &str,
     expected_revision: Option<String>,
+    now_ms: TimestampMs,
 ) -> ConnectorError {
-    let retry_after_ms = parse_retry_after_ms(headers);
+    let retry_after_ms = parse_retry_after_ms(headers, now_ms);
+    let observed_etag = headers
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map(str::to_owned);
+
     match status {
         401 => ConnectorError::Unauthorized {
             reason: "jeton d'accès expiré ou révoqué (HTTP 401)".to_owned(),
@@ -228,24 +342,31 @@ fn classify_http_error(
         },
         409 | 412 => ConnectorError::RevisionConflict {
             expected: expected_revision,
-            observed: None,
+            observed: observed_etag,
         },
         410 => ConnectorError::CursorExpired {
             reason: "curseur ou état distant expiré (HTTP 410)".to_owned(),
         },
         429 | 529 => ConnectorError::RateLimited { retry_after_ms },
-        400 => classify_400(provider, body),
-        502 | 504 => match mode {
-            RequestMode::Write { operation } => ConnectorError::OutcomeUnknown {
-                operation: operation.to_owned(),
-                reason: format!("réponse passerelle incertaine HTTP {status} après dispatch"),
-            },
-            RequestMode::Read => ConnectorError::TransportUnavailable {
-                reason: format!("passerelle fournisseur indisponible (HTTP {status})"),
+        400 => match mode {
+            RequestMode::Read {
+                allow_cursor_400: true,
+            } => classify_paginated_400(provider, body),
+            RequestMode::Read {
+                allow_cursor_400: false,
+            }
+            | RequestMode::Write { .. } => ConnectorError::ContractViolation {
+                reason: format!("requête rejetée par {provider} (HTTP 400)"),
             },
         },
-        500..=599 => ConnectorError::TransportUnavailable {
-            reason: format!("indisponibilité serveur fournisseur (HTTP {status})"),
+        500..=599 => match mode {
+            RequestMode::Write { operation } => ConnectorError::OutcomeUnknown {
+                operation: operation.to_owned(),
+                reason: format!("réponse serveur HTTP {status} après dispatch d'écriture"),
+            },
+            RequestMode::Read { .. } => ConnectorError::TransportUnavailable {
+                reason: format!("indisponibilité serveur fournisseur (HTTP {status})"),
+            },
         },
         other => ConnectorError::ContractViolation {
             reason: format!("statut HTTP inattendu {other}"),
@@ -253,7 +374,7 @@ fn classify_http_error(
     }
 }
 
-fn classify_400(provider: ConnectorProvider, body: &[u8]) -> ConnectorError {
+fn classify_paginated_400(provider: ConnectorProvider, body: &[u8]) -> ConnectorError {
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
         let lower = json.to_string().to_ascii_lowercase();
         if lower.contains("invalidpagetoken")
@@ -266,7 +387,7 @@ fn classify_400(provider: ConnectorProvider, body: &[u8]) -> ConnectorError {
         }
     }
     ConnectorError::ContractViolation {
-        reason: format!("requête rejetée par {provider} (HTTP 400)"),
+        reason: format!("requête paginée rejetée par {provider} (HTTP 400)"),
     }
 }
 
@@ -354,13 +475,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retry_after_parses_seconds_to_ms() {
+    fn retry_after_parses_seconds_and_http_date_to_ms() {
+        let now = TimestampMs::new(1_792_567_600_000); // 2026-10-21T07:26:40Z
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
-        assert_eq!(parse_retry_after_ms(&headers), Some(120_000));
+        assert_eq!(parse_retry_after_ms(&headers, now), Some(120_000));
+
+        // 2026-10-21T07:28:00Z = +80s
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2026 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_ms(&headers, now), Some(80_000));
 
         headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-number"));
-        assert_eq!(parse_retry_after_ms(&headers), None);
+        assert_eq!(parse_retry_after_ms(&headers, now), None);
+    }
+
+    #[test]
+    fn sanitize_source_uri_rejects_javascript_and_data_schemes()
+    -> Result<(), url::ParseError> {
+        let fallback = Url::parse("https://api.notion.com/v1/pages/p1")?;
+        let cleaned = sanitize_source_uri(
+            Some("javascript:alert(1)"),
+            &fallback,
+            EndpointSecurityPolicy::StrictHttps,
+        );
+        assert_eq!(cleaned, "https://api.notion.com/v1/pages/p1");
+        Ok(())
     }
 
     #[test]

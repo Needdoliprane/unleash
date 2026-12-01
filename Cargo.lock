@@ -6158,8 +6158,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.3.4",
- "hex",
  "reqwest",
+ "ring",
  "secrecy",
  "serde",
  "serde_json",
@@ -6171,7 +6171,6 @@ dependencies = [
  "unleash-domain",
  "unleash-protocol",
  "url",
- "uuid",
  "zeroize",
 ]
 

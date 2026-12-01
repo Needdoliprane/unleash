@@ -108,6 +108,7 @@ referencing = { version = "0.61.2", default-features = false }
 thiserror = "2.0"
 uuid = { version = "1.10", features = ["serde"] }
 sha2 = "0.10"
+ring = "0.17.14"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
 proptest = "1.5"

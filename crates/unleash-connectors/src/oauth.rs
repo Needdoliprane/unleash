@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Flux `OAuth` 2.0 `PKCE` `S256`, boucle locale `RFC 8252` et échange/rafraîchissement bornés.
+//! Flux `OAuth` 2.0 `PKCE` `S256`, boucle locale `RFC 8252`, échange/rafraîchissement bornés
+//! et validation cryptographique `OIDC` (`id_token` + `JWKS` + `ProviderPrincipalBinding`).
 
 use core::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -8,6 +9,10 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::header::CONTENT_TYPE;
+use ring::signature::{
+    ECDSA_P256_SHA256_FIXED, ED25519, RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents,
+    UnparsedPublicKey,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -18,13 +23,18 @@ use url::{Host, Url};
 use zeroize::Zeroize;
 
 use crate::http::{MAX_METADATA_RESPONSE_BYTES, RequestMode, build_client, execute_validated};
-use crate::policy::{EndpointSecurityPolicy, HttpTimeouts};
-use crate::types::{ClientProfile, ConnectorError, ConnectorProvider, ConnectorSecret};
+use crate::policy::{EndpointSecurityPolicy, HttpTimeouts, has_authority_at_sign};
+use crate::types::{
+    ClientProfile, ConnectorError, ConnectorProvider, ConnectorSecret, PrincipalSubjectType,
+    ProviderPrincipalBinding,
+};
 
 /// Durée de validité par défaut d'une session d'autorisation loopback (`10 minutes`, `F013`).
 pub const DEFAULT_AUTH_SESSION_TTL_MS: i64 = 600_000;
 
 const STATIC_CALLBACK_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>OVPT Unleash</title></head><body><h1>Authorization complete</h1><p>You may close this window and return to Unleash.</p></body></html>";
+const STATIC_ERROR_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>OVPT Unleash</title></head><body><h1>Authorization failed</h1><p>Authorization was denied or cancelled. You may close this window.</p></body></html>";
+const MAX_OIDC_TOKEN_BYTES: usize = 65_536;
 
 /// Session `PKCE` à usage unique avec `state` et `nonce` anti-CSRF générés par `getrandom`.
 pub struct PkceAuthorizationSession {
@@ -36,6 +46,7 @@ pub struct PkceAuthorizationSession {
     redirect_uri: Url,
     expires_at_ms: TimestampMs,
     consumed: bool,
+    exchanged: bool,
 }
 
 impl PkceAuthorizationSession {
@@ -92,6 +103,12 @@ impl PkceAuthorizationSession {
     pub const fn is_consumed(&self) -> bool {
         self.consumed
     }
+
+    /// Indique si l'échange de jeton a déjà consommé cette session.
+    #[must_use]
+    pub const fn is_exchanged(&self) -> bool {
+        self.exchanged
+    }
 }
 
 impl fmt::Debug for PkceAuthorizationSession {
@@ -105,6 +122,7 @@ impl fmt::Debug for PkceAuthorizationSession {
             .field("redirect_uri", &self.redirect_uri.as_str())
             .field("expires_at_ms", &self.expires_at_ms)
             .field("consumed", &self.consumed)
+            .field("exchanged", &self.exchanged)
             .finish()
     }
 }
@@ -148,6 +166,53 @@ impl fmt::Debug for OAuthAuthorizationConfig {
             .field("security_policy", &self.security_policy)
             .field("timeouts", &self.timeouts)
             .finish()
+    }
+}
+
+/// Résout le profil client effectif avec repli explicite `OvptOfficial` -> `BringYourOwn`
+/// lorsque le profil officiel signé est absent (`Q-08`, `T-F013-007`).
+///
+/// # Errors
+/// Retourne [`ConnectorError::InvalidConfiguration`] si aucun `client_id` valide n'est disponible.
+pub fn resolve_effective_client_profile(
+    requested: &ClientProfile,
+    official_client_id: Option<&str>,
+    byo_client_id: Option<&str>,
+    byo_profile_ref: &str,
+) -> Result<(ClientProfile, String), ConnectorError> {
+    match requested {
+        ClientProfile::OvptOfficial => {
+            if let Some(official) = official_client_id.map(str::trim).filter(|s| !s.is_empty()) {
+                return Ok((ClientProfile::OvptOfficial, official.to_owned()));
+            }
+            let byo = byo_client_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ConnectorError::InvalidConfiguration {
+                    reason: "profil officiel absent et aucun client_id bring_your_own configuré"
+                        .to_owned(),
+                })?;
+            let profile_ref = if byo_profile_ref.trim().is_empty() {
+                "bring_your_own_fallback".to_owned()
+            } else {
+                byo_profile_ref.to_owned()
+            };
+            Ok((ClientProfile::BringYourOwn { profile_ref }, byo.to_owned()))
+        }
+        ClientProfile::BringYourOwn { profile_ref } => {
+            if profile_ref.trim().is_empty() {
+                return Err(ConnectorError::InvalidConfiguration {
+                    reason: "profile_ref bring_your_own ne peut pas être vide".to_owned(),
+                });
+            }
+            let byo = byo_client_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ConnectorError::InvalidConfiguration {
+                    reason: "client_id bring_your_own obligatoire".to_owned(),
+                })?;
+            Ok((requested.clone(), byo.to_owned()))
+        }
     }
 }
 
@@ -229,6 +294,28 @@ pub struct LoopbackCallbackListener {
     redirect_uri: String,
 }
 
+fn validate_callback_path(path: &str) -> Result<(), ConnectorError> {
+    let lower = path.to_ascii_lowercase();
+    if !path.starts_with('/')
+        || path.trim() != path
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains('\\')
+        || path.contains('%')
+        || path.contains("..")
+        || path == "/."
+        || path.contains("/./")
+        || path.ends_with("/.")
+        || lower.contains("%2e")
+        || path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "chemin de callback loopback invalide".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl LoopbackCallbackListener {
     /// Lie un port éphémère sur l'adresse loopback littérale demandée.
     ///
@@ -236,25 +323,17 @@ impl LoopbackCallbackListener {
     /// Retourne [`ConnectorError::InvalidConfiguration`] ou [`ConnectorError::TransportUnavailable`]
     /// si le chemin est invalide ou si l'écoute TCP échoue.
     pub async fn bind(host: LoopbackHost, path: &str) -> Result<Self, ConnectorError> {
-        if !path.starts_with('/')
-            || path.contains('?')
-            || path.contains('#')
-            || path.contains("..")
-            || path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-        {
-            return Err(ConnectorError::InvalidConfiguration {
-                reason: "chemin de callback loopback invalide".to_owned(),
-            });
-        }
+        validate_callback_path(path)?;
         let bind_addr = match host {
             LoopbackHost::Ipv4Localhost => "127.0.0.1:0",
             LoopbackHost::Ipv6Localhost => "[::1]:0",
         };
-        let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
-            ConnectorError::TransportUnavailable {
-                reason: format!("impossible de lier l'écouteur loopback : {err}"),
-            }
-        })?;
+        let listener =
+            TcpListener::bind(bind_addr)
+                .await
+                .map_err(|err| ConnectorError::TransportUnavailable {
+                    reason: format!("impossible de lier l'écouteur loopback : {err}"),
+                })?;
         let port = listener
             .local_addr()
             .map_err(|err| ConnectorError::TransportUnavailable {
@@ -282,81 +361,147 @@ impl LoopbackCallbackListener {
         &self.redirect_uri
     }
 
-    /// Attend une requête HTTP callback unique dans le délai borné et retourne l'URL reçue.
+    /// Attend une requête HTTP callback unique sur `expected_path` sous une échéance globale unique
+    /// (`timeout`), en ignorant les requêtes parasites (`/favicon.ico`) avec `404 Not Found`.
     ///
     /// # Errors
-    /// Retourne [`ConnectorError::Unauthorized`] / [`ConnectorError::TransportUnavailable`] si le
-    /// délai expire ou si la requête est malformée.
+    /// Retourne [`ConnectorError::Unauthorized`] ou [`ConnectorError::TransportUnavailable`] si le
+    /// délai global expire avant réception d'un callback conforme.
+    ///
+    /// # Sûreté à l'annulation
+    /// Opération purement locale sur socket loopback éphémère ; l'annulation ferme l'écouteur
+    /// sans laisser d'effet externe ni de tâche orpheline.
     pub async fn await_callback(self, timeout: Duration) -> Result<String, ConnectorError> {
-        let (mut stream, _) = tokio::time::timeout(timeout, self.listener.accept())
-            .await
-            .map_err(|_| ConnectorError::Unauthorized {
-                reason: "délai expiré en attente du callback OAuth loopback".to_owned(),
-            })?
-            .map_err(|err| ConnectorError::TransportUnavailable {
-                reason: format!("échec d'acceptation loopback : {err}"),
-            })?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let query_prefix = format!("{}?", self.expected_path);
 
-        let mut buffer = Vec::new();
-        let mut chunk = [0_u8; 2048];
-        let header_end = loop {
-            let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut chunk))
+        loop {
+            let (mut stream, _) = tokio::time::timeout_at(deadline, self.listener.accept())
                 .await
                 .map_err(|_| ConnectorError::Unauthorized {
-                    reason: "délai de lecture du callback loopback dépassé".to_owned(),
+                    reason: "délai expiré en attente du callback OAuth loopback".to_owned(),
                 })?
                 .map_err(|err| ConnectorError::TransportUnavailable {
-                    reason: format!("lecture callback loopback impossible : {err}"),
+                    reason: format!("échec d'acceptation loopback : {err}"),
                 })?;
-            if n == 0 {
-                return Err(ConnectorError::ContractViolation {
-                    reason: "connexion callback fermée avant la ligne de requête HTTP".to_owned(),
-                });
-            }
-            buffer.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
-            if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-                break pos;
-            }
-            if buffer.len() > 16_384 {
-                return Err(ConnectorError::ContractViolation {
-                    reason: "requête callback loopback trop volumineuse".to_owned(),
-                });
-            }
-        };
 
-        let head = String::from_utf8_lossy(buffer.get(..header_end).unwrap_or(&[]));
-        let request_line = head.lines().next().unwrap_or_default();
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap_or_default();
-        let target = parts.next().unwrap_or_default();
-        if method != "GET" || !target.starts_with(&self.expected_path) {
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            let Some(request_line) = read_request_line_until(&mut stream, deadline).await? else {
+                continue;
+            };
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or_default();
+            let target = parts.next().unwrap_or_default();
+
+            let path_matches =
+                target == self.expected_path || target.starts_with(&query_prefix);
+            if method != "GET" || !path_matches {
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    ),
                 )
                 .await;
-            return Err(ConnectorError::ContractViolation {
-                reason: "requête callback loopback invalide".to_owned(),
-            });
+                let _ = stream.shutdown().await;
+                continue;
+            }
+
+            let callback_url = format!("{}{target}", self.base_origin);
+            let has_oauth_error = Url::parse(&callback_url)
+                .ok()
+                .is_some_and(|parsed| parsed.query_pairs().any(|(k, _)| k == "error"));
+
+            let (status_line, body) = if has_oauth_error {
+                ("400 Bad Request", STATIC_ERROR_HTML)
+            } else {
+                ("200 OK", STATIC_CALLBACK_HTML)
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tokio::time::timeout_at(deadline, stream.write_all(response.as_bytes())).await;
+            let _ = stream.shutdown().await;
+            return Ok(callback_url);
         }
-
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{STATIC_CALLBACK_HTML}",
-            STATIC_CALLBACK_HTML.len()
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
-        let _ = stream.shutdown().await;
-
-        Ok(format!("{}{}", self.base_origin, target))
     }
+}
+
+async fn read_request_line_until(
+    stream: &mut tokio::net::TcpStream,
+    deadline: tokio::time::Instant,
+) -> Result<Option<String>, ConnectorError> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 2048];
+    let header_end = loop {
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| ConnectorError::Unauthorized {
+                reason: "délai global dépassé pendant la lecture du callback loopback".to_owned(),
+            })?
+            .map_err(|err| ConnectorError::TransportUnavailable {
+                reason: format!("lecture callback loopback impossible : {err}"),
+            })?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos;
+        }
+        if buffer.len() > 16_384 {
+            let _ = tokio::time::timeout_at(
+                deadline,
+                stream.write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            return Ok(None);
+        }
+    };
+    let head = String::from_utf8_lossy(buffer.get(..header_end).unwrap_or(&[]));
+    Ok(head.lines().next().map(str::to_owned))
+}
+
+fn has_raw_path_traversal(raw: &str) -> bool {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return true;
+    };
+    let before_query = rest.split(['?', '#']).next().unwrap_or(rest);
+    let raw_path = before_query
+        .find('/')
+        .and_then(|idx| before_query.get(idx..))
+        .unwrap_or("/");
+    let lower = raw_path.to_ascii_lowercase();
+    raw_path.contains("..")
+        || raw_path.contains('\\')
+        || raw_path == "/."
+        || raw_path.contains("/./")
+        || raw_path.ends_with("/.")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
 }
 
 /// Valide strictement une URI de redirection loopback `RFC 8252` (`127.0.0.1` ou `[::1]`).
 ///
 /// # Errors
 /// Retourne [`ConnectorError::InvalidConfiguration`] si l'URI n'est pas `http://127.0.0.1:<port>/...`
-/// ou `http://[::1]:<port>/...`, ou si elle contient identifiants ou fragment.
+/// ou `http://[::1]:<port>/...`, ou si elle contient identifiants, traversées ou fragment.
 pub fn validate_loopback_redirect_uri(raw: &str) -> Result<Url, ConnectorError> {
+    if has_authority_at_sign(raw) {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "caractère '@' interdit dans l'autorité de redirect_uri".to_owned(),
+        });
+    }
+    if has_raw_path_traversal(raw) {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "traversée ou encodage de chemin interdit dans redirect_uri".to_owned(),
+        });
+    }
     let url = Url::parse(raw).map_err(|_| ConnectorError::InvalidConfiguration {
         reason: "URI de redirection OAuth invalide".to_owned(),
     })?;
@@ -445,6 +590,7 @@ pub fn generate_pkce_session(
         redirect_uri: parsed_redirect,
         expires_at_ms,
         consumed: false,
+        exchanged: false,
     })
 }
 
@@ -502,11 +648,11 @@ fn ct_eq_str(left: &str, right: &str) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-/// Vérifie le callback `OAuth` (expiration, non-rejeu, concordance de `redirect_uri`, erreur `OAuth`,
-/// `state` anti-CSRF en temps constant, présence de `code`).
+/// Vérifie le callback `OAuth` (expiration unifiée `>=`, non-rejeu, concordance de `redirect_uri`,
+/// rejet des paramètres dupliqués, erreur `OAuth`, `state` anti-CSRF en temps constant, `code`).
 ///
 /// # Errors
-/// Retourne [`ConnectorError::Unauthorized`] ou [`ConnectorError::ContractViolation`] en cas de rejet.
+/// Retourne [`ConnectorError::Unauthorized`] ou [`ConnectorError::InvalidConfiguration`] en cas de rejet.
 pub fn verify_oauth_callback(
     session: &mut PkceAuthorizationSession,
     callback_url: &str,
@@ -517,7 +663,7 @@ pub fn verify_oauth_callback(
             reason: "session OAuth déjà consommée (rejeu refusé)".to_owned(),
         });
     }
-    if now_ms.as_i64() > session.expires_at_ms.as_i64() {
+    if now_ms.as_i64() >= session.expires_at_ms.as_i64() {
         return Err(ConnectorError::Unauthorized {
             reason: "tentative OAuth expirée".to_owned(),
         });
@@ -540,9 +686,30 @@ pub fn verify_oauth_callback(
 
     for (key, value) in parsed.query_pairs() {
         match key.as_ref() {
-            "state" => state = Some(value.into_owned()),
-            "code" => code = Some(value.into_owned()),
-            "error" => oauth_error = Some(value.into_owned()),
+            "state" => {
+                if state.is_some() {
+                    return Err(ConnectorError::Unauthorized {
+                        reason: "paramètre OAuth 'state' dupliqué dans le callback".to_owned(),
+                    });
+                }
+                state = Some(value.into_owned());
+            }
+            "code" => {
+                if code.is_some() {
+                    return Err(ConnectorError::Unauthorized {
+                        reason: "paramètre OAuth 'code' dupliqué dans le callback".to_owned(),
+                    });
+                }
+                code = Some(value.into_owned());
+            }
+            "error" => {
+                if oauth_error.is_some() {
+                    return Err(ConnectorError::Unauthorized {
+                        reason: "paramètre OAuth 'error' dupliqué dans le callback".to_owned(),
+                    });
+                }
+                oauth_error = Some(value.into_owned());
+            }
             _ => {}
         }
     }
@@ -592,24 +759,69 @@ struct RawOAuthTokenResponse {
     scope: Option<String>,
 }
 
-/// Échange le code d'autorisation contre un jeu de jetons sur `token_endpoint` (sans redirection).
+impl Zeroize for RawOAuthTokenResponse {
+    fn zeroize(&mut self) {
+        self.access_token.zeroize();
+        if let Some(tok) = &mut self.refresh_token {
+            tok.zeroize();
+        }
+        if let Some(tok) = &mut self.id_token {
+            tok.zeroize();
+        }
+        self.token_type.zeroize();
+        if let Some(scope) = &mut self.scope {
+            scope.zeroize();
+        }
+    }
+}
+
+impl Drop for RawOAuthTokenResponse {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Échange le code d'autorisation contre un jeu de jetons sur `token_endpoint` (sans redirection),
+/// en vérifiant l'expiration de la session `PKCE` et son unicité d'échange.
 ///
 /// # Errors
 /// Retourne [`ConnectorError`] selon la classification `OAuth`/HTTP.
+///
+/// # Sûreté à l'annulation
+/// Un seul `POST` au point d'accès token sans retry automatique ; en cas d'annulation, la session
+/// reste marquée échangée pour éviter tout rejeu implicite du code d'autorisation.
 pub async fn exchange_authorization_code(
     config: &OAuthAuthorizationConfig,
-    session: &PkceAuthorizationSession,
+    session: &mut PkceAuthorizationSession,
     code: &OAuthAuthorizationCode,
+    now_ms: TimestampMs,
 ) -> Result<OAuthTokenSet, ConnectorError> {
     if config.client_id.trim().is_empty() {
         return Err(ConnectorError::InvalidConfiguration {
             reason: "client_id OAuth obligatoire".to_owned(),
         });
     }
+    if !session.consumed {
+        return Err(ConnectorError::Unauthorized {
+            reason: "session PKCE non validée par verify_oauth_callback".to_owned(),
+        });
+    }
+    if session.exchanged {
+        return Err(ConnectorError::Unauthorized {
+            reason: "session PKCE déjà échangée (rejeu d'échange refusé)".to_owned(),
+        });
+    }
+    if now_ms.as_i64() >= session.expires_at_ms.as_i64() {
+        return Err(ConnectorError::Unauthorized {
+            reason: "session PKCE expirée avant l'échange de code".to_owned(),
+        });
+    }
+
     let token_url = config
         .security_policy
         .validate_url(&config.token_endpoint)?;
     let redirect = validate_loopback_redirect_uri(&config.redirect_uri)?;
+    session.exchanged = true;
 
     let mut form_body = {
         let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -625,17 +837,22 @@ pub async fn exchange_authorization_code(
         serializer.finish()
     };
 
-    post_token_form(config, token_url, &mut form_body).await
+    post_token_form(config, token_url, &mut form_body, now_ms).await
 }
 
 /// Rafraîchit un jeton d'accès à l'aide d'un `refresh_token` sans redirection ni retry caché.
 ///
 /// # Errors
 /// Retourne [`ConnectorError`] selon la classification `OAuth`/HTTP.
+///
+/// # Sûreté à l'annulation
+/// Envoie au plus une requête `POST` ; sans persistance locale, l'ancien `refresh_token` demeure
+/// inchangé jusqu'à remplacement atomique par l'appelant dans le coffre OS.
 pub async fn refresh_access_token(
     config: &OAuthAuthorizationConfig,
     refresh_token: &ConnectorSecret,
     scope_override: Option<&str>,
+    now_ms: TimestampMs,
 ) -> Result<OAuthTokenSet, ConnectorError> {
     if config.client_id.trim().is_empty() {
         return Err(ConnectorError::InvalidConfiguration {
@@ -666,13 +883,14 @@ pub async fn refresh_access_token(
         serializer.finish()
     };
 
-    post_token_form(config, token_url, &mut form_body).await
+    post_token_form(config, token_url, &mut form_body, now_ms).await
 }
 
 async fn post_token_form(
     config: &OAuthAuthorizationConfig,
     token_url: Url,
     form_body: &mut String,
+    now_ms: TimestampMs,
 ) -> Result<OAuthTokenSet, ConnectorError> {
     let client = build_client(config.security_policy, config.timeouts)?;
     let built = client
@@ -689,11 +907,14 @@ async fn post_token_form(
     let (mut response_bytes, _, _) = execute_validated(
         &client,
         request,
-        RequestMode::Read,
+        RequestMode::Read {
+            allow_cursor_400: false,
+        },
         config.provider,
         "oauth_token",
         None,
         MAX_METADATA_RESPONSE_BYTES,
+        now_ms,
     )
     .await
     .map_err(|err| match err {
@@ -707,7 +928,7 @@ async fn post_token_form(
 
     let parsed = serde_json::from_slice::<RawOAuthTokenResponse>(&response_bytes);
     response_bytes.zeroize();
-    let raw = parsed.map_err(|_| ConnectorError::ContractViolation {
+    let mut raw = parsed.map_err(|_| ConnectorError::ContractViolation {
         reason: "réponse token OAuth JSON invalide".to_owned(),
     })?;
 
@@ -717,18 +938,511 @@ async fn post_token_form(
         });
     }
 
+    let access_token = ConnectorSecret::new(std::mem::take(&mut raw.access_token));
+    let refresh_token = raw
+        .refresh_token
+        .take()
+        .filter(|val| !val.trim().is_empty())
+        .map(ConnectorSecret::new);
+    let id_token = raw
+        .id_token
+        .take()
+        .filter(|val| !val.trim().is_empty())
+        .map(ConnectorSecret::new);
+    let token_type = if raw.token_type.as_deref().is_some_and(|t| !t.is_empty()) {
+        std::mem::take(&mut raw.token_type).unwrap_or_else(|| "Bearer".to_owned())
+    } else {
+        "Bearer".to_owned()
+    };
+    let expires_in_secs = raw.expires_in;
+    let scope = raw.scope.take();
+
     Ok(OAuthTokenSet {
-        access_token: ConnectorSecret::new(raw.access_token),
-        refresh_token: raw
-            .refresh_token
-            .filter(|val| !val.trim().is_empty())
-            .map(ConnectorSecret::new),
-        id_token: raw
-            .id_token
-            .filter(|val| !val.trim().is_empty())
-            .map(ConnectorSecret::new),
-        token_type: raw.token_type.unwrap_or_else(|| "Bearer".to_owned()),
-        expires_in_secs: raw.expires_in,
-        scope: raw.scope,
+        access_token,
+        refresh_token,
+        id_token,
+        token_type,
+        expires_in_secs,
+        scope,
     })
+}
+
+/// Clé publique `JWK` prise en charge pour la validation cryptographique d'un `id_token` `OIDC`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OidcPublicKey {
+    /// Clé RSA `RS256` (`n` et `e` bruts big-endian).
+    Rsa {
+        /// Identifiant de clé (`kid`).
+        kid: String,
+        /// Module RSA brut.
+        n: Vec<u8>,
+        /// Exposant public RSA brut.
+        e: Vec<u8>,
+    },
+    /// Clé elliptique P-256 `ES256` (`x` et `y` 32 octets chacun).
+    EcP256 {
+        /// Identifiant de clé (`kid`).
+        kid: String,
+        /// Coordonnée X (32 octets).
+        x: Vec<u8>,
+        /// Coordonnée Y (32 octets).
+        y: Vec<u8>,
+    },
+    /// Clé `Ed25519` `EdDSA` (`x` 32 octets).
+    Ed25519 {
+        /// Identifiant de clé (`kid`).
+        kid: String,
+        /// Clé publique brute (32 octets).
+        x: Vec<u8>,
+    },
+}
+
+/// Ensemble de clés `JWKS` locales validées pour la vérification de signature `OIDC`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcJwkSet {
+    keys: Vec<OidcPublicKey>,
+}
+
+#[derive(Deserialize)]
+struct RawJwksDocument {
+    keys: Vec<RawJwkEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawJwkEntry {
+    kty: String,
+    kid: Option<String>,
+    n: Option<String>,
+    e: Option<String>,
+    crv: Option<String>,
+    x: Option<String>,
+    y: Option<String>,
+}
+
+impl OidcJwkSet {
+    /// Construit un ensemble `JWKS` à partir de clés déjà typées.
+    #[must_use]
+    pub const fn from_keys(keys: Vec<OidcPublicKey>) -> Self {
+        Self { keys }
+    }
+
+    /// Analyse un document JSON `JWKS` (`{ "keys": [...] }`).
+    ///
+    /// # Errors
+    /// Retourne [`ConnectorError::ContractViolation`] si le JSON ou les coordonnées `base64url`
+    /// sont invalides ou qu'aucune clé supportée n'est présente.
+    pub fn from_jwks_json(json_str: &str) -> Result<Self, ConnectorError> {
+        let doc: RawJwksDocument =
+            serde_json::from_str(json_str).map_err(|_| ConnectorError::ContractViolation {
+                reason: "document JWKS JSON invalide".to_owned(),
+            })?;
+        let mut keys = Vec::new();
+        for entry in doc.keys {
+            let Some(kid) = entry.kid.filter(|k| !k.trim().is_empty()) else {
+                continue;
+            };
+            match entry.kty.as_str() {
+                "RSA" => {
+                    if let (Some(n_b64), Some(e_b64)) = (entry.n, entry.e) {
+                        let n = URL_SAFE_NO_PAD.decode(n_b64).map_err(|_| {
+                            ConnectorError::ContractViolation {
+                                reason: "paramètre JWK RSA 'n' invalide".to_owned(),
+                            }
+                        })?;
+                        let e = URL_SAFE_NO_PAD.decode(e_b64).map_err(|_| {
+                            ConnectorError::ContractViolation {
+                                reason: "paramètre JWK RSA 'e' invalide".to_owned(),
+                            }
+                        })?;
+                        keys.push(OidcPublicKey::Rsa { kid, n, e });
+                    }
+                }
+                "EC" if entry.crv.as_deref() == Some("P-256") => {
+                    if let (Some(x_b64), Some(y_b64)) = (entry.x, entry.y) {
+                        let x = URL_SAFE_NO_PAD.decode(x_b64).map_err(|_| {
+                            ConnectorError::ContractViolation {
+                                reason: "paramètre JWK EC 'x' invalide".to_owned(),
+                            }
+                        })?;
+                        let y = URL_SAFE_NO_PAD.decode(y_b64).map_err(|_| {
+                            ConnectorError::ContractViolation {
+                                reason: "paramètre JWK EC 'y' invalide".to_owned(),
+                            }
+                        })?;
+                        keys.push(OidcPublicKey::EcP256 { kid, x, y });
+                    }
+                }
+                "OKP" if entry.crv.as_deref() == Some("Ed25519") => {
+                    if let Some(x_b64) = entry.x {
+                        let x = URL_SAFE_NO_PAD.decode(x_b64).map_err(|_| {
+                            ConnectorError::ContractViolation {
+                                reason: "paramètre JWK OKP 'x' invalide".to_owned(),
+                            }
+                        })?;
+                        keys.push(OidcPublicKey::Ed25519 { kid, x });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if keys.is_empty() {
+            return Err(ConnectorError::ContractViolation {
+                reason: "aucune clé JWKS exploitable (RSA/P-256/Ed25519)".to_owned(),
+            });
+        }
+        Ok(Self { keys })
+    }
+}
+
+/// Paramètres de validation cryptographique et sémantique d'un `id_token` `OIDC` (`REQ-DOC-007`, `R6`).
+#[derive(Debug, Clone)]
+pub struct OidcValidationConfig {
+    /// Fournisseur ciblé (`GoogleDrive` ou `OneDrive`).
+    pub provider: ConnectorProvider,
+    /// Client ID attendu dans `aud`.
+    pub expected_audience: String,
+    /// `nonce` attendu de la session `PKCE` (comparé en temps constant).
+    pub expected_nonce: String,
+    /// Émetteur explicite optionnel ; par défaut : Google (`accounts.google.com`) ou Microsoft
+    /// multilocataire (`https://login.microsoftonline.com/{tid}/v2.0`).
+    pub expected_issuer: Option<String>,
+    /// Tolérance d'horloge maximale en secondes.
+    pub clock_skew_secs: u64,
+    /// Horodatage courant injecté en millisecondes UTC.
+    pub now_ms: TimestampMs,
+}
+
+/// Résultat validé d'un `id_token` `OIDC`, incluant la liaison immuable [`ProviderPrincipalBinding`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedOidcIdentity {
+    /// Liaison immuable prête à être vérifiée/persistée sous le `connector_account_id`.
+    pub binding: ProviderPrincipalBinding,
+    /// Sujet brut (`sub` Google ou `oid` Microsoft).
+    pub subject: String,
+    /// Identifiant de tenant éventuel (`tid` Microsoft).
+    pub tenant_id: Option<String>,
+    /// Émetteur vérifié (`iss`).
+    pub issuer: String,
+    /// Expiration du jeton en secondes Epoch UTC.
+    pub expires_at_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct JwtHeader {
+    alg: String,
+    kid: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JwtAudience {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct OidcClaims {
+    iss: Option<String>,
+    sub: Option<String>,
+    aud: Option<JwtAudience>,
+    azp: Option<String>,
+    nonce: Option<String>,
+    exp: Option<u64>,
+    nbf: Option<u64>,
+    tid: Option<String>,
+    oid: Option<String>,
+}
+
+/// Valide la signature (`RS256`, `ES256`, `EdDSA` via `ring`) et tous les claims critiques
+/// (`iss`, `sub`, `aud`, `nonce`, `exp`, `nbf`, `tid`/`oid` Microsoft) d'un `id_token` `OIDC`,
+/// puis construit [`ProviderPrincipalBinding`] (`REQ-DOC-007`, `R6`).
+///
+/// # Errors
+/// Retourne [`ConnectorError::Unauthorized`] si la signature, l'expiration, le `nonce`,
+/// l'audience, l'émetteur ou les claims d'identité divergent ; [`ConnectorError::InvalidConfiguration`]
+/// si le fournisseur n'est pas un fournisseur OIDC (`Notion`).
+pub fn validate_oidc_id_token(
+    id_token: &ConnectorSecret,
+    jwks: &OidcJwkSet,
+    config: &OidcValidationConfig,
+) -> Result<ValidatedOidcIdentity, ConnectorError> {
+    if config.provider == ConnectorProvider::Notion {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "Notion n'utilise pas de jeton OIDC id_token en V1".to_owned(),
+        });
+    }
+    if config.expected_audience.trim().is_empty() || config.expected_nonce.trim().is_empty() {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "expected_audience et expected_nonce sont obligatoires".to_owned(),
+        });
+    }
+    let raw = id_token.expose_secret();
+    if raw.len() > MAX_OIDC_TOKEN_BYTES {
+        return Err(ConnectorError::Unauthorized {
+            reason: "id_token OIDC dépasse la taille maximale autorisée".to_owned(),
+        });
+    }
+
+    let mut parts = raw.split('.');
+    let (Some(header_b64), Some(claims_b64), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ConnectorError::Unauthorized {
+            reason: "format JWT id_token invalide (3 segments attendus)".to_owned(),
+        });
+    };
+
+    let header_bytes = URL_SAFE_NO_PAD
+        .decode(header_b64)
+        .map_err(|_| ConnectorError::Unauthorized {
+            reason: "en-tête JWT id_token illisible".to_owned(),
+        })?;
+    let header: JwtHeader =
+        serde_json::from_slice(&header_bytes).map_err(|_| ConnectorError::Unauthorized {
+            reason: "en-tête JSON id_token invalide".to_owned(),
+        })?;
+
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| ConnectorError::Unauthorized {
+            reason: "signature JWT base64url invalide".to_owned(),
+        })?;
+    let signed_input = format!("{header_b64}.{claims_b64}");
+
+    verify_jwt_signature(
+        &header.alg,
+        header.kid.as_deref(),
+        signed_input.as_bytes(),
+        &sig_bytes,
+        jwks,
+    )?;
+
+    let claims_bytes = URL_SAFE_NO_PAD
+        .decode(claims_b64)
+        .map_err(|_| ConnectorError::Unauthorized {
+            reason: "claims JWT base64url invalides".to_owned(),
+        })?;
+    let claims: OidcClaims =
+        serde_json::from_slice(&claims_bytes).map_err(|_| ConnectorError::Unauthorized {
+            reason: "claims JSON id_token invalides".to_owned(),
+        })?;
+
+    validate_oidc_claims(claims, config)
+}
+
+fn verify_jwt_signature(
+    alg: &str,
+    kid: Option<&str>,
+    signed_input: &[u8],
+    sig_bytes: &[u8],
+    jwks: &OidcJwkSet,
+) -> Result<(), ConnectorError> {
+    if alg.eq_ignore_ascii_case("none") {
+        return Err(ConnectorError::Unauthorized {
+            reason: "algorithme JWT 'none' strictement interdit".to_owned(),
+        });
+    }
+
+    let candidates: Vec<&OidcPublicKey> = match kid {
+        Some(expected_kid) => jwks
+            .keys
+            .iter()
+            .filter(|key| jwk_kid(key) == expected_kid)
+            .collect(),
+        None if jwks.keys.len() == 1 => jwks.keys.iter().collect(),
+        None => Vec::new(),
+    };
+
+    if candidates.is_empty() {
+        return Err(ConnectorError::Unauthorized {
+            reason: "aucune clé JWKS correspondante pour le kid du jeton".to_owned(),
+        });
+    }
+
+    for key in candidates {
+        let verified = match (alg, key) {
+            ("RS256", OidcPublicKey::Rsa { n, e, .. }) => {
+                RsaPublicKeyComponents { n, e }
+                    .verify(&RSA_PKCS1_2048_8192_SHA256, signed_input, sig_bytes)
+                    .is_ok()
+            }
+            ("ES256", OidcPublicKey::EcP256 { x, y, .. }) => {
+                if x.len() != 32 || y.len() != 32 {
+                    false
+                } else {
+                    let mut uncompressed = Vec::with_capacity(65);
+                    uncompressed.push(0x04);
+                    uncompressed.extend_from_slice(x);
+                    uncompressed.extend_from_slice(y);
+                    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &uncompressed)
+                        .verify(signed_input, sig_bytes)
+                        .is_ok()
+                }
+            }
+            ("EdDSA", OidcPublicKey::Ed25519 { x, .. }) => {
+                UnparsedPublicKey::new(&ED25519, x)
+                    .verify(signed_input, sig_bytes)
+                    .is_ok()
+            }
+            _ => false,
+        };
+        if verified {
+            return Ok(());
+        }
+    }
+
+    Err(ConnectorError::Unauthorized {
+        reason: "échec de vérification cryptographique de la signature id_token".to_owned(),
+    })
+}
+
+fn jwk_kid(key: &OidcPublicKey) -> &str {
+    match key {
+        OidcPublicKey::Rsa { kid, .. }
+        | OidcPublicKey::EcP256 { kid, .. }
+        | OidcPublicKey::Ed25519 { kid, .. } => kid,
+    }
+}
+
+fn validate_oidc_claims(
+    claims: OidcClaims,
+    config: &OidcValidationConfig,
+) -> Result<ValidatedOidcIdentity, ConnectorError> {
+    let now_secs = u64::try_from(config.now_ms.as_i64().max(0)).unwrap_or(0) / 1_000;
+    let exp = claims.exp.ok_or_else(|| ConnectorError::Unauthorized {
+        reason: "claim OIDC 'exp' absent".to_owned(),
+    })?;
+    if now_secs >= exp.saturating_add(config.clock_skew_secs) {
+        return Err(ConnectorError::Unauthorized {
+            reason: "id_token OIDC expiré".to_owned(),
+        });
+    }
+    if let Some(nbf) = claims.nbf
+        && now_secs.saturating_add(config.clock_skew_secs) < nbf
+    {
+        return Err(ConnectorError::Unauthorized {
+            reason: "id_token OIDC pas encore valide (nbf)".to_owned(),
+        });
+    }
+
+    let nonce = claims.nonce.ok_or_else(|| ConnectorError::Unauthorized {
+        reason: "claim OIDC 'nonce' absent".to_owned(),
+    })?;
+    if !ct_eq_str(&nonce, &config.expected_nonce) {
+        return Err(ConnectorError::Unauthorized {
+            reason: "claim OIDC 'nonce' divergent".to_owned(),
+        });
+    }
+
+    validate_oidc_audience(claims.aud.as_ref(), claims.azp.as_deref(), &config.expected_audience)?;
+
+    let issuer = claims
+        .iss
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ConnectorError::Unauthorized {
+            reason: "claim OIDC 'iss' absent".to_owned(),
+        })?;
+
+    match config.provider {
+        ConnectorProvider::GoogleDrive => {
+            let iss_ok = match &config.expected_issuer {
+                Some(expected) => issuer == *expected,
+                None => issuer == "https://accounts.google.com" || issuer == "accounts.google.com",
+            };
+            if !iss_ok {
+                return Err(ConnectorError::Unauthorized {
+                    reason: format!("émetteur Google OIDC invalide : {issuer}"),
+                });
+            }
+            let sub = claims
+                .sub
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ConnectorError::Unauthorized {
+                    reason: "claim Google OIDC 'sub' absent".to_owned(),
+                })?;
+            let binding = ProviderPrincipalBinding::new(
+                ConnectorProvider::GoogleDrive,
+                issuer.clone(),
+                PrincipalSubjectType::User,
+                sub.clone(),
+                None,
+            )?;
+            Ok(ValidatedOidcIdentity {
+                binding,
+                subject: sub,
+                tenant_id: None,
+                issuer,
+                expires_at_secs: exp,
+            })
+        }
+        ConnectorProvider::OneDrive => {
+            let tid = claims
+                .tid
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ConnectorError::Unauthorized {
+                    reason: "claim Microsoft OIDC 'tid' absent".to_owned(),
+                })?;
+            let oid = claims
+                .oid
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ConnectorError::Unauthorized {
+                    reason: "claim Microsoft OIDC 'oid' absent".to_owned(),
+                })?;
+            let expected_issuer = config
+                .expected_issuer
+                .clone()
+                .unwrap_or_else(|| format!("https://login.microsoftonline.com/{tid}/v2.0"));
+            if issuer != expected_issuer {
+                return Err(ConnectorError::Unauthorized {
+                    reason: format!(
+                        "émetteur Microsoft OIDC incohérent avec tid (attendu={expected_issuer}, observé={issuer})"
+                    ),
+                });
+            }
+            let binding = ProviderPrincipalBinding::new(
+                ConnectorProvider::OneDrive,
+                issuer.clone(),
+                PrincipalSubjectType::User,
+                oid.clone(),
+                Some(tid.clone()),
+            )?;
+            Ok(ValidatedOidcIdentity {
+                binding,
+                subject: oid,
+                tenant_id: Some(tid),
+                issuer,
+                expires_at_secs: exp,
+            })
+        }
+        ConnectorProvider::Notion => Err(ConnectorError::InvalidConfiguration {
+            reason: "Notion n'utilise pas de jeton OIDC".to_owned(),
+        }),
+    }
+}
+
+fn validate_oidc_audience(
+    aud: Option<&JwtAudience>,
+    azp: Option<&str>,
+    expected_aud: &str,
+) -> Result<(), ConnectorError> {
+    let Some(audience) = aud else {
+        return Err(ConnectorError::Unauthorized {
+            reason: "claim OIDC 'aud' absent".to_owned(),
+        });
+    };
+    match audience {
+        JwtAudience::Single(val) if val == expected_aud => Ok(()),
+        JwtAudience::Multiple(vals) if vals.iter().any(|v| v == expected_aud) => {
+            if vals.len() > 1 && azp != Some(expected_aud) {
+                return Err(ConnectorError::Unauthorized {
+                    reason: "claim OIDC 'azp' requis et concordant pour audience multiple"
+                        .to_owned(),
+                });
+            }
+            Ok(())
+        }
+        _ => Err(ConnectorError::Unauthorized {
+            reason: "claim OIDC 'aud' non concordant".to_owned(),
+        }),
+    }
 }

@@ -242,12 +242,14 @@ impl ProviderPrincipalBinding {
     }
 }
 
-/// Cohérence de capture d'un snapshot documentaire (`discovery-receipt.schema.json`).
+/// Cohérence de capture d'un snapshot documentaire (`discovery-receipt.schema.json`, `F013`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureConsistency {
-    /// Révision immuable ou lecture cohérente sans dérive observée.
+    /// Révision immuable confirmée entre métadonnées et téléchargement (`ETag`/révision concordant).
     ImmutableVersionCoherent,
+    /// Lecture multi-requêtes sans confirmation d'`ETag` concordant sur le téléchargement.
+    BestEffortMultiRequest,
     /// Cohérence non garantie par l'API fournisseur (ex. lecture multi-blocs sans snapshot atomique).
     Unverified,
     /// Mutation détectée en cours de lecture paginée.
@@ -264,6 +266,7 @@ pub struct ConnectorGrant {
     read_only: bool,
     expires_at_ms: Option<TimestampMs>,
     auth_generation: u64,
+    binding_digest: Option<Sha256Digest>,
     revoked: bool,
     access_token: ConnectorSecret,
 }
@@ -301,6 +304,7 @@ impl ConnectorGrant {
             read_only,
             expires_at_ms: None,
             auth_generation: 1,
+            binding_digest: None,
             revoked: false,
             access_token,
         })
@@ -317,6 +321,13 @@ impl ConnectorGrant {
     #[must_use]
     pub const fn with_auth_generation(mut self, auth_generation: u64) -> Self {
         self.auth_generation = auth_generation;
+        self
+    }
+
+    /// Attache l'empreinte de liaison du principal fournisseur (`specs/connectors.md:71`).
+    #[must_use]
+    pub const fn with_binding_digest(mut self, digest: Sha256Digest) -> Self {
+        self.binding_digest = Some(digest);
         self
     }
 
@@ -369,6 +380,12 @@ impl ConnectorGrant {
         self.auth_generation
     }
 
+    /// Empreinte de la liaison [`ProviderPrincipalBinding`] associée au mandat (`R6`).
+    #[must_use]
+    pub const fn binding_digest(&self) -> Option<Sha256Digest> {
+        self.binding_digest
+    }
+
     /// Indique si la révocation du mandat a déjà été observée (`REQ-DOC-009`).
     #[must_use]
     pub const fn is_revoked(&self) -> bool {
@@ -392,6 +409,7 @@ impl fmt::Debug for ConnectorGrant {
             .field("read_only", &self.read_only)
             .field("expires_at_ms", &self.expires_at_ms)
             .field("auth_generation", &self.auth_generation)
+            .field("binding_digest", &self.binding_digest)
             .field("revoked", &self.revoked)
             .field("access_token", &self.access_token)
             .finish()
@@ -456,6 +474,8 @@ pub struct DocumentProvenance {
     pub source_uri: String,
     /// Génération d'authentification sous laquelle la lecture a été réalisée.
     pub auth_generation: u64,
+    /// Empreinte canonique de la liaison de principal observée (`specs/connectors.md:71`).
+    pub binding_digest: Option<Sha256Digest>,
     /// Niveau de cohérence de capture observé.
     pub capture_consistency: CaptureConsistency,
     /// Version du normaliseur/extracteur.
@@ -488,7 +508,25 @@ pub struct DocumentListPage {
     pub has_more: bool,
     /// Horodatage d'observation en millisecondes UTC.
     pub observed_at_ms: TimestampMs,
-    /// Nombre d'éléments écartés car hors `allowed_roots` (sans exposer ni titre ni identifiant).
+    /// Nombre d'éléments écartés car hors périmètre (sans exposer ni titre ni identifiant).
+    pub filtered_out_of_scope_count: usize,
+}
+
+/// Page de résultats d'un relevé incrémental de changements (`REQ-DOC-005`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentChangesPage {
+    /// Ressources modifiées ou créées dans le périmètre autorisé.
+    pub changes: Vec<DocumentMetadata>,
+    /// Identifiants distants supprimés ou déplacés hors corbeille (`tombstones`).
+    pub tombstones: Vec<String>,
+    /// Curseur opaque de reprise ou delta pour la prochaine synchronisation.
+    pub next_cursor: Option<String>,
+    /// Indique si d'autres pages delta restent immédiatement disponibles.
+    pub has_more: bool,
+    /// Horodatage local d'observation en millisecondes UTC.
+    pub observed_at_ms: TimestampMs,
+    /// Nombre d'événements hors périmètre écartés sans exposition.
     pub filtered_out_of_scope_count: usize,
 }
 
@@ -506,6 +544,20 @@ pub struct ListDocumentsRequest {
     pub page_size: usize,
     /// Filtre de recherche textuel optionnel.
     pub query: Option<String>,
+}
+
+/// Requête de relevé incrémental des changements locaux sous une racine autorisée (`REQ-DOC-005`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListChangesRequest {
+    /// Racine autorisée observée.
+    pub root_id: String,
+    /// Conteneur éventuel (`drive_id` `OneDrive`, etc.).
+    pub container_id: Option<String>,
+    /// Curseur opaque précédemment persisté, ou `None` pour amorcer la synchronisation.
+    pub cursor: Option<String>,
+    /// Taille de page maximale demandée.
+    pub page_size: usize,
 }
 
 /// Requête ciblant les métadonnées d'un document précis.
@@ -689,7 +741,8 @@ pub enum ConnectorError {
         observed: String,
     },
 
-    /// Coupure ou expiration APRÈS envoi d'une requête d'écriture (`INV-019`..`INV-022`).
+    /// Coupure, expiration ou réponse non exploitable APRÈS envoi d'une requête d'écriture
+    /// (`INV-035`, `INV-037`, `AMB-07`, `REQ-REC-004`).
     ///
     /// Ne doit JAMAIS être convertie en succès ni suivie d'un retry automatique sans réconciliation.
     #[error("issue d'écriture inconnue après envoi ({operation}) : {reason}")]

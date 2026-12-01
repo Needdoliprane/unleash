@@ -2,21 +2,23 @@
 //! Adaptateur `Google Drive` API v3 (`REQ-DOC-001`..`011`).
 
 use serde::Deserialize;
-use unleash_domain::TimestampMs;
+use unleash_domain::{Sha256Digest, TimestampMs};
 
 use crate::providers::{
     BoxFuture, ConnectorConfig, DocumentConnector, ValidatedConnectorBase, WriteDispatch,
-    build_payload, build_provenance, build_write_result, ensure_item_in_scope,
-    filter_items_in_scope, is_supported_content_mime, verify_expected_revision,
+    WriteResultParams, build_payload, build_provenance, build_write_result, ensure_item_in_root,
+    filter_items_in_root, is_item_in_root, is_supported_content_mime, resolve_download_consistency,
+    url_without_query, validate_text_payload_utf8, verify_expected_revision,
 };
 use crate::types::{
-    CaptureConsistency, ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider,
-    DocumentListPage, DocumentMetadata, DocumentPayload, DocumentTargetRequest,
+    ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider, DocumentChangesPage,
+    DocumentListPage, DocumentMetadata, DocumentPayload, DocumentTargetRequest, ListChangesRequest,
     ListDocumentsRequest, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
 };
 
 const DRIVE_LIST_FIELDS: &str = "nextPageToken,files(id,name,mimeType,parents,modifiedTime,size,version,headRevisionId,webViewLink,driveId)";
 const DRIVE_FILE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,headRevisionId,webViewLink,driveId,capabilities";
+const DRIVE_CHANGES_FIELDS: &str = "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,version,headRevisionId,webViewLink,driveId,trashed))";
 
 /// Adaptateur du connecteur documentaire `Google Drive` v3.
 #[derive(Debug, Clone)]
@@ -48,9 +50,10 @@ impl GoogleDriveConnector {
             .size
             .as_deref()
             .and_then(|value| value.parse::<u64>().ok());
+        let clean_fallback = url_without_query(fallback_url);
         let source_uri = Some(
             self.base
-                .redact_uri(raw.web_view_link.as_deref(), fallback_url),
+                .redact_uri(raw.web_view_link.as_deref(), &clean_fallback),
         );
         let mut capabilities = vec![ConnectorCapability::Read];
         if !grant.is_read_only()
@@ -94,11 +97,94 @@ impl GoogleDriveConnector {
             .append_pair("supportsAllDrives", "true");
         let raw: RawDriveFile = self
             .base
-            .get_json(grant, url.clone(), &[], &request.document_id)
+            .get_json(grant, url.clone(), &[], &request.document_id, false)
             .await?;
         let meta = self.normalize_file(grant, raw, &url);
-        ensure_item_in_scope(grant, &meta)?;
+        ensure_item_in_root(
+            grant,
+            &request.root_id,
+            request.container_id.as_deref(),
+            &meta,
+        )?;
         Ok((meta, url))
+    }
+
+    fn build_download_url(
+        &self,
+        document_id: &str,
+        mime_type: Option<&str>,
+    ) -> Result<url::Url, ConnectorError> {
+        match mime_type {
+            Some(
+                "application/vnd.google-apps.document"
+                | "application/vnd.google-apps.presentation",
+            ) => {
+                let mut u = self
+                    .base
+                    .endpoint_url(false, &format!("files/{document_id}/export"))?;
+                u.query_pairs_mut().append_pair("mimeType", "text/plain");
+                Ok(u)
+            }
+            Some("application/vnd.google-apps.spreadsheet") => {
+                let mut u = self
+                    .base
+                    .endpoint_url(false, &format!("files/{document_id}/export"))?;
+                u.query_pairs_mut().append_pair("mimeType", "text/csv");
+                Ok(u)
+            }
+            _ => {
+                let mut u = self
+                    .base
+                    .endpoint_url(false, &format!("files/{document_id}"))?;
+                u.query_pairs_mut()
+                    .append_pair("alt", "media")
+                    .append_pair("supportsAllDrives", "true");
+                Ok(u)
+            }
+        }
+    }
+
+    fn normalize_changes_batch(
+        &self,
+        grant: &ConnectorGrant,
+        root_id: &str,
+        raw_changes: Vec<RawDriveChange>,
+        fallback_url: &url::Url,
+    ) -> (Vec<DocumentMetadata>, Vec<String>, usize) {
+        let mut changes = Vec::new();
+        let mut tombstones = Vec::new();
+        let mut filtered = 0_usize;
+
+        for change in raw_changes {
+            if change.removed.unwrap_or(false) {
+                if let Some(file) = change.file {
+                    let meta = self.normalize_file(grant, file, fallback_url);
+                    if is_item_in_root(grant, root_id, &meta.remote_id, &meta.parent_ids) {
+                        tombstones.push(meta.remote_id);
+                    } else {
+                        filtered = filtered.saturating_add(1);
+                    }
+                } else if let Some(file_id) = change.file_id.filter(|s| !s.trim().is_empty()) {
+                    tombstones.push(file_id);
+                }
+                continue;
+            }
+            if let Some(file) = change.file {
+                let trashed = file.trashed.unwrap_or(false);
+                let meta = self.normalize_file(grant, file, fallback_url);
+                if !is_item_in_root(grant, root_id, &meta.remote_id, &meta.parent_ids) {
+                    filtered = filtered.saturating_add(1);
+                } else if trashed {
+                    tombstones.push(meta.remote_id);
+                } else {
+                    changes.push(meta);
+                }
+            } else if let Some(file_id) = change.file_id.filter(|s| !s.trim().is_empty()) {
+                tombstones.push(file_id);
+            }
+        }
+
+        (changes, tombstones, filtered)
     }
 }
 
@@ -115,6 +201,7 @@ impl DocumentConnector for GoogleDriveConnector {
         Box::pin(async move {
             let observed_at_ms = self.base.validate_list(grant, &request)?;
             let mut url = self.base.endpoint_url(false, "files")?;
+            let escaped_root = escape_drive_query_literal(&request.root_id);
             let q = match request
                 .query
                 .as_deref()
@@ -122,14 +209,10 @@ impl DocumentConnector for GoogleDriveConnector {
                 .filter(|s| !s.is_empty())
             {
                 Some(term) => format!(
-                    "'{}' in parents and trashed = false and name contains '{}'",
-                    request.root_id.replace('\'', "\\'"),
-                    term.replace('\'', "\\'")
+                    "'{escaped_root}' in parents and trashed = false and name contains '{}'",
+                    escape_drive_query_literal(term)
                 ),
-                None => format!(
-                    "'{}' in parents and trashed = false",
-                    request.root_id.replace('\'', "\\'")
-                ),
+                None => format!("'{escaped_root}' in parents and trashed = false"),
             };
             {
                 let mut pairs = url.query_pairs_mut();
@@ -146,19 +229,87 @@ impl DocumentConnector for GoogleDriveConnector {
 
             let raw: RawDriveList = self
                 .base
-                .get_json(grant, url.clone(), &[], &request.root_id)
+                .get_json(
+                    grant,
+                    url.clone(),
+                    &[],
+                    &request.root_id,
+                    request.cursor.is_some(),
+                )
                 .await?;
             let normalized: Vec<DocumentMetadata> = raw
                 .files
                 .into_iter()
                 .map(|file| self.normalize_file(grant, file, &url))
                 .collect();
-            let (items, filtered_out_of_scope_count) = filter_items_in_scope(grant, normalized);
+            let (items, filtered_out_of_scope_count) =
+                filter_items_in_root(grant, &request.root_id, normalized);
             let has_more = raw.next_page_token.is_some();
 
             Ok(DocumentListPage {
                 items,
                 next_cursor: raw.next_page_token,
+                has_more,
+                observed_at_ms,
+                filtered_out_of_scope_count,
+            })
+        })
+    }
+
+    fn list_changes<'a>(
+        &'a self,
+        grant: &'a ConnectorGrant,
+        request: ListChangesRequest,
+    ) -> BoxFuture<'a, Result<DocumentChangesPage, ConnectorError>> {
+        Box::pin(async move {
+            let observed_at_ms = self.base.validate_changes(grant, &request)?;
+            let Some(page_token) = &request.cursor else {
+                let mut url = self.base.endpoint_url(false, "changes/startPageToken")?;
+                url.query_pairs_mut().append_pair("supportsAllDrives", "true");
+                let start: RawDriveStartPageToken = self
+                    .base
+                    .get_json(grant, url, &[], &request.root_id, false)
+                    .await?;
+                if start.start_page_token.trim().is_empty() {
+                    return Err(ConnectorError::ContractViolation {
+                        reason: "startPageToken Google Drive vide".to_owned(),
+                    });
+                }
+                return Ok(DocumentChangesPage {
+                    changes: Vec::new(),
+                    tombstones: Vec::new(),
+                    next_cursor: Some(start.start_page_token),
+                    has_more: false,
+                    observed_at_ms,
+                    filtered_out_of_scope_count: 0,
+                });
+            };
+
+            let mut url = self.base.endpoint_url(false, "changes")?;
+            url.query_pairs_mut()
+                .append_pair("pageToken", page_token)
+                .append_pair("pageSize", &request.page_size.to_string())
+                .append_pair("fields", DRIVE_CHANGES_FIELDS)
+                .append_pair("supportsAllDrives", "true")
+                .append_pair("includeItemsFromAllDrives", "true");
+
+            let raw: RawDriveChangesList = self
+                .base
+                .get_json(grant, url.clone(), &[], &request.root_id, true)
+                .await?;
+            let (changes, tombstones, filtered_out_of_scope_count) = self.normalize_changes_batch(
+                grant,
+                &request.root_id,
+                raw.changes,
+                &url,
+            );
+            let has_more = raw.next_page_token.is_some();
+            let next_cursor = raw.next_page_token.or(raw.new_start_page_token);
+
+            Ok(DocumentChangesPage {
+                changes,
+                tombstones,
+                next_cursor,
                 has_more,
                 observed_at_ms,
                 filtered_out_of_scope_count,
@@ -191,38 +342,22 @@ impl DocumentConnector for GoogleDriveConnector {
                 container_id: request.container_id.clone(),
             };
             let (meta, meta_url) = self.fetch_metadata(grant, &target_req).await?;
+            if !meta.supported_content {
+                return Err(ConnectorError::UnsupportedFormat {
+                    reason: meta
+                        .unsupported_reason
+                        .clone()
+                        .unwrap_or_else(|| "contenu binaire non pris en charge".to_owned()),
+                });
+            }
             verify_expected_revision(
                 request.expected_revision.as_deref(),
                 meta.remote_revision_or_etag.as_deref(),
             )?;
 
-            let download_url = match meta.mime_type.as_deref() {
-                Some("application/vnd.google-apps.document") => {
-                    let mut u = self
-                        .base
-                        .endpoint_url(false, &format!("files/{}/export", request.document_id))?;
-                    u.query_pairs_mut().append_pair("mimeType", "text/plain");
-                    u
-                }
-                Some("application/vnd.google-apps.spreadsheet") => {
-                    let mut u = self
-                        .base
-                        .endpoint_url(false, &format!("files/{}/export", request.document_id))?;
-                    u.query_pairs_mut().append_pair("mimeType", "text/csv");
-                    u
-                }
-                _ => {
-                    let mut u = self
-                        .base
-                        .endpoint_url(false, &format!("files/{}", request.document_id))?;
-                    u.query_pairs_mut()
-                        .append_pair("alt", "media")
-                        .append_pair("supportsAllDrives", "true");
-                    u
-                }
-            };
-
-            let (bytes, sha256, _) = self
+            let download_url =
+                self.build_download_url(&request.document_id, meta.mime_type.as_deref())?;
+            let (bytes, sha256, download_headers) = self
                 .base
                 .download_bounded(
                     grant,
@@ -232,33 +367,30 @@ impl DocumentConnector for GoogleDriveConnector {
                     request.max_bytes,
                 )
                 .await?;
+            validate_text_payload_utf8(meta.mime_type.as_deref(), &bytes)?;
 
+            let mut warnings = Vec::new();
+            let consistency = resolve_download_consistency(
+                &meta,
+                &download_headers,
+                request.expected_revision.as_deref(),
+                &mut warnings,
+            )?;
+
+            let clean_meta_fallback = url_without_query(&meta_url);
             let source_uri = meta
                 .source_uri
                 .clone()
-                .unwrap_or_else(|| self.base.redact_uri(None, &meta_url));
-            let consistency = if meta.remote_revision_or_etag.is_some() {
-                CaptureConsistency::ImmutableVersionCoherent
-            } else {
-                CaptureConsistency::Unverified
-            };
+                .unwrap_or_else(|| self.base.redact_uri(None, &clean_meta_fallback));
             let provenance = build_provenance(
                 &meta,
+                grant,
                 sha256,
                 bytes.len(),
                 retrieved_at_ms,
                 source_uri,
-                grant.auth_generation(),
                 consistency,
             );
-            let mut warnings = Vec::new();
-            if !meta.supported_content {
-                warnings.push(
-                    meta.unsupported_reason
-                        .clone()
-                        .unwrap_or_else(|| "contenu binaire non parsable".to_owned()),
-                );
-            }
             Ok(build_payload(meta, provenance, bytes, warnings))
         })
     }
@@ -270,6 +402,20 @@ impl DocumentConnector for GoogleDriveConnector {
     ) -> BoxFuture<'a, Result<WriteDocumentResult, ConnectorError>> {
         Box::pin(async move {
             let written_at_ms = self.base.validate_write(grant, &request)?;
+            if let Some(target_id) = &request.target_id {
+                let target_req = DocumentTargetRequest {
+                    root_id: request.root_id.clone(),
+                    document_id: target_id.clone(),
+                    container_id: request.container_id.clone(),
+                };
+                let _ = self.fetch_metadata(grant, &target_req).await?;
+            }
+
+            let operation = if request.target_id.is_some() {
+                "write_update"
+            } else {
+                "write_create"
+            };
             let (method, mut url) = match &request.target_id {
                 Some(file_id) => (
                     reqwest::Method::PATCH,
@@ -284,16 +430,32 @@ impl DocumentConnector for GoogleDriveConnector {
                 .append_pair("uploadType", "media")
                 .append_pair("supportsAllDrives", "true");
 
+            let content_sha256 = Sha256Digest::from_bytes(&request.body);
+            let byte_len = request.body.len();
+            let WriteDocumentRequest {
+                root_id,
+                target_id,
+                content_type,
+                body,
+                expected_revision,
+                idempotency_key,
+                ..
+            } = request;
+
+            let resource_hint = target_id.as_deref().unwrap_or(root_id.as_str());
             let (resp_bytes, _) = self
                 .base
                 .dispatch_write(
                     grant,
-                    &request,
                     WriteDispatch {
                         method,
                         url: url.clone(),
-                        body_bytes: request.body.clone(),
-                        content_type: &request.content_type,
+                        body_bytes: body,
+                        content_type: &content_type,
+                        operation,
+                        resource_hint,
+                        idempotency_key: &idempotency_key,
+                        expected_revision: expected_revision.as_deref(),
                         extra_headers: &[],
                     },
                 )
@@ -301,30 +463,46 @@ impl DocumentConnector for GoogleDriveConnector {
 
             let parsed: RawDriveWriteResponse =
                 serde_json::from_slice(&resp_bytes).map_err(|_| {
-                    ConnectorError::ContractViolation {
-                        reason: "réponse JSON écriture Google Drive invalide".to_owned(),
+                    ConnectorError::OutcomeUnknown {
+                        operation: operation.to_owned(),
+                        reason: "réponse JSON écriture Google Drive illisible après dispatch"
+                            .to_owned(),
                     }
                 })?;
             let remote_id = parsed
                 .id
-                .or_else(|| request.target_id.clone())
-                .ok_or_else(|| ConnectorError::ContractViolation {
-                    reason: "identifiant absent de la réponse d'écriture Google Drive".to_owned(),
+                .filter(|id| !id.trim().is_empty())
+                .or(target_id)
+                .ok_or_else(|| ConnectorError::OutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: "identifiant absent de la réponse d'écriture Google Drive après dispatch"
+                        .to_owned(),
                 })?;
             let rev = parsed.version.or(parsed.head_revision_id);
-            let source_uri = self.base.redact_uri(parsed.web_view_link.as_deref(), &url);
+            let clean_fallback = url_without_query(&url);
+            let source_uri = self
+                .base
+                .redact_uri(parsed.web_view_link.as_deref(), &clean_fallback);
 
             Ok(build_write_result(
                 ConnectorProvider::GoogleDrive,
                 grant,
-                remote_id,
-                rev,
-                &request,
-                written_at_ms,
-                source_uri,
+                WriteResultParams {
+                    remote_id,
+                    remote_revision_or_etag: rev,
+                    content_sha256,
+                    byte_len,
+                    written_at_ms,
+                    source_uri,
+                    idempotency_key,
+                },
             ))
         })
     }
+}
+
+fn escape_drive_query_literal(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
 #[derive(Deserialize)]
@@ -333,6 +511,29 @@ struct RawDriveList {
     next_page_token: Option<String>,
     #[serde(default)]
     files: Vec<RawDriveFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDriveStartPageToken {
+    start_page_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDriveChangesList {
+    next_page_token: Option<String>,
+    new_start_page_token: Option<String>,
+    #[serde(default)]
+    changes: Vec<RawDriveChange>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDriveChange {
+    file_id: Option<String>,
+    removed: Option<bool>,
+    file: Option<RawDriveFile>,
 }
 
 #[derive(Deserialize)]
@@ -354,6 +555,7 @@ struct RawDriveFile {
     head_revision_id: Option<String>,
     web_view_link: Option<String>,
     drive_id: Option<String>,
+    trashed: Option<bool>,
     capabilities: Option<RawDriveCapabilities>,
 }
 

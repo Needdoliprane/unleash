@@ -10,7 +10,8 @@
 //! - `unleash-domain` et `unleash-protocol` (identités, horloge, empreintes `SHA-256`,
 //!   canonisation `RFC 8785`, projection d'erreurs IPC).
 //! - `reqwest` (`rustls`, sans features par défaut), `tokio`, `serde`, `serde_json`, `sha2`,
-//!   `hex`, `base64`, `getrandom`, `subtle`, `secrecy`, `zeroize`, `thiserror`, `tracing`, `url`, `uuid`.
+//!   `ring` (`OIDC`/`JWKS`), `base64`, `getrandom`, `subtle`, `secrecy`, `zeroize`, `thiserror`,
+//!   `tracing`, `url`.
 //! - Aucun état métier alternatif, aucun accès `SQLite` (`rusqlite`/`sqlx`), ni dépendance vers
 //!   `unleash-store`, `unleash-daemon` ou `unleash-client`.
 
@@ -25,9 +26,11 @@ pub mod types;
 
 pub use oauth::{
     DEFAULT_AUTH_SESSION_TTL_MS, LoopbackCallbackListener, LoopbackHost, OAuthAuthorizationCode,
-    OAuthAuthorizationConfig, OAuthTokenSet, PkceAuthorizationSession, build_authorization_url,
+    OAuthAuthorizationConfig, OAuthTokenSet, OidcJwkSet, OidcPublicKey, OidcValidationConfig,
+    PkceAuthorizationSession, ValidatedOidcIdentity, build_authorization_url,
     exchange_authorization_code, generate_pkce_session, refresh_access_token,
-    validate_loopback_redirect_uri, verify_oauth_callback,
+    resolve_effective_client_profile, validate_loopback_redirect_uri, validate_oidc_id_token,
+    verify_oauth_callback,
 };
 pub use policy::{
     ABSOLUTE_MAX_DOCUMENT_BYTES, DEFAULT_MAX_DOCUMENT_BYTES, EndpointSecurityPolicy,
@@ -40,7 +43,8 @@ pub use providers::{
 };
 pub use types::{
     CaptureConsistency, ClientProfile, ConnectorCapability, ConnectorError, ConnectorGrant,
-    ConnectorProvider, ConnectorSecret, DocumentListPage, DocumentMetadata, DocumentPayload,
-    DocumentProvenance, DocumentTargetRequest, ListDocumentsRequest, PrincipalSubjectType,
-    ProviderPrincipalBinding, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
+    ConnectorProvider, ConnectorSecret, DocumentChangesPage, DocumentListPage, DocumentMetadata,
+    DocumentPayload, DocumentProvenance, DocumentTargetRequest, ListChangesRequest,
+    ListDocumentsRequest, PrincipalSubjectType, ProviderPrincipalBinding, ReadDocumentRequest,
+    WriteDocumentRequest, WriteDocumentResult,
 };

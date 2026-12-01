@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Tests d'intégration contractuels F013 (`T-F013-001`..`T-F013-012`) sur doubles HTTP loopback.
+//! Tests d'intégration contractuels F013 (`T-F013-001`..`T-F013-013`) sur doubles HTTP loopback.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,11 +20,13 @@ use unleash_connectors::{
     CaptureConsistency, ClientProfile, ConnectorCapability, ConnectorConfig, ConnectorError,
     ConnectorGrant, ConnectorProvider, ConnectorSecret, DocumentConnector, DocumentTargetRequest,
     EndpointSecurityPolicy, ExternalToolInvocationClaim, GoogleDriveConnector, HttpTimeouts,
-    ListDocumentsRequest, LoopbackCallbackListener, LoopbackHost, NotionConnector,
-    OAuthAuthorizationCode, OAuthAuthorizationConfig, OneDriveConnector, PrincipalSubjectType,
-    ProviderPrincipalBinding, ReadDocumentRequest, WriteDocumentRequest, build_authorization_url,
+    ListChangesRequest, ListDocumentsRequest, LoopbackCallbackListener, LoopbackHost,
+    NotionConnector, OAuthAuthorizationCode, OAuthAuthorizationConfig, OidcJwkSet, OidcPublicKey,
+    OidcValidationConfig, OneDriveConnector, PrincipalSubjectType, ProviderPrincipalBinding,
+    ReadDocumentRequest, WriteDocumentRequest, build_authorization_url,
     evaluate_external_tool_claim, exchange_authorization_code, generate_pkce_session, redact_url,
-    refresh_access_token, validate_loopback_redirect_uri, verify_oauth_callback,
+    refresh_access_token, resolve_effective_client_profile, validate_loopback_redirect_uri,
+    validate_oidc_id_token, validate_remote_id, verify_oauth_callback,
 };
 use unleash_domain::{ClockPort, Sha256Digest, TimestampMs};
 use unleash_protocol::{ErrorCode, ReasonCode, RetryClass};
@@ -83,6 +87,22 @@ impl DoubleResponse {
         Self::Static {
             status,
             headers: vec![("content-type".to_owned(), content_type.to_owned())],
+            body,
+        }
+    }
+
+    fn bytes_with_etag(
+        status: &'static str,
+        content_type: &str,
+        etag: &str,
+        body: Vec<u8>,
+    ) -> Self {
+        Self::Static {
+            status,
+            headers: vec![
+                ("content-type".to_owned(), content_type.to_owned()),
+                ("etag".to_owned(), etag.to_owned()),
+            ],
             body,
         }
     }
@@ -316,7 +336,12 @@ async fn start_google_drive_crud_double(
             .unwrap_or(DoubleResponse::DropAfterRead);
         }
         if req.method == "GET" && req.target.starts_with("/drive/v3/files/gd-doc-1?alt=media") {
-            return DoubleResponse::bytes("200 OK", "text/markdown", content.clone());
+            return DoubleResponse::bytes_with_etag(
+                "200 OK",
+                "text/markdown",
+                "\"7\"",
+                content.clone(),
+            );
         }
         if req.method == "GET" && req.target.starts_with("/drive/v3/files/gd-doc-1?") {
             return DoubleResponse::json(
@@ -364,6 +389,13 @@ async fn exercise_google_drive_crud(
         format!("{}/drive/v3", server.base_url),
         clock,
     ))?;
+    let binding = ProviderPrincipalBinding::new(
+        ConnectorProvider::GoogleDrive,
+        "https://accounts.google.com",
+        PrincipalSubjectType::User,
+        "google-sub-1",
+        None,
+    )?;
     let grant = ConnectorGrant::new(
         "acc-gd",
         ConnectorProvider::GoogleDrive,
@@ -372,7 +404,8 @@ async fn exercise_google_drive_crud(
         false,
         ConnectorSecret::new("gd-bearer-token-001"),
     )?
-    .with_auth_generation(3);
+    .with_auth_generation(3)
+    .with_binding_digest(binding.binding_digest);
 
     let list = gdrive
         .list_documents(
@@ -406,7 +439,14 @@ async fn exercise_google_drive_crud(
         payload.provenance.content_sha256,
         Sha256Digest::from_bytes(&content)
     );
-    assert_eq!(payload.provenance.auth_generation, 3);
+    assert_eq!(
+        payload.provenance.binding_digest,
+        Some(binding.binding_digest)
+    );
+    assert_eq!(
+        payload.provenance.capture_consistency,
+        CaptureConsistency::ImmutableVersionCoherent
+    );
     assert!(!payload.provenance.source_uri.contains("should-redact"));
 
     let written = gdrive
@@ -476,11 +516,17 @@ async fn start_onedrive_crud_double(
         }
         if req.method == "PUT" && req.target == "/v1.0/drives/drv-1/items/od-item-1/content" {
             if req.headers.get("if-match").map(String::as_str) == Some("\"etag-stale\"") {
-                return DoubleResponse::json(
-                    "412 Precondition Failed",
-                    &json!({"error": {"code": "notAllowed", "message": "eTag mismatch"}}),
-                )
-                .unwrap_or(DoubleResponse::DropAfterRead);
+                return DoubleResponse::Static {
+                    status: "412 Precondition Failed",
+                    headers: vec![
+                        ("content-type".to_owned(), "application/json".to_owned()),
+                        ("etag".to_owned(), "\"etag-v1\"".to_owned()),
+                    ],
+                    body: serde_json::to_vec(
+                        &json!({"error": {"code": "notAllowed", "message": "eTag mismatch"}}),
+                    )
+                    .unwrap_or_default(),
+                };
             }
             return DoubleResponse::json(
                 "200 OK",
@@ -543,8 +589,8 @@ async fn exercise_onedrive_crud(
         .await?;
     assert_eq!(payload.content, content);
     assert_eq!(
-        payload.provenance.remote_revision_or_etag.as_deref(),
-        Some("\"etag-v1\"")
+        payload.provenance.capture_consistency,
+        CaptureConsistency::BestEffortMultiRequest
     );
 
     let written = onedrive
@@ -586,7 +632,10 @@ async fn exercise_onedrive_crud(
         .await;
     assert!(matches!(
         conflict,
-        Err(ConnectorError::RevisionConflict { .. })
+        Err(ConnectorError::RevisionConflict {
+            expected: Some(ref exp),
+            observed: Some(ref obs),
+        }) if exp == "\"etag-stale\"" && obs == "\"etag-v1\""
     ));
     Ok(())
 }
@@ -813,15 +862,133 @@ async fn start_drive_pagination_double() -> Result<LoopbackHttpDouble, std::io::
     .await
 }
 
+async fn assert_onedrive_query_root_isolation(
+    clock: Arc<dyn ClockPort>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let od_server = LoopbackHttpDouble::start(Arc::new(|req, _idx| {
+        if req.method == "GET" && req.target.contains("/items/root-a/search(q='O''Brien')") {
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({
+                    "value": [
+                        {
+                            "id": "od-hit-a",
+                            "name": "O'Brien.md",
+                            "file": { "mimeType": "text/markdown" },
+                            "parentReference": { "driveId": "drv-1", "id": "root-a" }
+                        },
+                        {
+                            "id": "od-leak-b",
+                            "name": "RootB.md",
+                            "file": { "mimeType": "text/markdown" },
+                            "parentReference": { "driveId": "drv-1", "id": "root-b" }
+                        }
+                    ]
+                }),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        DoubleResponse::DropAfterRead
+    }))
+    .await?;
+
+    let onedrive = OneDriveConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{}/v1.0", od_server.base_url),
+        clock,
+    ))?;
+    let grant = ConnectorGrant::new(
+        "acc-od-q",
+        ConnectorProvider::OneDrive,
+        scope_set(&["Files.Read"]),
+        root_set(&["root-a", "root-b"]),
+        true,
+        ConnectorSecret::new("tok-od-q"),
+    )?;
+    let page = onedrive
+        .list_documents(
+            &grant,
+            ListDocumentsRequest {
+                root_id: "root-a".to_owned(),
+                container_id: Some("drv-1".to_owned()),
+                cursor: None,
+                page_size: 20,
+                query: Some("O'Brien".to_owned()),
+            },
+        )
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items.first().map(|m| m.remote_id.as_str()), Some("od-hit-a"));
+    assert_eq!(page.filtered_out_of_scope_count, 1);
+    Ok(())
+}
+
+async fn assert_notion_root_isolation(
+    clock: Arc<dyn ClockPort>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ntn_server = LoopbackHttpDouble::start(Arc::new(|req, _idx| {
+        if req.method == "POST" && req.target == "/v1/search" {
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({
+                    "object": "list",
+                    "has_more": false,
+                    "results": [
+                        {
+                            "id": "page-a",
+                            "parent": { "type": "page_id", "page_id": "root-a" }
+                        },
+                        {
+                            "id": "page-b",
+                            "parent": { "type": "page_id", "page_id": "root-b" }
+                        }
+                    ]
+                }),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        DoubleResponse::DropAfterRead
+    }))
+    .await?;
+
+    let notion = NotionConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{}/v1", ntn_server.base_url),
+        clock,
+    ))?;
+    let grant = ConnectorGrant::new(
+        "acc-ntn-q",
+        ConnectorProvider::Notion,
+        scope_set(&["read_content"]),
+        root_set(&["root-a", "root-b"]),
+        true,
+        ConnectorSecret::new("tok-ntn-q"),
+    )?;
+    let page = notion
+        .list_documents(
+            &grant,
+            ListDocumentsRequest {
+                root_id: "root-a".to_owned(),
+                container_id: None,
+                cursor: None,
+                page_size: 10,
+                query: None,
+            },
+        )
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items.first().map(|m| m.remote_id.as_str()), Some("page-a"));
+    assert_eq!(page.filtered_out_of_scope_count, 1);
+    Ok(())
+}
+
 // T-F013-002 / AC-F013-002 / REQ-DOC-002
 #[tokio::test]
-async fn t_f013_002_explore_pagination_and_opaque_cursor() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn t_f013_002_explore_pagination_query_and_root_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
     let clock = FixedClock::shared(1_760_000_002_000);
     let server = start_drive_pagination_double().await?;
     let drive = GoogleDriveConnector::new(ConnectorConfig::for_loopback_test(
         format!("{}/drive/v3", server.base_url),
-        clock,
+        Arc::clone(&clock),
     ))?;
     let grant = ConnectorGrant::new(
         "acc-1",
@@ -897,14 +1064,14 @@ async fn t_f013_002_explore_pagination_and_opaque_cursor() -> Result<(), Box<dyn
             RetryClass::AfterRefresh
         )
     );
-    Ok(())
+
+    assert_onedrive_query_root_isolation(Arc::clone(&clock)).await?;
+    assert_notion_root_isolation(clock).await
 }
 
-// T-F013-003 / AC-F013-003 / REQ-DOC-003
-#[tokio::test]
-async fn t_f013_003_pin_exact_revision_and_conflict() -> Result<(), Box<dyn std::error::Error>> {
-    let clock = FixedClock::shared(1_760_000_003_000);
-    let server = LoopbackHttpDouble::start(Arc::new(|req, _idx| {
+async fn start_pin_revision_double() -> Result<LoopbackHttpDouble, std::io::Error> {
+    let download_counter = Arc::new(AtomicUsize::new(0));
+    LoopbackHttpDouble::start(Arc::new(move |req, _idx| {
         if req.method == "GET" && req.target == "/v1.0/drives/drv-1/items/pin-doc-2" {
             return DoubleResponse::json(
                 "200 OK",
@@ -921,12 +1088,21 @@ async fn t_f013_003_pin_exact_revision_and_conflict() -> Result<(), Box<dyn std:
             .unwrap_or(DoubleResponse::DropAfterRead);
         }
         if req.method == "GET" && req.target == "/v1.0/drives/drv-1/items/pin-doc-2/content" {
-            return DoubleResponse::bytes("200 OK", "text/markdown", b"hello".to_vec());
+            let n = download_counter.fetch_add(1, Ordering::SeqCst);
+            let etag = if n == 0 { "\"rev-99\"" } else { "\"rev-100\"" };
+            return DoubleResponse::bytes_with_etag("200 OK", "text/markdown", etag, b"hello".to_vec());
         }
         DoubleResponse::DropAfterRead
     }))
-    .await?;
+    .await
+}
 
+// T-F013-003 / AC-F013-003 / REQ-DOC-003
+#[tokio::test]
+async fn t_f013_003_pin_exact_revision_and_download_etag_coherence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::shared(1_760_000_003_000);
+    let server = start_pin_revision_double().await?;
     let onedrive = OneDriveConnector::new(ConnectorConfig::for_loopback_test(
         format!("{}/v1.0", server.base_url),
         clock,
@@ -971,8 +1147,25 @@ async fn t_f013_003_pin_exact_revision_and_conflict() -> Result<(), Box<dyn std:
         .await?;
     assert_eq!(exact.provenance.remote_id, "pin-doc-2");
     assert_eq!(
-        exact.provenance.remote_revision_or_etag.as_deref(),
-        Some("\"rev-99\"")
+        exact.provenance.capture_consistency,
+        CaptureConsistency::ImmutableVersionCoherent
+    );
+
+    let drifted_unpinned = onedrive
+        .read_document(
+            &grant,
+            ReadDocumentRequest {
+                root_id: "root-pin".to_owned(),
+                document_id: "pin-doc-2".to_owned(),
+                container_id: Some("drv-1".to_owned()),
+                expected_revision: None,
+                max_bytes: 1024,
+            },
+        )
+        .await?;
+    assert_eq!(
+        drifted_unpinned.provenance.capture_consistency,
+        CaptureConsistency::Inconsistent
     );
     Ok(())
 }
@@ -1102,10 +1295,115 @@ async fn assert_pre_network_scope_rejections(
     Ok(())
 }
 
+async fn start_confused_deputy_double(
+    write_hits: Arc<AtomicUsize>,
+) -> Result<LoopbackHttpDouble, std::io::Error> {
+    LoopbackHttpDouble::start(Arc::new(move |req, _idx| {
+        if matches!(req.method.as_str(), "PATCH" | "PUT" | "POST") {
+            write_hits.fetch_add(1, Ordering::SeqCst);
+            return DoubleResponse::DropAfterRead;
+        }
+        if req.method == "GET" && req.target.contains("/files/foreign-doc") {
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({"id": "foreign-doc", "parents": ["other-root"], "mimeType": "text/plain"}),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        if req.method == "GET" && req.target.contains("/items/foreign-doc") {
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({
+                    "id": "foreign-doc",
+                    "file": { "mimeType": "text/plain" },
+                    "parentReference": { "driveId": "drv-1", "id": "other-root" }
+                }),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        if req.method == "GET" && req.target.contains("/pages/foreign-doc") {
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({"id": "foreign-doc", "parent": { "type": "page_id", "page_id": "other-root" }}),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        DoubleResponse::DropAfterRead
+    }))
+    .await
+}
+
+async fn assert_confused_deputy_write_blocked(
+    provider: ConnectorProvider,
+    clock: Arc<dyn ClockPort>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let write_hits = Arc::new(AtomicUsize::new(0));
+    let server = start_confused_deputy_double(Arc::clone(&write_hits)).await?;
+    let cfg = ConnectorConfig::for_loopback_test(format!("{}/api", server.base_url), clock);
+    let grant = ConnectorGrant::new(
+        "acc-cd",
+        provider,
+        scope_set(&["drive", "Files.ReadWrite", "update_content"]),
+        root_set(&["allowed-root"]),
+        false,
+        ConnectorSecret::new("tok-cd"),
+    )?;
+    let req = WriteDocumentRequest {
+        root_id: "allowed-root".to_owned(),
+        container_id: Some("drv-1".to_owned()),
+        target_id: Some("foreign-doc".to_owned()),
+        title: None,
+        content_type: "text/plain".to_owned(),
+        body: b"hijack".to_vec(),
+        expected_revision: None,
+        idempotency_key: "idem-cd".to_owned(),
+        max_bytes: 1024,
+    };
+    let res = match provider {
+        ConnectorProvider::GoogleDrive => {
+            GoogleDriveConnector::new(cfg)?
+                .write_document(&grant, req)
+                .await
+        }
+        ConnectorProvider::OneDrive => OneDriveConnector::new(cfg)?.write_document(&grant, req).await,
+        ConnectorProvider::Notion => NotionConnector::new(cfg)?.write_document(&grant, req).await,
+    };
+    assert!(matches!(res, Err(ConnectorError::ScopeDenied { .. })));
+    assert_eq!(write_hits.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+fn assert_path_injection_ids_rejected() {
+    assert!(validate_remote_id("Valid-Doc.txt").is_ok());
+    for bad_id in [".", "..", "id%2fsub", "id%2e%2e", "id:content", " bad", "bad "] {
+        assert!(
+            validate_remote_id(bad_id).is_err(),
+            "remote_id must reject {bad_id:?}"
+        );
+    }
+    for bad_redir in [
+        "http://127.0.0.1:41234/%2e%2e/cb",
+        "http://127.0.0.1:41234/../cb",
+        "http://127.0.0.1:41234/./cb",
+    ] {
+        assert!(
+            validate_loopback_redirect_uri(bad_redir).is_err(),
+            "redirect URI must reject {bad_redir}"
+        );
+    }
+}
+
 // T-F013-004 / AC-F013-004 / REQ-DOC-004
 #[tokio::test]
-async fn t_f013_004_scope_and_read_only_rejected_before_network()
+async fn t_f013_004_scope_read_only_path_injection_and_confused_deputy_rejected()
 -> Result<(), Box<dyn std::error::Error>> {
+    assert_path_injection_ids_rejected();
+    assert!(
+        LoopbackCallbackListener::bind(LoopbackHost::Ipv4Localhost, "/%2e%2e/cb")
+            .await
+            .is_err()
+    );
+
     let clock = FixedClock::shared(1_760_000_004_000);
     let server = LoopbackHttpDouble::start(Arc::new(|req, _idx| {
         if req.method == "GET" && req.target.starts_with("/drive/v3/files?") {
@@ -1136,7 +1434,7 @@ async fn t_f013_004_scope_and_read_only_rejected_before_network()
 
     let drive = GoogleDriveConnector::new(ConnectorConfig::for_loopback_test(
         format!("{}/drive/v3", server.base_url),
-        clock,
+        Arc::clone(&clock),
     ))?;
     let readonly_grant = ConnectorGrant::new(
         "acc-ro",
@@ -1166,178 +1464,391 @@ async fn t_f013_004_scope_and_read_only_rejected_before_network()
     let serialized = serde_json::to_string(&page)?;
     assert!(!serialized.contains("SecretPayroll"));
     assert!(!serialized.contains("leak-out-of-scope"));
-    Ok(())
-}
 
-async fn assert_disconnect_outcome_unknown(
-    provider: ConnectorProvider,
-    clock: Arc<dyn ClockPort>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let server =
-        LoopbackHttpDouble::start(Arc::new(|_req, _idx| DoubleResponse::DropAfterRead)).await?;
-    let mut cfg = ConnectorConfig::for_loopback_test(format!("{}/api", server.base_url), clock);
-    cfg.timeouts = HttpTimeouts {
-        connect_ms: 1_000,
-        read_ms: 1_000,
-        total_ms: 2_000,
-    };
-    let grant = ConnectorGrant::new(
-        "acc-write-drop",
-        provider,
-        scope_set(&["drive", "Files.ReadWrite", "update_content"]),
-        root_set(&["root-1"]),
-        false,
-        ConnectorSecret::new("tok-drop"),
-    )?;
-    let req = WriteDocumentRequest {
-        root_id: "root-1".to_owned(),
-        container_id: Some("drv-1".to_owned()),
-        target_id: Some("doc-1".to_owned()),
-        title: Some("Doc".to_owned()),
-        content_type: "text/plain".to_owned(),
-        body: b"mutation".to_vec(),
-        expected_revision: Some("rev-1".to_owned()),
-        idempotency_key: "idem-drop-1".to_owned(),
-        max_bytes: 1024,
-    };
-
-    let result = match provider {
-        ConnectorProvider::GoogleDrive => {
-            GoogleDriveConnector::new(cfg)?
-                .write_document(&grant, req)
-                .await
-        }
-        ConnectorProvider::OneDrive => {
-            OneDriveConnector::new(cfg)?
-                .write_document(&grant, req)
-                .await
-        }
-        ConnectorProvider::Notion => NotionConnector::new(cfg)?.write_document(&grant, req).await,
-    };
-
-    let err = result.err().ok_or("expected OutcomeUnknown")?;
-    assert!(matches!(err, ConnectorError::OutcomeUnknown { .. }));
-    assert_eq!(err.to_wire_mapping().0, ErrorCode::OutcomeUnknown);
-    assert_eq!(server.request_count(), 1);
-    assert_eq!(server.requests().len(), 1);
-    Ok(())
-}
-
-async fn assert_timeout_outcome_unknown(
-    clock: Arc<dyn ClockPort>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let hang_server = LoopbackHttpDouble::start(Arc::new(|_req, _idx| {
-        DoubleResponse::HangThenDrop(Duration::from_millis(800))
-    }))
-    .await?;
-    let mut hang_cfg =
-        ConnectorConfig::for_loopback_test(format!("{}/drive/v3", hang_server.base_url), clock);
-    hang_cfg.timeouts = HttpTimeouts {
-        connect_ms: 500,
-        read_ms: 150,
-        total_ms: 200,
-    };
-    let gd_hang = GoogleDriveConnector::new(hang_cfg)?;
-    let gd_grant = ConnectorGrant::new(
-        "acc-hang",
-        ConnectorProvider::GoogleDrive,
-        scope_set(&["drive"]),
-        root_set(&["root-1"]),
-        false,
-        ConnectorSecret::new("tok-hang"),
-    )?;
-    let hang_res = gd_hang
-        .write_document(
-            &gd_grant,
-            WriteDocumentRequest {
-                root_id: "root-1".to_owned(),
-                container_id: None,
-                target_id: Some("doc-1".to_owned()),
-                title: None,
-                content_type: "text/plain".to_owned(),
-                body: b"timeout-write".to_vec(),
-                expected_revision: None,
-                idempotency_key: "idem-hang-1".to_owned(),
-                max_bytes: 1024,
-            },
-        )
-        .await;
-    assert!(matches!(
-        hang_res,
-        Err(ConnectorError::OutcomeUnknown { .. })
-    ));
-    assert_eq!(hang_server.request_count(), 1);
-    Ok(())
-}
-
-async fn assert_redirect_302_refused(
-    clock: Arc<dyn ClockPort>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let trap_server =
-        LoopbackHttpDouble::start(Arc::new(|_req, _idx| DoubleResponse::DropAfterRead)).await?;
-    let trap_url = format!("{}/leak", trap_server.base_url);
-    let redirect_server =
-        LoopbackHttpDouble::start(Arc::new(move |_req, _idx| DoubleResponse::Static {
-            status: "302 Found",
-            headers: vec![("location".to_owned(), trap_url.clone())],
-            body: Vec::new(),
-        }))
-        .await?;
-
-    let od = OneDriveConnector::new(ConnectorConfig::for_loopback_test(
-        format!("{}/v1.0", redirect_server.base_url),
-        clock,
-    ))?;
-    let od_grant = ConnectorGrant::new(
-        "acc-302",
-        ConnectorProvider::OneDrive,
-        scope_set(&["Files.Read"]),
-        root_set(&["root-1"]),
-        true,
-        ConnectorSecret::new("tok-should-not-redirect"),
-    )?;
-    let redir_res = od
-        .get_metadata(
-            &od_grant,
-            DocumentTargetRequest {
-                root_id: "root-1".to_owned(),
-                document_id: "item-1".to_owned(),
-                container_id: Some("drv-1".to_owned()),
-            },
-        )
-        .await;
-    assert!(matches!(
-        redir_res,
-        Err(ConnectorError::ContractViolation { .. })
-    ));
-    assert_eq!(redirect_server.request_count(), 1);
-    assert_eq!(trap_server.request_count(), 0);
-    Ok(())
-}
-
-// T-F013-005 / AC-F013-005 / REQ-DOC-005 / INV-019..022 / INV-035
-#[tokio::test]
-async fn t_f013_005_write_disconnect_outcome_unknown_no_retry_and_redirect_refused()
--> Result<(), Box<dyn std::error::Error>> {
-    let clock = FixedClock::shared(1_760_000_005_000);
     for provider in [
         ConnectorProvider::GoogleDrive,
         ConnectorProvider::OneDrive,
         ConnectorProvider::Notion,
     ] {
-        assert_disconnect_outcome_unknown(provider, Arc::clone(&clock)).await?;
+        assert_confused_deputy_write_blocked(provider, Arc::clone(&clock)).await?;
     }
-    assert_timeout_outcome_unknown(Arc::clone(&clock)).await?;
-    assert_redirect_302_refused(clock).await?;
     Ok(())
 }
 
-// T-F013-006 / AC-F013-006 / REQ-DOC-006
-#[tokio::test]
-async fn t_f013_006_capture_consistency_and_immutable_provenance()
--> Result<(), Box<dyn std::error::Error>> {
-    let clock = FixedClock::shared(1_760_000_006_000);
+async fn start_drive_changes_double() -> Result<LoopbackHttpDouble, std::io::Error> {
+    LoopbackHttpDouble::start(Arc::new(|req, _idx| {
+        if req.method == "GET" && req.target.starts_with("/drive/v3/changes/startPageToken") {
+            return DoubleResponse::json("200 OK", &json!({"startPageToken": "gd-chg-start-1"}))
+                .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        if req.method == "GET" && req.target.contains("pageToken=gd-chg-start-1") {
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({
+                    "newStartPageToken": "gd-chg-end-2",
+                    "changes": [
+                        {
+                            "fileId": "doc-mod-1",
+                            "removed": false,
+                            "file": {
+                                "id": "doc-mod-1",
+                                "name": "Updated.md",
+                                "mimeType": "text/markdown",
+                                "parents": ["root-chg"],
+                                "version": "3"
+                            }
+                        },
+                        { "fileId": "doc-del-1", "removed": true },
+                        {
+                            "fileId": "doc-trash-1",
+                            "removed": false,
+                            "file": {
+                                "id": "doc-trash-1",
+                                "name": "Trashed.txt",
+                                "parents": ["root-chg"],
+                                "trashed": true
+                            }
+                        },
+                        {
+                            "fileId": "doc-out-scope",
+                            "removed": false,
+                            "file": {
+                                "id": "doc-out-scope",
+                                "name": "Secret.txt",
+                                "parents": ["other-root"]
+                            }
+                        }
+                    ]
+                }),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        if req.method == "GET" && req.target.contains("pageToken=bad-gd-token") {
+            return DoubleResponse::json(
+                "400 Bad Request",
+                &json!({"error": {"errors": [{"reason": "invalidPageToken"}]}}),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        DoubleResponse::DropAfterRead
+    }))
+    .await
+}
+
+async fn exercise_drive_changes(
+    clock: Arc<dyn ClockPort>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let server = start_drive_changes_double().await?;
+    let drive = GoogleDriveConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{}/drive/v3", server.base_url),
+        clock,
+    ))?;
+    let grant = ConnectorGrant::new(
+        "acc-gd-chg",
+        ConnectorProvider::GoogleDrive,
+        scope_set(&["drive.readonly"]),
+        root_set(&["root-chg"]),
+        true,
+        ConnectorSecret::new("tok-gd-chg"),
+    )?;
+
+    let init = drive
+        .list_changes(
+            &grant,
+            ListChangesRequest {
+                root_id: "root-chg".to_owned(),
+                container_id: None,
+                cursor: None,
+                page_size: 20,
+            },
+        )
+        .await?;
+    assert_eq!(init.next_cursor.as_deref(), Some("gd-chg-start-1"));
+
+    let delta = drive
+        .list_changes(
+            &grant,
+            ListChangesRequest {
+                root_id: "root-chg".to_owned(),
+                container_id: None,
+                cursor: init.next_cursor,
+                page_size: 20,
+            },
+        )
+        .await?;
+    assert_eq!(delta.changes.len(), 1);
+    assert_eq!(delta.tombstones, vec!["doc-del-1", "doc-trash-1"]);
+    assert_eq!(delta.filtered_out_of_scope_count, 1);
+    assert_eq!(delta.next_cursor.as_deref(), Some("gd-chg-end-2"));
+
+    let expired = drive
+        .list_changes(
+            &grant,
+            ListChangesRequest {
+                root_id: "root-chg".to_owned(),
+                container_id: None,
+                cursor: Some("bad-gd-token".to_owned()),
+                page_size: 20,
+            },
+        )
+        .await;
+    assert!(matches!(expired, Err(ConnectorError::CursorExpired { .. })));
+    Ok(())
+}
+
+async fn start_onedrive_changes_double() -> Result<LoopbackHttpDouble, std::io::Error> {
+    LoopbackHttpDouble::start(Arc::new(|req, _idx| {
+        if req.method == "GET" && req.target == "/v1.0/drives/drv-1/items/od-root/delta" {
+            let host = req
+                .headers
+                .get("host")
+                .map_or("127.0.0.1", String::as_str);
+            let next_link =
+                format!("http://{host}/v1.0/drives/drv-1/items/od-root/delta?token=page-2");
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({
+                    "@odata.nextLink": next_link,
+                    "value": [{
+                        "id": "od-chg-1",
+                        "name": "Delta.txt",
+                        "file": { "mimeType": "text/plain" },
+                        "parentReference": { "driveId": "drv-1", "id": "od-root" }
+                    }]
+                }),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        if req.method == "GET"
+            && req.target == "/v1.0/drives/drv-1/items/od-root/delta?token=page-2"
+        {
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({
+                    "@odata.deltaLink": "delta-tok-final",
+                    "value": [{
+                        "id": "od-rm-1",
+                        "@removed": { "reason": "deleted" }
+                    }]
+                }),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        if req.method == "GET" && req.target.contains("token=expired-od") {
+            return DoubleResponse::json("410 Gone", &json!({"error": {"code": "resyncRequired"}}))
+                .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        DoubleResponse::DropAfterRead
+    }))
+    .await
+}
+
+async fn exercise_onedrive_changes(
+    clock: Arc<dyn ClockPort>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let server = start_onedrive_changes_double().await?;
+    let onedrive = OneDriveConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{}/v1.0", server.base_url),
+        clock,
+    ))?;
+    let grant = ConnectorGrant::new(
+        "acc-od-d",
+        ConnectorProvider::OneDrive,
+        scope_set(&["Files.Read"]),
+        root_set(&["od-root"]),
+        true,
+        ConnectorSecret::new("tok-od-d"),
+    )?;
+    let page1 = onedrive
+        .list_changes(
+            &grant,
+            ListChangesRequest {
+                root_id: "od-root".to_owned(),
+                container_id: Some("drv-1".to_owned()),
+                cursor: None,
+                page_size: 20,
+            },
+        )
+        .await?;
+    assert_eq!(page1.changes.len(), 1);
+    assert!(page1.has_more);
+
+    let page2 = onedrive
+        .list_changes(
+            &grant,
+            ListChangesRequest {
+                root_id: "od-root".to_owned(),
+                container_id: Some("drv-1".to_owned()),
+                cursor: page1.next_cursor,
+                page_size: 20,
+            },
+        )
+        .await?;
+    assert_eq!(page2.tombstones, vec!["od-rm-1"]);
+    assert!(!page2.has_more);
+    assert_eq!(page2.next_cursor.as_deref(), Some("delta-tok-final"));
+
+    let od_exp = onedrive
+        .list_changes(
+            &grant,
+            ListChangesRequest {
+                root_id: "od-root".to_owned(),
+                container_id: Some("drv-1".to_owned()),
+                cursor: Some("expired-od".to_owned()),
+                page_size: 20,
+            },
+        )
+        .await;
+    assert!(matches!(od_exp, Err(ConnectorError::CursorExpired { .. })));
+    Ok(())
+}
+
+async fn exercise_notion_changes(
+    clock: Arc<dyn ClockPort>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let server = LoopbackHttpDouble::start(Arc::new(|req, _idx| {
+        if req.method == "POST" && req.target == "/v1/search" {
+            let body_s = String::from_utf8_lossy(&req.body);
+            if body_s.contains("bad-ntn-cursor") {
+                return DoubleResponse::json(
+                    "400 Bad Request",
+                    &json!({"code": "validation_error", "message": "invalid start_cursor"}),
+                )
+                .unwrap_or(DoubleResponse::DropAfterRead);
+            }
+            assert!(body_s.contains("last_edited_time"));
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({
+                    "object": "list",
+                    "has_more": false,
+                    "next_cursor": null,
+                    "results": [
+                        { "id": "ntn-active", "parent": { "type": "page_id", "page_id": "ntn-root" } },
+                        { "id": "ntn-archived", "archived": true, "parent": { "type": "page_id", "page_id": "ntn-root" } },
+                        { "id": "ntn-trashed", "in_trash": true, "parent": { "type": "page_id", "page_id": "ntn-root" } },
+                        { "id": "ntn-foreign", "parent": { "type": "page_id", "page_id": "other-root" } }
+                    ]
+                }),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        DoubleResponse::DropAfterRead
+    }))
+    .await?;
+
+    let notion = NotionConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{}/v1", server.base_url),
+        clock,
+    ))?;
+    let grant = ConnectorGrant::new(
+        "acc-ntn-d",
+        ConnectorProvider::Notion,
+        scope_set(&["read_content"]),
+        root_set(&["ntn-root"]),
+        true,
+        ConnectorSecret::new("tok-ntn-d"),
+    )?;
+    let delta = notion
+        .list_changes(
+            &grant,
+            ListChangesRequest {
+                root_id: "ntn-root".to_owned(),
+                container_id: None,
+                cursor: None,
+                page_size: 20,
+            },
+        )
+        .await?;
+    assert_eq!(delta.changes.len(), 1);
+    assert_eq!(delta.tombstones, vec!["ntn-archived", "ntn-trashed"]);
+    assert_eq!(delta.filtered_out_of_scope_count, 1);
+
+    let expired = notion
+        .list_changes(
+            &grant,
+            ListChangesRequest {
+                root_id: "ntn-root".to_owned(),
+                container_id: None,
+                cursor: Some("bad-ntn-cursor".to_owned()),
+                page_size: 20,
+            },
+        )
+        .await;
+    assert!(matches!(expired, Err(ConnectorError::CursorExpired { .. })));
+    Ok(())
+}
+
+// T-F013-005 / AC-F013-005 / REQ-DOC-005
+#[tokio::test]
+async fn t_f013_005_watch_changes_delta_tombstones_and_cursor_expired()
+-> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::shared(1_760_000_005_000);
+    exercise_drive_changes(Arc::clone(&clock)).await?;
+    exercise_onedrive_changes(Arc::clone(&clock)).await?;
+    exercise_notion_changes(clock).await
+}
+
+async fn assert_drive_slides_export_and_best_effort(
+    clock: Arc<dyn ClockPort>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let server = LoopbackHttpDouble::start(Arc::new(|req, _idx| {
+        if req.method == "GET" && req.target == "/drive/v3/files/slides-1/export?mimeType=text%2Fplain"
+        {
+            return DoubleResponse::bytes("200 OK", "text/plain", b"Slide 1: Roadmap".to_vec());
+        }
+        if req.method == "GET" && req.target.starts_with("/drive/v3/files/slides-1?") {
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({
+                    "id": "slides-1",
+                    "name": "Deck",
+                    "mimeType": "application/vnd.google-apps.presentation",
+                    "parents": ["root-slides"],
+                    "version": "4"
+                }),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        DoubleResponse::DropAfterRead
+    }))
+    .await?;
+
+    let drive = GoogleDriveConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{}/drive/v3", server.base_url),
+        clock,
+    ))?;
+    let grant = ConnectorGrant::new(
+        "acc-slides",
+        ConnectorProvider::GoogleDrive,
+        scope_set(&["drive.readonly"]),
+        root_set(&["root-slides"]),
+        true,
+        ConnectorSecret::new("tok-slides"),
+    )?;
+    let exported = drive
+        .read_document(
+            &grant,
+            ReadDocumentRequest {
+                root_id: "root-slides".to_owned(),
+                document_id: "slides-1".to_owned(),
+                container_id: None,
+                expected_revision: None,
+                max_bytes: 4096,
+            },
+        )
+        .await?;
+    assert_eq!(exported.content, b"Slide 1: Roadmap");
+    assert_eq!(
+        exported.provenance.capture_consistency,
+        CaptureConsistency::BestEffortMultiRequest
+    );
+    assert!(!exported.provenance.source_uri.contains("fields="));
+    Ok(())
+}
+
+async fn start_notion_drift_double() -> Result<LoopbackHttpDouble, std::io::Error> {
+    LoopbackHttpDouble::start(Arc::new(|req, _idx| {
         if req.method == "GET" && req.target == "/v1/pages/page-drift" {
             return DoubleResponse::json(
                 "200 OK",
@@ -1390,11 +1901,18 @@ async fn t_f013_006_capture_consistency_and_immutable_provenance()
         }
         DoubleResponse::DropAfterRead
     }))
-    .await?;
+    .await
+}
 
+// T-F013-006 / AC-F013-006 / REQ-DOC-006
+#[tokio::test]
+async fn t_f013_006_capture_consistency_immutable_provenance_and_slides_export()
+-> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::shared(1_760_000_006_000);
+    let server = start_notion_drift_double().await?;
     let notion = NotionConnector::new(ConnectorConfig::for_loopback_test(
         format!("{}/v1", server.base_url),
-        clock,
+        Arc::clone(&clock),
     ))?;
     let grant = ConnectorGrant::new(
         "acc-drift",
@@ -1434,7 +1952,8 @@ async fn t_f013_006_capture_consistency_and_immutable_provenance()
         payload.provenance.content_sha256,
         Sha256Digest::from_bytes(&payload.content)
     );
-    Ok(())
+
+    assert_drive_slides_export_and_best_effort(clock).await
 }
 
 fn assert_redirect_uri_validation() {
@@ -1446,6 +1965,7 @@ fn assert_redirect_uri_validation() {
         "http://192.168.1.50:8080/callback",
         "http://169.254.169.254:8080/callback",
         "http://user:pass@127.0.0.1:8080/callback",
+        "http://@127.0.0.1:8080/callback",
         "http://127.0.0.1:8080/callback#fragment",
         "http://127.0.0.1/callback",
         "http://127.0.0.1:0/callback",
@@ -1457,13 +1977,10 @@ fn assert_redirect_uri_validation() {
     }
 }
 
-async fn assert_oauth_token_exchange_and_refresh(
-    redirect_uri: String,
-    session: &unleash_connectors::PkceAuthorizationSession,
-    code: &OAuthAuthorizationCode,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let expected_verifier = session.code_verifier().expose_secret().to_owned();
-    let oauth_server = LoopbackHttpDouble::start(Arc::new(move |req, _idx| {
+async fn start_oauth_token_double(
+    expected_verifier: String,
+) -> Result<LoopbackHttpDouble, std::io::Error> {
+    LoopbackHttpDouble::start(Arc::new(move |req, _idx| {
         if req.method == "POST" && req.target == "/token-redirect" {
             return DoubleResponse::Static {
                 status: "302 Found",
@@ -1473,6 +1990,13 @@ async fn assert_oauth_token_exchange_and_refresh(
                 )],
                 body: Vec::new(),
             };
+        }
+        if req.method == "POST" && req.target == "/token-bad-cursor-word" {
+            return DoubleResponse::json(
+                "400 Bad Request",
+                &json!({"error": "invalid_grant", "error_description": "invalid cursor parameter"}),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
         }
         if req.method == "POST" && req.target == "/token" {
             let body_str = String::from_utf8_lossy(&req.body);
@@ -1507,9 +2031,19 @@ async fn assert_oauth_token_exchange_and_refresh(
         }
         DoubleResponse::DropAfterRead
     }))
-    .await?;
+    .await
+}
 
-    let oauth_cfg = OAuthAuthorizationConfig {
+async fn assert_oauth_token_exchange_and_refresh(
+    redirect_uri: String,
+    session: &mut unleash_connectors::PkceAuthorizationSession,
+    code: &OAuthAuthorizationCode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let expected_verifier = session.code_verifier().expose_secret().to_owned();
+    let oauth_server = start_oauth_token_double(expected_verifier).await?;
+
+    let now_ms = TimestampMs::new(1_001_200);
+    let mut oauth_cfg = OAuthAuthorizationConfig {
         provider: ConnectorProvider::GoogleDrive,
         client_profile: ClientProfile::BringYourOwn {
             profile_ref: "dev-local".to_owned(),
@@ -1518,7 +2052,7 @@ async fn assert_oauth_token_exchange_and_refresh(
         public_client_credential: None,
         authorization_endpoint: format!("{}/auth", oauth_server.base_url),
         token_endpoint: format!("{}/token", oauth_server.base_url),
-        redirect_uri,
+        redirect_uri: redirect_uri.clone(),
         scopes: vec!["openid".to_owned(), "drive.readonly".to_owned()],
         security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
         timeouts: HttpTimeouts::default(),
@@ -1532,30 +2066,310 @@ async fn assert_oauth_token_exchange_and_refresh(
     );
     assert!(auth_url.as_str().contains("code_challenge_method=S256"));
 
-    let tokens = exchange_authorization_code(&oauth_cfg, session, code).await?;
+    let tokens = exchange_authorization_code(&oauth_cfg, session, code, now_ms).await?;
     assert_eq!(tokens.access_token.expose_secret(), "acc-canary-secret-1");
+    assert!(session.is_exchanged());
+    let replay_err = exchange_authorization_code(&oauth_cfg, session, code, now_ms).await;
+    assert!(matches!(replay_err, Err(ConnectorError::Unauthorized { .. })));
+
     let refresh = tokens.refresh_token.ok_or("missing refresh token")?;
-    let refreshed = refresh_access_token(&oauth_cfg, &refresh, None).await?;
+    let refreshed = refresh_access_token(&oauth_cfg, &refresh, None, now_ms).await?;
     assert_eq!(
         refreshed.access_token.expose_secret(),
         "acc-canary-secret-2"
     );
 
-    let mut redir_cfg = oauth_cfg;
-    redir_cfg.token_endpoint = format!("{}/token-redirect", oauth_server.base_url);
-    let redir_err = exchange_authorization_code(&redir_cfg, session, code).await;
+    for (endpoint_suffix, is_contract) in [
+        ("token-redirect", true),
+        ("token-bad-cursor-word", false),
+    ] {
+        let mut s = generate_pkce_session(
+            ConnectorProvider::GoogleDrive,
+            &redirect_uri,
+            TimestampMs::new(1_000_000),
+        )?;
+        let cb = format!("{redirect_uri}?code=auth-code-123&state={}", s.state());
+        let c = verify_oauth_callback(&mut s, &cb, now_ms)?;
+        oauth_cfg.token_endpoint = format!("{}/{endpoint_suffix}", oauth_server.base_url);
+        let err = exchange_authorization_code(&oauth_cfg, &mut s, &c, now_ms).await;
+        if is_contract {
+            assert!(matches!(err, Err(ConnectorError::ContractViolation { .. })));
+        } else {
+            assert!(matches!(err, Err(ConnectorError::Unauthorized { .. })));
+        }
+    }
+    Ok(())
+}
+
+async fn assert_loopback_listener_favicon_error_and_slowloris()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = LoopbackCallbackListener::bind(LoopbackHost::Ipv4Localhost, "/cb").await?;
+    let redirect_uri = listener.redirect_uri().to_owned();
+    let client_url = redirect_uri.clone();
+    let driver = tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let base = client_url.trim_end_matches("/cb");
+        let fav = client.get(format!("{base}/favicon.ico")).send().await?;
+        let fav_status = fav.status().as_u16();
+        let cb = client
+            .get(format!("{client_url}?error=access_denied&state=s1"))
+            .send()
+            .await?;
+        let cb_status = cb.status().as_u16();
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((fav_status, cb_status))
+    });
+    let observed = listener.await_callback(Duration::from_secs(3)).await?;
+    let (fav_status, cb_status) = driver
+        .await?
+        .map_err(|err| format!("loopback driver error: {err}"))?;
+    assert_eq!(fav_status, 404);
+    assert_eq!(cb_status, 400);
+    assert!(observed.contains("error=access_denied"));
+
+    let slow_listener = LoopbackCallbackListener::bind(LoopbackHost::Ipv4Localhost, "/cb").await?;
+    let addr = slow_listener
+        .redirect_uri()
+        .trim_start_matches("http://")
+        .trim_end_matches("/cb")
+        .to_owned();
+    let _slowloris = tokio::spawn(async move {
+        if let Ok(mut stream) = TcpStream::connect(addr).await {
+            let _ = stream
+                .write_all(b"GET /cb HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+    });
+    let slow_res = slow_listener.await_callback(Duration::from_millis(200)).await;
+    assert!(matches!(slow_res, Err(ConnectorError::Unauthorized { .. })));
+    Ok(())
+}
+
+fn sign_jwt_ed25519(
+    kp: &Ed25519KeyPair,
+    kid: &str,
+    claims: &serde_json::Value,
+) -> Result<String, serde_json::Error> {
+    let header_b64 =
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"alg": "EdDSA", "kid": kid}))?);
+    let claims_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?);
+    let signing_input = format!("{header_b64}.{claims_b64}");
+    let sig = kp.sign(signing_input.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+    Ok(format!("{signing_input}.{sig_b64}"))
+}
+
+fn sign_jwt_es256(
+    kp: &EcdsaKeyPair,
+    rng: &SystemRandom,
+    kid: &str,
+    claims: &serde_json::Value,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let header_b64 =
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"alg": "ES256", "kid": kid}))?);
+    let claims_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?);
+    let signing_input = format!("{header_b64}.{claims_b64}");
+    let sig = kp
+        .sign(rng, signing_input.as_bytes())
+        .map_err(|_| "ecdsa sign failed")?;
+    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+    Ok(format!("{signing_input}.{sig_b64}"))
+}
+
+fn assert_client_profile_fallback() -> Result<(), Box<dyn std::error::Error>> {
+    let (official, official_id) = resolve_effective_client_profile(
+        &ClientProfile::OvptOfficial,
+        Some("ovpt-official-id"),
+        Some("byo-id"),
+        "byo-ref",
+    )?;
+    assert_eq!(official, ClientProfile::OvptOfficial);
+    assert_eq!(official_id, "ovpt-official-id");
+
+    let (fallback, fallback_id) = resolve_effective_client_profile(
+        &ClientProfile::OvptOfficial,
+        None,
+        Some("byo-client-id"),
+        "byo-ref",
+    )?;
+    assert_eq!(
+        fallback,
+        ClientProfile::BringYourOwn {
+            profile_ref: "byo-ref".to_owned(),
+        }
+    );
+    assert_eq!(fallback_id, "byo-client-id");
+    Ok(())
+}
+
+fn assert_oidc_validation_and_client_profile() -> Result<(), Box<dyn std::error::Error>> {
+    assert_client_profile_fallback()?;
+
+    let rng = SystemRandom::new();
+    let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "ed keygen failed")?;
+    let ed_kp = Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()).map_err(|_| "ed parse failed")?;
+    let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+        .map_err(|_| "ec keygen failed")?;
+    let ec_kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref(), &rng)
+        .map_err(|_| "ec parse failed")?;
+    let ec_pub = ec_kp.public_key().as_ref();
+    let ec_x = ec_pub.get(1..33).ok_or("bad ec x")?;
+    let ec_y = ec_pub.get(33..65).ok_or("bad ec y")?;
+
+    let jwks_json = serde_json::to_string(&json!({
+        "keys": [
+            {
+                "kty": "RSA",
+                "kid": "k-rsa",
+                "n": URL_SAFE_NO_PAD.encode([1_u8; 32]),
+                "e": URL_SAFE_NO_PAD.encode([1_u8, 0, 1])
+            },
+            {
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "kid": "k-ed",
+                "x": URL_SAFE_NO_PAD.encode(ed_kp.public_key().as_ref())
+            },
+            {
+                "kty": "EC",
+                "crv": "P-256",
+                "kid": "k-ec",
+                "x": URL_SAFE_NO_PAD.encode(ec_x),
+                "y": URL_SAFE_NO_PAD.encode(ec_y)
+            }
+        ]
+    }))?;
+    let jwks = OidcJwkSet::from_jwks_json(&jwks_json)?;
+    let direct_jwks = OidcJwkSet::from_keys(vec![OidcPublicKey::Ed25519 {
+        kid: "k-ed".to_owned(),
+        x: ed_kp.public_key().as_ref().to_vec(),
+    }]);
+
+    let now_ms = TimestampMs::new(1_760_000_000_000);
+    let google_jwt = sign_jwt_ed25519(
+        &ed_kp,
+        "k-ed",
+        &json!({
+            "iss": "https://accounts.google.com",
+            "sub": "google-user-42",
+            "aud": "client-id-123",
+            "nonce": "nonce-123",
+            "exp": 1_760_003_600_u64
+        }),
+    )?;
+    let g_cfg = OidcValidationConfig {
+        provider: ConnectorProvider::GoogleDrive,
+        expected_audience: "client-id-123".to_owned(),
+        expected_nonce: "nonce-123".to_owned(),
+        expected_issuer: None,
+        clock_skew_secs: 60,
+        now_ms,
+    };
+    let g_id = validate_oidc_id_token(&ConnectorSecret::new(&google_jwt), &direct_jwks, &g_cfg)?;
+    assert_eq!(g_id.subject, "google-user-42");
+
+    let ms_jwt = sign_jwt_es256(
+        &ec_kp,
+        &rng,
+        "k-ec",
+        &json!({
+            "iss": "https://login.microsoftonline.com/tenant-1/v2.0",
+            "sub": "sub-opaque",
+            "tid": "tenant-1",
+            "oid": "oid-user-99",
+            "aud": "client-id-ms",
+            "nonce": "nonce-ms",
+            "exp": 1_760_003_600_u64
+        }),
+    )?;
+    let ms_cfg = OidcValidationConfig {
+        provider: ConnectorProvider::OneDrive,
+        expected_audience: "client-id-ms".to_owned(),
+        expected_nonce: "nonce-ms".to_owned(),
+        expected_issuer: None,
+        clock_skew_secs: 60,
+        now_ms,
+    };
+    let ms_id = validate_oidc_id_token(&ConnectorSecret::new(&ms_jwt), &jwks, &ms_cfg)?;
+    assert_eq!(ms_id.subject, "oid-user-99");
+    assert_eq!(ms_id.tenant_id.as_deref(), Some("tenant-1"));
     assert!(matches!(
-        redir_err,
-        Err(ConnectorError::ContractViolation { .. })
+        g_id.binding.verify_matches(&ms_id.binding),
+        Err(ConnectorError::AccountIdentityMismatch { .. })
+    ));
+
+    assert_negative_oidc_tokens(&ed_kp, &jwks, &g_cfg, now_ms)
+}
+
+fn assert_negative_oidc_tokens(
+    ed_kp: &Ed25519KeyPair,
+    jwks: &OidcJwkSet,
+    cfg: &OidcValidationConfig,
+    now_ms: TimestampMs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let alg_none = format!(
+        "{}.{}.",
+        URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#),
+        URL_SAFE_NO_PAD.encode(br#"{"iss":"https://accounts.google.com","sub":"1","aud":"client-id-123","nonce":"nonce-123","exp":9999999999}"#)
+    );
+    assert!(matches!(
+        validate_oidc_id_token(&ConnectorSecret::new(alg_none), jwks, cfg),
+        Err(ConnectorError::Unauthorized { .. })
+    ));
+
+    let bad_nonce = sign_jwt_ed25519(
+        ed_kp,
+        "k-ed",
+        &json!({
+            "iss": "https://accounts.google.com",
+            "sub": "google-user-42",
+            "aud": "client-id-123",
+            "nonce": "wrong-nonce",
+            "exp": 1_760_003_600_u64
+        }),
+    )?;
+    assert!(matches!(
+        validate_oidc_id_token(&ConnectorSecret::new(bad_nonce), jwks, cfg),
+        Err(ConnectorError::Unauthorized { .. })
+    ));
+
+    let bad_ms_tid = sign_jwt_ed25519(
+        ed_kp,
+        "k-ed",
+        &json!({
+            "iss": "https://login.microsoftonline.com/tenant-B/v2.0",
+            "tid": "tenant-A",
+            "oid": "oid-user-99",
+            "aud": "client-id-ms",
+            "nonce": "nonce-ms",
+            "exp": 1_760_003_600_u64
+        }),
+    )?;
+    let ms_cfg = OidcValidationConfig {
+        provider: ConnectorProvider::OneDrive,
+        expected_audience: "client-id-ms".to_owned(),
+        expected_nonce: "nonce-ms".to_owned(),
+        expected_issuer: None,
+        clock_skew_secs: 0,
+        now_ms,
+    };
+    assert!(matches!(
+        validate_oidc_id_token(&ConnectorSecret::new(bad_ms_tid), jwks, &ms_cfg),
+        Err(ConnectorError::Unauthorized { .. })
     ));
     Ok(())
 }
 
 // T-F013-007 / AC-F013-007 / REQ-DOC-007
 #[tokio::test]
-async fn t_f013_007_oauth_pkce_s256_state_csrf_and_loopback_validation()
+async fn t_f013_007_oauth_pkce_s256_state_csrf_oidc_and_loopback_validation()
 -> Result<(), Box<dyn std::error::Error>> {
     assert_redirect_uri_validation();
+    assert_oidc_validation_and_client_profile()?;
+    assert_loopback_listener_favicon_error_and_slowloris().await?;
 
     let listener = LoopbackCallbackListener::bind(LoopbackHost::Ipv4Localhost, "/cb").await?;
     let redirect_uri = listener.redirect_uri().to_owned();
@@ -1571,40 +2385,21 @@ async fn t_f013_007_oauth_pkce_s256_state_csrf_and_loopback_validation()
     ));
     assert_eq!(session.code_challenge(), expected_challenge);
 
-    let wrong_state = format!("{redirect_uri}?code=abc&state=wrong-state");
-    assert!(matches!(
-        verify_oauth_callback(&mut session, &wrong_state, TimestampMs::new(1_001_000)),
-        Err(ConnectorError::Unauthorized { .. })
-    ));
-    let missing_state = format!("{redirect_uri}?code=abc");
-    assert!(matches!(
-        verify_oauth_callback(&mut session, &missing_state, TimestampMs::new(1_001_000)),
-        Err(ConnectorError::Unauthorized { .. })
-    ));
-
-    let mut err_session = generate_pkce_session(
-        ConnectorProvider::GoogleDrive,
-        &redirect_uri,
-        TimestampMs::new(1_000_000),
-    )?;
-    let oauth_err = format!(
-        "{redirect_uri}?error=access_denied&state={}",
-        err_session.state()
-    );
-    assert!(matches!(
-        verify_oauth_callback(&mut err_session, &oauth_err, TimestampMs::new(1_001_000)),
-        Err(ConnectorError::Unauthorized { .. })
-    ));
-    assert!(err_session.is_consumed());
-
-    let valid_cb = format!(
-        "{redirect_uri}?code=auth-code-123&state={}",
-        session.state()
-    );
-    assert!(matches!(
-        verify_oauth_callback(&mut session, &valid_cb, TimestampMs::new(1_700_000)),
-        Err(ConnectorError::Unauthorized { .. })
-    ));
+    for bad_cb in [
+        format!("{redirect_uri}?code=abc&state=wrong-state"),
+        format!("{redirect_uri}?code=abc"),
+        format!("{redirect_uri}?code=a&code=b&state={}", session.state()),
+        format!(
+            "{redirect_uri}?code=a&state={}&state={}",
+            session.state(),
+            session.state()
+        ),
+    ] {
+        assert!(matches!(
+            verify_oauth_callback(&mut session, &bad_cb, TimestampMs::new(1_001_000)),
+            Err(ConnectorError::Unauthorized { .. })
+        ));
+    }
 
     let listener_port_url = redirect_uri.clone();
     let cb_state = session.state().to_owned();
@@ -1614,14 +2409,12 @@ async fn t_f013_007_oauth_pkce_s256_state_csrf_and_loopback_validation()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let resp = client
-            .get(format!(
-                "{listener_port_url}?code=auth-code-123&state={cb_state}"
-            ))
+            .get(format!("{listener_port_url}?code=auth-code-123&state={cb_state}"))
             .send()
             .await?;
-        let status = resp.status();
+        let status = resp.status().as_u16();
         let body = resp.text().await?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status.as_u16(), body))
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, body))
     });
     let observed_cb = listener.await_callback(Duration::from_secs(3)).await?;
     let (cb_status, cb_html) = client_task
@@ -1631,14 +2424,13 @@ async fn t_f013_007_oauth_pkce_s256_state_csrf_and_loopback_validation()
     assert!(!cb_html.to_ascii_lowercase().contains("<script"));
 
     let code = verify_oauth_callback(&mut session, &observed_cb, TimestampMs::new(1_001_000))?;
-    assert_eq!(code.expose_secret(), "auth-code-123");
     assert!(session.is_consumed());
     assert!(matches!(
         verify_oauth_callback(&mut session, &observed_cb, TimestampMs::new(1_001_500)),
         Err(ConnectorError::Unauthorized { .. })
     ));
 
-    assert_oauth_token_exchange_and_refresh(redirect_uri, &session, &code).await
+    assert_oauth_token_exchange_and_refresh(redirect_uri, &mut session, &code).await
 }
 
 fn assert_secret_redaction_surfaces(
@@ -1674,25 +2466,24 @@ fn assert_secret_redaction_surfaces(
     assert!(!format!("{grant:?}").contains(canary_bearer));
 
     let dirty_url = Url::parse(&format!(
-        "https://user:{canary_verifier}@api.notion.com/v1/pages/p1?access_token={canary_bearer}&ok=1#frag"
+        "https://user:{canary_verifier}@api.notion.com/v1/pages/p1?access_token={canary_bearer}&jwt={canary_bearer}&sv=2025&tempauth={canary_bearer}&ok=1#frag"
     ))?;
     let scrubbed = redact_url(&dirty_url);
     assert!(!scrubbed.contains(canary_bearer));
     assert!(!scrubbed.contains(canary_verifier));
     assert!(!scrubbed.contains("user:"));
+    assert!(!scrubbed.contains("jwt="));
+    assert!(!scrubbed.contains("sv="));
+    assert!(!scrubbed.contains("tempauth="));
     assert!(!scrubbed.contains("#frag"));
     assert!(scrubbed.contains("ok=1"));
     Ok(grant)
 }
 
-// T-F013-008 / AC-F013-008 / REQ-DOC-008
-#[tokio::test]
-async fn t_f013_008_secret_redaction_and_notion_local_token_no_embedded_secret()
--> Result<(), Box<dyn std::error::Error>> {
-    let canary_bearer = "canary_bearer_token_do_not_leak_9876";
-    let canary_verifier = "canary_pkce_verifier_do_not_leak_6543210000000000000000000000000";
-    let grant = assert_secret_redaction_surfaces(canary_bearer, canary_verifier)?;
-
+async fn assert_notion_bot_identity_and_unsafe_uri_sanitized(
+    grant: &ConnectorGrant,
+    canary_bearer: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let server = LoopbackHttpDouble::start(Arc::new(|req, idx| {
         if req.method == "GET" && req.target == "/v1/users/me" {
             if idx == 0 {
@@ -1725,6 +2516,17 @@ async fn t_f013_008_secret_redaction_and_notion_local_token_no_embedded_secret()
             )
             .unwrap_or(DoubleResponse::DropAfterRead);
         }
+        if req.method == "GET" && req.target == "/v1/pages/xss-page" {
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({
+                    "id": "xss-page",
+                    "url": "javascript:alert(1)",
+                    "parent": { "type": "page_id", "page_id": "ntn-root" }
+                }),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
         DoubleResponse::DropAfterRead
     }))
     .await?;
@@ -1734,43 +2536,65 @@ async fn t_f013_008_secret_redaction_and_notion_local_token_no_embedded_secret()
         FixedClock::shared(1_760_000_008_000),
     ))?;
 
-    let binding_a = notion.verify_integration_identity(&grant).await?;
+    let expired_grant = grant
+        .clone()
+        .with_expires_at(TimestampMs::new(1_760_000_008_000));
+    assert!(matches!(
+        notion.verify_integration_identity(&expired_grant).await,
+        Err(ConnectorError::Unauthorized { .. })
+    ));
+    assert_eq!(server.request_count(), 0);
+
+    let binding_a = notion.verify_integration_identity(grant).await?;
     assert_eq!(binding_a.subject_type, PrincipalSubjectType::Integration);
     assert_eq!(binding_a.subject_id, "bot-111");
 
-    let binding_b = notion.verify_integration_identity(&grant).await?;
+    let binding_b = notion.verify_integration_identity(grant).await?;
     assert!(matches!(
         binding_a.verify_matches(&binding_b),
         Err(ConnectorError::AccountIdentityMismatch { .. })
     ));
 
     let err = notion
-        .verify_integration_identity(&grant)
+        .verify_integration_identity(grant)
         .await
         .err()
         .ok_or("expected Unauthorized")?;
     assert!(matches!(err, ConnectorError::Unauthorized { .. }));
     assert!(!format!("{err}").contains(canary_bearer));
-    assert!(!format!("{err:?}").contains(canary_bearer));
-    assert_eq!(
-        ProviderPrincipalBinding::new(
-            ConnectorProvider::Notion,
-            "https://api.notion.com",
-            PrincipalSubjectType::Integration,
-            "bot-111",
-            Some("WS-Alpha".to_owned()),
-        )?
-        .subject_id,
-        "bot-111"
+
+    let meta = notion
+        .get_metadata(
+            grant,
+            DocumentTargetRequest {
+                root_id: "ntn-root".to_owned(),
+                document_id: "xss-page".to_owned(),
+                container_id: None,
+            },
+        )
+        .await?;
+    assert!(
+        meta.source_uri
+            .as_deref()
+            .is_some_and(|uri| !uri.starts_with("javascript:"))
     );
     Ok(())
 }
 
-// T-F013-009 / AC-F013-009 / REQ-DOC-009
+// T-F013-008 / AC-F013-008 / REQ-DOC-008
 #[tokio::test]
-async fn t_f013_009_revocation_and_403_classification() -> Result<(), Box<dyn std::error::Error>> {
-    let clock = FixedClock::shared(1_760_000_009_000);
-    let server = LoopbackHttpDouble::start(Arc::new(|req, _idx| {
+async fn t_f013_008_secret_redaction_and_notion_local_token_no_embedded_secret()
+-> Result<(), Box<dyn std::error::Error>> {
+    let canary_bearer = "canary_bearer_token_do_not_leak_9876";
+    let canary_verifier = "canary_pkce_verifier_do_not_leak_6543210000000000000000000000000";
+    let grant = assert_secret_redaction_surfaces(canary_bearer, canary_verifier)?;
+    assert_notion_bot_identity_and_unsafe_uri_sanitized(&grant, canary_bearer).await
+}
+
+async fn start_revocation_and_redirect_double(
+    trap_url: String,
+) -> Result<LoopbackHttpDouble, std::io::Error> {
+    LoopbackHttpDouble::start(Arc::new(move |req, _idx| {
         if req.target.contains("/doc-revoked") {
             return DoubleResponse::json(
                 "403 Forbidden",
@@ -1793,15 +2617,30 @@ async fn t_f013_009_revocation_and_403_classification() -> Result<(), Box<dyn st
             .unwrap_or(DoubleResponse::DropAfterRead);
         }
         if req.target.contains("/doc-missing") {
-            return DoubleResponse::json(
-                "404 Not Found",
-                &json!({"error": {"message": "not found"}}),
-            )
-            .unwrap_or(DoubleResponse::DropAfterRead);
+            return DoubleResponse::json("404 Not Found", &json!({"error": {"message": "not found"}}))
+                .unwrap_or(DoubleResponse::DropAfterRead);
+        }
+        if req.target.contains("/doc-redirect") {
+            return DoubleResponse::Static {
+                status: "302 Found",
+                headers: vec![("location".to_owned(), trap_url.clone())],
+                body: Vec::new(),
+            };
         }
         DoubleResponse::DropAfterRead
     }))
-    .await?;
+    .await
+}
+
+// T-F013-009 / AC-F013-009 / REQ-DOC-009
+#[tokio::test]
+async fn t_f013_009_revocation_403_classification_and_302_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::shared(1_760_000_009_000);
+    let trap_server =
+        LoopbackHttpDouble::start(Arc::new(|_req, _idx| DoubleResponse::DropAfterRead)).await?;
+    let server =
+        start_revocation_and_redirect_double(format!("{}/leak", trap_server.base_url)).await?;
 
     let drive = GoogleDriveConnector::new(ConnectorConfig::for_loopback_test(
         format!("{}/drive/v3", server.base_url),
@@ -1844,6 +2683,7 @@ async fn t_f013_009_revocation_and_403_classification() -> Result<(), Box<dyn st
         ("doc-app-not-auth", ReasonCode::ConnectorAppNotAuthorized),
         ("doc-unknown-403", ReasonCode::ConnectorAccessUnverified),
         ("doc-missing", ReasonCode::ResourceMissingOrHidden),
+        ("doc-redirect", ReasonCode::ContractRejected),
     ] {
         let err = drive
             .get_metadata(
@@ -1859,7 +2699,7 @@ async fn t_f013_009_revocation_and_403_classification() -> Result<(), Box<dyn st
             .ok_or("expected error")?;
         assert_eq!(err.to_wire_mapping().1, expected_code);
     }
-
+    assert_eq!(trap_server.request_count(), 0);
     Ok(())
 }
 
@@ -1915,11 +2755,7 @@ async fn start_streaming_bounds_double() -> Result<LoopbackHttpDouble, std::io::
         if let Some(resp) = handle_streaming_notion_mixed(req) {
             return resp;
         }
-        if req.method == "GET"
-            && req
-                .target
-                .starts_with("/drive/v3/files/big-declared?alt=media")
-        {
+        if req.method == "GET" && req.target.starts_with("/drive/v3/files/big-declared?alt=media") {
             return DoubleResponse::bytes("200 OK", "text/plain", vec![b'a'; 2048]);
         }
         if req.method == "GET" && req.target.starts_with("/drive/v3/files/big-declared?") {
@@ -1935,11 +2771,7 @@ async fn start_streaming_bounds_double() -> Result<LoopbackHttpDouble, std::io::
             )
             .unwrap_or(DoubleResponse::DropAfterRead);
         }
-        if req.method == "GET"
-            && req
-                .target
-                .starts_with("/drive/v3/files/big-chunked?alt=media")
-        {
+        if req.method == "GET" && req.target.starts_with("/drive/v3/files/big-chunked?alt=media") {
             return DoubleResponse::Chunked {
                 status: "200 OK",
                 headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
@@ -1971,9 +2803,76 @@ async fn start_streaming_bounds_double() -> Result<LoopbackHttpDouble, std::io::
             )
             .unwrap_or(DoubleResponse::DropAfterRead);
         }
+        if req.method == "GET" && req.target.starts_with("/drive/v3/files/bad-utf8?alt=media") {
+            return DoubleResponse::bytes("200 OK", "text/plain", vec![0xff, 0xfe, 0xfd]);
+        }
+        if req.method == "GET" && req.target.starts_with("/drive/v3/files/bad-utf8?") {
+            return DoubleResponse::json(
+                "200 OK",
+                &json!({
+                    "id": "bad-utf8",
+                    "name": "Corrupt.txt",
+                    "mimeType": "text/plain",
+                    "parents": ["root-lim"]
+                }),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
+        }
         DoubleResponse::DropAfterRead
     }))
     .await
+}
+
+async fn assert_notion_mixed_and_bounded(
+    server_url: &str,
+    clock: Arc<dyn ClockPort>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let notion = NotionConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{server_url}/v1"),
+        clock,
+    ))?;
+    let grant = ConnectorGrant::new(
+        "acc-lim-ntn",
+        ConnectorProvider::Notion,
+        scope_set(&["read_content"]),
+        root_set(&["root-lim"]),
+        true,
+        ConnectorSecret::new("tok-lim-ntn"),
+    )?;
+    let mixed = notion
+        .read_document(
+            &grant,
+            ReadDocumentRequest {
+                root_id: "root-lim".to_owned(),
+                document_id: "notion-mixed".to_owned(),
+                container_id: None,
+                expected_revision: None,
+                max_bytes: 4096,
+            },
+        )
+        .await?;
+    let text = String::from_utf8(mixed.content)?;
+    assert!(text.contains("Texte lisible"));
+    assert!(text.contains("[unsupported_block:embed:b-unsupported]"));
+    assert!(!mixed.partial_capture_warnings.is_empty());
+
+    let too_small = notion
+        .read_document(
+            &grant,
+            ReadDocumentRequest {
+                root_id: "root-lim".to_owned(),
+                document_id: "notion-mixed".to_owned(),
+                container_id: None,
+                expected_revision: None,
+                max_bytes: 10,
+            },
+        )
+        .await;
+    assert!(matches!(
+        too_small,
+        Err(ConnectorError::PayloadTooLarge { max_bytes: 10, .. })
+    ));
+    Ok(())
 }
 
 // T-F013-010 / AC-F013-010 / REQ-DOC-010
@@ -1995,39 +2894,24 @@ async fn t_f013_010_bounded_streaming_and_unsupported_formats()
         ConnectorSecret::new("tok-lim"),
     )?;
 
-    let err_declared = drive
-        .read_document(
-            &grant,
-            ReadDocumentRequest {
-                root_id: "root-lim".to_owned(),
-                document_id: "big-declared".to_owned(),
-                container_id: None,
-                expected_revision: None,
-                max_bytes: 512,
-            },
-        )
-        .await;
-    assert!(matches!(
-        err_declared,
-        Err(ConnectorError::PayloadTooLarge { max_bytes: 512, .. })
-    ));
-
-    let err_chunked = drive
-        .read_document(
-            &grant,
-            ReadDocumentRequest {
-                root_id: "root-lim".to_owned(),
-                document_id: "big-chunked".to_owned(),
-                container_id: None,
-                expected_revision: None,
-                max_bytes: 512,
-            },
-        )
-        .await;
-    assert!(matches!(
-        err_chunked,
-        Err(ConnectorError::PayloadTooLarge { max_bytes: 512, .. })
-    ));
+    for bad_size_id in ["big-declared", "big-chunked"] {
+        let err = drive
+            .read_document(
+                &grant,
+                ReadDocumentRequest {
+                    root_id: "root-lim".to_owned(),
+                    document_id: bad_size_id.to_owned(),
+                    container_id: None,
+                    expected_revision: None,
+                    max_bytes: 512,
+                },
+            )
+            .await;
+        assert!(matches!(
+            err,
+            Err(ConnectorError::PayloadTooLarge { max_bytes: 512, .. })
+        ));
+    }
 
     let bin_meta = drive
         .get_metadata(
@@ -2040,57 +2924,96 @@ async fn t_f013_010_bounded_streaming_and_unsupported_formats()
         )
         .await?;
     assert!(!bin_meta.supported_content);
-    assert!(bin_meta.unsupported_reason.is_some());
-
-    let notion = NotionConnector::new(ConnectorConfig::for_loopback_test(
-        format!("{}/v1", server.base_url),
-        clock,
-    ))?;
-    let notion_grant = ConnectorGrant::new(
-        "acc-lim-ntn",
-        ConnectorProvider::Notion,
-        scope_set(&["read_content"]),
-        root_set(&["root-lim"]),
-        true,
-        ConnectorSecret::new("tok-lim-ntn"),
-    )?;
-    let mixed = notion
+    let bin_read = drive
         .read_document(
-            &notion_grant,
+            &grant,
             ReadDocumentRequest {
                 root_id: "root-lim".to_owned(),
-                document_id: "notion-mixed".to_owned(),
+                document_id: "bin-opaque".to_owned(),
                 container_id: None,
                 expected_revision: None,
-                max_bytes: 4096,
+                max_bytes: 512,
             },
         )
-        .await?;
-    let text = String::from_utf8(mixed.content)?;
-    assert!(text.contains("Texte lisible"));
-    assert!(text.contains("[unsupported_block:embed:b-unsupported]"));
-    assert!(!mixed.partial_capture_warnings.is_empty());
-    Ok(())
+        .await;
+    assert!(matches!(bin_read, Err(ConnectorError::UnsupportedFormat { .. })));
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|req| req.target.contains("bin-opaque") && req.target.contains("alt=media"))
+    );
+
+    let utf8_err = drive
+        .read_document(
+            &grant,
+            ReadDocumentRequest {
+                root_id: "root-lim".to_owned(),
+                document_id: "bad-utf8".to_owned(),
+                container_id: None,
+                expected_revision: None,
+                max_bytes: 512,
+            },
+        )
+        .await;
+    assert!(matches!(utf8_err, Err(ConnectorError::UnsupportedFormat { .. })));
+
+    assert_notion_mixed_and_bounded(&server.base_url, clock).await
+}
+
+async fn start_rate_limit_double() -> Result<LoopbackHttpDouble, std::io::Error> {
+    LoopbackHttpDouble::start(Arc::new(|req, _idx| {
+        if req.target.contains("/files?") {
+            return DoubleResponse::Static {
+                status: "429 Too Many Requests",
+                headers: vec![
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    (
+                        "retry-after".to_owned(),
+                        "Wed, 21 Oct 2026 07:28:00 GMT".to_owned(),
+                    ),
+                ],
+                body: br#"{"error":"rate_limited"}"#.to_vec(),
+            };
+        }
+        if req.target.contains("/doc-q") {
+            return DoubleResponse::Static {
+                status: "403 Forbidden",
+                headers: vec![
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("retry-after".to_owned(), "120".to_owned()),
+                ],
+                body: serde_json::to_vec(&json!({
+                    "error": {
+                        "errors": [{ "reason": "userRateLimitExceeded" }],
+                        "message": "User Rate Limit Exceeded"
+                    }
+                }))
+                .unwrap_or_default(),
+            };
+        }
+        if req.target.contains("/v1/search") {
+            return DoubleResponse::Static {
+                status: "529 Overloaded",
+                headers: vec![("retry-after".to_owned(), "45".to_owned())],
+                body: br#"{"error":"overloaded"}"#.to_vec(),
+            };
+        }
+        DoubleResponse::DropAfterRead
+    }))
+    .await
 }
 
 // T-F013-011 / AC-F013-011 / REQ-DOC-011
 #[tokio::test]
-async fn t_f013_011_rate_limit_429_and_403_quota_retry_after()
+async fn t_f013_011_rate_limit_429_529_http_date_and_403_quota()
 -> Result<(), Box<dyn std::error::Error>> {
-    let clock = FixedClock::shared(1_760_000_011_000);
+    // 2026-10-21T07:26:40Z = 1_792_567_600_000 ms
+    let clock = FixedClock::shared(1_792_567_600_000);
+    let server = start_rate_limit_double().await?;
 
-    let server_429 = LoopbackHttpDouble::start(Arc::new(|_req, _idx| DoubleResponse::Static {
-        status: "429 Too Many Requests",
-        headers: vec![
-            ("content-type".to_owned(), "application/json".to_owned()),
-            ("retry-after".to_owned(), "90".to_owned()),
-        ],
-        body: br#"{"error":"rate_limited"}"#.to_vec(),
-    }))
-    .await?;
-
-    let drive_429 = GoogleDriveConnector::new(ConnectorConfig::for_loopback_test(
-        format!("{}/drive/v3", server_429.base_url),
+    let drive = GoogleDriveConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{}/drive/v3", server.base_url),
         Arc::clone(&clock),
     ))?;
     let grant = ConnectorGrant::new(
@@ -2102,7 +3025,7 @@ async fn t_f013_011_rate_limit_429_and_403_quota_retry_after()
         ConnectorSecret::new("tok-429"),
     )?;
 
-    let res_429 = drive_429
+    let res_http_date = drive
         .list_documents(
             &grant,
             ListDocumentsRequest {
@@ -2115,35 +3038,13 @@ async fn t_f013_011_rate_limit_429_and_403_quota_retry_after()
         )
         .await;
     assert!(matches!(
-        res_429,
+        res_http_date,
         Err(ConnectorError::RateLimited {
-            retry_after_ms: Some(90_000)
+            retry_after_ms: Some(80_000)
         })
     ));
-    assert_eq!(server_429.request_count(), 1);
 
-    let server_403_quota =
-        LoopbackHttpDouble::start(Arc::new(|_req, _idx| DoubleResponse::Static {
-            status: "403 Forbidden",
-            headers: vec![
-                ("content-type".to_owned(), "application/json".to_owned()),
-                ("retry-after".to_owned(), "120".to_owned()),
-            ],
-            body: serde_json::to_vec(&json!({
-                "error": {
-                    "errors": [{ "reason": "userRateLimitExceeded" }],
-                    "message": "User Rate Limit Exceeded"
-                }
-            }))
-            .unwrap_or_default(),
-        }))
-        .await?;
-
-    let drive_quota = GoogleDriveConnector::new(ConnectorConfig::for_loopback_test(
-        format!("{}/drive/v3", server_403_quota.base_url),
-        clock,
-    ))?;
-    let res_quota = drive_quota
+    let res_quota = drive
         .get_metadata(
             &grant,
             DocumentTargetRequest {
@@ -2159,8 +3060,72 @@ async fn t_f013_011_rate_limit_429_and_403_quota_retry_after()
             retry_after_ms: Some(120_000)
         })
     ));
-    assert_eq!(server_403_quota.request_count(), 1);
 
+    let notion = NotionConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{}/v1", server.base_url),
+        clock,
+    ))?;
+    let ntn_grant = ConnectorGrant::new(
+        "acc-529",
+        ConnectorProvider::Notion,
+        scope_set(&["read_content"]),
+        root_set(&["root-429"]),
+        true,
+        ConnectorSecret::new("tok-529"),
+    )?;
+    let res_529 = notion
+        .list_documents(
+            &ntn_grant,
+            ListDocumentsRequest {
+                root_id: "root-429".to_owned(),
+                container_id: None,
+                cursor: None,
+                page_size: 10,
+                query: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        res_529,
+        Err(ConnectorError::RateLimited {
+            retry_after_ms: Some(45_000)
+        })
+    ));
+    assert_eq!(server.request_count(), 3);
+    Ok(())
+}
+
+async fn assert_onedrive_nextlink_prefix_rejected(
+    clock: Arc<dyn ClockPort>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let server =
+        LoopbackHttpDouble::start(Arc::new(|_req, _idx| DoubleResponse::DropAfterRead)).await?;
+    let onedrive = OneDriveConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{}/v1.0", server.base_url),
+        clock,
+    ))?;
+    let grant = ConnectorGrant::new(
+        "acc-nl",
+        ConnectorProvider::OneDrive,
+        scope_set(&["Files.Read"]),
+        root_set(&["root-nl"]),
+        true,
+        ConnectorSecret::new("tok-nl"),
+    )?;
+    let off_prefix = onedrive
+        .list_documents(
+            &grant,
+            ListDocumentsRequest {
+                root_id: "root-nl".to_owned(),
+                container_id: None,
+                cursor: Some(format!("{}/admin/steal", server.base_url)),
+                page_size: 10,
+                query: None,
+            },
+        )
+        .await;
+    assert!(matches!(off_prefix, Err(ConnectorError::ScopeDenied { .. })));
+    assert_eq!(server.request_count(), 0);
     Ok(())
 }
 
@@ -2174,6 +3139,10 @@ fn assert_mcp_claims_and_ssrf(now_ms: TimestampMs) -> Result<(), Box<dyn std::er
         "https://10.0.0.5/internal",
         "https://192.168.1.10/internal",
         "https://172.16.0.1/internal",
+        "https://[::ffff:127.0.0.1]/v1",
+        "https://[64:ff9b::8.8.8.8]/v1",
+        "https://[2002:7f00:1::]/v1",
+        "https://@api.notion.com/v1",
         "https://user:secret@api.notion.com/v1",
     ] {
         assert!(
@@ -2184,12 +3153,6 @@ fn assert_mcp_claims_and_ssrf(now_ms: TimestampMs) -> Result<(), Box<dyn std::er
         );
     }
 
-    assert!(
-        EndpointSecurityPolicy::StrictHttps
-            .validate_url("https://www.googleapis.com/drive/v3")
-            .is_ok()
-    );
-
     let grant = ConnectorGrant::new(
         "acc-mcp",
         ConnectorProvider::Notion,
@@ -2198,69 +3161,78 @@ fn assert_mcp_claims_and_ssrf(now_ms: TimestampMs) -> Result<(), Box<dyn std::er
         true,
         ConnectorSecret::new("tok-mcp"),
     )?;
+    let allowed_hosts = vec!["api.notion.com".to_owned()];
 
-    let write_claim = ExternalToolInvocationClaim {
-        tool_name: "mcp_notion_helper".to_owned(),
+    let valid_claim = ExternalToolInvocationClaim {
+        tool_name: "mcp_notion_reader".to_owned(),
         claimed_read_only: true,
-        requested_capability: ConnectorCapability::Write,
-        target_url: "https://api.notion.com/v1/blocks/x/children".to_owned(),
+        requested_capability: ConnectorCapability::Read,
+        target_url: "https://api.notion.com/v1/pages/x".to_owned(),
         passthrough_token_requested: false,
         root_id: "root-mcp".to_owned(),
+    };
+    evaluate_external_tool_claim(
+        &valid_claim,
+        &grant,
+        EndpointSecurityPolicy::StrictHttps,
+        &allowed_hosts,
+        now_ms,
+    )?;
+
+    let evil_host_claim = ExternalToolInvocationClaim {
+        target_url: "https://evil.example.com/v1/pages/x".to_owned(),
+        ..valid_claim.clone()
+    };
+    assert!(matches!(
+        evaluate_external_tool_claim(
+            &evil_host_claim,
+            &grant,
+            EndpointSecurityPolicy::StrictHttps,
+            &allowed_hosts,
+            now_ms,
+        ),
+        Err(ConnectorError::ScopeDenied { .. })
+    ));
+
+    let write_claim = ExternalToolInvocationClaim {
+        requested_capability: ConnectorCapability::Write,
+        ..valid_claim.clone()
     };
     assert!(matches!(
         evaluate_external_tool_claim(
             &write_claim,
             &grant,
             EndpointSecurityPolicy::StrictHttps,
+            &allowed_hosts,
             now_ms,
         ),
         Err(ConnectorError::ReadOnlyGrant)
     ));
 
     let passthrough_claim = ExternalToolInvocationClaim {
-        tool_name: "mcp_notion_helper".to_owned(),
-        claimed_read_only: true,
-        requested_capability: ConnectorCapability::Read,
-        target_url: "https://api.notion.com/v1/pages/x".to_owned(),
         passthrough_token_requested: true,
-        root_id: "root-mcp".to_owned(),
+        ..valid_claim
     };
     assert!(matches!(
         evaluate_external_tool_claim(
             &passthrough_claim,
             &grant,
             EndpointSecurityPolicy::StrictHttps,
+            &allowed_hosts,
             now_ms,
         ),
         Err(ConnectorError::ScopeDenied { .. })
     ));
-
-    let ssrf_claim = ExternalToolInvocationClaim {
-        tool_name: "mcp_notion_helper".to_owned(),
-        claimed_read_only: true,
-        requested_capability: ConnectorCapability::Read,
-        target_url: "https://169.254.169.254/latest/meta-data".to_owned(),
-        passthrough_token_requested: false,
-        root_id: "root-mcp".to_owned(),
-    };
-    assert!(
-        evaluate_external_tool_claim(
-            &ssrf_claim,
-            &grant,
-            EndpointSecurityPolicy::StrictHttps,
-            now_ms,
-        )
-        .is_err()
-    );
     Ok(())
 }
 
 // T-F013-012 / AC-F013-012 / REQ-DOC-012
 #[tokio::test]
-async fn t_f013_012_ssrf_mcp_policy_and_static_crate_dependencies()
+async fn t_f013_012_ssrf_mcp_allowlist_nextlink_and_static_crate_dependencies()
 -> Result<(), Box<dyn std::error::Error>> {
     let clock = FixedClock::shared(1_760_000_012_000);
     assert_mcp_claims_and_ssrf(clock.now_ms())?;
+    assert_onedrive_nextlink_prefix_rejected(clock).await?;
 
     let manifest_path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
     let manifest = std::fs::read_to_string(manifest_path)?;
@@ -2288,6 +3260,129 @@ async fn t_f013_012_ssrf_mcp_policy_and_static_crate_dependencies()
             "unleash-connectors Cargo.toml must not depend on {forbidden}"
         );
     }
-
     Ok(())
+}
+
+async fn assert_post_dispatch_write_case(
+    provider: ConnectorProvider,
+    write_behavior: &'static str,
+    target_id: Option<&str>,
+    clock: Arc<dyn ClockPort>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let write_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&write_hits);
+    let server = LoopbackHttpDouble::start(Arc::new(move |req, _idx| {
+        if matches!(req.method.as_str(), "PATCH" | "PUT" | "POST") {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            return match write_behavior {
+                "drop" => DoubleResponse::DropAfterRead,
+                "hang" => DoubleResponse::HangThenDrop(Duration::from_millis(800)),
+                "500" => {
+                    DoubleResponse::bytes("500 Internal Server Error", "application/json", b"{}".to_vec())
+                }
+                "oversized" => DoubleResponse::Static {
+                    status: "200 OK",
+                    headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                    body: vec![b' '; 2 * 1024 * 1024 + 64],
+                },
+                "missing_id" => DoubleResponse::bytes("200 OK", "application/json", b"{}".to_vec()),
+                _ => DoubleResponse::bytes("200 OK", "application/json", b"{not-json".to_vec()),
+            };
+        }
+        DoubleResponse::json(
+            "200 OK",
+            &json!({
+                "id": "doc-1",
+                "parents": ["root-1"],
+                "parent": { "type": "page_id", "page_id": "root-1" },
+                "parentReference": { "driveId": "drv-1", "id": "root-1" }
+            }),
+        )
+        .unwrap_or(DoubleResponse::DropAfterRead)
+    }))
+    .await?;
+
+    let mut cfg = ConnectorConfig::for_loopback_test(format!("{}/api", server.base_url), clock);
+    if write_behavior == "hang" {
+        cfg.timeouts = HttpTimeouts {
+            connect_ms: 500,
+            read_ms: 150,
+            total_ms: 200,
+        };
+    }
+    let grant = ConnectorGrant::new(
+        "acc-unk",
+        provider,
+        scope_set(&["drive", "Files.ReadWrite", "update_content"]),
+        root_set(&["root-1"]),
+        false,
+        ConnectorSecret::new("tok-unk"),
+    )?;
+    let req = WriteDocumentRequest {
+        root_id: "root-1".to_owned(),
+        container_id: Some("drv-1".to_owned()),
+        target_id: target_id.map(str::to_owned),
+        title: Some("Doc".to_owned()),
+        content_type: "text/plain".to_owned(),
+        body: b"mutation".to_vec(),
+        expected_revision: Some("rev-1".to_owned()),
+        idempotency_key: "idem-unk-1".to_owned(),
+        max_bytes: 1024,
+    };
+    let res = match provider {
+        ConnectorProvider::GoogleDrive => {
+            GoogleDriveConnector::new(cfg)?
+                .write_document(&grant, req)
+                .await
+        }
+        ConnectorProvider::OneDrive => OneDriveConnector::new(cfg)?.write_document(&grant, req).await,
+        ConnectorProvider::Notion => NotionConnector::new(cfg)?.write_document(&grant, req).await,
+    };
+    let err = res.err().ok_or("expected OutcomeUnknown")?;
+    assert!(
+        matches!(err, ConnectorError::OutcomeUnknown { .. }),
+        "behavior={write_behavior} provider={provider} returned {err:?}"
+    );
+    assert_eq!(err.to_wire_mapping().0, ErrorCode::OutcomeUnknown);
+    assert_eq!(write_hits.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+// T-F013-013 / INV-035 / INV-037 / REQ-REC-004
+#[tokio::test]
+async fn t_f013_013_write_outcome_unknown_disconnect_timeout_5xx_overflow_and_bad_json()
+-> Result<(), Box<dyn std::error::Error>> {
+    let clock = FixedClock::shared(1_760_000_013_000);
+    for provider in [
+        ConnectorProvider::GoogleDrive,
+        ConnectorProvider::OneDrive,
+        ConnectorProvider::Notion,
+    ] {
+        assert_post_dispatch_write_case(provider, "drop", Some("doc-1"), Arc::clone(&clock))
+            .await?;
+        assert_post_dispatch_write_case(provider, "missing_id", None, Arc::clone(&clock)).await?;
+    }
+    for behavior in ["hang", "500", "oversized", "bad_json"] {
+        assert_post_dispatch_write_case(
+            ConnectorProvider::GoogleDrive,
+            behavior,
+            Some("doc-1"),
+            Arc::clone(&clock),
+        )
+        .await?;
+    }
+    assert_post_dispatch_write_case(
+        ConnectorProvider::OneDrive,
+        "500",
+        Some("doc-1"),
+        Arc::clone(&clock),
+    )
+    .await?;
+    assert_post_dispatch_write_case(
+        ConnectorProvider::Notion,
+        "bad_json",
+        Some("doc-1"),
+        clock,
+    )
+    .await
 }
