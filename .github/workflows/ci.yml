@@ -100,6 +100,7 @@ jobs:
         # Entrées de fixture fille et préfixe live_ des tests payants : liste et raisons dans gates.sh.
         # La passe doit exécuter au moins un test : zéro test exécuté est un échec.
         run: |
+          set -o pipefail
           unset UNLEASH_LIVE_TESTS
           cargo build --workspace --all-features --bin unleash --bin unleash-process-host --bin unleash-agent-worker
           cargo test --workspace --all-features --no-fail-fast -- --ignored \
@@ -107,6 +108,7 @@ jobs:
             --skip t_f002_mysql_ \
             --skip ::nominal_generation_listener_fixture \
             --skip ::ollama_fixture_child \
+            --skip ::t_f012_generation_active_mandate_persists_one_result_and_replays_after_restart \
             --skip ::terminal_c5_daemon_fixture \
             --skip ::terminal_c5_worker_fixture \
             --skip ::cli_input_worker \

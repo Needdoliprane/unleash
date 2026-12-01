@@ -57,7 +57,7 @@ async fn t_f012_generation_active_mandate_persists_one_result_and_replays_after_
     let service = local_test_dir("f012-gen-host")?;
     let config = DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
-        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().join("run")),
         ..DaemonConfig::default()
     };
     let daemon = start(config.clone()).await?;

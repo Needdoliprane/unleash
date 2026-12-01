@@ -1,0 +1,34 @@
+{
+  "evidence_id": "EV-F011-003",
+  "test_id": "T-F011-003",
+  "requirement_id": "REQ-TERM-003",
+  "commit": "e4b6c70227f4abf2859927760f10fce42e9b9f3f",
+  "command": "banc Docker partagé, journal de campagne ; commande de test attendue d'après tools/bench/gates.sh au commit contrôlé (non retranscrite dans le journal) : cargo \"+1.94.1\" test --workspace --all-features --locked --offline --no-fail-fast ; journal : .claude/evidence/g0000-v1/m2-exit-final-e4b6c70227f4abf2859927760f10fce42e9b9f3f/intm2-test.log ; étape « tests à binaires de fixture » (tools/bench/gates.sh, portée fixture : tests #[ignore] exécutés avec les binaires unleash, unleash-process-host et unleash-agent-worker construits de la même source) ; commande attendue d'après gates.sh (non retranscrite dans le journal) : $fixture_env cargo \"+1.94.1\" test --workspace --all-features --locked --offline --no-fail-fast -- --ignored, plus 16 options --skip de gates.sh (tests payants « live_ » et entrées de fixture fille), avec UNLEASH_TEST_AGENT_WORKER_BIN, UNLEASH_TEST_PROCESS_HOST_BIN, UNLEASH_F012_CLI_BIN, UNLEASH_TEST_CLI_BIN posés sur les binaires construits et UNLEASH_LIVE_TESTS retiré ; journal : .claude/evidence/g0000-v1/m2-exit-final-e4b6c70227f4abf2859927760f10fce42e9b9f3f/intm2-fixture-test.log ; CI GitHub Actions, exécution 46538405567 sur e4b6c70227f4abf2859927760f10fce42e9b9f3f : journaux des jobs Rust (ubuntu-latest) (142270375052), Rust (macos-latest) (142270375165)",
+  "environment": {
+    "os": "conteneur Docker du banc partagé (système non relevé dans le journal)",
+    "rustc": "non relevé dans le journal",
+    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux (journal du job 142270375052)",
+    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain non relevé dans le journal (journal du job 142270375165)"
+  },
+  "result": "passed",
+  "observed_at": "2026-11-30T23:56:18Z",
+  "artifacts": [
+    "crates/unleash-daemon/src/terminal_control_secret_tests.rs",
+    "crates/unleash-daemon/src/terminal_host_launcher.rs",
+    "crates/unleash-daemon/tests/e2e_m2_terminal_recovery.rs",
+    "crates/unleash-daemon/tests/support/terminal_reattach_scenarios.rs",
+    "crates/unleash-daemon/tests/support/terminal_resize_recovery_scenarios.rs",
+    "crates/unleash-daemon/tests/support/terminal_resize_scenarios.rs",
+    "crates/unleash-process-host/tests/contract_required.rs",
+    "crates/unleash-process-host/tests/explicit_environment.rs",
+    "crates/unleash-process-host/tests/process_host_runtime.rs",
+    "crates/unleash-store/tests/support/terminal_control_history_adoption_scenarios.rs",
+    "crates/unleash-store/tests/support/terminal_control_history_qualifier_regressions.rs",
+    "crates/unleash-store/tests/support/terminal_control_history_scenarios.rs",
+    "crates/unleash-store/tests/support/terminal_control_scenarios.rs",
+    "crates/unleash-store/tests/support/terminal_input_unknown_scenarios.rs",
+    "crates/unleash-store/tests/support/terminal_renewal_time_scenarios.rs",
+    "crates/unleash-store/tests/t_f011_terminal_allocation.rs"
+  ],
+  "limits": "Preuve lue dans des journaux d'exécution par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Campagne du banc Docker sur le commit e4b6c70227f4abf2859927760f10fce42e9b9f3f (169 sorties de suite, 1082 réussites, 0 échec(s), 42 ignoré(s)) ; étape « tests à binaires de fixture » du même banc (31 tests exécutés, 31 réussites, 0 échec(s), 0 ignoré(s)). Témoins rattachés par la convention de nommage (nom du test) : 56, dont 56 « ok » dans la campagne du banc. Environnements : banc Docker (conteneur Linux sans réseau) et CI hébergée, exécution 46538405567 sur e4b6c70227f4abf2859927760f10fce42e9b9f3f (arbre Rust identique à celui du commit contrôlé) ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (31 tests, 0 échec(s)) ; témoin(s) de la ligne : 56 « ok » ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (36 tests, 1 échec(s)) ; témoin(s) de la ligne : 56 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F011-003 du dossier (tests.md) demande : « T-F011-003 → AC-F011-003 → EV-F011-003 | SIGKILL daemon pendant sortie PTY, relance même lignée ; hashes/offsets et epoch ; ancien token rejeté, autre authority_generation refusée quel que soit son epoch. Secret de contrôle : deux secrets successifs diffèrent et ne dérivent pas du générateur d’identifiants ; le secret est tiré avant le permis à usage unique (allocation `allocated` au moment du tirage) ; une source d’aléa indisponible refuse certainement le lancement sans écriture d’effet (révision, permis et répertoire d’hôte intacts, action `observed_failure`) ; un refus certain n’est jamais suivi d’une exécution de la même action ; un échec après création de l’hôte reste une issue inconnue ; chaque garde du magasin n’admet un refus certain sans preuve OS que permis non consommé, et jamais pour un renouvellement. ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte. Rattachements proposés hors convention, non comptés : 2 (voir le rapport latéral)."
+}

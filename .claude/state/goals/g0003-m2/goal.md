@@ -1,6 +1,7 @@
 # g0003-m2 — Exécutions, modèles et processus
 
-- Statut : in_progress
+- Statut : done
+- Clôturé le 30 novembre 2026 sur `origin/dev@e4b6c70227f4abf2859927760f10fce42e9b9f3f` ; rapport [qualification/m2/exit.md](../../../../qualification/m2/exit.md) (34/39 preuves `EV-*` `passed`, 0 échec, 5 `not_run` tracées ; CI `46538405567` 5/5 `success`, `RETEX-015` appliqué).
 - Rattaché au programme `g0000-v1` et au Goal Codex existant `01a1eeb2-a996-7291-9f6d-1e99f6534683`
 - Branche : `goal/g0003-m2@c2d1107`, préparation issue de `dev@ab2b7ba`, socle historique `dev@8598866` intégré en `cdb16bd`
 - Options : merge=oui, dry-run=non

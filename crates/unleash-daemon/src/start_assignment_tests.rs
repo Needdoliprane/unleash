@@ -2418,10 +2418,10 @@ async fn t_f003_005_automatic_turn_gives_work_its_turn_after_the_control_burst()
         })
         .await
     };
-    assert!(route.daemon.select_packaged_worker(packaged_worker()));
     let (_, invocation) = queue_zero_call_assignment(&mut route).await;
     wait_for_assignment_observation(&route.daemon, invocation).await;
     observe_for_executor(&route.daemon, object, &[first, second, third]).await;
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
     assert_eq!(
         settled_start(&route.daemon, invocation).await.state,
         "queued"
