@@ -3,6 +3,9 @@
 //! des appels modèle (`INV-059`), itération bornée CSV/replay, supervision par blocs (`INV-060`)
 //! et évaluation dry-run sans effet externe.
 
+pub mod csv;
+pub mod replay;
+
 use core::fmt;
 
 use serde::{Deserialize, Serialize};

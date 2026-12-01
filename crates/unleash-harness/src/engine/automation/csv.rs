@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Parseur CSV borné conforme à la RFC 4180 et import immuable `AutomationDataRevision` (`REQ-AUTO-005`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use unleash_domain::Sha256Digest;
+
+use crate::templates::CsvSeparator;
+
+use super::{AutomationError, canonical_jcs_digest};
+
+/// Taille maximale par défaut d'un fichier CSV importé (10 MiB).
+pub const MAX_CSV_BYTES: usize = 10 * 1024 * 1024;
+/// Nombre maximal de lignes de données d'un import CSV (hors en-tête).
+pub const MAX_CSV_ROWS: usize = 10_000;
+/// Nombre maximal de colonnes d'un import CSV.
+pub const MAX_CSV_COLUMNS: usize = 64;
+/// Taille maximale d'une cellule CSV (64 KiB).
+pub const MAX_CSV_CELL_BYTES: usize = 64 * 1024;
+
+/// Profil explicite de parsing CSV, sans auto-détection probabiliste.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CsvParseProfile {
+    /// Séparateur de champs explicite (`,` ou `;`).
+    pub separator: CsvSeparator,
+    /// Indique si la première ligne est un en-tête de colonnes.
+    pub has_header: bool,
+    /// Autorise un fichier contenant uniquement l'en-tête (0 ligne de données).
+    pub allow_empty: bool,
+    /// Taille maximale brute en octets (`<= 10 MiB`).
+    pub max_bytes: usize,
+    /// Nombre maximal de lignes de données (`<= 10_000`).
+    pub max_rows: usize,
+    /// Nombre maximal de colonnes (`<= 64`).
+    pub max_columns: usize,
+    /// Taille maximale par cellule en octets (`<= 64 KiB`).
+    pub max_cell_bytes: usize,
+}
+
+impl Default for CsvParseProfile {
+    fn default() -> Self {
+        Self {
+            separator: CsvSeparator::Comma,
+            has_header: true,
+            allow_empty: true,
+            max_bytes: MAX_CSV_BYTES,
+            max_rows: MAX_CSV_ROWS,
+            max_columns: MAX_CSV_COLUMNS,
+            max_cell_bytes: MAX_CSV_CELL_BYTES,
+        }
+    }
+}
+
+/// Type de colonne attendu lors de la validation statique d'une révision CSV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnType {
+    /// Identifiant textuel conservant les zéros initiaux (ex. `"0012"`).
+    IdentifierString,
+    /// Chaîne de texte inerte (formules/HTML non exécutés).
+    Text,
+    /// Montant entier signé en unités mineures (centimes, etc.).
+    IntegerMinorUnits,
+    /// Quantité entière strictement positive (`> 0`).
+    PositiveQuantity,
+    /// Entier non négatif (`>= 0`).
+    NonNegativeInteger,
+    /// Code devise ISO ASCII sur 3 majuscules (`EUR`, `USD`).
+    CurrencyCode,
+}
+
+/// Règle de colonne déclarée dans un schéma CSV.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CsvColumnSchema {
+    /// Nom exact de la colonne dans l'en-tête.
+    pub name: String,
+    /// Type attendu des cellules de la colonne.
+    pub column_type: ColumnType,
+    /// Rejette les cellules vides si `true`.
+    pub required: bool,
+    /// Rejette les doublons sur cette colonne si `true`.
+    pub unique: bool,
+}
+
+/// Schéma typé complet appliqué à l'import d'un CSV avant tout effet métier.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CsvSchema {
+    /// Colonnes déclarées et contraintes associées.
+    pub columns: Vec<CsvColumnSchema>,
+    /// Colonne optionnelle portant l'identifiant stable de ligne (`row_id`).
+    pub row_id_column: Option<String>,
+}
+
+/// Valeur typée normalisée d'une cellule validée.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum TypedCellValue {
+    /// Donnée textuelle ou identifiant littéral inerte.
+    Text(String),
+    /// Entier exact validé (quantité ou unité mineure).
+    Integer(i64),
+}
+
+/// Ligne immuable d'une révision CSV importée.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CsvDataRow {
+    /// Index base zéro dans la révision.
+    pub row_index: usize,
+    /// Identifiant stable de la ligne dans cette révision.
+    pub row_id: String,
+    /// Empreinte SHA-256 RFC 8785 de la ligne normalisée.
+    pub row_digest: Sha256Digest,
+    /// Cellules brutes indexées par nom de colonne.
+    pub raw_cells: BTreeMap<String, String>,
+    /// Cellules typées indexées par nom de colonne.
+    pub typed_cells: BTreeMap<String, TypedCellValue>,
+}
+
+/// Snapshot immuable d'un jeu de données CSV importé et validé (`REQ-AUTO-005`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationDataRevision {
+    /// Numéro de révision monotone.
+    pub revision: u64,
+    /// Référence éventuelle vers la révision précédente en cas de correction.
+    pub parent_revision_digest: Option<Sha256Digest>,
+    /// Empreinte SHA-256 des octets bruts importés.
+    pub source_digest: Sha256Digest,
+    /// Empreinte SHA-256 RFC 8785 des en-têtes et lignes normalisés.
+    pub normalized_digest: Sha256Digest,
+    /// Noms des colonnes dans leur ordre d'en-tête.
+    pub headers: Vec<String>,
+    /// Lignes validées dans l'ordre du fichier.
+    pub rows: Vec<CsvDataRow>,
+}
+
+#[derive(Serialize)]
+struct NormalizedRevisionPayload<'a> {
+    headers: &'a [String],
+    rows: &'a [CsvDataRow],
+}
+
+/// Neutralise une cellule textuelle commençant par un caractère de formule lors d'un export
+/// tableur, sans jamais modifier la révision immuable d'origine (`REQ-AUTO-005`).
+#[must_use]
+pub fn neutralize_spreadsheet_cell(value: &str) -> String {
+    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{value}")
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Importe et valide statiquement des octets CSV RFC 4180 vers une [`AutomationDataRevision`]
+/// immuable avant tout effet métier (`REQ-AUTO-005`).
+///
+/// # Errors
+/// Retourne [`AutomationError::BoundExceeded`] si un plafond (octets, lignes, colonnes, cellule)
+/// est dépassé, ou [`AutomationError::InputInvalid`] si la syntaxe RFC 4180, l'UTF-8, les en-têtes
+/// ou le typage d'une ligne quelconque (y compris la dernière) sont invalides.
+pub fn import_csv_revision(
+    bytes: &[u8],
+    profile: &CsvParseProfile,
+    schema: Option<&CsvSchema>,
+    revision: u64,
+    parent_revision_digest: Option<Sha256Digest>,
+) -> Result<AutomationDataRevision, AutomationError> {
+    validate_profile_limits(bytes.len(), profile)?;
+    let source_digest = Sha256Digest::from_bytes(bytes);
+    let text = decode_utf8_no_bom(bytes)?;
+    let records = parse_rfc4180_records(text, profile)?;
+
+    let (headers, data_records) = extract_headers_and_rows(records, profile)?;
+    validate_row_count_and_width(&headers, &data_records, profile)?;
+
+    let mut rows = Vec::with_capacity(data_records.len());
+    let mut unique_trackers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut seen_row_ids: BTreeSet<String> = BTreeSet::new();
+
+    for (row_index, cells) in data_records.into_iter().enumerate() {
+        let row = build_and_validate_row(
+            row_index,
+            &headers,
+            cells,
+            schema,
+            &mut unique_trackers,
+            &mut seen_row_ids,
+        )?;
+        rows.push(row);
+    }
+
+    let normalized_digest = canonical_jcs_digest(&NormalizedRevisionPayload {
+        headers: &headers,
+        rows: &rows,
+    })?;
+
+    Ok(AutomationDataRevision {
+        revision,
+        parent_revision_digest,
+        source_digest,
+        normalized_digest,
+        headers,
+        rows,
+    })
+}
+
+fn validate_profile_limits(byte_len: usize, profile: &CsvParseProfile) -> Result<(), AutomationError> {
+    let effective_max_bytes = profile.max_bytes.min(MAX_CSV_BYTES);
+    if byte_len > effective_max_bytes {
+        return Err(AutomationError::BoundExceeded {
+            resource: "csv_bytes",
+            actual: u64::try_from(byte_len).unwrap_or(u64::MAX),
+            limit: u64::try_from(effective_max_bytes).unwrap_or(u64::MAX),
+        });
+    }
+    if profile.max_rows > MAX_CSV_ROWS {
+        return Err(AutomationError::BoundExceeded {
+            resource: "csv_max_rows_config",
+            actual: u64::try_from(profile.max_rows).unwrap_or(u64::MAX),
+            limit: u64::try_from(MAX_CSV_ROWS).unwrap_or(u64::MAX),
+        });
+    }
+    if profile.max_columns == 0 || profile.max_columns > MAX_CSV_COLUMNS {
+        return Err(AutomationError::BoundExceeded {
+            resource: "csv_max_columns_config",
+            actual: u64::try_from(profile.max_columns).unwrap_or(u64::MAX),
+            limit: u64::try_from(MAX_CSV_COLUMNS).unwrap_or(u64::MAX),
+        });
+    }
+    if profile.max_cell_bytes == 0 || profile.max_cell_bytes > MAX_CSV_CELL_BYTES {
+        return Err(AutomationError::BoundExceeded {
+            resource: "csv_max_cell_bytes_config",
+            actual: u64::try_from(profile.max_cell_bytes).unwrap_or(u64::MAX),
+            limit: u64::try_from(MAX_CSV_CELL_BYTES).unwrap_or(u64::MAX),
+        });
+    }
+    Ok(())
+}
+
+fn decode_utf8_no_bom(bytes: &[u8]) -> Result<&str, AutomationError> {
+    let text = std::str::from_utf8(bytes).map_err(|err| AutomationError::InputInvalid {
+        message: format!("encodage UTF-8 invalide à l'octet {}", err.valid_up_to()),
+    })?;
+    Ok(text.strip_prefix('\u{FEFF}').unwrap_or(text))
+}
+
+fn parse_rfc4180_records(
+    text: &str,
+    profile: &CsvParseProfile,
+) -> Result<Vec<Vec<String>>, AutomationError> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sep = profile.separator.as_byte();
+    let max_records = profile.max_rows + usize::from(profile.has_header);
+    let mut records = Vec::new();
+    let mut current_row = Vec::new();
+    let mut cell = String::new();
+    let mut chars = text.chars().peekable();
+    let mut in_quotes = false;
+    let mut field_start = true;
+    let mut after_closing_quote = false;
+    let mut row_num = 1_usize;
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    push_cell_char(&mut cell, '"', row_num, profile.max_cell_bytes)?;
+                } else {
+                    in_quotes = false;
+                    after_closing_quote = true;
+                }
+            } else {
+                push_cell_char(&mut cell, ch, row_num, profile.max_cell_bytes)?;
+            }
+            continue;
+        }
+
+        if after_closing_quote {
+            if u8::try_from(ch).ok() == Some(sep) {
+                push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
+                field_start = true;
+                after_closing_quote = false;
+                continue;
+            }
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+                push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
+                push_record(&mut records, current_row, max_records)?;
+                current_row = Vec::new();
+                field_start = true;
+                after_closing_quote = false;
+                row_num += 1;
+                continue;
+            }
+            if ch == '\n' {
+                push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
+                push_record(&mut records, current_row, max_records)?;
+                current_row = Vec::new();
+                field_start = true;
+                after_closing_quote = false;
+                row_num += 1;
+                continue;
+            }
+            return Err(AutomationError::InputInvalid {
+                message: format!(
+                    "caractère inattendu `{ch}` après guillemet fermant à la ligne {row_num}"
+                ),
+            });
+        }
+
+        if field_start && ch == '"' {
+            in_quotes = true;
+            field_start = false;
+            continue;
+        }
+        if ch == '"' {
+            return Err(AutomationError::InputInvalid {
+                message: format!("guillemet non échappé dans un champ non cité à la ligne {row_num}"),
+            });
+        }
+        if u8::try_from(ch).ok() == Some(sep) {
+            push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
+            field_start = true;
+            continue;
+        }
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+                push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
+                push_record(&mut records, current_row, max_records)?;
+                current_row = Vec::new();
+                field_start = true;
+                row_num += 1;
+                continue;
+            }
+            return Err(AutomationError::InputInvalid {
+                message: format!("retour chariot CR nu interdit à la ligne {row_num}"),
+            });
+        }
+        if ch == '\n' {
+            push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
+            push_record(&mut records, current_row, max_records)?;
+            current_row = Vec::new();
+            field_start = true;
+            row_num += 1;
+            continue;
+        }
+
+        field_start = false;
+        push_cell_char(&mut cell, ch, row_num, profile.max_cell_bytes)?;
+    }
+
+    if in_quotes {
+        return Err(AutomationError::InputInvalid {
+            message: format!("guillemet non fermé à la fin du CSV (ligne {row_num})"),
+        });
+    }
+
+    // Une fin de fichier juste après `\n` ou `\r\n` ne crée pas de ligne fantôme.
+    if !field_start || !current_row.is_empty() || !cell.is_empty() {
+        push_field(&mut current_row, &mut cell, row_num, profile.max_columns)?;
+        push_record(&mut records, current_row, max_records)?;
+    }
+
+    Ok(records)
+}
+
+fn push_cell_char(
+    cell: &mut String,
+    ch: char,
+    row_num: usize,
+    max_cell_bytes: usize,
+) -> Result<(), AutomationError> {
+    let next_len = cell.len() + ch.len_utf8();
+    if next_len > max_cell_bytes {
+        return Err(AutomationError::BoundExceeded {
+            resource: "csv_cell_bytes",
+            actual: u64::try_from(next_len).unwrap_or(u64::MAX),
+            limit: u64::try_from(max_cell_bytes).unwrap_or(u64::MAX),
+        });
+    }
+    let _ = row_num;
+    cell.push(ch);
+    Ok(())
+}
+
+fn push_field(
+    row: &mut Vec<String>,
+    cell: &mut String,
+    _row_num: usize,
+    max_columns: usize,
+) -> Result<(), AutomationError> {
+    if row.len() >= max_columns {
+        return Err(AutomationError::BoundExceeded {
+            resource: "csv_columns",
+            actual: u64::try_from(row.len() + 1).unwrap_or(u64::MAX),
+            limit: u64::try_from(max_columns).unwrap_or(u64::MAX),
+        });
+    }
+    row.push(std::mem::take(cell));
+    Ok(())
+}
+
+fn push_record(
+    records: &mut Vec<Vec<String>>,
+    row: Vec<String>,
+    max_records: usize,
+) -> Result<(), AutomationError> {
+    if records.len() >= max_records {
+        return Err(AutomationError::BoundExceeded {
+            resource: "csv_rows",
+            actual: u64::try_from(records.len() + 1).unwrap_or(u64::MAX),
+            limit: u64::try_from(max_records).unwrap_or(u64::MAX),
+        });
+    }
+    records.push(row);
+    Ok(())
+}
+
+fn extract_headers_and_rows(
+    mut records: Vec<Vec<String>>,
+    profile: &CsvParseProfile,
+) -> Result<(Vec<String>, Vec<Vec<String>>), AutomationError> {
+    if records.is_empty() {
+        return if profile.has_header {
+            Err(AutomationError::InputInvalid {
+                message: "fichier CSV vide : ligne d'en-tête requise".to_owned(),
+            })
+        } else if profile.allow_empty {
+            Ok((Vec::new(), Vec::new()))
+        } else {
+            Err(AutomationError::InputInvalid {
+                message: "fichier CSV vide refusé par le profil".to_owned(),
+            })
+        };
+    }
+
+    if profile.has_header {
+        let headers = records.remove(0);
+        validate_headers(&headers)?;
+        Ok((headers, records))
+    } else {
+        let col_count = records.first().map_or(0, Vec::len);
+        let headers = (0..col_count).map(|idx| format!("col_{idx}")).collect();
+        Ok((headers, records))
+    }
+}
+
+fn validate_headers(headers: &[String]) -> Result<(), AutomationError> {
+    if headers.is_empty() {
+        return Err(AutomationError::InputInvalid {
+            message: "en-tête CSV vide".to_owned(),
+        });
+    }
+    let mut seen = BTreeSet::new();
+    for (idx, header) in headers.iter().enumerate() {
+        let trimmed = header.trim();
+        if trimmed.is_empty() {
+            return Err(AutomationError::InputInvalid {
+                message: format!("nom de colonne vide à l'index {idx}"),
+            });
+        }
+        if !seen.insert(header.as_str()) {
+            return Err(AutomationError::InputInvalid {
+                message: format!("nom de colonne dupliqué `{header}`"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_row_count_and_width(
+    headers: &[String],
+    rows: &[Vec<String>],
+    profile: &CsvParseProfile,
+) -> Result<(), AutomationError> {
+    if rows.is_empty() && !profile.allow_empty {
+        return Err(AutomationError::InputInvalid {
+            message: "aucune ligne de données dans le CSV".to_owned(),
+        });
+    }
+    if rows.len() > profile.max_rows {
+        return Err(AutomationError::BoundExceeded {
+            resource: "csv_rows",
+            actual: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+            limit: u64::try_from(profile.max_rows).unwrap_or(u64::MAX),
+        });
+    }
+    let expected = headers.len();
+    for (idx, row) in rows.iter().enumerate() {
+        if row.len() != expected {
+            return Err(AutomationError::InputInvalid {
+                message: format!(
+                    "nombre de colonnes incohérent à la ligne {} : attendu {}, observé {}",
+                    idx + 1 + usize::from(profile.has_header),
+                    expected,
+                    row.len()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn build_and_validate_row(
+    row_index: usize,
+    headers: &[String],
+    cells: Vec<String>,
+    schema: Option<&CsvSchema>,
+    unique_trackers: &mut BTreeMap<String, BTreeSet<String>>,
+    seen_row_ids: &mut BTreeSet<String>,
+) -> Result<CsvDataRow, AutomationError> {
+    let mut raw_cells = BTreeMap::new();
+    for (header, value) in headers.iter().zip(cells) {
+        let _ = raw_cells.insert(header.clone(), value);
+    }
+
+    let mut typed_cells = BTreeMap::new();
+    if let Some(schema) = schema {
+        for col_rule in &schema.columns {
+            let raw = raw_cells.get(&col_rule.name).ok_or_else(|| {
+                AutomationError::InputInvalid {
+                    message: format!("colonne requise `{}` absente du CSV", col_rule.name),
+                }
+            })?;
+            if col_rule.required && raw.trim().is_empty() {
+                return Err(AutomationError::InputInvalid {
+                    message: format!(
+                        "valeur obligatoire manquante (ligne {}, colonne `{}`)",
+                        row_index + 1,
+                        col_rule.name
+                    ),
+                });
+            }
+            if col_rule.unique {
+                let tracker = unique_trackers.entry(col_rule.name.clone()).or_default();
+                if !tracker.insert(raw.clone()) {
+                    return Err(AutomationError::InputInvalid {
+                        message: format!(
+                            "doublon détecté sur la colonne unique `{}` (valeur `{raw}`, ligne {})",
+                            col_rule.name,
+                            row_index + 1
+                        ),
+                    });
+                }
+            }
+            let typed = parse_typed_cell(raw, col_rule.column_type, row_index, &col_rule.name)?;
+            let _ = typed_cells.insert(col_rule.name.clone(), typed);
+        }
+    } else {
+        for (col, val) in &raw_cells {
+            let _ = typed_cells.insert(col.clone(), TypedCellValue::Text(val.clone()));
+        }
+    }
+
+    let row_id = match schema.and_then(|s| s.row_id_column.as_deref()) {
+        Some(col_name) => {
+            let id = raw_cells
+                .get(col_name)
+                .ok_or_else(|| AutomationError::InputInvalid {
+                    message: format!("colonne row_id `{col_name}` absente"),
+                })?
+                .clone();
+            if id.trim().is_empty() {
+                return Err(AutomationError::InputInvalid {
+                    message: format!("row_id vide à la ligne {}", row_index + 1),
+                });
+            }
+            if !seen_row_ids.insert(id.clone()) {
+                return Err(AutomationError::InputInvalid {
+                    message: format!("row_id dupliqué `{id}` à la ligne {}", row_index + 1),
+                });
+            }
+            id
+        }
+        None => format!("row-{row_index:06}"),
+    };
+
+    let row_digest = canonical_jcs_digest(&(&row_id, &raw_cells, &typed_cells))?;
+
+    Ok(CsvDataRow {
+        row_index,
+        row_id,
+        row_digest,
+        raw_cells,
+        typed_cells,
+    })
+}
+
+fn parse_typed_cell(
+    raw: &str,
+    col_type: ColumnType,
+    row_index: usize,
+    col_name: &str,
+) -> Result<TypedCellValue, AutomationError> {
+    match col_type {
+        ColumnType::IdentifierString | ColumnType::Text => Ok(TypedCellValue::Text(raw.to_owned())),
+        ColumnType::IntegerMinorUnits => parse_i64_strict(raw, row_index, col_name)
+            .map(TypedCellValue::Integer),
+        ColumnType::PositiveQuantity => {
+            let val = parse_i64_strict(raw, row_index, col_name)?;
+            if val <= 0 {
+                return Err(AutomationError::InputInvalid {
+                    message: format!(
+                        "quantité strictement positive attendue à la ligne {}, colonne `{col_name}` (reçu `{raw}`)",
+                        row_index + 1
+                    ),
+                });
+            }
+            Ok(TypedCellValue::Integer(val))
+        }
+        ColumnType::NonNegativeInteger => {
+            let val = parse_i64_strict(raw, row_index, col_name)?;
+            if val < 0 {
+                return Err(AutomationError::InputInvalid {
+                    message: format!(
+                        "entier >= 0 attendu à la ligne {}, colonne `{col_name}` (reçu `{raw}`)",
+                        row_index + 1
+                    ),
+                });
+            }
+            Ok(TypedCellValue::Integer(val))
+        }
+        ColumnType::CurrencyCode => {
+            if raw.len() != 3 || !raw.bytes().all(|b| b.is_ascii_uppercase()) {
+                return Err(AutomationError::InputInvalid {
+                    message: format!(
+                        "code devise ISO 3 majuscules attendu à la ligne {}, colonne `{col_name}` (reçu `{raw}`)",
+                        row_index + 1
+                    ),
+                });
+            }
+            Ok(TypedCellValue::Text(raw.to_owned()))
+        }
+    }
+}
+
+fn parse_i64_strict(
+    raw: &str,
+    row_index: usize,
+    col_name: &str,
+) -> Result<i64, AutomationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AutomationError::InputInvalid {
+            message: format!(
+                "entier requis manquant à la ligne {}, colonne `{col_name}`",
+                row_index + 1
+            ),
+        });
+    }
+    trimmed.parse::<i64>().map_err(|_| AutomationError::InputInvalid {
+        message: format!(
+            "entier invalide `{raw}` à la ligne {}, colonne `{col_name}`",
+            row_index + 1
+        ),
+    })
+}
