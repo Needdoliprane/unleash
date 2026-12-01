@@ -1077,6 +1077,9 @@ async fn t_f017_guard_adapter_rejects_invalid_endpoints_and_secrets_before_netwo
         "Authorization: bearer-xyz",
         "X-Api-Key: secret-123",
         "password: hunter2",
+        "épassword=hunter2",
+        r#"payload={"api_key":"hunter2"}"#,
+        "log: {'client_secret':'xyz'}",
         r#"{"nested":[{"client_secret":"do-not-send"}]}"#,
         r#"{"nested":[{"auth":"Bearer\tsecret-jwt"}]}"#,
     ] {

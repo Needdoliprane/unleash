@@ -596,10 +596,11 @@ fn has_key_value_secret_marker(value: &str) -> bool {
         let Some(before) = value.get(..idx) else {
             continue;
         };
-        let trimmed_before = before.trim_end_matches([' ', '\t']);
+        let trimmed_before = before.trim_end_matches([' ', '\t', '"', '\'']);
         let start = trimmed_before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-            .map_or(0, |pos| pos + 1);
+            .char_indices()
+            .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .map_or(0, |(pos, c)| pos + c.len_utf8());
         if let Some(candidate) = trimmed_before.get(start..)
             && !candidate.is_empty()
             && is_forbidden_attribute_key(candidate)
@@ -1014,6 +1015,9 @@ mod tests {
             "Authorization: xyz",
             "X-Api-Key: xyz",
             "password: xyz",
+            "épassword=hunter2",
+            r#"payload={"api_key":"hunter2"}"#,
+            "log: {'client_secret':'xyz'}",
             r#"{"nested":[{"client_secret":"val"}]}"#,
             r#"{"nested":[{"note":"Bearer\teyJ123"}]}"#,
         ] {
