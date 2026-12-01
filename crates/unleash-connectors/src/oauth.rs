@@ -328,12 +328,11 @@ impl LoopbackCallbackListener {
             LoopbackHost::Ipv4Localhost => "127.0.0.1:0",
             LoopbackHost::Ipv6Localhost => "[::1]:0",
         };
-        let listener =
-            TcpListener::bind(bind_addr)
-                .await
-                .map_err(|err| ConnectorError::TransportUnavailable {
-                    reason: format!("impossible de lier l'écouteur loopback : {err}"),
-                })?;
+        let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
+            ConnectorError::TransportUnavailable {
+                reason: format!("impossible de lier l'écouteur loopback : {err}"),
+            }
+        })?;
         let port = listener
             .local_addr()
             .map_err(|err| ConnectorError::TransportUnavailable {
@@ -392,8 +391,7 @@ impl LoopbackCallbackListener {
             let method = parts.next().unwrap_or_default();
             let target = parts.next().unwrap_or_default();
 
-            let path_matches =
-                target == self.expected_path || target.starts_with(&query_prefix);
+            let path_matches = target == self.expected_path || target.starts_with(&query_prefix);
             if method != "GET" || !path_matches {
                 let _ = tokio::time::timeout_at(
                     deadline,
@@ -1192,11 +1190,12 @@ pub fn validate_oidc_id_token(
         });
     };
 
-    let header_bytes = URL_SAFE_NO_PAD
-        .decode(header_b64)
-        .map_err(|_| ConnectorError::Unauthorized {
-            reason: "en-tête JWT id_token illisible".to_owned(),
-        })?;
+    let header_bytes =
+        URL_SAFE_NO_PAD
+            .decode(header_b64)
+            .map_err(|_| ConnectorError::Unauthorized {
+                reason: "en-tête JWT id_token illisible".to_owned(),
+            })?;
     let header: JwtHeader =
         serde_json::from_slice(&header_bytes).map_err(|_| ConnectorError::Unauthorized {
             reason: "en-tête JSON id_token invalide".to_owned(),
@@ -1217,11 +1216,12 @@ pub fn validate_oidc_id_token(
         jwks,
     )?;
 
-    let claims_bytes = URL_SAFE_NO_PAD
-        .decode(claims_b64)
-        .map_err(|_| ConnectorError::Unauthorized {
-            reason: "claims JWT base64url invalides".to_owned(),
-        })?;
+    let claims_bytes =
+        URL_SAFE_NO_PAD
+            .decode(claims_b64)
+            .map_err(|_| ConnectorError::Unauthorized {
+                reason: "claims JWT base64url invalides".to_owned(),
+            })?;
     let claims: OidcClaims =
         serde_json::from_slice(&claims_bytes).map_err(|_| ConnectorError::Unauthorized {
             reason: "claims JSON id_token invalides".to_owned(),
@@ -1261,11 +1261,9 @@ fn verify_jwt_signature(
 
     for key in candidates {
         let verified = match (alg, key) {
-            ("RS256", OidcPublicKey::Rsa { n, e, .. }) => {
-                RsaPublicKeyComponents { n, e }
-                    .verify(&RSA_PKCS1_2048_8192_SHA256, signed_input, sig_bytes)
-                    .is_ok()
-            }
+            ("RS256", OidcPublicKey::Rsa { n, e, .. }) => RsaPublicKeyComponents { n, e }
+                .verify(&RSA_PKCS1_2048_8192_SHA256, signed_input, sig_bytes)
+                .is_ok(),
             ("ES256", OidcPublicKey::EcP256 { x, y, .. }) => {
                 if x.len() != 32 || y.len() != 32 {
                     false
@@ -1279,11 +1277,9 @@ fn verify_jwt_signature(
                         .is_ok()
                 }
             }
-            ("EdDSA", OidcPublicKey::Ed25519 { x, .. }) => {
-                UnparsedPublicKey::new(&ED25519, x)
-                    .verify(signed_input, sig_bytes)
-                    .is_ok()
-            }
+            ("EdDSA", OidcPublicKey::Ed25519 { x, .. }) => UnparsedPublicKey::new(&ED25519, x)
+                .verify(signed_input, sig_bytes)
+                .is_ok(),
             _ => false,
         };
         if verified {
@@ -1334,14 +1330,17 @@ fn validate_oidc_claims(
         });
     }
 
-    validate_oidc_audience(claims.aud.as_ref(), claims.azp.as_deref(), &config.expected_audience)?;
+    validate_oidc_audience(
+        claims.aud.as_ref(),
+        claims.azp.as_deref(),
+        &config.expected_audience,
+    )?;
 
-    let issuer = claims
-        .iss
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ConnectorError::Unauthorized {
+    let issuer = claims.iss.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        ConnectorError::Unauthorized {
             reason: "claim OIDC 'iss' absent".to_owned(),
-        })?;
+        }
+    })?;
 
     match config.provider {
         ConnectorProvider::GoogleDrive => {
@@ -1354,12 +1353,11 @@ fn validate_oidc_claims(
                     reason: format!("émetteur Google OIDC invalide : {issuer}"),
                 });
             }
-            let sub = claims
-                .sub
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| ConnectorError::Unauthorized {
+            let sub = claims.sub.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                ConnectorError::Unauthorized {
                     reason: "claim Google OIDC 'sub' absent".to_owned(),
-                })?;
+                }
+            })?;
             let binding = ProviderPrincipalBinding::new(
                 ConnectorProvider::GoogleDrive,
                 issuer.clone(),
@@ -1376,18 +1374,16 @@ fn validate_oidc_claims(
             })
         }
         ConnectorProvider::OneDrive => {
-            let tid = claims
-                .tid
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| ConnectorError::Unauthorized {
+            let tid = claims.tid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                ConnectorError::Unauthorized {
                     reason: "claim Microsoft OIDC 'tid' absent".to_owned(),
-                })?;
-            let oid = claims
-                .oid
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| ConnectorError::Unauthorized {
+                }
+            })?;
+            let oid = claims.oid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                ConnectorError::Unauthorized {
                     reason: "claim Microsoft OIDC 'oid' absent".to_owned(),
-                })?;
+                }
+            })?;
             let expected_issuer = config
                 .expected_issuer
                 .clone()

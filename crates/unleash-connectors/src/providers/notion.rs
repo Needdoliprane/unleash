@@ -17,9 +17,9 @@ use crate::providers::{
 };
 use crate::types::{
     CaptureConsistency, ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider,
-    DocumentChangesPage, DocumentListPage, DocumentMetadata, DocumentPayload, DocumentTargetRequest,
-    ListChangesRequest, ListDocumentsRequest, PrincipalSubjectType, ProviderPrincipalBinding,
-    ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
+    DocumentChangesPage, DocumentListPage, DocumentMetadata, DocumentPayload,
+    DocumentTargetRequest, ListChangesRequest, ListDocumentsRequest, PrincipalSubjectType,
+    ProviderPrincipalBinding, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
 };
 
 const MAX_BLOCK_PAGES: usize = 64;
@@ -104,10 +104,7 @@ impl NotionConnector {
             extract_page_title(raw.properties.as_ref()).unwrap_or_else(|| "Untitled".to_owned());
         let (container_id, parent_ids) = extract_parent_refs(raw.parent.as_ref());
         let clean_fallback = url_without_query(fallback_url);
-        let source_uri = Some(
-            self.base
-                .redact_uri(raw.url.as_deref(), &clean_fallback),
-        );
+        let source_uri = Some(self.base.redact_uri(raw.url.as_deref(), &clean_fallback));
         let mut capabilities = vec![ConnectorCapability::Read];
         if !grant.is_read_only() {
             capabilities.push(ConnectorCapability::Write);

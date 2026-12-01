@@ -157,12 +157,24 @@ const fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
     let is_site_local = (segments[0] & 0xffc0) == 0xfec0;
     let is_6to4 = segments[0] == 0x2002;
-    let is_ipv4_mapped =
-        segments[0] == 0 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0xffff;
-    let is_ipv4_compatible =
-        segments[0] == 0 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0;
-    let is_nat64_well_known =
-        segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0;
+    let is_ipv4_mapped = segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0xffff;
+    let is_ipv4_compatible = segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0;
+    let is_nat64_well_known = segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0;
     let is_nat64_local = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
     let mapped_forbidden = match ip.to_ipv4_mapped() {
         Some(v4) => is_forbidden_ipv4(v4),
@@ -515,10 +527,11 @@ pub fn evaluate_external_tool_claim(
         .ok_or_else(|| ConnectorError::InvalidConfiguration {
             reason: "hôte cible absent".to_owned(),
         })?;
-    if !allowed_hosts
-        .iter()
-        .any(|allowed| allowed.trim_end_matches('.').eq_ignore_ascii_case(observed_host))
-    {
+    if !allowed_hosts.iter().any(|allowed| {
+        allowed
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(observed_host)
+    }) {
         return Err(ConnectorError::ScopeDenied {
             reason: format!("hôte '{observed_host}' absent de l'allowlist explicite"),
         });
@@ -578,7 +591,9 @@ mod tests {
             "https://internal.local/api",
         ] {
             assert!(
-                EndpointSecurityPolicy::StrictHttps.validate_url(url).is_err(),
+                EndpointSecurityPolicy::StrictHttps
+                    .validate_url(url)
+                    .is_err(),
                 "must reject {url}"
             );
         }

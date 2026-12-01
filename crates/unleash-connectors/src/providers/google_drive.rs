@@ -116,8 +116,7 @@ impl GoogleDriveConnector {
     ) -> Result<url::Url, ConnectorError> {
         match mime_type {
             Some(
-                "application/vnd.google-apps.document"
-                | "application/vnd.google-apps.presentation",
+                "application/vnd.google-apps.document" | "application/vnd.google-apps.presentation",
             ) => {
                 let mut u = self
                     .base
@@ -265,7 +264,8 @@ impl DocumentConnector for GoogleDriveConnector {
             let observed_at_ms = self.base.validate_changes(grant, &request)?;
             let Some(page_token) = &request.cursor else {
                 let mut url = self.base.endpoint_url(false, "changes/startPageToken")?;
-                url.query_pairs_mut().append_pair("supportsAllDrives", "true");
+                url.query_pairs_mut()
+                    .append_pair("supportsAllDrives", "true");
                 let start: RawDriveStartPageToken = self
                     .base
                     .get_json(grant, url, &[], &request.root_id, false)
@@ -297,12 +297,8 @@ impl DocumentConnector for GoogleDriveConnector {
                 .base
                 .get_json(grant, url.clone(), &[], &request.root_id, true)
                 .await?;
-            let (changes, tombstones, filtered_out_of_scope_count) = self.normalize_changes_batch(
-                grant,
-                &request.root_id,
-                raw.changes,
-                &url,
-            );
+            let (changes, tombstones, filtered_out_of_scope_count) =
+                self.normalize_changes_batch(grant, &request.root_id, raw.changes, &url);
             let has_more = raw.next_page_token.is_some();
             let next_cursor = raw.next_page_token.or(raw.new_start_page_token);
 
@@ -475,8 +471,9 @@ impl DocumentConnector for GoogleDriveConnector {
                 .or(target_id)
                 .ok_or_else(|| ConnectorError::OutcomeUnknown {
                     operation: operation.to_owned(),
-                    reason: "identifiant absent de la réponse d'écriture Google Drive après dispatch"
-                        .to_owned(),
+                    reason:
+                        "identifiant absent de la réponse d'écriture Google Drive après dispatch"
+                            .to_owned(),
                 })?;
             let rev = parsed.version.or(parsed.head_revision_id);
             let clean_fallback = url_without_query(&url);

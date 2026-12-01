@@ -917,7 +917,10 @@ async fn assert_onedrive_query_root_isolation(
         )
         .await?;
     assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items.first().map(|m| m.remote_id.as_str()), Some("od-hit-a"));
+    assert_eq!(
+        page.items.first().map(|m| m.remote_id.as_str()),
+        Some("od-hit-a")
+    );
     assert_eq!(page.filtered_out_of_scope_count, 1);
     Ok(())
 }
@@ -975,7 +978,10 @@ async fn assert_notion_root_isolation(
         )
         .await?;
     assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items.first().map(|m| m.remote_id.as_str()), Some("page-a"));
+    assert_eq!(
+        page.items.first().map(|m| m.remote_id.as_str()),
+        Some("page-a")
+    );
     assert_eq!(page.filtered_out_of_scope_count, 1);
     Ok(())
 }
@@ -1090,7 +1096,12 @@ async fn start_pin_revision_double() -> Result<LoopbackHttpDouble, std::io::Erro
         if req.method == "GET" && req.target == "/v1.0/drives/drv-1/items/pin-doc-2/content" {
             let n = download_counter.fetch_add(1, Ordering::SeqCst);
             let etag = if n == 0 { "\"rev-99\"" } else { "\"rev-100\"" };
-            return DoubleResponse::bytes_with_etag("200 OK", "text/markdown", etag, b"hello".to_vec());
+            return DoubleResponse::bytes_with_etag(
+                "200 OK",
+                "text/markdown",
+                etag,
+                b"hello".to_vec(),
+            );
         }
         DoubleResponse::DropAfterRead
     }))
@@ -1365,7 +1376,11 @@ async fn assert_confused_deputy_write_blocked(
                 .write_document(&grant, req)
                 .await
         }
-        ConnectorProvider::OneDrive => OneDriveConnector::new(cfg)?.write_document(&grant, req).await,
+        ConnectorProvider::OneDrive => {
+            OneDriveConnector::new(cfg)?
+                .write_document(&grant, req)
+                .await
+        }
         ConnectorProvider::Notion => NotionConnector::new(cfg)?.write_document(&grant, req).await,
     };
     assert!(matches!(res, Err(ConnectorError::ScopeDenied { .. })));
@@ -1375,7 +1390,15 @@ async fn assert_confused_deputy_write_blocked(
 
 fn assert_path_injection_ids_rejected() {
     assert!(validate_remote_id("Valid-Doc.txt").is_ok());
-    for bad_id in [".", "..", "id%2fsub", "id%2e%2e", "id:content", " bad", "bad "] {
+    for bad_id in [
+        ".",
+        "..",
+        "id%2fsub",
+        "id%2e%2e",
+        "id:content",
+        " bad",
+        "bad ",
+    ] {
         assert!(
             validate_remote_id(bad_id).is_err(),
             "remote_id must reject {bad_id:?}"
@@ -1599,10 +1622,7 @@ async fn exercise_drive_changes(
 async fn start_onedrive_changes_double() -> Result<LoopbackHttpDouble, std::io::Error> {
     LoopbackHttpDouble::start(Arc::new(|req, _idx| {
         if req.method == "GET" && req.target == "/v1.0/drives/drv-1/items/od-root/delta" {
-            let host = req
-                .headers
-                .get("host")
-                .map_or("127.0.0.1", String::as_str);
+            let host = req.headers.get("host").map_or("127.0.0.1", String::as_str);
             let next_link =
                 format!("http://{host}/v1.0/drives/drv-1/items/od-root/delta?token=page-2");
             return DoubleResponse::json(
@@ -1793,7 +1813,8 @@ async fn assert_drive_slides_export_and_best_effort(
     clock: Arc<dyn ClockPort>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let server = LoopbackHttpDouble::start(Arc::new(|req, _idx| {
-        if req.method == "GET" && req.target == "/drive/v3/files/slides-1/export?mimeType=text%2Fplain"
+        if req.method == "GET"
+            && req.target == "/drive/v3/files/slides-1/export?mimeType=text%2Fplain"
         {
             return DoubleResponse::bytes("200 OK", "text/plain", b"Slide 1: Roadmap".to_vec());
         }
@@ -2070,7 +2091,10 @@ async fn assert_oauth_token_exchange_and_refresh(
     assert_eq!(tokens.access_token.expose_secret(), "acc-canary-secret-1");
     assert!(session.is_exchanged());
     let replay_err = exchange_authorization_code(&oauth_cfg, session, code, now_ms).await;
-    assert!(matches!(replay_err, Err(ConnectorError::Unauthorized { .. })));
+    assert!(matches!(
+        replay_err,
+        Err(ConnectorError::Unauthorized { .. })
+    ));
 
     let refresh = tokens.refresh_token.ok_or("missing refresh token")?;
     let refreshed = refresh_access_token(&oauth_cfg, &refresh, None, now_ms).await?;
@@ -2079,10 +2103,9 @@ async fn assert_oauth_token_exchange_and_refresh(
         "acc-canary-secret-2"
     );
 
-    for (endpoint_suffix, is_contract) in [
-        ("token-redirect", true),
-        ("token-bad-cursor-word", false),
-    ] {
+    for (endpoint_suffix, is_contract) in
+        [("token-redirect", true), ("token-bad-cursor-word", false)]
+    {
         let mut s = generate_pkce_session(
             ConnectorProvider::GoogleDrive,
             &redirect_uri,
@@ -2143,7 +2166,9 @@ async fn assert_loopback_listener_favicon_error_and_slowloris()
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
     });
-    let slow_res = slow_listener.await_callback(Duration::from_millis(200)).await;
+    let slow_res = slow_listener
+        .await_callback(Duration::from_millis(200))
+        .await;
     assert!(matches!(slow_res, Err(ConnectorError::Unauthorized { .. })));
     Ok(())
 }
@@ -2409,7 +2434,9 @@ async fn t_f013_007_oauth_pkce_s256_state_csrf_oidc_and_loopback_validation()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let resp = client
-            .get(format!("{listener_port_url}?code=auth-code-123&state={cb_state}"))
+            .get(format!(
+                "{listener_port_url}?code=auth-code-123&state={cb_state}"
+            ))
             .send()
             .await?;
         let status = resp.status().as_u16();
@@ -2617,8 +2644,11 @@ async fn start_revocation_and_redirect_double(
             .unwrap_or(DoubleResponse::DropAfterRead);
         }
         if req.target.contains("/doc-missing") {
-            return DoubleResponse::json("404 Not Found", &json!({"error": {"message": "not found"}}))
-                .unwrap_or(DoubleResponse::DropAfterRead);
+            return DoubleResponse::json(
+                "404 Not Found",
+                &json!({"error": {"message": "not found"}}),
+            )
+            .unwrap_or(DoubleResponse::DropAfterRead);
         }
         if req.target.contains("/doc-redirect") {
             return DoubleResponse::Static {
@@ -2755,7 +2785,11 @@ async fn start_streaming_bounds_double() -> Result<LoopbackHttpDouble, std::io::
         if let Some(resp) = handle_streaming_notion_mixed(req) {
             return resp;
         }
-        if req.method == "GET" && req.target.starts_with("/drive/v3/files/big-declared?alt=media") {
+        if req.method == "GET"
+            && req
+                .target
+                .starts_with("/drive/v3/files/big-declared?alt=media")
+        {
             return DoubleResponse::bytes("200 OK", "text/plain", vec![b'a'; 2048]);
         }
         if req.method == "GET" && req.target.starts_with("/drive/v3/files/big-declared?") {
@@ -2771,7 +2805,11 @@ async fn start_streaming_bounds_double() -> Result<LoopbackHttpDouble, std::io::
             )
             .unwrap_or(DoubleResponse::DropAfterRead);
         }
-        if req.method == "GET" && req.target.starts_with("/drive/v3/files/big-chunked?alt=media") {
+        if req.method == "GET"
+            && req
+                .target
+                .starts_with("/drive/v3/files/big-chunked?alt=media")
+        {
             return DoubleResponse::Chunked {
                 status: "200 OK",
                 headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
@@ -2936,7 +2974,10 @@ async fn t_f013_010_bounded_streaming_and_unsupported_formats()
             },
         )
         .await;
-    assert!(matches!(bin_read, Err(ConnectorError::UnsupportedFormat { .. })));
+    assert!(matches!(
+        bin_read,
+        Err(ConnectorError::UnsupportedFormat { .. })
+    ));
     assert!(
         !server
             .requests()
@@ -2956,7 +2997,10 @@ async fn t_f013_010_bounded_streaming_and_unsupported_formats()
             },
         )
         .await;
-    assert!(matches!(utf8_err, Err(ConnectorError::UnsupportedFormat { .. })));
+    assert!(matches!(
+        utf8_err,
+        Err(ConnectorError::UnsupportedFormat { .. })
+    ));
 
     assert_notion_mixed_and_bounded(&server.base_url, clock).await
 }
@@ -3124,7 +3168,10 @@ async fn assert_onedrive_nextlink_prefix_rejected(
             },
         )
         .await;
-    assert!(matches!(off_prefix, Err(ConnectorError::ScopeDenied { .. })));
+    assert!(matches!(
+        off_prefix,
+        Err(ConnectorError::ScopeDenied { .. })
+    ));
     assert_eq!(server.request_count(), 0);
     Ok(())
 }
@@ -3277,9 +3324,11 @@ async fn assert_post_dispatch_write_case(
             return match write_behavior {
                 "drop" => DoubleResponse::DropAfterRead,
                 "hang" => DoubleResponse::HangThenDrop(Duration::from_millis(800)),
-                "500" => {
-                    DoubleResponse::bytes("500 Internal Server Error", "application/json", b"{}".to_vec())
-                }
+                "500" => DoubleResponse::bytes(
+                    "500 Internal Server Error",
+                    "application/json",
+                    b"{}".to_vec(),
+                ),
                 "oversized" => DoubleResponse::Static {
                     status: "200 OK",
                     headers: vec![("content-type".to_owned(), "application/json".to_owned())],
@@ -3335,7 +3384,11 @@ async fn assert_post_dispatch_write_case(
                 .write_document(&grant, req)
                 .await
         }
-        ConnectorProvider::OneDrive => OneDriveConnector::new(cfg)?.write_document(&grant, req).await,
+        ConnectorProvider::OneDrive => {
+            OneDriveConnector::new(cfg)?
+                .write_document(&grant, req)
+                .await
+        }
         ConnectorProvider::Notion => NotionConnector::new(cfg)?.write_document(&grant, req).await,
     };
     let err = res.err().ok_or("expected OutcomeUnknown")?;
@@ -3378,11 +3431,6 @@ async fn t_f013_013_write_outcome_unknown_disconnect_timeout_5xx_overflow_and_ba
         Arc::clone(&clock),
     )
     .await?;
-    assert_post_dispatch_write_case(
-        ConnectorProvider::Notion,
-        "bad_json",
-        Some("doc-1"),
-        clock,
-    )
-    .await
+    assert_post_dispatch_write_case(ConnectorProvider::Notion, "bad_json", Some("doc-1"), clock)
+        .await
 }

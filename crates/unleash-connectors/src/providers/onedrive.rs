@@ -127,8 +127,10 @@ impl OneDriveConnector {
                 .push(&segment);
             u
         } else {
-            self.base
-                .endpoint_url(false, &format!("{prefix}/items/{}/children", request.root_id))?
+            self.base.endpoint_url(
+                false,
+                &format!("{prefix}/items/{}/children", request.root_id),
+            )?
         };
         if let Some(cursor) = &request.cursor {
             url.query_pairs_mut().append_pair("$skiptoken", cursor);

@@ -493,8 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_source_uri_rejects_javascript_and_data_schemes()
-    -> Result<(), url::ParseError> {
+    fn sanitize_source_uri_rejects_javascript_and_data_schemes() -> Result<(), url::ParseError> {
         let fallback = Url::parse("https://api.notion.com/v1/pages/p1")?;
         let cleaned = sanitize_source_uri(
             Some("javascript:alert(1)"),
