@@ -24,8 +24,7 @@ use unleash_protocol::{
     ProtocolVersion, from_json_str_strict,
 };
 use unleash_store::{
-    DaemonShutdownPhase, DaemonStateRow, StoreConfig, StoreError, StoreOpenFailure, UnleashStore,
-    WriteCriticality,
+    DaemonShutdownPhase, DaemonStateRow, StoreConfig, StoreOpenFailure, UnleashStore,
 };
 
 use crate::auth::AdministrativeAuthVerifier;
