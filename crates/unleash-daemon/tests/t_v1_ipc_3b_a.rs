@@ -136,15 +136,15 @@ struct DaemonHarness {
 
 impl Drop for DaemonHarness {
     fn drop(&mut self) {
-        let pids = self
+        let host_pids = self
             .spawned_hosts
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        for pid in pids {
-            let pid_s = pid.to_string();
+        for pid in host_pids {
+            let pid_text = pid.to_string();
             let Ok(out) = Command::new("ps")
-                .args(["-o", "args=", "-p", &pid_s])
+                .args(["-o", "args=", "-p", &pid_text])
                 .output()
             else {
                 continue;
@@ -154,10 +154,10 @@ impl Drop for DaemonHarness {
                 let _ = Command::new("kill")
                     .args(["-KILL", &format!("-{pid}")])
                     .output();
-                let _ = Command::new("kill").args(["-KILL", &pid_s]).output();
+                let _ = Command::new("kill").args(["-KILL", &pid_text]).output();
                 for _ in 0..40 {
                     let Ok(probe) = Command::new("ps")
-                        .args(["-o", "stat=", "-p", &pid_s])
+                        .args(["-o", "stat=", "-p", &pid_text])
                         .output()
                     else {
                         break;
