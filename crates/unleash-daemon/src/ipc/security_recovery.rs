@@ -2063,7 +2063,12 @@ fn persist_restore_handover_conn(
          (restore_id, command_receipt_id, backup_id, source_authority_generation,
           state, blocked_reason, capsule_object_hash, revision)
          VALUES (?1, ?2, ?3, ?4, 'handed_over', NULL, NULL, 1)",
-        params![restore_id_str, rcpt_id_str, args.backup_id_str, src_auth_str],
+        params![
+            restore_id_str,
+            rcpt_id_str,
+            args.backup_id_str,
+            src_auth_str
+        ],
     )?;
     tx.execute(
         "UPDATE daemon_state SET mode = ?1, revision = ?2 WHERE singleton = 1",
@@ -3774,28 +3779,29 @@ async fn authorize_declassification_payload(
     let sources_check = sources.clone();
     let dest_check = payload.destination.clone();
     let digest_check = payload.content_digest;
-    let (authorized_on_sources, authorized_on_destination) = tokio::task::spawn_blocking(move || {
-        store_check
-            .read_snapshot(move |conn, _ctx| {
-                Ok(verify_declassification_authorization_conn(
-                    conn,
-                    cid,
-                    cmd_proj,
-                    allowed.as_ref(),
-                    &sources_check,
-                    &dest_check,
-                    digest_check,
-                ))
-            })
-            .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?
-    })
-    .await
-    .map_err(|_| {
-        internal_ipc_error(
-            "Vérification autorisation RecordDeclassificationDecision interrompue",
-            Some(cid),
-        )
-    })??;
+    let (authorized_on_sources, authorized_on_destination) =
+        tokio::task::spawn_blocking(move || {
+            store_check
+                .read_snapshot(move |conn, _ctx| {
+                    Ok(verify_declassification_authorization_conn(
+                        conn,
+                        cid,
+                        cmd_proj,
+                        allowed.as_ref(),
+                        &sources_check,
+                        &dest_check,
+                        digest_check,
+                    ))
+                })
+                .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?
+        })
+        .await
+        .map_err(|_| {
+            internal_ipc_error(
+                "Vérification autorisation RecordDeclassificationDecision interrompue",
+                Some(cid),
+            )
+        })??;
 
     Ok((
         sources,
