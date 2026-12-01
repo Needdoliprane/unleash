@@ -511,7 +511,8 @@ impl<'port, P: ModelCallPort> ModelDispatchGate<'port, P> {
         &mut self,
         request: &ModelCallRequest,
     ) -> Result<ModelCallOutcome, AutomationError> {
-        if self.policy == ModelPolicy::Forbidden || self.mode == ExecutionMode::DeterministicReplay {
+        if self.policy == ModelPolicy::Forbidden || self.mode == ExecutionMode::DeterministicReplay
+        {
             self.denied_attempts.push(DeniedModelAttempt {
                 kind: request.kind,
                 caller_step: request.caller_step.clone(),
@@ -699,7 +700,10 @@ pub fn validate_workflow_mode(
     validate_workflow_for_mode(definition, mode, &[])
 }
 
-fn check_replay_capability(cap: &OperationCapability, step_id: &str) -> Result<(), AutomationError> {
+fn check_replay_capability(
+    cap: &OperationCapability,
+    step_id: &str,
+) -> Result<(), AutomationError> {
     match cap.model_requirement {
         OperationModelRequirement::None => {}
         OperationModelRequirement::RequiresModel => {
@@ -744,9 +748,8 @@ fn check_replay_capability(cap: &OperationCapability, step_id: &str) -> Result<(
 /// # Errors
 /// Retourne [`AutomationError::ContractViolation`] si la sérialisation JSON canonique échoue.
 pub fn canonical_jcs_digest<T: Serialize>(value: &T) -> Result<Sha256Digest, AutomationError> {
-    let bytes =
-        serde_jcs::to_vec(value).map_err(|err| AutomationError::ContractViolation {
-            reason: format!("sérialisation JCS impossible : {err}"),
-        })?;
+    let bytes = serde_jcs::to_vec(value).map_err(|err| AutomationError::ContractViolation {
+        reason: format!("sérialisation JCS impossible : {err}"),
+    })?;
     Ok(Sha256Digest::from_bytes(&bytes))
 }

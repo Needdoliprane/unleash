@@ -17,13 +17,12 @@ pub use compile::{
     compile_template_from_value, compute_activation_bound,
 };
 pub use params::{
-    CsvSeparator, DevFeatureParams, DevMergeOnlyParams, DuplicateKeyPolicy, GuidedTemplateParams,
-    LearnBrowserParams, MAX_COLUMN_LIST_LEN, MAX_COLUMN_NAME_LEN,
+    CsvSeparator, DevFeatureParams, DevMergeOnlyParams, DuplicateKeyPolicy, GitRefName,
+    GuidedTemplateParams, LearnBrowserParams, MAX_COLUMN_LIST_LEN, MAX_COLUMN_NAME_LEN,
     MAX_LEARN_BROWSER_COST_MICROUSD, MAX_PARAM_TEXT_LEN, MAX_RESOURCE_PATH_LEN,
     MAX_SUPERVISED_REPORT_COST_MICROUSD, MAX_TEMPLATE_BATCH_SIZE, MAX_TEMPLATE_BYTES,
     MAX_TEMPLATE_ITEMS, ReconcileCsvParams, ReplayRowsParams, SupervisedReportParams,
-    ValidatedOrigin, ValidatedResourcePath, GitRefName, contains_literal_secret,
-    validate_template_params,
+    ValidatedOrigin, ValidatedResourcePath, contains_literal_secret, validate_template_params,
 };
 
 /// Erreur typée lors de la sélection, validation ou compilation d'un template guidé Q-20.

@@ -67,12 +67,18 @@ fn t_f019_002_q20_catalog_lists_all_six_templates_and_recommends_deterministical
     let blank = RecommendationContext::default();
     let blank_recs = GuidedTemplateCatalog::recommend(&blank);
     assert_eq!(blank_recs.len(), 6);
-    assert_eq!(blank_recs[0].spec.template_id, GuidedTemplateId::ReconcileCsv);
+    assert_eq!(
+        blank_recs[0].spec.template_id,
+        GuidedTemplateId::ReconcileCsv
+    );
     assert!(blank_recs[0].recommended);
     assert!(blank_recs[0].ready);
     assert!(blank_recs[0].missing_prerequisites.is_empty());
     assert_eq!(blank_recs[0].spec.model_policy, ModelPolicy::Forbidden);
-    assert_eq!(blank_recs[0].spec.default_mode, ExecutionMode::DeterministicReplay);
+    assert_eq!(
+        blank_recs[0].spec.default_mode,
+        ExecutionMode::DeterministicReplay
+    );
 
     // Sans fournisseur actif, les templates forbidden précèdent ceux qui demandent un modèle.
     assert_eq!(blank_recs[1].spec.template_id, GuidedTemplateId::ReplayRows);
@@ -117,7 +123,11 @@ fn t_f019_002_q20_catalog_lists_all_six_templates_and_recommends_deterministical
         has_browser_runtime: true,
     };
     let full_recs = GuidedTemplateCatalog::recommend(&full);
-    assert!(full_recs.iter().all(|rec| rec.ready && rec.missing_prerequisites.is_empty()));
+    assert!(
+        full_recs
+            .iter()
+            .all(|rec| rec.ready && rec.missing_prerequisites.is_empty())
+    );
 }
 
 // T-F019-003 / AC-F019-003 / REQ-AUTO-003 — Compilation déterministe v1.2 + rejets fermés

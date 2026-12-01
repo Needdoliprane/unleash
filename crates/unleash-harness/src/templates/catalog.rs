@@ -218,47 +218,52 @@ impl GuidedTemplateCatalog {
     ///   pas recommandés.
     #[must_use]
     pub fn recommend(context: &RecommendationContext) -> Vec<GuidedTemplateRecommendation> {
-        let mut entries: Vec<(u8, usize, GuidedTemplateSpec, Vec<TemplatePrerequisite>, bool)> =
-            GuidedTemplateId::ALL
-                .into_iter()
-                .enumerate()
-                .map(|(canon_idx, id)| {
-                    let spec = Self::get(id);
-                    let missing = missing_prerequisites(&spec, context);
-                    let ready = missing.is_empty();
-                    let is_dev = matches!(
-                        id,
-                        GuidedTemplateId::DevMergeOnly | GuidedTemplateId::DevFeature
-                    );
-                    let recommended = if is_dev {
-                        context.has_registered_repo && context.has_active_provider
-                    } else if id == GuidedTemplateId::ReconcileCsv {
-                        true
-                    } else {
-                        ready
-                    };
-                    // Priorité déterministe :
-                    // 0 = template.reconcile-csv (toujours en tête sur profil vierge ou prêt)
-                    // 1 = autres templates `forbidden` quand aucun fournisseur actif
-                    // 2 = autres templates prêts (non-dev ou dev avec dépôt)
-                    // 3 = templates non prêts hors dev
-                    // 4 = templates dev sans dépôt
-                    let tier = if id == GuidedTemplateId::ReconcileCsv {
-                        0
-                    } else if !context.has_active_provider
-                        && spec.model_policy == ModelPolicy::Forbidden
-                    {
-                        1
-                    } else if is_dev && !context.has_registered_repo {
-                        4
-                    } else if ready {
-                        2
-                    } else {
-                        3
-                    };
-                    (tier, canon_idx, spec, missing, recommended)
-                })
-                .collect();
+        let mut entries: Vec<(
+            u8,
+            usize,
+            GuidedTemplateSpec,
+            Vec<TemplatePrerequisite>,
+            bool,
+        )> = GuidedTemplateId::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(canon_idx, id)| {
+                let spec = Self::get(id);
+                let missing = missing_prerequisites(&spec, context);
+                let ready = missing.is_empty();
+                let is_dev = matches!(
+                    id,
+                    GuidedTemplateId::DevMergeOnly | GuidedTemplateId::DevFeature
+                );
+                let recommended = if is_dev {
+                    context.has_registered_repo && context.has_active_provider
+                } else if id == GuidedTemplateId::ReconcileCsv {
+                    true
+                } else {
+                    ready
+                };
+                // Priorité déterministe :
+                // 0 = template.reconcile-csv (toujours en tête sur profil vierge ou prêt)
+                // 1 = autres templates `forbidden` quand aucun fournisseur actif
+                // 2 = autres templates prêts (non-dev ou dev avec dépôt)
+                // 3 = templates non prêts hors dev
+                // 4 = templates dev sans dépôt
+                let tier = if id == GuidedTemplateId::ReconcileCsv {
+                    0
+                } else if !context.has_active_provider
+                    && spec.model_policy == ModelPolicy::Forbidden
+                {
+                    1
+                } else if is_dev && !context.has_registered_repo {
+                    4
+                } else if ready {
+                    2
+                } else {
+                    3
+                };
+                (tier, canon_idx, spec, missing, recommended)
+            })
+            .collect();
 
         entries.sort_by_key(|(tier, canon_idx, _, _, _)| (*tier, *canon_idx));
 
@@ -310,7 +315,12 @@ struct SpecDigestPayload<'a> {
     parameter_fields: &'a [TemplateFieldSpec],
 }
 
-fn field(name: &str, kind: TemplateFieldKind, required: bool, description: &str) -> TemplateFieldSpec {
+fn field(
+    name: &str,
+    kind: TemplateFieldKind,
+    required: bool,
+    description: &str,
+) -> TemplateFieldSpec {
     TemplateFieldSpec {
         name: name.to_owned(),
         kind,
@@ -319,6 +329,10 @@ fn field(name: &str, kind: TemplateFieldKind, required: bool, description: &str)
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Catalogue fermé et déclaratif des 6 templates Q-20"
+)]
 fn build_spec(id: GuidedTemplateId) -> GuidedTemplateSpec {
     let (
         workflow_id,
@@ -341,15 +355,60 @@ fn build_spec(id: GuidedTemplateId) -> GuidedTemplateSpec {
             true,
             vec![],
             vec![
-                field("left_source", TemplateFieldKind::ResourcePath, true, "Export CSV de référence"),
-                field("right_source", TemplateFieldKind::ResourcePath, true, "Export CSV à rapprocher"),
-                field("join_key", TemplateFieldKind::Identifier, true, "Colonne clé primaire"),
-                field("compare_columns", TemplateFieldKind::ColumnList, false, "Colonnes comparées"),
-                field("amount_columns", TemplateFieldKind::ColumnList, false, "Colonnes de montants entiers"),
-                field("separator", TemplateFieldKind::Enum, false, "Séparateur explicite (comma/semicolon)"),
-                field("duplicate_policy", TemplateFieldKind::Enum, false, "Politique doublons (block/report)"),
-                field("max_items", TemplateFieldKind::Integer, false, "Plafond de lignes (1..=10000)"),
-                field("max_bytes", TemplateFieldKind::Integer, false, "Plafond d'octets (1..=10 MiB)"),
+                field(
+                    "left_source",
+                    TemplateFieldKind::ResourcePath,
+                    true,
+                    "Export CSV de référence",
+                ),
+                field(
+                    "right_source",
+                    TemplateFieldKind::ResourcePath,
+                    true,
+                    "Export CSV à rapprocher",
+                ),
+                field(
+                    "join_key",
+                    TemplateFieldKind::Identifier,
+                    true,
+                    "Colonne clé primaire",
+                ),
+                field(
+                    "compare_columns",
+                    TemplateFieldKind::ColumnList,
+                    false,
+                    "Colonnes comparées",
+                ),
+                field(
+                    "amount_columns",
+                    TemplateFieldKind::ColumnList,
+                    false,
+                    "Colonnes de montants entiers",
+                ),
+                field(
+                    "separator",
+                    TemplateFieldKind::Enum,
+                    false,
+                    "Séparateur explicite (comma/semicolon)",
+                ),
+                field(
+                    "duplicate_policy",
+                    TemplateFieldKind::Enum,
+                    false,
+                    "Politique doublons (block/report)",
+                ),
+                field(
+                    "max_items",
+                    TemplateFieldKind::Integer,
+                    false,
+                    "Plafond de lignes (1..=10000)",
+                ),
+                field(
+                    "max_bytes",
+                    TemplateFieldKind::Integer,
+                    false,
+                    "Plafond d'octets (1..=10 MiB)",
+                ),
             ],
         ),
         GuidedTemplateId::ReplayRows => (
@@ -362,12 +421,42 @@ fn build_spec(id: GuidedTemplateId) -> GuidedTemplateSpec {
             false,
             vec![TemplatePrerequisite::PublishedAutomation],
             vec![
-                field("procedure_id", TemplateFieldKind::Identifier, true, "Identifiant de procédure publiée"),
-                field("procedure_version", TemplateFieldKind::Integer, true, "Version exacte publiée"),
-                field("data_source", TemplateFieldKind::ResourcePath, true, "Révision CSV autorisée"),
-                field("target_scope", TemplateFieldKind::Identifier, true, "Clé de portée cible"),
-                field("max_items", TemplateFieldKind::Integer, true, "Plafond d'éléments (1..=10000)"),
-                field("batch_size", TemplateFieldKind::Integer, true, "Taille de lot (1..=1000)"),
+                field(
+                    "procedure_id",
+                    TemplateFieldKind::Identifier,
+                    true,
+                    "Identifiant de procédure publiée",
+                ),
+                field(
+                    "procedure_version",
+                    TemplateFieldKind::Integer,
+                    true,
+                    "Version exacte publiée",
+                ),
+                field(
+                    "data_source",
+                    TemplateFieldKind::ResourcePath,
+                    true,
+                    "Révision CSV autorisée",
+                ),
+                field(
+                    "target_scope",
+                    TemplateFieldKind::Identifier,
+                    true,
+                    "Clé de portée cible",
+                ),
+                field(
+                    "max_items",
+                    TemplateFieldKind::Integer,
+                    true,
+                    "Plafond d'éléments (1..=10000)",
+                ),
+                field(
+                    "batch_size",
+                    TemplateFieldKind::Integer,
+                    true,
+                    "Taille de lot (1..=1000)",
+                ),
             ],
         ),
         GuidedTemplateId::SupervisedReport => (
@@ -380,11 +469,36 @@ fn build_spec(id: GuidedTemplateId) -> GuidedTemplateSpec {
             false,
             vec![TemplatePrerequisite::ActiveModelProvider],
             vec![
-                field("data_source", TemplateFieldKind::ResourcePath, true, "Source de données"),
-                field("report_title", TemplateFieldKind::Text, true, "Titre du rapport"),
-                field("checkpoint_batch_size", TemplateFieldKind::Integer, true, "Taille de lot par revue"),
-                field("max_llm_calls", TemplateFieldKind::Integer, true, "Plafond d'appels de supervision"),
-                field("max_cost_microusd", TemplateFieldKind::Integer, true, "Plafond en micro-USD (<= 1 USD)"),
+                field(
+                    "data_source",
+                    TemplateFieldKind::ResourcePath,
+                    true,
+                    "Source de données",
+                ),
+                field(
+                    "report_title",
+                    TemplateFieldKind::Text,
+                    true,
+                    "Titre du rapport",
+                ),
+                field(
+                    "checkpoint_batch_size",
+                    TemplateFieldKind::Integer,
+                    true,
+                    "Taille de lot par revue",
+                ),
+                field(
+                    "max_llm_calls",
+                    TemplateFieldKind::Integer,
+                    true,
+                    "Plafond d'appels de supervision",
+                ),
+                field(
+                    "max_cost_microusd",
+                    TemplateFieldKind::Integer,
+                    true,
+                    "Plafond en micro-USD (<= 1 USD)",
+                ),
             ],
         ),
         GuidedTemplateId::LearnBrowser => (
@@ -400,10 +514,30 @@ fn build_spec(id: GuidedTemplateId) -> GuidedTemplateSpec {
                 TemplatePrerequisite::BrowserRuntime,
             ],
             vec![
-                field("target_origin", TemplateFieldKind::OriginUrl, true, "Origine cible autorisée"),
-                field("objective", TemplateFieldKind::Text, true, "Objectif métier observable"),
-                field("sample_data_source", TemplateFieldKind::ResourcePath, false, "Jeu CSV d'exemple"),
-                field("max_cost_microusd", TemplateFieldKind::Integer, true, "Budget de conception (<= 2 USD)"),
+                field(
+                    "target_origin",
+                    TemplateFieldKind::OriginUrl,
+                    true,
+                    "Origine cible autorisée",
+                ),
+                field(
+                    "objective",
+                    TemplateFieldKind::Text,
+                    true,
+                    "Objectif métier observable",
+                ),
+                field(
+                    "sample_data_source",
+                    TemplateFieldKind::ResourcePath,
+                    false,
+                    "Jeu CSV d'exemple",
+                ),
+                field(
+                    "max_cost_microusd",
+                    TemplateFieldKind::Integer,
+                    true,
+                    "Budget de conception (<= 2 USD)",
+                ),
             ],
         ),
         GuidedTemplateId::DevMergeOnly => (
@@ -419,10 +553,30 @@ fn build_spec(id: GuidedTemplateId) -> GuidedTemplateSpec {
                 TemplatePrerequisite::RegisteredRepository,
             ],
             vec![
-                field("repository_id", TemplateFieldKind::Identifier, true, "Dépôt cible"),
-                field("change_request", TemplateFieldKind::Text, true, "Modification demandée"),
-                field("base_snapshot", TemplateFieldKind::Text, true, "Snapshot de départ"),
-                field("target_ref", TemplateFieldKind::GitRef, true, "Branche cible refs/heads/..."),
+                field(
+                    "repository_id",
+                    TemplateFieldKind::Identifier,
+                    true,
+                    "Dépôt cible",
+                ),
+                field(
+                    "change_request",
+                    TemplateFieldKind::Text,
+                    true,
+                    "Modification demandée",
+                ),
+                field(
+                    "base_snapshot",
+                    TemplateFieldKind::Text,
+                    true,
+                    "Snapshot de départ",
+                ),
+                field(
+                    "target_ref",
+                    TemplateFieldKind::GitRef,
+                    true,
+                    "Branche cible refs/heads/...",
+                ),
             ],
         ),
         GuidedTemplateId::DevFeature => (
@@ -438,11 +592,36 @@ fn build_spec(id: GuidedTemplateId) -> GuidedTemplateSpec {
                 TemplatePrerequisite::RegisteredRepository,
             ],
             vec![
-                field("repository_id", TemplateFieldKind::Identifier, true, "Dépôt cible"),
-                field("api_change_request", TemplateFieldKind::Text, true, "Modification API"),
-                field("ui_change_request", TemplateFieldKind::Text, true, "Modification UI"),
-                field("base_snapshot", TemplateFieldKind::Text, true, "Snapshot de départ"),
-                field("target_ref", TemplateFieldKind::GitRef, true, "Branche cible refs/heads/..."),
+                field(
+                    "repository_id",
+                    TemplateFieldKind::Identifier,
+                    true,
+                    "Dépôt cible",
+                ),
+                field(
+                    "api_change_request",
+                    TemplateFieldKind::Text,
+                    true,
+                    "Modification API",
+                ),
+                field(
+                    "ui_change_request",
+                    TemplateFieldKind::Text,
+                    true,
+                    "Modification UI",
+                ),
+                field(
+                    "base_snapshot",
+                    TemplateFieldKind::Text,
+                    true,
+                    "Snapshot de départ",
+                ),
+                field(
+                    "target_ref",
+                    TemplateFieldKind::GitRef,
+                    true,
+                    "Branche cible refs/heads/...",
+                ),
             ],
         ),
     };

@@ -130,7 +130,8 @@ impl ValidatedResourcePath {
                     reason: "accès à `.claude/` interdit à l'exécution (INV-046)".to_owned(),
                 });
             }
-            if segment.eq_ignore_ascii_case(".env") || segment.to_ascii_lowercase().starts_with(".env.")
+            if segment.eq_ignore_ascii_case(".env")
+                || segment.to_ascii_lowercase().starts_with(".env.")
             {
                 return Err(TemplateError::InvalidParameter {
                     field: "path".to_owned(),
@@ -411,7 +412,9 @@ impl SupervisedReportParams {
         if !(1..=MAX_SUPERVISED_REPORT_COST_MICROUSD).contains(&self.max_cost_microusd) {
             return Err(TemplateError::InvalidParameter {
                 field: "max_cost_microusd".to_owned(),
-                reason: format!("doit être compris entre 1 et {MAX_SUPERVISED_REPORT_COST_MICROUSD}"),
+                reason: format!(
+                    "doit être compris entre 1 et {MAX_SUPERVISED_REPORT_COST_MICROUSD}"
+                ),
             });
         }
         Ok(())
@@ -714,10 +717,7 @@ pub fn contains_literal_secret(text: &str) -> bool {
     // Détecte des identifiants dans une URL (`scheme://user:pass@host`).
     if let Some(scheme_end) = text.find("://") {
         let after_scheme = text.get(scheme_end + 3..).unwrap_or("");
-        let authority = after_scheme
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("");
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
         if let Some((userinfo, _host)) = authority.split_once('@')
             && userinfo.contains(':')
         {
