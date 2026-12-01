@@ -5208,7 +5208,7 @@ fn validate_stop_process_target(
             Some(cid),
         ));
     }
-    if target.host_id.is_some() && target.lease_fence.is_none_or(|fence| fence <= 0) {
+    if target.host_id.is_some() && target.lease_fence.is_none_or(|fence| fence == 0) {
         return Err(store_error_to_ipc_error(
             &StoreError::StaleFence {
                 message: String::from(

@@ -1981,7 +1981,7 @@ struct RestoreHandoverRowArgs<'a> {
 
 fn persist_restore_handover_conn(
     tx: &Transaction<'_>,
-    args: RestoreHandoverRowArgs<'_>,
+    args: &RestoreHandoverRowArgs<'_>,
 ) -> Result<CommandReceipt, StoreError> {
     let next_mode = transition_daemon_mode(args.daemon.mode, DaemonMode::ReadOnlyRecovery)?;
     let next_daemon_rev = args.daemon.revision.next();
@@ -2108,7 +2108,7 @@ fn commit_restore_activated_atomic_tx(
         }
         persist_restore_handover_conn(
             tx,
-            RestoreHandoverRowArgs {
+            &RestoreHandoverRowArgs {
                 daemon: &daemon,
                 activation: &activation,
                 backup_id_str: &backup_id_str,
@@ -2138,7 +2138,7 @@ struct RestoreBlockingArgs {
 }
 
 fn execute_restore_backup_blocking(
-    args: RestoreBlockingArgs,
+    args: &RestoreBlockingArgs,
 ) -> Result<(CommandReceipt, bool, bool), IpcError> {
     let cid = args.cmd.command_id;
     let _restore_guard = RESTORE_EXECUTION_LOCK
@@ -2262,7 +2262,7 @@ async fn handle_restore_backup(
         expected_digest: payload.expected_manifest_digest,
     };
     let (receipt, newly_committed, enter_read_only_recovery) =
-        tokio::task::spawn_blocking(move || execute_restore_backup_blocking(args))
+        tokio::task::spawn_blocking(move || execute_restore_backup_blocking(&args))
             .await
             .map_err(|_| internal_ipc_error("Exécution RestoreBackup interrompue", Some(cid)))??;
 
