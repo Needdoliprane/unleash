@@ -518,8 +518,9 @@ impl SupervisionSession {
     ) -> Result<Self, AutomationError> {
         if mode != ExecutionMode::SupervisedBlocks || model_policy != ModelPolicy::AllowedBounded {
             return Err(AutomationError::ModePolicyMismatch {
-                reason: "la supervision par blocs exige mode=supervised et model_policy=allowed_bounded"
-                    .to_owned(),
+                reason:
+                    "la supervision par blocs exige mode=supervised et model_policy=allowed_bounded"
+                        .to_owned(),
             });
         }
         if blocks.is_empty() {
@@ -771,7 +772,10 @@ impl SupervisionSession {
     /// # Errors
     /// Retourne [`AutomationError::ContractViolation`] si le run est déjà terminal ou bloqué sur
     /// un effet inconnu.
-    pub fn raise_human_challenge(&mut self, challenge: HumanChallenge) -> Result<(), AutomationError> {
+    pub fn raise_human_challenge(
+        &mut self,
+        challenge: HumanChallenge,
+    ) -> Result<(), AutomationError> {
         if matches!(
             self.state,
             SupervisionState::Completed { .. } | SupervisionState::SuspendedUnknownEffect { .. }
@@ -862,7 +866,10 @@ impl SupervisionSession {
         request: &ModelCallRequest,
     ) -> Result<SupervisorDecision, AutomationError> {
         self.check_fence(fence)?;
-        if !matches!(self.state, SupervisionState::AwaitingSupervisorDecision { .. }) {
+        if !matches!(
+            self.state,
+            SupervisionState::AwaitingSupervisorDecision { .. }
+        ) {
             return Err(AutomationError::ContractViolation {
                 reason: "aucune revue de bloc en attente".to_owned(),
             });
@@ -1003,12 +1010,12 @@ impl SupervisionSession {
                 reason: "bloc introuvable lors de l'application de décision".to_owned(),
             });
         };
-        let obs = self
-            .last_observation
-            .clone()
-            .ok_or_else(|| AutomationError::ContractViolation {
-                reason: "observation absente pour valider la décision".to_owned(),
-            })?;
+        let obs =
+            self.last_observation
+                .clone()
+                .ok_or_else(|| AutomationError::ContractViolation {
+                    reason: "observation absente pour valider la décision".to_owned(),
+                })?;
         Ok((*block_index, block, obs))
     }
 
@@ -1127,8 +1134,9 @@ impl SupervisionSession {
         }
         if checkpoint.workflow_digest != expected_workflow_digest {
             return Err(AutomationError::StaleEvidence {
-                reason: "empreinte du workflow divergente : aucune substitution de version en reprise"
-                    .to_owned(),
+                reason:
+                    "empreinte du workflow divergente : aucune substitution de version en reprise"
+                        .to_owned(),
             });
         }
         if checkpoint.data_revision_digest != expected_data_digest {

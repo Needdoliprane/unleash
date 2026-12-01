@@ -192,9 +192,7 @@ impl EffectBarrierRegistry {
                 effect_key: effect_key.to_owned(),
             }),
             Some(ActionState::ObservedSuccess) => Err(AutomationError::ContractViolation {
-                reason: format!(
-                    "effet `{effect_key}` déjà confirmé réussi ; répétition interdite"
-                ),
+                reason: format!("effet `{effect_key}` déjà confirmé réussi ; répétition interdite"),
             }),
             _ => Ok(()),
         }
@@ -425,7 +423,10 @@ impl AdmissionPool {
 /// Calcule l'intersection ordonnée entre les permissions d'apprentissage et le mandat courant
 /// (`REQ-AUTO-008`).
 #[must_use]
-pub fn intersect_grants(learned_grants: &[String], current_mandate_grants: &[String]) -> Vec<String> {
+pub fn intersect_grants(
+    learned_grants: &[String],
+    current_mandate_grants: &[String],
+) -> Vec<String> {
     let mandate: BTreeSet<&str> = current_mandate_grants.iter().map(String::as_str).collect();
     let mut allowed: BTreeSet<String> = BTreeSet::new();
     for grant in learned_grants {
@@ -512,11 +513,16 @@ pub fn execute_for_each_replay<A: ReplayActionPort, P: ModelCallPort>(
     }
     check_items_byte_budget(items, budget.max_bytes)?;
 
-    let body_bound = compute_activation_bound(fe.body())
-        .map_err(|err| AutomationError::ContractViolation { reason: err.to_string() })?;
+    let body_bound =
+        compute_activation_bound(fe.body()).map_err(|err| AutomationError::ContractViolation {
+            reason: err.to_string(),
+        })?;
     let after_bound = match fe.after_batch() {
-        Some(after) => compute_activation_bound(after)
-            .map_err(|err| AutomationError::ContractViolation { reason: err.to_string() })?,
+        Some(after) => {
+            compute_activation_bound(after).map_err(|err| AutomationError::ContractViolation {
+                reason: err.to_string(),
+            })?
+        }
         None => 0,
     };
     let batch_size = usize::try_from(fe.batch_size().get()).unwrap_or(1);
@@ -571,7 +577,12 @@ pub fn execute_for_each_replay<A: ReplayActionPort, P: ModelCallPort>(
 
         for (offset, item) in chunk.iter().enumerate() {
             let item_index = start_index + offset;
-            let item_effect_key = format!("{}:{}:{}", definition.workflow_id().as_str(), body_step_id, item_index);
+            let item_effect_key = format!(
+                "{}:{}:{}",
+                definition.workflow_id().as_str(),
+                body_step_id,
+                item_index
+            );
             effect_barrier.ensure_dispatchable(&item_effect_key)?;
 
             let outcome = action_port.execute_item(body_step_id, item_index, item, scope_key)?;
@@ -1103,7 +1114,10 @@ fn resolve_compare_columns(
 fn index_rows_by_key<'a>(
     rev: &'a AutomationDataRevision,
     join_key: &str,
-) -> (BTreeMap<String, &'a CsvDataRow>, BTreeMap<String, Vec<usize>>) {
+) -> (
+    BTreeMap<String, &'a CsvDataRow>,
+    BTreeMap<String, Vec<usize>>,
+) {
     let mut positions: BTreeMap<String, Vec<&'a CsvDataRow>> = BTreeMap::new();
     for row in &rev.rows {
         let key = row.raw_cells.get(join_key).cloned().unwrap_or_default();
@@ -1149,11 +1163,9 @@ fn compare_matched_rows(
         let l_int = parse_minor_i128(l_raw, col)?;
         let r_int = parse_minor_i128(r_raw, col)?;
         if l_int != r_int {
-            let delta = l_int.checked_sub(r_int).ok_or_else(|| AutomationError::BoundExceeded {
-                resource: "amount_delta_minor",
-                actual: u64::MAX,
-                limit: u64::MAX,
-            })?;
+            let Some(delta) = l_int.checked_sub(r_int) else {
+                return Err(bound_max("amount_delta_minor"));
+            };
             diffs.push(ReconciliationDiscrepancy::ColumnMismatch {
                 key: key.to_owned(),
                 column: col.clone(),
@@ -1166,6 +1178,14 @@ fn compare_matched_rows(
     Ok(diffs)
 }
 
+const fn bound_max(resource: &'static str) -> AutomationError {
+    AutomationError::BoundExceeded {
+        resource,
+        actual: u64::MAX,
+        limit: u64::MAX,
+    }
+}
+
 fn compute_amount_totals(
     amount_columns: &[String],
     left_rev: &AutomationDataRevision,
@@ -1175,13 +1195,9 @@ fn compute_amount_totals(
     for col in amount_columns {
         let left_total = sum_column_minor(left_rev, col)?;
         let right_total = sum_column_minor(right_rev, col)?;
-        let delta = left_total
-            .checked_sub(right_total)
-            .ok_or_else(|| AutomationError::BoundExceeded {
-                resource: "amount_total_delta",
-                actual: u64::MAX,
-                limit: u64::MAX,
-            })?;
+        let Some(delta) = left_total.checked_sub(right_total) else {
+            return Err(bound_max("amount_total_delta"));
+        };
         out.push(AmountColumnTotals {
             column: col.clone(),
             left_total_minor: left_total,
@@ -1197,11 +1213,10 @@ fn sum_column_minor(rev: &AutomationDataRevision, col: &str) -> Result<i128, Aut
     for row in &rev.rows {
         let raw = row.raw_cells.get(col).map_or("", String::as_str);
         let val = parse_minor_i128(raw, col)?;
-        sum = sum.checked_add(val).ok_or_else(|| AutomationError::BoundExceeded {
-            resource: "amount_total_sum",
-            actual: u64::MAX,
-            limit: u64::MAX,
-        })?;
+        let Some(next) = sum.checked_add(val) else {
+            return Err(bound_max("amount_total_sum"));
+        };
+        sum = next;
     }
     Ok(sum)
 }

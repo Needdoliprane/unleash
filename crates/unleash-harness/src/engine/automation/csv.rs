@@ -209,7 +209,10 @@ pub fn import_csv_revision(
     })
 }
 
-fn validate_profile_limits(byte_len: usize, profile: &CsvParseProfile) -> Result<(), AutomationError> {
+fn validate_profile_limits(
+    byte_len: usize,
+    profile: &CsvParseProfile,
+) -> Result<(), AutomationError> {
     let effective_max_bytes = profile.max_bytes.min(MAX_CSV_BYTES);
     if byte_len > effective_max_bytes {
         return Err(AutomationError::BoundExceeded {
@@ -406,7 +409,10 @@ fn parse_rfc4180_records(
     }
     if state.in_quotes {
         return Err(AutomationError::InputInvalid {
-            message: format!("guillemet non fermé à la fin du CSV (ligne {})", state.row_num),
+            message: format!(
+                "guillemet non fermé à la fin du CSV (ligne {})",
+                state.row_num
+            ),
         });
     }
     // Une fin de fichier juste après `\n` ou `\r\n` ne crée pas de ligne fantôme.
@@ -569,11 +575,12 @@ fn build_and_validate_row(
     let mut typed_cells = BTreeMap::new();
     if let Some(schema) = schema {
         for col_rule in &schema.columns {
-            let raw = raw_cells.get(&col_rule.name).ok_or_else(|| {
-                AutomationError::InputInvalid {
-                    message: format!("colonne requise `{}` absente du CSV", col_rule.name),
-                }
-            })?;
+            let raw =
+                raw_cells
+                    .get(&col_rule.name)
+                    .ok_or_else(|| AutomationError::InputInvalid {
+                        message: format!("colonne requise `{}` absente du CSV", col_rule.name),
+                    })?;
             if col_rule.required && raw.trim().is_empty() {
                 return Err(AutomationError::InputInvalid {
                     message: format!(
@@ -646,8 +653,9 @@ fn parse_typed_cell(
 ) -> Result<TypedCellValue, AutomationError> {
     match col_type {
         ColumnType::IdentifierString | ColumnType::Text => Ok(TypedCellValue::Text(raw.to_owned())),
-        ColumnType::IntegerMinorUnits => parse_i64_strict(raw, row_index, col_name)
-            .map(TypedCellValue::Integer),
+        ColumnType::IntegerMinorUnits => {
+            parse_i64_strict(raw, row_index, col_name).map(TypedCellValue::Integer)
+        }
         ColumnType::PositiveQuantity => {
             let val = parse_i64_strict(raw, row_index, col_name)?;
             if val <= 0 {
@@ -686,11 +694,7 @@ fn parse_typed_cell(
     }
 }
 
-fn parse_i64_strict(
-    raw: &str,
-    row_index: usize,
-    col_name: &str,
-) -> Result<i64, AutomationError> {
+fn parse_i64_strict(raw: &str, row_index: usize, col_name: &str) -> Result<i64, AutomationError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AutomationError::InputInvalid {
@@ -700,10 +704,12 @@ fn parse_i64_strict(
             ),
         });
     }
-    trimmed.parse::<i64>().map_err(|_| AutomationError::InputInvalid {
-        message: format!(
-            "entier invalide `{raw}` à la ligne {}, colonne `{col_name}`",
-            row_index + 1
-        ),
-    })
+    trimmed
+        .parse::<i64>()
+        .map_err(|_| AutomationError::InputInvalid {
+            message: format!(
+                "entier invalide `{raw}` à la ligne {}, colonne `{col_name}`",
+                row_index + 1
+            ),
+        })
 }

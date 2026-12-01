@@ -6,9 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unleash_domain::{ModelPolicy, Sha256Digest};
 
-use crate::contract::{
-    OnUnknown, RuleResult, RuleSeverity, VerdictStatus, evaluate_completion,
-};
+use crate::contract::{OnUnknown, RuleResult, RuleSeverity, VerdictStatus, evaluate_completion};
 use crate::profile::Profile;
 use crate::templates::{
     GuidedTemplateCatalog, GuidedTemplateId, GuidedTemplateParams, compile_template,
@@ -17,8 +15,8 @@ use crate::templates::{
 
 use super::csv::{CsvParseProfile, import_csv_revision};
 use super::replay::{
-    ActionInvocationOutcome, BatchSummary, EffectBarrierRegistry, EffectStatus, ReplayActionPort,
-    ReplayExecutionBudget, ReconcileCsvConfig, TargetObservation, execute_for_each_replay,
+    ActionInvocationOutcome, BatchSummary, EffectBarrierRegistry, EffectStatus, ReconcileCsvConfig,
+    ReplayActionPort, ReplayExecutionBudget, TargetObservation, execute_for_each_replay,
     execute_reconcile_csv,
 };
 use super::supervision::{
@@ -384,7 +382,8 @@ pub fn evaluate_automation_draft(
     let compiled = validated_params.as_ref().and_then(|params| {
         match compile_template(request.template_id, params) {
             Ok(compiled) => {
-                if let Err(err) = validate_workflow_mode(&compiled.definition, request.requested_mode)
+                if let Err(err) =
+                    validate_workflow_mode(&compiled.definition, request.requested_mode)
                 {
                     checks.push(check_fail(
                         "workflow_v1_2_compilation",
@@ -439,9 +438,7 @@ pub fn evaluate_automation_draft(
                 u64::from(p.max_items),
                 u64::try_from(p.max_bytes).unwrap_or(u64::MAX),
             ),
-            Some(GuidedTemplateParams::ReplayRows(p)) => {
-                (u64::from(p.max_items), 10 * 1024 * 1024)
-            }
+            Some(GuidedTemplateParams::ReplayRows(p)) => (u64::from(p.max_items), 10 * 1024 * 1024),
             _ => (0, 0),
         };
         EvaluationBoundsSummary {
@@ -833,11 +830,16 @@ fn build_human_summary(
 ) -> EvaluationHumanSummary {
     let mode_label = match request.requested_mode {
         ExecutionMode::DeterministicReplay => "Rejouer sans LLM (forbidden)".to_owned(),
-        ExecutionMode::SupervisedBlocks => "Superviser aux étapes prévues (allowed_bounded)".to_owned(),
+        ExecutionMode::SupervisedBlocks => {
+            "Superviser aux étapes prévues (allowed_bounded)".to_owned()
+        }
     };
     let headline = match verdict {
         VerdictStatus::Pass if publish_eligible => {
-            format!("Évaluation dry-run réussie pour `{}` (prêt à publier)", request.template_id)
+            format!(
+                "Évaluation dry-run réussie pour `{}` (prêt à publier)",
+                request.template_id
+            )
         }
         VerdictStatus::Pass | VerdictStatus::Fail => {
             format!(
@@ -853,9 +855,15 @@ fn build_human_summary(
         }
     };
     let next_actions = if publish_eligible {
-        vec!["PublishAutomationVersion".to_owned(), "SaveAutomationDraft".to_owned()]
+        vec![
+            "PublishAutomationVersion".to_owned(),
+            "SaveAutomationDraft".to_owned(),
+        ]
     } else {
-        vec!["SaveAutomationDraft".to_owned(), "ValidateAutomationDraft".to_owned()]
+        vec![
+            "SaveAutomationDraft".to_owned(),
+            "ValidateAutomationDraft".to_owned(),
+        ]
     };
     EvaluationHumanSummary {
         headline,
