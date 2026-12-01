@@ -514,7 +514,10 @@ fn classify_drawer_outcome(
                         tracked.envelope.clone(),
                     )
                 });
-            } else if matches!(receipt.state, ReceiptState::Blocked | ReceiptState::Rejected) {
+            } else if matches!(
+                receipt.state,
+                ReceiptState::Blocked | ReceiptState::Rejected
+            ) {
                 failed_guided = Some(status_line.to_owned());
             }
         }
@@ -1851,9 +1854,7 @@ fn spec_guided_setup_apply(state: &TuiState) -> CommandSpec {
     let did_str = did_opt.map_or_else(String::new, |d| d.to_string());
     let did = did_opt.unwrap_or_else(Uuid::nil);
     let rev = draft.map_or(Revision::INITIAL, |d| d.expected_revision);
-    let vid = draft
-        .and_then(|d| d.validation_id.as_deref())
-        .unwrap_or("");
+    let vid = draft.and_then(|d| d.validation_id.as_deref()).unwrap_or("");
     let prev = draft
         .and_then(|d| d.preview_digest.as_deref())
         .unwrap_or("");
@@ -2019,9 +2020,21 @@ fn spec_publish_integration(state: &TuiState, pid: ProjectId) -> CommandSpec {
                 false,
                 "UUID candidat d'intégration",
             ),
-            txt("target_ref", "Ref cible", &target_ref, true, "refs/heads/..."),
+            txt(
+                "target_ref",
+                "Ref cible",
+                &target_ref,
+                true,
+                "refs/heads/...",
+            ),
             txt("repo_id", "ID dépôt", &repo_id, false, "Dépôt"),
-            txt("reason", "Motif", "Publication TUI", false, "Motif optionnel"),
+            txt(
+                "reason",
+                "Motif",
+                "Publication TUI",
+                false,
+                "Motif optionnel",
+            ),
         ],
     }
 }
@@ -2044,7 +2057,13 @@ fn spec_retire_worktree(state: &TuiState, pid: ProjectId) -> CommandSpec {
         expected_revision: wt.map_or(Revision::new(1), |w| w.revision),
         requires_confirmation: true,
         fields: vec![
-            uuid_f("worktree_id", "ID worktree", &wid_str, true, "UUID du worktree"),
+            uuid_f(
+                "worktree_id",
+                "ID worktree",
+                &wid_str,
+                true,
+                "UUID du worktree",
+            ),
             txt(
                 "path",
                 "Chemin",
@@ -2059,7 +2078,13 @@ fn spec_retire_worktree(state: &TuiState, pid: ProjectId) -> CommandSpec {
                 &["keep_branch", "archive", "delete_if_merged"],
                 "Politique",
             ),
-            txt("reason", "Motif", "Retrait demandé depuis TUI", false, "Justification"),
+            txt(
+                "reason",
+                "Motif",
+                "Retrait demandé depuis TUI",
+                false,
+                "Justification",
+            ),
         ],
     }
 }
@@ -3822,14 +3847,30 @@ fn spec_create_report_snapshot(pid: ProjectId) -> CommandSpec {
                 &["project", "run", "mission", "automation"],
                 "Catégorie sujet",
             ),
-            txt("subject_id", "ID sujet", &pid.to_string(), false, "Identifiant sujet"),
-            enum_f("format", "Format", "json", &["json", "markdown", "html"], "Format"),
+            txt(
+                "subject_id",
+                "ID sujet",
+                &pid.to_string(),
+                false,
+                "Identifiant sujet",
+            ),
+            enum_f(
+                "format",
+                "Format",
+                "json",
+                &["json", "markdown", "html"],
+                "Format",
+            ),
         ],
     }
 }
 
 fn spec_export_report(state: &TuiState, pid: ProjectId) -> CommandSpec {
-    let rep = state.spaces.reports.reports.get(state.spaces.reports.selected);
+    let rep = state
+        .spaces
+        .reports
+        .reports
+        .get(state.spaces.reports.selected);
     let agg = rep
         .and_then(|r| r.report_id.parse::<Uuid>().ok())
         .filter(|u| !u.is_nil())
@@ -3843,8 +3884,19 @@ fn spec_export_report(state: &TuiState, pid: ProjectId) -> CommandSpec {
         requires_confirmation: true,
         fields: vec![
             uuid_f("report_id", "ID rapport", &rid, true, "UUID rapport cible"),
-            enum_f("format", "Format", "markdown", &["json", "markdown", "html"], "Format export"),
-            bool_f("include_evidence_refs", "Inclure preuves", true, "true/false"),
+            enum_f(
+                "format",
+                "Format",
+                "markdown",
+                &["json", "markdown", "html"],
+                "Format export",
+            ),
+            bool_f(
+                "include_evidence_refs",
+                "Inclure preuves",
+                true,
+                "true/false",
+            ),
         ],
     }
 }
@@ -3857,10 +3909,27 @@ fn spec_export_bundle(pid: ProjectId) -> CommandSpec {
         expected_revision: Revision::new(1),
         requires_confirmation: true,
         fields: vec![
-            txt("kind", "Type entité", "workflow_version", true, "workflow_version/skill/role"),
+            txt(
+                "kind",
+                "Type entité",
+                "workflow_version",
+                true,
+                "workflow_version/skill/role",
+            ),
             txt("id", "ID cible", "demo.workflow", true, "Identifiant exact"),
-            enum_f("format", "Format", "json", &["json", "markdown", "html"], "Format"),
-            bool_f("include_dependencies", "Inclure dépendances", true, "true/false"),
+            enum_f(
+                "format",
+                "Format",
+                "json",
+                &["json", "markdown", "html"],
+                "Format",
+            ),
+            bool_f(
+                "include_dependencies",
+                "Inclure dépendances",
+                true,
+                "true/false",
+            ),
         ],
     }
 }
@@ -4210,15 +4279,34 @@ fn spec_set_provider_profile(
         expected_revision: prof.map_or(Revision::INITIAL, |p| p.revision),
         requires_confirmation: true,
         fields: vec![
-            uuid_f("profile_id", "ID profil", &agg.to_string(), false, "UUID cible de profil"),
+            uuid_f(
+                "profile_id",
+                "ID profil",
+                &agg.to_string(),
+                false,
+                "UUID cible de profil",
+            ),
             enum_f(
                 "provider_kind",
                 "Fournisseur",
                 prof.map_or("ollama", |p| p.provider_kind.as_str()),
-                &["ollama", "lmstudio", "llama_cpp", "openai_compatible", "openai", "anthropic"],
+                &[
+                    "ollama",
+                    "lmstudio",
+                    "llama_cpp",
+                    "openai_compatible",
+                    "openai",
+                    "anthropic",
+                ],
                 "Kind",
             ),
-            txt("model", "Modèle", prof.map_or("qwen3", |p| p.model.as_str()), true, "Identifiant modèle"),
+            txt(
+                "model",
+                "Modèle",
+                prof.map_or("qwen3", |p| p.model.as_str()),
+                true,
+                "Identifiant modèle",
+            ),
             enum_f(
                 "locality",
                 "Localité",
@@ -4250,7 +4338,13 @@ fn spec_test_provider_profile(
         expected_revision: prof.map_or(Revision::new(1), |p| p.revision),
         requires_confirmation: false,
         fields: vec![
-            txt("profile_id", "ID profil", prof.map_or(FALLBACK_UUID_A, |p| p.profile_id.as_str()), true, "Profil"),
+            txt(
+                "profile_id",
+                "ID profil",
+                prof.map_or(FALLBACK_UUID_A, |p| p.profile_id.as_str()),
+                true,
+                "Profil",
+            ),
             int_f(
                 "profile_version",
                 "Version",
@@ -4260,7 +4354,13 @@ fn spec_test_provider_profile(
                 true,
                 "Version",
             ),
-            enum_f("locality", "Localité", "local_only", &["local_only", "approved_remote"], "Localité"),
+            enum_f(
+                "locality",
+                "Localité",
+                "local_only",
+                &["local_only", "approved_remote"],
+                "Localité",
+            ),
         ],
     }
 }

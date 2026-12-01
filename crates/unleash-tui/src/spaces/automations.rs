@@ -630,9 +630,7 @@ impl AutomationsState {
                 .get("detail")
                 .and_then(Value::as_str)
                 .map_or_else(String::new, sanitize_single_line),
-            revision: Revision::new(
-                result.get("revision").and_then(Value::as_u64).unwrap_or(0),
-            ),
+            revision: Revision::new(result.get("revision").and_then(Value::as_u64).unwrap_or(0)),
         });
         self.load_state = SpaceLoadState::Ready;
     }
@@ -889,9 +887,8 @@ fn queue_accept_human_checkpoint(state: &mut TuiState) {
         .and_then(|s| s.parse::<Uuid>().ok())
         .filter(|u| !u.is_nil())
     else {
-        state.status_line = String::from(
-            "AcceptStep bloqué : aucun step_id UUID valide dans le dernier dry-run",
-        );
+        state.status_line =
+            String::from("AcceptStep bloqué : aucun step_id UUID valide dans le dernier dry-run");
         return;
     };
     let mut payload = Map::new();

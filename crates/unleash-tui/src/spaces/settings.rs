@@ -562,7 +562,7 @@ impl SettingsState {
         if let Some(tracked) = self.tracked_command.as_mut()
             && tracked.apply_backend_update(update)
         {
-            if let crate::spaces::theme::CommandOutcome::Receipted(receipt) = &tracked.outcome
+            if let crate::spaces::overview::CommandOutcome::Receipted(receipt) = &tracked.outcome
                 && receipt.state == unleash_protocol::ReceiptState::Completed
                 && let Ok(op) = tracked.operation.parse::<OperationName>()
             {

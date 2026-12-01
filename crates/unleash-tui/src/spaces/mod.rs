@@ -389,7 +389,9 @@ fn collect_space_notes(
         spaces.knowledge.apply_update(update),
         spaces.terminals.apply_update(update),
         spaces.reports.apply_update(update),
-        spaces.settings.apply_update_with_transport(update, transport),
+        spaces
+            .settings
+            .apply_update_with_transport(update, transport),
     ]
     .into_iter()
     .flatten()

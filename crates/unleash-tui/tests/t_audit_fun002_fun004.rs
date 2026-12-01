@@ -1017,7 +1017,9 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
             let parsed: RecordDeclassificationDecisionPayload =
                 serde_json::from_value(val).unwrap();
             assert!(
-                parsed.valid_until_ms.is_some_and(|ms| ms > 1_700_000_000_000),
+                parsed
+                    .valid_until_ms
+                    .is_some_and(|ms| ms > 1_700_000_000_000),
                 "RecordDeclassificationDecision exige valid_until_ms futur"
             );
         }
@@ -1051,9 +1053,7 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
         }
         OperationName::RequestCorrection => {
             let parsed: RequestCorrectionPayload = serde_json::from_value(val).unwrap();
-            let sid = parsed
-                .step_id
-                .expect("RequestCorrection requiert step_id");
+            let sid = parsed.step_id.expect("RequestCorrection requiert step_id");
             assert_eq!(sid.as_uuid(), env.aggregate_id);
         }
         OperationName::RequestDependency => {
@@ -1407,10 +1407,8 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
         let mut state = connected_populated_state();
         if *op == OperationName::ApplyGuidedSetup {
             let tpl = state.spaces.overview_meta.templates[0].clone();
-            let mut draft = GuidedSetupDraftState::from_template(
-                &tpl,
-                state.spaces.overview.selected_project,
-            );
+            let mut draft =
+                GuidedSetupDraftState::from_template(&tpl, state.spaces.overview.selected_project);
             draft.draft_id = Some(Uuid::from_u128(0xABCD_0001));
             draft.expected_revision = Revision::new(2);
             draft.content_hash = Some(String::from(ALT_DIGEST));
@@ -2552,7 +2550,8 @@ fn fun002_palette_apply_guided_setup_enforces_preconditions_and_never_uses_fake_
     let tpl = state.spaces.overview_meta.templates[0].clone();
     let did = Uuid::from_u128(0xABCD_1111);
     let vid = Uuid::from_u128(0xABCD_2222).to_string();
-    let mut draft = GuidedSetupDraftState::from_template(&tpl, state.spaces.overview.selected_project);
+    let mut draft =
+        GuidedSetupDraftState::from_template(&tpl, state.spaces.overview.selected_project);
     draft.draft_id = Some(did);
     draft.expected_revision = Revision::new(2);
     draft.validation_id = Some(vid.clone());
@@ -2600,7 +2599,10 @@ fn fun002_palette_apply_guided_setup_enforces_preconditions_and_never_uses_fake_
     );
     assert_eq!(parsed.validation_id.as_deref(), Some(vid.as_str()));
     assert_eq!(
-        parsed.preview_digest.map(|d| d.as_prefixed_str()).as_deref(),
+        parsed
+            .preview_digest
+            .map(|d| d.as_prefixed_str())
+            .as_deref(),
         Some(ALT_DIGEST)
     );
 }
@@ -2718,50 +2720,48 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
     let transport = Some(&cmd_tx);
 
     // Helper d'ouverture + édition d'un champ texte/UUID puis soumission
-    let mut submit_with_edited_field = |op: OperationName,
-                                    field_key: &'static str,
-                                    new_val: &str|
-     -> CommandEnvelope {
-        let mut st = connected_populated_state();
-        let _ = drain(&mut cmd_rx);
-        handle_terminal_event(&mut st, ctrl('p'), transport);
-        type_str(&mut st, op.as_str(), transport);
-        let pos = st
-            .filtered_palette_commands()
-            .iter()
-            .position(|c| c.operation == op)
-            .unwrap();
-        for _ in 0..pos {
-            handle_terminal_event(&mut st, key(KeyCode::Down), transport);
-        }
-        handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
-        let idx = st
-            .command_drawer
-            .as_ref()
-            .unwrap()
-            .fields
-            .iter()
-            .position(|f| f.key == field_key)
-            .unwrap_or_else(|| panic!("champ {field_key} absent pour {}", op.as_str()));
-        for _ in 0..idx {
-            handle_terminal_event(&mut st, key(KeyCode::Down), transport);
-        }
-        handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
-        for _ in 0..64 {
-            handle_terminal_event(&mut st, key(KeyCode::Backspace), transport);
-        }
-        handle_terminal_event(&mut st, Event::Paste(new_val.to_owned()), transport);
-        handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
-        handle_terminal_event(&mut st, ctrl('s'), transport);
-        if st
-            .command_drawer
-            .as_ref()
-            .is_some_and(|d| d.pending_confirm.is_some())
-        {
-            handle_terminal_event(&mut st, key(KeyCode::Char('y')), transport);
-        }
-        next_sent_command(&mut cmd_rx)
-    };
+    let mut submit_with_edited_field =
+        |op: OperationName, field_key: &'static str, new_val: &str| -> CommandEnvelope {
+            let mut st = connected_populated_state();
+            let _ = drain(&mut cmd_rx);
+            handle_terminal_event(&mut st, ctrl('p'), transport);
+            type_str(&mut st, op.as_str(), transport);
+            let pos = st
+                .filtered_palette_commands()
+                .iter()
+                .position(|c| c.operation == op)
+                .unwrap();
+            for _ in 0..pos {
+                handle_terminal_event(&mut st, key(KeyCode::Down), transport);
+            }
+            handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
+            let idx = st
+                .command_drawer
+                .as_ref()
+                .unwrap()
+                .fields
+                .iter()
+                .position(|f| f.key == field_key)
+                .unwrap_or_else(|| panic!("champ {field_key} absent pour {}", op.as_str()));
+            for _ in 0..idx {
+                handle_terminal_event(&mut st, key(KeyCode::Down), transport);
+            }
+            handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
+            for _ in 0..64 {
+                handle_terminal_event(&mut st, key(KeyCode::Backspace), transport);
+            }
+            handle_terminal_event(&mut st, Event::Paste(new_val.to_owned()), transport);
+            handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
+            handle_terminal_event(&mut st, ctrl('s'), transport);
+            if st
+                .command_drawer
+                .as_ref()
+                .is_some_and(|d| d.pending_confirm.is_some())
+            {
+                handle_terminal_event(&mut st, key(KeyCode::Char('y')), transport);
+            }
+            next_sent_command(&mut cmd_rx)
+        };
 
     let custom = Uuid::from_u128(0xDEAD_BEEF_CAFE_0001);
     let custom_s = custom.to_string();
@@ -2831,12 +2831,8 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
         custom
     );
     assert_eq!(
-        submit_with_edited_field(
-            OperationName::ResolveActionOutcome,
-            "action_id",
-            &custom_s
-        )
-        .aggregate_id,
+        submit_with_edited_field(OperationName::ResolveActionOutcome, "action_id", &custom_s)
+            .aggregate_id,
         custom
     );
     assert_eq!(
@@ -2890,7 +2886,13 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
     let sk_p: RequestSkillEvaluationPayload =
         serde_json::from_value(Value::Object(sk_env.payload)).unwrap();
     assert!(sk_p.draft_id.is_none());
-    assert_eq!(sk_p.registry_version_id.as_ref().map(ToString::to_string).as_deref(), Some(custom_s.as_str()));
+    assert_eq!(
+        sk_p.registry_version_id
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some(custom_s.as_str())
+    );
 
     // Automations ('5' -> 'v' -> 'd' et 'c' avec step_id)
     let mut auto_state = connected_populated_state();
@@ -2909,7 +2911,10 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
     assert_eq!(d_env.expected_revision, Revision::new(3));
     let d_p: EvaluateAutomationDraftPayload =
         serde_json::from_value(Value::Object(d_env.payload)).unwrap();
-    assert_eq!(d_p.draft_id.as_deref(), Some(eval_draft.to_string().as_str()));
+    assert_eq!(
+        d_p.draft_id.as_deref(),
+        Some(eval_draft.to_string().as_str())
+    );
     assert_eq!(d_p.draft_revision, Some(3));
     assert!(d_p.automation_mode.is_some());
 
@@ -2939,14 +2944,35 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
 
     // Refresh queries Settings / Providers / Connectors / Policy / Guard / BeginSecretImport
     let refresh_cases = [
-        (OperationName::SetProviderProfile, OperationName::ListProviderProfiles),
-        (OperationName::TestProviderProfile, OperationName::ListProviderProfiles),
-        (OperationName::ConnectAccount, OperationName::ListConnectorAccounts),
-        (OperationName::CancelAccountConnection, OperationName::ListConnectorAccounts),
-        (OperationName::DisconnectAccount, OperationName::ListConnectorAccounts),
-        (OperationName::TestConnectorAccount, OperationName::ListConnectorAccounts),
+        (
+            OperationName::SetProviderProfile,
+            OperationName::ListProviderProfiles,
+        ),
+        (
+            OperationName::TestProviderProfile,
+            OperationName::ListProviderProfiles,
+        ),
+        (
+            OperationName::ConnectAccount,
+            OperationName::ListConnectorAccounts,
+        ),
+        (
+            OperationName::CancelAccountConnection,
+            OperationName::ListConnectorAccounts,
+        ),
+        (
+            OperationName::DisconnectAccount,
+            OperationName::ListConnectorAccounts,
+        ),
+        (
+            OperationName::TestConnectorAccount,
+            OperationName::ListConnectorAccounts,
+        ),
         (OperationName::SetPolicy, OperationName::ReadPolicySummary),
-        (OperationName::ConfigureGuard, OperationName::ReadGuardHealth),
+        (
+            OperationName::ConfigureGuard,
+            OperationName::ReadGuardHealth,
+        ),
         (OperationName::SetSettings, OperationName::ReadSettings),
         (
             OperationName::SetSecretReference,
