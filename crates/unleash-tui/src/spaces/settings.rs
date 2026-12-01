@@ -191,6 +191,33 @@ pub struct SecretRefMetadata {
     pub status: String,
 }
 
+/// Configuration complète du pool d'exécution lue par `ReadSettings` (`Q-15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionPoolView {
+    /// Mode de réserve contrôle (`soft` ou `hard`).
+    pub control_reserve_mode: String,
+    /// Unités réservées pour le contrôle.
+    pub control_reserved_units: u64,
+    /// Plafond de rafale contrôle.
+    pub control_burst_limit: u64,
+    /// Délai d'escalade checkpoint en secondes.
+    pub checkpoint_escalation_s: u64,
+    /// Poids projet.
+    pub project_weight: u64,
+}
+
+impl Default for ExecutionPoolView {
+    fn default() -> Self {
+        Self {
+            control_reserve_mode: String::from("soft"),
+            control_reserved_units: 1,
+            control_burst_limit: 2,
+            checkpoint_escalation_s: 60,
+            project_weight: 1,
+        }
+    }
+}
+
 /// État complet de l'espace `Settings` (`Providers`, `Connectors`, `AI-Guard`, `Isolation`, `Secrets`).
 #[derive(Debug)]
 pub struct SettingsState {
@@ -220,6 +247,8 @@ pub struct SettingsState {
     pub pending_retention_notice: Option<String>,
     /// Limite active du pool lue dans `execution_pool.max_active_executions`.
     pub execution_pool_limit: Option<u64>,
+    /// Autres champs `Q-15` du pool d'exécution conservés depuis `ReadSettings`.
+    pub execution_pool: ExecutionPoolView,
     /// Suspensions / révocations actives lues via `ReadPolicySummary`.
     pub active_suspensions: u64,
     /// Nombre de sujets révoqués lus via `ReadPolicySummary`.
@@ -252,6 +281,7 @@ impl Default for SettingsState {
             retention_summary: None,
             pending_retention_notice: None,
             execution_pool_limit: None,
+            execution_pool: ExecutionPoolView::default(),
             active_suspensions: 0,
             active_revocations: 0,
             secret_refs: Vec::new(),
@@ -821,9 +851,34 @@ impl SettingsState {
         if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
             self.settings_revision = Revision::new(rev);
         }
-        self.execution_pool_limit = result
-            .pointer("/execution_pool/max_active_executions")
-            .and_then(Value::as_u64);
+        if let Some(pool) = result.get("execution_pool") {
+            self.execution_pool_limit = pool.get("max_active_executions").and_then(Value::as_u64);
+            let mode = match pool.get("control_reserve_mode").and_then(Value::as_str) {
+                Some("hard") => "hard",
+                _ => "soft",
+            };
+            self.execution_pool = ExecutionPoolView {
+                control_reserve_mode: String::from(mode),
+                control_reserved_units: pool
+                    .get("control_reserved_units")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1),
+                control_burst_limit: pool
+                    .get("control_burst_limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2),
+                checkpoint_escalation_s: pool
+                    .get("checkpoint_escalation_s")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60),
+                project_weight: pool
+                    .get("project_weight")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1),
+            };
+        } else {
+            self.execution_pool_limit = None;
+        }
         self.retention_summary = match result.get("retention_policy") {
             Some(Value::Object(map)) => {
                 let version = map
@@ -1018,10 +1073,15 @@ fn queue_test_provider(state: &mut TuiState) {
             "max_cost_usd_micros": 0
         }),
     );
-    let locality = if prof.local_only == Some(true) {
+    let is_local_kind = matches!(
+        prof.provider_kind.as_str(),
+        "ollama" | "lmstudio" | "llama_cpp"
+    );
+    let locality = if prof.local_only == Some(true) || (prof.local_only.is_none() && is_local_kind)
+    {
         "local_only"
     } else {
-        "external_allowed"
+        "approved_remote"
     };
     payload.insert(
         String::from("locality"),
@@ -1046,58 +1106,106 @@ fn queue_test_provider(state: &mut TuiState) {
     state.spaces.settings.pending_confirm = Some(confirm);
 }
 
-fn queue_set_provider_profile(state: &mut TuiState) {
-    let selected = state
-        .spaces
-        .settings
-        .providers
-        .get(state.spaces.settings.selected_provider)
-        .cloned();
-    let (profile_id, revision, provider_kind, dialect_kind, endpoint, model) = match selected {
-        Some(p) => {
-            let pid = p.profile_id;
-            let (dk, ep) = match p.provider_kind.as_str() {
-                "anthropic" => ("anthropic_messages", "https://api.anthropic.com"),
-                "lmstudio" => ("openai_chat_completions", "http://127.0.0.1:1234/v1"),
-                "ollama" => ("ollama_chat", "http://127.0.0.1:11434"),
-                _ => ("openai_responses", "https://api.openai.com/v1"),
-            };
-            let pk = match p.provider_kind.as_str() {
-                "openai" | "anthropic" | "lmstudio" | "ollama" | "llama_cpp"
-                | "openai_compatible" => p.provider_kind,
-                _ => String::from("ollama"),
-            };
-            (pid, p.revision, pk, dk, ep, p.model)
-        }
-        None => (
-            crate::backend::fresh_uuid().to_string(),
-            Revision::INITIAL,
-            String::from("ollama"),
-            "ollama_chat",
-            "http://127.0.0.1:11434",
-            String::from("qwen3"),
-        ),
+struct ProviderProfilePreset {
+    dialect: &'static str,
+    endpoint: &'static str,
+    locality: &'static str,
+    is_local: bool,
+    requires_secret_ref: bool,
+}
+
+fn provider_profile_preset(kind: &str) -> ProviderProfilePreset {
+    match kind {
+        "openai" => ProviderProfilePreset {
+            dialect: "openai_responses",
+            endpoint: "https://api.openai.com/v1",
+            locality: "approved_remote",
+            is_local: false,
+            requires_secret_ref: true,
+        },
+        "anthropic" => ProviderProfilePreset {
+            dialect: "anthropic_messages",
+            endpoint: "https://api.anthropic.com",
+            locality: "approved_remote",
+            is_local: false,
+            requires_secret_ref: true,
+        },
+        "openai_compatible" => ProviderProfilePreset {
+            dialect: "openai_chat_completions",
+            endpoint: "https://api.openai.com/v1",
+            locality: "approved_remote",
+            is_local: false,
+            requires_secret_ref: false,
+        },
+        "lmstudio" => ProviderProfilePreset {
+            dialect: "openai_chat_completions",
+            endpoint: "http://127.0.0.1:1234/v1",
+            locality: "local_only",
+            is_local: true,
+            requires_secret_ref: false,
+        },
+        "llama_cpp" => ProviderProfilePreset {
+            dialect: "openai_chat_completions",
+            endpoint: "http://127.0.0.1:8080/v1",
+            locality: "local_only",
+            is_local: true,
+            requires_secret_ref: false,
+        },
+        _ => ProviderProfilePreset {
+            dialect: "ollama_chat",
+            endpoint: "http://127.0.0.1:11434",
+            locality: "local_only",
+            is_local: true,
+            requires_secret_ref: false,
+        },
+    }
+}
+
+fn build_set_provider_profile_payload(
+    provider_kind: String,
+    model: String,
+    auth: Value,
+    locality: &str,
+    preset: &ProviderProfilePreset,
+) -> Map<String, Value> {
+    let pricing = if preset.is_local {
+        json!({ "kind": "none_local" })
+    } else {
+        json!({
+            "kind": "user_declared",
+            "entry": {
+                "currency": "USD",
+                "input_micros_per_million": null,
+                "cached_input_micros_per_million": null,
+                "cache_write_micros_per_million": null,
+                "output_micros_per_million": null,
+                "observed_at_ms": 0,
+                "valid_until_ms": 0,
+                "source_url": null
+            },
+            "stale_policy": "warn"
+        })
     };
     let mut payload = Map::new();
     payload.insert(String::from("provider_kind"), Value::String(provider_kind));
     payload.insert(
         String::from("dialect"),
-        json!({ "kind": dialect_kind, "version": 1 }),
+        json!({ "kind": preset.dialect, "version": 1 }),
     );
     payload.insert(
         String::from("endpoint"),
-        Value::String(String::from(endpoint)),
+        Value::String(String::from(preset.endpoint)),
     );
     payload.insert(String::from("model"), Value::String(model));
     payload.insert(
         String::from("locality"),
-        Value::String(String::from("local_only")),
+        Value::String(String::from(locality)),
     );
     payload.insert(
         String::from("server_management"),
         Value::String(String::from("user_managed")),
     );
-    payload.insert(String::from("auth"), json!({ "kind": "none" }));
+    payload.insert(String::from("auth"), auth);
     payload.insert(
         String::from("limits"),
         json!({
@@ -1110,7 +1218,60 @@ fn queue_set_provider_profile(state: &mut TuiState) {
         }),
     );
     payload.insert(String::from("declared_capabilities"), json!(["chat"]));
-    payload.insert(String::from("pricing"), json!({ "kind": "none_local" }));
+    payload.insert(String::from("pricing"), pricing);
+    payload
+}
+
+fn queue_set_provider_profile(state: &mut TuiState) {
+    let selected = state
+        .spaces
+        .settings
+        .providers
+        .get(state.spaces.settings.selected_provider)
+        .cloned();
+    let (profile_id, revision, provider_kind, model, secret_ref, explicit_local) = match selected {
+        Some(p) => {
+            let pk = match p.provider_kind.as_str() {
+                "openai" | "anthropic" | "lmstudio" | "ollama" | "llama_cpp"
+                | "openai_compatible" => p.provider_kind,
+                _ => String::from("ollama"),
+            };
+            (
+                p.profile_id,
+                p.revision,
+                pk,
+                p.model,
+                p.secret_ref,
+                p.local_only,
+            )
+        }
+        None => (
+            crate::backend::fresh_uuid().to_string(),
+            Revision::INITIAL,
+            String::from("ollama"),
+            String::from("qwen3"),
+            None,
+            Some(true),
+        ),
+    };
+    let preset = provider_profile_preset(&provider_kind);
+    let auth = match secret_ref {
+        Some(sr) => json!({ "kind": "secret_ref", "secret_ref": sr }),
+        None if preset.requires_secret_ref => {
+            state.status_line = format!(
+                "SetProviderProfile ({provider_kind}) requiert d'abord un SecretRef configuré ('s')"
+            );
+            return;
+        }
+        None => json!({ "kind": "none" }),
+    };
+    let locality = if explicit_local == Some(true) || (explicit_local.is_none() && preset.is_local)
+    {
+        "local_only"
+    } else {
+        preset.locality
+    };
+    let payload = build_set_provider_profile_payload(provider_kind, model, auth, locality, &preset);
 
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = resolve_aggregate_id(Some(&profile_id), project_id);
@@ -1224,11 +1385,18 @@ fn queue_set_settings(state: &mut TuiState) {
         String::from("scope_id"),
         Value::String(String::from("default")),
     );
+    let pool = &state.spaces.settings.execution_pool;
     payload.insert(
         String::from("patch"),
         json!({
+            "confirm_retention_shortening": false,
             "execution_pool": {
-                "max_active_executions": next_limit
+                "max_active_executions": next_limit,
+                "control_reserve_mode": pool.control_reserve_mode,
+                "control_reserved_units": pool.control_reserved_units,
+                "control_burst_limit": pool.control_burst_limit,
+                "checkpoint_escalation_s": pool.checkpoint_escalation_s,
+                "project_weight": pool.project_weight
             }
         }),
     );

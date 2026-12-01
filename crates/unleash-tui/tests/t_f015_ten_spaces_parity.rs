@@ -920,7 +920,7 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
                 "revision": 3,
                 "execution_pool": {
                     "max_active_executions": 5,
-                    "control_reserve_mode": "always",
+                    "control_reserve_mode": "soft",
                     "control_reserved_units": 1,
                     "control_burst_limit": 2,
                     "checkpoint_escalation_s": 30,
@@ -992,6 +992,252 @@ fn t_f015_settings_real_daemon_payloads_and_secret_controls() {
         !real_screen.contains("healthy"),
         "aucun healthy fabriqué : {real_screen}"
     );
+
+    // 3b. R1 + R2 + m1 + m2 : TestProviderProfile, SetProviderProfile (lmstudio / llama_cpp / openai) & SetSettings
+    handle_terminal_event(&mut state, key(KeyCode::Char('v')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let test_cmds = drain(&mut cmd_rx);
+    assert_eq!(test_cmds.len(), 1);
+    let BackendCommand::SendCommand {
+        envelope: test_prof_env,
+    } = &test_cmds[0]
+    else {
+        panic!("TestProviderProfile attendu");
+    };
+    serde_json::from_value::<unleash_protocol::TestProviderProfilePayload>(Value::Object(
+        test_prof_env.payload.clone(),
+    ))
+    .expect("TestProviderProfilePayload local doit désérialiser sans erreur");
+
+    // Reçu Completion pour débloquer tracked_command avant SetProviderProfile ('u')
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x7101),
+                command_id: test_prof_env.command_id,
+                accepted_at: "2026-12-01T00:00:00Z".parse().unwrap(),
+                aggregate_id: test_prof_env.aggregate_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(201)),
+                result_ref: None,
+            },
+        },
+    );
+
+    // Profils llama_cpp (local) & openai (distant avec secret_ref)
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListProviderProfiles,
+            result: json!({
+                "profiles": [
+                    {
+                        "profile_id": "00000000-0000-4000-8000-000000000902",
+                        "profile_version": 1,
+                        "profile_version_ref": "prof:1",
+                        "provider_kind": "llama_cpp",
+                        "model": "qwen3-coder",
+                        "qualification": "untested"
+                    },
+                    {
+                        "profile_id": "00000000-0000-4000-8000-000000000903",
+                        "profile_version": 1,
+                        "profile_version_ref": "prof:1",
+                        "provider_kind": "openai",
+                        "model": "gpt-6-luna",
+                        "secret_ref": "secret-openai-dev",
+                        "qualification": "untested"
+                    }
+                ],
+                "next_after_profile_id": null
+            }),
+            watermark: None,
+        },
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('u')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let llama_cmds = drain(&mut cmd_rx);
+    let BackendCommand::SendCommand {
+        envelope: llama_env,
+    } = &llama_cmds[0]
+    else {
+        panic!("SetProviderProfile llama_cpp attendu");
+    };
+    let parsed_llama = serde_json::from_value::<unleash_protocol::SetProviderProfilePayload>(
+        Value::Object(llama_env.payload.clone()),
+    )
+    .expect("SetProviderProfilePayload llama_cpp doit désérialiser");
+    assert_eq!(
+        parsed_llama.dialect().kind,
+        unleash_protocol::ProviderDialectKind::OpenaiChatCompletions
+    );
+
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x7102),
+                command_id: llama_env.command_id,
+                accepted_at: "2026-12-01T00:00:01Z".parse().unwrap(),
+                aggregate_id: llama_env.aggregate_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(202)),
+                result_ref: None,
+            },
+        },
+    );
+
+    // Sélectionner le profil openai (index 1) -> 'v' (approved_remote) & 'u' (user_declared + secret_ref)
+    handle_terminal_event(&mut state, key(KeyCode::Down), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('v')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let openai_test_cmds = drain(&mut cmd_rx);
+    let BackendCommand::SendCommand {
+        envelope: openai_test_env,
+    } = &openai_test_cmds[0]
+    else {
+        panic!("TestProviderProfile openai attendu");
+    };
+    assert_eq!(
+        openai_test_env
+            .payload
+            .get("locality")
+            .and_then(Value::as_str),
+        Some("approved_remote")
+    );
+    serde_json::from_value::<unleash_protocol::TestProviderProfilePayload>(Value::Object(
+        openai_test_env.payload.clone(),
+    ))
+    .expect("TestProviderProfilePayload openai doit désérialiser");
+
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x7103),
+                command_id: openai_test_env.command_id,
+                accepted_at: "2026-12-01T00:00:02Z".parse().unwrap(),
+                aggregate_id: openai_test_env.aggregate_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(203)),
+                result_ref: None,
+            },
+        },
+    );
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('u')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let openai_set_cmds = drain(&mut cmd_rx);
+    let BackendCommand::SendCommand {
+        envelope: openai_set_env,
+    } = &openai_set_cmds[0]
+    else {
+        panic!("SetProviderProfile openai attendu");
+    };
+    let parsed_openai = serde_json::from_value::<unleash_protocol::SetProviderProfilePayload>(
+        Value::Object(openai_set_env.payload.clone()),
+    )
+    .expect("SetProviderProfilePayload openai doit désérialiser");
+    assert_eq!(
+        parsed_openai.dialect().kind,
+        unleash_protocol::ProviderDialectKind::OpenaiResponses
+    );
+
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x7104),
+                command_id: openai_set_env.command_id,
+                accepted_at: "2026-12-01T00:00:03Z".parse().unwrap(),
+                aggregate_id: openai_set_env.aggregate_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(204)),
+                result_ref: None,
+            },
+        },
+    );
+
+    // R1 : SetSettings ('w' -> 'y') contient confirm_retention_shortening: false + 6 champs ExecutionPoolSettings
+    handle_terminal_event(&mut state, key(KeyCode::Char('w')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let settings_cmds = drain(&mut cmd_rx);
+    let BackendCommand::SendCommand {
+        envelope: settings_env,
+    } = &settings_cmds[0]
+    else {
+        panic!("SetSettings attendu");
+    };
+    let patch_obj = settings_env
+        .payload
+        .get("patch")
+        .expect("patch présent dans SetSettings");
+    assert_eq!(
+        patch_obj
+            .get("confirm_retention_shortening")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    let pool_obj = patch_obj
+        .get("execution_pool")
+        .and_then(Value::as_object)
+        .expect("execution_pool présent dans SetSettings.patch");
+    for required_key in [
+        "max_active_executions",
+        "control_reserve_mode",
+        "control_reserved_units",
+        "control_burst_limit",
+        "checkpoint_escalation_s",
+        "project_weight",
+    ] {
+        assert!(
+            pool_obj.contains_key(required_key),
+            "champ manquant dans SetSettings execution_pool : {required_key}"
+        );
+    }
+    assert_eq!(
+        pool_obj
+            .get("checkpoint_escalation_s")
+            .and_then(Value::as_u64),
+        Some(30)
+    );
+    assert_eq!(
+        pool_obj.get("project_weight").and_then(Value::as_u64),
+        Some(5)
+    );
+
+    // N1 : Aide clavier '?' préserve les 7 lignes distinctes
+    handle_terminal_event(&mut state, key(KeyCode::Char('?')), transport);
+    render_once(&mut term, &mut state).expect("render help overlay");
+    let help_screen = buffer_text(&term);
+    assert!(
+        help_screen
+            .lines()
+            .any(|l| l.contains("1..0 : changer d'espace")),
+        "ligne 1 d'aide absente : {help_screen}"
+    );
+    assert!(
+        help_screen
+            .lines()
+            .any(|l| l.contains("q : quitter sans arreter le daemon")),
+        "ligne 7 d'aide absente : {help_screen}"
+    );
+    assert!(
+        !help_screen
+            .lines()
+            .any(|l| l.contains("1..0 : changer") && l.contains("q : quitter")),
+        "l'aide ne doit pas écraser les 7 lignes sur une seule ligne"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
 
     // 4. SecretEntry en 80x24 : ouvre inspector_open, ignore Ctrl+X / Alt+X, plafonne le masque <= 64
     state.inspector_open = false;
@@ -1080,6 +1326,10 @@ fn t_f015_workspaces_real_worktrees_never_propre_on_dirty_or_unknown() {
         Some("repo-main"),
         "ListWorktrees doit porter repo_id et jamais {{}}"
     );
+    serde_json::from_value::<unleash_protocol::ListWorktreesPayload>(Value::Object(
+        lw_payload.clone(),
+    ))
+    .expect("ListWorktreesPayload valide");
 
     // Injecter la vraie forme ListWorktreesResult (WorktreeItem avec dirty="dirty" et "unknown")
     apply_backend_update(
@@ -1136,6 +1386,22 @@ fn t_f015_workspaces_real_worktrees_never_propre_on_dirty_or_unknown() {
     assert!(drain(&mut cmd_rx).is_empty());
     handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
     assert!(drain(&mut cmd_rx).is_empty());
+
+    // PrepareIntegration ('m' -> 'y') désérialise strictement dans PrepareIntegrationPayload
+    state.spaces.overview.selected_mission = Some(MissionId::from_u128(MISSION));
+    handle_terminal_event(&mut state, key(KeyCode::Char('m')), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let prep_cmds = drain(&mut cmd_rx);
+    assert_eq!(prep_cmds.len(), 1);
+    let BackendCommand::SendCommand { envelope: prep_env } = &prep_cmds[0] else {
+        panic!("PrepareIntegration attendu");
+    };
+    assert_eq!(prep_env.command_type, "PrepareIntegration");
+    serde_json::from_value::<unleash_protocol::git_integration::PrepareIntegrationPayload>(
+        Value::Object(prep_env.payload.clone()),
+    )
+    .expect("PrepareIntegrationPayload valide");
 }
 
 /// `B1` + `B2` + `E2` + `E5` + `S1` : `InspectRecovery` (`items`), `ReadTerminalLog` (`text` ANSI),
@@ -1572,14 +1838,115 @@ fn t_f015_confirmations_dead_letters_discovery_workflow_draft_and_pty_panel() {
         panic!("CreateWorkflowDraft attendu");
     };
     assert_eq!(draft_env.command_type, "CreateWorkflowDraft");
-    assert_eq!(
-        draft_env
-            .payload
-            .get("source")
-            .and_then(|s| s.get("kind"))
-            .and_then(Value::as_str),
-        Some("text")
+    serde_json::from_value::<unleash_protocol::CreateWorkflowDraftPayload>(Value::Object(
+        draft_env.payload.clone(),
+    ))
+    .expect("CreateWorkflowDraftPayload valide");
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x9101),
+                command_id: draft_env.command_id,
+                accepted_at: "2026-12-01T00:00:00Z".parse().unwrap(),
+                aggregate_id: draft_env.aggregate_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(107)),
+                result_ref: None,
+            },
+        },
     );
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('w')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let save_draft_cmds = drain(&mut cmd_rx);
+    let BackendCommand::SendCommand {
+        envelope: save_draft_env,
+    } = &save_draft_cmds[0]
+    else {
+        panic!("SaveWorkflowDraft attendu");
+    };
+    assert_eq!(save_draft_env.command_type, "SaveWorkflowDraft");
+    serde_json::from_value::<unleash_protocol::SaveWorkflowDraftPayload>(Value::Object(
+        save_draft_env.payload.clone(),
+    ))
+    .expect("SaveWorkflowDraftPayload valide");
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x9102),
+                command_id: save_draft_env.command_id,
+                accepted_at: "2026-12-01T00:00:01Z".parse().unwrap(),
+                aggregate_id: save_draft_env.aggregate_id,
+                new_revision: Revision::new(2),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(108)),
+                result_ref: None,
+            },
+        },
+    );
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('b')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let val_draft_cmds = drain(&mut cmd_rx);
+    let BackendCommand::SendCommand {
+        envelope: val_draft_env,
+    } = &val_draft_cmds[0]
+    else {
+        panic!("ValidateWorkflowDraft attendu");
+    };
+    assert_eq!(val_draft_env.command_type, "ValidateWorkflowDraft");
+    serde_json::from_value::<unleash_protocol::ValidateWorkflowDraftPayload>(Value::Object(
+        val_draft_env.payload.clone(),
+    ))
+    .expect("ValidateWorkflowDraftPayload valide");
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x9103),
+                command_id: val_draft_env.command_id,
+                accepted_at: "2026-12-01T00:00:02Z".parse().unwrap(),
+                aggregate_id: val_draft_env.aggregate_id,
+                new_revision: Revision::new(2),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(109)),
+                result_ref: None,
+            },
+        },
+    );
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetWorkflowValidation,
+            result: json!({
+                "validation_report_id": "00000000-0000-4000-8000-000000000777",
+                "normalized_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "status": "valid"
+            }),
+            watermark: None,
+        },
+    );
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let pub_wf_cmds = drain(&mut cmd_rx);
+    let BackendCommand::SendCommand {
+        envelope: pub_wf_env,
+    } = &pub_wf_cmds[0]
+    else {
+        panic!("PublishWorkflowVersion attendu");
+    };
+    assert_eq!(pub_wf_env.command_type, "PublishWorkflowVersion");
+    serde_json::from_value::<unleash_protocol::PublishWorkflowVersionPayload>(Value::Object(
+        pub_wf_env.payload.clone(),
+    ))
+    .expect("PublishWorkflowVersionPayload valide");
 
     // 3. Knowledge : DeclareWorkIntent -> DiscoverResources -> RecordDiscoveryDecision
     handle_terminal_event(&mut state, key(KeyCode::Char('7')), transport);
@@ -1597,6 +1964,10 @@ fn t_f015_confirmations_dead_letters_discovery_workflow_draft_and_pty_panel() {
         panic!("DeclareWorkIntent attendu");
     };
     assert_eq!(intent_env.command_type, "DeclareWorkIntent");
+    serde_json::from_value::<unleash_protocol::DeclareWorkIntentPayload>(Value::Object(
+        intent_env.payload.clone(),
+    ))
+    .expect("DeclareWorkIntentPayload valide");
     apply_backend_update(
         &mut state,
         BackendUpdate::Receipt {
@@ -1623,6 +1994,10 @@ fn t_f015_confirmations_dead_letters_discovery_workflow_draft_and_pty_panel() {
         panic!("DiscoverResources attendu");
     };
     assert_eq!(discover_env.command_type, "DiscoverResources");
+    serde_json::from_value::<unleash_protocol::DiscoverResourcesPayload>(Value::Object(
+        discover_env.payload.clone(),
+    ))
+    .expect("DiscoverResourcesPayload valide");
     apply_backend_update(
         &mut state,
         BackendUpdate::Receipt {
@@ -1653,6 +2028,10 @@ fn t_f015_confirmations_dead_letters_discovery_workflow_draft_and_pty_panel() {
         panic!("RecordDiscoveryDecision attendu");
     };
     assert_eq!(decision_env.command_type, "RecordDiscoveryDecision");
+    serde_json::from_value::<unleash_protocol::RecordDiscoveryDecisionPayload>(Value::Object(
+        decision_env.payload.clone(),
+    ))
+    .expect("RecordDiscoveryDecisionPayload valide");
     assert_eq!(
         decision_env.payload.get("purpose").and_then(Value::as_str),
         Some("pre_creation")

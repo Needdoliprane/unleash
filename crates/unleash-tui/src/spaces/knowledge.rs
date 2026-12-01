@@ -375,7 +375,7 @@ fn queue_declare_work_intent(state: &mut TuiState) {
     let mut payload = Map::new();
     payload.insert(
         String::from("category"),
-        Value::String(String::from("document")),
+        Value::String(String::from("technical_resource")),
     );
     payload.insert(String::from("objective"), Value::String(objective.clone()));
     payload.insert(
@@ -429,7 +429,7 @@ fn queue_discover_resources(state: &mut TuiState) {
     );
     payload.insert(
         String::from("resource_kinds"),
-        json!(["document", "function"]),
+        json!(["technical_resource", "function"]),
     );
     payload.insert(String::from("query"), Value::String(query_text.clone()));
     payload.insert(

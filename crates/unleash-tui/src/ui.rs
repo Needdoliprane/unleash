@@ -334,11 +334,17 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .borders(Borders::ALL)
         .border_set(border_set(state.capabilities.ascii_only))
         .title(" Aide clavier OVPT Unleash (Esc pour fermer) ");
-    let help = Paragraph::new(spaces::theme::format_ui_text(
-        help_text(),
-        state.capabilities.ascii_only,
-    ))
-    .block(block)
-    .wrap(Wrap { trim: false });
+    let help_lines: Vec<Line<'static>> = help_text()
+        .lines()
+        .map(|line| {
+            Line::from(spaces::theme::format_ui_text(
+                line,
+                state.capabilities.ascii_only,
+            ))
+        })
+        .collect();
+    let help = Paragraph::new(help_lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
     frame.render_widget(help, popup);
 }
