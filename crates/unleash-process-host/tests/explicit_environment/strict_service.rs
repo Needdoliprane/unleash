@@ -122,13 +122,13 @@ fn strict_spec(root: &Path) -> HostBootstrapSpec {
     launch.terminal_id = None;
     launch.resource_kind = ResourceKind::Service;
     launch.isolation_mode = IsolationMode::Strict;
-    launch.isolation_profile_kind = Some(IsolationProfileKind::WorkspaceCommand);
+    launch.isolation_profile_kind = Some(IsolationProfileKind::LocalManagedService);
     launch.explicit_env = BTreeMap::from([("LANG".into(), "C".into())]);
     let env = explicit_environment_v1(&launch.explicit_env, &launch.cwd.join("child-tmp")).unwrap();
     launch.expected_effective_environment_digest =
         Some(effective_environment_digest_v1(&env).unwrap());
     launch.strict_spec = Some(StrictIsolationSpec {
-        profile_kind: IsolationProfileKind::WorkspaceCommand,
+        profile_kind: IsolationProfileKind::LocalManagedService,
         assigned_write_roots: vec![launch.cwd.clone()],
         data_root: data,
         socket_dir: sockets,

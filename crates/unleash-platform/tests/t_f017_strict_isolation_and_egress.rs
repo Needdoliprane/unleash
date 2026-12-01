@@ -129,6 +129,16 @@ fn t_f017_macos_seatbelt_profile_is_deterministic_and_denies_sensitive_paths() {
     assert!(!ws_sbpl.contains("network-inbound"));
     assert!(ws_sbpl.contains("(allow network-outbound (remote ip \"localhost:18080\"))"));
 
+    // C1 : LocalManagedService autorise bind/inbound sur localhost:* et refuse toute sortie sans proxy.
+    let mut svc_spec = base_strict_spec(dir.path());
+    svc_spec.profile_kind = IsolationProfileKind::LocalManagedService;
+    svc_spec.egress_proxy_addr = None;
+    let svc_sbpl = render_macos_seatbelt_profile(&svc_spec).unwrap();
+    assert!(svc_sbpl.contains("(deny network*)"));
+    assert!(svc_sbpl.contains("(allow network-bind (local ip \"localhost:*\"))"));
+    assert!(svc_sbpl.contains("(allow network-inbound (local ip \"localhost:*\"))"));
+    assert!(!svc_sbpl.contains("network-outbound"));
+
     // BrowserEngine sans ports de contrôle explicites ouvre localhost:* pour bind/inbound uniquement.
     let mut browser_wildcard_spec = base_strict_spec(dir.path());
     browser_wildcard_spec.profile_kind = IsolationProfileKind::BrowserEngine;
@@ -241,6 +251,14 @@ fn t_f017_strict_isolation_rejects_invalid_proxy_ports_and_profile_roles() {
     workspace_with_control_ports.profile_kind = IsolationProfileKind::WorkspaceCommand;
     workspace_with_control_ports.extra_loopback_control_ports = vec![9222];
     assert_rejected_by_both_backends(&workspace_with_control_ports, "control ports on workspace");
+
+    let mut service_with_control_ports = base_strict_spec(dir.path());
+    service_with_control_ports.profile_kind = IsolationProfileKind::LocalManagedService;
+    service_with_control_ports.extra_loopback_control_ports = vec![9222];
+    assert_rejected_by_both_backends(
+        &service_with_control_ports,
+        "control ports on local managed service",
+    );
 }
 
 // T-F017-005 / REQ-SEC-001 / Q-05

@@ -75,8 +75,12 @@ const BROWSER_SENSITIVE_HOME_SUBPATHS: [&str; 6] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationProfileKind {
-    /// Commande, build, test ou terminal interactif borné au worktree/racine assignée.
+    /// Commande, build, test ou terminal interactif borné au worktree/racine assignée (zéro `network-bind`/`network-inbound`).
     WorkspaceCommand,
+    /// Service local géré sous `StrictServiceV1` : mêmes frontières fichiers/`$HOME`/`.claude/` que
+    /// `WorkspaceCommand`, avec écoute loopback locale (`network-bind`/`network-inbound` sur `localhost:*`)
+    /// et zéro sortie `network-outbound` hors proxy d'egress déclaré.
+    LocalManagedService,
     /// Profil dédié au moteur navigateur (`BrowserPort`), incluant ports loopback de contrôle.
     BrowserEngine,
 }
@@ -85,7 +89,7 @@ pub enum IsolationProfileKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StrictIsolationSpec {
-    /// Profil demandé (`WorkspaceCommand` ou `BrowserEngine`).
+    /// Profil demandé (`WorkspaceCommand`, `LocalManagedService` ou `BrowserEngine`).
     pub profile_kind: IsolationProfileKind,
     /// Racines autorisées en écriture (worktree/racine assignée, tmp dédié, cache outil géré).
     pub assigned_write_roots: Vec<PathBuf>,
@@ -1312,13 +1316,13 @@ fn validate_network_spec(
     spec: &StrictIsolationSpec,
     backend: &'static str,
 ) -> Result<Vec<u16>, StrictIsolationError> {
-    if spec.profile_kind == IsolationProfileKind::WorkspaceCommand
+    if spec.profile_kind != IsolationProfileKind::BrowserEngine
         && !spec.extra_loopback_control_ports.is_empty()
     {
         return Err(StrictIsolationError::ObligationUnenforceable {
             backend: backend.to_owned(),
             reason: String::from("extra_loopback_control_ports réservé au profil browser_engine"),
-            remediation: String::from("Retirer les ports loopback de contrôle du profil commande"),
+            remediation: String::from("Retirer les ports loopback de contrôle du profil"),
         });
     }
 
@@ -1526,7 +1530,10 @@ fn append_sbpl_network_rules(
                 "(allow network-inbound (local ip \"localhost:{port}\"))"
             );
         }
-    } else if profile_kind == IsolationProfileKind::BrowserEngine {
+    } else if matches!(
+        profile_kind,
+        IsolationProfileKind::BrowserEngine | IsolationProfileKind::LocalManagedService
+    ) {
         sbpl.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
         sbpl.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
     }
@@ -1877,5 +1884,34 @@ mod tests {
             validate_network_spec(&spec, "test"),
             Err(StrictIsolationError::ObligationUnenforceable { .. })
         ));
+    }
+
+    #[test]
+    fn local_managed_service_allows_loopback_bind_only_and_workspace_denies_bind() {
+        let mut base = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::LocalManagedService,
+            assigned_write_roots: vec![PathBuf::from("/tmp/svc-w")],
+            data_root: PathBuf::from("/tmp/svc-d"),
+            socket_dir: PathBuf::from("/tmp/svc-s"),
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: None,
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: PathBuf::from("/tmp/svc-p"),
+        };
+
+        let svc_sbpl = render_macos_seatbelt_profile(&base).unwrap();
+        assert!(svc_sbpl.contains("(deny network*)"));
+        assert!(svc_sbpl.contains("(allow network-bind (local ip \"localhost:*\"))"));
+        assert!(svc_sbpl.contains("(allow network-inbound (local ip \"localhost:*\"))"));
+        assert!(!svc_sbpl.contains("network-outbound"));
+        assert!(svc_sbpl.contains("[.][cC][lL][aA][uU][dD][eE]"));
+
+        base.profile_kind = IsolationProfileKind::WorkspaceCommand;
+        let ws_sbpl = render_macos_seatbelt_profile(&base).unwrap();
+        assert!(ws_sbpl.contains("(deny network*)"));
+        assert!(!ws_sbpl.contains("network-bind"));
+        assert!(!ws_sbpl.contains("network-inbound"));
+        assert!(!ws_sbpl.contains("network-outbound"));
     }
 }

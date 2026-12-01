@@ -176,7 +176,7 @@ fn validate_launch(
         || spec.resource_kind != ResourceKind::Service
         || spec.terminal_id.is_some()
         || spec.isolation_mode != IsolationMode::Strict
-        || strict.profile_kind != IsolationProfileKind::WorkspaceCommand
+        || strict.profile_kind != IsolationProfileKind::LocalManagedService
         || spec.isolation_profile_kind != Some(strict.profile_kind)
         || strict.egress_proxy_addr.is_some()
         || !strict.extra_loopback_control_ports.is_empty()

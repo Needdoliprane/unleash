@@ -24,8 +24,9 @@
 //! - **Mode `strict` Q-05 (`isolation`)** : délégation à [`unleash_platform::isolation`] pour la
 //!   génération et l'application fail-closed d'un profil Seatbelt `/usr/bin/sandbox-exec` sur macOS,
 //!   et la construction d'un plan `bubblewrap` `--unshare-all` / `--unshare-net` / `--clearenv` /
-//!   `seccomp-bpf` et pont d'egress borné sur Linux (`linux-bubblewrap`) ; tout défaut de backend ou
-//!   d'obligation retourne explicitement `IsolationUnavailable` sans jamais basculer vers `standard`.
+//!   `seccomp-bpf` sous Linux ; le backend d'isolation stricte Linux reste fail-closed
+//!   (`IsolationUnavailable`) jusqu'au câblage effectif du descripteur `--seccomp` et du relais
+//!   UDS<->TCP dans l'hôte, sans jamais basculer vers `standard`.
 //! - **Zéro modèle** : aucun client modèle, aucune clé API, aucune autonomie d'orchestration.
 //!
 //! ## Politique `unsafe`

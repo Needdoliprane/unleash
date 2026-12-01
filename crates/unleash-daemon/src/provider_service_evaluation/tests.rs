@@ -216,7 +216,7 @@ fn bootstrap_fixture(root: &std::path::Path) -> TestResult<HostBootstrapSpec> {
         resource_kind: ResourceKind::Service,
         isolation_mode: HostIsolationMode::Strict,
         strict_spec: Some(StrictIsolationSpec {
-            profile_kind: IsolationProfileKind::WorkspaceCommand,
+            profile_kind: IsolationProfileKind::LocalManagedService,
             assigned_write_roots: vec![cwd],
             data_root,
             socket_dir,
@@ -226,7 +226,7 @@ fn bootstrap_fixture(root: &std::path::Path) -> TestResult<HostBootstrapSpec> {
             extra_loopback_control_ports: vec![],
             profile_output_dir: runtime_dir.clone(),
         }),
-        isolation_profile_kind: Some(IsolationProfileKind::WorkspaceCommand),
+        isolation_profile_kind: Some(IsolationProfileKind::LocalManagedService),
         control_secret_path: runtime_dir.join(CONTROL_SECRET_FILENAME),
         canaries_secret_path: None,
         max_segment_bytes: 1024,
