@@ -10,9 +10,9 @@ mod skills_reports;
 mod workflows_auto;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -56,11 +56,87 @@ const SUGGESTED_SEGMENT_BYTES: u32 = 1_048_576;
 const IDEMPOTENCY_RETENTION_SECONDS: u64 = 7 * 86_400;
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_ACTIVE_UPLOADS_PER_CONNECTION: usize = 2;
+const MAX_ACTIVE_UPLOADS_PER_CONNECTION: usize = 1;
 const MAX_CLIENT_UPLOAD_BYTES_USIZE: usize = 10 * 1024 * 1024;
+const MAX_GLOBAL_UPLOAD_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+const CLIENT_UPLOAD_TTL: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
     static PENDING_COMMAND_UPLOAD: Mutex<Option<ConnectionUploadSlot>>;
+}
+
+/// Plafond mémoire RAM global partagé pour tous les téléversements `client_upload` en vol.
+#[derive(Clone, Debug)]
+struct UploadMemoryBudget {
+    in_flight_bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+}
+
+impl UploadMemoryBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            in_flight_bytes: Arc::new(AtomicUsize::new(0)),
+            max_bytes,
+        }
+    }
+
+    fn try_reserve(&self, additional: usize) -> Option<UploadMemoryReservation> {
+        if additional == 0 {
+            return Some(UploadMemoryReservation {
+                budget: self.clone(),
+                reserved_bytes: 0,
+            });
+        }
+        self.in_flight_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                let next = current.checked_add(additional)?;
+                (next <= self.max_bytes).then_some(next)
+            })
+            .ok()?;
+        Some(UploadMemoryReservation {
+            budget: self.clone(),
+            reserved_bytes: additional,
+        })
+    }
+
+    fn try_grow(&self, reservation: &mut UploadMemoryReservation, additional: usize) -> bool {
+        if additional == 0 {
+            return true;
+        }
+        let ok = self
+            .in_flight_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                let next = current.checked_add(additional)?;
+                (next <= self.max_bytes).then_some(next)
+            })
+            .is_ok();
+        if ok {
+            reservation.reserved_bytes = reservation.reserved_bytes.saturating_add(additional);
+        }
+        ok
+    }
+
+    #[cfg(test)]
+    fn current_bytes(&self) -> usize {
+        self.in_flight_bytes.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct UploadMemoryReservation {
+    budget: UploadMemoryBudget,
+    reserved_bytes: usize,
+}
+
+impl Drop for UploadMemoryReservation {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            // Chaque octet réservé a été préalablement ajouté atomiquement par try_reserve/try_grow.
+            self.budget
+                .in_flight_bytes
+                .fetch_sub(self.reserved_bytes, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Charge utile `client_upload` éphémère assemblée sur la connexion courante pour `(actor_id, command_id)`.
@@ -71,6 +147,7 @@ pub(super) enum ConnectionUploadSlot {
         command_id: CommandId,
         bytes: Vec<u8>,
         sha256: Sha256Digest,
+        _reservation: UploadMemoryReservation,
     },
     Incomplete {
         actor_id: ActorId,
@@ -111,26 +188,52 @@ struct ActiveClientUpload {
     next_segment_index: u32,
     bytes: Vec<u8>,
     final_sha256: Option<Sha256Digest>,
+    created_at: Instant,
+    reservation: UploadMemoryReservation,
 }
 
 struct ConnectionUploads {
     actor_id: ActorId,
+    budget: UploadMemoryBudget,
+    ttl: Duration,
     entries: HashMap<(ActorId, CommandId), ActiveClientUpload>,
 }
 
 impl ConnectionUploads {
-    fn new(actor_id: ActorId) -> Self {
+    fn new(actor_id: ActorId, budget: UploadMemoryBudget, ttl: Duration) -> Self {
         Self {
             actor_id,
+            budget,
+            ttl,
             entries: HashMap::new(),
         }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.created_at) < ttl);
+    }
+
+    fn next_expiry_delay(&self, now: Instant) -> Option<Duration> {
+        let ttl = self.ttl;
+        self.entries
+            .values()
+            .map(|entry| ttl.saturating_sub(now.saturating_duration_since(entry.created_at)))
+            .min()
     }
 
     fn push_segment(
         &mut self,
         session: &AuthenticatedSession,
         seg: &ClientUploadSegment,
+        now: Instant,
     ) -> Result<(), IpcError> {
+        self.purge_expired(now);
         if session.actor_id != self.actor_id {
             return Err(IpcError::new(
                 ErrorCode::AuthenticationFailed,
@@ -141,6 +244,15 @@ impl ConnectionUploads {
             .with_command_id(seg.command_id));
         }
         let key = (session.actor_id.clone(), seg.command_id);
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_ACTIVE_UPLOADS_PER_CONNECTION
+        {
+            return Err(IpcError::from_reason(
+                ReasonCode::Backpressure,
+                "Un seul téléversement client_upload actif autorisé par connexion",
+            )
+            .with_command_id(seg.command_id));
+        }
         let decoded = match seg.decode_and_validate() {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -154,10 +266,17 @@ impl ConnectionUploads {
         };
 
         if let Some(entry) = self.entries.get_mut(&key) {
-            let valid = validate_continuation_segment(entry, seg, &decoded);
-            if let Err(err) = valid {
+            if let Err(err) = validate_continuation_segment(entry, seg, &decoded) {
                 self.entries.remove(&key);
                 return Err(err);
+            }
+            if !self.budget.try_grow(&mut entry.reservation, decoded.len()) {
+                self.entries.remove(&key);
+                return Err(IpcError::from_reason(
+                    ReasonCode::Backpressure,
+                    "Plafond mémoire global des téléversements client_upload atteint",
+                )
+                .with_command_id(seg.command_id));
             }
             entry.bytes.extend_from_slice(&decoded);
             entry.next_segment_index = entry.next_segment_index.saturating_add(1);
@@ -167,13 +286,6 @@ impl ConnectionUploads {
             return Ok(());
         }
 
-        if self.entries.len() >= MAX_ACTIVE_UPLOADS_PER_CONNECTION {
-            return Err(IpcError::from_reason(
-                ReasonCode::Backpressure,
-                "Nombre maximal de téléversements actifs atteint sur cette connexion",
-            )
-            .with_command_id(seg.command_id));
-        }
         if seg.segment_index != 0 || seg.byte_offset != 0 {
             return Err(IpcError::from_reason(
                 ReasonCode::ClientUploadMismatch,
@@ -196,6 +308,13 @@ impl ConnectionUploads {
             )
             .with_command_id(seg.command_id));
         }
+        let Some(reservation) = self.budget.try_reserve(decoded.len()) else {
+            return Err(IpcError::from_reason(
+                ReasonCode::Backpressure,
+                "Plafond mémoire global des téléversements client_upload atteint",
+            )
+            .with_command_id(seg.command_id));
+        };
 
         let is_final = seg.total_segments == 1;
         let final_sha256 = is_final.then(|| Sha256Digest::from_bytes(&decoded));
@@ -206,6 +325,8 @@ impl ConnectionUploads {
                 next_segment_index: 1,
                 bytes: decoded,
                 final_sha256,
+                created_at: now,
+                reservation,
             },
         );
         Ok(())
@@ -215,7 +336,9 @@ impl ConnectionUploads {
         &mut self,
         actor_id: &ActorId,
         command_id: CommandId,
+        now: Instant,
     ) -> Option<ConnectionUploadSlot> {
+        self.purge_expired(now);
         if actor_id != &self.actor_id {
             return None;
         }
@@ -226,6 +349,7 @@ impl ConnectionUploads {
                 command_id,
                 bytes: entry.bytes,
                 sha256,
+                _reservation: entry.reservation,
             },
             None => ConnectionUploadSlot::Incomplete {
                 actor_id: actor_id.clone(),
@@ -269,10 +393,10 @@ fn validate_continuation_segment(
         )
         .with_command_id(seg.command_id));
     }
-    if seg.segment_index.saturating_add(1) < seg.total_segments && decoded.is_empty() {
+    if decoded.is_empty() {
         return Err(IpcError::from_reason(
             ReasonCode::ClientUploadMismatch,
-            "Segment intermédiaire vide interdit",
+            "Segment vide interdit dans un téléversement multi-segments",
         )
         .with_command_id(seg.command_id));
     }
@@ -307,6 +431,7 @@ pub(crate) struct SocketAccess {
     permits: Arc<Semaphore>,
     accepting: AtomicBool,
     shutdown: Notify,
+    upload_budget: UploadMemoryBudget,
 }
 
 impl SocketAccess {
@@ -316,6 +441,7 @@ impl SocketAccess {
             permits: Arc::new(Semaphore::new(max_connections.max(1))),
             accepting: AtomicBool::new(true),
             shutdown: Notify::new(),
+            upload_budget: UploadMemoryBudget::new(MAX_GLOBAL_UPLOAD_BUFFER_BYTES),
         }
     }
 
@@ -612,25 +738,77 @@ async fn handle_client_connection(mut stream: UnixStream, backend: SocketBackend
         return;
     };
 
-    let mut uploads = ConnectionUploads::new(session.actor_id.clone());
     let access = backend.access();
+    let mut uploads = ConnectionUploads::new(
+        session.actor_id.clone(),
+        access.upload_budget.clone(),
+        CLIENT_UPLOAD_TTL,
+    );
     loop {
-        let frame =
+        let now = Instant::now();
+        uploads.purge_expired(now);
+        let frame = if let Some(ttl_remaining) = uploads.next_expiry_delay(now) {
+            let mut frame_started = false;
+            let read_res = tokio::time::timeout(
+                ttl_remaining,
+                read_frame_until_shutdown_tracked(
+                    &mut stream,
+                    &access.accepting,
+                    &access.shutdown,
+                    &mut frame_started,
+                ),
+            )
+            .await;
+            match read_res {
+                Ok(Ok(Some(bytes))) => bytes,
+                Ok(Ok(None)) => break,
+                Ok(Err(ipc_err)) => {
+                    uploads.clear();
+                    let _ = write_json_frame_timeout(&mut stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
+                        .await;
+                    break;
+                }
+                Err(_) => {
+                    uploads.purge_expired(Instant::now());
+                    if frame_started {
+                        uploads.clear();
+                        let timeout_err = IpcError::new(
+                            ErrorCode::InvalidArgument,
+                            None,
+                            "Délai TTL client_upload expiré en cours de trame",
+                            RetryClass::AfterBackoff,
+                        );
+                        let _ = write_json_frame_timeout(
+                            &mut stream,
+                            &timeout_err,
+                            RESPONSE_WRITE_TIMEOUT,
+                        )
+                        .await;
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
             match read_frame_until_shutdown(&mut stream, &access.accepting, &access.shutdown).await
             {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
                 Err(ipc_err) => {
+                    uploads.clear();
                     let _ = write_json_frame_timeout(&mut stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
                         .await;
                     break;
                 }
-            };
+            }
+        };
 
         if !dispatch_incoming_frame(&mut stream, &backend, &session, &mut uploads, &frame).await {
+            uploads.clear();
             return;
         }
     }
+    uploads.clear();
 }
 
 async fn read_frame_until_shutdown(
@@ -638,10 +816,20 @@ async fn read_frame_until_shutdown(
     accepting: &AtomicBool,
     shutdown: &Notify,
 ) -> Result<Option<Vec<u8>>, IpcError> {
+    let mut frame_started = false;
+    read_frame_until_shutdown_tracked(stream, accepting, shutdown, &mut frame_started).await
+}
+
+async fn read_frame_until_shutdown_tracked(
+    stream: &mut UnixStream,
+    accepting: &AtomicBool,
+    shutdown: &Notify,
+    frame_started: &mut bool,
+) -> Result<Option<Vec<u8>>, IpcError> {
     tokio::select! {
         biased;
         () = wait_for_shutdown(accepting, shutdown) => Ok(None),
-        result = read_raw_frame_no_timeout(stream, MAX_FRAME_BYTES) => result,
+        result = read_raw_frame_no_timeout_tracked(stream, MAX_FRAME_BYTES, frame_started) => result,
     }
 }
 
@@ -791,10 +979,13 @@ async fn dispatch_incoming_frame(
             .is_ok();
     };
 
+    let now = Instant::now();
+    uploads.purge_expired(now);
+
     if obj.contains_key("command_type") {
         return match decode_strict_with_v1_check::<CommandEnvelope>(frame) {
             Ok(cmd) => {
-                let upload_slot = uploads.take_for_command(&session.actor_id, cmd.command_id);
+                let upload_slot = uploads.take_for_command(&session.actor_id, cmd.command_id, now);
                 match backend {
                     SocketBackend::Sqlite(state) => {
                         !handle_command_frame(stream, state, session, cmd, upload_slot).await
@@ -808,7 +999,7 @@ async fn dispatch_incoming_frame(
             }
             Err(ipc_err) => {
                 if let Some(cid) = extract_command_id_hint(obj) {
-                    let _ = uploads.take_for_command(&session.actor_id, cid);
+                    let _ = uploads.take_for_command(&session.actor_id, cid, now);
                 }
                 write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
                     .await
@@ -829,6 +1020,7 @@ async fn dispatch_incoming_frame(
     }
 
     if obj.contains_key("after_sequence") && obj.contains_key("stream_id") {
+        uploads.clear();
         handle_subscribe_frame(stream, backend, session, text).await;
         return false;
     }
@@ -861,13 +1053,15 @@ fn authorize_upload(
     session: &AuthenticatedSession,
     command_id: Option<CommandId>,
 ) -> Result<(), IpcError> {
-    if session.client_kind == ClientKind::Worker
-        || !session.capabilities.contains(&Capability::Administer)
+    if !matches!(
+        session.client_kind,
+        ClientKind::Cli | ClientKind::Tui | ClientKind::Gui
+    ) || !session.capabilities.contains(&Capability::Administer)
         || !session.capabilities.contains(&Capability::ManageProjects)
     {
         let mut err = IpcError::from_reason(
             ReasonCode::OperationNotAuthorized,
-            "Téléversement client_upload refusé : privilèges d'administration projet requis",
+            "Téléversement client_upload refusé : client interactif avec privilèges d'administration projet requis",
         );
         if let Some(cid) = command_id {
             err = err.with_command_id(cid);
@@ -884,10 +1078,7 @@ fn validate_upload_mode(
     let mut err = match backend {
         SocketBackend::Sqlite(state) => {
             let mode = state.current_mode();
-            if matches!(
-                mode,
-                DaemonMode::Starting | DaemonMode::Recovering | DaemonMode::ReadOnlyRecovery
-            ) {
+            if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering) {
                 IpcError::from_reason(
                     ReasonCode::RecoveryInProgress,
                     format!("Téléversement refusé tant que le daemon est en mode '{mode}'"),
@@ -921,37 +1112,55 @@ async fn handle_upload_segment_frame(
     obj: &Map<String, Value>,
 ) -> bool {
     let cmd_id_hint = extract_command_id_hint(obj);
-    if let Err(ipc) = authorize_upload(session, cmd_id_hint) {
-        return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT)
-            .await
-            .is_ok();
+    if let Err(mut ipc) = authorize_upload(session, cmd_id_hint) {
+        uploads.clear();
+        match backend {
+            SocketBackend::Sqlite(state) => {
+                if !audit_security_denial_op(
+                    state,
+                    session,
+                    "ImportAutomationData",
+                    cmd_id_hint.unwrap_or_else(|| CommandId::from_u128(0)),
+                    &ipc,
+                )
+                .await
+                {
+                    ipc.message =
+                        String::from("Téléversement refusé ; audit indisponible ou indéterminé");
+                    tracing::warn!(
+                        "Échec ou délai dépassé lors de l'audit du refus de client_upload"
+                    );
+                }
+            }
+            #[cfg(all(test, feature = "mysql"))]
+            SocketBackend::MySql(_) => {}
+        }
+        let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+        return false;
     }
     if let Err(ipc) = validate_upload_mode(backend, cmd_id_hint) {
-        return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT)
-            .await
-            .is_ok();
+        uploads.clear();
+        let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+        return false;
     }
 
     let seg = match from_json_str_strict::<ClientUploadSegment>(text) {
         Ok(seg) => seg,
         Err(err) => {
-            if let Some(cid) = cmd_id_hint {
-                let _ = uploads.take_for_command(&session.actor_id, cid);
-            }
+            uploads.clear();
             let mut ipc = protocol_error_to_ipc_error(&err);
             if let Some(cid) = cmd_id_hint {
                 ipc = ipc.with_command_id(cid);
             }
-            return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT)
-                .await
-                .is_ok();
+            let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+            return false;
         }
     };
 
-    if let Err(ipc) = uploads.push_segment(session, &seg) {
-        return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT)
-            .await
-            .is_ok();
+    if let Err(ipc) = uploads.push_segment(session, &seg, Instant::now()) {
+        uploads.clear();
+        let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+        return false;
     }
 
     // unleash-client envoie les segments en flux continu sans accusé par segment
@@ -1583,13 +1792,23 @@ async fn audit_security_denial(
     cmd: &CommandEnvelope,
     error: &IpcError,
 ) -> bool {
+    audit_security_denial_op(state, session, &cmd.command_type, cmd.command_id, error).await
+}
+
+async fn audit_security_denial_op(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    operation_name: &str,
+    command_id: CommandId,
+    error: &IpcError,
+) -> bool {
     let reason = match error.code {
         ErrorCode::AuthenticationFailed => "AUTHENTICATION_FAILED",
         ErrorCode::CapabilityDenied => "OPERATION_NOT_AUTHORIZED",
         ErrorCode::ScopeDenied => "ACCESS_DENIED",
         _ => return true,
     };
-    let Ok(operation) = cmd.command_type.parse::<unleash_protocol::OperationName>() else {
+    let Ok(operation) = operation_name.parse::<unleash_protocol::OperationName>() else {
         return true;
     };
     if operation.kind() != unleash_protocol::OperationKind::Command {
@@ -1597,7 +1816,7 @@ async fn audit_security_denial(
     }
     let Ok(digest) = unleash_protocol::canonical_sha256(&json!({
         "actor": session.actor_id.as_str(), "operation": operation.as_str(),
-        "command_id": cmd.command_id, "reason": reason,
+        "command_id": command_id, "reason": reason,
     })) else {
         return false;
     };
@@ -1924,7 +2143,13 @@ pub(crate) async fn read_raw_frame_timeout(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>, IpcError> {
-    match tokio::time::timeout(timeout, read_raw_frame_no_timeout(stream, max_bytes)).await {
+    let mut frame_started = false;
+    match tokio::time::timeout(
+        timeout,
+        read_raw_frame_no_timeout_tracked(stream, max_bytes, &mut frame_started),
+    )
+    .await
+    {
         Ok(res) => res,
         Err(_) => Err(IpcError::new(
             ErrorCode::InvalidArgument,
@@ -1935,9 +2160,10 @@ pub(crate) async fn read_raw_frame_timeout(
     }
 }
 
-async fn read_raw_frame_no_timeout(
+async fn read_raw_frame_no_timeout_tracked(
     stream: &mut UnixStream,
     max_bytes: usize,
+    frame_started: &mut bool,
 ) -> Result<Option<Vec<u8>>, IpcError> {
     let mut header = [0u8; 4];
     let mut header_read = 0_usize;
@@ -1957,7 +2183,10 @@ async fn read_raw_frame_no_timeout(
                     RetryClass::Never,
                 ));
             }
-            Ok(n) => header_read += n,
+            Ok(n) => {
+                *frame_started = true;
+                header_read += n;
+            }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => {
                 return Err(IpcError::new(
@@ -2176,48 +2405,80 @@ mod tests {
     }
 
     #[test]
-    fn connection_uploads_enforces_order_bounds_and_slot_limit() {
+    fn connection_uploads_enforces_order_bounds_slot_limit_and_raii_memory() {
         let sess = test_session_for_upload("uid:1000");
-        let mut uploads = ConnectionUploads::new(sess.actor_id.clone());
+        let budget = UploadMemoryBudget::new(MAX_GLOBAL_UPLOAD_BUFFER_BYTES);
+        let mut uploads =
+            ConnectionUploads::new(sess.actor_id.clone(), budget.clone(), CLIENT_UPLOAD_TTL);
+        let t0 = Instant::now();
 
         let cmd1 = CommandId::from_u128(0xAA01);
         let s0 = ClientUploadSegment::from_bytes(cmd1, 0, 2, 0, b"hello ").unwrap();
         let s1 = ClientUploadSegment::from_bytes(cmd1, 1, 2, 6, b"world").unwrap();
-        uploads.push_segment(&sess, &s0).unwrap();
-        uploads.push_segment(&sess, &s1).unwrap();
+        uploads.push_segment(&sess, &s0, t0).unwrap();
+        assert_eq!(budget.current_bytes(), 6);
 
-        let cmd2 = CommandId::from_u128(0xAA02);
-        let empty = ClientUploadSegment::from_bytes(cmd2, 0, 1, 0, b"").unwrap();
-        uploads.push_segment(&sess, &empty).unwrap();
+        // S3 + E2 : MAX_ACTIVE_UPLOADS_PER_CONNECTION = 1 et rejet AVANT decode base64
+        let cmd_concurrent = CommandId::from_u128(0xAA99);
+        let bad_b64_seg = ClientUploadSegment {
+            command_id: cmd_concurrent,
+            segment_index: 0,
+            total_segments: 1,
+            byte_offset: 0,
+            byte_length: 4,
+            data_base64: String::from("not!valid!base64"),
+            sha256: Sha256Digest::from_bytes(b"test"),
+        };
+        let err_slot = uploads.push_segment(&sess, &bad_b64_seg, t0).unwrap_err();
+        assert_eq!(err_slot.code, ErrorCode::ResourceBusy);
+        assert_eq!(err_slot.reason_code, Some(ReasonCode::Backpressure));
 
-        // 3e upload simultané sur la même connexion refusé (max 2)
-        let cmd3 = CommandId::from_u128(0xAA03);
-        let s3 = ClientUploadSegment::from_bytes(cmd3, 0, 1, 0, b"x").unwrap();
-        let err3 = uploads.push_segment(&sess, &s3).unwrap_err();
-        assert_eq!(err3.code, ErrorCode::ResourceBusy);
-        assert_eq!(err3.reason_code, Some(ReasonCode::Backpressure));
+        uploads.push_segment(&sess, &s1, t0).unwrap();
+        assert_eq!(budget.current_bytes(), 11);
 
-        // Consommer cmd1 libère une place pour cmd3 et renvoie les octets exacts + SHA-256
-        let slot1 = uploads.take_for_command(&sess.actor_id, cmd1).unwrap();
+        // Consommer cmd1 garde la réservation RAM tant que le slot vit, puis libère à la destruction
+        let slot1 = uploads.take_for_command(&sess.actor_id, cmd1, t0).unwrap();
+        assert_eq!(budget.current_bytes(), 11);
         match slot1 {
-            ConnectionUploadSlot::Complete { bytes, sha256, .. } => {
+            ConnectionUploadSlot::Complete {
+                bytes,
+                sha256,
+                _reservation,
+                ..
+            } => {
                 assert_eq!(bytes, b"hello world");
                 assert_eq!(sha256, Sha256Digest::from_bytes(b"hello world"));
             }
             ConnectionUploadSlot::Incomplete { .. } => panic!("attendu complet"),
         }
-        uploads.push_segment(&sess, &s3).unwrap();
+        assert_eq!(budget.current_bytes(), 0);
 
-        // Libérer cmd2 et cmd3 avant de tester l'ordre & la continuité d'offset sur cmd4
-        let _ = uploads.take_for_command(&sess.actor_id, cmd2);
-        let _ = uploads.take_for_command(&sess.actor_id, cmd3);
+        // Un upload 1-segment vide est permis
+        let cmd2 = CommandId::from_u128(0xAA02);
+        let empty = ClientUploadSegment::from_bytes(cmd2, 0, 1, 0, b"").unwrap();
+        uploads.push_segment(&sess, &empty, t0).unwrap();
+        let _ = uploads.take_for_command(&sess.actor_id, cmd2, t0);
+
+        // Segment final vide interdit si total_segments > 1
+        let cmd_empty_final = CommandId::from_u128(0xAA03);
+        let ef0 = ClientUploadSegment::from_bytes(cmd_empty_final, 0, 2, 0, b"ok").unwrap();
+        let ef1 = ClientUploadSegment::from_bytes(cmd_empty_final, 1, 2, 2, b"").unwrap();
+        uploads.push_segment(&sess, &ef0, t0).unwrap();
+        assert_eq!(
+            uploads
+                .push_segment(&sess, &ef1, t0)
+                .unwrap_err()
+                .reason_code,
+            Some(ReasonCode::ClientUploadMismatch)
+        );
+        assert_eq!(budget.current_bytes(), 0);
 
         // Désordre & trou d'offset nettoyés proprement
         let cmd4 = CommandId::from_u128(0xAA04);
         let bad_first = ClientUploadSegment::from_bytes(cmd4, 1, 2, 0, b"a").unwrap();
         assert_eq!(
             uploads
-                .push_segment(&sess, &bad_first)
+                .push_segment(&sess, &bad_first, t0)
                 .unwrap_err()
                 .reason_code,
             Some(ReasonCode::ClientUploadMismatch)
@@ -2225,11 +2486,75 @@ mod tests {
 
         let gap_0 = ClientUploadSegment::from_bytes(cmd4, 0, 2, 0, b"ab").unwrap();
         let gap_1 = ClientUploadSegment::from_bytes(cmd4, 1, 2, 99, b"cd").unwrap();
-        uploads.push_segment(&sess, &gap_0).unwrap();
+        uploads.push_segment(&sess, &gap_0, t0).unwrap();
         assert_eq!(
-            uploads.push_segment(&sess, &gap_1).unwrap_err().reason_code,
+            uploads
+                .push_segment(&sess, &gap_1, t0)
+                .unwrap_err()
+                .reason_code,
             Some(ReasonCode::ClientUploadMismatch)
         );
-        assert!(uploads.take_for_command(&sess.actor_id, cmd4).is_none());
+        assert!(uploads.take_for_command(&sess.actor_id, cmd4, t0).is_none());
+        assert_eq!(budget.current_bytes(), 0);
+    }
+
+    #[test]
+    fn connection_uploads_enforces_ttl_and_global_ram_budget_with_drop_release() {
+        let sess = test_session_for_upload("uid:1000");
+        let budget = UploadMemoryBudget::new(16);
+        let ttl = Duration::from_secs(5);
+        let t0 = Instant::now();
+
+        let mut conn1 = ConnectionUploads::new(sess.actor_id.clone(), budget.clone(), ttl);
+        let mut conn2 = ConnectionUploads::new(sess.actor_id.clone(), budget.clone(), ttl);
+
+        let c1 = CommandId::from_u128(0xBB01);
+        let c2 = CommandId::from_u128(0xBB02);
+        let s1 = ClientUploadSegment::from_bytes(c1, 0, 2, 0, b"1234567890").unwrap();
+        let s2 = ClientUploadSegment::from_bytes(c2, 0, 1, 0, b"abcdefg").unwrap();
+
+        conn1.push_segment(&sess, &s1, t0).unwrap();
+        assert_eq!(budget.current_bytes(), 10);
+        assert_eq!(
+            conn1.next_expiry_delay(t0 + Duration::from_secs(2)),
+            Some(Duration::from_secs(3))
+        );
+
+        // 10 + 7 > 16 : refusé par le plafond RAM global inter-connexions
+        let err_global = conn2.push_segment(&sess, &s2, t0).unwrap_err();
+        assert_eq!(err_global.code, ErrorCode::ResourceBusy);
+        assert_eq!(err_global.reason_code, Some(ReasonCode::Backpressure));
+
+        // Expiration TTL libère slot et budget global
+        conn1.purge_expired(t0 + Duration::from_secs(6));
+        assert!(
+            conn1
+                .next_expiry_delay(t0 + Duration::from_secs(6))
+                .is_none()
+        );
+        assert_eq!(budget.current_bytes(), 0);
+
+        // conn2 peut désormais réserver, et la perte de conn2 libère automatiquement (RAII Drop)
+        conn2.push_segment(&sess, &s2, t0).unwrap();
+        assert_eq!(budget.current_bytes(), 7);
+        drop(conn2);
+        assert_eq!(budget.current_bytes(), 0);
+    }
+
+    #[test]
+    fn authorize_upload_rejects_worker_and_probe_even_with_admin_caps() {
+        let mut sess = test_session_for_upload("uid:1000");
+        assert!(authorize_upload(&sess, None).is_ok());
+
+        for kind in [ClientKind::Cli, ClientKind::Tui, ClientKind::Gui] {
+            sess.client_kind = kind;
+            assert!(authorize_upload(&sess, None).is_ok());
+        }
+        for denied_kind in [ClientKind::Worker, ClientKind::Probe] {
+            sess.client_kind = denied_kind;
+            let err = authorize_upload(&sess, None).unwrap_err();
+            assert_eq!(err.code, ErrorCode::CapabilityDenied);
+            assert_eq!(err.reason_code, Some(ReasonCode::OperationNotAuthorized));
+        }
     }
 }

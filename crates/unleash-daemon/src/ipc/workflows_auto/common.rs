@@ -777,47 +777,37 @@ pub(super) fn ensure_project_fk_visible(
     Ok(())
 }
 
-pub(super) fn check_object_live_for_project_conn(
+/// Vérifie uniquement si un objet CAS existe à l'état `live` pour `owner_kind = 'client_upload'`
+/// dans `project_id` (jamais `project`, `automation_data_revision` ou `connector_resource_snapshot`).
+pub(super) fn check_client_upload_live_for_project_conn(
     conn: &Connection,
     hash: Sha256Digest,
     project_id: ProjectId,
 ) -> Result<(bool, bool, u64), StoreError> {
     let hash_str = hash.as_prefixed_str();
     let proj_str = project_id.to_string();
-    let row: Option<(String, i64, Option<String>)> = conn
+    let row: Option<(String, i64)> = conn
         .query_row(
-            "SELECT state, byte_length, project_id FROM object_records WHERE object_hash = ?1",
+            "SELECT state, byte_length FROM object_records WHERE object_hash = ?1",
             [&hash_str],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((state_str, byte_len, rec_proj)) = row else {
+    let Some((state_str, byte_len)) = row else {
         return Ok((false, false, 0));
     };
-    let owned_by_project = rec_proj.as_deref() == Some(proj_str.as_str())
-        || conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM object_references r
-                 WHERE r.object_hash = ?1 AND r.state = 'live' AND (
-                     (r.owner_kind = 'project' AND r.owner_id = ?2)
-                     OR (r.owner_kind = 'client_upload' AND r.owner_id = ?2)
-                     OR (r.owner_kind = 'automation_data_revision' AND EXISTS(
-                         SELECT 1 FROM automation_data_revisions adr
-                         JOIN source_bindings sb ON sb.source_binding_id = adr.source_binding_id
-                         WHERE adr.data_revision_id = r.owner_id AND sb.project_id = ?2
-                     ))
-                     OR (r.owner_kind = 'connector_resource_snapshot' AND EXISTS(
-                         SELECT 1 FROM connector_resource_snapshots crs
-                         JOIN connector_assignments ca ON ca.resource_id = crs.resource_id
-                         WHERE crs.snapshot_id = r.owner_id
-                           AND ca.owner_type = 'project' AND ca.owner_id = ?2 AND ca.state = 'active'
-                     ))
-                 )
-             )",
-            params![hash_str, proj_str],
-            |r| r.get::<_, bool>(0),
-        )?;
+    let owned_as_client_upload: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM object_references r
+             WHERE r.object_hash = ?1
+               AND r.state = 'live'
+               AND r.owner_kind = 'client_upload'
+               AND r.owner_id = ?2
+         )",
+        params![hash_str, proj_str],
+        |r| r.get::<_, bool>(0),
+    )?;
     let is_live = state_str == "live";
     let len_u64 = u64::try_from(byte_len).unwrap_or(0);
-    Ok((owned_by_project, is_live, len_u64))
+    Ok((owned_as_client_upload, is_live, len_u64))
 }

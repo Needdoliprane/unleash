@@ -35,17 +35,17 @@ use unleash_action_broker::{
     IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
     PlatformKeyringSecretStore, ScopeKind, compute_effective_authority,
 };
-use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_client::{ClientConfig, ClientError, CommandCorrelationQueue, UnleashClient};
 use unleash_daemon::{
     AuthVerifierPort, AuthenticatedSession, Capability, DaemonConfig, DaemonHandle,
     DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
 };
 use unleash_domain::{
     ActionId, ActorId, AgentId, AgentLevel, AuthorityGeneration, BackupId, CommandId, DaemonEpoch,
-    DaemonMode, DataLocality, DraftId, Fence, GoalId, HostId, IdGeneratorPort, InvocationId,
-    LineageFence, ManifestId, MissionId, ModelPolicy, OperationId, ProcessId, ProcessRunUuid,
-    ProjectId, ReconcileStrategy, RequestId, Revision, RunId, SecretRef, SessionId, Sha256Digest,
-    TimestampMs, WorktreeId,
+    DaemonMode, DataLocality, DraftId, EvidenceId, Fence, GoalId, HostId, IdGeneratorPort,
+    InvocationId, LineageFence, ManifestId, MissionId, ModelPolicy, OperationId, ProcessId,
+    ProcessRunUuid, ProjectId, ReconcileStrategy, RequestId, Revision, RunId, SecretRef, SessionId,
+    Sha256Digest, TimestampMs, WorktreeId,
 };
 use unleash_platform::isolation::{
     IsolationProfileKind, LinuxSeccompArch, OsIsolationPreflight, StrictIsolationError,
@@ -60,12 +60,13 @@ use unleash_process_host::{
     explicit_environment_v1, store_control_secret,
 };
 use unleash_protocol::dto::{
-    GetSecretReferenceStatusResponse, RemoteRevocationState, SecretReferenceState,
+    DiscoverTerminalsResponse, GetActivitySnapshotResponse, GetSecretReferenceStatusResponse,
+    ListProcessesResponse, RemoteRevocationState, SecretReferenceState,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, EventCausationKind, HelloRequest, IpcError,
-    ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, RetryClass, Sensitivity,
-    canonicalize_to_vec,
+    ClientKind, ClientUploadSegment, CommandEnvelope, ErrorCode, EventCausationKind, HelloRequest,
+    IpcError, ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass,
+    Sensitivity, canonicalize_to_vec,
 };
 use unleash_store::{
     AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, PrepareObjectRequest,
@@ -356,6 +357,11 @@ async fn m6_audit_01_secret_canaries_rejected_and_redacted_end_to_end() {
     for (idx, canary) in [
         "sk-live-canary-m6audit-999",
         "access_token=canary-m6audit-tok",
+        "access_token = canary-m6audit-spaced",
+        r#"{"access_token":"canary-m6audit-json"}"#,
+        "Authorization: Bearer canary-hdr-tok",
+        "os-secret:sk-live-canary",
+        "vault://tok@vault.example/kv",
         "https://tok_canary@vault.example/path",
         "-----BEGIN PRIVATE KEY-----",
         "https://user:tok_canary2@vault.example/path",
@@ -393,6 +399,52 @@ async fn m6_audit_01_secret_canaries_rejected_and_redacted_end_to_end() {
             !err.message.contains(canary),
             "Le message IpcError ne doit jamais échoïr le canari '{canary}' : {}",
             err.message
+        );
+    }
+
+    // Références opaques canoniques (os-secret:, vault://, keychain://, env-ref:) + libellé normal acceptés
+    for (idx, valid_ref) in [
+        "os-secret:ovpt-unleash/openai/default",
+        "vault://kv/secret:v1",
+        "env-ref:token:1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sref_canon = Uuid::from_u128(0xA102_0100 + u128::try_from(idx).unwrap());
+        let rcpt = cli
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(proj_a),
+                sref_canon,
+                Revision::INITIAL,
+                "SetSecretReference",
+                json!({
+                    "opaque_secret_ref": valid_ref,
+                    "target_kind": "provider_profile",
+                    "target_id": format!("prof-canon-{idx}"),
+                    "scope_kind": "project",
+                    "scope_id": proj_a.to_string(),
+                    "reason": "Rotation api_key: ref mise à jour"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rcpt.state, ReceiptState::Completed);
+
+        let st = cli
+            .query(&qry_env(
+                &seq,
+                Some(proj_a),
+                "GetSecretReferenceStatus",
+                json!({ "secret_ref_id": sref_canon.to_string() }),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            !st.result.to_string().contains(valid_ref),
+            "GetSecretReferenceStatus ne doit jamais exposer '{valid_ref}'"
         );
     }
 
@@ -754,9 +806,11 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
     let proj_b = ProjectId::from_u128(0xA201_0002);
 
     let wt_b = WorktreeId::from_u128(0xA202_0001);
+    let snap_a = String::from("snap-m6-a");
     let snap_b = String::from("snap-m6-b");
     let op_b = OperationId::from_u128(0xA202_0002);
     let man_b = ManifestId::from_u128(0xA202_0003);
+    let sess_b = SessionId::from_u128(0xA203_0002);
     let goal_b = GoalId::from_u128(0xA202_0004);
     let mission_b = MissionId::from_u128(0xA202_0005);
     let conv_b = Uuid::from_u128(0xA202_0010).to_string();
@@ -769,10 +823,12 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
     let res_b = String::from("res-m6-b");
     let act_b = ActionId::from_u128(0xA202_000A);
     let inv_b = InvocationId::from_u128(0xA202_000B);
+    let proc_b = ProcessId::from_u128(0xA202_000C);
     let purged_digest_b = Sha256Digest::from_bytes(b"m6-sec2-purged-b");
     let live_digest_a = Sha256Digest::from_bytes(b"m6-sec2-live-a");
 
     let data_path = data.path().to_path_buf();
+    let snap_a_c = snap_a.clone();
     let snap_b_c = snap_b.clone();
     let conv_b_c = conv_b.clone();
     let msg_b_c = msg_b.clone();
@@ -844,7 +900,8 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
         let del_b_s = del_digest_b.as_prefixed_str();
         let live_a_s = live_digest_a.as_prefixed_str();
         let n1_b = AgentId::from_u128(0xA203_0001);
-        let sess_b = SessionId::from_u128(0xA203_0002);
+        let owner_uid_now = i64::from(effective_uid());
+        let caller_pid_now = i64::from(std::process::id());
 
         store
             .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
@@ -895,8 +952,9 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
                 )?;
                 tx.execute(
                     "INSERT INTO source_snapshots(snapshot_id,project_id,source_kind,source_ref,content_digest,generation,consistency,policy_revision,revision,observed_at_ms,state)
-                     VALUES(?1,?2,'file_snapshot','src:b',?3,1,'atomic_fs_coherent',1,1,?4,'live')",
-                    params![snap_b_c, proj_b_s, live_b_s, ts],
+                     VALUES(?1,?2,'file_snapshot','src:b',?3,1,'atomic_fs_coherent',1,1,?4,'live'),
+                           (?5,?6,'file_snapshot','src:a',?7,1,'atomic_fs_coherent',1,1,?4,'live')",
+                    params![snap_b_c, proj_b_s, live_b_s, ts, snap_a_c, PROJECT_A.to_string(), live_a_s],
                 )?;
                 tx.execute(
                     "INSERT INTO object_deletions(delete_operation_id,object_hash,object_generation,relative_path,reason,decision_receipt_id,state,created_at_ms,completed_at_ms)
@@ -1010,6 +1068,20 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
                     "INSERT INTO actions(action_id,origin_kind,control_principal_id,run_id,action_type,payload_hash,authorization_ref,policy_revision,authority_generation,daemon_epoch,fence,state,reconcile_strategy,revision,created_at_ms,project_id,updated_at_ms)
                      VALUES(?1,'control_plane',?2,?3,'ext_call',?4,'auth-b',1,?5,?6,1,'outcome_unknown','observe_then_decide',1,?7,?8,?7)",
                     params![act_b.to_string(), actor, run_b.to_string(), live_b_s, auth_gen, daemon_epoch, ts, proj_b_s],
+                )?;
+                tx.execute(
+                    "INSERT INTO processes(process_id,action_id,process_run_uuid,authority_generation,host_id,pid,pgid,boot_identity,start_identity,identity_backend,owner_uid,cwd_ref,worktree_id,state,last_observed_at_ms)
+                     VALUES(?1,?2,?3,?4,'local',?5,?5,NULL,NULL,'procfs',?6,'/tmp/wt-b',?7,'live',?8)",
+                    params![
+                        proc_b.to_string(),
+                        act_b.to_string(),
+                        Uuid::from_u128(0xA202_000D).to_string(),
+                        auth_gen,
+                        caller_pid_now,
+                        owner_uid_now,
+                        wt_b.to_string(),
+                        ts,
+                    ],
                 )?;
                 Ok(())
             })
@@ -1151,6 +1223,210 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
             .await,
         "core_admin::GetOperation",
     );
+    // E4-1 : RequestContextCompaction (session étrangère vs absente -> même message sans UUID)
+    assert_non_oracle_pair(
+        scoped_a
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(PROJECT_A),
+                sess_b.as_uuid(),
+                Revision::new(1),
+                "RequestContextCompaction",
+                json!({
+                    "session_id": sess_b,
+                    "manifest_id": man_b,
+                    "strategy": "summary",
+                    "reason": "probe compaction"
+                }),
+            ))
+            .await,
+        scoped_a
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(PROJECT_A),
+                missing_uuid,
+                Revision::new(1),
+                "RequestContextCompaction",
+                json!({
+                    "session_id": SessionId::from_uuid(missing_uuid),
+                    "manifest_id": ManifestId::from_uuid(missing_uuid),
+                    "strategy": "summary",
+                    "reason": "probe compaction"
+                }),
+            ))
+            .await,
+        "core_admin::RequestContextCompaction",
+    );
+    // E4-2 : GetWorkspaceDiff (repo étranger vs absent, avec et sans snapshots du projet autorisé)
+    assert_non_oracle_pair(
+        scoped_a
+            .query(&qry_env(
+                &seq,
+                Some(PROJECT_A),
+                "GetWorkspaceDiff",
+                json!({ "repo_id": "repo-secret-b" }),
+            ))
+            .await,
+        scoped_a
+            .query(&qry_env(
+                &seq,
+                Some(PROJECT_A),
+                "GetWorkspaceDiff",
+                json!({ "repo_id": "repo-missing-999" }),
+            ))
+            .await,
+        "core_admin::GetWorkspaceDiff(repo_id)",
+    );
+    assert_non_oracle_pair(
+        scoped_a
+            .query(&qry_env(
+                &seq,
+                Some(PROJECT_A),
+                "GetWorkspaceDiff",
+                json!({
+                    "repo_id": "repo-secret-b",
+                    "base_snapshot_id": snap_a,
+                    "target_snapshot_id": snap_a
+                }),
+            ))
+            .await,
+        scoped_a
+            .query(&qry_env(
+                &seq,
+                Some(PROJECT_A),
+                "GetWorkspaceDiff",
+                json!({
+                    "repo_id": "repo-missing-999",
+                    "base_snapshot_id": snap_a,
+                    "target_snapshot_id": snap_a
+                }),
+            ))
+            .await,
+        "core_admin::GetWorkspaceDiff(repo_id+snapshots)",
+    );
+    // E4-3 : GetActivitySnapshot filtré sur mission/run étrangers -> vue vide identique à inexistant
+    for (filter_key, foreign_val, missing_val) in [
+        ("mission_id", json!(mission_b), json!(missing_uuid)),
+        ("run_id", json!(run_b), json!(missing_uuid)),
+    ] {
+        let mut p_foreign = Map::new();
+        p_foreign.insert(filter_key.to_owned(), foreign_val);
+        let mut p_missing = Map::new();
+        p_missing.insert(filter_key.to_owned(), missing_val);
+
+        let r_foreign: GetActivitySnapshotResponse = serde_json::from_value(
+            scoped_a
+                .query(&qry_env(
+                    &seq,
+                    Some(PROJECT_A),
+                    "GetActivitySnapshot",
+                    Value::Object(p_foreign),
+                ))
+                .await
+                .unwrap()
+                .result,
+        )
+        .unwrap();
+        let r_missing: GetActivitySnapshotResponse = serde_json::from_value(
+            scoped_a
+                .query(&qry_env(
+                    &seq,
+                    Some(PROJECT_A),
+                    "GetActivitySnapshot",
+                    Value::Object(p_missing),
+                ))
+                .await
+                .unwrap()
+                .result,
+        )
+        .unwrap();
+        assert_eq!(r_foreign.active_runs, 0);
+        assert_eq!(r_foreign.active_terminals, 0);
+        assert_eq!(r_foreign.unknown_outcome_actions, 0);
+        assert!(r_foreign.recent_events.is_empty());
+        assert_eq!(r_foreign.active_runs, r_missing.active_runs);
+        assert_eq!(r_foreign.active_terminals, r_missing.active_terminals);
+        assert_eq!(
+            r_foreign.unknown_outcome_actions,
+            r_missing.unknown_outcome_actions
+        );
+        assert_eq!(r_foreign.recent_events, r_missing.recent_events);
+    }
+    // E4-4 : ListProcesses & DiscoverTerminals filtrés sur entité étrangère -> liste vide identique à inexistant
+    for (filter_key, foreign_val, missing_val) in [
+        ("mission_id", json!(mission_b), json!(missing_uuid)),
+        (
+            "worktree_id",
+            json!(wt_b.to_string()),
+            json!(missing_uuid.to_string()),
+        ),
+    ] {
+        let mut p_foreign = Map::new();
+        p_foreign.insert(filter_key.to_owned(), foreign_val);
+        let mut p_missing = Map::new();
+        p_missing.insert(filter_key.to_owned(), missing_val);
+
+        let lp_foreign: ListProcessesResponse = serde_json::from_value(
+            scoped_a
+                .query(&qry_env(
+                    &seq,
+                    Some(PROJECT_A),
+                    "ListProcesses",
+                    Value::Object(p_foreign),
+                ))
+                .await
+                .unwrap()
+                .result,
+        )
+        .unwrap();
+        let lp_missing: ListProcessesResponse = serde_json::from_value(
+            scoped_a
+                .query(&qry_env(
+                    &seq,
+                    Some(PROJECT_A),
+                    "ListProcesses",
+                    Value::Object(p_missing),
+                ))
+                .await
+                .unwrap()
+                .result,
+        )
+        .unwrap();
+        assert!(lp_foreign.items.is_empty());
+        assert!(lp_foreign.next_cursor.is_none());
+        assert_eq!(lp_foreign.items.len(), lp_missing.items.len());
+    }
+    let dt_foreign: DiscoverTerminalsResponse = serde_json::from_value(
+        scoped_a
+            .query(&qry_env(
+                &seq,
+                Some(PROJECT_A),
+                "DiscoverTerminals",
+                json!({ "mission_id": mission_b }),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    let dt_missing: DiscoverTerminalsResponse = serde_json::from_value(
+        scoped_a
+            .query(&qry_env(
+                &seq,
+                Some(PROJECT_A),
+                "DiscoverTerminals",
+                json!({ "mission_id": missing_uuid }),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert!(dt_foreign.items.is_empty());
+    assert!(dt_foreign.next_cursor.is_none());
+    assert_eq!(dt_foreign.items.len(), dt_missing.items.len());
 
     // Domaine 2 : missions_conv
     assert_non_oracle_pair(
@@ -1309,7 +1585,9 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
     );
     let foreign_csv_hash = Sha256Digest::from_bytes(b"id,amount\nx,10\n");
     let absent_csv_hash = Sha256Digest::from_bytes(b"id,amount\nmissing,0\n");
-    assert_non_oracle_pair(
+    // E3 + INV-029 : client_upload sans segments sur hash étranger, hash CAS non client_upload, ou hash absent ->
+    // erreur identique InvalidArgument / CLIENT_UPLOAD_MISMATCH (zéro oracle CAS ni repli hors client_upload)
+    let cu_foreign = expect_remote_err(
         scoped_a
             .send_command(&cmd_env(
                 auth,
@@ -1327,6 +1605,8 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
                 }),
             ))
             .await,
+    );
+    let cu_absent = expect_remote_err(
         scoped_a
             .send_command(&cmd_env(
                 auth,
@@ -1344,8 +1624,32 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
                 }),
             ))
             .await,
-        "workflows_auto::ImportAutomationData CAS cross-project",
     );
+    let cu_non_upload = expect_remote_err(
+        scoped_a
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(PROJECT_A),
+                Uuid::from_u128(0xA205_0003),
+                Revision::INITIAL,
+                "ImportAutomationData",
+                json!({
+                    "source": {
+                        "kind": "client_upload",
+                        "byte_length": 11,
+                        "sha256": live_digest_a.as_prefixed_str()
+                    }
+                }),
+            ))
+            .await,
+    );
+    for e in [&cu_foreign, &cu_absent, &cu_non_upload] {
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        assert_eq!(e.reason_code, Some(ReasonCode::ClientUploadMismatch));
+    }
+    assert_eq!(cu_foreign.message, cu_absent.message);
+    assert_eq!(cu_non_upload.message, cu_absent.message);
 
     // Domaine 4 : skills_reports
     assert_non_oracle_pair(
@@ -1935,7 +2239,7 @@ async fn m6_audit_03_identity_and_authority_anti_spoofing() {
         "payload": obs_map
     });
     let judg_payload = json!({
-        "contract_ref": { "kind": "contract", "id": "contract.sec3", "version": "1" },
+        "contract_ref": { "kind": "contract", "id": "contract.fixture", "version": "1" },
         "subject": claim_payload["subject"],
         "verdict": "satisfied",
         "observation_ids": [Uuid::from_u128(0xDEAD_0001)],
@@ -2063,6 +2367,14 @@ async fn m6_audit_03_identity_and_authority_anti_spoofing() {
         .await
         .unwrap();
     assert_eq!(ok_claim.state, ReceiptState::Completed);
+    let claim_ev_id: EvidenceId = ok_claim
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evidence:")
+        .unwrap()
+        .parse()
+        .unwrap();
 
     // Harness service valide RecordObservation -> RecordJudgment sur le claim réel
     let ok_obs = harness
@@ -2078,6 +2390,37 @@ async fn m6_audit_03_identity_and_authority_anti_spoofing() {
         .await
         .unwrap();
     assert_eq!(ok_obs.state, ReceiptState::Completed);
+    let obs_ev_id: EvidenceId = ok_obs
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evidence:")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let ok_judg = harness
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(PROJECT_A),
+            Uuid::from_u128(0xA312_0004),
+            Revision::INITIAL,
+            "RecordJudgment",
+            json!({
+                "contract_ref": { "kind": "contract", "id": "contract.fixture", "version": "1" },
+                "subject": claim_payload["subject"],
+                "verdict": "satisfied",
+                "observation_ids": [obs_ev_id],
+                "claim_ids": [claim_ev_id],
+                "reason": "corroboration harness service M6",
+                "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+                "run_id": RUN
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok_judg.state, ReceiptState::Completed);
 
     // 3e. ClientKind::Probe limité exclusivement à GetDaemonStatus
     let status_ok = probe
@@ -2113,6 +2456,39 @@ async fn m6_audit_03_identity_and_authority_anti_spoofing() {
         assert_eq!(err.code, ErrorCode::CapabilityDenied, "Probe sur {verb}");
     }
 
+    // 3f. Rejet ClientUploadSegment + fermeture propre + audit sur Worker et Probe (M2)
+    for (label, client) in [("worker_a", &mut worker_a), ("probe", &mut probe)] {
+        let upload_cmd = CommandId::from_u128(seq.next());
+        let seg = ClientUploadSegment::from_bytes(upload_cmd, 0, 1, 0, b"id,v\n1,2\n").unwrap();
+        client
+            .connection_mut()
+            .send_json_frame(&seg, "ClientUploadSegment")
+            .await
+            .unwrap();
+        let err = expect_remote_err(
+            client
+                .connection_mut()
+                .read_json_response::<QueryResponse>("IpcError")
+                .await,
+        );
+        assert_eq!(
+            err.code,
+            ErrorCode::CapabilityDenied,
+            "ClientUploadSegment refusé pour {label}"
+        );
+        assert_eq!(err.reason_code, Some(ReasonCode::OperationNotAuthorized));
+        assert!(
+            matches!(
+                client
+                    .connection_mut()
+                    .read_json_response::<QueryResponse>("EOF")
+                    .await,
+                Err(ClientError::Disconnected { .. })
+            ),
+            "Connexion {label} doit être fermée après rejet ClientUploadSegment"
+        );
+    }
+
     drop((probe, harness, worker_b, worker_a, gui, tui, cli));
     handle.shutdown_graceful("m6_sec3 done").await.unwrap();
 }
@@ -2145,6 +2521,43 @@ async fn m6_audit_04_read_only_recovery_and_scope_freezes_write_isolation() {
         json!({ "name": "PreRestoreAudit", "weight": 1 }),
     );
     let pre_rcpt = cli.send_command(&cmd_pre_proj).await.unwrap();
+
+    // Téléversement client_upload commité avant restauration (pour vérifier rejeu en ReadOnlyRecovery)
+    let ro_csv = b"id,amount\n1,100\n";
+    let ro_imp_cid = CommandId::from_u128(0xA401_9001);
+    let ro_imp_env = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(seq.next()),
+        command_id: ro_imp_cid,
+        authority_generation: auth,
+        actor_ref: None,
+        project_id: Some(proj_a),
+        aggregate_id: Uuid::from_u128(0xA401_9001),
+        expected_revision: Revision::INITIAL,
+        command_type: String::from("ImportAutomationData"),
+        payload: match json!({
+            "source": {
+                "kind": "client_upload",
+                "byte_length": ro_csv.len(),
+                "sha256": Sha256Digest::from_bytes(ro_csv)
+            }
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        },
+    };
+    let mut ro_q = CommandCorrelationQueue::in_memory();
+    ro_q.enqueue(ro_imp_env.clone(), 1_000).unwrap();
+    let (_, pre_imp_rcpt) = cli
+        .upload_and_submit(
+            &mut ro_q,
+            ro_imp_cid,
+            RequestId::from_u128(seq.next()),
+            ro_csv,
+            1_001,
+        )
+        .await
+        .unwrap();
 
     // Sauvegarde -> Validation -> RestoreBackup (bascule ReadOnlyRecovery)
     let backup_id = BackupId::from_u128(0xA402_0001);
@@ -2276,6 +2689,51 @@ async fn m6_audit_04_read_only_recovery_and_scope_freezes_write_isolation() {
         );
     }
 
+    // Nouvel upload_and_submit refusé en ReadOnlyRecovery (`RecoveryInProgress`), zéro ligne créée
+    let blocked_ro_cid = CommandId::from_u128(0xA403_9999);
+    let mut blocked_ro_q = CommandCorrelationQueue::in_memory();
+    blocked_ro_q
+        .enqueue(
+            CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(seq.next()),
+                command_id: blocked_ro_cid,
+                authority_generation: auth,
+                actor_ref: None,
+                project_id: Some(proj_a),
+                aggregate_id: Uuid::from_u128(0xA403_9999),
+                expected_revision: Revision::INITIAL,
+                command_type: String::from("ImportAutomationData"),
+                payload: match json!({
+                    "source": {
+                        "kind": "client_upload",
+                        "byte_length": ro_csv.len(),
+                        "sha256": Sha256Digest::from_bytes(ro_csv)
+                    }
+                }) {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                },
+            },
+            2_000,
+        )
+        .unwrap();
+    let blocked_ro_err = expect_remote_err(
+        cli.upload_and_submit(
+            &mut blocked_ro_q,
+            blocked_ro_cid,
+            RequestId::from_u128(seq.next()),
+            ro_csv,
+            2_001,
+        )
+        .await,
+    );
+    assert_eq!(blocked_ro_err.code, ErrorCode::ResourceBusy);
+    assert_eq!(
+        blocked_ro_err.reason_code,
+        Some(ReasonCode::RecoveryInProgress)
+    );
+
     assert_eq!(table_count_ro(&db_path, "principals"), before_principals);
     assert_eq!(
         table_count_ro(&db_path, "object_references"),
@@ -2283,7 +2741,23 @@ async fn m6_audit_04_read_only_recovery_and_scope_freezes_write_isolation() {
     );
     assert_eq!(table_count_ro(&db_path, "events"), before_events);
 
-    // Rejeux vérifiés des commandes déjà committées restent propres en ReadOnlyRecovery
+    // Rejeux vérifiés des commandes déjà committées restent propres en ReadOnlyRecovery (y compris upload_and_submit M2)
+    let mut ro_replay_q = CommandCorrelationQueue::in_memory();
+    let mut ro_imp_replay = ro_imp_env;
+    ro_imp_replay.request_id = RequestId::from_u128(seq.next());
+    ro_replay_q.enqueue(ro_imp_replay, 2_002).unwrap();
+    let (_, ro_imp_rep_rcpt) = cli
+        .upload_and_submit(
+            &mut ro_replay_q,
+            ro_imp_cid,
+            RequestId::from_u128(seq.next()),
+            ro_csv,
+            2_003,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_imp_rep_rcpt.receipt_id, pre_imp_rcpt.receipt_id);
+
     for (orig_cmd, expected_id) in [
         (&cmd_pre_proj, pre_rcpt.receipt_id),
         (&cmd_val, val_rcpt.receipt_id),

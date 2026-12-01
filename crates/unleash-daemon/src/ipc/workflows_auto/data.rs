@@ -33,7 +33,7 @@ use unleash_store::{
 
 use super::common::{
     MAX_TEXT_REF_BYTES, ReplayCheckSpec, automation_mode_to_store, check_authority,
-    check_object_live_for_project_conn, check_query_resource_scope, check_replay_by_wire,
+    check_client_upload_live_for_project_conn, check_query_resource_scope, check_replay_by_wire,
     check_write_preconditions_tx, ensure_command_scope, ensure_project_exists_conn,
     ensure_project_fk_visible, hidden_resource_ipc, hidden_resource_store, invalid_cmd_err,
     persist_wire_record_blocking, reason_cmd_err, session_allows_project, validate_bounded_text,
@@ -784,6 +784,7 @@ fn read_client_upload_source_bytes(
                 command_id: slot_cmd,
                 bytes,
                 sha256: actual_sha,
+                _reservation: _,
             } => {
                 let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 if slot_actor != *actor_id
@@ -807,17 +808,16 @@ fn read_client_upload_source_bytes(
         };
     }
     let (owned_by_project, is_live, actual_len) = store
-        .read_snapshot(move |conn, _| check_object_live_for_project_conn(conn, sha256, project_id))
+        .read_snapshot(move |conn, _| {
+            check_client_upload_live_for_project_conn(conn, sha256, project_id)
+        })
         .map_err(|e| store_error_to_ipc_error(&e, Some(cmd_id)))?;
-    if !owned_by_project {
-        // Jamais d'oracle d'existence CAS inter-projets (`E1`).
-        return Err(hidden_resource_ipc(Some(cmd_id)));
-    }
-    if !is_live || actual_len != byte_length {
+    if !owned_by_project || !is_live || actual_len != byte_length {
+        // Jamais d'oracle d'existence CAS inter-projets ni de repli hors `client_upload` (`E3`, `INV-029`).
         return Err(reason_cmd_err(
             cmd_id,
             ReasonCode::ClientUploadMismatch,
-            "Longueur ou état de l'objet CAS téléversé divergent",
+            "Téléversement client manquant ou incompatible avec ce projet",
         ));
     }
     let bytes = store.read_verified_object_bytes(sha256).map_err(|_| {

@@ -732,51 +732,27 @@ fn is_sensitive_kv_key(key: &str) -> bool {
     .any(|suffix| norm.ends_with(suffix))
 }
 
-fn has_sensitive_kv_assignment(trimmed: &str) -> bool {
-    let mut i = 0;
-    while let Some(slice) = trimmed.get(i..) {
-        if slice.is_empty() {
-            break;
+const CANONICAL_OPAQUE_SECRET_PREFIXES: &[&str] = &[
+    "os-secret:",
+    "keychain://",
+    "keychain:",
+    "vault://",
+    "vault:",
+    "env-ref:",
+];
+
+fn canonical_opaque_ref_body(trimmed: &str) -> Option<&str> {
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in CANONICAL_OPAQUE_SECRET_PREFIXES {
+        if lower.starts_with(prefix) {
+            return trimmed.get(prefix.len()..);
         }
-        let prev_ok = i == 0
-            || trimmed
-                .get(..i)
-                .and_then(|head| head.chars().next_back())
-                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-        if prev_ok {
-            let key_len = slice
-                .char_indices()
-                .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
-                .last()
-                .map_or(0, |(idx, c)| idx + c.len_utf8());
-            if key_len > 0
-                && let Some(key) = slice.get(..key_len)
-                && is_sensitive_kv_key(key)
-                && let Some(sep_and_after) = slice.get(key_len..)
-            {
-                if sep_and_after.starts_with('=') {
-                    return true;
-                }
-                if let Some(after_colon) = sep_and_after.strip_prefix(':')
-                    && !after_colon.starts_with("//")
-                    && !after_colon.trim_start().is_empty()
-                {
-                    return true;
-                }
-            }
-        }
-        let Some(ch) = slice.chars().next() else {
-            break;
-        };
-        i += ch.len_utf8();
     }
-    false
+    None
 }
 
-fn looks_like_raw_secret(value: &str) -> bool {
-    let trimmed = value.trim();
+fn has_known_raw_secret_prefix(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
-    let upper = trimmed.to_ascii_uppercase();
     trimmed.starts_with("sk-")
         || trimmed.starts_with("sk_live_")
         || trimmed.starts_with("sk_test_")
@@ -809,10 +785,99 @@ fn looks_like_raw_secret(value: &str) -> bool {
         || trimmed.starts_with("ASIA")
         || lower.starts_with("bearer ")
         || lower.starts_with("basic ")
-        || upper.contains("-----BEGIN ")
-        || upper.contains("PRIVATE KEY")
-        || has_embedded_url_userinfo(trimmed)
-        || has_sensitive_kv_assignment(trimmed)
+}
+
+fn matches_sensitive_kv_at(prev_char: Option<char>, key: &str, after_key: &str) -> bool {
+    if !is_sensitive_kv_key(key) {
+        return false;
+    }
+    if let Some(opening_quote) = prev_char.filter(|c| matches!(*c, '"' | '\''))
+        && let Some(after_quote) = after_key.strip_prefix(opening_quote)
+        && let Some(after_colon) = after_quote
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix(':')
+    {
+        let rhs = after_colon.trim_start_matches([' ', '\t']);
+        if !rhs.is_empty()
+            && !rhs.starts_with("null")
+            && !rhs.starts_with("\"\"")
+            && !rhs.starts_with("''")
+            && !matches!(rhs.chars().next(), Some(',' | '}' | ']'))
+        {
+            return true;
+        }
+    }
+    let after_key_ws = after_key.trim_start_matches([' ', '\t']);
+    if after_key_ws.starts_with('=') {
+        return true;
+    }
+    let norm_key = key.to_ascii_lowercase().replace('-', "_");
+    if matches!(norm_key.as_str(), "authorization" | "proxy_authorization")
+        && let Some(after_colon) = after_key_ws.strip_prefix(':')
+    {
+        let rhs_lower = after_colon
+            .trim_start_matches([' ', '\t'])
+            .to_ascii_lowercase();
+        if rhs_lower
+            .strip_prefix("bearer")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            || rhs_lower
+                .strip_prefix("basic")
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_sensitive_kv_assignment(trimmed: &str) -> bool {
+    let mut i = 0;
+    while let Some(slice) = trimmed.get(i..) {
+        if slice.is_empty() {
+            break;
+        }
+        let prev_char = trimmed.get(..i).and_then(|head| head.chars().next_back());
+        let prev_ok = prev_char.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        if prev_ok {
+            let key_len = slice
+                .char_indices()
+                .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
+                .last()
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            if key_len > 0
+                && let Some(key) = slice.get(..key_len)
+                && let Some(after_key) = slice.get(key_len..)
+                && matches_sensitive_kv_at(prev_char, key, after_key)
+            {
+                return true;
+            }
+        }
+        let Some(ch) = slice.chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+    }
+    false
+}
+
+fn looks_like_raw_secret(value: &str) -> bool {
+    let trimmed = value.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("-----BEGIN ") || upper.contains("PRIVATE KEY") {
+        return true;
+    }
+    if has_embedded_url_userinfo(trimmed) || has_sensitive_kv_assignment(trimmed) {
+        return true;
+    }
+    if let Some(body) = canonical_opaque_ref_body(trimmed) {
+        let trimmed_body = body.trim_start_matches('/');
+        return body.contains('@')
+            || body.contains('=')
+            || has_known_raw_secret_prefix(body)
+            || has_known_raw_secret_prefix(trimmed_body);
+    }
+    has_known_raw_secret_prefix(trimmed)
 }
 
 fn reject_if_raw_secret(
@@ -4382,4 +4447,52 @@ async fn handle_record_declassification_decision(
         .await;
     }
     Ok(result.receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_raw_secret;
+
+    #[test]
+    fn canonical_opaque_secret_refs_and_labels_are_accepted() {
+        for valid in [
+            "os-secret:ovpt-unleash/openai/default",
+            "vault://kv/secret:v1",
+            "vault:kv/secret:v1",
+            "keychain://ovpt/api_key:prod",
+            "keychain:unleash:opaque-id-001",
+            "env-ref:token:1",
+            "Rotation api_key: ref mise à jour",
+            r#"{"purpose":"api_key","access_token":null,"empty":""}"#,
+        ] {
+            assert!(
+                !looks_like_raw_secret(valid),
+                "La référence opaque ou le libellé légitime '{valid}' doit être accepté"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_secrets_userinfo_spaced_assignments_and_json_pairs_are_rejected() {
+        for raw in [
+            "access_token=canary",
+            "access_token = canary",
+            r#"{"access_token": "canary"}"#,
+            "Authorization: Bearer tok-canary",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "sk-live-canary-999",
+            "https://tok@host/path",
+            "https://u:p@host/path",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "-----BEGIN PRIVATE KEY-----",
+            "os-secret:sk-live-canary",
+            "vault://tok@host/kv/secret",
+            "env-ref:token=canary",
+        ] {
+            assert!(
+                looks_like_raw_secret(raw),
+                "Le secret brut '{raw}' doit être rejeté"
+            );
+        }
+    }
 }

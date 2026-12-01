@@ -31,7 +31,8 @@ use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use unleash_client::{
-    ClientConfig, ClientError, CommandCorrelationQueue, EventStreamReader, UnleashClient,
+    ClientConfig, ClientError, CommandCorrelationQueue, EventStreamReader, RunPageRequest,
+    UnleashClient,
 };
 use unleash_daemon::{
     AuthVerifierPort, AuthenticatedSession, Capability, DaemonConfig, DaemonHandle,
@@ -61,7 +62,7 @@ use unleash_protocol::dto::{
 use unleash_protocol::{
     ClientKind, ClientUploadSegment, CommandEnvelope, ErrorCode, GitObjectFormat, GitObjectId,
     HelloRequest, IpcError, MAX_CLIENT_UPLOAD_BYTES, ProtocolVersion, QueryEnvelope, QueryResponse,
-    ReasonCode, ReceiptState, RetryClass, SubscribeEventsFrame, SubscribeEventsRequest,
+    ReasonCode, ReceiptState, RetryClass, RunPage, SubscribeEventsFrame, SubscribeEventsRequest,
     canonicalize_to_vec, from_json_str_strict,
 };
 use unleash_store::{
@@ -864,6 +865,14 @@ async fn e2e_v1_parcours_a_e_core_goals_missions_agents_conversations_guided_set
     );
 
     // 7. Guided Setup Q-20 : CreateGuidedSetupDraft -> ValidateGuidedSetup -> GetSetupPreview -> ApplyGuidedSetup (sans StartRun implicite)
+    let (runs_before, _): (RunPage, _) = scoped
+        .list_runs(
+            RequestId::from_u128(seq.next()),
+            pid,
+            &RunPageRequest::first(),
+        )
+        .await
+        .unwrap();
     let tpls: ListGuidedTemplatesResponse = decode_query(
         scoped
             .query(&qry_env(&seq, Some(pid), "ListGuidedTemplates", json!({})))
@@ -1008,6 +1017,22 @@ async fn e2e_v1_parcours_a_e_core_goals_missions_agents_conversations_guided_set
         .find(|m| m.mission_id != mission_id)
         .unwrap();
     assert_eq!(gs_mission.state, MissionState::Ready);
+    let (runs_after, _): (RunPage, _) = scoped
+        .list_runs(
+            RequestId::from_u128(seq.next()),
+            pid,
+            &RunPageRequest::first(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runs_after.items, runs_before.items);
+    assert!(
+        !runs_after
+            .items
+            .iter()
+            .any(|r| r.mission_id == gs_mission.mission_id),
+        "ApplyGuidedSetup ne doit démarrer aucun run implicite"
+    );
 
     // 8. Décisions sous quiescence : refusées tant que run_forb tourne, puis acceptées après CancelRun
     let non_quiescent = expect_remote_err(
@@ -1102,7 +1127,7 @@ async fn e2e_v1_parcours_f_j_workflows_runs_discovery_roles_and_evidence_separat
     let attempt_id = Uuid::from_u128(0xE2EB_0011);
     let inv_action_ok = ActionId::from_u128(0xE2EB_0012);
 
-    let (proj_a, mut create_run_cmd, pub_fixture_hash) = tokio::task::spawn_blocking({
+    let (proj_a, pub_fixture_hash) = tokio::task::spawn_blocking({
         let data_path = data.path().to_path_buf();
         move || {
             let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
@@ -1202,7 +1227,7 @@ async fn e2e_v1_parcours_f_j_workflows_runs_discovery_roles_and_evidence_separat
 
             let prepared = fixture
                 .store
-                .create_prepared_workflow_run(create_run_cmd.clone(), caller.clone())
+                .create_prepared_workflow_run(create_run_cmd, caller.clone())
                 .unwrap();
             let mut start_cmd = fixture.envelope(
                 23,
@@ -1293,12 +1318,11 @@ async fn e2e_v1_parcours_f_j_workflows_runs_discovery_roles_and_evidence_separat
                 .unwrap();
 
             fixture.store.shutdown().unwrap();
-            (proj_a, create_run_cmd, pub_fixture_hash)
+            (proj_a, pub_fixture_hash)
         }
     })
     .await
     .unwrap();
-    let _ = &mut create_run_cmd;
 
     let handle = start_daemon(data.path(), rdv.path(), proj_a).await;
     let mut cli = connect_client(&handle, ClientKind::Cli, vec![]).await;
@@ -1346,7 +1370,6 @@ async fn e2e_v1_parcours_f_j_workflows_runs_discovery_roles_and_evidence_separat
     let wf_draft = DraftId::from_u128(0xE2EB_1001);
     let wf_doc = v11_root_fail_workflow_doc("wf.e2e.fj");
     let wf_text = serde_json::to_string_pretty(&wf_doc).unwrap();
-    let _canonical_doc_digest = Sha256Digest::from_bytes(&canonicalize_to_vec(&wf_doc).unwrap());
 
     cli.send_command(&cmd_env(
         auth,
@@ -1954,17 +1977,11 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
         let repo_root_c = repo_root_str.clone();
         let sec_ref_c = sec_ref_id.clone();
         let acc_c = acc_id.clone();
-        let res_c = res_a_id.clone();
-        let snap_c = snap_a_id.clone();
         tokio::task::spawn_blocking(move || {
             let store = UnleashStore::open(store_config(&data_path)).unwrap();
             store.initialize_daemon_principals().unwrap();
             let actor = format!("uid:{}", effective_uid());
             store.register_principal(&actor, "user", &actor).unwrap();
-            let doc_bytes = b"# Spec E2E K-O\nContenu documentaire verifie";
-            let doc_hash =
-                seed_cas_live_object(&store, doc_bytes, "text/markdown", &proj_a.to_string());
-            let doc_len = i64::try_from(doc_bytes.len()).unwrap();
             let old_obj = serde_json::to_string(
                 &GitObjectId::parse(GitObjectFormat::Sha1, &old_oid_c).unwrap(),
             )
@@ -2010,7 +2027,6 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
                             ],
                         )?;
                     }
-                    let _ = (doc_hash, doc_len, res_c, snap_c);
                     Ok(())
                 })
                 .unwrap();
@@ -2101,7 +2117,8 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
         tokio::task::spawn_blocking(move || {
             let store = UnleashStore::open(store_config(&data_path)).unwrap();
             let doc_bytes = b"# Spec E2E K-O\nContenu documentaire verifie";
-            let doc_hash = Sha256Digest::from_bytes(doc_bytes);
+            let doc_hash =
+                seed_cas_live_object(&store, doc_bytes, "text/markdown", &proj_a.to_string());
             let doc_len = i64::try_from(doc_bytes.len()).unwrap();
             store
                 .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
@@ -2707,7 +2724,7 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
         .unwrap_err();
     assert!(matches!(oversized_err, ClientError::UploadTooLarge { .. }));
 
-    // 4b) SHA-256 divergent entre segments envoyés et ImportAutomationData -> InvalidArgument / CLIENT_UPLOAD_MISMATCH
+    // 4b) SHA-256 divergent multi-segments via upload_and_submit -> InvalidArgument / CLIENT_UPLOAD_MISMATCH
     let bad_sha_cid = CommandId::from_u128(0xE2ED_1003);
     let sample_csv = b"id,label,amount\n1,A,10\n";
     let bad_sha_env = CommandEnvelope {
@@ -2723,7 +2740,7 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
         payload: serde_json::from_value(json!({
             "source": {
                 "kind": "client_upload",
-                "byte_length": sample_csv.len(),
+                "byte_length": csv_len,
                 "sha256": Sha256Digest::from_bytes(b"different-content")
             }
         }))
@@ -2735,7 +2752,7 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
             &mut queue,
             bad_sha_cid,
             RequestId::from_u128(seq.next()),
-            sample_csv,
+            &csv_bytes,
             1_005,
         )
         .await,
@@ -2746,7 +2763,7 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
         Some(ReasonCode::ClientUploadMismatch)
     );
 
-    // 4c) Autre command_id : segments envoyés pour cmd_a, ImportAutomationData soumise avec cmd_b
+    // 4c) E3 : autre command_id et réutilisation d'un objet CAS `automation_data_revision` -> InvalidArgument / CLIENT_UPLOAD_MISMATCH
     let upload_only_cid = CommandId::from_u128(0xE2ED_1004);
     let other_cid = CommandId::from_u128(0xE2ED_1005);
     let seg_a = ClientUploadSegment::from_bytes(upload_only_cid, 0, 1, 0, sample_csv).unwrap();
@@ -2776,31 +2793,188 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
         })
         .await,
     );
-    assert_eq!(other_cmd_err.code, ErrorCode::NotFoundOrHidden);
+    assert_eq!(other_cmd_err.code, ErrorCode::InvalidArgument);
+    assert_eq!(
+        other_cmd_err.reason_code,
+        Some(ReasonCode::ClientUploadMismatch)
+    );
+    let cas_hijack_err = expect_remote_err(
+        cli.send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            Uuid::from_u128(0xE2ED_1055),
+            Revision::INITIAL,
+            "ImportAutomationData",
+            json!({
+                "source": {
+                    "kind": "client_upload",
+                    "byte_length": csv_len,
+                    "sha256": csv_sha
+                }
+            }),
+        ))
+        .await,
+    );
+    assert_eq!(cas_hijack_err.code, ErrorCode::InvalidArgument);
+    assert_eq!(
+        cas_hijack_err.reason_code,
+        Some(ReasonCode::ClientUploadMismatch)
+    );
 
-    // 4d) Max 2 uploads actifs par connexion + continuité segment rejetée
-    let active2_cid = CommandId::from_u128(0xE2ED_1006);
-    let active3_cid = CommandId::from_u128(0xE2ED_1007);
-    let seg_2 = ClientUploadSegment::from_bytes(active2_cid, 0, 2, 0, b"id,label\n").unwrap();
+    // 4d) Upload incomplet (segment 0/2 seul) suivi de ImportAutomationData pour le même command_id -> CLIENT_UPLOAD_MISMATCH
+    // Reconnecter cli pour libérer le slot unique laissé ouvert par upload_only_cid en 4c (MAX_ACTIVE_UPLOADS = 1).
+    cli.reconnect().await.unwrap();
+    let incomplete_cid = CommandId::from_u128(0xE2ED_1006);
+    let seg_inc = ClientUploadSegment::from_bytes(incomplete_cid, 0, 2, 0, b"id,label\n").unwrap();
     cli.connection_mut()
-        .send_json_frame(&seg_2, "ClientUploadSegment")
+        .send_json_frame(&seg_inc, "ClientUploadSegment")
         .await
         .unwrap();
-    let seg_3 = ClientUploadSegment::from_bytes(active3_cid, 0, 1, 0, b"x").unwrap();
-    cli.connection_mut()
-        .send_json_frame(&seg_3, "ClientUploadSegment")
-        .await
-        .unwrap();
-    let slot_err: IpcError = cli
+    let inc_err = expect_remote_err(
+        cli.send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(seq.next()),
+            command_id: incomplete_cid,
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(pid),
+            aggregate_id: Uuid::from_u128(0xE2ED_1006),
+            expected_revision: Revision::INITIAL,
+            command_type: "ImportAutomationData".to_owned(),
+            payload: serde_json::from_value(json!({
+                "source": {
+                    "kind": "client_upload",
+                    "byte_length": 9,
+                    "sha256": Sha256Digest::from_bytes(b"id,label\n")
+                }
+            }))
+            .unwrap(),
+        })
+        .await,
+    );
+    assert_eq!(inc_err.code, ErrorCode::InvalidArgument);
+    assert_eq!(inc_err.reason_code, Some(ReasonCode::ClientUploadMismatch));
+
+    // 4e) Désordre de segment et trou d'offset -> IpcError + fermeture propre de connexion (zéro désync)
+    let mut bad_order_cli = UnleashClient::connect(client_cfg.clone()).await.unwrap();
+    let ooo_cid = CommandId::from_u128(0xE2ED_1007);
+    let ooo_seg = ClientUploadSegment::from_bytes(ooo_cid, 1, 2, 0, b"a").unwrap();
+    bad_order_cli
         .connection_mut()
-        .read_json_response::<IpcError>("IpcError")
+        .send_json_frame(&ooo_seg, "ClientUploadSegment")
         .await
         .unwrap();
+    let ooo_err = expect_remote_err(
+        bad_order_cli
+            .connection_mut()
+            .read_json_response::<QueryResponse>("IpcError")
+            .await,
+    );
+    assert_eq!(ooo_err.code, ErrorCode::InvalidArgument);
+    assert_eq!(ooo_err.reason_code, Some(ReasonCode::ClientUploadMismatch));
+    assert!(
+        matches!(
+            bad_order_cli
+                .connection_mut()
+                .read_json_response::<QueryResponse>("EOF")
+                .await,
+            Err(ClientError::Disconnected { .. })
+        ),
+        "Le daemon doit fermer la connexion après rejet d'un segment hors ordre"
+    );
+
+    let mut gap_cli = UnleashClient::connect(client_cfg.clone()).await.unwrap();
+    let gap_cid = CommandId::from_u128(0xE2ED_1008);
+    let g0 = ClientUploadSegment::from_bytes(gap_cid, 0, 2, 0, b"ab").unwrap();
+    let g1 = ClientUploadSegment::from_bytes(gap_cid, 1, 2, 42, b"cd").unwrap();
+    gap_cli
+        .connection_mut()
+        .send_json_frame(&g0, "ClientUploadSegment")
+        .await
+        .unwrap();
+    gap_cli
+        .connection_mut()
+        .send_json_frame(&g1, "ClientUploadSegment")
+        .await
+        .unwrap();
+    let gap_err = expect_remote_err(
+        gap_cli
+            .connection_mut()
+            .read_json_response::<QueryResponse>("IpcError")
+            .await,
+    );
+    assert_eq!(gap_err.code, ErrorCode::InvalidArgument);
+    assert_eq!(gap_err.reason_code, Some(ReasonCode::ClientUploadMismatch));
+    assert!(matches!(
+        gap_cli
+            .connection_mut()
+            .read_json_response::<QueryResponse>("EOF")
+            .await,
+        Err(ClientError::Disconnected { .. })
+    ));
+
+    // 4f) MAX_ACTIVE_UPLOADS_PER_CONNECTION = 1 + zéro désync via UnleashClient::upload_and_submit
+    cli.reconnect().await.unwrap();
+    let open_cid = CommandId::from_u128(0xE2ED_1009);
+    let open_seg0 = ClientUploadSegment::from_bytes(open_cid, 0, 2, 0, b"id,label\n").unwrap();
+    cli.connection_mut()
+        .send_json_frame(&open_seg0, "ClientUploadSegment")
+        .await
+        .unwrap();
+
+    let blocked_cid = CommandId::from_u128(0xE2ED_100A);
+    let mut blocked_q = CommandCorrelationQueue::in_memory();
+    blocked_q
+        .enqueue(
+            CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(seq.next()),
+                command_id: blocked_cid,
+                authority_generation: auth,
+                actor_ref: None,
+                project_id: Some(pid),
+                aggregate_id: Uuid::from_u128(0xE2ED_100A),
+                expected_revision: Revision::INITIAL,
+                command_type: "ImportAutomationData".to_owned(),
+                payload: serde_json::from_value(json!({
+                    "source": {
+                        "kind": "client_upload",
+                        "byte_length": csv_len,
+                        "sha256": csv_sha
+                    }
+                }))
+                .unwrap(),
+            },
+            1_006,
+        )
+        .unwrap();
+    let slot_err = expect_remote_err(
+        cli.upload_and_submit(
+            &mut blocked_q,
+            blocked_cid,
+            RequestId::from_u128(seq.next()),
+            &csv_bytes,
+            1_007,
+        )
+        .await,
+    );
     assert_eq!(slot_err.code, ErrorCode::ResourceBusy);
     assert_eq!(slot_err.reason_code, Some(ReasonCode::Backpressure));
 
-    // Reconnexion fraîche libère les zones éphémères de la connexion précédente et permet le même command_id
+    // Reconnexion fraîche : la commande rejetée par Backpressure sur segment n'a jamais été exécutée
     cli.reconnect().await.unwrap();
+    let blocked_rcpt_q = expect_remote_err(
+        cli.query(&qry_env(
+            &seq,
+            Some(pid),
+            "GetCommandReceipt",
+            json!({ "command_id": blocked_cid }),
+        ))
+        .await,
+    );
+    assert_eq!(blocked_rcpt_q.code, ErrorCode::NotFoundOrHidden);
+
     let mut reuse_q = CommandCorrelationQueue::in_memory();
     let reuse_env = CommandEnvelope {
         protocol_version: ProtocolVersion,
@@ -2809,7 +2983,7 @@ async fn e2e_v1_parcours_q20_client_upload_segment_and_parity_204() {
         authority_generation: auth,
         actor_ref: None,
         project_id: Some(pid),
-        aggregate_id: Uuid::from_u128(0xE2ED_1008),
+        aggregate_id: Uuid::from_u128(0xE2ED_100B),
         expected_revision: Revision::INITIAL,
         command_type: "ImportAutomationData".to_owned(),
         payload: serde_json::from_value(json!({
