@@ -131,24 +131,59 @@ pub struct AcceptStepPayload {
     pub reason: Option<String>,
 }
 
-/// Charge utile fermée de la commande `BindRole` (F005/F019).
+/// Portée qualifiée d'un rôle dans `BindRolePayload` (`F007/interfaces.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleScopeRef {
+    /// Catégorie de portée (`global`, `project`, `repository`).
+    pub kind: ScopeKind,
+    /// Identifiant propriétaire de portée (ex. `repo-ovpt-fixture`).
+    pub owner_id: String,
+}
+
+/// Référence qualifiée exacte d'un rôle dans `BindRolePayload` (`F007/interfaces.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindRoleRef {
+    /// Identifiant qualifié du rôle (ex. `role.repository.developer`).
+    pub id: String,
+    /// Numéro exact de version.
+    pub version: u32,
+    /// Portée qualifiée du rôle.
+    pub scope: RoleScopeRef,
+}
+
+/// Charge utile fermée de la commande `BindRole` (F005/F007/F019).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BindRolePayload {
     /// Run ciblé si distinct de `aggregate_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<RunId>,
+    pub run_id: Option<String>,
     /// Emplacement de rôle (`slot_id`) dans le workflow.
     pub slot_id: String,
-    /// Version exacte du rôle lié.
-    pub role_version_id: RegistryVersionId,
+    /// Référence qualifiée du rôle (`F007/interfaces.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_ref: Option<BindRoleRef>,
+    /// Identifiant exact de version du rôle lié si résolu par UUID registre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_version_id: Option<RegistryVersionId>,
     /// Versions exactes de skills complémentaires si épinglées.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_version_ids: Vec<RegistryVersionId>,
     /// Empreinte des versions liées si pré-calculée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_versions_hash: Option<Sha256Digest>,
-    /// Motif éventuel.
+    /// Reçu de discovery préalable vérifié côté serveur (`F007/interfaces.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_receipt_id: Option<String>,
+    /// Justification de l'adéquation du rôle au slot (`F007/interfaces.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
+    /// Bundle de preuves appuyant l'adéquation du rôle (`F007/interfaces.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_bundle_id: Option<String>,
+    /// Motif opérateur optionnel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -366,6 +401,9 @@ pub struct EvaluateAutomationDraftPayload {
     /// Brouillon candidat si distinct de `aggregate_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<String>,
+    /// Identifiant de template guidé Q-20 lorsqu'évalué en dry-run depuis la TUI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
     /// Révision exacte du brouillon candidat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_revision: Option<u64>,
@@ -375,9 +413,9 @@ pub struct EvaluateAutomationDraftPayload {
     /// Mode d'exécution évalué (`replay` ou `supervised`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_mode: Option<AutomationMode>,
-    /// Politique modèle déclarée.
+    /// Politique modèle déclarée (`forbidden` ou `allowed_bounded`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_policy: Option<String>,
+    pub model_policy: Option<ModelPolicy>,
     /// Catégorie de cible déclarée (`simulation`, `fixture`, `test_service`, `live`).
     pub target: EvaluationTargetCategory,
     /// Référence exacte de la cible.
@@ -424,29 +462,30 @@ pub struct PublishAutomationVersionPayload {
     pub release_notes: Option<String>,
 }
 
-/// Source typée et fermée d'un import de données d'automatisation (`ImportAutomationData`).
+/// Source typée et fermée d'un import de données d'automatisation (`ImportAutomationData`, F019).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum AutomationDataSource {
-    /// Fichier autorisé dans le périmètre du projet.
+    /// Fichier autorisé par chemin relatif sous une racine de projet validée (`F019/interfaces.md`).
     ProjectFile {
-        /// Chemin relatif au projet.
+        /// Chemin relatif au projet (jamais de chemin absolu).
         path: String,
     },
-    /// Transfert segmenté client (`ClientUploadSegment`, plafond 10 MiB).
+    /// Transfert segmenté client (`ipc-and-apis.md` : longueur finale + SHA-256 final, plafond 10 MiB).
     ClientUpload {
-        /// Nombre total de segments attendus.
-        total_segments: u32,
-        /// Empreinte SHA-256 du fichier reconstitué.
-        content_digest: Sha256Digest,
-        /// Nom de fichier logique.
-        filename: String,
+        /// Longueur totale en octets des données transférées.
+        byte_length: u64,
+        /// Empreinte SHA-256 finale des octets lus.
+        sha256: Sha256Digest,
     },
-    /// Snapshot immuable issu d'un connecteur documentaire F013.
-    ConnectorSnapshot {
-        /// Identifiant du snapshot documentaire.
-        snapshot_id: String,
+    /// Référence de ressource ou snapshot immuable issu d'un connecteur documentaire F013 (`F019/interfaces.md`).
+    ResourceRef {
+        /// Référence exacte de la ressource ou du snapshot F013.
+        resource_ref: String,
+        /// Identifiant de snapshot immuable si précisé séparément.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_id: Option<String>,
     },
 }
 
@@ -459,9 +498,16 @@ pub struct ImportAutomationDataPayload {
     /// Liaison source existante si applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_binding_id: Option<String>,
-    /// Révision de données parente en cas de correction.
+    /// Référence de révision parente en cas de correction par nouvelle révision (`F019/interfaces.md`).
+    #[serde(
+        default,
+        alias = "parent_data_revision_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_data_revision_ref: Option<String>,
+    /// Référence de provenance de correction (`automation_data_revisions.correction_provenance_ref`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_data_revision_id: Option<String>,
+    pub correction_provenance_ref: Option<String>,
     /// Référence de schéma de validation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_ref: Option<String>,
@@ -495,8 +541,8 @@ pub struct RepairAutomationPayload {
     /// Version source à réparer dans un nouveau brouillon séparé.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_automation_version_id: Option<String>,
-    /// Rapport d'incident observé motivant la réparation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Rapport d'incident observé motivant la réparation (`source_report_id` ou `report_id`).
+    #[serde(default, alias = "report_id", skip_serializing_if = "Option::is_none")]
     pub source_report_id: Option<String>,
     /// Run d'origine de l'incident.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -953,8 +999,8 @@ pub struct AutomationSummaryItem {
     pub automation_id: String,
     /// Numéro de version exact.
     pub version: u32,
-    /// Mode principal (`forbidden`, `replay`, `supervised`, `allowed_bounded`).
-    pub mode: String,
+    /// Mode d'exécution principal (`replay` ou `supervised`).
+    pub mode: AutomationMode,
     /// Politique modèle associée.
     pub model_policy: ModelPolicy,
     /// Statut de publication.

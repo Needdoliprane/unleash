@@ -73,22 +73,35 @@ pub struct ReviseGoalPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordGoalDecisionPayload {
-    /// Identifiant du goal si distinct de `aggregate_id`.
+    /// Identifiant exact du goal sujet (`subject_id`, alias `goal_id`).
+    #[serde(default, alias = "goal_id", skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<String>,
+    /// Identifiant de décision en attente si applicable (TUI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal_id: Option<GoalId>,
-    /// Verdict typé sur les critères propres du goal (`achieved`, `continue`, `blocked`, `cancelled`).
-    pub verdict: String,
-    /// Révision exacte des critères examinés.
+    pub decision_id: Option<String>,
+    /// Révision exacte des critères examinés (`F004/interfaces.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reviewed_revision: Option<u64>,
+    pub criteria_revision: Option<u64>,
+    /// Référence du propriétaire courant (`owner_ref`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_ref: Option<String>,
     /// Époque de propriétaire observée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_epoch: Option<u64>,
+    /// Verdict typé sur les critères propres du goal (`accept`, `rework`, `escalate`, `fail`, `approved`).
+    pub verdict: String,
     /// Bundle de preuves appuyant la décision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_bundle_id: Option<String>,
-    /// Motif explicite de la décision.
-    pub reason: String,
+    /// Révision examinée du goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_revision: Option<u64>,
+    /// Motif partageable explicite de la décision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Confirmation humaine explicite émise par l'interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_explicitly: Option<bool>,
 }
 
 /// Charge utile fermée de la commande `ReviseMission` (F004).
@@ -119,26 +132,35 @@ pub struct ReviseMissionPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordMissionDecisionPayload {
-    /// Identifiant de la mission si distinct de `aggregate_id`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mission_id: Option<MissionId>,
-    /// Identifiant de décision en attente si applicable.
+    /// Identifiant exact de la mission sujet (`subject_id`, alias `mission_id`).
+    #[serde(default, alias = "mission_id", skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<String>,
+    /// Identifiant de décision en attente si applicable (TUI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_id: Option<String>,
-    /// Verdict typé (`succeeded`, `failed`, `continue`, `blocked`, `cancelled`, `approve`, `deny`).
-    pub verdict: String,
-    /// Révision examinée de la mission.
+    /// Révision exacte des critères examinés (`F004/interfaces.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reviewed_revision: Option<u64>,
-    /// Époque du propriétaire.
+    pub criteria_revision: Option<u64>,
+    /// Référence du propriétaire courant (`owner_ref`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_ref: Option<String>,
+    /// Époque du propriétaire observée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_epoch: Option<u64>,
+    /// Verdict typé (`accept`, `rework`, `escalate`, `fail`, `approved`).
+    pub verdict: String,
     /// Bundle de preuves justifiant la décision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_bundle_id: Option<String>,
-    /// Motif explicite de la décision.
+    /// Révision examinée de la mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_revision: Option<u64>,
+    /// Motif partageable explicite de la décision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Confirmation humaine explicite émise par l'interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_explicitly: Option<bool>,
 }
 
 /// Politique de drainage lors d'une réaffectation d'agent (`RequestAgentReassignment`).
@@ -155,7 +177,7 @@ pub enum ReassignmentDrainPolicy {
 }
 
 /// Charge utile fermée de la commande `RequestAgentReassignment` (F003/F004).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestAgentReassignmentPayload {
     /// Identifiant de l'agent si distinct de `aggregate_id`.
@@ -171,7 +193,8 @@ pub struct RequestAgentReassignmentPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain_policy: Option<ReassignmentDrainPolicy>,
     /// Motif explicite de réaffectation.
-    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Nature de cible admissible pour `RequestInterruption`.
@@ -188,16 +211,21 @@ pub enum InterruptionTargetKind {
 }
 
 /// Charge utile fermée de la commande `RequestInterruption` (F003/F004).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestInterruptionPayload {
     /// Nature de la cible nommée (`invocation`, `attempt`, `mission`).
-    pub target_kind: InterruptionTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<InterruptionTargetKind>,
     /// Identifiant explicite de la cible si distinct de `aggregate_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
+    /// Agent ciblé lorsque l'interruption est émise depuis la vue Agents (TUI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
     /// Motif explicite d'interruption.
-    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Charge utile fermée de la commande `RequestContextCompaction` (F003/F016).

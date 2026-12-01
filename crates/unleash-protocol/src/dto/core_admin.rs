@@ -64,8 +64,12 @@ pub struct PublishIntegrationPayload {
     /// Identifiant du candidat préparé si distinct de `aggregate_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_id: Option<String>,
-    /// Révision attendue du candidat préparé.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Révision attendue du candidat préparé (`expected_candidate_revision`, F010).
+    #[serde(
+        default,
+        alias = "expected_candidate_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub candidate_revision: Option<u64>,
     /// Identifiant du dépôt ciblé.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,9 +77,9 @@ pub struct PublishIntegrationPayload {
     /// OID attendu avant compare-and-set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_target_oid: Option<GitObjectId>,
-    /// Identifiant de lease d'intégration si pré-acquis.
+    /// Identifiant de lease d'intégration si pré-acquis (facultatif, F010).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_id: Option<LeaseId>,
+    pub lease_id: Option<String>,
     /// Époque de lease observée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_epoch: Option<u64>,
@@ -143,6 +147,9 @@ pub struct IntegrationPublicationProjection {
 pub struct RetireWorktreePayload {
     /// Identifiant du worktree géré à retirer.
     pub worktree_id: String,
+    /// Chemin observé du worktree si communiqué par le client (vérifié côté serveur).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Motif de retrait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -510,6 +517,9 @@ pub struct GetIntegrationResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GetWorkspaceDiffQuery {
+    /// Dépôt enregistré ciblé.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
     /// Snapshot de base exact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_snapshot_id: Option<String>,

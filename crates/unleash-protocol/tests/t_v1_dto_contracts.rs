@@ -22,9 +22,8 @@ use unleash_domain::{
     ActionId, AgentId, AgentLevel, AgentState, BackupId, CompletionPolicy, DaemonMode,
     DataLocality, DiscoveryReceiptId, DraftId, EvidenceId, GoalId, GoalState, InvocationId,
     InvocationState, LeaseId, ManifestId, MissionId, MissionState, ModelPolicy, OperationId,
-    ProcessId, ProcessRunUuid, ProjectId, PublicationState, ReceiptId, ReconcileOutcome,
-    RegistryVersionId, RunId, SecretRef, Sequence, SessionId, Sha256Digest, StepId, StreamId,
-    TaskId, TerminalId, WaitReason,
+    ProcessId, ProcessRunUuid, ProjectId, ReceiptId, RegistryVersionId, RunId, SecretRef, Sequence,
+    SessionId, Sha256Digest, StepId, StreamId, TaskId, TerminalId, WaitReason,
 };
 use unleash_protocol::dto::{
     AcceptStepPayload, AccountConnectionProjection, AccountConnectionState, AlertProjection,
@@ -33,37 +32,37 @@ use unleash_protocol::dto::{
     AutomationDraftOrigin, AutomationDraftProjection, AutomationDraftState,
     AutomationEvaluationProjection, AutomationEvaluationState, AutomationMode,
     AutomationSummaryItem, AutomationVersionModeProjection, AutomationVersionProjection,
-    BeginSecretImportPayload, BindRolePayload, BrowseResourcesQuery, BrowseResourcesResponse,
-    CancelAccountConnectionPayload, CancelRunPayload, CaptureConsistency, ClaimProposition,
-    ClaimSubjectRef, CompareContextsQuery, CompareContextsResponse, CompareReportsQuery,
-    CompareReportsResponse, ConfigureWatchPayload, ConnectAccountPayload, ConnectorAccessMode,
-    ConnectorAccountProjection, ConnectorAccountState, ConnectorAssignmentProjection,
-    ConnectorClientProfile, ConnectorOwnerType, ConnectorProviderKind, ConnectorResourceProjection,
-    ConnectorResourceSnapshotProjection, ConnectorWatchState, ContextDiffEntry,
-    ContextManifestProjection, ConversationDetailResponse, ConversationMessageProjection,
-    ConversationSummaryItem, CreateAutomationDraftPayload, CreateGoalPayload,
-    CreateGuidedSetupDraftPayload, CreateReportSnapshotPayload, CreateRoleDraftPayload,
-    CreateSkillDraftPayload, DecisionProjection, DeclassificationDecisionProjection,
-    DeclassificationSourceRef, DependencyProjection, DependencyState,
-    DeprecateAutomationVersionPayload, DeprecateRoleVersionPayload, DeprecateSkillVersionPayload,
-    DiagnosticItem, DiagnosticSeverity, DisconnectAccountPayload, DiscoverTerminalsQuery,
-    DiscoverTerminalsResponse, DiscoveryUseKind, DraftWorkflowFromIntentPayload,
-    EvaluateAutomationDraftPayload, EvaluationReportProjection, EvaluationTargetCategory,
-    ExactExpectationRef, ExportBundlePayload, ExportReportPayload, GetAccountConnectionQuery,
-    GetActivitySnapshotQuery, GetActivitySnapshotResponse, GetAutomationDataRevisionQuery,
-    GetAutomationDraftQuery, GetAutomationEvaluationQuery, GetAutomationVersionQuery,
-    GetBindingQuery, GetClientCapabilitiesQuery, GetClientCapabilitiesResponse,
-    GetConnectorAccountQuery, GetContextManifestQuery, GetConversationQuery, GetDecisionQuery,
-    GetDependencyQuery, GetEvaluationReportQuery, GetGoalQuery, GetGuidedSetupDraftQuery,
-    GetGuidedSetupValidationQuery, GetIntegrationQuery, GetIntegrationResponse,
-    GetInvocationManifestQuery, GetMessageQuery, GetMissionQuery, GetOperationQuery,
-    GetOperationResponse, GetOverviewQuery, GetOverviewResponse, GetProcessQuery,
-    GetReportSnapshotQuery, GetResourceQuery, GetRoleDraftQuery, GetRoleVersionQuery,
-    GetSecretReferenceStatusQuery, GetSecretReferenceStatusResponse, GetSetupPreviewQuery,
-    GetSkillDraftQuery, GetSkillVersionQuery, GetSnapshotQuery, GetVersionDiffQuery,
-    GetWorkflowSimulationQuery, GetWorkflowVersionQuery, GetWorkspaceDiffQuery,
-    GetWorkspaceDiffResponse, GetWorkspaceQuery, GetWorktreeQuery, GetWorktreeResponse,
-    GoalProjection, GuidedSetupDraftOverviewItem, GuidedSetupDraftProjection,
+    BeginSecretImportPayload, BindRolePayload, BindRoleRef, BrowseResourcesQuery,
+    BrowseResourcesResponse, CancelAccountConnectionPayload, CancelRunPayload, CaptureConsistency,
+    ClaimProposition, ClaimSnapshotKind, ClaimSnapshotRef, ClaimSubjectRef, CompareContextsQuery,
+    CompareContextsResponse, CompareReportsQuery, CompareReportsResponse, ConfigureWatchPayload,
+    ConnectAccountPayload, ConnectorAccessMode, ConnectorAccountProjection, ConnectorAccountState,
+    ConnectorAssignmentProjection, ConnectorClientProfile, ConnectorOwnerType,
+    ConnectorProviderKind, ConnectorResourceProjection, ConnectorResourceSnapshotProjection,
+    ConnectorWatchState, ContextDiffEntry, ContextManifestProjection, ConversationDetailResponse,
+    ConversationMessageProjection, ConversationSummaryItem, CreateAutomationDraftPayload,
+    CreateGoalPayload, CreateGuidedSetupDraftPayload, CreateReportSnapshotPayload,
+    CreateRoleDraftPayload, CreateSkillDraftPayload, DecisionProjection,
+    DeclassificationDecisionProjection, DeclassificationSourceRef, DependencyProjection,
+    DependencyState, DeprecateAutomationVersionPayload, DeprecateRoleVersionPayload,
+    DeprecateSkillVersionPayload, DiagnosticItem, DiagnosticSeverity, DisconnectAccountPayload,
+    DiscoverTerminalsQuery, DiscoverTerminalsResponse, DiscoveryUseKind,
+    DraftWorkflowFromIntentPayload, EvaluateAutomationDraftPayload, EvaluationReportProjection,
+    EvaluationTargetCategory, ExactExpectationRef, ExportBundlePayload, ExportReportPayload,
+    GetAccountConnectionQuery, GetActivitySnapshotQuery, GetActivitySnapshotResponse,
+    GetAutomationDataRevisionQuery, GetAutomationDraftQuery, GetAutomationEvaluationQuery,
+    GetAutomationVersionQuery, GetBindingQuery, GetClientCapabilitiesQuery,
+    GetClientCapabilitiesResponse, GetConnectorAccountQuery, GetContextManifestQuery,
+    GetConversationQuery, GetDecisionQuery, GetDependencyQuery, GetEvaluationReportQuery,
+    GetGoalQuery, GetGuidedSetupDraftQuery, GetGuidedSetupValidationQuery, GetIntegrationQuery,
+    GetIntegrationResponse, GetInvocationManifestQuery, GetMessageQuery, GetMissionQuery,
+    GetOperationQuery, GetOperationResponse, GetOverviewQuery, GetOverviewResponse,
+    GetProcessQuery, GetReportSnapshotQuery, GetResourceQuery, GetRoleDraftQuery,
+    GetRoleVersionQuery, GetSecretReferenceStatusQuery, GetSecretReferenceStatusResponse,
+    GetSetupPreviewQuery, GetSkillDraftQuery, GetSkillVersionQuery, GetSnapshotQuery,
+    GetVersionDiffQuery, GetWorkflowSimulationQuery, GetWorkflowVersionQuery,
+    GetWorkspaceDiffQuery, GetWorkspaceDiffResponse, GetWorkspaceQuery, GetWorktreeQuery,
+    GetWorktreeResponse, GoalProjection, GuidedSetupDraftOverviewItem, GuidedSetupDraftProjection,
     GuidedSetupValidationProjection, GuidedSetupValidationStatus, GuidedTemplateProjection,
     ImportAutomationDataPayload, IntegrationPublicationProjection, IntegrationPublicationState,
     IntegrationReconciliationStatus, InterruptionTargetKind, InvocationListItem,
@@ -77,24 +76,25 @@ use unleash_protocol::dto::{
     ListProcessesQuery, ListProcessesResponse, ListReportsQuery, ListReportsResponse,
     ListVersionUsagesQuery, ListVersionUsagesResponse, ListWorkflowsQuery, ListWorkflowsResponse,
     ListWorkspacesQuery, ListWorkspacesResponse, MessageAudience, MissionProjection,
-    NormalizeWorkflowDraftPayload, ObservablePredicateRef, OverviewAlertSummary,
+    NormalizeWorkflowDraftPayload, ObservableClaimProposition, OverviewAlertSummary,
     OverviewTaskSummary, OwnerKind, PauseRunPayload, PreviewResourceQuery, PreviewResourceResponse,
     ProcessProjection, PublishAutomationVersionPayload, PublishIntegrationPayload,
-    PublishRoleVersionPayload, PublishSkillVersionPayload, ReadEvidenceQuery, ReadEvidenceResponse,
-    ReassignmentDrainPolicy, RebuildIndexPayload, ReconcileActionPayload, RecordClaimPayload,
+    PublishRoleVersionPayload, PublishSkillVersionPayload, PublishedVersionState,
+    ReadEvidenceQuery, ReadEvidenceResponse, ReassignmentDrainPolicy, RebuildIndexPayload,
+    ReconcileActionOutcome, ReconcileActionPayload, RecordClaimPayload,
     RecordDeclassificationDecisionPayload, RecordGoalDecisionPayload, RecordJudgmentPayload,
     RecordMissionDecisionPayload, RecordObservationPayload, RefreshResourcePayload,
     RegistryDraftProjection, RegistrySearchItem, RegistrySearchResponse, RegistryVersionProjection,
     RemoteRevocationState, RemoveAssignmentPayload, RepairAutomationPayload, ReportDiffEntry,
-    ReportFormat, ReportRowProjection, ReportSnapshotProjection, ReportSummaryItem,
-    RequestAgentReassignmentPayload, RequestContextCompactionPayload, RequestCorrectionPayload,
-    RequestDependencyPayload, RequestInterruptionPayload, RequestSkillEvaluationPayload,
-    ResolveActionApprovalPayload, ResolveActionOutcomePayload, ResourceAccessState,
-    RestoreBackupPayload, ResumeRecoveredInvocationPayload, ResumeRunPayload, ResumeSubjectPayload,
-    RetireWorktreePayload, ReviseGoalPayload, ReviseMissionPayload, RevisionPolicy,
-    RevocationScope, RevokeAutomationVersionPayload, RevokeRoleVersionPayload,
+    ReportFormat, ReportRowProjection, ReportSnapshotProjection, ReportSubjectRef,
+    ReportSummaryItem, RequestAgentReassignmentPayload, RequestContextCompactionPayload,
+    RequestCorrectionPayload, RequestDependencyPayload, RequestInterruptionPayload,
+    RequestSkillEvaluationPayload, ResolveActionApprovalPayload, ResolveActionOutcomePayload,
+    ResourceAccessState, RestoreBackupPayload, ResumeRecoveredInvocationPayload, ResumeRunPayload,
+    ResumeSubjectPayload, RetireWorktreePayload, ReviseGoalPayload, ReviseMissionPayload,
+    RevisionPolicy, RevocationScope, RevokeAutomationVersionPayload, RevokeRoleVersionPayload,
     RevokeSecretReferencePayload, RevokeSkillVersionPayload, RevokeSubjectPayload,
-    RoleBindingProjection, SaveAutomationDraftPayload, SaveGuidedSetupDraftPayload,
+    RoleBindingProjection, RoleScopeRef, SaveAutomationDraftPayload, SaveGuidedSetupDraftPayload,
     SaveRoleDraftPayload, SaveSkillDraftPayload, ScopeKind, SearchAutomationsQuery,
     SearchAutomationsResponse, SearchConversationsQuery, SearchConversationsResponse,
     SearchEventsQuery, SearchEventsResponse, SearchKnowledgeQuery, SearchKnowledgeResponse,
@@ -161,7 +161,7 @@ fn domain_1_core_admin_13_operations_roundtrip_and_deny_unknown() {
         candidate_revision: Some(2),
         repo_id: Some(String::from("repo-main")),
         expected_target_oid: Some(sample_oid()),
-        lease_id: Some(lid),
+        lease_id: Some(lid.to_string()),
         lease_epoch: Some(1),
         scope_id: Some(String::from("scope-1")),
         reason: Some(String::from("Publication CAS")),
@@ -191,6 +191,7 @@ fn domain_1_core_admin_13_operations_roundtrip_and_deny_unknown() {
     // 2. RetireWorktree
     assert_roundtrip_and_reject_unknown(&RetireWorktreePayload {
         worktree_id: String::from("wt-1"),
+        path: Some(String::from("/tmp/wt-1")),
         reason: Some(String::from("Nettoyage post-intégration")),
         retention_policy: Some(String::from("keep_branch")),
     });
@@ -344,6 +345,7 @@ fn domain_1_core_admin_13_operations_roundtrip_and_deny_unknown() {
 
     // 9. GetWorkspaceDiff
     assert_roundtrip_and_reject_unknown(&GetWorkspaceDiffQuery {
+        repo_id: Some(String::from("repo-main")),
         base_snapshot_id: Some(String::from("snap-1")),
         target_snapshot_id: Some(String::from("snap-2")),
         worktree_id: None,
@@ -495,12 +497,16 @@ fn domain_2_missions_conv_33_operations_roundtrip_and_deny_unknown() {
         reason: Some(String::from("Précision")),
     });
     assert_roundtrip_and_reject_unknown(&RecordGoalDecisionPayload {
-        goal_id: Some(gid),
-        verdict: String::from("achieved"),
-        reviewed_revision: Some(2),
+        subject_id: Some(gid.to_string()),
+        decision_id: Some(String::from("dec-goal-1")),
+        criteria_revision: Some(2),
+        owner_ref: Some(String::from("uid:501")),
         owner_epoch: Some(1),
+        verdict: String::from("accept"),
         evidence_bundle_id: Some(String::from("bundle-1")),
-        reason: String::from("Critères vérifiés"),
+        reviewed_revision: Some(2),
+        reason: Some(String::from("Critères vérifiés")),
+        confirmed_explicitly: Some(true),
     });
     assert_roundtrip_and_reject_unknown(&ReviseMissionPayload {
         title: Some(String::from("Mission révisée")),
@@ -511,25 +517,29 @@ fn domain_2_missions_conv_33_operations_roundtrip_and_deny_unknown() {
         reason: Some(String::from("Ajustement")),
     });
     assert_roundtrip_and_reject_unknown(&RecordMissionDecisionPayload {
-        mission_id: Some(mid),
+        subject_id: Some(mid.to_string()),
         decision_id: Some(String::from("dec-1")),
-        verdict: String::from("succeeded"),
-        reviewed_revision: Some(3),
+        criteria_revision: Some(3),
+        owner_ref: Some(String::from("uid:501")),
         owner_epoch: Some(1),
+        verdict: String::from("accept"),
         evidence_bundle_id: Some(String::from("bundle-2")),
+        reviewed_revision: Some(3),
         reason: Some(String::from("Preuves complètes")),
+        confirmed_explicitly: Some(true),
     });
     assert_roundtrip_and_reject_unknown(&RequestAgentReassignmentPayload {
         agent_id: Some(aid),
         destination_mission_id: Some(mid),
         destination_scope_id: Some(String::from("scope-b")),
         drain_policy: Some(ReassignmentDrainPolicy::SafePoint),
-        reason: String::from("Réaffectation contrôlée"),
+        reason: Some(String::from("Réaffectation contrôlée")),
     });
     assert_roundtrip_and_reject_unknown(&RequestInterruptionPayload {
-        target_kind: InterruptionTargetKind::Invocation,
+        target_kind: Some(InterruptionTargetKind::Invocation),
         target_id: Some(iid.to_string()),
-        reason: String::from("Arrêt explicite opérateur"),
+        agent_id: Some(aid),
+        reason: Some(String::from("Arrêt explicite opérateur")),
     });
     assert_roundtrip_and_reject_unknown(&RequestContextCompactionPayload {
         session_id: Some(sid),
@@ -973,10 +983,21 @@ fn domain_3_workflows_auto_29_operations_roundtrip_and_deny_unknown() {
         reason: Some(String::from("Validation humaine explicite")),
     });
     assert_roundtrip_and_reject_unknown(&BindRolePayload {
-        run_id: Some(run_id),
+        run_id: Some(run_id.to_string()),
         slot_id: String::from("verifier"),
-        role_version_id: reg_ver,
+        role_ref: Some(BindRoleRef {
+            id: String::from("role.repository.verifier"),
+            version: 2,
+            scope: RoleScopeRef {
+                kind: ScopeKind::Repository,
+                owner_id: String::from("repo-ovpt-fixture"),
+            },
+        }),
+        role_version_id: Some(reg_ver),
         skill_version_ids: vec![reg_ver],
+        discovery_receipt_id: Some(String::from("discovery-roles-12")),
+        justification: Some(String::from("Version adaptée")),
+        evidence_bundle_id: Some(String::from("evidence-role-fit-12")),
         bound_versions_hash: Some(sample_digest()),
         reason: None,
     });
@@ -1051,10 +1072,11 @@ fn domain_3_workflows_auto_29_operations_roundtrip_and_deny_unknown() {
     });
     assert_roundtrip_and_reject_unknown(&EvaluateAutomationDraftPayload {
         draft_id: Some(String::from("ad-1")),
+        template_id: Some(String::from("tpl-csv-replay")),
         draft_revision: Some(2),
         data_revision_id: Some(String::from("dr-1")),
         automation_mode: Some(AutomationMode::Replay),
-        model_policy: Some(String::from("forbidden")),
+        model_policy: Some(ModelPolicy::Forbidden),
         target: EvaluationTargetCategory::Fixture,
         target_ref: Some(String::from("fixture://csv")),
         dry_run: Some(true),
@@ -1071,12 +1093,24 @@ fn domain_3_workflows_auto_29_operations_roundtrip_and_deny_unknown() {
         expected_previous_version: Some(0),
         release_notes: Some(String::from("Première publication")),
     });
+    assert_roundtrip_and_reject_unknown(&AutomationDataSource::ProjectFile {
+        path: String::from("data/input.csv"),
+    });
+    assert_roundtrip_and_reject_unknown(&AutomationDataSource::ClientUpload {
+        byte_length: 4096,
+        sha256: sample_digest(),
+    });
+    assert_roundtrip_and_reject_unknown(&AutomationDataSource::ResourceRef {
+        resource_ref: String::from("connector:gdrive:file-123"),
+        snapshot_id: Some(String::from("csnap-1")),
+    });
     assert_roundtrip_and_reject_unknown(&ImportAutomationDataPayload {
         source: AutomationDataSource::ProjectFile {
             path: String::from("data/input.csv"),
         },
         source_binding_id: Some(String::from("sb-1")),
-        parent_data_revision_id: None,
+        parent_data_revision_ref: Some(String::from("dr-0")),
+        correction_provenance_ref: Some(String::from("corr-manual-1")),
         schema_ref: Some(String::from("schema:csv.v1")),
         parser_profile: Some(String::from("rfc4180")),
         max_rows: Some(10_000),
@@ -1266,7 +1300,7 @@ fn domain_3_workflows_auto_29_operations_roundtrip_and_deny_unknown() {
         items: vec![AutomationSummaryItem {
             automation_id: String::from("auto.csv"),
             version: 1,
-            mode: String::from("forbidden"),
+            mode: AutomationMode::Replay,
             model_policy: ModelPolicy::Forbidden,
             status: String::from("published"),
         }],
@@ -1404,7 +1438,7 @@ fn domain_4_skills_reports_43_operations_roundtrip_and_deny_unknown() {
         version: 1,
         schema_version: 2,
         content_hash: sample_digest(),
-        status: PublicationState::Published,
+        status: PublishedVersionState::Published,
         author_principal_id: String::from("pr-1"),
         discovery_receipt_id: disc_id,
         evaluation_report_id: String::from("er-1"),
@@ -1463,6 +1497,7 @@ fn domain_4_skills_reports_43_operations_roundtrip_and_deny_unknown() {
             before: Some(String::from("old")),
             after: Some(String::from("new")),
         }],
+        lines: vec![String::from("-old"), String::from("+new")],
         missing_sections: Vec::new(),
         truncated: false,
         next_cursor: None,
@@ -1501,27 +1536,46 @@ fn domain_4_skills_reports_43_operations_roundtrip_and_deny_unknown() {
 
     // 25..27 Worker Evidence Channel (RecordClaim, RecordObservation, RecordJudgment)
     let subj = ClaimSubjectRef {
-        kind: String::from("step"),
-        id: String::from("step-1"),
-        revision: Some(1),
+        subject_id: String::from("candidate-7"),
+        subject_revision: 7,
+        scope_id: String::from("scope-accounts"),
+        scope_revision: 3,
+        snapshot_ref: ClaimSnapshotRef {
+            kind: ClaimSnapshotKind::SourceSnapshot,
+            id: String::from("snapshot-candidate-7"),
+            sha256: "1".repeat(64),
+        },
     };
+    let exp_ref = ExactExpectationRef {
+        id: String::from("workspace-tests"),
+        version: 1,
+        sha256: String::from("71488d164fd911e6ffb9f65f7542827eb26286f62fa5f2dedd8fa2f971c0fe77"),
+    };
+    assert_roundtrip_and_reject_unknown(&ClaimProposition::Observable(
+        ObservableClaimProposition::ProcessExitCode {
+            expectation_ref: exp_ref.clone(),
+            execution_binding_id: String::from("binding-7"),
+            asserted_value: 0,
+        },
+    ));
+    assert_roundtrip_and_reject_unknown(&ClaimProposition::Observable(
+        ObservableClaimProposition::TestExpectationSatisfied {
+            expectation_ref: exp_ref.clone(),
+            execution_binding_id: String::from("binding-7"),
+            asserted_value: true,
+        },
+    ));
+    assert_roundtrip_and_reject_unknown(&ClaimProposition::Qualitative);
+
     assert_roundtrip_and_reject_unknown(&RecordClaimPayload {
         schema_version: String::from("unleash.contract-claim.v1"),
         subject: subj.clone(),
         statement: String::from("Le processus s'est terminé avec le code 0"),
-        proposition: ClaimProposition::Observable {
-            predicate_ref: ObservablePredicateRef {
-                id: String::from("process.exit_code"),
-                version: 1,
-            },
-            expectation_ref: ExactExpectationRef {
-                id: String::from("exp-1"),
-                version: 1,
-                digest: Some(sample_digest()),
-            },
-            execution_binding_id: String::from("bind-1"),
-            asserted_value: json!(0),
-        },
+        proposition: ClaimProposition::Observable(ObservableClaimProposition::ProcessExitCode {
+            expectation_ref: exp_ref.clone(),
+            execution_binding_id: String::from("binding-7"),
+            asserted_value: 0,
+        }),
         observation_ids: vec![ev_id.to_string()],
         run_id: Some(run_id),
         action_id: Some(act_id),
@@ -1529,12 +1583,33 @@ fn domain_4_skills_reports_43_operations_roundtrip_and_deny_unknown() {
     assert_roundtrip_and_reject_unknown(&RecordClaimPayload {
         schema_version: String::from("unleash.contract-claim.v1"),
         subject: subj.clone(),
+        statement: String::from("La validation demandée a terminé avec succès sur le candidat 7."),
+        proposition: ClaimProposition::Observable(
+            ObservableClaimProposition::TestExpectationSatisfied {
+                expectation_ref: exp_ref,
+                execution_binding_id: String::from("binding-7"),
+                asserted_value: true,
+            },
+        ),
+        observation_ids: vec![String::from("test-observation-51")],
+        run_id: Some(run_id),
+        action_id: None,
+    });
+    let qual_claim = RecordClaimPayload {
+        schema_version: String::from("unleash.contract-claim.v1"),
+        subject: subj.clone(),
         statement: String::from("Observation qualitative"),
         proposition: ClaimProposition::Qualitative,
         observation_ids: Vec::new(),
         run_id: Some(run_id),
         action_id: None,
-    });
+    };
+    let qual_json = serde_json::to_string(&qual_claim).expect("sérialisation claim qualitatif");
+    assert!(
+        qual_json.contains("\"observation_ids\":[]"),
+        "observation_ids doit toujours être sérialisé (clé required contract-claim.schema.json)"
+    );
+    assert_roundtrip_and_reject_unknown(&qual_claim);
     assert_roundtrip_and_reject_unknown(&RecordObservationPayload {
         adapter_id: String::from("harness.process_runner"),
         adapter_provenance: String::from("verified:process-host:v2"),
@@ -1674,11 +1749,17 @@ fn domain_4_skills_reports_43_operations_roundtrip_and_deny_unknown() {
 
     // 37..43 Reports, Activity, Evidence, Events
     assert_roundtrip_and_reject_unknown(&CreateReportSnapshotPayload {
+        subject: Some(ReportSubjectRef {
+            kind: String::from("mission"),
+            id: String::from("mission-accounts"),
+        }),
+        boundary: Some(String::from("current_transactional_snapshot")),
         scope: Some(String::from("project")),
         subject_kind: Some(String::from("project")),
         subject_id: Some(pid.to_string()),
         format: Some(ReportFormat::Json),
         sections: vec![String::from("summary"), String::from("evidence")],
+        include_model_summary: Some(false),
         budget_micros: Some(0),
     });
     assert_roundtrip_and_reject_unknown(&GetReportSnapshotQuery {
@@ -1718,6 +1799,8 @@ fn domain_4_skills_reports_43_operations_roundtrip_and_deny_unknown() {
             title: String::from("Rapport V1"),
             scope: String::from("project"),
             status: String::from("complete"),
+            verdict: Some(String::from("ObservedSuccess")),
+            cost_summary: Some(String::from("0.00 USD")),
             format: ReportFormat::Json,
             revision: 1,
             created_at_ms: 1_700_000_000_000,
@@ -1812,6 +1895,7 @@ fn domain_5_connectors_17_operations_roundtrip_and_v33_enums() {
         requested_scopes: vec![String::from("drive.readonly")],
         secret_ref_id: Some(String::from("sref-1")),
         pkce: Some(true),
+        auth_mode: Some(String::from("oauth_pkce")),
         account_id: None,
     });
     assert_roundtrip_and_reject_unknown(&CancelAccountConnectionPayload {
@@ -1825,6 +1909,8 @@ fn domain_5_connectors_17_operations_roundtrip_and_v33_enums() {
     });
     assert_roundtrip_and_reject_unknown(&TestConnectorAccountPayload {
         connector_account_id: Some(String::from("acc-1")),
+        provider: Some(ConnectorProviderKind::GoogleDrive),
+        auth_mode: Some(String::from("oauth_pkce")),
         bounded_check: Some(true),
         max_items: Some(5),
     });
@@ -2128,7 +2214,7 @@ fn domain_6_security_recovery_13_operations_roundtrip_and_zero_raw_secrets() {
     // 8..12 Reconciliation, Recovery & Backup
     assert_roundtrip_and_reject_unknown(&ReconcileActionPayload {
         action_id: act_id,
-        outcome: Some(ReconcileOutcome::ConfirmedFailureNoEffect),
+        outcome: Some(ReconcileActionOutcome::ConfirmedFailureNoEffect),
         observation_evidence_id: Some(ev_id),
         evidence_ref: Some(ev_id.to_string()),
         reason: String::from("Observation confirmant l'absence d'effet"),
@@ -2191,4 +2277,322 @@ fn domain_6_security_recovery_13_operations_roundtrip_and_zero_raw_secrets() {
         }],
         next_cursor: None,
     });
+}
+
+#[test]
+fn normative_dossier_examples_and_gui_tui_payloads_deserialize_strictly() {
+    // E1 — Exemple normatif verbatim F016/interfaces.md:11-37 (RecordClaim)
+    let f016_claim_json = r#"{
+        "schema_version": "unleash.contract-claim.v1",
+        "subject": {
+            "subject_id": "candidate-7",
+            "subject_revision": 7,
+            "scope_id": "scope-accounts",
+            "scope_revision": 3,
+            "snapshot_ref": {
+                "kind": "source_snapshot",
+                "id": "snapshot-candidate-7",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+            }
+        },
+        "statement": "La validation demandée a terminé avec succès sur le candidat 7.",
+        "proposition": {
+            "kind": "observable",
+            "predicate_ref": {
+                "id": "test.expectation_satisfied",
+                "version": 1
+            },
+            "expectation_ref": {
+                "id": "workspace-tests",
+                "version": 1,
+                "sha256": "71488d164fd911e6ffb9f65f7542827eb26286f62fa5f2dedd8fa2f971c0fe77"
+            },
+            "execution_binding_id": "binding-7",
+            "asserted_value": true
+        },
+        "observation_ids": ["test-observation-51"]
+    }"#;
+    let claim: RecordClaimPayload =
+        from_json_str_strict(f016_claim_json).expect("exemple normatif F016 RecordClaim");
+    assert_eq!(claim.subject.subject_id, "candidate-7");
+    assert_eq!(claim.subject.subject_revision, 7);
+    assert_eq!(
+        claim.subject.snapshot_ref.kind,
+        ClaimSnapshotKind::SourceSnapshot
+    );
+    assert_eq!(
+        claim.proposition,
+        ClaimProposition::Observable(ObservableClaimProposition::TestExpectationSatisfied {
+            expectation_ref: ExactExpectationRef {
+                id: String::from("workspace-tests"),
+                version: 1,
+                sha256: String::from(
+                    "71488d164fd911e6ffb9f65f7542827eb26286f62fa5f2dedd8fa2f971c0fe77"
+                ),
+            },
+            execution_binding_id: String::from("binding-7"),
+            asserted_value: true,
+        })
+    );
+    assert_eq!(claim.observation_ids, vec!["test-observation-51"]);
+    assert_roundtrip_and_reject_unknown(&claim);
+
+    // E1 négatifs : mauvais type de valeur pour un prédicat fermé, prédicat inconnu,
+    // ou omission de la clé obligatoire `observation_ids`.
+    let wrong_value_for_exit_code = r#"{
+        "kind": "observable",
+        "predicate_ref": { "id": "process.exit_code", "version": 1 },
+        "expectation_ref": {
+            "id": "exp-1",
+            "version": 1,
+            "sha256": "71488d164fd911e6ffb9f65f7542827eb26286f62fa5f2dedd8fa2f971c0fe77"
+        },
+        "execution_binding_id": "binding-1",
+        "asserted_value": true
+    }"#;
+    assert!(
+        from_json_str_strict::<ClaimProposition>(wrong_value_for_exit_code).is_err(),
+        "process.exit_code v1 doit refuser un booléen"
+    );
+
+    let wrong_value_for_test_sat = r#"{
+        "kind": "observable",
+        "predicate_ref": { "id": "test.expectation_satisfied", "version": 1 },
+        "expectation_ref": {
+            "id": "exp-1",
+            "version": 1,
+            "sha256": "71488d164fd911e6ffb9f65f7542827eb26286f62fa5f2dedd8fa2f971c0fe77"
+        },
+        "execution_binding_id": "binding-1",
+        "asserted_value": 0
+    }"#;
+    assert!(
+        from_json_str_strict::<ClaimProposition>(wrong_value_for_test_sat).is_err(),
+        "test.expectation_satisfied v1 doit refuser un entier"
+    );
+
+    let unknown_predicate = r#"{
+        "kind": "observable",
+        "predicate_ref": { "id": "custom.invented_predicate", "version": 1 },
+        "expectation_ref": {
+            "id": "exp-1",
+            "version": 1,
+            "sha256": "71488d164fd911e6ffb9f65f7542827eb26286f62fa5f2dedd8fa2f971c0fe77"
+        },
+        "execution_binding_id": "binding-1",
+        "asserted_value": true
+    }"#;
+    assert!(
+        from_json_str_strict::<ClaimProposition>(unknown_predicate).is_err(),
+        "tout prédicat hors liste fermée V1 doit être rejeté"
+    );
+
+    let missing_obs_ids = r#"{
+        "schema_version": "unleash.contract-claim.v1",
+        "subject": {
+            "subject_id": "candidate-7",
+            "subject_revision": 7,
+            "scope_id": "scope-accounts",
+            "scope_revision": 3,
+            "snapshot_ref": {
+                "kind": "git_tree",
+                "id": "tree-7",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+            }
+        },
+        "statement": "qualitatif",
+        "proposition": { "kind": "qualitative" }
+    }"#;
+    assert!(
+        from_json_str_strict::<RecordClaimPayload>(missing_obs_ids).is_err(),
+        "observation_ids est requis par contract-claim.schema.json"
+    );
+
+    // E2 — F004/interfaces.md:74 + GUI MissionsSpace.tsx + TUI conversations.rs
+    let gui_mission_decision: RecordMissionDecisionPayload = from_json_str_strict(
+        r#"{
+            "subject_id": "mission-accounts",
+            "criteria_revision": 2,
+            "owner_ref": "uid:501",
+            "owner_epoch": 1,
+            "verdict": "accept",
+            "evidence_bundle_id": null,
+            "reviewed_revision": 2,
+            "reason": "Validation explicite GUI",
+            "confirmed_explicitly": true
+        }"#,
+    )
+    .expect("payload GUI RecordMissionDecision");
+    assert_eq!(
+        gui_mission_decision.subject_id.as_deref(),
+        Some("mission-accounts")
+    );
+    assert_eq!(gui_mission_decision.confirmed_explicitly, Some(true));
+
+    let tui_mission_decision: RecordMissionDecisionPayload =
+        from_json_str_strict(r#"{"decision_id":"dec-9","verdict":"accept"}"#)
+            .expect("payload TUI RecordMissionDecision");
+    assert_eq!(tui_mission_decision.decision_id.as_deref(), Some("dec-9"));
+    assert_eq!(tui_mission_decision.verdict, "accept");
+
+    let tui_goal_decision: RecordGoalDecisionPayload =
+        from_json_str_strict(r#"{"decision_id":"dec-10","verdict":"reject"}"#)
+            .expect("payload TUI RecordGoalDecision");
+    assert_eq!(tui_goal_decision.decision_id.as_deref(), Some("dec-10"));
+
+    // E3 — F019/interfaces.md & ipc-and-apis.md:15 (ClientUpload, ResourceRef, parent_data_revision_ref)
+    let digest_str = sample_digest().as_prefixed_str();
+    let import_upload_json = format!(
+        r#"{{
+            "source": {{"kind": "client_upload", "byte_length": 2048, "sha256": "{digest_str}"}},
+            "parent_data_revision_ref": "dr-parent-1",
+            "correction_provenance_ref": "correction-receipt-7"
+        }}"#
+    );
+    let import_upload: ImportAutomationDataPayload =
+        from_json_str_strict(&import_upload_json).expect("ImportAutomationData client_upload");
+    assert_eq!(
+        import_upload.parent_data_revision_ref.as_deref(),
+        Some("dr-parent-1")
+    );
+    assert_eq!(
+        import_upload.correction_provenance_ref.as_deref(),
+        Some("correction-receipt-7")
+    );
+
+    let import_res_ref: ImportAutomationDataPayload = from_json_str_strict(
+        r#"{
+            "source": {
+                "kind": "resource_ref",
+                "resource_ref": "connector:gdrive:res-9",
+                "snapshot_id": "csnap-9"
+            }
+        }"#,
+    )
+    .expect("ImportAutomationData resource_ref");
+    assert!(matches!(
+        import_res_ref.source,
+        AutomationDataSource::ResourceRef { .. }
+    ));
+
+    // E4–E8 — Exemples canoniques F007, F010, F016 et payloads exacts TUI
+    let f007_bind_role: BindRolePayload = from_json_str_strict(
+        r#"{
+            "run_id": "run-feature-12",
+            "slot_id": "implementation",
+            "role_ref": {
+                "id": "role.repository.developer",
+                "version": 3,
+                "scope": {
+                    "kind": "repository",
+                    "owner_id": "repo-ovpt-fixture"
+                }
+            },
+            "discovery_receipt_id": "discovery-roles-12",
+            "justification": "Version adaptée au format de sortie requis par la mission",
+            "evidence_bundle_id": "evidence-role-fit-12"
+        }"#,
+    )
+    .expect("exemple normatif F007 BindRole");
+    assert_eq!(f007_bind_role.slot_id, "implementation");
+    assert_eq!(f007_bind_role.role_ref.as_ref().map(|r| r.version), Some(3));
+
+    let f010_publish: PublishIntegrationPayload = from_json_str_strict(
+        r#"{
+            "candidate_id": "candidate-7",
+            "expected_candidate_revision": 4,
+            "target_ref": "refs/heads/integration",
+            "lease_id": "lease-target-9",
+            "lease_epoch": 12,
+            "scope_id": "scope-integration-1"
+        }"#,
+    )
+    .expect("exemple normatif F010 PublishIntegration");
+    assert_eq!(f010_publish.candidate_revision, Some(4));
+    assert_eq!(f010_publish.lease_id.as_deref(), Some("lease-target-9"));
+
+    let f016_report: CreateReportSnapshotPayload = from_json_str_strict(
+        r#"{
+            "subject": {
+                "kind": "mission",
+                "id": "mission-accounts"
+            },
+            "boundary": "current_transactional_snapshot",
+            "sections": ["outcome", "deliverables", "evidence", "discovery", "uncertainties"],
+            "include_model_summary": false,
+            "format": "json"
+        }"#,
+    )
+    .expect("exemple normatif F016 CreateReportSnapshot");
+    assert_eq!(
+        f016_report.boundary.as_deref(),
+        Some("current_transactional_snapshot")
+    );
+    assert_eq!(f016_report.include_model_summary, Some(false));
+
+    // Payloads TUI exacts (settings.rs, automations.rs, reports.rs, agents.rs, workspaces.rs, terminals.rs)
+    let tui_connect: ConnectAccountPayload = from_json_str_strict(
+        r#"{"account_id":"acc-1","provider":"google_drive","auth_mode":"oauth_pkce"}"#,
+    )
+    .expect("payload TUI ConnectAccount");
+    assert_eq!(tui_connect.auth_mode.as_deref(), Some("oauth_pkce"));
+
+    let tui_test_conn: TestConnectorAccountPayload = from_json_str_strict(
+        r#"{"account_id":"acc-1","provider":"google_drive","auth_mode":"oauth_pkce"}"#,
+    )
+    .expect("payload TUI TestConnectorAccount");
+    assert_eq!(
+        tui_test_conn.provider,
+        Some(ConnectorProviderKind::GoogleDrive)
+    );
+
+    let tui_eval_auto: EvaluateAutomationDraftPayload = from_json_str_strict(
+        r#"{"template_id":"tpl-1","target":"fixture","model_policy":"forbidden","dry_run":true}"#,
+    )
+    .expect("payload TUI EvaluateAutomationDraft");
+    assert_eq!(tui_eval_auto.template_id.as_deref(), Some("tpl-1"));
+    assert_eq!(tui_eval_auto.model_policy, Some(ModelPolicy::Forbidden));
+
+    let tui_accept_step: AcceptStepPayload =
+        from_json_str_strict(r#"{"step_reason":"Validation TUI"}"#)
+            .expect("payload TUI AcceptStep avec alias step_reason");
+    assert_eq!(tui_accept_step.reason.as_deref(), Some("Validation TUI"));
+
+    let tui_repair: RepairAutomationPayload = from_json_str_strict(r#"{"report_id":"rep-42"}"#)
+        .expect("payload TUI RepairAutomation avec alias report_id");
+    assert_eq!(tui_repair.source_report_id.as_deref(), Some("rep-42"));
+
+    let ag_id = AgentId::from_u128(99);
+    let tui_interrupt: RequestInterruptionPayload =
+        from_json_str_strict(&format!(r#"{{"agent_id":"{ag_id}"}}"#))
+            .expect("payload TUI RequestInterruption");
+    assert_eq!(tui_interrupt.agent_id, Some(ag_id));
+
+    let tui_reassign: RequestAgentReassignmentPayload =
+        from_json_str_strict(&format!(r#"{{"agent_id":"{ag_id}"}}"#))
+            .expect("payload TUI RequestAgentReassignment");
+    assert_eq!(tui_reassign.agent_id, Some(ag_id));
+
+    let tui_retire: RetireWorktreePayload =
+        from_json_str_strict(r#"{"worktree_id":"wt-9","path":"/workspace/wt-9"}"#)
+            .expect("payload TUI RetireWorktree");
+    assert_eq!(tui_retire.path.as_deref(), Some("/workspace/wt-9"));
+
+    let tui_diff: GetWorkspaceDiffQuery =
+        from_json_str_strict(r#"{"repo_id":"repo-main"}"#).expect("payload TUI GetWorkspaceDiff");
+    assert_eq!(tui_diff.repo_id.as_deref(), Some("repo-main"));
+
+    let act_id = ActionId::from_u128(101);
+    let tui_reconcile: ReconcileActionPayload = from_json_str_strict(&format!(
+        r#"{{
+            "action_id": "{act_id}",
+            "outcome": "observation_unavailable",
+            "reason": "Réconciliation explicite demandée via TUI"
+        }}"#
+    ))
+    .expect("payload TUI ReconcileAction observation_unavailable");
+    assert_eq!(
+        tui_reconcile.outcome,
+        Some(ReconcileActionOutcome::ObservationUnavailable)
+    );
 }

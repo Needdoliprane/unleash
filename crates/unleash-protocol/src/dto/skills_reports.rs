@@ -3,14 +3,28 @@
 //! (`RecordClaim`/`RecordObservation`/`RecordJudgment`), découverte/dépendances/connaissance,
 //! espaces de travail, rapports, activité et preuves (43 opérations : 21 commandes, 22 requêtes).
 
-use serde::{Deserialize, Serialize};
+use serde::de;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use unleash_domain::{
-    ActionId, DiscoveryReceiptId, EvidenceId, MissionId, ProjectId, PublicationState, ReceiptId,
-    RegistryVersionId, RunId, Sequence, Sha256Digest, StreamId,
+    ActionId, DiscoveryReceiptId, EvidenceId, MissionId, ProjectId, ReceiptId, RegistryVersionId,
+    RunId, Sequence, Sha256Digest, StreamId,
 };
 
 use crate::dto::{ScopeKind, TypedRef};
 use crate::envelopes::EventEnvelope;
+
+/// État de publication d'une version immuable du registre (`registry_versions.publication_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PublishedVersionState {
+    /// Version publiée et sélectionnable.
+    Published,
+    /// Version dépréciée (usages historiques conservés).
+    Deprecated,
+    /// Version révoquée.
+    Revoked,
+}
 
 // ---------------------------------------------------------------------------
 // Énumérations partagées Skills/Rôles, Preuves, Connaissance & Rapports
@@ -551,7 +565,7 @@ pub struct RegistryVersionProjection {
     /// Empreinte SHA-256 du contenu immuable.
     pub content_hash: Sha256Digest,
     /// État de publication (`published`, `deprecated`, `revoked`).
-    pub status: PublicationState,
+    pub status: PublishedVersionState,
     /// Principal auteur.
     pub author_principal_id: String,
     /// Reçu de discovery préalable.
@@ -699,6 +713,9 @@ pub struct VersionDiffResponse {
     pub right_ref: String,
     /// Changements paginés.
     pub entries: Vec<VersionDiffEntry>,
+    /// Lignes de diff unifié optionnelles pour affichage direct (TUI/GUI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
     /// Sections manquantes ou indisponibles.
     pub missing_sections: Vec<String>,
     /// Indique si le diff a été tronqué.
@@ -785,30 +802,57 @@ pub struct ExportReportPayload {
 // Canal worker authentifié uniquement : RecordClaim / RecordObservation / RecordJudgment (25..27)
 // ---------------------------------------------------------------------------
 
-/// Sujet typé référencé par un claim ou un jugement (`contract-claim.schema.json`).
+/// Nature du snapshot porté par `ClaimSnapshotRef` (`expected-test-execution.schema.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ClaimSnapshotKind {
+    /// Arbre Git cohérent (`capture_consistency=git_tree_coherent`).
+    GitTree,
+    /// Toute autre entrée de `source_snapshots` (Git dirty, `file_snapshot`, `resource_snapshot`).
+    SourceSnapshot,
+    /// Révision immuable de données `AutomationDataRevision`.
+    DataSnapshot,
+}
+
+/// Référence immuable de snapshot dans `ClaimSubjectRef` (`expected-test-execution.schema.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimSnapshotRef {
+    /// Catégorie du snapshot (`git_tree`, `source_snapshot`, `data_snapshot`).
+    pub kind: ClaimSnapshotKind,
+    /// Identifiant résolu du snapshot.
+    pub id: String,
+    /// Empreinte SHA-256 hexadécimale minuscule (64 caractères) du manifeste canonique.
+    pub sha256: String,
+}
+
+/// Sujet typé référencé par un claim ou un jugement (`expected-test-execution.schema.json#/$defs/subject`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimSubjectRef {
-    /// Catégorie du sujet (`run`, `step`, `task`, `action`, `mission`).
-    pub kind: String,
-    /// Identifiant exact du sujet.
-    pub id: String,
-    /// Révision observée si applicable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<u64>,
+    /// Identifiant exact du sujet (ex. `candidate-7`).
+    pub subject_id: String,
+    /// Révision exacte du sujet.
+    pub subject_revision: u64,
+    /// Identifiant de la portée.
+    pub scope_id: String,
+    /// Révision exacte de la portée.
+    pub scope_revision: u64,
+    /// Référence immuable du snapshot associé.
+    pub snapshot_ref: ClaimSnapshotRef,
 }
 
-/// Référence exacte d'expectation vérifiable (`exact_ref`).
+/// Référence exacte d'expectation vérifiable (`expected-test-execution.schema.json#/$defs/exact_ref`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactExpectationRef {
-    /// Identifiant de l'expectation.
+    /// Identifiant de l'expectation (ex. `workspace-tests`).
     pub id: String,
-    /// Version exacte.
-    pub version: u32,
-    /// Empreinte SHA-256 vérifiable si présente.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<Sha256Digest>,
+    /// Numéro de version exact (>= 1).
+    pub version: u64,
+    /// Empreinte SHA-256 hexadécimale minuscule (64 caractères) du manifeste canonique.
+    pub sha256: String,
 }
 
 /// Référence fermée de prédicat observable v1 (`process.exit_code` ou `test.expectation_satisfied`).
@@ -821,42 +865,162 @@ pub struct ObservablePredicateRef {
     pub version: u32,
 }
 
-/// Proposition fermée portée par un `RecordClaim` (`contract-claim.schema.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+/// Proposition observable fermée V1 (`contract-claim.schema.json`), couplant strictement
+/// chaque prédicat au type de sa valeur déclarée.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum ClaimProposition {
-    /// Proposition observable structurée (code de sortie ou satisfaction d'expectation de test).
-    Observable {
-        /// Prédicat fermé v1.
-        predicate_ref: ObservablePredicateRef,
+pub enum ObservableClaimProposition {
+    /// Prédicat fermé `process.exit_code` (version 1) -> code de sortie `i32`.
+    ProcessExitCode {
         /// Référence exacte de l'expectation.
         expectation_ref: ExactExpectationRef,
         /// Identifiant de binding d'exécution.
         execution_binding_id: String,
-        /// Valeur déclarée (entier `i32` pour `process.exit_code` ou booléen pour `test.expectation_satisfied`).
-        asserted_value: serde_json::Value,
+        /// Code de sortie entier déclaré (`i32`).
+        asserted_value: i32,
     },
+    /// Prédicat fermé `test.expectation_satisfied` (version 1) -> booléen `bool`.
+    TestExpectationSatisfied {
+        /// Référence exacte de l'expectation.
+        expectation_ref: ExactExpectationRef,
+        /// Identifiant de binding d'exécution.
+        execution_binding_id: String,
+        /// Satisfaction booléenne déclarée.
+        asserted_value: bool,
+    },
+}
+
+/// Proposition fermée portée par un `RecordClaim` (`contract-claim.schema.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClaimProposition {
+    /// Proposition observable fermée V1 (`process.exit_code` v1 ou `test.expectation_satisfied` v1).
+    Observable(ObservableClaimProposition),
     /// Déclaration qualitative (toujours évaluée `unknown` pour sa vérité observable).
     Qualitative,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RawClaimProposition {
+    Observable {
+        predicate_ref: ObservablePredicateRef,
+        expectation_ref: ExactExpectationRef,
+        execution_binding_id: String,
+        asserted_value: serde_json::Value,
+    },
+    // Variante struct vide requise pour que `#[serde(deny_unknown_fields)]`
+    // rejette tout champ inconnu sur `{"kind":"qualitative", ...}` (limitation serde sur variante unité).
+    Qualitative {},
+}
+
+impl Serialize for ClaimProposition {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let raw = match self {
+            Self::Observable(ObservableClaimProposition::ProcessExitCode {
+                expectation_ref,
+                execution_binding_id,
+                asserted_value,
+            }) => RawClaimProposition::Observable {
+                predicate_ref: ObservablePredicateRef {
+                    id: String::from("process.exit_code"),
+                    version: 1,
+                },
+                expectation_ref: expectation_ref.clone(),
+                execution_binding_id: execution_binding_id.clone(),
+                asserted_value: serde_json::Value::from(*asserted_value),
+            },
+            Self::Observable(ObservableClaimProposition::TestExpectationSatisfied {
+                expectation_ref,
+                execution_binding_id,
+                asserted_value,
+            }) => RawClaimProposition::Observable {
+                predicate_ref: ObservablePredicateRef {
+                    id: String::from("test.expectation_satisfied"),
+                    version: 1,
+                },
+                expectation_ref: expectation_ref.clone(),
+                execution_binding_id: execution_binding_id.clone(),
+                asserted_value: serde_json::Value::from(*asserted_value),
+            },
+            Self::Qualitative => RawClaimProposition::Qualitative {},
+        };
+        raw.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClaimProposition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawClaimProposition::deserialize(deserializer)?;
+        match raw {
+            RawClaimProposition::Qualitative {} => Ok(Self::Qualitative),
+            RawClaimProposition::Observable {
+                predicate_ref,
+                expectation_ref,
+                execution_binding_id,
+                asserted_value,
+            } => match (predicate_ref.id.as_str(), predicate_ref.version) {
+                ("process.exit_code", 1) => {
+                    let code = asserted_value
+                        .as_i64()
+                        .and_then(|v| i32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            de::Error::custom(
+                                "process.exit_code v1 exige un entier i32 pour asserted_value",
+                            )
+                        })?;
+                    Ok(Self::Observable(
+                        ObservableClaimProposition::ProcessExitCode {
+                            expectation_ref,
+                            execution_binding_id,
+                            asserted_value: code,
+                        },
+                    ))
+                }
+                ("test.expectation_satisfied", 1) => {
+                    let satisfied = asserted_value.as_bool().ok_or_else(|| {
+                        de::Error::custom(
+                            "test.expectation_satisfied v1 exige un booléen pour asserted_value",
+                        )
+                    })?;
+                    Ok(Self::Observable(
+                        ObservableClaimProposition::TestExpectationSatisfied {
+                            expectation_ref,
+                            execution_binding_id,
+                            asserted_value: satisfied,
+                        },
+                    ))
+                }
+                (id, version) => Err(de::Error::custom(format!(
+                    "Prédicat observable non reconnu ou version invalide : {id}@{version}"
+                ))),
+            },
+        }
+    }
+}
+
 /// Charge utile fermée de la commande worker-only `RecordClaim` (F008/F016, R7).
 ///
-/// `claim_id` et `author_ref` sont toujours attribués côté serveur depuis le canal worker authentifié.
+/// Correspond à `contract-claim.schema.json` sans `claim_id` ni `author_ref`,
+/// qui sont attribués côté serveur depuis le canal worker authentifié.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordClaimPayload {
     /// Version de schéma du claim (`unleash.contract-claim.v1`).
     pub schema_version: String,
-    /// Sujet visé par la déclaration.
+    /// Sujet visé par la déclaration (`SubjectRef`).
     pub subject: ClaimSubjectRef,
     /// Énoncé textuel informatif (ne produit aucun prédicat exécutable).
     pub statement: String,
-    /// Proposition typée (observable fermée ou qualitative).
+    /// Proposition typée (observable fermée V1 ou qualitative).
     pub proposition: ClaimProposition,
-    /// Identifiants d'observations candidats invoqués (sans autorité propre).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Identifiants d'observations candidats invoqués (clé requise par `contract-claim.schema.json`).
     pub observation_ids: Vec<String>,
     /// Run associé si applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1231,17 +1395,36 @@ pub struct SearchKnowledgeResponse {
 // Rapports, Activité, Preuves & Événements (37..43)
 // ---------------------------------------------------------------------------
 
+/// Sujet ciblé par `CreateReportSnapshot` (`F016/interfaces.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportSubjectRef {
+    /// Catégorie du sujet (`project`, `mission`, `run`, `goal`, `automation`).
+    pub kind: String,
+    /// Identifiant exact du sujet.
+    pub id: String,
+}
+
 /// Charge utile fermée de la commande `CreateReportSnapshot` (F003/F016).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateReportSnapshotPayload {
+    /// Sujet structuré (`F016/interfaces.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<ReportSubjectRef>,
+    /// Frontière transactionnelle demandée (`current_transactional_snapshot` en V1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<String>,
+    /// Indique si un résumé dérivé par modèle est explicitement demandé (`false` par défaut).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_model_summary: Option<bool>,
     /// Portée résumée du rapport (`project`, `run`, `mission`, `automation`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
-    /// Catégorie exacte du sujet.
+    /// Catégorie exacte du sujet (forme plate optionnelle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_kind: Option<String>,
-    /// Identifiant exact du sujet.
+    /// Identifiant exact du sujet (forme plate optionnelle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_id: Option<String>,
     /// Format cible (`json`, `markdown`, `html`).
@@ -1358,6 +1541,12 @@ pub struct ReportSummaryItem {
     pub scope: String,
     /// Statut.
     pub status: String,
+    /// Verdict agrégé optionnel pour affichage synthétique.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    /// Synthèse de coût estimé/engagé/confirmé si disponible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_summary: Option<String>,
     /// Format.
     pub format: ReportFormat,
     /// Révision.

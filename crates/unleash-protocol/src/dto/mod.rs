@@ -45,19 +45,6 @@ pub enum IsolationMode {
     Strict,
 }
 
-/// Niveau de couverture d'une liste ou d'un inventaire retourné par le daemon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum CoverageKind {
-    /// Toutes les sources éligibles ont été observées.
-    Complete,
-    /// Une partie des sources n'était pas observable ou a été tronquée.
-    Partial,
-    /// L'état de couverture ne peut pas être établi.
-    Unknown,
-}
-
 /// Sévérité structurée d'un diagnostic de brouillon ou de validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

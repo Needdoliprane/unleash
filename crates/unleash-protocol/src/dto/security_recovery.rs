@@ -5,11 +5,29 @@
 
 use serde::{Deserialize, Serialize};
 use unleash_domain::{
-    ActionId, BackupId, EvidenceId, InvocationId, ManifestId, ReconcileOutcome, SecretRef,
-    Sha256Digest,
+    ActionId, BackupId, EvidenceId, InvocationId, ManifestId, SecretRef, Sha256Digest,
 };
 
 use crate::dto::{RevocationScope, ScopeKind};
+
+/// Issue factuelle admise sur la commande `ReconcileAction` (F018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ReconcileActionOutcome {
+    /// Succès certain et prouvé de l'effet.
+    ConfirmedSuccess,
+    /// Échec certain sans aucun effet externe accompli.
+    ConfirmedFailureNoEffect,
+    /// L'opération distante est toujours en cours d'exécution active.
+    StillRunning,
+    /// Conflit détecté avec un autre acteur ou une modification concurrente.
+    Conflict,
+    /// Issue toujours indéterminée après examen des preuves.
+    Unknown,
+    /// Observation locale ou distante indisponible au moment de la réconciliation.
+    ObservationUnavailable,
+}
 
 // ---------------------------------------------------------------------------
 // Énumérations normatives Sécurité, Secrets & Maintenance (F017/F018)
@@ -253,9 +271,9 @@ pub struct RevokeSubjectPayload {
 pub struct ReconcileActionPayload {
     /// Action ciblée en attente de réconciliation.
     pub action_id: ActionId,
-    /// Issue factuellement observée si déjà classée.
+    /// Issue factuellement observée si déjà classée (`confirmed_success`, `confirmed_failure_no_effect`, `still_running`, `conflict`, `unknown`, `observation_unavailable`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<ReconcileOutcome>,
+    pub outcome: Option<ReconcileActionOutcome>,
     /// Preuve immuable d'observation rattachée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_evidence_id: Option<EvidenceId>,

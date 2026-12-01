@@ -17,7 +17,7 @@ use unleash_protocol::{
 pub enum Capability {
     /// Capacité octroyée après vérification de la preuve de cette incarnation.
     Administer,
-    /// Lecture de diagnostic (`GetDaemonStatus`, `GetHealth`).
+    /// Lecture de diagnostic public (`GetDaemonStatus`).
     QueryDaemonDiagnostic,
     /// Lecture de projections et reçus (`GetStateSnapshot`, `GetCommandReceipt`, `SubscribeEvents`).
     QueryState,
@@ -491,6 +491,16 @@ pub fn authorize_command(
             .with_command_id(cmd.command_id));
         }
     } else {
+        if session.client_kind == ClientKind::Worker {
+            return Err(IpcError::from_reason(
+                ReasonCode::OperationNotAuthorized,
+                format!(
+                    "Commande administrative refusée au canal worker pour '{}'",
+                    cmd.command_type
+                ),
+            )
+            .with_command_id(cmd.command_id));
+        }
         if !session.capabilities.contains(&Capability::Administer) {
             return Err(IpcError::from_reason(
                 ReasonCode::OperationNotAuthorized,
@@ -1062,5 +1072,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn probe_client_limited_to_public_diagnostic_only() {
+        let proof = AdminProof::from_bytes([0xEF; 32]);
+        let verifier = AdministrativeAuthVerifier {
+            inner: Arc::new(PeerUidAuthVerifier),
+            expected: proof.clone(),
+        };
+
+        for supplied_proof in [None, Some(proof)] {
+            let probe = verifier
+                .authenticate_peer(
+                    local_peer(),
+                    &HelloRequest {
+                        protocol_version: ProtocolVersion,
+                        client_kind: ClientKind::Probe,
+                        client_version: String::from("0.1.0"),
+                        capabilities: Vec::new(),
+                        admin_proof: supplied_proof,
+                    },
+                )
+                .unwrap();
+
+            assert!(probe.actor_ref.starts_with("probe:uid:"));
+            assert_eq!(probe.capabilities.len(), 1);
+            assert!(
+                probe
+                    .capabilities
+                    .contains(&Capability::QueryDaemonDiagnostic)
+            );
+            assert!(authorize_query(&probe, &make_query("GetDaemonStatus")).is_ok());
+
+            for denied_q in [
+                "GetHealth",
+                "ListProjects",
+                "GetOverview",
+                "InspectRecovery",
+            ] {
+                assert_eq!(
+                    authorize_query(&probe, &make_query(denied_q))
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::CapabilityDenied,
+                    "Probe doit être refusé sur la requête {denied_q}"
+                );
+            }
+            for denied_cmd in ["RecordClaim", "CreateProject", "StopDaemon", "SetPolicy"] {
+                assert_eq!(
+                    authorize_command(&probe, &make_command(denied_cmd))
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::CapabilityDenied,
+                    "Probe doit être refusé sur la commande {denied_cmd}"
+                );
+            }
+            let sub = SubscribeEventsRequest {
+                stream_id: StreamId::from_u128(1),
+                after_sequence: Sequence::new(0),
+                project_id: None,
+                aggregate_id: None,
+                batch_limit: 16,
+            };
+            assert_eq!(
+                authorize_subscription(&probe, &sub).unwrap_err().code,
+                ErrorCode::CapabilityDenied
+            );
+        }
+
+        // Défense en profondeur : même avec Administer injecté à tort, un Worker reste refusé
+        // sur toute commande administrative.
+        let mut tampered_worker = worker_session(false);
+        tampered_worker.capabilities.insert(Capability::Administer);
+        tampered_worker.capabilities.insert(Capability::StopDaemon);
+        assert_eq!(
+            authorize_command(&tampered_worker, &make_command("StopDaemon"))
+                .unwrap_err()
+                .code,
+            ErrorCode::CapabilityDenied
+        );
     }
 }

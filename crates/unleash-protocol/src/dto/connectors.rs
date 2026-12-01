@@ -183,6 +183,9 @@ pub struct ConnectAccountPayload {
     /// Profil client OAuth (`ovpt_official`, `bring_your_own`, `internal_token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_profile: Option<ConnectorClientProfile>,
+    /// Mode d'authentification déclaré par le client (`oauth_pkce`, `secret_ref`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
     /// Référence de profil de distribution ou de configuration si applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_ref: Option<String>,
@@ -234,6 +237,16 @@ pub struct TestConnectorAccountPayload {
     /// Identifiant du compte si distinct de `aggregate_id`.
     #[serde(default, alias = "account_id", skip_serializing_if = "Option::is_none")]
     pub connector_account_id: Option<String>,
+    /// Fournisseur documentaire si précisé par le client.
+    #[serde(
+        default,
+        alias = "provider_kind",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider: Option<ConnectorProviderKind>,
+    /// Mode d'authentification observé par le client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
     /// Confirme que le test reste strictement borné sans crawl global.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounded_check: Option<bool>,
