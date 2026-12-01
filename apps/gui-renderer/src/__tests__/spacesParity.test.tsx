@@ -505,16 +505,22 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(savePayload.text).toContain("workflow sample");
 
     await user.click(screen.getByRole("button", { name: /Valider brouillon/i }));
-    expect(transport.commands("ValidateWorkflowDraft")[0]?.request).toMatchObject({
+    const validateCmd = transport.commands("ValidateWorkflowDraft")[0];
+    expect(validateCmd?.request).toMatchObject({
       project_id: PROJECT_ID,
       expected_revision: 0,
       payload: {
+        draft_id: createCmd?.request.aggregate_id,
         draft_revision: 2,
         catalogue_snapshot_ref: null,
       },
     });
+    expect(validateCmd?.request.aggregate_id).not.toBe(createCmd?.request.aggregate_id);
 
-    await user.type(screen.getByLabelText(/ID rapport de validation/i), VALIDATION_REPORT_ID);
+    const reportInput = screen.getByLabelText(/ID rapport de validation/i);
+    expect(reportInput).toHaveValue(validateCmd?.request.aggregate_id);
+    await user.clear(reportInput);
+    await user.type(reportInput, VALIDATION_REPORT_ID);
     await user.type(screen.getByLabelText(/Digest normalisé/i), NORMALIZED_DIGEST);
     await user.click(screen.getByRole("button", { name: /Publier version/i }));
     expect(transport.commands("PublishWorkflowVersion")[0]?.request.payload).toMatchObject({
@@ -1224,6 +1230,11 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
         isolation_mode: "strict",
       },
     });
+
+    await user.selectOptions(screen.getByLabelText(/Mode d'isolation cible/i), "standard");
+    expect(
+      screen.getByRole("button", { name: /Appliquer isolation standard \(SetPolicy\)/i }),
+    ).toBeInTheDocument();
 
     // Onglet Secrets natifs : déclencheur BeginSecretImport uniquement
     await user.click(screen.getByRole("button", { name: /Secrets natifs/i }));

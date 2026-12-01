@@ -103,6 +103,8 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
   const cmd = useSpaceCommand(transport, (op, receipt) => {
     if (op === "CreateWorkflowDraft" || op === "SaveWorkflowDraft") {
       setDraftRevision(receipt.new_revision > 0 ? receipt.new_revision : 1);
+    } else if (op === "ValidateWorkflowDraft" && isValidUuid(receipt.aggregate_id)) {
+      setValidationReportId(receipt.aggregate_id);
     }
     refresh();
   });
@@ -332,7 +334,7 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
             }
             void cmd.submit("ValidateWorkflowDraft", {
               projectId: activeProject,
-              aggregateId: draftId,
+              aggregateId: newUuid(),
               expectedRevision: 0,
               payload: {
                 draft_id: draftId,

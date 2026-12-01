@@ -400,7 +400,7 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
             }
           }}
         >
-          Appliquer isolation strict (SetPolicy)
+          Appliquer isolation {targetIsolation} (SetPolicy)
         </Button>
         <Button
           className="control-button"
