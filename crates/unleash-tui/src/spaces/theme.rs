@@ -13,9 +13,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use unleash_domain::{AuthorityGeneration, CommandId, ProjectId, RequestId, Revision};
-use unleash_protocol::{
-    CommandEnvelope, IpcError, OperationName, ProtocolVersion, ReceiptState,
-};
+use unleash_protocol::{CommandEnvelope, IpcError, OperationName, ProtocolVersion, ReceiptState};
 use uuid::Uuid;
 
 use crate::backend::{BackendCommand, BackendUpdate};
