@@ -29,8 +29,8 @@ use unleash_client::{
 };
 use unleash_domain::{
     ActorId, AgentId, AgentLevel, AuthorityGeneration, BackupId, CommandId, DaemonEpoch, DaemonMode,
-    EvidenceId, InvocationId, InvocationState, LeaseId, MissionId, PoolId, RequestId,
-    ReservationId, Revision, Sha256Digest, WaitReason,
+    Fence, InvocationId, InvocationState, LeaseId, MissionId, PoolId, RequestId, ReservationId,
+    Revision, Sha256Digest, WaitReason,
 };
 use unleash_platform::{
     PlatformError, current_boot_identity, effective_uid, inspect_process_identity,
@@ -1506,14 +1506,14 @@ async fn fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_a
         lease_id,
         authority_generation: auth,
         daemon_epoch: DaemonEpoch::new(proj.attempts[0].daemon_epoch),
-        fence,
+        fence: Fence::new(fence),
         boot_identity,
-        checkpoint_published: EvidenceId::from_u128(0xE007_0001),
-        local_model_quiescent: EvidenceId::from_u128(0xE007_0002),
-        continuation_neutralized: EvidenceId::from_u128(0xE007_0003),
-        resources_disposed: EvidenceId::from_u128(0xE007_0004),
+        checkpoint_published: Uuid::from_u128(0xE007_0001),
+        local_model_quiescent: Uuid::from_u128(0xE007_0002),
+        continuation_neutralized: Uuid::from_u128(0xE007_0003),
+        resources_disposed: Uuid::from_u128(0xE007_0004),
     };
-    let proof_rows: [(&str, EvidenceId); 4] = [
+    let proof_rows: [(&str, Uuid); 4] = [
         ("checkpoint-published", proofs.checkpoint_published),
         ("local-model-quiescent", proofs.local_model_quiescent),
         ("continuation-neutralized", proofs.continuation_neutralized),
