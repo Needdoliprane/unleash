@@ -13,6 +13,7 @@ use ratatui::text::Line;
 use serde_json::{Map, Value, json};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::OperationName;
+use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::editor::TuiEditor;
@@ -300,6 +301,10 @@ pub(crate) fn parse_guided_templates(result: &Value) -> Option<Vec<GuidedTemplat
 pub struct DryRunSummary {
     /// Identifiant du draft évalué.
     pub draft_id: String,
+    /// Identifiant de l'étape humaine suspendue (`step_instances.step_id`) si présent.
+    pub step_id: Option<String>,
+    /// Identifiant du run associé si présent.
+    pub run_id: Option<String>,
     /// Cible déclarée (`fixture`, `test`, `live`).
     pub target: String,
     /// Verdict (`ready`, `invalid_csv`, `waiting_evidence`).
@@ -558,93 +563,106 @@ impl AutomationsState {
                     self.selected_template = 0;
                     self.load_state = SpaceLoadState::Ready;
                 }
-                None
             }
-            OperationName::SearchAutomations => {
-                if let Some(arr) = result
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array())
-                {
-                    self.published_automations = arr
-                        .iter()
-                        .filter_map(|item| item.get("automation_id").and_then(Value::as_str))
-                        .map(sanitize_single_line)
-                        .collect();
-                    self.load_state = SpaceLoadState::Ready;
-                }
-                None
-            }
-            OperationName::GetAutomationDataRevision => {
-                self.csv_revision_digest = result
-                    .get("digest")
-                    .and_then(Value::as_str)
-                    .map(sanitize_single_line);
-                if let Some(errs) = result.get("errors").and_then(Value::as_array) {
-                    self.csv_diagnostics = errs
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(sanitize_single_line)
-                        .collect();
-                }
-                self.load_state = SpaceLoadState::Ready;
-                None
-            }
-            OperationName::GetAutomationEvaluation => {
-                self.dry_run = Some(DryRunSummary {
-                    draft_id: result
-                        .get("draft_id")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("draft"), sanitize_single_line),
-                    target: result
-                        .get("target")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("fixture"), sanitize_single_line),
-                    verdict: result
-                        .get("verdict")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("pending"), sanitize_single_line),
-                    detail: result
-                        .get("detail")
-                        .and_then(Value::as_str)
-                        .map_or_else(String::new, sanitize_single_line),
-                    revision: Revision::new(
-                        result.get("revision").and_then(Value::as_u64).unwrap_or(0),
-                    ),
-                });
-                self.load_state = SpaceLoadState::Ready;
-                None
-            }
-            OperationName::GetWorkflowDraft => {
-                if let Some(id) = result.get("draft_id").and_then(Value::as_str) {
-                    self.workflow_draft.draft_id = Some(sanitize_single_line(id));
-                }
-                if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
-                    self.workflow_draft.draft_revision = Revision::new(rev);
-                }
-                if let Some(text) = result.get("text").and_then(Value::as_str) {
-                    text.clone_into(&mut self.workflow_draft.draft_text);
-                }
-                self.load_state = SpaceLoadState::Ready;
-                None
-            }
-            OperationName::GetWorkflowValidation => {
-                self.workflow_draft.validation_report_id = result
-                    .get("validation_report_id")
-                    .and_then(Value::as_str)
-                    .map(sanitize_single_line);
-                self.workflow_draft.normalized_digest = result
-                    .get("normalized_digest")
-                    .and_then(Value::as_str)
-                    .map(sanitize_single_line);
-                if let Some(st) = result.get("status").and_then(Value::as_str) {
-                    self.workflow_draft.validation_status = sanitize_single_line(st);
-                }
-                self.load_state = SpaceLoadState::Ready;
-                None
-            }
-            _ => None,
+            OperationName::SearchAutomations => self.project_search_automations(result),
+            OperationName::GetAutomationDataRevision => self.project_data_revision(result),
+            OperationName::GetAutomationEvaluation => self.project_dry_run_evaluation(result),
+            OperationName::GetWorkflowDraft => self.project_workflow_draft(result),
+            OperationName::GetWorkflowValidation => self.project_workflow_validation(result),
+            _ => {}
         }
+        None
+    }
+
+    fn project_search_automations(&mut self, result: &Value) {
+        if let Some(arr) = result
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        {
+            self.published_automations = arr
+                .iter()
+                .filter_map(|item| item.get("automation_id").and_then(Value::as_str))
+                .map(sanitize_single_line)
+                .collect();
+            self.load_state = SpaceLoadState::Ready;
+        }
+    }
+
+    fn project_data_revision(&mut self, result: &Value) {
+        self.csv_revision_digest = result
+            .get("digest")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
+        if let Some(errs) = result.get("errors").and_then(Value::as_array) {
+            self.csv_diagnostics = errs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(sanitize_single_line)
+                .collect();
+        }
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_dry_run_evaluation(&mut self, result: &Value) {
+        self.dry_run = Some(DryRunSummary {
+            draft_id: result
+                .get("draft_id")
+                .and_then(Value::as_str)
+                .map_or_else(|| String::from("draft"), sanitize_single_line),
+            step_id: result
+                .get("step_id")
+                .and_then(Value::as_str)
+                .map(sanitize_single_line),
+            run_id: result
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(sanitize_single_line),
+            target: result
+                .get("target")
+                .and_then(Value::as_str)
+                .map_or_else(|| String::from("fixture"), sanitize_single_line),
+            verdict: result
+                .get("verdict")
+                .and_then(Value::as_str)
+                .map_or_else(|| String::from("pending"), sanitize_single_line),
+            detail: result
+                .get("detail")
+                .and_then(Value::as_str)
+                .map_or_else(String::new, sanitize_single_line),
+            revision: Revision::new(
+                result.get("revision").and_then(Value::as_u64).unwrap_or(0),
+            ),
+        });
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_workflow_draft(&mut self, result: &Value) {
+        if let Some(id) = result.get("draft_id").and_then(Value::as_str) {
+            self.workflow_draft.draft_id = Some(sanitize_single_line(id));
+        }
+        if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
+            self.workflow_draft.draft_revision = Revision::new(rev);
+        }
+        if let Some(text) = result.get("text").and_then(Value::as_str) {
+            text.clone_into(&mut self.workflow_draft.draft_text);
+        }
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_workflow_validation(&mut self, result: &Value) {
+        self.workflow_draft.validation_report_id = result
+            .get("validation_report_id")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
+        self.workflow_draft.normalized_digest = result
+            .get("normalized_digest")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
+        if let Some(st) = result.get("status").and_then(Value::as_str) {
+            self.workflow_draft.validation_status = sanitize_single_line(st);
+        }
+        self.load_state = SpaceLoadState::Ready;
     }
 }
 
@@ -806,8 +824,38 @@ fn queue_dry_run_evaluation(state: &mut TuiState) {
         state.status_line = String::from("Aucun gabarit Q-20 sélectionné pour dry-run");
         return;
     };
+    let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
+    let draft = &state.spaces.automations.workflow_draft;
+    let draft_id_opt = draft
+        .draft_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .filter(|u| !u.is_nil());
+    let aggregate_id = draft_id_opt.unwrap_or_else(|| resolve_aggregate_id(None, project_id));
+    let expected_rev = if draft_id_opt.is_some() {
+        draft.draft_revision
+    } else {
+        state.draft_base_revision
+    };
+    let automation_mode = if tpl.model_policy == AutomationModelPolicy::Forbidden.as_str() {
+        "replay"
+    } else {
+        "supervised"
+    };
     let mut payload = Map::new();
+    payload.insert(
+        String::from("draft_id"),
+        Value::String(aggregate_id.to_string()),
+    );
+    payload.insert(
+        String::from("draft_revision"),
+        Value::from(expected_rev.as_u64().max(1)),
+    );
     payload.insert(String::from("template_id"), Value::String(tpl.id.clone()));
+    payload.insert(
+        String::from("automation_mode"),
+        Value::String(String::from(automation_mode)),
+    );
     payload.insert(
         String::from("target"),
         Value::String(String::from("fixture")),
@@ -816,15 +864,13 @@ fn queue_dry_run_evaluation(state: &mut TuiState) {
         String::from("model_policy"),
         Value::String(tpl.model_policy),
     );
-    let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = resolve_aggregate_id(None, project_id);
     let confirm = PendingConfirmation::new(
         OperationName::EvaluateAutomationDraft,
         tpl.id,
         "Évaluer en dry-run sur cible fixture sans effet réel ni StartRun",
         project_id,
         aggregate_id,
-        state.draft_base_revision,
+        expected_rev,
         payload,
     );
     state.status_line = confirm.banner_line();
@@ -837,19 +883,42 @@ fn queue_accept_human_checkpoint(state: &mut TuiState) {
             String::from("Aucun checkpoint humain en attente (AUTOMATION_HUMAN_STEP_REQUIRED)");
         return;
     };
+    let Some(step_uuid) = eval
+        .step_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .filter(|u| !u.is_nil())
+    else {
+        state.status_line = String::from(
+            "AcceptStep bloqué : aucun step_id UUID valide dans le dernier dry-run",
+        );
+        return;
+    };
     let mut payload = Map::new();
+    payload.insert(
+        String::from("step_id"),
+        Value::String(step_uuid.to_string()),
+    );
+    if let Some(rid) = eval
+        .run_id
+        .as_deref()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .filter(|u| !u.is_nil())
+    {
+        payload.insert(String::from("run_id"), Value::String(rid.to_string()));
+    }
+    payload.insert(String::from("step_attempt"), Value::from(1u64));
     payload.insert(
         String::from("reason"),
         Value::String(String::from("AUTOMATION_HUMAN_STEP_REQUIRED")),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = resolve_aggregate_id(Some(&eval.draft_id), project_id);
     let confirm = PendingConfirmation::new(
         OperationName::AcceptStep,
-        eval.draft_id,
+        step_uuid.to_string(),
         "Accepter explicitement l'étape humaine suspendue (AcceptStep)",
         project_id,
-        aggregate_id,
+        step_uuid,
         eval.revision,
         payload,
     );
@@ -1057,8 +1126,12 @@ fn dry_run_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
     }
     if let Some(eval) = &auto.dry_run {
         lines.push(Line::from(format!(
-            "Dry-run {} (cible {}) : {} — {}",
-            eval.draft_id, eval.target, eval.verdict, eval.detail
+            "Dry-run {} (cible {}, step {}) : {} — {}",
+            eval.draft_id,
+            eval.target,
+            eval.step_id.as_deref().unwrap_or("-"),
+            eval.verdict,
+            eval.detail
         )));
     } else {
         lines.push(Line::from(

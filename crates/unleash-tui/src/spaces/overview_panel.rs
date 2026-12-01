@@ -477,14 +477,16 @@ impl OverviewMetaState {
                         | OperationName::GetSetupPreview
                 ) {
                     if let Some(draft) = self.guided_draft.as_mut() {
-                        draft.last_error = Some(msg.clone());
                         if let Some(rev) = error.current_revision {
                             draft.expected_revision = rev;
                         }
-                        if *operation == OperationName::GetSetupPreview {
+                        if *operation == OperationName::GetGuidedSetupValidation {
+                            draft.invalidate_verification();
+                        } else if *operation == OperationName::GetSetupPreview {
                             draft.preview_digest = None;
                             draft.preview = None;
                         }
+                        draft.last_error = Some(msg.clone());
                     }
                 } else {
                     self.load_state = SpaceLoadState::Error(msg.clone());
@@ -514,6 +516,27 @@ impl OverviewMetaState {
                 ) {
                     return Some(status_line);
                 }
+            }
+            CommandOutcome::Receipted(receipt)
+                if matches!(
+                    receipt.state,
+                    ReceiptState::Blocked | ReceiptState::Rejected
+                ) =>
+            {
+                return Some(apply_blocked_guided_receipt(
+                    self.guided_draft.as_mut(),
+                    &tracked.operation,
+                    receipt,
+                    &status_line,
+                ));
+            }
+            CommandOutcome::OutcomeUnknown { reason } => {
+                return Some(apply_unknown_guided_outcome(
+                    self.guided_draft.as_mut(),
+                    &tracked.operation,
+                    reason,
+                    &status_line,
+                ));
             }
             CommandOutcome::Refused(error) => {
                 return Some(apply_refused_guided_command(
@@ -891,13 +914,15 @@ fn apply_completed_guided_receipt(
     } else if op == OperationName::ValidateGuidedSetup.as_str() {
         draft.preview_digest = None;
         draft.preview = None;
+        draft.validation_status = None;
+        draft.validation_errors.clear();
+        draft.missing_prerequisites.clear();
         if let Some(val_id) = receipt
             .result_ref
             .as_deref()
             .and_then(|r| r.strip_prefix("guided-validation:"))
         {
             draft.validation_id = Some(val_id.to_owned());
-            draft.validation_status = Some(String::from("valid"));
         }
         let mut q = Map::new();
         q.insert(String::from("draft_id"), Value::String(did.to_string()));
@@ -915,6 +940,65 @@ fn apply_completed_guided_receipt(
         let _ = request_query(transport, OperationName::GetOverview, proj, Map::new());
         let _ = request_query(transport, OperationName::ListGoals, proj, Map::new());
     }
+}
+
+fn apply_blocked_guided_receipt(
+    draft: Option<&mut GuidedSetupDraftState>,
+    op: &str,
+    receipt: &unleash_protocol::CommandReceipt,
+    status_line: &str,
+) -> String {
+    let Some(draft) = draft else {
+        return status_line.to_owned();
+    };
+    if op == OperationName::CreateGuidedSetupDraft.as_str() {
+        draft.draft_id = None;
+        draft.draft_state = String::from("uncreated");
+        draft.last_error = Some(status_line.to_owned());
+        return status_line.to_owned();
+    }
+    if receipt.new_revision > Revision::INITIAL {
+        draft.expected_revision = receipt.new_revision;
+    }
+    if op == OperationName::ValidateGuidedSetup.as_str()
+        || op == OperationName::ApplyGuidedSetup.as_str()
+    {
+        draft.invalidate_verification();
+        draft.last_error = Some(format!(
+            "{status_line} — Valider puis prévisualiser avant d'appliquer"
+        ));
+        return format!("{op} : {status_line} — Valider puis prévisualiser avant d'appliquer");
+    }
+    draft.last_error = Some(status_line.to_owned());
+    status_line.to_owned()
+}
+
+fn apply_unknown_guided_outcome(
+    draft: Option<&mut GuidedSetupDraftState>,
+    op: &str,
+    reason: &str,
+    status_line: &str,
+) -> String {
+    let Some(draft) = draft else {
+        return status_line.to_owned();
+    };
+    if op == OperationName::CreateGuidedSetupDraft.as_str() {
+        draft.draft_id = None;
+        draft.draft_state = String::from("uncreated");
+        draft.last_error = Some(format!("Issue inconnue : {reason}"));
+        return status_line.to_owned();
+    }
+    if op == OperationName::ValidateGuidedSetup.as_str()
+        || op == OperationName::ApplyGuidedSetup.as_str()
+    {
+        draft.invalidate_verification();
+        draft.last_error = Some(format!(
+            "Issue inconnue ({reason}) — Valider puis prévisualiser avant d'appliquer"
+        ));
+        return status_line.to_owned();
+    }
+    draft.last_error = Some(format!("Issue inconnue : {reason}"));
+    status_line.to_owned()
 }
 
 fn apply_refused_guided_command(
@@ -1008,9 +1092,9 @@ fn handle_confirmed_guided_action(state: &mut TuiState, tag: &str, tracked: &Tra
             if let Some(g) = tracked.envelope.payload.get("goal").and_then(Value::as_str) {
                 draft.goal = sanitize_single_line(g);
             }
-            draft.draft_id = Some(tracked.envelope.aggregate_id);
-            draft.expected_revision = tracked.envelope.expected_revision;
-            draft.draft_state = String::from("draft");
+            draft.draft_id = None;
+            draft.expected_revision = Revision::INITIAL;
+            draft.draft_state = String::from("uncreated");
             meta.guided_draft = Some(draft);
         }
     } else if tag == "save_guided_draft"
@@ -1481,6 +1565,32 @@ fn draw_dashboard_templates(
                 caps,
             );
         }
+    } else if (state.inspector_open || meta.guided_draft.is_some()) && body.height >= 9 {
+        let top_h = 4.max(body.height / 3);
+        let stacked = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(top_h), Constraint::Min(5)])
+            .split(body);
+        if let (Some(top), Some(bot)) = (stacked.first().copied(), stacked.get(1).copied()) {
+            crate::spaces::theme::draw_selectable_list(frame, top, &list, caps);
+            draw_text_panel(
+                frame,
+                bot,
+                " Brouillon, Validation & Aperçu Q-20 ",
+                selected_template_lines(meta),
+                false,
+                caps,
+            );
+        }
+    } else if meta.guided_draft.is_some() {
+        draw_text_panel(
+            frame,
+            body,
+            " Brouillon, Validation & Aperçu Q-20 ",
+            selected_template_lines(meta),
+            false,
+            caps,
+        );
     } else {
         crate::spaces::theme::draw_selectable_list(frame, body, &list, caps);
     }

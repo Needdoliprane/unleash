@@ -548,10 +548,32 @@ impl SettingsState {
     }
 
     /// Projette les réponses backend dans `SettingsState`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn apply_update(&mut self, update: &BackendUpdate) -> Option<String> {
+        self.apply_update_with_transport(update, None)
+    }
+
+    /// Projette les réponses backend et rafraîchit les projections Settings après succès.
+    pub(crate) fn apply_update_with_transport(
+        &mut self,
+        update: &BackendUpdate,
+        transport: Transport<'_>,
+    ) -> Option<String> {
         if let Some(tracked) = self.tracked_command.as_mut()
             && tracked.apply_backend_update(update)
         {
+            if let crate::spaces::theme::CommandOutcome::Receipted(receipt) = &tracked.outcome
+                && receipt.state == unleash_protocol::ReceiptState::Completed
+                && let Ok(op) = tracked.operation.parse::<OperationName>()
+            {
+                emit_settings_refresh_for_op(
+                    transport,
+                    op,
+                    tracked.envelope.project_id,
+                    receipt.aggregate_id,
+                    receipt.new_revision,
+                );
+            }
             return Some(tracked.status_line());
         }
         match update {
@@ -581,6 +603,7 @@ impl SettingsState {
                         | OperationName::ReadGuardHealth
                         | OperationName::ReadPolicySummary
                         | OperationName::ReadSettings
+                        | OperationName::GetSecretReferenceStatus
                 ) =>
             {
                 let msg = format_ipc_error(error);
@@ -599,9 +622,38 @@ impl SettingsState {
             OperationName::ReadGuardHealth => self.project_guard_health(result),
             OperationName::ReadPolicySummary => self.project_policy_summary(result),
             OperationName::ReadSettings => self.project_read_settings(result),
+            OperationName::GetSecretReferenceStatus => self.project_secret_ref_status(result),
             _ => {}
         }
         None
+    }
+
+    fn project_secret_ref_status(&mut self, result: &Value) {
+        let Some(arr) = result
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        else {
+            return;
+        };
+        self.secret_refs = arr
+            .iter()
+            .filter_map(|item| {
+                let ref_id = item.get("secret_ref_id").and_then(Value::as_str)?;
+                let ns = item.get("namespace").and_then(Value::as_str).unwrap_or("-");
+                let tid = item.get("target_id").and_then(Value::as_str).unwrap_or("-");
+                let status = item
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                Some(SecretRefMetadata {
+                    ref_id: sanitize_single_line(ref_id),
+                    scope: sanitize_single_line(&format!("{ns}/{tid}")),
+                    status: sanitize_single_line(status),
+                })
+            })
+            .collect();
+        self.load_state = SpaceLoadState::Ready;
     }
 
     fn project_provider_profiles(&mut self, result: &Value) {
@@ -935,6 +987,88 @@ pub(crate) fn settings_query_target(
             Value::String(String::from("default")),
         );
         (None, payload)
+    }
+}
+
+/// Émet les requêtes de rafraîchissement exactes pour les mutations Settings / Providers / Connectors / Secrets.
+pub(crate) fn emit_settings_refresh_for_op(
+    transport: Transport<'_>,
+    op: OperationName,
+    project_id: Option<ProjectId>,
+    aggregate_id: uuid::Uuid,
+    new_revision: Revision,
+) {
+    match op {
+        OperationName::SetProviderProfile | OperationName::TestProviderProfile => {
+            let mut profiles_q = Map::new();
+            profiles_q.insert(String::from("limit"), Value::from(50));
+            let _ = request_query(
+                transport,
+                OperationName::ListProviderProfiles,
+                project_id,
+                profiles_q,
+            );
+            if !aggregate_id.is_nil() {
+                let mut detail_q = Map::new();
+                detail_q.insert(
+                    String::from("profile_id"),
+                    Value::String(aggregate_id.to_string()),
+                );
+                detail_q.insert(
+                    String::from("profile_version"),
+                    Value::from(new_revision.as_u64().max(1)),
+                );
+                let _ = request_query(
+                    transport,
+                    OperationName::GetProviderProfile,
+                    project_id,
+                    detail_q,
+                );
+            }
+        }
+        OperationName::ConnectAccount
+        | OperationName::CancelAccountConnection
+        | OperationName::DisconnectAccount
+        | OperationName::TestConnectorAccount => {
+            let _ = request_query(
+                transport,
+                OperationName::ListConnectorAccounts,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::SetPolicy => {
+            let _ = request_query(
+                transport,
+                OperationName::ReadPolicySummary,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::ConfigureGuard => {
+            let _ = request_query(transport, OperationName::ReadGuardHealth, None, Map::new());
+        }
+        OperationName::SetSettings => {
+            let (sp, spayload) = settings_query_target(None);
+            let _ = request_query(transport, OperationName::ReadSettings, sp, spayload);
+            let _ = request_query(
+                transport,
+                OperationName::GetOverview,
+                project_id,
+                Map::new(),
+            );
+        }
+        OperationName::SetSecretReference
+        | OperationName::RevokeSecretReference
+        | OperationName::BeginSecretImport => {
+            let _ = request_query(
+                transport,
+                OperationName::GetSecretReferenceStatus,
+                project_id,
+                Map::new(),
+            );
+        }
+        _ => {}
     }
 }
 
