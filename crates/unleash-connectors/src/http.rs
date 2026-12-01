@@ -94,8 +94,8 @@ fn parse_imf_fixdate_epoch_secs(raw: &str) -> Option<i64> {
     if time_parts.next().is_some() || hour >= 24 || minute >= 60 || second > 60 {
         return None;
     }
-    let days = days_from_civil(year, month, day);
-    let secs = days
+    let epoch_days = days_from_civil(year, month, day);
+    let secs = epoch_days
         .saturating_mul(86_400)
         .saturating_add(i64::from(hour) * 3_600)
         .saturating_add(i64::from(minute) * 60)

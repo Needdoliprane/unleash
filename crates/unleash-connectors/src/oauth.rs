@@ -1344,76 +1344,92 @@ fn validate_oidc_claims(
 
     match config.provider {
         ConnectorProvider::GoogleDrive => {
-            let iss_ok = match &config.expected_issuer {
-                Some(expected) => issuer == *expected,
-                None => issuer == "https://accounts.google.com" || issuer == "accounts.google.com",
-            };
-            if !iss_ok {
-                return Err(ConnectorError::Unauthorized {
-                    reason: format!("émetteur Google OIDC invalide : {issuer}"),
-                });
-            }
-            let sub = claims.sub.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-                ConnectorError::Unauthorized {
-                    reason: "claim Google OIDC 'sub' absent".to_owned(),
-                }
-            })?;
-            let binding = ProviderPrincipalBinding::new(
-                ConnectorProvider::GoogleDrive,
-                issuer.clone(),
-                PrincipalSubjectType::User,
-                sub.clone(),
-                None,
-            )?;
-            Ok(ValidatedOidcIdentity {
-                binding,
-                subject: sub,
-                tenant_id: None,
-                issuer,
-                expires_at_secs: exp,
-            })
+            validate_google_oidc_claims(claims, issuer, exp, config)
         }
-        ConnectorProvider::OneDrive => {
-            let tid = claims.tid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-                ConnectorError::Unauthorized {
-                    reason: "claim Microsoft OIDC 'tid' absent".to_owned(),
-                }
-            })?;
-            let oid = claims.oid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-                ConnectorError::Unauthorized {
-                    reason: "claim Microsoft OIDC 'oid' absent".to_owned(),
-                }
-            })?;
-            let expected_issuer = config
-                .expected_issuer
-                .clone()
-                .unwrap_or_else(|| format!("https://login.microsoftonline.com/{tid}/v2.0"));
-            if issuer != expected_issuer {
-                return Err(ConnectorError::Unauthorized {
-                    reason: format!(
-                        "émetteur Microsoft OIDC incohérent avec tid (attendu={expected_issuer}, observé={issuer})"
-                    ),
-                });
-            }
-            let binding = ProviderPrincipalBinding::new(
-                ConnectorProvider::OneDrive,
-                issuer.clone(),
-                PrincipalSubjectType::User,
-                oid.clone(),
-                Some(tid.clone()),
-            )?;
-            Ok(ValidatedOidcIdentity {
-                binding,
-                subject: oid,
-                tenant_id: Some(tid),
-                issuer,
-                expires_at_secs: exp,
-            })
-        }
+        ConnectorProvider::OneDrive => validate_onedrive_oidc_claims(claims, issuer, exp, config),
         ConnectorProvider::Notion => Err(ConnectorError::InvalidConfiguration {
             reason: "Notion n'utilise pas de jeton OIDC".to_owned(),
         }),
     }
+}
+
+fn validate_google_oidc_claims(
+    claims: OidcClaims,
+    issuer: String,
+    exp: u64,
+    config: &OidcValidationConfig,
+) -> Result<ValidatedOidcIdentity, ConnectorError> {
+    let iss_ok = match &config.expected_issuer {
+        Some(expected) => issuer == *expected,
+        None => issuer == "https://accounts.google.com" || issuer == "accounts.google.com",
+    };
+    if !iss_ok {
+        return Err(ConnectorError::Unauthorized {
+            reason: format!("émetteur Google OIDC invalide : {issuer}"),
+        });
+    }
+    let sub = claims.sub.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        ConnectorError::Unauthorized {
+            reason: "claim Google OIDC 'sub' absent".to_owned(),
+        }
+    })?;
+    let binding = ProviderPrincipalBinding::new(
+        ConnectorProvider::GoogleDrive,
+        issuer.clone(),
+        PrincipalSubjectType::User,
+        sub.clone(),
+        None,
+    )?;
+    Ok(ValidatedOidcIdentity {
+        binding,
+        subject: sub,
+        tenant_id: None,
+        issuer,
+        expires_at_secs: exp,
+    })
+}
+
+fn validate_onedrive_oidc_claims(
+    claims: OidcClaims,
+    issuer: String,
+    exp: u64,
+    config: &OidcValidationConfig,
+) -> Result<ValidatedOidcIdentity, ConnectorError> {
+    let tid = claims.tid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        ConnectorError::Unauthorized {
+            reason: "claim Microsoft OIDC 'tid' absent".to_owned(),
+        }
+    })?;
+    let oid = claims.oid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        ConnectorError::Unauthorized {
+            reason: "claim Microsoft OIDC 'oid' absent".to_owned(),
+        }
+    })?;
+    let expected_issuer = config
+        .expected_issuer
+        .clone()
+        .unwrap_or_else(|| format!("https://login.microsoftonline.com/{tid}/v2.0"));
+    if issuer != expected_issuer {
+        return Err(ConnectorError::Unauthorized {
+            reason: format!(
+                "émetteur Microsoft OIDC incohérent avec tid (attendu={expected_issuer}, observé={issuer})"
+            ),
+        });
+    }
+    let binding = ProviderPrincipalBinding::new(
+        ConnectorProvider::OneDrive,
+        issuer.clone(),
+        PrincipalSubjectType::User,
+        oid.clone(),
+        Some(tid.clone()),
+    )?;
+    Ok(ValidatedOidcIdentity {
+        binding,
+        subject: oid,
+        tenant_id: Some(tid),
+        issuer,
+        expires_at_secs: exp,
+    })
 }
 
 fn validate_oidc_audience(

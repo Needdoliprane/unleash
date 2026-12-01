@@ -2507,11 +2507,8 @@ fn assert_secret_redaction_surfaces(
     Ok(grant)
 }
 
-async fn assert_notion_bot_identity_and_unsafe_uri_sanitized(
-    grant: &ConnectorGrant,
-    canary_bearer: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let server = LoopbackHttpDouble::start(Arc::new(|req, idx| {
+async fn start_notion_identity_double() -> Result<LoopbackHttpDouble, std::io::Error> {
+    LoopbackHttpDouble::start(Arc::new(|req, idx| {
         if req.method == "GET" && req.target == "/v1/users/me" {
             if idx == 0 {
                 return DoubleResponse::json(
@@ -2556,7 +2553,14 @@ async fn assert_notion_bot_identity_and_unsafe_uri_sanitized(
         }
         DoubleResponse::DropAfterRead
     }))
-    .await?;
+    .await
+}
+
+async fn assert_notion_bot_identity_and_unsafe_uri_sanitized(
+    grant: &ConnectorGrant,
+    canary_bearer: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let server = start_notion_identity_double().await?;
 
     let notion = NotionConnector::new(ConnectorConfig::for_loopback_test(
         format!("{}/v1", server.base_url),
