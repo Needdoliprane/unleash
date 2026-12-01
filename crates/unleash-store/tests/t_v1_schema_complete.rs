@@ -49,12 +49,102 @@ fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>, rus
     rows.collect()
 }
 
-fn assert_sql_rejected(conn: &Connection, sql: &str, label: &str) {
+fn table_column_defaults(
+    conn: &Connection,
+    table: &str,
+) -> Result<std::collections::BTreeMap<String, Option<String>>, rusqlite::Error> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, Option<String>>(4)?))
+    })?;
+    rows.collect()
+}
+
+fn assert_sql_rejected(conn: &Connection, sql: &str, label: &str, expected_error_substring: &str) {
     let result = conn.execute(sql, []);
     assert!(
         result.is_err(),
         "attendu un rejet SQLite pour `{label}`, mais l'instruction a réussi"
     );
+    if let Err(err) = result {
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expected_error_substring),
+            "rejet SQLite inattendu pour `{label}` : attendu sous-chaîne `{expected_error_substring}`, obtenu `{msg}`"
+        );
+    }
+}
+
+fn assert_enriched_and_extended_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    // Vérifier les enrichissements ADR-23 et l'absence de DEFAULT factices (S3).
+    let guided_defaults = table_column_defaults(conn, "guided_setup_drafts")?;
+    for col in [
+        "name",
+        "project_id",
+        "state",
+        "created_by_actor",
+        "created_at_ms",
+        "saved_at_ms",
+    ] {
+        assert!(
+            guided_defaults.contains_key(col),
+            "colonne enrichie manquante dans guided_setup_drafts : {col}"
+        );
+    }
+    for col in ["created_by_actor", "created_at_ms", "saved_at_ms"] {
+        assert_eq!(
+            guided_defaults.get(col).and_then(Option::as_deref),
+            None,
+            "ADR-23 (S3) : guided_setup_drafts.{col} ne doit pas porter de DEFAULT"
+        );
+    }
+
+    let data_rev_defaults = table_column_defaults(conn, "automation_data_revisions")?;
+    for col in [
+        "parent_data_revision_id",
+        "correction_provenance_ref",
+        "validation_report_id",
+        "created_at_ms",
+    ] {
+        assert!(
+            data_rev_defaults.contains_key(col),
+            "colonne enrichie manquante dans automation_data_revisions : {col}"
+        );
+    }
+    assert_eq!(
+        data_rev_defaults
+            .get("created_at_ms")
+            .and_then(Option::as_deref),
+        None,
+        "ADR-23 (S3) : automation_data_revisions.created_at_ms ne doit pas porter de DEFAULT"
+    );
+
+    // Vérifier les colonnes ajoutées par E4, M2, M4.
+    let conn_cols = table_columns(conn, "connector_account_connections")?;
+    for col in [
+        "profile_ref",
+        "consent_url",
+        "remediation_json",
+        "command_receipt_id",
+    ] {
+        assert!(
+            conn_cols.contains(col),
+            "colonne manquante dans connector_account_connections : {col}"
+        );
+    }
+    let snap_cols = table_columns(conn, "source_snapshots")?;
+    assert!(snap_cols.contains("revision"));
+    let idx_gen_cols = table_columns(conn, "index_generations")?;
+    for col in ["revision", "updated_at_ms", "command_receipt_id"] {
+        assert!(
+            idx_gen_cols.contains(col),
+            "colonne manquante dans index_generations : {col}"
+        );
+    }
+    let sim_cols = table_columns(conn, "workflow_simulations")?;
+    assert!(sim_cols.contains("validation_report_id"));
+    Ok(())
 }
 
 #[test]
@@ -122,34 +212,7 @@ fn t_v1_schema_complete_version_and_all_136_tables_present()
             );
         }
 
-        // Vérifier les enrichissements ADR-23.
-        let guided_cols = table_columns(conn, "guided_setup_drafts")?;
-        for col in [
-            "name",
-            "project_id",
-            "state",
-            "created_by_actor",
-            "created_at_ms",
-            "saved_at_ms",
-        ] {
-            assert!(
-                guided_cols.contains(col),
-                "colonne enrichie manquante dans guided_setup_drafts : {col}"
-            );
-        }
-
-        let data_rev_cols = table_columns(conn, "automation_data_revisions")?;
-        for col in [
-            "parent_data_revision_id",
-            "correction_provenance_ref",
-            "validation_report_id",
-            "created_at_ms",
-        ] {
-            assert!(
-                data_rev_cols.contains(col),
-                "colonne enrichie manquante dans automation_data_revisions : {col}"
-            );
-        }
+        assert_enriched_and_extended_columns(conn)?;
 
         let integrity: String =
             conn.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
@@ -176,7 +239,7 @@ fn t_v1_schema_complete_version_and_all_136_tables_present()
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "Couverture exhaustive positive et négative des 25 nouvelles tables et 2 enrichissements V1"
+    reason = "Couverture exhaustive positive et négative des 25 nouvelles tables, 2 enrichissements, FK et triggers V1"
 )]
 fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -189,7 +252,9 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
         tx.execute_batch(
             "
             INSERT INTO principals (principal_id, principal_kind, actor_id, state, created_at_ms)
-            VALUES ('p-user-1', 'user', 'uid:1000', 'active', 1000);
+            VALUES
+                ('p-user-1', 'user', 'uid:1000', 'active', 1000),
+                ('p-user-2', 'user', 'uid:1001', 'active', 1000);
 
             INSERT INTO projects (project_id, name, weight, state, revision, created_at_ms)
             VALUES ('proj-1', 'Projet V1', 1, 'active', 1, 1000);
@@ -212,7 +277,11 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
                 ('uid:1000', 'cmd-7', 'auth-1', 'rcpt-7', 'req-7', 'TestCmd', 'sha256:7', 'agg-7', 'accepted', 'full', '{}', 9000, 1000),
                 ('uid:1000', 'cmd-8', 'auth-1', 'rcpt-8', 'req-8', 'TestCmd', 'sha256:8', 'agg-8', 'accepted', 'full', '{}', 9000, 1000),
                 ('uid:1000', 'cmd-9', 'auth-1', 'rcpt-9', 'req-9', 'TestCmd', 'sha256:9', 'agg-9', 'accepted', 'full', '{}', 9000, 1000),
-                ('uid:1000', 'cmd-10', 'auth-1', 'rcpt-10', 'req-10', 'TestCmd', 'sha256:10', 'agg-10', 'accepted', 'full', '{}', 9000, 1000);
+                ('uid:1000', 'cmd-10', 'auth-1', 'rcpt-10', 'req-10', 'TestCmd', 'sha256:10', 'agg-10', 'accepted', 'full', '{}', 9000, 1000),
+                ('uid:1000', 'cmd-11', 'auth-1', 'rcpt-11', 'req-11', 'TestCmd', 'sha256:11', 'agg-11', 'accepted', 'full', '{}', 9000, 1000),
+                ('uid:1000', 'cmd-12', 'auth-1', 'rcpt-12', 'req-12', 'TestCmd', 'sha256:12', 'agg-12', 'accepted', 'full', '{}', 9000, 1000),
+                ('uid:1000', 'cmd-13', 'auth-1', 'rcpt-13', 'req-13', 'TestCmd', 'sha256:13', 'agg-13', 'accepted', 'full', '{}', 9000, 1000),
+                ('uid:1000', 'cmd-14', 'auth-1', 'rcpt-14', 'req-14', 'TestCmd', 'sha256:14', 'agg-14', 'accepted', 'full', '{}', 9000, 1000);
 
             INSERT INTO events
                 (event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal, event_type,
@@ -225,7 +294,9 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
                  'command', 'rcpt-1', 'rcpt-1', 'corr-1');
 
             INSERT INTO agents (agent_id, level, project_id, state, revision)
-            VALUES ('agent-1', 'N+1', 'proj-1', 'active', 1);
+            VALUES
+                ('agent-1', 'N+1', 'proj-1', 'active', 1),
+                ('agent-2', 'N', 'proj-1', 'active', 1);
 
             INSERT INTO sessions (session_id, agent_id, revision, state, created_at_ms)
             VALUES ('sess-1', 'agent-1', 1, 'open', 1000);
@@ -268,7 +339,8 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             INSERT INTO step_instances
                 (step_id, run_id, definition_node_id, iteration_vector, step_attempt, state, revision)
             VALUES
-                ('step-1', 'run-1', 'node-1', '[]', 1, 'running', 1);
+                ('step-1', 'run-1', 'node-1', '[]', 1, 'running', 1),
+                ('step-eval-1', 'run-eval-1', 'node-eval-1', '[]', 1, 'running', 1);
 
             INSERT INTO invocations
                 (invocation_id, agent_id, session_id, trigger_event_id, run_id, step_id, effective_bundle_hash,
@@ -320,7 +392,8 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             INSERT INTO evaluation_reports
                 (evaluation_report_id, subject_kind, subject_id, required_checks, judge_policy, result, content_hash, created_at_ms)
             VALUES
-                ('eval-rep-1', 'automation', 'auto-1', '[]', 'none', 'passed', 'sha256:er1', 1000);
+                ('eval-rep-1', 'automation', 'auto-1', '[]', 'none', 'passed', 'sha256:er1', 1000),
+                ('eval-rep-2', 'automation', 'auto-1', '[]', 'none', 'passed', 'sha256:er2', 1001);
 
             INSERT INTO registry_entries (entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
             VALUES ('automation', 'project', 'proj-1', 'auto-1', 'active', 1);
@@ -348,7 +421,7 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             VALUES
                 ('data-rev-1', 'sb-1', 'sha256:sh1', 'sha256:pp1',
                  'sha256:0000000000000000000000000000000000000000000000000000000000000001',
-                 10, 'rcpt-1', 'eval-rep-1', 1000);
+                 10, 'rcpt-1', NULL, 1000);
 
             INSERT INTO automation_runs
                 (run_id, automation_version_id, data_revision_id, automation_mode, model_policy, driver_manifest_hash)
@@ -369,6 +442,12 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             VALUES
                 ('wf-draft-1', 'proj-1', 'text', 'sha256:wfd1', X'7B7D', 1, 'uid:1000', 1000, 1000);
 
+            INSERT INTO workflow_validation_catalogues (project_id, catalogue_digest, manifest_jcs)
+            VALUES ('proj-1', 'sha256:cat-wf-1', X'7B7D');
+
+            INSERT INTO workflow_validation_reports (validation_report_id, project_id, catalogue_digest, report_json)
+            VALUES ('wf-val-1', 'proj-1', 'sha256:cat-wf-1', '{}');
+
             INSERT INTO restore_imports
                 (restore_id, command_receipt_id, backup_id, source_authority_generation, target_authority_generation,
                  capsule_object_hash, coverage, state, frozen_scopes_json, revision)
@@ -379,8 +458,26 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             ",
         )?;
 
+        // --- Rejets FK explicites (S4) ---
+        assert_sql_rejected(
+            tx,
+            "INSERT INTO authorization_evaluations
+             (authorization_evaluation_id, action_id, authority_generation, intent_digest, state, revision, created_at_ms)
+             VALUES ('ae-fk-bad', 'action-inexistante', 'auth-1', 'sha256:i1', 'authorizing', 1, 1000)",
+            "authorization_evaluations FK action_id",
+            "FOREIGN KEY constraint failed",
+        );
+        assert_sql_rejected(
+            tx,
+            "INSERT INTO connector_watches
+             (watch_id, connector_account_id, scope_json, poll_interval_s, state, revision, updated_at_ms)
+             VALUES ('cw-fk-bad', 'ca-inexistant', '{}', 60, 'active', 1, 1000)",
+            "connector_watches FK connector_account_id",
+            "FOREIGN KEY constraint failed",
+        );
+
         // --- GROUPE A ---
-        // 1. authorization_evaluations
+        // 1. authorization_evaluations (+ M7 self-predecessor check)
         tx.execute(
             "INSERT INTO authorization_evaluations
              (authorization_evaluation_id, action_id, authority_generation, intent_digest, state, revision, created_at_ms)
@@ -397,8 +494,17 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             tx,
             "INSERT INTO authorization_evaluations
              (authorization_evaluation_id, action_id, predecessor_id, authority_generation, intent_digest, state, revision, created_at_ms)
+             VALUES ('ae-self', 'act-1', 'ae-self', 'auth-1', 'sha256:i1', 'authorizing', 1, 1000)",
+            "authorization_evaluations self-predecessor forbidden (M7)",
+            "CHECK constraint failed",
+        );
+        assert_sql_rejected(
+            tx,
+            "INSERT INTO authorization_evaluations
+             (authorization_evaluation_id, action_id, predecessor_id, authority_generation, intent_digest, state, revision, created_at_ms)
              VALUES ('ae-3', 'act-1', 'ae-1', 'auth-1', 'sha256:i1', 'denied', 3, 1010)",
             "authorization_evaluations duplicate predecessor_id",
+            "UNIQUE constraint failed",
         );
         assert_sql_rejected(
             tx,
@@ -406,9 +512,10 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
              (authorization_evaluation_id, action_id, authority_generation, intent_digest, state, revision, created_at_ms)
              VALUES ('ae-bad', 'act-1', 'auth-1', 'sha256:i1', 'invalid_state', 1, 1000)",
             "authorization_evaluations invalid state",
+            "CHECK constraint failed",
         );
 
-        // 2. discovery_uses (append-only)
+        // 2. discovery_uses (append-only + M7 self-predecessor check)
         tx.execute(
             "INSERT INTO discovery_uses
              (use_id, discovery_receipt_id, project_id, use_kind, action_id, target_kind, target_id,
@@ -419,13 +526,25 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
         )?;
         assert_sql_rejected(
             tx,
+            "INSERT INTO discovery_uses
+             (use_id, discovery_receipt_id, project_id, use_kind, predecessor_use_id, target_kind, target_id,
+              command_receipt_id, recorded_at_ms)
+             VALUES ('du-self', 'disc-1', 'proj-1', 'authorization', 'du-self', 'skill', 'skill-1',
+                     'rcpt-14', 1000)",
+            "discovery_uses self-predecessor forbidden (M7)",
+            "CHECK constraint failed",
+        );
+        assert_sql_rejected(
+            tx,
             "UPDATE discovery_uses SET target_id = 'skill-2' WHERE use_id = 'du-1'",
             "discovery_uses UPDATE forbidden",
+            "discovery_uses rows are immutable",
         );
         assert_sql_rejected(
             tx,
             "DELETE FROM discovery_uses WHERE use_id = 'du-1'",
             "discovery_uses DELETE forbidden",
+            "discovery_uses rows must never be deleted",
         );
         assert_sql_rejected(
             tx,
@@ -435,48 +554,61 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
              VALUES ('du-bad', 'disc-1', 'proj-1', 'authorization', 'skill', 'skill-1',
                      'not-json', 'rcpt-3', 1000)",
             "discovery_uses invalid json",
+            "CHECK constraint failed",
         );
 
-        // 3. source_snapshots
+        // 3. source_snapshots (E1 canonical consistency + M2 revision)
         tx.execute(
             "INSERT INTO source_snapshots
              (snapshot_id, project_id, source_kind, source_ref, content_digest, generation, consistency,
-              manifest_object_hash, policy_revision, observed_at_ms, state)
-             VALUES ('snap-1', 'proj-1', 'git_snapshot', 'refs/heads/main', 'sha256:s1', 1, 'verified',
+              manifest_object_hash, policy_revision, revision, observed_at_ms, state)
+             VALUES ('snap-1', 'proj-1', 'git_snapshot', 'refs/heads/main', 'sha256:s1', 1, 'git_tree_coherent',
                      'sha256:0000000000000000000000000000000000000000000000000000000000000001',
-                     1, 1000, 'live')",
+                     1, 1, 1000, 'live')",
             [],
         )?;
         assert_sql_rejected(
             tx,
             "INSERT INTO source_snapshots
              (snapshot_id, project_id, source_kind, source_ref, content_digest, generation, consistency,
-              policy_revision, observed_at_ms, state)
-             VALUES ('snap-bad', 'proj-1', 'git_snapshot', 'refs/heads/main', 'sha256:s1', 0, 'verified', 1, 1000, 'live')",
+              policy_revision, revision, observed_at_ms, state)
+             VALUES ('snap-bad-cons', 'proj-1', 'git_snapshot', 'refs/heads/main', 'sha256:s1', 1, 'verified', 1, 1, 1000, 'live')",
+            "source_snapshots non-canonical consistency rejected (E1)",
+            "CHECK constraint failed",
+        );
+        assert_sql_rejected(
+            tx,
+            "INSERT INTO source_snapshots
+             (snapshot_id, project_id, source_kind, source_ref, content_digest, generation, consistency,
+              policy_revision, revision, observed_at_ms, state)
+             VALUES ('snap-bad', 'proj-1', 'git_snapshot', 'refs/heads/main', 'sha256:s1', 0, 'atomic_fs_coherent', 1, 1, 1000, 'live')",
             "source_snapshots generation >= 1",
+            "CHECK constraint failed",
         );
 
-        // 4. index_generations (unique active per project)
+        // 4. index_generations (unique active per project + M2 revision/updated_at_ms/command_receipt_id)
         tx.execute(
             "INSERT INTO index_generations
              (generation_id, project_id, snapshot_id, index_db_relpath, analyzer_profile_json,
-              watermark_stream_id, watermark_sequence, state, created_at_ms, activated_at_ms)
-             VALUES ('ig-1', 'proj-1', 'snap-1', 'indexes/ig-1.db', '{}', 'stream-1', 1, 'active', 1000, 1001)",
+              watermark_stream_id, watermark_sequence, state, revision, created_at_ms, activated_at_ms,
+              updated_at_ms, command_receipt_id)
+             VALUES ('ig-1', 'proj-1', 'snap-1', 'indexes/ig-1.db', '{}', 'stream-1', 1, 'active', 1, 1000, 1001, 1001, 'rcpt-1')",
             [],
         )?;
         assert_sql_rejected(
             tx,
             "INSERT INTO index_generations
              (generation_id, project_id, snapshot_id, index_db_relpath, analyzer_profile_json,
-              watermark_stream_id, watermark_sequence, state, created_at_ms)
-             VALUES ('ig-2', 'proj-1', 'snap-1', 'indexes/ig-2.db', '{}', 'stream-1', 2, 'active', 1002)",
+              watermark_stream_id, watermark_sequence, state, revision, created_at_ms, updated_at_ms)
+             VALUES ('ig-2', 'proj-1', 'snap-1', 'indexes/ig-2.db', '{}', 'stream-1', 2, 'active', 1, 1002, 1002)",
             "index_generations unique active per project",
+            "UNIQUE constraint failed",
         );
         tx.execute(
             "INSERT INTO index_generations
              (generation_id, project_id, snapshot_id, index_db_relpath, analyzer_profile_json,
-              watermark_stream_id, watermark_sequence, state, created_at_ms)
-             VALUES ('ig-prev', 'proj-1', 'snap-1', 'indexes/ig-0.db', '{}', 'stream-1', 0, 'previous', 900)",
+              watermark_stream_id, watermark_sequence, state, revision, created_at_ms, updated_at_ms)
+             VALUES ('ig-prev', 'proj-1', 'snap-1', 'indexes/ig-0.db', '{}', 'stream-1', 0, 'previous', 1, 900, 900)",
             [],
         )?;
 
@@ -495,6 +627,7 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
               condition_json, state, revision, created_at_ms, updated_at_ms)
              VALUES ('dep-self', 'proj-1', 'mission-1', 'mission-1', 'artifact:build', '{}', 'pending', 1, 1000, 1000)",
             "dependency_edges self-edge forbidden",
+            "CHECK constraint failed",
         );
 
         // 6. workspaces
@@ -510,18 +643,23 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
              (workspace_id, project_id, kind, root_path, state, revision, created_at_ms, updated_at_ms)
              VALUES ('ws-bad', 'proj-1', 'unknown_kind', '/tmp/x', 'active', 1, 1000, 1000)",
             "workspaces invalid kind",
+            "CHECK constraint failed",
         );
 
         // --- GROUPE B (F013) ---
-        // 7. connector_accounts (principal binding immutability trigger)
+        // 7. connector_accounts (E2 + B2 complete identity immutability trigger)
         tx.execute(
             "INSERT INTO connector_accounts
              (connector_account_id, provider_kind, client_profile, principal_issuer, principal_subject_type,
-              principal_subject_id, binding_digest, auth_generation, secret_ref_id, consented_scopes_json,
-              state, revision, created_at_ms, updated_at_ms)
-             VALUES ('ca-1', 'google_drive', 'bring_your_own', 'https://accounts.google.com', 'user',
-                     'sub-123', 'sha256:bind1', 1, 'sec-1', '[\"openid\",\"drive.readonly\"]',
-                     'active', 1, 1000, 1000)",
+              principal_subject_id, tenant_or_workspace_id, binding_digest, auth_generation, secret_ref_id,
+              consented_scopes_json, state, revision, created_at_ms, updated_at_ms)
+             VALUES
+             ('ca-1', 'google_drive', 'bring_your_own', 'https://accounts.google.com', 'user',
+              'sub-123', NULL, 'sha256:bind1', 1, 'sec-1', '[\"openid\",\"drive.readonly\"]',
+              'active', 1, 1000, 1000),
+             ('ca-2', 'microsoft_graph', 'bring_your_own', 'https://login.microsoftonline.com', 'user',
+              'sub-456', 'tenant-1', 'sha256:bind2', 1, 'sec-1', '[\"openid\",\"Files.Read\"]',
+              'active', 1, 1000, 1000)",
             [],
         )?;
         // Updating auth_generation and state on same principal binding is allowed.
@@ -530,80 +668,191 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
              WHERE connector_account_id = 'ca-1'",
             [],
         )?;
-        // Mutating principal binding must be rejected.
+        // E2 + B2: mutating ANY identity column must be rejected.
         assert_sql_rejected(
             tx,
-            "UPDATE connector_accounts SET principal_subject_id = 'sub-999' WHERE connector_account_id = 'ca-1'",
-            "connector_accounts principal_subject_id immutable",
+            "UPDATE connector_accounts SET connector_account_id = 'ca-renamed' WHERE connector_account_id = 'ca-1'",
+            "connector_accounts connector_account_id immutable",
+            "connector_accounts principal binding is immutable",
         );
         assert_sql_rejected(
             tx,
             "UPDATE connector_accounts SET provider_kind = 'notion' WHERE connector_account_id = 'ca-1'",
             "connector_accounts provider_kind immutable",
+            "connector_accounts principal binding is immutable",
         );
         assert_sql_rejected(
             tx,
-            "UPDATE connector_accounts SET binding_digest = 'sha256:bind2' WHERE connector_account_id = 'ca-1'",
+            "UPDATE connector_accounts SET principal_issuer = 'https://evil.example' WHERE connector_account_id = 'ca-1'",
+            "connector_accounts principal_issuer immutable",
+            "connector_accounts principal binding is immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE connector_accounts SET principal_subject_type = 'service' WHERE connector_account_id = 'ca-1'",
+            "connector_accounts principal_subject_type immutable",
+            "connector_accounts principal binding is immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE connector_accounts SET principal_subject_id = 'sub-999' WHERE connector_account_id = 'ca-1'",
+            "connector_accounts principal_subject_id immutable",
+            "connector_accounts principal binding is immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE connector_accounts SET tenant_or_workspace_id = 'tenant-injected' WHERE connector_account_id = 'ca-1'",
+            "connector_accounts tenant_or_workspace_id NULL -> value immutable",
+            "connector_accounts principal binding is immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE connector_accounts SET tenant_or_workspace_id = 'tenant-2' WHERE connector_account_id = 'ca-2'",
+            "connector_accounts tenant_or_workspace_id value -> other immutable",
+            "connector_accounts principal binding is immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE connector_accounts SET tenant_or_workspace_id = NULL WHERE connector_account_id = 'ca-2'",
+            "connector_accounts tenant_or_workspace_id value -> NULL immutable",
+            "connector_accounts principal binding is immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE connector_accounts SET binding_digest = 'sha256:bind-tampered' WHERE connector_account_id = 'ca-1'",
             "connector_accounts binding_digest immutable",
+            "connector_accounts principal binding is immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE connector_accounts SET created_at_ms = 9999 WHERE connector_account_id = 'ca-1'",
+            "connector_accounts created_at_ms immutable",
+            "connector_accounts principal binding is immutable",
         );
 
-        // 8. connector_account_connections
+        // 8. connector_account_connections (E4 states + extra fields)
         tx.execute(
+            "INSERT INTO connector_account_connections
+             (connection_id, connector_account_id, provider_kind, client_profile, profile_ref,
+              requested_scopes_json, state, consent_url, remediation_json, command_receipt_id,
+              expires_at_ms, created_by_actor, revision, created_at_ms, updated_at_ms)
+             VALUES ('cac-1', 'ca-1', 'google_drive', 'bring_your_own', 'prof-oauth-1',
+                     '[\"openid\"]', 'user_action_required', 'https://accounts.google.com/o/oauth2/auth',
+                     '{\"hint\":\"open_browser\"}', 'rcpt-1', 601000, 'uid:1000', 1, 1000, 1000)",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE connector_account_connections SET state = 'connected', revision = 2, updated_at_ms = 2000
+             WHERE connection_id = 'cac-1'",
+            [],
+        )?;
+        assert_sql_rejected(
+            tx,
             "INSERT INTO connector_account_connections
              (connection_id, connector_account_id, provider_kind, client_profile, requested_scopes_json,
               state, expires_at_ms, created_by_actor, revision, created_at_ms, updated_at_ms)
-             VALUES ('cac-1', 'ca-1', 'google_drive', 'bring_your_own', '[\"openid\"]',
-                     'pending', 601000, 'uid:1000', 1, 1000, 1000)",
-            [],
-        )?;
+             VALUES ('cac-bad', 'ca-1', 'google_drive', 'bring_your_own', '[\"openid\"]',
+                     'authorized', 601000, 'uid:1000', 1, 1000, 1000)",
+            "connector_account_connections legacy state 'authorized' rejected (E4)",
+            "CHECK constraint failed",
+        );
 
-        // 9. connector_resources
+        // 9. connector_resources (M5 container-scoped unique index for multi-drive OneDrive/SharePoint)
         tx.execute(
             "INSERT INTO connector_resources
              (resource_id, connector_account_id, provider_kind, resource_kind, provider_object_id,
-              title, access_state, permissions_observed_at_ms, updated_at_ms)
-             VALUES ('cr-1', 'ca-1', 'google_drive', 'file', 'gdrive-file-1',
-                     'Spec.md', 'accessible', 1000, 1000)",
+              container_id, title, access_state, permissions_observed_at_ms, updated_at_ms)
+             VALUES
+             ('cr-1', 'ca-1', 'google_drive', 'file', 'obj-1', NULL, 'Spec.md', 'accessible', 1000, 1000),
+             ('cr-2', 'ca-2', 'microsoft_graph', 'file', 'item-42', 'drive-A', 'BudgetA.xlsx', 'accessible', 1000, 1000),
+             ('cr-3', 'ca-2', 'microsoft_graph', 'file', 'item-42', 'drive-B', 'BudgetB.xlsx', 'accessible', 1000, 1000)",
             [],
         )?;
         assert_sql_rejected(
             tx,
             "INSERT INTO connector_resources
              (resource_id, connector_account_id, provider_kind, resource_kind, provider_object_id,
-              title, access_state, permissions_observed_at_ms, updated_at_ms)
-             VALUES ('cr-dup', 'ca-1', 'google_drive', 'file', 'gdrive-file-1',
-                     'Dup.md', 'accessible', 1000, 1000)",
-            "connector_resources unique (connector_account_id, provider_object_id)",
+              container_id, title, access_state, permissions_observed_at_ms, updated_at_ms)
+             VALUES ('cr-dup-null', 'ca-1', 'google_drive', 'file', 'obj-1', NULL, 'Dup.md', 'accessible', 1000, 1000)",
+            "connector_resources unique with NULL container_id (M5)",
+            "UNIQUE constraint failed",
+        );
+        assert_sql_rejected(
+            tx,
+            "INSERT INTO connector_resources
+             (resource_id, connector_account_id, provider_kind, resource_kind, provider_object_id,
+              container_id, title, access_state, permissions_observed_at_ms, updated_at_ms)
+             VALUES ('cr-dup-drive', 'ca-2', 'microsoft_graph', 'file', 'item-42', 'drive-A', 'DupA.xlsx', 'accessible', 1000, 1000)",
+            "connector_resources unique with same container_id (M5)",
+            "UNIQUE constraint failed",
         );
 
-        // 10. connector_resource_snapshots
+        // 10. connector_resource_snapshots (E1 capture_consistency + M1/S1 immutability triggers)
         tx.execute(
             "INSERT INTO connector_resource_snapshots
              (snapshot_id, resource_id, connector_account_id, auth_generation, revision_ref, content_hash,
               extraction_version, capture_consistency, byte_count, evidence_ref, observed_at_ms)
              VALUES ('crs-1', 'cr-1', 'ca-1', 2, 'rev-1',
                      'sha256:0000000000000000000000000000000000000000000000000000000000000001',
-                     'v1', 'verified', 128, 'ev-1', 1000)",
+                     'v1', 'immutable_version_coherent', 128, 'ev-1', 1000)",
             [],
         )?;
+        assert_sql_rejected(
+            tx,
+            "INSERT INTO connector_resource_snapshots
+             (snapshot_id, resource_id, connector_account_id, auth_generation, revision_ref, content_hash,
+              extraction_version, capture_consistency, byte_count, observed_at_ms)
+             VALUES ('crs-bad', 'cr-1', 'ca-1', 2, 'rev-2',
+                     'sha256:0000000000000000000000000000000000000000000000000000000000000001',
+                     'v1', 'verified', 128, 1000)",
+            "connector_resource_snapshots non-canonical capture_consistency rejected (E1)",
+            "CHECK constraint failed",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE connector_resource_snapshots SET revision_ref = 'rev-tampered' WHERE snapshot_id = 'crs-1'",
+            "connector_resource_snapshots UPDATE forbidden (M1)",
+            "connector_resource_snapshots rows are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "DELETE FROM connector_resource_snapshots WHERE snapshot_id = 'crs-1'",
+            "connector_resource_snapshots DELETE forbidden (M1)",
+            "connector_resource_snapshots rows must never be deleted",
+        );
 
-        // 11. connector_assignments
+        // 11. connector_assignments (E5 owner_type, revision_policy, strict XOR target)
         tx.execute(
             "INSERT INTO connector_assignments
-             (assignment_id, connector_account_id, target_kind, resource_id, owner_type, owner_id,
-              access_mode, revision_policy, pinned_snapshot_id, state, revision, created_at_ms, updated_at_ms)
-             VALUES ('cas-1', 'ca-1', 'resource', 'cr-1', 'project', 'proj-1',
-                     'read_snapshot_pinned', 'pinned_snapshot', 'crs-1', 'active', 1, 1000, 1000)",
+             (assignment_id, connector_account_id, target_kind, resource_id, scope_descriptor_json,
+              owner_type, owner_id, access_mode, revision_policy, pinned_snapshot_id, state,
+              revision, created_at_ms, updated_at_ms)
+             VALUES
+             ('cas-1', 'ca-1', 'resource', 'cr-1', NULL, 'workflow', 'wf-v1',
+              'read_snapshot_pinned', 'pinned_revision', 'crs-1', 'active', 1, 1000, 1000),
+             ('cas-2', 'ca-1', 'document_scope', NULL, '{\"folder\":\"specs\"}', 'role', 'role-v1',
+              'read_only', 'latest_at_activation', NULL, 'active', 1, 1000, 1000)",
             [],
         )?;
         assert_sql_rejected(
             tx,
             "INSERT INTO connector_assignments
-             (assignment_id, connector_account_id, target_kind, resource_id, owner_type, owner_id,
-              access_mode, revision_policy, state, revision, created_at_ms, updated_at_ms)
-             VALUES ('cas-bad', 'ca-1', 'resource', NULL, 'project', 'proj-1',
-                     'read_only', 'latest_authorized', 'active', 1, 1000, 1000)",
-            "connector_assignments resource target requires resource_id",
+             (assignment_id, connector_account_id, target_kind, resource_id, scope_descriptor_json,
+              owner_type, owner_id, access_mode, revision_policy, state, revision, created_at_ms, updated_at_ms)
+             VALUES ('cas-xor-both', 'ca-1', 'resource', 'cr-1', '{\"extra\":true}',
+                     'project', 'proj-1', 'read_only', 'latest_at_activation', 'active', 1, 1000, 1000)",
+            "connector_assignments strict XOR forbids both resource_id and scope_descriptor_json (E5)",
+            "CHECK constraint failed",
+        );
+        assert_sql_rejected(
+            tx,
+            "INSERT INTO connector_assignments
+             (assignment_id, connector_account_id, target_kind, resource_id, scope_descriptor_json,
+              owner_type, owner_id, access_mode, revision_policy, state, revision, created_at_ms, updated_at_ms)
+             VALUES ('cas-bad-revpol', 'ca-1', 'resource', 'cr-1', NULL,
+                     'project', 'proj-1', 'read_only', 'latest_authorized', 'active', 1, 1000, 1000)",
+            "connector_assignments legacy revision_policy rejected (E5)",
+            "CHECK constraint failed",
         );
 
         // 12. connector_watches
@@ -619,6 +868,7 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
              (watch_id, connector_account_id, scope_json, poll_interval_s, state, revision, updated_at_ms)
              VALUES ('cw-bad', 'ca-1', '{}', 5, 'active', 1, 1000)",
             "connector_watches poll_interval_s out of range",
+            "CHECK constraint failed",
         );
 
         // --- GROUPE C (F004/F016) ---
@@ -630,12 +880,13 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             [],
         )?;
 
-        // 14. conversation_messages (mutable processing state, immutable content/provenance, no delete)
+        // 14. conversation_messages (E3 + B1: only needs_processing & scheduled_invocation_id mutable)
         tx.execute(
             "INSERT INTO conversation_messages
              (message_id, conversation_id, sender_principal_id, recipient_agent_id, audience, body_text,
-              visible_to_n2, needs_processing, causation_event_id, command_receipt_id, created_at_ms)
-             VALUES ('msg-1', 'conv-1', 'p-user-1', 'agent-1', 'direct', 'Bonjour', 1, 1, 'evt-1', 'rcpt-3', 1000)",
+              attachments_json, visible_to_n2, needs_processing, causation_event_id, command_receipt_id, created_at_ms)
+             VALUES ('msg-1', 'conv-1', 'p-user-1', 'agent-1', 'direct', 'Bonjour',
+                     '[]', 1, 1, 'evt-1', 'rcpt-3', 1000)",
             [],
         )?;
         // Updating needs_processing and scheduled_invocation_id must succeed.
@@ -648,11 +899,43 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             tx,
             "UPDATE conversation_messages SET body_text = 'Modifié' WHERE message_id = 'msg-1'",
             "conversation_messages body_text immutable",
+            "conversation_messages content and provenance are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE conversation_messages SET attachments_json = '[\"x\"]' WHERE message_id = 'msg-1'",
+            "conversation_messages attachments_json immutable (E3/B1)",
+            "conversation_messages content and provenance are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE conversation_messages SET visible_to_n2 = 0 WHERE message_id = 'msg-1'",
+            "conversation_messages visible_to_n2 immutable (E3/B1)",
+            "conversation_messages content and provenance are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE conversation_messages SET recipient_agent_id = 'agent-2' WHERE message_id = 'msg-1'",
+            "conversation_messages recipient_agent_id immutable (E3/B1)",
+            "conversation_messages content and provenance are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE conversation_messages SET command_receipt_id = 'rcpt-2' WHERE message_id = 'msg-1'",
+            "conversation_messages command_receipt_id immutable (E3/B1)",
+            "conversation_messages content and provenance are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE conversation_messages SET audience = 'project' WHERE message_id = 'msg-1'",
+            "conversation_messages audience immutable (E3/B1)",
+            "conversation_messages content and provenance are immutable",
         );
         assert_sql_rejected(
             tx,
             "DELETE FROM conversation_messages WHERE message_id = 'msg-1'",
             "conversation_messages DELETE forbidden",
+            "conversation_messages rows must never be deleted",
         );
 
         // 15. domain_decisions (immutable)
@@ -668,11 +951,13 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             tx,
             "UPDATE domain_decisions SET verdict = 'fail' WHERE decision_id = 'dec-1'",
             "domain_decisions UPDATE forbidden",
+            "domain_decisions rows are immutable",
         );
         assert_sql_rejected(
             tx,
             "DELETE FROM domain_decisions WHERE decision_id = 'dec-1'",
             "domain_decisions DELETE forbidden",
+            "domain_decisions rows must never be deleted",
         );
 
         // 16. report_snapshots (immutable)
@@ -691,14 +976,16 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             tx,
             "UPDATE report_snapshots SET format = 'json' WHERE report_id = 'rep-1'",
             "report_snapshots UPDATE forbidden",
+            "report_snapshots rows are immutable",
         );
         assert_sql_rejected(
             tx,
             "DELETE FROM report_snapshots WHERE report_id = 'rep-1'",
             "report_snapshots DELETE forbidden",
+            "report_snapshots rows must never be deleted",
         );
 
-        // 17 & 18. guided_setup_drafts (enriched) + guided_setup_validations + guided_setup_applications
+        // 17 & 18. guided_setup_drafts (M1/S1/S3) + guided_setup_validations + guided_setup_applications
         tx.execute(
             "INSERT INTO guided_setup_drafts
              (draft_id, name, project_id, template_version_id, content_hash, state, revision,
@@ -707,6 +994,16 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
                      'draft', 1, 'uid:1000', 1000, 1000)",
             [],
         )?;
+        assert_sql_rejected(
+            tx,
+            "INSERT INTO guided_setup_drafts
+             (draft_id, name, project_id, template_version_id, content_hash, state, revision,
+              applied_receipt_id, created_by_actor, created_at_ms, saved_at_ms)
+             VALUES ('gsd-bad-applied', 'Sans reçu', 'proj-1', 'template.reconcile-csv@1', 'sha256:gsd2',
+                     'applied', 1, NULL, 'uid:1000', 1000, 1000)",
+            "guided_setup_drafts applied requires applied_receipt_id (M1)",
+            "CHECK constraint failed",
+        );
         tx.execute(
             "INSERT INTO guided_setup_validations
              (validation_id, draft_id, draft_revision, content_hash, template_version_id, catalogue_digest,
@@ -719,6 +1016,13 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             tx,
             "UPDATE guided_setup_validations SET status = 'invalid' WHERE validation_id = 'gsv-1'",
             "guided_setup_validations UPDATE forbidden",
+            "guided_setup_validations rows are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "DELETE FROM guided_setup_validations WHERE validation_id = 'gsv-1'",
+            "guided_setup_validations DELETE forbidden (S4)",
+            "guided_setup_validations rows must never be deleted",
         );
         tx.execute(
             "INSERT INTO guided_setup_applications
@@ -736,8 +1040,21 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
              VALUES ('gsa-2', 'gsd-1', 1, 'sha256:gsd1', 'gsv-1', 'sha256:prev1',
                      'p-user-1', 'rcpt-8', 1003)",
             "guided_setup_applications unique draft_id",
+            "UNIQUE constraint failed",
         );
-        // Transition draft -> applied succeeds once; subsequent mutation is forbidden.
+        assert_sql_rejected(
+            tx,
+            "UPDATE guided_setup_applications SET preview_digest = 'sha256:tampered' WHERE application_id = 'gsa-1'",
+            "guided_setup_applications UPDATE forbidden (S4)",
+            "guided_setup_applications rows are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "DELETE FROM guided_setup_applications WHERE application_id = 'gsa-1'",
+            "guided_setup_applications DELETE forbidden (S4)",
+            "guided_setup_applications rows must never be deleted",
+        );
+        // Transition draft -> applied succeeds once; subsequent mutation or delete is forbidden.
         tx.execute(
             "UPDATE guided_setup_drafts SET state = 'applied', applied_receipt_id = 'rcpt-7', revision = 2
              WHERE draft_id = 'gsd-1'",
@@ -747,22 +1064,59 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             tx,
             "UPDATE guided_setup_drafts SET name = 'Muté après apply' WHERE draft_id = 'gsd-1'",
             "applied guided_setup_drafts immutable",
+            "applied guided_setup_draft is immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "DELETE FROM guided_setup_drafts WHERE draft_id = 'gsd-1'",
+            "applied guided_setup_drafts DELETE forbidden (M1/S1)",
+            "applied guided_setup_draft cannot be deleted",
         );
 
         // --- GROUPE D (F006/F010/F017/F018/F019) ---
-        // 19. workflow_simulations
+        // 19. workflow_simulations (M4/S2: validation_report_id, strict XOR, explored <= max_paths, triggers)
         tx.execute(
             "INSERT INTO workflow_simulations
-             (simulation_id, project_id, draft_id, source_digest, scenario_name, fixture_seed, max_paths,
-              explored_paths_count, trace_json, result_status, command_receipt_id, created_by_actor, created_at_ms)
-             VALUES ('sim-1', 'proj-1', 'wf-draft-1', 'sha256:wfd1', 'nominal', 42, 10, 3, '[]',
+             (simulation_id, project_id, draft_id, workflow_version_id, validation_report_id, source_digest,
+              scenario_name, fixture_seed, max_paths, explored_paths_count, trace_json, result_status,
+              command_receipt_id, created_by_actor, created_at_ms)
+             VALUES ('sim-1', 'proj-1', 'wf-draft-1', NULL, 'wf-val-1', 'sha256:wfd1', 'nominal', 42, 10, 3, '[]',
                      'completed', 'rcpt-8', 'uid:1000', 1000)",
             [],
         )?;
         assert_sql_rejected(
             tx,
+            "INSERT INTO workflow_simulations
+             (simulation_id, project_id, draft_id, workflow_version_id, source_digest,
+              scenario_name, fixture_seed, max_paths, explored_paths_count, trace_json, result_status,
+              command_receipt_id, created_by_actor, created_at_ms)
+             VALUES ('sim-both', 'proj-1', 'wf-draft-1', 'wf-v1', 'sha256:wfd1', 'nominal', 42, 10, 3, '[]',
+                     'completed', 'rcpt-13', 'uid:1000', 1000)",
+            "workflow_simulations strict XOR forbids both draft_id and workflow_version_id (M4)",
+            "CHECK constraint failed",
+        );
+        assert_sql_rejected(
+            tx,
+            "INSERT INTO workflow_simulations
+             (simulation_id, project_id, draft_id, workflow_version_id, source_digest,
+              scenario_name, fixture_seed, max_paths, explored_paths_count, trace_json, result_status,
+              command_receipt_id, created_by_actor, created_at_ms)
+             VALUES ('sim-over', 'proj-1', 'wf-draft-1', NULL, 'sha256:wfd1', 'nominal', 42, 2, 5, '[]',
+                     'completed', 'rcpt-13', 'uid:1000', 1000)",
+            "workflow_simulations explored_paths_count <= max_paths (M4)",
+            "CHECK constraint failed",
+        );
+        assert_sql_rejected(
+            tx,
             "UPDATE workflow_simulations SET result_status = 'failed' WHERE simulation_id = 'sim-1'",
-            "workflow_simulations immutable",
+            "workflow_simulations UPDATE forbidden",
+            "workflow_simulations rows are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "DELETE FROM workflow_simulations WHERE simulation_id = 'sim-1'",
+            "workflow_simulations DELETE forbidden (S4)",
+            "workflow_simulations rows must never be deleted",
         );
 
         // 20. integration_publications
@@ -791,6 +1145,7 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             tx,
             "UPDATE secret_import_sessions SET state = 'completed', secret_ref_id = NULL WHERE import_session_id = 'sis-1'",
             "secret_import_sessions completed requires secret_ref_id",
+            "CHECK constraint failed",
         );
         tx.execute(
             "UPDATE secret_import_sessions SET state = 'completed', secret_ref_id = 'sec-1', revision = 2, updated_at_ms = 2000
@@ -813,9 +1168,34 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
               unresolved_count, revision, started_at_ms, completed_at_ms, updated_at_ms)
              VALUES ('rec-bad', 'auth-1', 1, 'completed', 'complete', 0, 1, 2000, 1000, 2000)",
             "recovery_reports completed_at_ms >= started_at_ms",
+            "CHECK constraint failed",
         );
 
-        // Enrichissement automation_data_revisions (parent_data_revision_id)
+        // Enrichissement automation_data_revisions (M3 triggers + parent_data_revision_id)
+        // Initial attachment NULL -> eval-rep-1 is allowed.
+        tx.execute(
+            "UPDATE automation_data_revisions SET validation_report_id = 'eval-rep-1' WHERE data_revision_id = 'data-rev-1'",
+            [],
+        )?;
+        // Second mutation of validation_report_id or any other field is forbidden.
+        assert_sql_rejected(
+            tx,
+            "UPDATE automation_data_revisions SET validation_report_id = 'eval-rep-2' WHERE data_revision_id = 'data-rev-1'",
+            "automation_data_revisions validation_report_id immutable once attached (M3)",
+            "automation_data_revisions rows are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "UPDATE automation_data_revisions SET row_count = 99 WHERE data_revision_id = 'data-rev-1'",
+            "automation_data_revisions row_count immutable (M3)",
+            "automation_data_revisions rows are immutable",
+        );
+        assert_sql_rejected(
+            tx,
+            "DELETE FROM automation_data_revisions WHERE data_revision_id = 'data-rev-1'",
+            "automation_data_revisions DELETE forbidden (M3)",
+            "automation_data_revisions rows must never be deleted",
+        );
         tx.execute(
             "INSERT INTO automation_data_revisions
              (data_revision_id, source_binding_id, parent_data_revision_id, correction_provenance_ref,
@@ -835,6 +1215,7 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
                      'sha256:0000000000000000000000000000000000000000000000000000000000000001',
                      1, 'rcpt-1', 2000)",
             "automation_data_revisions self-parent forbidden",
+            "CHECK constraint failed",
         );
 
         // 23. automation_drafts
@@ -850,15 +1231,6 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
         )?;
 
         // 24. automation_evaluations
-        tx.execute(
-            "INSERT INTO command_receipts
-             (actor_id, command_id, authority_generation, receipt_id, request_id, command_type, command_digest,
-              aggregate_id, state, response_state, response_json, response_retained_until_ms, committed_at_ms)
-             VALUES
-             ('uid:1000', 'cmd-11', 'auth-1', 'rcpt-11', 'req-11', 'EvaluateAutomationDraft', 'sha256:11', 'ad-1', 'accepted', 'full', '{}', 9000, 1000),
-             ('uid:1000', 'cmd-12', 'auth-1', 'rcpt-12', 'req-12', 'EvaluateAutomationDraft', 'sha256:12', 'ad-1', 'accepted', 'full', '{}', 9000, 1000)",
-            [],
-        )?;
         assert_sql_rejected(
             tx,
             "INSERT INTO automation_evaluations
@@ -870,6 +1242,7 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
                      'wf-qual-1', 'run-eval-1', 'data-rev-2', 'replay', 'forbidden', 'fixture', 'fix://1',
                      1, 'passed', 'rcpt-12', 1, 1000)",
             "automation_evaluations replay forbids model_dispatch_count > 0",
+            "CHECK constraint failed",
         );
         tx.execute(
             "INSERT INTO automation_evaluations
@@ -883,23 +1256,37 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
             [],
         )?;
 
-        // 25. supervision_checkpoints
+        // 25. supervision_checkpoints (E6 + M6: workflow_runs FK allowing evaluation runs + unknown => safe_to_continue=0)
         assert_sql_rejected(
             tx,
             "INSERT INTO supervision_checkpoints
              (checkpoint_id, run_id, step_id, checkpoint_name, ordinal, observation_status, safe_to_continue,
               effect_state, observation_evidence_id, supervisor_invocation_id, decision, state, revision, created_at_ms)
-             VALUES ('sc-bad', 'run-1', 'step-1', 'cp-1', 1, 'unknown', 0, 'outcome_unknown',
+             VALUES ('sc-bad-unknown-safe', 'run-1', 'step-1', 'cp-1', 1, 'unknown', 1, 'outcome_unknown',
+                     'ev-1', 'inv-1', NULL, 'open', 1, 1000)",
+            "supervision_checkpoints forbids unknown with safe_to_continue = 1 (E6/M6)",
+            "CHECK constraint failed",
+        );
+        assert_sql_rejected(
+            tx,
+            "INSERT INTO supervision_checkpoints
+             (checkpoint_id, run_id, step_id, checkpoint_name, ordinal, observation_status, safe_to_continue,
+              effect_state, observation_evidence_id, supervisor_invocation_id, decision, state, revision, created_at_ms)
+             VALUES ('sc-bad-continue', 'run-1', 'step-1', 'cp-1', 1, 'unknown', 0, 'outcome_unknown',
                      'ev-1', 'inv-1', 'continue', 'decided', 1, 1000)",
-            "supervision_checkpoints forbids continue when safe_to_continue = 0",
+            "supervision_checkpoints forbids continue when safe_to_continue = 0 (E6/M6)",
+            "CHECK constraint failed",
         );
         tx.execute(
             "INSERT INTO supervision_checkpoints
              (checkpoint_id, run_id, step_id, checkpoint_name, ordinal, observation_status, safe_to_continue,
               effect_state, observation_evidence_id, supervisor_invocation_id, decision, decision_reason,
               state, revision, created_at_ms, decided_at_ms)
-             VALUES ('sc-1', 'run-1', 'step-1', 'cp-1', 1, 'unknown', 0, 'outcome_unknown',
-                     'ev-1', 'inv-1', 'escalate', 'Effet non confirmé', 'blocked', 1, 1000, 1010)",
+             VALUES
+             ('sc-1', 'run-1', 'step-1', 'cp-1', 1, 'unknown', 0, 'outcome_unknown',
+              'ev-1', 'inv-1', 'escalate', 'Effet non confirmé', 'blocked', 1, 1000, 1010),
+             ('sc-eval-1', 'run-eval-1', 'step-eval-1', 'cp-eval-1', 1, 'observed', 1, 'observed_success',
+              'ev-1', 'inv-1', 'continue', 'Qualification supervisée conforme', 'decided', 1, 1000, 1010)",
             [],
         )?;
 
@@ -918,8 +1305,49 @@ fn t_v1_schema_complete_constraints_indexes_and_triggers() -> Result<(), Box<dyn
 }
 
 #[test]
-fn t_v1_schema_complete_aggregate_kinds_v1_registered() {
-    let expected = [
+fn t_v1_schema_complete_aggregate_kinds_all_variants_round_trip() {
+    let canonical_variants = [
+        (AggregateKind::Daemon, "daemon"),
+        (AggregateKind::Project, "project"),
+        (AggregateKind::Goal, "goal"),
+        (AggregateKind::Mission, "mission"),
+        (AggregateKind::WorkflowRun, "workflow_run"),
+        (AggregateKind::Task, "task"),
+        (AggregateKind::Agent, "agent"),
+        (AggregateKind::Invocation, "invocation"),
+        (AggregateKind::Action, "action"),
+        (AggregateKind::Settings, "settings"),
+        (AggregateKind::SecurityPolicy, "security_policy"),
+        (AggregateKind::GuardConfig, "guard_config"),
+        (AggregateKind::SubjectSuspension, "subject_suspension"),
+        (AggregateKind::SecretReference, "secret_reference"),
+        (AggregateKind::Alert, "alert"),
+        (AggregateKind::ApprovalResolution, "approval_resolution"),
+        (AggregateKind::RetentionPurge, "retention_purge"),
+        (AggregateKind::BackupJob, "backup_job"),
+        (AggregateKind::ProviderProbe, "provider_probe"),
+        (AggregateKind::ProviderProfile, "provider_profile"),
+        (
+            AggregateKind::ProviderServiceLaunch,
+            "provider_service_launch",
+        ),
+        (AggregateKind::TerminalAllocation, "terminal_allocation"),
+        (AggregateKind::TerminalControl, "terminal_control"),
+        (
+            AggregateKind::TerminalControlIntent,
+            "terminal_control_intent",
+        ),
+        (AggregateKind::TerminalInputIntent, "terminal_input_intent"),
+        (AggregateKind::WorkflowDraft, "workflow_draft"),
+        (
+            AggregateKind::WorkflowValidationReport,
+            "workflow_validation_report",
+        ),
+        (AggregateKind::WorkflowVersion, "workflow_version"),
+        (AggregateKind::DiscoveryIntent, "discovery_intent"),
+        (AggregateKind::DiscoveryQuery, "discovery_query"),
+        (AggregateKind::DiscoveryReceipt, "discovery_receipt"),
+        (AggregateKind::IntegrationAttempt, "integration_attempt"),
         (AggregateKind::ConnectorAccount, "connector_account"),
         (AggregateKind::ConnectorConnection, "connector_connection"),
         (AggregateKind::ConnectorAssignment, "connector_assignment"),
@@ -945,13 +1373,34 @@ fn t_v1_schema_complete_aggregate_kinds_v1_registered() {
         (AggregateKind::Workspace, "workspace"),
         (AggregateKind::IndexGeneration, "index_generation"),
         (AggregateKind::SourceSnapshot, "source_snapshot"),
+        // M8 — agrégats complémentaires Wave 2C/2D/2F
+        (AggregateKind::RegistryDraft, "registry_draft"),
+        (AggregateKind::RegistryVersion, "registry_version"),
+        (AggregateKind::EvaluationReport, "evaluation_report"),
+        (AggregateKind::AutomationVersion, "automation_version"),
+        (
+            AggregateKind::AutomationDataRevision,
+            "automation_data_revision",
+        ),
+        (AggregateKind::Worktree, "worktree"),
+        (AggregateKind::Process, "process"),
+        (AggregateKind::Session, "session"),
+        (AggregateKind::ConnectorResource, "connector_resource"),
+        (AggregateKind::ArtifactExport, "artifact_export"),
+        (AggregateKind::RestoreRequest, "restore_request"),
     ];
 
     let mut seen = BTreeSet::new();
-    for (kind, canonical) in expected {
+    for (kind, canonical) in canonical_variants {
         assert_eq!(kind.as_str(), canonical);
         assert_eq!(AggregateKind::from_str(canonical), Ok(kind));
         assert!(seen.insert(canonical), "doublon AggregateKind: {canonical}");
     }
+    assert_eq!(seen.len(), 62);
+    assert_eq!(AggregateKind::GenericRun.as_str(), "workflow_run");
+    assert_eq!(
+        AggregateKind::from_str(AggregateKind::GenericRun.as_str()),
+        Ok(AggregateKind::WorkflowRun)
+    );
     assert!(AggregateKind::from_str("unknown_aggregate_kind").is_err());
 }

@@ -142,6 +142,28 @@ pub enum AggregateKind {
     IndexGeneration,
     /// Instantané de source F009 (`source_snapshots`).
     SourceSnapshot,
+    /// Brouillon de registre versionné F007 (`registry_drafts`).
+    RegistryDraft,
+    /// Version publiée de registre F007 (`registry_versions`).
+    RegistryVersion,
+    /// Rapport d'évaluation immuable (`evaluation_reports`).
+    EvaluationReport,
+    /// Version publiée d'automatisation F019 (`automation_versions`).
+    AutomationVersion,
+    /// Révision immuable de données d'automatisation F019 (`automation_data_revisions`).
+    AutomationDataRevision,
+    /// Worktree Git géré F010 (`worktrees`).
+    Worktree,
+    /// Processus supervisé F011 (`processes`).
+    Process,
+    /// Session d'agent durable F003 (`sessions`).
+    Session,
+    /// Ressource distante observée par connecteur F013 (`connector_resources`).
+    ConnectorResource,
+    /// Export borné d'artefact ou de rapport (`ExportBundle` / `ExportReport`).
+    ArtifactExport,
+    /// Demande de restauration F018 (`restore_requests`).
+    RestoreRequest,
 }
 
 /// Erreur de parsing d'un nom canonique d'agrégat (`AggregateKind`).
@@ -205,6 +227,17 @@ impl AggregateKind {
             Self::Workspace => "workspace",
             Self::IndexGeneration => "index_generation",
             Self::SourceSnapshot => "source_snapshot",
+            Self::RegistryDraft => "registry_draft",
+            Self::RegistryVersion => "registry_version",
+            Self::EvaluationReport => "evaluation_report",
+            Self::AutomationVersion => "automation_version",
+            Self::AutomationDataRevision => "automation_data_revision",
+            Self::Worktree => "worktree",
+            Self::Process => "process",
+            Self::Session => "session",
+            Self::ConnectorResource => "connector_resource",
+            Self::ArtifactExport => "artifact_export",
+            Self::RestoreRequest => "restore_request",
         }
     }
 }
@@ -265,6 +298,17 @@ impl std::str::FromStr for AggregateKind {
             "workspace" => Ok(Self::Workspace),
             "index_generation" => Ok(Self::IndexGeneration),
             "source_snapshot" => Ok(Self::SourceSnapshot),
+            "registry_draft" => Ok(Self::RegistryDraft),
+            "registry_version" => Ok(Self::RegistryVersion),
+            "evaluation_report" => Ok(Self::EvaluationReport),
+            "automation_version" => Ok(Self::AutomationVersion),
+            "automation_data_revision" => Ok(Self::AutomationDataRevision),
+            "worktree" => Ok(Self::Worktree),
+            "process" => Ok(Self::Process),
+            "session" => Ok(Self::Session),
+            "connector_resource" => Ok(Self::ConnectorResource),
+            "artifact_export" => Ok(Self::ArtifactExport),
+            "restore_request" => Ok(Self::RestoreRequest),
             other => Err(ParseAggregateKindError(other.to_owned())),
         }
     }
