@@ -4,12 +4,13 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 use unleash_domain::states::daemon::transition_daemon_mode;
 use unleash_domain::{
     ActionId, AuthorityGeneration, BackupId, CommandId, DaemonMode, EvidenceId, ProjectId,
@@ -32,6 +33,10 @@ use unleash_protocol::{
     compute_command_digest_v2,
 };
 use unleash_store::decisions::{DeclassificationVerdict, RecordDeclassificationDecisionRequest};
+use unleash_store::restore::{
+    MaintenanceRestoreManifest, RestoreRequestState, read_maintenance_manifest,
+    read_restore_barrier_manifest, remove_restore_barrier_file, write_restore_barrier_manifest,
+};
 use unleash_store::security_recovery_ext::{
     BeginSecretImportRequest, ResumeRecoveredInvocationRequest, SecretImportClientKind,
 };
@@ -1534,8 +1539,137 @@ async fn handle_revoke_secret_reference(
 // 5 & 6. ValidateBackup & RestoreBackup (commands globales exclusives)
 // ---------------------------------------------------------------------------
 
+const RESTORE_EXECUTOR_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
+
 struct DaemonExecutorNeutralizer {
     state: Arc<DaemonRuntimeState>,
+    check_sqlite_live: bool,
+}
+
+impl DaemonExecutorNeutralizer {
+    fn inspect_sqlite_live_executors(&self) -> Result<Option<String>, StoreError> {
+        let daemon_pid = i64::from(std::process::id());
+        self.state.store.read_snapshot(move |conn, _ctx| {
+            if let Some(reason) = find_active_dispatch_or_action_conn(conn)? {
+                return Ok(Some(reason));
+            }
+            find_active_worker_or_process_conn(conn, daemon_pid)
+        })
+    }
+}
+
+fn find_active_dispatch_or_action_conn(conn: &Connection) -> Result<Option<String>, StoreError> {
+    let active_action: Option<(String, String)> = conn
+        .query_row(
+            "SELECT action_id, state FROM actions
+             WHERE state IN ('dispatching', 'in_flight', 'cancel_requested')
+             ORDER BY created_at_ms ASC, rowid ASC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((action_id, act_state)) = active_action {
+        return Ok(Some(format!(
+            "action externe '{action_id}' toujours active (état '{act_state}')"
+        )));
+    }
+
+    let open_dispatch: Option<(String, String)> = conn
+        .query_row(
+            "SELECT dispatch_id, action_id FROM action_dispatches
+             WHERE ended_at_ms IS NULL
+             ORDER BY started_at_ms ASC, rowid ASC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(open_dispatch.map(|(dispatch_id, action_id)| {
+        format!("dispatch externe '{dispatch_id}' (action '{action_id}') sans terminaison attestée")
+    }))
+}
+
+fn find_active_worker_or_process_conn(
+    conn: &Connection,
+    daemon_pid: i64,
+) -> Result<Option<String>, StoreError> {
+    let active_inv: Option<(String, String)> = conn
+        .query_row(
+            "SELECT i.invocation_id, i.state FROM invocations i
+             WHERE i.state IN ('admitted', 'running', 'checkpointing')
+               AND (
+                 EXISTS(
+                   SELECT 1 FROM execution_reservation_owners o
+                   JOIN capacity_reservations c ON c.reservation_id = o.reservation_id
+                   WHERE o.invocation_id = i.invocation_id
+                     AND c.state IN ('held', 'reconciling')
+                 )
+                 OR EXISTS(
+                   SELECT 1 FROM resource_leases l
+                   WHERE l.state != 'released'
+                     AND (
+                       l.owner_id = i.invocation_id
+                       OR EXISTS(
+                         SELECT 1 FROM invocation_attempts a
+                         WHERE a.invocation_id = i.invocation_id
+                           AND a.attempt_id = l.owner_id
+                       )
+                     )
+                 )
+               )
+             ORDER BY i.rowid ASC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((inv_id, inv_state)) = active_inv {
+        return Ok(Some(format!(
+            "invocation '{inv_id}' toujours active (état '{inv_state}')"
+        )));
+    }
+
+    for (sql, label) in [
+        (
+            "SELECT replay_worker_id, state FROM replay_workers
+             WHERE state IN ('admitted', 'running', 'checkpointing')
+             ORDER BY rowid ASC LIMIT 1",
+            "worker de rejeu",
+        ),
+        (
+            "SELECT probe_id, state FROM provider_probes
+             WHERE state IN ('admitted', 'running')
+             ORDER BY rowid ASC LIMIT 1",
+            "sonde modèle",
+        ),
+        (
+            "SELECT terminal_id, state FROM terminal_sessions
+             WHERE state IN ('preparing', 'ready', 'busy', 'detached', 'stopping', 'suspect')
+             ORDER BY rowid ASC LIMIT 1",
+            "session terminale",
+        ),
+    ] {
+        let row: Option<(String, String)> = conn
+            .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((id, state)) = row {
+            return Ok(Some(format!(
+                "{label} '{id}' toujours actif (état '{state}')"
+            )));
+        }
+    }
+
+    let live_proc: Option<(String, Option<i64>)> = conn
+        .query_row(
+            "SELECT process_id, pid FROM processes
+             WHERE state = 'live'
+               AND (boot_identity IS NOT NULL OR start_identity IS NOT NULL OR pid IS NULL OR pid != ?1)
+             ORDER BY rowid ASC LIMIT 1",
+            [daemon_pid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(live_proc.map(|(proc_id, pid_opt)| {
+        format!("processus '{proc_id}' (pid {pid_opt:?}) toujours actif")
+    }))
 }
 
 impl ExecutorNeutralizer for DaemonExecutorNeutralizer {
@@ -1576,11 +1710,29 @@ impl ExecutorNeutralizer for DaemonExecutorNeutralizer {
                     .collect::<Vec<_>>()
             )));
         }
+        if self.check_sqlite_live
+            && let Some(reason) = self.inspect_sqlite_live_executors()?
+        {
+            return Err(StoreError::RestorationBlocked(reason));
+        }
         Ok(Vec::new())
     }
 }
 
-static RESTORE_EXECUTION_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+struct StaticBlockedNeutralizer {
+    reason: String,
+}
+
+impl ExecutorNeutralizer for StaticBlockedNeutralizer {
+    fn inventory_and_neutralize(
+        &self,
+        _source_authority_generation: AuthorityGeneration,
+    ) -> Result<Vec<ExecutorInventoryItem>, StoreError> {
+        Err(StoreError::RestorationBlocked(self.reason.clone()))
+    }
+}
+
+static RESTORE_ASYNC_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 
 fn normalize_lexical_path(path: &Path) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
@@ -1610,18 +1762,27 @@ fn check_backup_replay_or_lineage_conn(
         }
         WireCommandPreflight::Replay(replay) => {
             if check_blocked_restore {
-                let blocked: Option<String> = conn
+                let req_row: Option<(String, Option<String>)> = conn
                     .query_row(
-                        "SELECT blocked_reason FROM restore_requests
-                         WHERE command_receipt_id = ?1 AND state = 'blocked'
+                        "SELECT state, blocked_reason FROM restore_requests
+                         WHERE command_receipt_id = ?1
                          ORDER BY rowid DESC LIMIT 1",
                         [replay.receipt_id.to_string()],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .optional()?
-                    .flatten();
-                if let Some(reason) = blocked {
-                    return Err(StoreError::RestorationBlocked(reason));
+                    .optional()?;
+                if let Some((state, reason)) = req_row {
+                    if state == "blocked" {
+                        return Err(StoreError::RestorationBlocked(
+                            reason
+                                .unwrap_or_else(|| "restauration précédemment bloquée".to_owned()),
+                        ));
+                    }
+                    if state != "handed_over" {
+                        return Err(StoreError::RecoveryInProgress(format!(
+                            "restauration déjà engagée ({state}) ; inspecter son issue"
+                        )));
+                    }
                 }
             }
             Ok(Some(replay))
@@ -1835,6 +1996,66 @@ fn validate_global_backup_command(
     Ok(backup_id)
 }
 
+fn check_maintenance_files_eligible(maintenance_dir: &Path) -> Result<(), StoreError> {
+    if let Some(barrier) = read_restore_barrier_manifest(maintenance_dir)? {
+        return Err(StoreError::RecoveryInProgress(format!(
+            "barrière de restauration '{}' déjà active ({})",
+            barrier.restore_id,
+            barrier.state.as_str()
+        )));
+    }
+    if let Some(manifest) = read_maintenance_manifest(maintenance_dir)? {
+        let active_state = !matches!(
+            manifest.state,
+            RestoreRequestState::Blocked | RestoreRequestState::Aborted
+        );
+        let active_history = manifest.history.iter().any(|entry| {
+            matches!(
+                entry.state,
+                RestoreRequestState::Requested
+                    | RestoreRequestState::Neutralizing
+                    | RestoreRequestState::CapsuleReady
+                    | RestoreRequestState::HandedOver
+            )
+        });
+        if active_state || active_history {
+            return Err(StoreError::RecoveryInProgress(format!(
+                "restauration '{}' déjà engagée dans le manifeste maintenance",
+                manifest.restore_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_restore_eligible_conn(
+    conn: &Connection,
+    mode: DaemonMode,
+    maintenance_dir: &Path,
+) -> Result<(), StoreError> {
+    if !matches!(
+        mode,
+        DaemonMode::Ready | DaemonMode::Degraded | DaemonMode::ReadOnlyRecovery
+    ) {
+        transition_daemon_mode(mode, DaemonMode::ReadOnlyRecovery)?;
+    }
+    let active_restore: Option<(String, String)> = conn
+        .query_row(
+            "SELECT restore_id, state FROM restore_requests
+             WHERE state IN ('requested', 'neutralizing', 'capsule_ready', 'handed_over')
+             ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((restore_id, state)) = active_restore {
+        return Err(StoreError::RecoveryInProgress(format!(
+            "restauration '{restore_id}' déjà en état '{state}'"
+        )));
+    }
+    check_maintenance_files_eligible(maintenance_dir)
+}
+
 struct BackupPreflightArgs<'a> {
     actor_id: &'a unleash_domain::ActorId,
     cmd: &'a CommandEnvelope,
@@ -1843,6 +2064,7 @@ struct BackupPreflightArgs<'a> {
     manifest_path: Option<&'a str>,
     data_root: &'a Path,
     backups_dir: &'a Path,
+    maintenance_dir: &'a Path,
     op_name: &'a str,
     check_blocked_restore: bool,
     require_restore_transition: bool,
@@ -1864,7 +2086,7 @@ fn check_backup_preflight_conn(
         return Ok(Ok(BackupPreflight::Replay(replay)));
     }
     if args.require_restore_transition {
-        transition_daemon_mode(daemon.mode, DaemonMode::ReadOnlyRecovery)?;
+        check_restore_eligible_conn(conn, daemon.mode, args.maintenance_dir)?;
     } else if !matches!(
         daemon.mode,
         DaemonMode::Ready | DaemonMode::Degraded | DaemonMode::ReadOnlyRecovery
@@ -2070,6 +2292,7 @@ async fn handle_validate_backup(
                         manifest_path: manifest_path.as_deref(),
                         data_root: &cfg.data_root,
                         backups_dir: &cfg.backups_dir,
+                        maintenance_dir: &cfg.maintenance_dir,
                         op_name: "ValidateBackup",
                         check_blocked_restore: false,
                         require_restore_transition: false,
@@ -2141,7 +2364,14 @@ fn persist_restore_handover_conn(
     tx: &Transaction<'_>,
     args: &RestoreHandoverRowArgs<'_>,
 ) -> Result<CommandReceipt, StoreError> {
-    let next_mode = transition_daemon_mode(args.daemon.mode, DaemonMode::ReadOnlyRecovery)?;
+    let next_mode = if matches!(
+        args.daemon.mode,
+        DaemonMode::Draining | DaemonMode::ReadOnlyRecovery
+    ) {
+        DaemonMode::ReadOnlyRecovery
+    } else {
+        transition_daemon_mode(args.daemon.mode, DaemonMode::ReadOnlyRecovery)?
+    };
     let next_daemon_rev = args.daemon.revision.next();
     let restore_id_str = args.activation.restore_id.to_string();
     let src_auth_str = args.activation.source_authority_generation.to_string();
@@ -2189,44 +2419,14 @@ fn persist_restore_handover_conn(
         )),
     };
     let receipt_json = serde_json::to_string(&receipt)?;
-    let retained_until_ms = args
-        .now_ms
-        .as_i64()
-        .saturating_add(i64::from(args.retention_days).saturating_mul(86_400_000));
-    let seq_i64 = i64::try_from(seq.as_u64()).unwrap_or(0);
-    tx.execute(
-        "INSERT INTO command_receipts
-         (actor_id, command_id, authority_generation, receipt_id, request_id,
-          command_type, command_digest, aggregate_id, state, response_state,
-          response_json, response_retained_until_ms, first_event_seq, last_event_seq,
-          committed_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'RestoreBackup', ?6, ?7, 'accepted', 'full',
-                 ?8, ?9, ?10, ?10, ?11)",
-        params![
-            args.actor_id.as_str(),
-            args.cmd_id.to_string(),
-            args.daemon.authority_generation.to_string(),
-            rcpt_id_str,
-            args.request_id.to_string(),
-            args.command_digest.as_prefixed_str(),
-            restore_id_str,
-            receipt_json,
-            retained_until_ms,
-            seq_i64,
-            args.now_ms.as_i64(),
-        ],
-    )?;
-    tx.execute(
-        "INSERT INTO restore_requests
-         (restore_id, command_receipt_id, backup_id, source_authority_generation,
-          state, blocked_reason, capsule_object_hash, revision)
-         VALUES (?1, ?2, ?3, ?4, 'handed_over', NULL, NULL, 1)",
-        params![
-            restore_id_str,
-            rcpt_id_str,
-            args.backup_id_str,
-            src_auth_str
-        ],
+    upsert_handover_receipt_and_request_conn(
+        tx,
+        args,
+        &restore_id_str,
+        &rcpt_id_str,
+        &src_auth_str,
+        &receipt_json,
+        seq,
     )?;
     tx.execute(
         "UPDATE daemon_state SET mode = ?1, revision = ?2 WHERE singleton = 1",
@@ -2236,6 +2436,89 @@ fn persist_restore_handover_conn(
         ],
     )?;
     Ok(receipt)
+}
+
+fn upsert_handover_receipt_and_request_conn(
+    tx: &Transaction<'_>,
+    args: &RestoreHandoverRowArgs<'_>,
+    restore_id_str: &str,
+    rcpt_id_str: &str,
+    src_auth_str: &str,
+    receipt_json: &str,
+    seq: Sequence,
+) -> Result<(), StoreError> {
+    let retained_until_ms = args
+        .now_ms
+        .as_i64()
+        .saturating_add(i64::from(args.retention_days).saturating_mul(86_400_000));
+    let seq_i64 = i64::try_from(seq.as_u64()).unwrap_or(0);
+    let cmd_id_str = args.cmd_id.to_string();
+    let updated_rcpt = tx.execute(
+        "UPDATE command_receipts
+         SET authority_generation = ?1, request_id = ?2, command_digest = ?3,
+             aggregate_id = ?4, state = 'accepted', response_state = 'full',
+             response_json = ?5,
+             response_retained_until_ms = MAX(response_retained_until_ms, ?6),
+             first_event_seq = ?7, last_event_seq = ?7, committed_at_ms = ?8
+         WHERE actor_id = ?9 AND command_id = ?10",
+        params![
+            args.daemon.authority_generation.to_string(),
+            args.request_id.to_string(),
+            args.command_digest.as_prefixed_str(),
+            restore_id_str,
+            receipt_json,
+            retained_until_ms,
+            seq_i64,
+            args.now_ms.as_i64(),
+            args.actor_id.as_str(),
+            cmd_id_str,
+        ],
+    )?;
+    if updated_rcpt == 0 {
+        tx.execute(
+            "INSERT INTO command_receipts
+             (actor_id, command_id, authority_generation, receipt_id, request_id,
+              command_type, command_digest, aggregate_id, state, response_state,
+              response_json, response_retained_until_ms, first_event_seq, last_event_seq,
+              committed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'RestoreBackup', ?6, ?7, 'accepted', 'full',
+                     ?8, ?9, ?10, ?10, ?11)",
+            params![
+                args.actor_id.as_str(),
+                cmd_id_str,
+                args.daemon.authority_generation.to_string(),
+                rcpt_id_str,
+                args.request_id.to_string(),
+                args.command_digest.as_prefixed_str(),
+                restore_id_str,
+                receipt_json,
+                retained_until_ms,
+                seq_i64,
+                args.now_ms.as_i64(),
+            ],
+        )?;
+    }
+    let updated_req = tx.execute(
+        "UPDATE restore_requests
+         SET state = 'handed_over', blocked_reason = NULL, revision = revision + 1
+         WHERE restore_id = ?1",
+        [restore_id_str],
+    )?;
+    if updated_req == 0 {
+        tx.execute(
+            "INSERT INTO restore_requests
+             (restore_id, command_receipt_id, backup_id, source_authority_generation,
+              state, blocked_reason, capsule_object_hash, revision)
+             VALUES (?1, ?2, ?3, ?4, 'handed_over', NULL, NULL, 1)",
+            params![
+                restore_id_str,
+                rcpt_id_str,
+                args.backup_id_str,
+                src_auth_str
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn commit_restore_activated_atomic_tx(
@@ -2424,12 +2707,15 @@ struct RestoreBlockedRowArgs<'a> {
 fn persist_restore_blocked_conn(
     tx: &Transaction<'_>,
     args: &RestoreBlockedRowArgs<'_>,
-) -> Result<(), StoreError> {
+) -> Result<EventCursor, StoreError> {
     let restore_id = RestoreId::from_uuid(args.ids.new_uuid());
     let receipt_id = ReceiptId::from_uuid(args.ids.new_uuid());
     let restore_id_str = restore_id.to_string();
     let src_auth_str = args.daemon.authority_generation.to_string();
-    let next_mode = if args.daemon.mode == DaemonMode::ReadOnlyRecovery {
+    let next_mode = if matches!(
+        args.daemon.mode,
+        DaemonMode::Draining | DaemonMode::ReadOnlyRecovery
+    ) {
         DaemonMode::ReadOnlyRecovery
     } else {
         transition_daemon_mode(args.daemon.mode, DaemonMode::ReadOnlyRecovery)?
@@ -2460,6 +2746,7 @@ fn persist_restore_blocked_conn(
 
     let accepted_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(args.now_ms.as_i64())
         .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    let cursor = EventCursor::new(args.daemon.stream_id, seq);
     let receipt = CommandReceipt {
         receipt_id,
         command_id: args.cmd_id,
@@ -2468,7 +2755,7 @@ fn persist_restore_blocked_conn(
         new_revision: Revision::new(1),
         operation_id: None,
         state: ReceiptState::Blocked,
-        event_cursor: EventCursor::new(args.daemon.stream_id, seq),
+        event_cursor: cursor,
         result_ref: Some(format!("restore:{restore_id_str}")),
     };
     let receipt_json = serde_json::to_string(&receipt)?;
@@ -2519,7 +2806,7 @@ fn persist_restore_blocked_conn(
             i64::try_from(next_daemon_rev.as_u64()).unwrap_or(1)
         ],
     )?;
-    Ok(())
+    Ok(cursor)
 }
 
 fn commit_restore_blocked_tx(
@@ -2530,7 +2817,7 @@ fn commit_restore_blocked_tx(
     actor_id: &unleash_domain::ActorId,
     actor_ref: &str,
     reason: &str,
-) -> Result<(), StoreError> {
+) -> Result<Option<EventCursor>, StoreError> {
     let actor_owned = actor_id.clone();
     let actor_ref_owned = actor_ref.to_owned();
     let retention_days = store.config().default_receipt_retention_days;
@@ -2549,32 +2836,37 @@ fn commit_restore_blocked_tx(
                 command_id: Some(cmd_id),
             });
         }
-        let existing: Option<String> = tx
+        let existing_rcpt: Option<String> = tx
             .query_row(
                 "SELECT receipt_id FROM command_receipts WHERE actor_id = ?1 AND command_id = ?2",
                 params![actor_owned.as_str(), cmd_id.to_string()],
                 |r| r.get(0),
             )
             .optional()?;
-        if existing.is_some() {
-            return Ok(());
+        if existing_rcpt.is_some() {
+            if daemon.mode == DaemonMode::Draining {
+                let next_rev = daemon.revision.next();
+                tx.execute(
+                    "UPDATE daemon_state SET mode = 'read_only_recovery', revision = ?1 WHERE singleton = 1",
+                    [i64::try_from(next_rev.as_u64()).unwrap_or(1)],
+                )?;
+            }
+            return Ok(None);
         }
-        persist_restore_blocked_conn(
-            tx,
-            &RestoreBlockedRowArgs {
-                daemon: &daemon,
-                backup_id_str: &backup_id_str,
-                cmd_id,
-                request_id: req_id,
-                command_digest,
-                actor_id: &actor_owned,
-                actor_ref: &actor_ref_owned,
-                reason: &reason_owned,
-                ids: ids.as_ref(),
-                retention_days,
-                now_ms,
-            },
-        )
+        let row_args = RestoreBlockedRowArgs {
+            daemon: &daemon,
+            backup_id_str: &backup_id_str,
+            cmd_id,
+            request_id: req_id,
+            command_digest,
+            actor_id: &actor_owned,
+            actor_ref: &actor_ref_owned,
+            reason: &reason_owned,
+            ids: ids.as_ref(),
+            retention_days,
+            now_ms,
+        };
+        persist_restore_blocked_conn(tx, &row_args).map(Some)
     })
 }
 
@@ -2582,11 +2874,11 @@ fn record_restore_blocked_best_effort(
     args: &RestoreBlockingArgs,
     source_db_unreadable: bool,
     reason: &str,
-) {
+) -> Option<EventCursor> {
     if source_db_unreadable {
-        return;
+        return None;
     }
-    if let Err(persist_err) = commit_restore_blocked_tx(
+    match commit_restore_blocked_tx(
         &args.store,
         args.backup_id,
         &args.cmd,
@@ -2595,39 +2887,456 @@ fn record_restore_blocked_best_effort(
         &args.actor_ref,
         reason,
     ) {
-        tracing::warn!(
-            command_id = %args.cmd.command_id,
-            error = %persist_err,
-            "Impossible d'enregistrer restore_requests='blocked' dans la base source"
-        );
+        Ok(cursor) => cursor,
+        Err(persist_err) => {
+            tracing::warn!(
+                command_id = %args.cmd.command_id,
+                error = %persist_err,
+                "Impossible d'enregistrer restore_requests='blocked' dans la base source"
+            );
+            None
+        }
     }
 }
 
-fn run_restore_activation_with_snapshot(
+fn read_source_mode_and_clear_barrier(store: &UnleashStore, maintenance_dir: &Path) -> DaemonMode {
+    match store.read_snapshot(|conn, _| Ok(read_daemon_row_conn(conn)?.mode)) {
+        Ok(DaemonMode::Draining) => DaemonMode::Draining,
+        Ok(mode) => {
+            let _ = remove_restore_barrier_file(maintenance_dir);
+            mode
+        }
+        Err(StoreError::StorageCorrupt(_) | StoreError::StorageUnavailable(_)) => {
+            let _ = remove_restore_barrier_file(maintenance_dir);
+            DaemonMode::ReadOnlyRecovery
+        }
+        Err(_) => DaemonMode::ReadOnlyRecovery,
+    }
+}
+
+fn finalize_blocked_or_failed_source_blocking(
+    args: &RestoreBlockingArgs,
+    base_cfg: &StoreConfig,
+    backup_dir: Option<PathBuf>,
+    source_db_unreadable: bool,
+    reason: &str,
+) -> (Option<EventCursor>, DaemonMode) {
+    if source_db_unreadable {
+        if let Some(bkp_dir) = backup_dir {
+            let target_data_root = base_cfg
+                .data_root
+                .join("restored")
+                .join(args.cmd.command_id.to_string());
+            let target_config = StoreConfig::new(&target_data_root);
+            let _ = UnleashStore::restore_backup(
+                RestoreBackupRequest {
+                    backup_dir: bkp_dir,
+                    target_data_root,
+                    command_id: args.cmd.command_id,
+                    actor_id: args.actor_id.as_str().to_owned(),
+                    command_digest: args.command_digest,
+                    source_authority_generation: args.cmd.authority_generation,
+                    source_db_unreadable: true,
+                    source_db_path: None,
+                    source_artifacts_dir: None,
+                    neutralizer: Arc::new(StaticBlockedNeutralizer {
+                        reason: reason.to_owned(),
+                    }),
+                },
+                target_config,
+            );
+        }
+        let _ = remove_restore_barrier_file(&base_cfg.maintenance_dir);
+        return (None, DaemonMode::ReadOnlyRecovery);
+    }
+
+    let cursor = record_restore_blocked_best_effort(args, false, reason);
+    let actual_mode = read_source_mode_and_clear_barrier(&args.store, &base_cfg.maintenance_dir);
+    (cursor, actual_mode)
+}
+
+struct RestoreBarrierGuard {
+    state: Arc<DaemonRuntimeState>,
+}
+
+impl RestoreBarrierGuard {
+    fn engage(state: &Arc<DaemonRuntimeState>) -> Self {
+        state.access.set_restore_barrier(true);
+        Self {
+            state: Arc::clone(state),
+        }
+    }
+}
+
+impl Drop for RestoreBarrierGuard {
+    fn drop(&mut self) {
+        self.state.access.set_restore_barrier(false);
+    }
+}
+
+enum EngageBarrierOutcome {
+    Replay(CommandReceipt),
+    Engaged {
+        source_db_unreadable: bool,
+        was_read_only_recovery: bool,
+    },
+}
+
+fn build_barrier_manifest(
+    actor_id: String,
+    command_id: CommandId,
+    command_digest: Sha256Digest,
+    backup_id: BackupId,
+    auth: AuthorityGeneration,
+    ids: &dyn unleash_domain::IdGeneratorPort,
+    now_ms: TimestampMs,
+) -> MaintenanceRestoreManifest {
+    MaintenanceRestoreManifest {
+        restore_id: RestoreId::from_uuid(ids.new_uuid()),
+        command_receipt_id: ReceiptId::from_uuid(ids.new_uuid()),
+        actor_id,
+        command_id,
+        command_digest,
+        backup_id,
+        source_authority_generation: auth,
+        state: RestoreRequestState::Neutralizing,
+        blocked_reason: None,
+        updated_at_ms: now_ms,
+        history: Vec::new(),
+    }
+}
+
+fn engage_unreadable_source_barrier(
+    args: &RestoreBlockingArgs,
+    base_cfg: &StoreConfig,
+    detail: &str,
+) -> Result<EngageBarrierOutcome, StoreError> {
+    if args.cmd.authority_generation != args.state.authority_generation {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: args.state.authority_generation,
+            actual: args.cmd.authority_generation,
+            command_id: Some(args.cmd.command_id),
+        });
+    }
+    check_maintenance_files_eligible(&base_cfg.maintenance_dir)?;
+    let now_ms = base_cfg.clock.now_ms();
+    let manifest = build_barrier_manifest(
+        args.actor_id.as_str().to_owned(),
+        args.cmd.command_id,
+        args.command_digest,
+        args.backup_id,
+        args.cmd.authority_generation,
+        base_cfg.id_generator.as_ref(),
+        now_ms,
+    );
+    write_restore_barrier_manifest(&base_cfg.maintenance_dir, &manifest)?;
+    tracing::warn!(
+        command_id = %args.cmd.command_id,
+        error = %detail,
+        "Base source illisible à l'engagement barrière ; bascule RestoreBackup en mode manifeste"
+    );
+    Ok(EngageBarrierOutcome::Engaged {
+        source_db_unreadable: true,
+        was_read_only_recovery: true,
+    })
+}
+
+fn engage_restore_barrier_tx(
+    args: &RestoreBlockingArgs,
+) -> Result<EngageBarrierOutcome, StoreError> {
+    let base_cfg = args.store.config().clone();
+    let actor_owned = args.actor_id.clone();
+    let cmd = args.cmd.clone();
+    let backup_id = args.backup_id;
+    let command_digest = args.command_digest;
+    let ids = Arc::clone(&base_cfg.id_generator);
+    let wrote_barrier = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wrote_barrier_tx = Arc::clone(&wrote_barrier);
+    let data_root_tx = base_cfg.data_root.clone();
+    let maint_dir_tx = base_cfg.maintenance_dir.clone();
+
+    let res = args
+        .store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
+            let daemon = read_daemon_row_conn(tx)?;
+            if daemon.authority_generation != cmd.authority_generation {
+                return Err(StoreError::StaleAuthorityGeneration {
+                    expected: daemon.authority_generation,
+                    actual: cmd.authority_generation,
+                    command_id: Some(cmd.command_id),
+                });
+            }
+            if let Some(replay) = check_backup_replay_or_lineage_conn(
+                tx,
+                &data_root_tx,
+                &actor_owned,
+                &cmd,
+                command_digest,
+                true,
+            )? {
+                return Ok(EngageBarrierOutcome::Replay(replay));
+            }
+            check_restore_eligible_conn(tx, daemon.mode, &maint_dir_tx)?;
+            let was_read_only_recovery = daemon.mode == DaemonMode::ReadOnlyRecovery;
+            if !was_read_only_recovery {
+                let next_rev = daemon.revision.next();
+                tx.execute(
+                    "UPDATE daemon_state SET mode = 'draining', revision = ?1 WHERE singleton = 1",
+                    [i64::try_from(next_rev.as_u64()).unwrap_or(1)],
+                )?;
+            }
+            let manifest = build_barrier_manifest(
+                actor_owned.as_str().to_owned(),
+                cmd.command_id,
+                command_digest,
+                backup_id,
+                daemon.authority_generation,
+                ids.as_ref(),
+                now_ms,
+            );
+            write_restore_barrier_manifest(&maint_dir_tx, &manifest)?;
+            wrote_barrier_tx.store(true, std::sync::atomic::Ordering::Release);
+            Ok(EngageBarrierOutcome::Engaged {
+                source_db_unreadable: false,
+                was_read_only_recovery,
+            })
+        });
+
+    match res {
+        Ok(outcome) => Ok(outcome),
+        Err(StoreError::StorageCorrupt(detail) | StoreError::StorageUnavailable(detail)) => {
+            engage_unreadable_source_barrier(args, &base_cfg, &detail)
+        }
+        Err(other) => {
+            if wrote_barrier.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = remove_restore_barrier_file(&base_cfg.maintenance_dir);
+            }
+            Err(other)
+        }
+    }
+}
+
+fn transition_live_source_to_read_only_recovery_tx(
+    store: &UnleashStore,
+    expected_auth: AuthorityGeneration,
+    cid: CommandId,
+) -> Result<bool, StoreError> {
+    let res = store.execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+        let daemon = read_daemon_row_conn(tx)?;
+        if daemon.authority_generation != expected_auth {
+            return Err(StoreError::StaleAuthorityGeneration {
+                expected: daemon.authority_generation,
+                actual: expected_auth,
+                command_id: Some(cid),
+            });
+        }
+        if daemon.mode != DaemonMode::ReadOnlyRecovery {
+            if daemon.mode != DaemonMode::Draining {
+                transition_daemon_mode(daemon.mode, DaemonMode::ReadOnlyRecovery)?;
+            }
+            let next_rev = daemon.revision.next();
+            tx.execute(
+                "UPDATE daemon_state SET mode = 'read_only_recovery', revision = ?1 WHERE singleton = 1",
+                [i64::try_from(next_rev.as_u64()).unwrap_or(1)],
+            )?;
+        }
+        Ok(())
+    });
+    match res {
+        Ok(()) => Ok(false),
+        Err(StoreError::StorageCorrupt(detail) | StoreError::StorageUnavailable(detail)) => {
+            tracing::warn!(
+                command_id = %cid,
+                error = %detail,
+                "Base source illisible avant snapshot ; repli manifeste 0600"
+            );
+            Ok(true)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn run_daemon_executor_neutralizer(
+    state: &Arc<DaemonRuntimeState>,
+    authority_generation: AuthorityGeneration,
+    check_sqlite_live: bool,
+) -> Result<Option<String>, StoreError> {
+    let neutralizer = DaemonExecutorNeutralizer {
+        state: Arc::clone(state),
+        check_sqlite_live,
+    };
+    match neutralizer.inventory_and_neutralize(authority_generation) {
+        Ok(items) => Ok(items
+            .into_iter()
+            .find(|it| !it.neutralized || it.authority_generation != authority_generation)
+            .map(|it| {
+                format!(
+                    "exécuteur '{}' non neutralisé ou lignée divergente",
+                    it.executor_id
+                )
+            })),
+        Err(StoreError::RestorationBlocked(reason)) => Ok(Some(reason)),
+        Err(other) => Err(other),
+    }
+}
+
+async fn drain_and_neutralize_executors(
+    state: &Arc<DaemonRuntimeState>,
+    authority_generation: AuthorityGeneration,
+    source_db_unreadable: bool,
+    drain_timeout: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + drain_timeout;
+    if tokio::time::timeout_at(deadline, state.access.wait_non_restore_mutations_drained())
+        .await
+        .is_err()
+    {
+        return Err(String::from(
+            "mutations IPC préalables à la barrière encore actives à l'expiration du délai de barrière",
+        ));
+    }
+    if tokio::time::timeout_at(deadline, state.broker_activity.close_and_wait())
+        .await
+        .is_err()
+    {
+        return Err(String::from(
+            "travaux broker ou dispatchs externes encore actifs à l'expiration du délai de barrière",
+        ));
+    }
+    match tokio::time::timeout_at(deadline, state.invocation_workers.close_and_wait()).await {
+        Err(_) => {
+            return Err(String::from(
+                "workers d'invocation toujours actifs à l'expiration du délai de barrière",
+            ));
+        }
+        Ok(false) => {
+            return Err(String::from(
+                "neutralisation d'au moins un worker d'invocation non confirmée",
+            ));
+        }
+        Ok(true) => {}
+    }
+
+    let state_clone = Arc::clone(state);
+    let report = tokio::task::spawn_blocking(move || {
+        run_daemon_executor_neutralizer(&state_clone, authority_generation, !source_db_unreadable)
+    })
+    .await
+    .map_err(|_| String::from("inventaire des exécuteurs interrompu"))?;
+
+    match report {
+        Ok(Some(reason)) => Err(reason),
+        Ok(None) => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+enum RestoreActivationStepOutcome {
+    Activated(CommandReceipt),
+    Blocked {
+        reason: String,
+        event_cursor: Option<EventCursor>,
+    },
+}
+
+fn validate_restore_preflight_step0(
+    args: &RestoreBlockingArgs,
+    base_cfg: &StoreConfig,
+) -> Result<Result<BackupPreflight, IpcError>, StoreError> {
+    let pre_res = args.store.read_snapshot(|conn, _ctx| {
+        check_backup_preflight_conn(
+            conn,
+            &BackupPreflightArgs {
+                actor_id: &args.actor_id,
+                cmd: &args.cmd,
+                command_digest: args.command_digest,
+                backup_id: args.backup_id,
+                manifest_path: args.manifest_path.as_deref(),
+                data_root: &base_cfg.data_root,
+                backups_dir: &base_cfg.backups_dir,
+                maintenance_dir: &base_cfg.maintenance_dir,
+                op_name: "RestoreBackup",
+                check_blocked_restore: true,
+                require_restore_transition: true,
+            },
+        )
+    })?;
+    let pre = match pre_res {
+        Ok(ok) => ok,
+        Err(ipc) => return Ok(Err(ipc)),
+    };
+    if let BackupPreflight::ValidateDir(ref backup_dir) = pre
+        && let Err(ipc) = validate_backup_dir_and_digest(
+            args.cmd.command_id,
+            args.backup_id,
+            backup_dir,
+            base_cfg,
+            args.expected_digest,
+            true,
+        )
+    {
+        return Ok(Err(ipc));
+    }
+    Ok(Ok(pre))
+}
+
+fn execute_restore_after_drain_blocking(
     args: &RestoreBlockingArgs,
     base_cfg: &StoreConfig,
     backup_dir: PathBuf,
-    cur_mode: DaemonMode,
-) -> Result<unleash_store::RestoreActivationResult, IpcError> {
+    source_unreadable_at_barrier: bool,
+) -> Result<RestoreActivationStepOutcome, IpcError> {
     let cid = args.cmd.command_id;
+    let source_unreadable_before_snap = if source_unreadable_at_barrier {
+        true
+    } else {
+        transition_live_source_to_read_only_recovery_tx(
+            &args.store,
+            args.cmd.authority_generation,
+            cid,
+        )
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?
+    };
+
+    // Re-vérifier tous les exécuteurs/dispatchs SQLite après bascule en `read_only_recovery`
+    // et juste avant le snapshot source (aucune mutation résiduelle tolérée).
+    if let Some(reason) = run_daemon_executor_neutralizer(
+        &args.state,
+        args.cmd.authority_generation,
+        !source_unreadable_before_snap,
+    )
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?
+    {
+        let (cursor, _) = finalize_blocked_or_failed_source_blocking(
+            args,
+            base_cfg,
+            Some(backup_dir),
+            source_unreadable_before_snap,
+            &reason,
+        );
+        return Ok(RestoreActivationStepOutcome::Blocked {
+            reason,
+            event_cursor: cursor,
+        });
+    }
+
     let (source_db_unreadable, source_db_path, source_artifacts_dir, snap_guard) =
-        match prepare_isolated_source_snapshot(&args.store, base_cfg, cid) {
-            Ok(prepared) => prepared,
-            Err(err) => {
-                args.state.set_mode(cur_mode);
-                return Err(store_error_to_ipc_error(&err, Some(cid)));
-            }
+        if source_unreadable_before_snap {
+            (true, None, None, None)
+        } else {
+            prepare_isolated_source_snapshot(&args.store, base_cfg, cid)
+                .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?
         };
 
     let target_data_root = base_cfg.data_root.join("restored").join(cid.to_string());
     let target_config = StoreConfig::new(&target_data_root);
-    let target_db_path = target_config.db_path.clone();
     let neutralizer = Arc::new(DaemonExecutorNeutralizer {
         state: Arc::clone(&args.state),
+        check_sqlite_live: false,
     });
     let activation_res = UnleashStore::restore_backup(
         RestoreBackupRequest {
-            backup_dir,
+            backup_dir: backup_dir.clone(),
             target_data_root,
             command_id: cid,
             actor_id: args.actor_id.as_str().to_owned(),
@@ -2642,89 +3351,53 @@ fn run_restore_activation_with_snapshot(
     );
     drop(snap_guard);
 
-    match activation_res {
-        Ok(act) => Ok(act),
-        Err(StoreError::RestorationBlocked(reason)) => {
-            record_restore_blocked_best_effort(args, source_db_unreadable, &reason);
-            Err(store_error_to_ipc_error(
-                &StoreError::RestorationBlocked(reason),
-                Some(cid),
-            ))
-        }
-        Err(err) => {
-            if !target_db_path.exists() {
-                args.state.set_mode(cur_mode);
-            }
-            Err(store_error_to_ipc_error(&err, Some(cid)))
-        }
-    }
+    finalize_step3_activation_result(
+        args,
+        base_cfg,
+        backup_dir,
+        source_db_unreadable,
+        activation_res,
+    )
 }
 
-fn execute_restore_backup_blocking(
+fn finalize_step3_activation_result(
     args: &RestoreBlockingArgs,
-) -> Result<(CommandReceipt, bool, bool), IpcError> {
+    base_cfg: &StoreConfig,
+    backup_dir: PathBuf,
+    source_db_unreadable: bool,
+    activation_res: Result<unleash_store::RestoreActivationResult, StoreError>,
+) -> Result<RestoreActivationStepOutcome, IpcError> {
     let cid = args.cmd.command_id;
-    let _restore_guard = RESTORE_EXECUTION_LOCK
-        .get_or_init(|| StdMutex::new(()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let base_cfg = args.store.config().clone();
-    let pre_res = args
-        .store
-        .read_snapshot(|conn, _ctx| {
-            check_backup_preflight_conn(
-                conn,
-                &BackupPreflightArgs {
-                    actor_id: &args.actor_id,
-                    cmd: &args.cmd,
-                    command_digest: args.command_digest,
-                    backup_id: args.backup_id,
-                    manifest_path: args.manifest_path.as_deref(),
-                    data_root: &base_cfg.data_root,
-                    backups_dir: &base_cfg.backups_dir,
-                    op_name: "RestoreBackup",
-                    check_blocked_restore: true,
-                    require_restore_transition: true,
-                },
+    match activation_res {
+        Ok(activation) => {
+            let receipt = commit_restore_activated_atomic_tx(
+                &args.store,
+                activation,
+                args.backup_id,
+                &args.cmd,
+                args.command_digest,
+                &args.actor_id,
+                &args.actor_ref,
             )
-        })
-        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
-
-    let backup_dir = match pre_res? {
-        BackupPreflight::Replay(replay) => return Ok((replay, false, false)),
-        BackupPreflight::ValidateDir(dir) => dir,
-    };
-    let cur_mode = args.state.current_mode();
-    transition_daemon_mode(cur_mode, DaemonMode::ReadOnlyRecovery)
-        .map_err(|e| store_error_to_ipc_error(&StoreError::from(e), Some(cid)))?;
-    // Étape 1 F018 : entrer immédiatement en read_only_recovery dès l'acceptation précontrôlée.
-    args.state.set_mode(DaemonMode::ReadOnlyRecovery);
-
-    if let Err(err) = validate_backup_dir_and_digest(
-        cid,
-        args.backup_id,
-        &backup_dir,
-        &base_cfg,
-        args.expected_digest,
-        true,
-    ) {
-        args.state.set_mode(cur_mode);
-        return Err(err);
+            .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+            let _ = remove_restore_barrier_file(&base_cfg.maintenance_dir);
+            Ok(RestoreActivationStepOutcome::Activated(receipt))
+        }
+        Err(StoreError::RestorationBlocked(reason)) => {
+            let (cursor, _) = finalize_blocked_or_failed_source_blocking(
+                args,
+                base_cfg,
+                Some(backup_dir),
+                source_db_unreadable,
+                &reason,
+            );
+            Ok(RestoreActivationStepOutcome::Blocked {
+                reason,
+                event_cursor: cursor,
+            })
+        }
+        Err(err) => Err(store_error_to_ipc_error(&err, Some(cid))),
     }
-
-    let activation = run_restore_activation_with_snapshot(args, &base_cfg, backup_dir, cur_mode)?;
-
-    let receipt = commit_restore_activated_atomic_tx(
-        &args.store,
-        activation,
-        args.backup_id,
-        &args.cmd,
-        args.command_digest,
-        &args.actor_id,
-        &args.actor_ref,
-    )
-    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
-    Ok((receipt, true, true))
 }
 
 async fn handle_restore_backup(
@@ -2732,18 +3405,23 @@ async fn handle_restore_backup(
     session: &AuthenticatedSession,
     cmd: &CommandEnvelope,
 ) -> Result<CommandReceipt, IpcError> {
+    handle_restore_backup_with_timeout(state, session, cmd, RESTORE_EXECUTOR_DRAIN_TIMEOUT).await
+}
+
+async fn decode_and_build_restore_args(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+) -> Result<Arc<RestoreBlockingArgs>, IpcError> {
     let cid = cmd.command_id;
     let payload: RestoreBackupPayload =
         decode_command_payload(cmd, "Payload RestoreBackup invalide")?;
     let command_digest =
         match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, false).await? {
-            WireCommandPreflight::Replay(replay) if replay.state != ReceiptState::Blocked => {
-                return Ok(replay);
-            }
+            WireCommandPreflight::Proceed(d) | WireCommandPreflight::ProceedExistingReceipt(d) => d,
             WireCommandPreflight::Replay(_) => compute_command_digest_v2(cmd).map_err(|_| {
                 internal_ipc_error("Digest filaire RestoreBackup impossible", Some(cid))
             })?,
-            WireCommandPreflight::Proceed(d) | WireCommandPreflight::ProceedExistingReceipt(d) => d,
         };
     let backup_id =
         validate_global_backup_command(session, cmd, payload.backup_id, "RestoreBackup")?;
@@ -2763,8 +3441,7 @@ async fn handle_restore_backup(
             "RestoreBackup : reason fourni ne peut pas être vide",
         ));
     }
-
-    let args = RestoreBlockingArgs {
+    Ok(Arc::new(RestoreBlockingArgs {
         store: Arc::clone(&state.store),
         state: Arc::clone(state),
         actor_id: session.actor_id.clone(),
@@ -2774,26 +3451,208 @@ async fn handle_restore_backup(
         backup_id,
         manifest_path: payload.manifest_path,
         expected_digest: payload.expected_manifest_digest,
-    };
-    let (receipt, newly_committed, enter_read_only_recovery) =
-        tokio::task::spawn_blocking(move || execute_restore_backup_blocking(&args))
-            .await
-            .map_err(|_| internal_ipc_error("Exécution RestoreBackup interrompue", Some(cid)))??;
+    }))
+}
 
-    if enter_read_only_recovery {
-        state.set_mode(DaemonMode::ReadOnlyRecovery);
-    }
-    if newly_committed {
-        publish_committed_events_ordered(
-            state,
-            receipt.event_cursor.stream_id,
-            receipt.event_cursor.sequence.as_u64(),
-            1,
-            &[],
+async fn publish_blocked_restore_and_fail(
+    state: &Arc<DaemonRuntimeState>,
+    barrier_guard: RestoreBarrierGuard,
+    args: &Arc<RestoreBlockingArgs>,
+    base_cfg: &StoreConfig,
+    backup_dir: PathBuf,
+    source_db_unreadable: bool,
+    reason: String,
+) -> IpcError {
+    let cid = args.cmd.command_id;
+    let blk_args = Arc::clone(args);
+    let blk_cfg = base_cfg.clone();
+    let blk_reason = reason.clone();
+    let (cursor, actual_mode) = tokio::task::spawn_blocking(move || {
+        finalize_blocked_or_failed_source_blocking(
+            &blk_args,
+            &blk_cfg,
+            Some(backup_dir),
+            source_db_unreadable,
+            &blk_reason,
         )
-        .await;
+    })
+    .await
+    .unwrap_or((None, DaemonMode::ReadOnlyRecovery));
+    state.set_mode(actual_mode);
+    drop(barrier_guard);
+    if let Some(ev) = cursor {
+        publish_committed_events_ordered(state, ev.stream_id, ev.sequence.as_u64(), 1, &[]).await;
     }
-    Ok(receipt)
+    store_error_to_ipc_error(&StoreError::RestorationBlocked(reason), Some(cid))
+}
+
+async fn cleanup_step3_failure(
+    state: &Arc<DaemonRuntimeState>,
+    args: &Arc<RestoreBlockingArgs>,
+    base_cfg: &StoreConfig,
+    source_db_unreadable: bool,
+    reason: &str,
+) -> DaemonMode {
+    let blk_args = Arc::clone(args);
+    let blk_cfg = base_cfg.clone();
+    let blk_reason = reason.to_owned();
+    let (cursor, actual_mode) = tokio::task::spawn_blocking(move || {
+        finalize_blocked_or_failed_source_blocking(
+            &blk_args,
+            &blk_cfg,
+            None,
+            source_db_unreadable,
+            &blk_reason,
+        )
+    })
+    .await
+    .unwrap_or((None, DaemonMode::ReadOnlyRecovery));
+    if let Some(ev) = cursor {
+        publish_committed_events_ordered(state, ev.stream_id, ev.sequence.as_u64(), 1, &[]).await;
+    }
+    actual_mode
+}
+
+async fn run_step0_preflight(
+    args: &Arc<RestoreBlockingArgs>,
+    base_cfg: &StoreConfig,
+) -> Result<BackupPreflight, IpcError> {
+    let cid = args.cmd.command_id;
+    let step0_args = Arc::clone(args);
+    let step0_cfg = base_cfg.clone();
+    tokio::task::spawn_blocking(move || validate_restore_preflight_step0(&step0_args, &step0_cfg))
+        .await
+        .map_err(|_| internal_ipc_error("Précontrôle RestoreBackup interrompu", Some(cid)))?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?
+}
+
+async fn handle_restore_backup_with_timeout(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+    drain_timeout: Duration,
+) -> Result<CommandReceipt, IpcError> {
+    let cid = cmd.command_id;
+    let args = decode_and_build_restore_args(state, session, cmd).await?;
+    let _restore_guard = RESTORE_ASYNC_LOCK
+        .get_or_init(|| AsyncMutex::new(()))
+        .lock()
+        .await;
+    let base_cfg = state.store.config().clone();
+
+    let backup_dir = match run_step0_preflight(&args, &base_cfg).await? {
+        BackupPreflight::Replay(replay) => return Ok(replay),
+        BackupPreflight::ValidateDir(dir) => dir,
+    };
+
+    let barrier_guard = RestoreBarrierGuard::engage(state);
+    let barrier_args = Arc::clone(&args);
+    let (source_db_unreadable, was_read_only_recovery) =
+        match tokio::task::spawn_blocking(move || engage_restore_barrier_tx(&barrier_args))
+            .await
+            .map_err(|_| internal_ipc_error("Barrière RestoreBackup interrompue", Some(cid)))?
+            .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?
+        {
+            EngageBarrierOutcome::Replay(replay) => {
+                drop(barrier_guard);
+                return Ok(replay);
+            }
+            EngageBarrierOutcome::Engaged {
+                source_db_unreadable,
+                was_read_only_recovery,
+            } => (source_db_unreadable, was_read_only_recovery),
+        };
+    if was_read_only_recovery {
+        state.set_mode(DaemonMode::ReadOnlyRecovery);
+    } else {
+        state.mark_draining();
+    }
+
+    if let Err(reason) = drain_and_neutralize_executors(
+        state,
+        cmd.authority_generation,
+        source_db_unreadable,
+        drain_timeout,
+    )
+    .await
+    {
+        return Err(publish_blocked_restore_and_fail(
+            state,
+            barrier_guard,
+            &args,
+            &base_cfg,
+            backup_dir,
+            source_db_unreadable,
+            reason,
+        )
+        .await);
+    }
+
+    let step3_args = Arc::clone(&args);
+    let step3_cfg = base_cfg.clone();
+    let step3_flat: Result<RestoreActivationStepOutcome, IpcError> =
+        tokio::task::spawn_blocking(move || {
+            execute_restore_after_drain_blocking(
+                &step3_args,
+                &step3_cfg,
+                backup_dir,
+                source_db_unreadable,
+            )
+        })
+        .await
+        .map_err(|_| internal_ipc_error("Exécution RestoreBackup interrompue", Some(cid)))
+        .and_then(|inner| inner);
+
+    let (actual_mode, outcome_res) = match step3_flat {
+        Ok(outcome) => (DaemonMode::ReadOnlyRecovery, Ok(outcome)),
+        Err(ipc_err) => {
+            let mode = cleanup_step3_failure(
+                state,
+                &args,
+                &base_cfg,
+                source_db_unreadable,
+                &ipc_err.message,
+            )
+            .await;
+            (mode, Err(ipc_err))
+        }
+    };
+    state.set_mode(actual_mode);
+    drop(barrier_guard);
+    finalize_restore_step3_outcome(state, cid, outcome_res?).await
+}
+
+async fn finalize_restore_step3_outcome(
+    state: &Arc<DaemonRuntimeState>,
+    cid: CommandId,
+    outcome: RestoreActivationStepOutcome,
+) -> Result<CommandReceipt, IpcError> {
+    match outcome {
+        RestoreActivationStepOutcome::Activated(receipt) => {
+            publish_committed_events_ordered(
+                state,
+                receipt.event_cursor.stream_id,
+                receipt.event_cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+            Ok(receipt)
+        }
+        RestoreActivationStepOutcome::Blocked {
+            reason,
+            event_cursor,
+        } => {
+            if let Some(ev) = event_cursor {
+                publish_committed_events_ordered(state, ev.stream_id, ev.sequence.as_u64(), 1, &[])
+                    .await;
+            }
+            Err(store_error_to_ipc_error(
+                &StoreError::RestorationBlocked(reason),
+                Some(cid),
+            ))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4450,8 +5309,509 @@ async fn handle_record_declassification_decision(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::looks_like_raw_secret;
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::Duration;
+
+    use serde_json::{Map, Value, json};
+    use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+    use unleash_domain::{
+        ActorId, AuthorityGeneration, BackupId, CommandId, DaemonMode, RequestId, Revision,
+    };
+    use unleash_protocol::{
+        ClientKind, CommandEnvelope, ProtocolVersion, ReasonCode, ReceiptState,
+    };
+    use unleash_store::{BackupRetentionTier, PrepareBackupRequest, StoreConfig, UnleashStore};
+    use unleash_testkit::local_test_dir;
+
+    use super::{handle_restore_backup_with_timeout, looks_like_raw_secret};
+    use crate::auth::{AuthenticatedSession, Capability};
+    use crate::ipc::{DaemonRuntimeState, SocketAccess, validate_command_mode};
+
+    fn test_admin_session() -> AuthenticatedSession {
+        let mut capabilities = HashSet::new();
+        capabilities.insert(Capability::Administer);
+        capabilities.insert(Capability::ManageProjects);
+        capabilities.insert(Capability::ManageMissions);
+        capabilities.insert(Capability::QueryState);
+        capabilities.insert(Capability::StopDaemon);
+        AuthenticatedSession {
+            peer_creds: unleash_platform::PeerCredentials {
+                uid: 1000,
+                gid: 1000,
+                pid: Some(42),
+            },
+            client_kind: ClientKind::Cli,
+            actor_ref: String::from("user:restore-unit"),
+            actor_id: ActorId::new("user:restore-unit").unwrap(),
+            capabilities,
+            allowed_projects: None,
+        }
+    }
+
+    fn build_restore_unit_runtime(
+        data_root: &Path,
+        rdv_root: &Path,
+    ) -> (
+        Arc<DaemonRuntimeState>,
+        BackupId,
+        AuthorityGeneration,
+        AuthenticatedSession,
+    ) {
+        let store = Arc::new(UnleashStore::open(StoreConfig::new(data_root)).unwrap());
+        let sess = test_admin_session();
+        store
+            .register_principal(&sess.actor_ref, "user", sess.actor_id.as_str())
+            .unwrap();
+        let daemon = store.daemon_state().unwrap();
+        let bkp_dir = store.config().backups_dir.clone();
+        let bkp = store
+            .prepare_backup(PrepareBackupRequest {
+                destination_dir: bkp_dir.join("unit-bkp"),
+                retention_tier: BackupRetentionTier::Manual,
+                coverage: String::from("db_and_objects"),
+            })
+            .unwrap();
+
+        let config = crate::DaemonConfig::default();
+        let (drain_started_tx, _) = watch::channel(false);
+        let (stop_tx, _) = mpsc::channel(1);
+        let subscriptions = crate::subscriptions::SubscriptionHub::new(32);
+        let state = Arc::new(DaemonRuntimeState {
+            rendezvous_dir: rdv_root.to_path_buf(),
+            terminal_children: Mutex::new(Vec::new()),
+            terminal_host_launcher: config.terminal_host_launcher,
+            broker_activity: crate::broker_activity::BrokerActivity::new(),
+            invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+            provider_service_hosts:
+                crate::provider_service_evaluation::ManagedProviderServiceHosts::new(
+                    rdv_root.to_path_buf(),
+                ),
+            provider_transport:
+                crate::provider_probe_generation_service::RemoteProbeEnvironment::default(),
+            store,
+            worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
+            authority_generation: daemon.authority_generation,
+            daemon_epoch: daemon.daemon_epoch,
+            daemon_instance_id: daemon.daemon_instance_id,
+            stream_id: daemon.stream_id,
+            mode: Arc::new(RwLock::new(daemon.mode)),
+            browser_search_paths: unleash_browser::LocalInventorySearchPaths::default(),
+            access: SocketAccess::new(config.auth_verifier, 4),
+            post_commit_hook: None,
+            subscriptions,
+            last_published_seq: Arc::new(AsyncMutex::new(None)),
+            subscriber_write_timeout: config.subscriber_write_timeout,
+            in_flight_mutations: Arc::new(Semaphore::new(4)),
+            drain_started_tx,
+            stop_tx,
+        });
+        (state, bkp.backup_id, daemon.authority_generation, sess)
+    }
+
+    fn make_restore_cmd(
+        auth: AuthorityGeneration,
+        backup_id: BackupId,
+        seq: u128,
+    ) -> CommandEnvelope {
+        CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(seq),
+            command_id: CommandId::from_u128(seq),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: backup_id.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("RestoreBackup"),
+            payload: match json!({
+                "backup_id": backup_id,
+                "confirm_exclusive_recovery": true,
+                "reason": "unit test restore barrier"
+            }) {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn fun001_restore_backup_drains_broker_activity_before_snapshot_and_blocks_new_mutations() {
+        let dir = local_test_dir("fun001-unit-broker-drain").unwrap();
+        let data = dir.path().join("data");
+        let rdv = dir.path().join("rdv");
+        std::fs::create_dir_all(&rdv).unwrap();
+
+        let (state, bkp_id, auth, sess) = build_restore_unit_runtime(&data, &rdv);
+        let cmd = make_restore_cmd(auth, bkp_id, 0x9001);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let broker_guard = state.broker_activity.admit().unwrap();
+            let st_clone = Arc::clone(&state);
+            let sess_clone = sess.clone();
+            let cmd_clone = cmd.clone();
+            let task = tokio::spawn(async move {
+                handle_restore_backup_with_timeout(
+                    &st_clone,
+                    &sess_clone,
+                    &cmd_clone,
+                    Duration::from_secs(3),
+                )
+                .await
+            });
+
+            // Wait until Step 1 engages the barrier and closes broker admission.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !state.access.is_restore_barrier_active()
+                    || state.broker_activity.admit().is_some()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("barrier must engage and close broker admission while guard is held");
+
+            // Concurrent IPC commands must fail with RecoveryInProgress while draining under barrier.
+            let competing = make_restore_cmd(auth, bkp_id, 0x9002);
+            let mode_err = validate_command_mode(
+                state.access.is_restore_barrier_active(),
+                state.current_mode(),
+                &competing,
+            )
+            .unwrap_err();
+            assert_eq!(mode_err.reason_code, Some(ReasonCode::RecoveryInProgress));
+
+            // No snapshot or target DB may exist before broker finishes!
+            assert!(
+                !data
+                    .join("restored")
+                    .join(cmd.command_id.to_string())
+                    .exists(),
+                "target dir must not exist prior to broker drain completion"
+            );
+            assert!(
+                !data
+                    .join("restored")
+                    .join(format!(".pre-source-delta-{}", cmd.command_id))
+                    .exists(),
+                "early source snapshot must not exist prior to broker drain completion"
+            );
+
+            // In-flight broker commits a post-backup durable record BEFORE releasing guard.
+            let store_ref = Arc::clone(&state.store);
+            tokio::task::spawn_blocking(move || {
+                store_ref
+                    .register_principal("user:post-drain-broker", "user", "user:post-drain-broker")
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+            drop(broker_guard);
+
+            let receipt = task.await.unwrap().unwrap();
+            assert_eq!(receipt.state, ReceiptState::Accepted);
+            assert_eq!(state.current_mode(), DaemonMode::ReadOnlyRecovery);
+            assert!(!state.access.is_restore_barrier_active());
+        });
+
+        // Verify restored target captured pre-restore delta containing the post-drain principal!
+        let target_root = data.join("restored").join(cmd.command_id.to_string());
+        let pre_restore_db = std::fs::read_dir(&target_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.starts_with("pre-restore-") && s.ends_with(".sqlite"))
+            })
+            .expect("pre-restore sqlite artifact missing");
+        let ro = rusqlite::Connection::open_with_flags(
+            pre_restore_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let cnt: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM principals WHERE actor_id = 'user:post-drain-broker'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            cnt, 1,
+            "snapshot must reflect broker outcome committed before drain release"
+        );
+        drop(ro);
+        drop(runtime);
+        drop(state);
+    }
+
+    #[test]
+    fn fun001_restore_backup_blocks_when_broker_activity_exceeds_drain_timeout_without_snapshot() {
+        let dir = local_test_dir("fun001-unit-broker-timeout").unwrap();
+        let data = dir.path().join("data");
+        let rdv = dir.path().join("rdv");
+        std::fs::create_dir_all(&rdv).unwrap();
+
+        let (state, bkp_id, auth, sess) = build_restore_unit_runtime(&data, &rdv);
+        let cmd = make_restore_cmd(auth, bkp_id, 0x9101);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let held_broker = state.broker_activity.admit().unwrap();
+            let err =
+                handle_restore_backup_with_timeout(&state, &sess, &cmd, Duration::from_millis(80))
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.reason_code, Some(ReasonCode::RestorationBlocked));
+            assert!(!state.access.is_restore_barrier_active());
+            assert_eq!(state.current_mode(), DaemonMode::ReadOnlyRecovery);
+            drop(held_broker);
+        });
+
+        assert!(
+            !data
+                .join("restored")
+                .join(cmd.command_id.to_string())
+                .join("unleash-authority.db")
+                .exists(),
+            "no target DB allowed on timeout RestorationBlocked"
+        );
+        assert!(
+            !data
+                .join("restored")
+                .join(format!(".pre-source-delta-{}", cmd.command_id))
+                .exists(),
+            "no early snapshot allowed on timeout RestorationBlocked"
+        );
+        let (rr_state, db_mode): (String, String) = state
+            .store
+            .read_snapshot(|conn, _| {
+                Ok((
+                    conn.query_row(
+                        "SELECT state FROM restore_requests ORDER BY rowid DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT mode FROM daemon_state WHERE singleton = 1",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(rr_state, "blocked");
+        assert_eq!(db_mode, "read_only_recovery");
+        let super::ReceiptInspectionOutcome::Full(ins) = state
+            .store
+            .inspect_command_receipt(&sess.actor_id, cmd.command_id)
+            .unwrap()
+        else {
+            panic!("expected full blocked receipt");
+        };
+        assert_eq!(ins.receipt.state, ReceiptState::Blocked);
+        assert!(
+            super::read_restore_barrier_manifest(&state.store.config().maintenance_dir)
+                .unwrap()
+                .is_none()
+        );
+        drop(runtime);
+        drop(state);
+    }
+
+    fn inspect_receipt_state(
+        store: &UnleashStore,
+        actor: &ActorId,
+        cmd_id: CommandId,
+    ) -> ReceiptState {
+        let super::ReceiptInspectionOutcome::Full(ins) =
+            store.inspect_command_receipt(actor, cmd_id).unwrap()
+        else {
+            panic!("expected full command receipt for {cmd_id}");
+        };
+        ins.receipt.state
+    }
+
+    #[test]
+    fn fun001_restore_drains_pre_barrier_non_restore_mutation_before_snapshot_and_allows_ro_retry()
+    {
+        let dir = local_test_dir("fun001-unit-non-restore-drain").unwrap();
+        let data = dir.path().join("data");
+        let rdv = dir.path().join("rdv");
+        std::fs::create_dir_all(&rdv).unwrap();
+
+        let (state, bkp_id, auth, sess) = build_restore_unit_runtime(&data, &rdv);
+        let cmd1 = make_restore_cmd(auth, bkp_id, 0x9201);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Timeout on pre-barrier non-restore mutation -> RestorationBlocked + ReceiptState::Blocked
+        runtime.block_on(async {
+            let held_mut = state.access.begin_non_restore_mutation().unwrap();
+            let err =
+                handle_restore_backup_with_timeout(&state, &sess, &cmd1, Duration::from_millis(80))
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.reason_code, Some(ReasonCode::RestorationBlocked));
+            assert_eq!(state.current_mode(), DaemonMode::ReadOnlyRecovery);
+            drop(held_mut);
+        });
+        assert_eq!(
+            inspect_receipt_state(&state.store, &sess.actor_id, cmd1.command_id),
+            ReceiptState::Blocked
+        );
+
+        // 2. Retry from ReadOnlyRecovery while a pre-barrier mutation completes cleanly before snapshot
+        let cmd2 = make_restore_cmd(auth, bkp_id, 0x9202);
+        runtime.block_on(async {
+            let mut_guard = state.access.begin_non_restore_mutation().unwrap();
+            let st_c = Arc::clone(&state);
+            let sess_c = sess.clone();
+            let cmd_c = cmd2.clone();
+            let task = tokio::spawn(async move {
+                handle_restore_backup_with_timeout(&st_c, &sess_c, &cmd_c, Duration::from_secs(3))
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !state.access.is_restore_barrier_active() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("barrier must engage while non-restore guard is held");
+            assert!(
+                !data
+                    .join("restored")
+                    .join(format!(".pre-source-delta-{}", cmd2.command_id))
+                    .exists(),
+                "no early snapshot before pre-barrier non-restore mutation drains"
+            );
+            let store_c = Arc::clone(&state.store);
+            tokio::task::spawn_blocking(move || {
+                store_c
+                    .register_principal("user:pre-barrier-mut", "user", "user:pre-barrier-mut")
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+            drop(mut_guard);
+            let rcpt2 = task.await.unwrap().unwrap();
+            assert_eq!(rcpt2.state, ReceiptState::Accepted);
+        });
+
+        // 3. Subsequent restore after handed_over in ReadOnlyRecovery is rejected
+        let cmd3 = make_restore_cmd(auth, bkp_id, 0x9203);
+        let third_err = runtime
+            .block_on(handle_restore_backup_with_timeout(
+                &state,
+                &sess,
+                &cmd3,
+                Duration::from_secs(1),
+            ))
+            .unwrap_err();
+        assert_eq!(third_err.reason_code, Some(ReasonCode::RecoveryInProgress));
+
+        drop(runtime);
+        drop(state);
+    }
+
+    #[test]
+    fn fun001_restore_step3_failure_syncs_sqlite_mode_clears_barrier_and_allows_retry() {
+        let dir = local_test_dir("fun001-unit-step3-failure").unwrap();
+        let data = dir.path().join("data");
+        let rdv = dir.path().join("rdv");
+        std::fs::create_dir_all(&rdv).unwrap();
+
+        let (state, bkp_id, auth, sess) = build_restore_unit_runtime(&data, &rdv);
+        let cmd1 = make_restore_cmd(auth, bkp_id, 0x9301);
+        let manifest_path = state
+            .store
+            .config()
+            .backups_dir
+            .join("unit-bkp")
+            .join("manifest.json");
+        let hidden_manifest = manifest_path.with_extension("json.hidden");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let mut_guard = state.access.begin_non_restore_mutation().unwrap();
+            let st_c = Arc::clone(&state);
+            let sess_c = sess.clone();
+            let cmd_c = cmd1.clone();
+            let task = tokio::spawn(async move {
+                handle_restore_backup_with_timeout(&st_c, &sess_c, &cmd_c, Duration::from_secs(3))
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !state.access.is_restore_barrier_active() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            // Step 0 already validated backup_dir; force Step 3 RestoreBackup failure after drain.
+            std::fs::rename(&manifest_path, &hidden_manifest).unwrap();
+            drop(mut_guard);
+            let err = task.await.unwrap().unwrap_err();
+            assert_eq!(err.reason_code, Some(ReasonCode::RestoreIncomplete));
+        });
+
+        assert_eq!(state.current_mode(), DaemonMode::ReadOnlyRecovery);
+        assert!(!state.access.is_restore_barrier_active());
+        assert!(
+            super::read_restore_barrier_manifest(&state.store.config().maintenance_dir)
+                .unwrap()
+                .is_none()
+        );
+        let db_mode: String = state
+            .store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT mode FROM daemon_state WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(db_mode, "read_only_recovery");
+        assert_eq!(
+            inspect_receipt_state(&state.store, &sess.actor_id, cmd1.command_id),
+            ReceiptState::Blocked
+        );
+
+        // Restore manifest and retry from ReadOnlyRecovery -> must succeed cleanly!
+        std::fs::rename(&hidden_manifest, &manifest_path).unwrap();
+        let cmd2 = make_restore_cmd(auth, bkp_id, 0x9302);
+        let rcpt2 = runtime
+            .block_on(handle_restore_backup_with_timeout(
+                &state,
+                &sess,
+                &cmd2,
+                Duration::from_secs(3),
+            ))
+            .unwrap();
+        assert_eq!(rcpt2.state, ReceiptState::Accepted);
+
+        drop(runtime);
+        drop(state);
+    }
 
     #[test]
     fn canonical_opaque_secret_refs_and_labels_are_accepted() {

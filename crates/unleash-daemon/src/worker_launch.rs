@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -38,6 +39,18 @@ use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_c
 mod sequence;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const CHANNEL_CLOSE_EXIT_GRACE: Duration = Duration::from_millis(200);
+
+/// Issue de la surveillance du canal de sortie privé d'un worker actif (`FUN-007`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputCollection {
+    /// Séquence native complète et vérifiée par contrat.
+    CompletedSequence((EventCursor, Sha256Digest)),
+    /// Le signal de drainage global du daemon a interrompu l'observation.
+    Shutdown,
+    /// Le canal stdout/contrôle du worker s'est fermé prématurément avant tout drainage global.
+    ChannelClosed,
+}
 
 /// Result of one invocation-worker scheduling turn.
 #[derive(Debug)]
@@ -417,12 +430,33 @@ impl RunningInvocationWorker {
         self.event_sink = sink;
     }
 
+    /// Observe le canal privé du worker actif jusqu'à complétion de séquence native, drainage ou
+    /// fermeture du canal (EOF sans résultat terminal).
+    pub(crate) async fn collect_output_outcome_until_shutdown(
+        &mut self,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<OutputCollection, WorkerLaunchError> {
+        self.observe_output_until_shutdown(shutdown, true).await
+    }
+
     /// Retain one candidate from the activated child and evaluate its pinned completion rules.
     /// Draining may cancel the read before a complete frame has been accepted.
+    #[cfg(test)]
     pub(crate) async fn collect_output_until_shutdown(
         &mut self,
         shutdown: impl Future<Output = ()>,
     ) -> Result<Option<(EventCursor, Sha256Digest)>, WorkerLaunchError> {
+        match self.observe_output_until_shutdown(shutdown, false).await? {
+            OutputCollection::CompletedSequence(seq) => Ok(Some(seq)),
+            OutputCollection::Shutdown | OutputCollection::ChannelClosed => Ok(None),
+        }
+    }
+
+    async fn observe_output_until_shutdown(
+        &mut self,
+        shutdown: impl Future<Output = ()>,
+        await_non_sequence_eof_or_shutdown: bool,
+    ) -> Result<OutputCollection, WorkerLaunchError> {
         let store = self
             .store
             .upgrade()
@@ -434,20 +468,23 @@ impl RunningInvocationWorker {
             .stdout
             .as_mut()
             .ok_or(WorkerLaunchError::OutputFrame)?;
-        let candidate = collect_owned_invocation_output(
+        tokio::pin!(shutdown);
+        let digest = match collect_owned_invocation_output_outcome(
             stdout,
             &store,
             &self.pending.preparation,
             self.start_cursor,
             &identity,
             &self.acknowledgement,
-            shutdown,
+            shutdown.as_mut(),
         )
-        .await?;
-        let Some(digest) = candidate else {
-            return Ok(None);
+        .await?
+        {
+            OutputFrameOutcome::Candidate(digest) => digest,
+            OutputFrameOutcome::Shutdown => return Ok(OutputCollection::Shutdown),
+            OutputFrameOutcome::ChannelClosed => return Ok(OutputCollection::ChannelClosed),
         };
-        record_output_contract_verdict(
+        let completed = record_output_contract_verdict(
             &store,
             &self.pending.preparation,
             (self.start_cursor, identity),
@@ -455,7 +492,27 @@ impl RunningInvocationWorker {
             digest,
             self.event_sink.as_ref(),
         )
-        .await
+        .await?;
+        if let Some(seq) = completed {
+            return Ok(OutputCollection::CompletedSequence(seq));
+        }
+        if !await_non_sequence_eof_or_shutdown {
+            return Ok(OutputCollection::Shutdown);
+        }
+        let stdout = self
+            .pending
+            .child
+            .stdout
+            .as_mut()
+            .ok_or(WorkerLaunchError::OutputFrame)?;
+        tokio::select! {
+            biased;
+            () = shutdown.as_mut() => Ok(OutputCollection::Shutdown),
+            frame = read_worker_frame::<WorkerOutputFrame>(stdout) => match frame {
+                Ok(None | Some(_)) => Ok(OutputCollection::ChannelClosed),
+                Err(_) => Err(WorkerLaunchError::OutputFrame),
+            },
+        }
     }
 
     /// Close the current worker's controller and journal reconciliation for the
@@ -464,14 +521,28 @@ impl RunningInvocationWorker {
     /// # Errors
     /// Returns an error if the exit or the reconciliation write cannot be established.
     pub async fn close(self) -> Result<(), WorkerLaunchError> {
-        self.close_with_completion(None).await
+        self.close_with_outcome(OutputCollection::Shutdown).await
     }
 
     /// A refused completion keeps its lease and slot in reconciliation. Once that write
     /// is durable, the supervisor can accept another worker after a confirmed normal exit.
+    #[cfg(test)]
     pub(crate) async fn close_with_completion(
         self,
         completion: Option<(EventCursor, Sha256Digest)>,
+    ) -> Result<(), WorkerLaunchError> {
+        let outcome = completion.map_or(
+            OutputCollection::Shutdown,
+            OutputCollection::CompletedSequence,
+        );
+        self.close_with_outcome(outcome).await
+    }
+
+    /// Ferme le contrôleur selon l'issue d'observation : complétion native, arrêt global ou EOF
+    /// immédiat du canal privé sans attendre un drainage global (`FUN-007`).
+    pub(crate) async fn close_with_outcome(
+        self,
+        outcome: OutputCollection,
     ) -> Result<(), WorkerLaunchError> {
         let Self {
             mut pending,
@@ -481,79 +552,219 @@ impl RunningInvocationWorker {
             ..
         } = self;
         let identity = pending.process_observation();
-        let exit = pending.reap().await;
-        let preparation = pending.preparation;
-        drop(pending.child);
-
         let store = store
             .upgrade()
             .ok_or(WorkerLaunchError::ContinuationNotRecorded { start_cursor })?;
-        if let Some(completion) = completion
-            && let Ok(status) = &exit
-            && status.success()
-        {
-            let exit = *status;
-            let commit_store = Arc::clone(&store);
-            let preparation = preparation.clone();
-            let attempt_id = preparation.attempt_id;
-            let identity = identity.clone();
-            let committed = tokio::task::spawn_blocking(move || {
-                commit_store.finish_native_sequence(
-                    preparation,
-                    (start_cursor, identity),
+
+        match outcome {
+            OutputCollection::CompletedSequence(completion) => {
+                close_after_completed_sequence(
+                    pending,
+                    start_cursor,
+                    &store,
+                    identity,
                     completion,
-                    exit,
-                    sequence::evaluate_done,
+                    event_sink.as_ref(),
                 )
-            })
-            .await;
-            match committed {
-                Ok(Ok(finish_cursor)) => {
-                    if let Some(sink) = event_sink.as_ref() {
-                        sink.publish_cursor(&store, finish_cursor, 3).await;
-                        sink.wake_scheduler();
-                    }
-                    return Ok(());
-                }
-                Ok(Err(error)) => tracing::warn!(
-                    %attempt_id,
-                    code = %error.error_code(),
-                    reason = ?error.reason_code(),
-                    "Native sequence completion refused, reconciling the attempt"
-                ),
-                Err(error) => tracing::warn!(
-                    %attempt_id,
-                    cancelled = error.is_cancelled(),
-                    "Native sequence completion task did not return, reconciling the attempt"
-                ),
+                .await
+            }
+            OutputCollection::Shutdown => {
+                let exit = pending.reap().await;
+                let preparation = pending.preparation;
+                drop(pending.child);
+                finalize_reaped_reconciliation(
+                    &store,
+                    preparation,
+                    start_cursor,
+                    identity,
+                    exit,
+                    event_sink.as_ref(),
+                )
+                .await
+            }
+            OutputCollection::ChannelClosed => {
+                close_after_channel_closed(
+                    pending,
+                    start_cursor,
+                    &store,
+                    identity,
+                    event_sink.as_ref(),
+                )
+                .await
             }
         }
-        let process_exit_observed = exit.is_ok();
-        let reconcile_store = Arc::clone(&store);
-        let written = tokio::task::spawn_blocking(move || {
-            let result = reconcile_store.record_invocation_worker_channel_closed(
+    }
+}
+
+async fn close_after_completed_sequence(
+    mut pending: PendingInvocationWorker,
+    start_cursor: EventCursor,
+    store: &Arc<UnleashStore>,
+    identity: WorkerProcessObservation,
+    completion: (EventCursor, Sha256Digest),
+    event_sink: Option<&WorkerEventSink>,
+) -> Result<(), WorkerLaunchError> {
+    let exit = pending.reap().await;
+    let preparation = pending.preparation;
+    drop(pending.child);
+    if let Ok(status) = &exit
+        && status.success()
+    {
+        let exit_status = *status;
+        let commit_store = Arc::clone(store);
+        let prep_clone = preparation.clone();
+        let attempt_id = prep_clone.attempt_id;
+        let id_clone = identity.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            commit_store.finish_native_sequence(
+                prep_clone,
+                (start_cursor, id_clone),
+                completion,
+                exit_status,
+                sequence::evaluate_done,
+            )
+        })
+        .await;
+        match committed {
+            Ok(Ok(finish_cursor)) => {
+                if let Some(sink) = event_sink {
+                    sink.publish_cursor(store, finish_cursor, 3).await;
+                    sink.wake_scheduler();
+                }
+                return Ok(());
+            }
+            Ok(Err(error)) => tracing::warn!(
+                %attempt_id,
+                code = %error.error_code(),
+                reason = ?error.reason_code(),
+                "Native sequence completion refused, reconciling the attempt"
+            ),
+            Err(error) => tracing::warn!(
+                %attempt_id,
+                cancelled = error.is_cancelled(),
+                "Native sequence completion task did not return, reconciling the attempt"
+            ),
+        }
+    }
+    finalize_reaped_reconciliation(store, preparation, start_cursor, identity, exit, event_sink)
+        .await
+}
+
+async fn close_after_channel_closed(
+    mut pending: PendingInvocationWorker,
+    start_cursor: EventCursor,
+    store: &Arc<UnleashStore>,
+    identity: WorkerProcessObservation,
+    event_sink: Option<&WorkerEventSink>,
+) -> Result<(), WorkerLaunchError> {
+    let preparation = pending.preparation;
+    drop(pending.child.stdin.take());
+    drop(pending.child.stdout.take());
+    match tokio::time::timeout(CHANNEL_CLOSE_EXIT_GRACE, pending.child.wait()).await {
+        Ok(Ok(_status)) => {
+            drop(pending.child);
+            record_worker_channel_reconciling(
+                store,
                 preparation,
                 start_cursor,
                 identity,
-                process_exit_observed,
-            );
-            if let Err(error) = &result {
-                tracing::warn!(code=%error.error_code(), "Recording closed worker channel failed");
-            }
-            result
-        })
-        .await;
-        let Ok(Ok(reconcile_cursor)) = written else {
-            return Err(WorkerLaunchError::ContinuationNotRecorded { start_cursor });
-        };
-        if let Some(sink) = event_sink.as_ref() {
-            sink.publish_cursor(&store, reconcile_cursor, 1).await;
+                true,
+                event_sink,
+            )
+            .await
         }
-        if exit?.success() {
-            Ok(())
-        } else {
+        Ok(Err(_)) => {
+            let _ = pending.child.start_kill();
+            drop(pending.child);
+            record_worker_channel_reconciling(
+                store,
+                preparation,
+                start_cursor,
+                identity,
+                false,
+                event_sink,
+            )
+            .await?;
             Err(WorkerLaunchError::NativeProcess)
         }
+        Err(_elapsed) => {
+            // Rendre InvocationReconciling immédiatement observable pendant la
+            // neutralisation OS de l'enfant qui retarde sa sortie après EOF.
+            let recorded = record_worker_channel_reconciling(
+                store,
+                preparation,
+                start_cursor,
+                identity,
+                false,
+                event_sink,
+            )
+            .await;
+            let _ = pending.child.start_kill();
+            let reaped = tokio::time::timeout(STARTUP_TIMEOUT, pending.child.wait()).await;
+            drop(pending.child);
+            recorded?;
+            if matches!(reaped, Ok(Ok(_))) {
+                Ok(())
+            } else {
+                Err(WorkerLaunchError::ProcessExitUnconfirmed)
+            }
+        }
+    }
+}
+
+async fn record_worker_channel_reconciling(
+    store: &Arc<UnleashStore>,
+    preparation: WorkerLaunchPreparation,
+    start_cursor: EventCursor,
+    identity: WorkerProcessObservation,
+    process_exit_observed: bool,
+    event_sink: Option<&WorkerEventSink>,
+) -> Result<(), WorkerLaunchError> {
+    let reconcile_store = Arc::clone(store);
+    let written = tokio::task::spawn_blocking(move || {
+        let result = reconcile_store.record_invocation_worker_channel_closed(
+            preparation,
+            start_cursor,
+            identity,
+            process_exit_observed,
+        );
+        if let Err(error) = &result {
+            tracing::warn!(code = %error.error_code(), "Recording closed worker channel failed");
+        }
+        result
+    })
+    .await;
+    let Ok(Ok(reconcile_cursor)) = written else {
+        return Err(WorkerLaunchError::ContinuationNotRecorded { start_cursor });
+    };
+    if let Some(sink) = event_sink {
+        sink.publish_cursor(store, reconcile_cursor, 1).await;
+    }
+    Ok(())
+}
+
+async fn finalize_reaped_reconciliation(
+    store: &Arc<UnleashStore>,
+    preparation: WorkerLaunchPreparation,
+    start_cursor: EventCursor,
+    identity: WorkerProcessObservation,
+    exit: Result<std::process::ExitStatus, WorkerLaunchError>,
+    event_sink: Option<&WorkerEventSink>,
+) -> Result<(), WorkerLaunchError> {
+    let process_exit_observed = exit.is_ok();
+    record_worker_channel_reconciling(
+        store,
+        preparation,
+        start_cursor,
+        identity,
+        process_exit_observed,
+        event_sink,
+    )
+    .await?;
+    if exit?.success() {
+        Ok(())
+    } else {
+        Err(WorkerLaunchError::NativeProcess)
     }
 }
 
@@ -891,6 +1102,13 @@ async fn read_worker_frame<T: DeserializeOwned>(
         .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
+enum OutputFrameOutcome {
+    Candidate(Sha256Digest),
+    Shutdown,
+    ChannelClosed,
+}
+
+#[cfg(test)]
 async fn collect_owned_invocation_output(
     reader: &mut (impl AsyncRead + Unpin),
     store: &Arc<UnleashStore>,
@@ -900,20 +1118,47 @@ async fn collect_owned_invocation_output(
     acknowledgement: &WorkerReply,
     shutdown: impl Future<Output = ()>,
 ) -> Result<Option<Sha256Digest>, WorkerLaunchError> {
+    tokio::pin!(shutdown);
+    match collect_owned_invocation_output_outcome(
+        reader,
+        store,
+        preparation,
+        start,
+        identity,
+        acknowledgement,
+        shutdown.as_mut(),
+    )
+    .await?
+    {
+        OutputFrameOutcome::Candidate(digest) => Ok(Some(digest)),
+        OutputFrameOutcome::Shutdown | OutputFrameOutcome::ChannelClosed => Ok(None),
+    }
+}
+
+async fn collect_owned_invocation_output_outcome(
+    reader: &mut (impl AsyncRead + Unpin),
+    store: &Arc<UnleashStore>,
+    preparation: &WorkerLaunchPreparation,
+    start: EventCursor,
+    identity: &WorkerProcessObservation,
+    acknowledgement: &WorkerReply,
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
+) -> Result<OutputFrameOutcome, WorkerLaunchError> {
     let frame = tokio::select! {
         biased;
-        () = shutdown => return Ok(None),
-        result = read_worker_frame(reader) => result.map_err(|_| WorkerLaunchError::OutputFrame)?,
+        () = shutdown.as_mut() => return Ok(OutputFrameOutcome::Shutdown),
+        result = read_worker_frame(reader) => match result {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(OutputFrameOutcome::ChannelClosed),
+            Err(_) => return Err(WorkerLaunchError::OutputFrame),
+        },
     };
-    let Some(WorkerOutputFrame::OutputCandidate {
+    let WorkerOutputFrame::OutputCandidate {
         wire_version,
         pid,
         binding,
         output_json,
-    }) = frame
-    else {
-        return Ok(None);
-    };
+    } = frame;
     if acknowledgement.kind != WorkerReplyKind::Activated
         || wire_version != acknowledgement.wire_version
         || pid != acknowledgement.pid
@@ -935,7 +1180,7 @@ async fn collect_owned_invocation_output(
     })
     .await
     .map_err(|_| WorkerLaunchError::OutputPersistence)?
-    .map(Some)
+    .map(OutputFrameOutcome::Candidate)
     .map_err(WorkerLaunchError::OutputStore)
 }
 
