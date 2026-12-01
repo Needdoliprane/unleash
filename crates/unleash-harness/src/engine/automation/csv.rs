@@ -97,12 +97,17 @@ pub struct CsvSchema {
 
 /// Valeur typée normalisée d'une cellule validée.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum TypedCellValue {
     /// Donnée textuelle ou identifiant littéral inerte.
     Text(String),
-    /// Entier exact validé (quantité ou unité mineure).
-    Integer(i64),
+    /// Entier exact validé (quantité ou unité mineure), sérialisé en chaîne décimale signée.
+    Integer(#[serde(with = "super::decimal_i64")] i64),
 }
 
 /// Ligne immuable d'une révision CSV importée.
@@ -149,7 +154,11 @@ struct NormalizedRevisionPayload<'a> {
 /// tableur, sans jamais modifier la révision immuable d'origine (`REQ-AUTO-005`).
 #[must_use]
 pub fn neutralize_spreadsheet_cell(value: &str) -> String {
-    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    if value
+        .trim_start()
+        .starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || value.starts_with(['\t', '\r'])
+    {
         format!("'{value}")
     } else {
         value.to_owned()
@@ -268,12 +277,7 @@ struct CsvParserState {
 
 impl CsvParserState {
     fn commit_record(&mut self) -> Result<(), AutomationError> {
-        push_field(
-            &mut self.current_row,
-            &mut self.cell,
-            self.row_num,
-            self.max_columns,
-        )?;
+        push_field(&mut self.current_row, &mut self.cell, self.max_columns)?;
         let row = std::mem::take(&mut self.current_row);
         push_record(&mut self.records, row, self.max_records)?;
         self.field_start = true;
@@ -290,13 +294,13 @@ impl CsvParserState {
         if ch == '"' {
             if chars.peek() == Some(&'"') {
                 let _ = chars.next();
-                push_cell_char(&mut self.cell, '"', self.row_num, self.max_cell_bytes)?;
+                push_cell_char(&mut self.cell, '"', self.max_cell_bytes)?;
             } else {
                 self.in_quotes = false;
                 self.after_closing_quote = true;
             }
         } else {
-            push_cell_char(&mut self.cell, ch, self.row_num, self.max_cell_bytes)?;
+            push_cell_char(&mut self.cell, ch, self.max_cell_bytes)?;
         }
         Ok(())
     }
@@ -307,12 +311,7 @@ impl CsvParserState {
         chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     ) -> Result<(), AutomationError> {
         if u8::try_from(ch).ok() == Some(self.sep) {
-            push_field(
-                &mut self.current_row,
-                &mut self.cell,
-                self.row_num,
-                self.max_columns,
-            )?;
+            push_field(&mut self.current_row, &mut self.cell, self.max_columns)?;
             self.field_start = true;
             self.after_closing_quote = false;
             return Ok(());
@@ -351,12 +350,7 @@ impl CsvParserState {
             });
         }
         if u8::try_from(ch).ok() == Some(self.sep) {
-            push_field(
-                &mut self.current_row,
-                &mut self.cell,
-                self.row_num,
-                self.max_columns,
-            )?;
+            push_field(&mut self.current_row, &mut self.cell, self.max_columns)?;
             self.field_start = true;
             return Ok(());
         }
@@ -373,7 +367,7 @@ impl CsvParserState {
             return self.commit_record();
         }
         self.field_start = false;
-        push_cell_char(&mut self.cell, ch, self.row_num, self.max_cell_bytes)
+        push_cell_char(&mut self.cell, ch, self.max_cell_bytes)
     }
 }
 
@@ -422,12 +416,7 @@ fn parse_rfc4180_records(
     Ok(state.records)
 }
 
-fn push_cell_char(
-    cell: &mut String,
-    ch: char,
-    row_num: usize,
-    max_cell_bytes: usize,
-) -> Result<(), AutomationError> {
+fn push_cell_char(cell: &mut String, ch: char, max_cell_bytes: usize) -> Result<(), AutomationError> {
     let next_len = cell.len() + ch.len_utf8();
     if next_len > max_cell_bytes {
         return Err(AutomationError::BoundExceeded {
@@ -436,7 +425,6 @@ fn push_cell_char(
             limit: u64::try_from(max_cell_bytes).unwrap_or(u64::MAX),
         });
     }
-    let _ = row_num;
     cell.push(ch);
     Ok(())
 }
@@ -444,7 +432,6 @@ fn push_cell_char(
 fn push_field(
     row: &mut Vec<String>,
     cell: &mut String,
-    _row_num: usize,
     max_columns: usize,
 ) -> Result<(), AutomationError> {
     if row.len() >= max_columns {

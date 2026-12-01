@@ -83,39 +83,36 @@ impl DuplicateKeyPolicy {
     }
 }
 
-/// Chemin absolu validé, interdit de traversée `..`, de `.claude/` et de `.env`.
+/// Chemin relatif sous racine de projet validé, interdit de préfixe `/`, de traversée `..`,
+/// de `.claude/`, de `.env*` et de caractères de format Unicode `Cf` (`F019/interfaces.md:15`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ValidatedResourcePath(String);
 
 impl ValidatedResourcePath {
-    /// Construit un chemin de ressource validé.
+    /// Construit un chemin de ressource relatif sous racine de projet validé.
     ///
     /// # Errors
     /// Retourne [`TemplateError::InvalidParameter`] si le chemin est vide, trop long,
-    /// relatif, contient un segment `.` / `..` / `.claude` / `.env`, ou contient un secret.
+    /// absolu, contient `\\`, `:`, un segment `.` / `..` / `.claude` / `.env*`, un caractère
+    /// de format Unicode `Cf`, ou un secret.
     pub fn new(raw: impl Into<String>) -> Result<Self, TemplateError> {
         let value = raw.into();
         validate_no_control_or_secret("path", &value, 1, MAX_RESOURCE_PATH_LEN)?;
-        if value.contains('\\') {
+        if value.contains('\\') || value.contains(':') {
             return Err(TemplateError::InvalidParameter {
                 field: "path".to_owned(),
-                reason: "le séparateur '\\' est refusé".to_owned(),
+                reason: "les séparateurs '\\' et préfixes ':' sont refusés".to_owned(),
             });
         }
-        if !value.starts_with('/') {
+        if value.starts_with('/') || value.ends_with('/') {
             return Err(TemplateError::InvalidParameter {
                 field: "path".to_owned(),
-                reason: "les chemins relatifs sont interdits (préfixe '/' requis)".to_owned(),
+                reason: "chemin relatif sous racine projet requis sans '/' initial ni final"
+                    .to_owned(),
             });
         }
-        if value == "/" {
-            return Err(TemplateError::InvalidParameter {
-                field: "path".to_owned(),
-                reason: "le chemin racine nu n'est pas une source valide".to_owned(),
-            });
-        }
-        for segment in value.split('/').skip(1) {
+        for segment in value.split('/') {
             if segment.is_empty() {
                 return Err(TemplateError::InvalidParameter {
                     field: "path".to_owned(),
@@ -128,15 +125,14 @@ impl ValidatedResourcePath {
                     reason: "traversée de chemin '.' ou '..' interdite".to_owned(),
                 });
             }
-            if segment.eq_ignore_ascii_case(".claude") {
+            let lower = segment.to_ascii_lowercase();
+            if lower == ".claude" || lower.starts_with(".claude.") {
                 return Err(TemplateError::InvalidParameter {
                     field: "path".to_owned(),
                     reason: "accès à `.claude/` interdit à l'exécution (INV-046)".to_owned(),
                 });
             }
-            if segment.eq_ignore_ascii_case(".env")
-                || segment.to_ascii_lowercase().starts_with(".env.")
-            {
+            if lower.starts_with(".env") {
                 return Err(TemplateError::InvalidParameter {
                     field: "path".to_owned(),
                     reason: "accès à un fichier `.env` interdit (INV-052)".to_owned(),
@@ -173,32 +169,52 @@ impl fmt::Display for ValidatedResourcePath {
 pub struct ValidatedOrigin(String);
 
 impl ValidatedOrigin {
-    /// Valide une origine cible (`https://...` ou `http://localhost` / `http://127.0.0.1`).
+    /// Valide une origine cible stricte `scheme://host[:port]` (`https://...`, ou `http://`
+    /// uniquement pour `localhost`, `127.0.0.1` ou `[::1]`).
     ///
     /// # Errors
-    /// Retourne [`TemplateError::InvalidParameter`] si le schéma, la longueur,
-    /// les identifiants URL ou les caractères sont invalides.
+    /// Retourne [`TemplateError::InvalidParameter`] si le schéma, l'autorité, le port,
+    /// les identifiants URL ou un chemin/query/fragment sont présents.
     pub fn new(raw: impl Into<String>) -> Result<Self, TemplateError> {
         let value = raw.into();
         validate_no_control_or_secret("target_origin", &value, 8, 512)?;
-        if value.contains(char::is_whitespace) || value.contains('@') {
+        if value.contains(char::is_whitespace)
+            || value.contains('@')
+            || value.contains('\\')
+            || value.contains('?')
+            || value.contains('#')
+        {
             return Err(TemplateError::InvalidParameter {
                 field: "target_origin".to_owned(),
-                reason: "origine cible invalide ou porteuse d'identifiants".to_owned(),
+                reason: "origine cible invalide, porteuse d'identifiants ou de query/fragment"
+                    .to_owned(),
             });
         }
-        let allowed_scheme = if let Some(rest) = value.strip_prefix("https://") {
-            !rest.is_empty()
+        let (is_http, authority) = if let Some(rest) = value.strip_prefix("https://") {
+            (false, rest)
         } else if let Some(rest) = value.strip_prefix("http://") {
-            rest.starts_with("localhost") || rest.starts_with("127.0.0.1")
+            (true, rest)
         } else {
-            false
-        };
-        if !allowed_scheme {
             return Err(TemplateError::InvalidParameter {
                 field: "target_origin".to_owned(),
-                reason: "origine HTTPS requise (ou http://localhost / http://127.0.0.1 en test)"
+                reason: "origine HTTPS requise (ou http://localhost / 127.0.0.1 / [::1])"
                     .to_owned(),
+            });
+        };
+        if authority.is_empty() || authority.contains('/') {
+            return Err(TemplateError::InvalidParameter {
+                field: "target_origin".to_owned(),
+                reason: "autorité `host[:port]` pure requise sans chemin ni slash".to_owned(),
+            });
+        }
+        let host = parse_origin_authority_host(authority)?;
+        if is_http && !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]")
+        {
+            return Err(TemplateError::InvalidParameter {
+                field: "target_origin".to_owned(),
+                reason:
+                    "HTTP clair limité strictement aux hôtes locaux localhost, 127.0.0.1 et [::1]"
+                        .to_owned(),
             });
         }
         Ok(Self(value))
@@ -209,6 +225,89 @@ impl ValidatedOrigin {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn parse_origin_authority_host(authority: &str) -> Result<&str, TemplateError> {
+    if authority.starts_with('[') {
+        let Some((before, suffix)) = authority.split_once(']') else {
+            return Err(TemplateError::InvalidParameter {
+                field: "target_origin".to_owned(),
+                reason: "littéral IPv6 non fermé".to_owned(),
+            });
+        };
+        let inner = before.strip_prefix('[').unwrap_or("");
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(TemplateError::InvalidParameter {
+                field: "target_origin".to_owned(),
+                reason: "adresse IPv6 invalide dans l'origine".to_owned(),
+            });
+        }
+        if !suffix.is_empty() {
+            let Some(port_str) = suffix.strip_prefix(':') else {
+                return Err(TemplateError::InvalidParameter {
+                    field: "target_origin".to_owned(),
+                    reason: "suffixe invalide après l'hôte IPv6".to_owned(),
+                });
+            };
+            validate_origin_port(port_str)?;
+        }
+        let host = authority
+            .get(..=before.len())
+            .ok_or_else(|| TemplateError::InvalidParameter {
+                field: "target_origin".to_owned(),
+                reason: "hôte IPv6 invalide".to_owned(),
+            })?;
+        return Ok(host);
+    }
+
+    if authority.contains('[') || authority.contains(']') {
+        return Err(TemplateError::InvalidParameter {
+            field: "target_origin".to_owned(),
+            reason: "crochets inattendus dans le nom d'hôte".to_owned(),
+        });
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            validate_origin_port(port_str)?;
+            h
+        }
+        None => authority,
+    };
+    if !is_valid_ascii_hostname(host) {
+        return Err(TemplateError::InvalidParameter {
+            field: "target_origin".to_owned(),
+            reason: "nom d'hôte invalide dans l'origine".to_owned(),
+        });
+    }
+    Ok(host)
+}
+
+fn validate_origin_port(port_str: &str) -> Result<(), TemplateError> {
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || port_str
+            .parse::<u16>()
+            .ok()
+            .is_none_or(|port| port == 0)
+    {
+        return Err(TemplateError::InvalidParameter {
+            field: "target_origin".to_owned(),
+            reason: "port d'origine invalide (1..=65535 requis)".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn is_valid_ascii_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.starts_with(['.', '-'])
+        || host.ends_with(['.', '-'])
+        || host.contains("..")
+    {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 impl TryFrom<String> for ValidatedOrigin {
@@ -390,9 +489,9 @@ pub struct SupervisedReportParams {
     pub report_title: String,
     /// Taille d'un lot entre deux revues.
     pub checkpoint_batch_size: u32,
-    /// Nombre maximal d'appels de supervision autorisés (`1..=10`).
+    /// Nombre maximal d'appels de supervision autorisés (`1..=1`, `guided-automation-experience.md:85`).
     pub max_llm_calls: u32,
-    /// Plafond monétaire en micro-USD (`1..=1_000_000`).
+    /// Plafond monétaire en micro-USD (`1..=1_000_000`, `<= 1.0 USD`).
     pub max_cost_microusd: u64,
 }
 
@@ -409,10 +508,11 @@ impl SupervisedReportParams {
                 reason: format!("doit être compris entre 1 et {MAX_TEMPLATE_BATCH_SIZE}"),
             });
         }
-        if !(1..=10).contains(&self.max_llm_calls) {
+        if self.max_llm_calls != 1 {
             return Err(TemplateError::InvalidParameter {
                 field: "max_llm_calls".to_owned(),
-                reason: "doit être compris entre 1 et 10".to_owned(),
+                reason: "doit valoir exactement 1 (plafond 1 appel / 1 USD de supervised-report)"
+                    .to_owned(),
             });
         }
         if !(1..=MAX_SUPERVISED_REPORT_COST_MICROUSD).contains(&self.max_cost_microusd) {
@@ -616,7 +716,13 @@ pub fn validate_template_params(
 fn deserialize_closed<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, TemplateError> {
     serde_json::from_value(value.clone()).map_err(|err| TemplateError::InvalidParameter {
         field: "parameters".to_owned(),
-        reason: err.to_string(),
+        // S2 : ne jamais recopier une valeur JSON brute potentiellement secrète issue de serde_json::Error.
+        reason: format!(
+            "structure ou valeur non conforme au contrat fermé ({:?}, ligne {}, colonne {})",
+            err.classify(),
+            err.line(),
+            err.column()
+        ),
     })
 }
 
@@ -644,6 +750,21 @@ fn validate_column_name(field: &str, name: &str) -> Result<(), TemplateError> {
     Ok(())
 }
 
+const fn is_unicode_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
 fn validate_no_control_or_secret(
     field: &str,
     value: &str,
@@ -659,11 +780,11 @@ fn validate_no_control_or_secret(
     }
     if value
         .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, ' '))
+        .any(|ch| (ch.is_control() && !matches!(ch, ' ')) || is_unicode_format_char(ch))
     {
         return Err(TemplateError::InvalidParameter {
             field: field.to_owned(),
-            reason: "caractère de contrôle interdit".to_owned(),
+            reason: "caractère de contrôle ou de format Unicode interdit".to_owned(),
         });
     }
     if contains_literal_secret(value) {
@@ -711,8 +832,8 @@ pub fn contains_literal_secret(text: &str) -> bool {
     {
         return true;
     }
-    // Détecte `sk-<alnum>=16+` générique.
-    if let Some(pos) = text.find("sk-") {
+    // Détecte toutes les occurrences de `sk-<alnum>=16+`.
+    for (pos, _) in text.match_indices("sk-") {
         let rest = text.get(pos + 3..).unwrap_or("");
         let token_len = rest
             .bytes()
@@ -722,8 +843,8 @@ pub fn contains_literal_secret(text: &str) -> bool {
             return true;
         }
     }
-    // Détecte des identifiants dans une URL (`scheme://user:pass@host`).
-    if let Some(scheme_end) = text.find("://") {
+    // Détecte des identifiants dans toute URL présente (`scheme://user:pass@host`).
+    for (scheme_end, _) in text.match_indices("://") {
         let after_scheme = text.get(scheme_end + 3..).unwrap_or("");
         let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
         if let Some((userinfo, _host)) = authority.split_once('@')

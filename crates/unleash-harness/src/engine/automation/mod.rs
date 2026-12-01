@@ -10,12 +10,12 @@ pub mod supervision;
 
 use core::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use thiserror::Error;
 use unleash_domain::{ModelPolicy, Sha256Digest};
 
-use crate::ast::{Definition, ModelPolicy as AstModelPolicy, NodeKind};
+use crate::ast::{Definition, ModelPolicy as AstModelPolicy, NodeKind, TaskType};
 use crate::profile::Profile;
 
 /// Convertit la politique modèle de l'AST de workflow vers le type du domaine.
@@ -40,15 +40,19 @@ pub enum ExecutionMode {
     /// Exécution par blocs mécaniques alternant avec des checkpoints `leader_decision` bornés (`supervised`).
     #[serde(rename = "supervised")]
     SupervisedBlocks,
+    /// Workflow agentique borné sans checkpoints `leader_decision` par blocs (`agent_workflow`).
+    #[serde(rename = "agent_workflow")]
+    AgentWorkflow,
 }
 
 impl ExecutionMode {
-    /// Nom canonique du mode sur le fil (`replay` ou `supervised`).
+    /// Nom canonique du mode sur le fil (`replay`, `supervised` ou `agent_workflow`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DeterministicReplay => "replay",
             Self::SupervisedBlocks => "supervised",
+            Self::AgentWorkflow => "agent_workflow",
         }
     }
 
@@ -57,7 +61,7 @@ impl ExecutionMode {
     pub const fn required_model_policy(self) -> ModelPolicy {
         match self {
             Self::DeterministicReplay => ModelPolicy::Forbidden,
-            Self::SupervisedBlocks => ModelPolicy::AllowedBounded,
+            Self::SupervisedBlocks | Self::AgentWorkflow => ModelPolicy::AllowedBounded,
         }
     }
 }
@@ -84,8 +88,8 @@ pub enum ErrorClass {
     OutcomeUnknown,
     /// Profil d'isolation indisponible pour certifier zéro modèle.
     IsolationUnavailable,
-    /// Attente durable d'une preuve ou intervention humaine.
-    NeedEvidence,
+    /// Ressource occupée, attente d'intervention ou backpressure.
+    ResourceBusy,
     /// Conflit de révision ou d'état publié.
     RevisionConflict,
 }
@@ -256,11 +260,9 @@ impl AutomationError {
             | Self::VersionRevokedOrDeprecated { .. }
             | Self::PermissionDenied { .. } => ErrorClass::CapabilityDenied,
             Self::InputInvalid { .. } | Self::BoundExceeded { .. } => ErrorClass::InvalidArgument,
-            Self::SupervisionBudgetExhausted { .. } | Self::PoolExhausted { .. } => {
-                ErrorClass::BudgetExceeded
-            }
+            Self::SupervisionBudgetExhausted { .. } => ErrorClass::BudgetExceeded,
             Self::UnresolvedEffect { .. } => ErrorClass::OutcomeUnknown,
-            Self::HumanStepRequired { .. } => ErrorClass::NeedEvidence,
+            Self::HumanStepRequired { .. } | Self::PoolExhausted { .. } => ErrorClass::ResourceBusy,
             Self::IsolationUnavailable { .. } => ErrorClass::IsolationUnavailable,
         }
     }
@@ -285,7 +287,7 @@ impl AutomationError {
             Self::BundleUnavailable { .. } => "AUTOMATION_BUNDLE_UNAVAILABLE",
             Self::VersionRevokedOrDeprecated { .. } => "DEFINITION_REVOKED",
             Self::PermissionDenied { .. } => "PERMISSION_EXPANSION_DENIED",
-            Self::PoolExhausted { .. } => "BUDGET_EXHAUSTED",
+            Self::PoolExhausted { .. } => "BACKPRESSURE",
             Self::ContractViolation { .. } => "CONTRACT_REJECTED",
         }
     }
@@ -299,8 +301,8 @@ impl AutomationError {
             | Self::InputInvalid { .. }
             | Self::BoundExceeded { .. }
             | Self::VersionRevokedOrDeprecated { .. }
-            | Self::PermissionDenied { .. }
-            | Self::ContractViolation { .. } => RetryClass::Never,
+            | Self::PermissionDenied { .. } => RetryClass::Never,
+            Self::PoolExhausted { .. } => RetryClass::AfterBackoff,
             Self::UnresolvedEffect { .. } => RetryClass::AfterReconciliation,
             Self::StaleEvidence { .. } => RetryClass::AfterRefresh,
             Self::SupervisionBudgetExhausted { .. }
@@ -312,7 +314,7 @@ impl AutomationError {
             | Self::AccountMismatch { .. }
             | Self::IsolationUnavailable { .. }
             | Self::BundleUnavailable { .. }
-            | Self::PoolExhausted { .. } => RetryClass::AfterHumanDecision,
+            | Self::ContractViolation { .. } => RetryClass::AfterHumanDecision,
         }
     }
 }
@@ -579,7 +581,7 @@ pub enum OperationModelRequirement {
 
 /// Garantie d'isolation disponible sur la plateforme ou le profil d'exécution (`REQ-AUTO-014`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IsolationGuarantee {
     /// Opération médiée purement en Rust sans sous-processus ni réseau libre.
     MediatedPure,
@@ -606,8 +608,33 @@ pub struct OperationCapability {
     pub isolation: IsolationGuarantee,
 }
 
+/// Catalogue fermé des opérations intégrées qualifiées comme mécaniques sans modèle (`REQ-AUTO-006`,
+/// `REQ-AUTO-014`). Toute opération absente est refusée fail-closed sous `model_policy=forbidden`.
+#[must_use]
+pub fn builtin_replay_capabilities() -> Vec<OperationCapability> {
+    [
+        ("demo.data.reconcile", 1),
+        ("demo.data.observe", 1),
+        ("demo.data.render", 1),
+        ("fixture.rows-replay", 1),
+        ("fixture.observe-row", 1),
+        ("fixture.record-batch", 1),
+    ]
+    .into_iter()
+    .map(|(operation_id, version)| OperationCapability {
+        operation_id: operation_id.to_owned(),
+        version,
+        model_requirement: OperationModelRequirement::None,
+        isolation: IsolationGuarantee::MediatedPure,
+    })
+    .collect()
+}
+
 /// Contrôle statique de cohérence entre un AST décodé, un mode d'exécution et les capacités
 /// d'opérations (`REQ-AUTO-001`, `REQ-AUTO-003`, `REQ-AUTO-006`, `REQ-AUTO-014`).
+///
+/// Sous `DeterministicReplay`, toute feuille `action` absente de `capabilities` est refusée
+/// fail-closed ([`AutomationError::IsolationUnavailable`]).
 ///
 /// # Errors
 /// Retourne [`AutomationError`] si le profil, la politique modèle, les nœuds ou le confinement
@@ -636,73 +663,126 @@ pub fn validate_workflow_for_mode(
 
     match mode {
         ExecutionMode::DeterministicReplay => {
-            if policy != ModelPolicy::Forbidden {
-                return Err(AutomationError::ModePolicyMismatch {
-                    reason: "le mode replay exige model_policy=forbidden".to_owned(),
-                });
-            }
-            if definition.bindings().count() != 0 {
-                return Err(AutomationError::ModePolicyMismatch {
-                    reason: "le mode replay exige des bindings vides".to_owned(),
-                });
-            }
-            let budget = definition.budget();
-            if budget.max_llm_calls().get() != 0
-                || budget.max_output_tokens().get() != 0
-                || budget.max_cost_microusd().get() != 0
-                || budget.max_agent_executions().get() != 0
-            {
-                return Err(AutomationError::ModePolicyMismatch {
-                    reason: "le mode replay exige des budgets modèle et agents nuls".to_owned(),
-                });
-            }
-            for node in definition.body().walk() {
-                match node.kind() {
-                    NodeKind::Task(_) => {
-                        return Err(AutomationError::ModelCallsForbidden {
-                            kind: ModelRequestKind::TextGeneration,
-                            caller: node.id().as_str().to_owned(),
-                        });
-                    }
-                    NodeKind::Action(action) => {
-                        if let Some(cap) = capabilities.iter().find(|cap| {
-                            cap.operation_id == action.operation().id.as_str()
-                                && cap.version == action.operation().version.get()
-                        }) {
-                            check_replay_capability(cap, node.id().as_str())?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            validate_replay_definition(definition, policy, capabilities)
         }
-        ExecutionMode::SupervisedBlocks => {
-            if policy != ModelPolicy::AllowedBounded {
-                return Err(AutomationError::ModePolicyMismatch {
-                    reason: "le mode supervised exige model_policy=allowed_bounded".to_owned(),
+        ExecutionMode::SupervisedBlocks => validate_bounded_definition(definition, policy, true),
+        ExecutionMode::AgentWorkflow => validate_bounded_definition(definition, policy, false),
+    }
+}
+
+fn validate_replay_definition(
+    definition: &Definition,
+    policy: ModelPolicy,
+    capabilities: &[OperationCapability],
+) -> Result<(), AutomationError> {
+    if policy != ModelPolicy::Forbidden {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "le mode replay exige model_policy=forbidden".to_owned(),
+        });
+    }
+    if definition.bindings().count() != 0 {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "le mode replay exige des bindings vides".to_owned(),
+        });
+    }
+    let budget = definition.budget();
+    if budget.max_llm_calls().get() != 0
+        || budget.max_output_tokens().get() != 0
+        || budget.max_cost_microusd().get() != 0
+        || budget.max_agent_executions().get() != 0
+    {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "le mode replay exige des budgets modèle et agents nuls".to_owned(),
+        });
+    }
+    for node in definition.body().walk() {
+        match node.kind() {
+            NodeKind::Task(_) => {
+                return Err(AutomationError::ModelCallsForbidden {
+                    kind: ModelRequestKind::TextGeneration,
+                    caller: node.id().as_str().to_owned(),
                 });
             }
-            let budget = definition.budget();
-            if budget.max_llm_calls().get() == 0 || budget.max_agent_executions().get() == 0 {
-                return Err(AutomationError::ModePolicyMismatch {
-                    reason: "le mode supervised exige des plafonds modèle et agents positifs"
-                        .to_owned(),
-                });
+            NodeKind::Action(action) => {
+                let op_id = action.operation().id.as_str();
+                let op_ver = action.operation().version.get();
+                let Some(cap) = capabilities
+                    .iter()
+                    .find(|cap| cap.operation_id == op_id && cap.version == op_ver)
+                else {
+                    return Err(AutomationError::IsolationUnavailable {
+                        reason: format!(
+                            "opération `{op_id}` v{op_ver} absente du catalogue qualifié (fail-closed sous model_policy=forbidden)"
+                        ),
+                    });
+                };
+                check_replay_capability(cap, node.id().as_str())?;
             }
+            _ => {}
         }
     }
     Ok(())
 }
 
-/// Raccourci vérifiant l'AST contre le mode demandé sans capacités externes supplémentaires.
+fn validate_bounded_definition(
+    definition: &Definition,
+    policy: ModelPolicy,
+    require_leader_decision: bool,
+) -> Result<(), AutomationError> {
+    let mode_label = if require_leader_decision {
+        "supervised"
+    } else {
+        "agent_workflow"
+    };
+    if policy != ModelPolicy::AllowedBounded {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: format!("le mode {mode_label} exige model_policy=allowed_bounded"),
+        });
+    }
+    let budget = definition.budget();
+    if budget.max_llm_calls().get() == 0 || budget.max_agent_executions().get() == 0 {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: format!("le mode {mode_label} exige des plafonds modèle et agents positifs"),
+        });
+    }
+    if require_leader_decision {
+        let has_leader_decision = definition.body().walk().any(|node| {
+            matches!(
+                node.kind(),
+                NodeKind::Task(task) if task.task_type() == TaskType::LeaderDecision
+            )
+        });
+        if !has_leader_decision {
+            return Err(AutomationError::ModePolicyMismatch {
+                reason: "le mode supervised exige au moins une tâche `leader_decision`".to_owned(),
+            });
+        }
+    } else {
+        let has_task = definition
+            .body()
+            .walk()
+            .any(|node| matches!(node.kind(), NodeKind::Task(_)));
+        if !has_task {
+            return Err(AutomationError::ModePolicyMismatch {
+                reason: "le mode agent_workflow exige au moins une tâche agente".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Vérifie l'AST contre le mode demandé en utilisant [`builtin_replay_capabilities`]
+/// (fail-closed pour toute opération absente du registre intégré).
 ///
 /// # Errors
-/// Retourne [`AutomationError`] si le mode et la définition sont incompatibles.
+/// Retourne [`AutomationError`] si le mode et la définition sont incompatibles ou si une action
+/// de replay n'est pas qualifiée.
 pub fn validate_workflow_mode(
     definition: &Definition,
     mode: ExecutionMode,
 ) -> Result<(), AutomationError> {
-    validate_workflow_for_mode(definition, mode, &[])
+    let caps = builtin_replay_capabilities();
+    validate_workflow_for_mode(definition, mode, &caps)
 }
 
 fn check_replay_capability(
@@ -757,4 +837,85 @@ pub fn canonical_jcs_digest<T: Serialize>(value: &T) -> Result<Sha256Digest, Aut
         reason: format!("sérialisation JCS impossible : {err}"),
     })?;
     Ok(Sha256Digest::from_bytes(&bytes))
+}
+
+fn parse_canonical_decimal_str(raw: &str) -> Result<&str, &'static str> {
+    if raw.is_empty() || raw.starts_with('+') {
+        return Err("entier décimal signé canonique attendu");
+    }
+    Ok(raw)
+}
+
+pub(crate) mod decimal_i64 {
+    use super::{Deserialize, Deserializer, Serializer, parse_canonical_decimal_str};
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Signature &i64 imposée par #[serde(with)] pour préserver la précision > 2^53-1 en JCS"
+    )]
+    pub(crate) fn serialize<S>(value: &i64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<i64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let canon = parse_canonical_decimal_str(&raw).map_err(serde::de::Error::custom)?;
+        canon.parse::<i64>().map_err(serde::de::Error::custom)
+    }
+}
+
+pub(crate) mod decimal_i128 {
+    use super::{Deserialize, Deserializer, Serializer, parse_canonical_decimal_str};
+
+    pub(crate) fn serialize<S>(value: &i128, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<i128, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let canon = parse_canonical_decimal_str(&raw).map_err(serde::de::Error::custom)?;
+        canon.parse::<i128>().map_err(serde::de::Error::custom)
+    }
+}
+
+pub(crate) mod option_decimal_i128 {
+    use super::{Deserialize, Deserializer, Serializer, parse_canonical_decimal_str};
+
+    #[expect(
+        clippy::ref_option,
+        reason = "Signature &Option<i128> imposée par #[serde(with)]"
+    )]
+    pub(crate) fn serialize<S>(value: &Option<i128>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(v) => serializer.serialize_some(&v.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<i128>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        opt.map(|raw| {
+            let canon = parse_canonical_decimal_str(&raw).map_err(serde::de::Error::custom)?;
+            canon.parse::<i128>().map_err(serde::de::Error::custom)
+        })
+        .transpose()
+    }
 }

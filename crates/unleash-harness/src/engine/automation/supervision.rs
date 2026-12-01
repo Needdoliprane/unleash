@@ -386,6 +386,10 @@ pub struct SupervisionCheckpoint {
     pub workflow_digest: Sha256Digest,
     /// Empreinte exacte des données CSV engagées.
     pub data_revision_digest: Sha256Digest,
+    /// Empreinte canonique des blocs épinglés (`REQ-AUTO-004`, `REQ-AUTO-012`).
+    pub blocks_digest: Sha256Digest,
+    /// Budget épinglé à respecter sur toute reprise (`REQ-AUTO-004`).
+    pub budget: SupervisionBudget,
     /// Mode d'exécution engagé.
     pub mode: ExecutionMode,
     /// Politique modèle engagée.
@@ -414,6 +418,8 @@ pub struct SupervisionCheckpoint {
     pub approved_gates: Vec<String>,
     /// Effets externes restant à réconcilier.
     pub unresolved_effects: Vec<String>,
+    /// Indique si au moins un effet réconcilié du bloc courant a été confirmé réussi.
+    pub any_confirmed_success_in_block: bool,
     /// Empreinte SHA-256 RFC 8785 d'intégrité du checkpoint.
     pub checkpoint_digest: Sha256Digest,
 }
@@ -425,6 +431,8 @@ struct CheckpointDigestPayload<'a> {
     workflow_version: u64,
     workflow_digest: Sha256Digest,
     data_revision_digest: Sha256Digest,
+    blocks_digest: Sha256Digest,
+    budget: &'a SupervisionBudget,
     mode: ExecutionMode,
     model_policy: ModelPolicy,
     next_block_index: usize,
@@ -439,6 +447,7 @@ struct CheckpointDigestPayload<'a> {
     last_observation: &'a Option<ObservationReport>,
     approved_gates: &'a [String],
     unresolved_effects: &'a [String],
+    any_confirmed_success_in_block: bool,
 }
 
 impl SupervisionCheckpoint {
@@ -451,6 +460,8 @@ impl SupervisionCheckpoint {
             workflow_version: self.workflow_version,
             workflow_digest: self.workflow_digest,
             data_revision_digest: self.data_revision_digest,
+            blocks_digest: self.blocks_digest,
+            budget: &self.budget,
             mode: self.mode,
             model_policy: self.model_policy,
             next_block_index: self.next_block_index,
@@ -465,6 +476,7 @@ impl SupervisionCheckpoint {
             last_observation: &self.last_observation,
             approved_gates: &self.approved_gates,
             unresolved_effects: &self.unresolved_effects,
+            any_confirmed_success_in_block: self.any_confirmed_success_in_block,
         };
         canonical_jcs_digest(&payload).is_ok_and(|digest| digest == self.checkpoint_digest)
     }
@@ -477,6 +489,7 @@ pub struct SupervisionSession {
     workflow_version: u64,
     workflow_digest: Sha256Digest,
     data_revision_digest: Sha256Digest,
+    blocks_digest: Sha256Digest,
     mode: ExecutionMode,
     model_policy: ModelPolicy,
     blocks: Vec<BlockSpec>,
@@ -493,6 +506,7 @@ pub struct SupervisionSession {
     last_observation: Option<ObservationReport>,
     approved_gates: BTreeSet<String>,
     unresolved_effects: BTreeSet<String>,
+    any_confirmed_success_in_block: bool,
 }
 
 impl SupervisionSession {
@@ -533,11 +547,13 @@ impl SupervisionSession {
                 reason: "max_iterations doit être >= 1".to_owned(),
             });
         }
+        let blocks_digest = canonical_jcs_digest(&blocks)?;
         Ok(Self {
             workflow_id,
             workflow_version,
             workflow_digest,
             data_revision_digest,
+            blocks_digest,
             mode,
             model_policy,
             blocks,
@@ -554,6 +570,7 @@ impl SupervisionSession {
             last_observation: None,
             approved_gates: BTreeSet::new(),
             unresolved_effects: BTreeSet::new(),
+            any_confirmed_success_in_block: false,
         })
     }
 
@@ -776,9 +793,11 @@ impl SupervisionSession {
         &mut self,
         challenge: HumanChallenge,
     ) -> Result<(), AutomationError> {
-        if matches!(
+        if !matches!(
             self.state,
-            SupervisionState::Completed { .. } | SupervisionState::SuspendedUnknownEffect { .. }
+            SupervisionState::Ready
+                | SupervisionState::AwaitingApproval { .. }
+                | SupervisionState::AwaitingSupervisorDecision { .. }
         ) {
             return Err(AutomationError::ContractViolation {
                 reason: "challenge humain invalide depuis l'état courant".to_owned(),
@@ -892,16 +911,17 @@ impl SupervisionSession {
         }
 
         let outcome = gate.request_call(request)?;
+        // Débit immédiat avant décodage pour empêcher tout contournement sur JSON malformé (E3).
+        self.supervisor_calls_used += 1;
+        self.cost_microusd_used = self
+            .cost_microusd_used
+            .saturating_add(outcome.cost_microusd);
         let decision: SupervisorDecision =
             serde_json::from_value(outcome.payload).map_err(|err| {
                 AutomationError::ContractViolation {
                     reason: format!("sortie superviseur hors contrat fermé : {err}"),
                 }
             })?;
-        self.supervisor_calls_used += 1;
-        self.cost_microusd_used = self
-            .cost_microusd_used
-            .saturating_add(outcome.cost_microusd);
         self.apply_supervisor_decision(fence, decision.clone())?;
         Ok(decision)
     }
@@ -939,6 +959,14 @@ impl SupervisionSession {
                 target_action_refs,
                 ..
             } => {
+                if target_action_refs.is_empty()
+                    || target_action_refs.iter().any(|r| r.trim().is_empty())
+                {
+                    return Err(AutomationError::ContractViolation {
+                        reason: "SupervisorDecision::Reconcile exige >= 1 référence d'action non vide"
+                            .to_owned(),
+                    });
+                }
                 for action_ref in target_action_refs {
                     let _ = self.unresolved_effects.insert(action_ref.clone());
                 }
@@ -1040,9 +1068,12 @@ impl SupervisionSession {
         }
         match outcome {
             ReconcileOutcome::ConfirmedSuccess | ReconcileOutcome::ConfirmedFailureNoEffect => {
+                if outcome == ReconcileOutcome::ConfirmedSuccess {
+                    self.any_confirmed_success_in_block = true;
+                }
                 let _ = self.unresolved_effects.remove(action_ref);
                 if self.unresolved_effects.is_empty() {
-                    self.state = SupervisionState::Ready;
+                    self.finish_block_reconciliation()?;
                 } else {
                     self.state = SupervisionState::SuspendedUnknownEffect {
                         block_index: self.next_block_index,
@@ -1060,6 +1091,60 @@ impl SupervisionSession {
         }
     }
 
+    fn finish_block_reconciliation(&mut self) -> Result<(), AutomationError> {
+        if !self.any_confirmed_success_in_block {
+            self.state = SupervisionState::Ready;
+            return Ok(());
+        }
+        let Some(block) = self.blocks.get(self.next_block_index).cloned() else {
+            return Err(AutomationError::ContractViolation {
+                reason: "bloc introuvable après réconciliation".to_owned(),
+            });
+        };
+        if let Some(obs) = self.last_observation.as_mut()
+            && obs.effect_state == EffectState::Unknown
+        {
+            obs.effect_state = EffectState::Known;
+            if obs.outcome == ObservationOutcome::Unknown {
+                obs.outcome = ObservationOutcome::Observed;
+                if obs.mandatory_assertions_passed {
+                    obs.safe_to_continue = true;
+                }
+            }
+        }
+        match block.checkpoint_policy {
+            CheckpointPolicy::LeaderReview => {
+                let rev = self
+                    .last_observation
+                    .as_ref()
+                    .map_or(1, |obs| obs.observed_revision);
+                self.state = SupervisionState::AwaitingSupervisorDecision {
+                    block_index: self.next_block_index,
+                    evidence_bundle_id: format!("{}:{rev}", block.block_id),
+                    observed_revision: rev,
+                };
+            }
+            CheckpointPolicy::MechanicalOnly => {
+                let Some(obs) = self.last_observation.clone() else {
+                    return Err(AutomationError::ContractViolation {
+                        reason: "observation manquante pour sceller le bloc réconcilié".to_owned(),
+                    });
+                };
+                if obs.mandatory_assertions_passed && obs.safe_to_continue {
+                    let obs_digest = canonical_jcs_digest(&obs)?;
+                    self.seal_block(&block, obs_digest, None);
+                } else {
+                    self.state = SupervisionState::SuspendedFailure {
+                        block_index: self.next_block_index,
+                        code: "BUSINESS_POSTCONDITION_FAILED".to_owned(),
+                        reason: obs.reason,
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Produit un checkpoint durable sérialisable avec empreinte RFC 8785 (`REQ-AUTO-012`).
     ///
     /// # Errors
@@ -1074,6 +1159,8 @@ impl SupervisionSession {
             workflow_version: self.workflow_version,
             workflow_digest: self.workflow_digest,
             data_revision_digest: self.data_revision_digest,
+            blocks_digest: self.blocks_digest,
+            budget: &self.budget,
             mode: self.mode,
             model_policy: self.model_policy,
             next_block_index: self.next_block_index,
@@ -1088,6 +1175,7 @@ impl SupervisionSession {
             last_observation: &self.last_observation,
             approved_gates: &approved_gates,
             unresolved_effects: &unresolved_effects,
+            any_confirmed_success_in_block: self.any_confirmed_success_in_block,
         })?;
         Ok(SupervisionCheckpoint {
             schema_version,
@@ -1095,6 +1183,8 @@ impl SupervisionSession {
             workflow_version: self.workflow_version,
             workflow_digest: self.workflow_digest,
             data_revision_digest: self.data_revision_digest,
+            blocks_digest: self.blocks_digest,
+            budget: self.budget.clone(),
             mode: self.mode,
             model_policy: self.model_policy,
             next_block_index: self.next_block_index,
@@ -1109,6 +1199,7 @@ impl SupervisionSession {
             last_observation: self.last_observation.clone(),
             approved_gates,
             unresolved_effects,
+            any_confirmed_success_in_block: self.any_confirmed_success_in_block,
             checkpoint_digest,
         })
     }
@@ -1117,9 +1208,10 @@ impl SupervisionSession {
     /// les blocs déjà validés ni réinitialiser les compteurs (`REQ-AUTO-004`, `REQ-AUTO-012`).
     ///
     /// # Errors
-    /// Retourne [`AutomationError::StaleEvidence`] si l'intégrité du checkpoint ou les empreintes
-    /// épinglées du workflow/données divergent, ou [`AutomationError::ModePolicyMismatch`] si le
-    /// mode diffère de `SupervisedBlocks`.
+    /// Retourne [`AutomationError::StaleEvidence`] si l'intégrité, le `fence`, le workflow, les
+    /// données, les blocs ou le budget divergent, [`AutomationError::ModePolicyMismatch`] si le
+    /// mode diffère de `SupervisedBlocks`, ou [`AutomationError::ContractViolation`] si les compteurs
+    /// de blocs du checkpoint sont incohérents.
     pub fn resume_from_checkpoint(
         checkpoint: SupervisionCheckpoint,
         blocks: Vec<BlockSpec>,
@@ -1127,35 +1219,19 @@ impl SupervisionSession {
         expected_workflow_digest: Sha256Digest,
         expected_data_digest: Sha256Digest,
     ) -> Result<Self, AutomationError> {
-        if !checkpoint.verify_integrity() {
-            return Err(AutomationError::StaleEvidence {
-                reason: "empreinte d'intégrité du checkpoint invalide".to_owned(),
-            });
-        }
-        if checkpoint.workflow_digest != expected_workflow_digest {
-            return Err(AutomationError::StaleEvidence {
-                reason:
-                    "empreinte du workflow divergente : aucune substitution de version en reprise"
-                        .to_owned(),
-            });
-        }
-        if checkpoint.data_revision_digest != expected_data_digest {
-            return Err(AutomationError::StaleEvidence {
-                reason: "empreinte de révision CSV divergente en reprise".to_owned(),
-            });
-        }
-        if checkpoint.mode != ExecutionMode::SupervisedBlocks
-            || checkpoint.model_policy != ModelPolicy::AllowedBounded
-        {
-            return Err(AutomationError::ModePolicyMismatch {
-                reason: "checkpoint incompatible avec le mode supervisé".to_owned(),
-            });
-        }
+        let next_fence = validate_checkpoint_for_resume(
+            &checkpoint,
+            &blocks,
+            &budget,
+            expected_workflow_digest,
+            expected_data_digest,
+        )?;
         Ok(Self {
             workflow_id: checkpoint.workflow_id,
             workflow_version: checkpoint.workflow_version,
             workflow_digest: checkpoint.workflow_digest,
             data_revision_digest: checkpoint.data_revision_digest,
+            blocks_digest: checkpoint.blocks_digest,
             mode: checkpoint.mode,
             model_policy: checkpoint.model_policy,
             blocks,
@@ -1167,11 +1243,12 @@ impl SupervisionSession {
             supervisor_calls_used: checkpoint.supervisor_calls_used,
             escalations_used: checkpoint.escalations_used,
             cost_microusd_used: checkpoint.cost_microusd_used,
-            fence: checkpoint.fence.saturating_add(1),
+            fence: next_fence,
             state: checkpoint.state,
             last_observation: checkpoint.last_observation,
             approved_gates: checkpoint.approved_gates.into_iter().collect(),
             unresolved_effects: checkpoint.unresolved_effects.into_iter().collect(),
+            any_confirmed_success_in_block: checkpoint.any_confirmed_success_in_block,
         })
     }
 
@@ -1197,6 +1274,7 @@ impl SupervisionSession {
             decision,
             fence: self.fence,
         });
+        self.any_confirmed_success_in_block = false;
         self.next_block_index += 1;
         if self.next_block_index >= self.blocks.len() {
             self.state = SupervisionState::Completed {
@@ -1207,6 +1285,95 @@ impl SupervisionSession {
             self.state = SupervisionState::Ready;
         }
     }
+}
+
+fn validate_checkpoint_for_resume(
+    checkpoint: &SupervisionCheckpoint,
+    blocks: &[BlockSpec],
+    budget: &SupervisionBudget,
+    expected_workflow_digest: Sha256Digest,
+    expected_data_digest: Sha256Digest,
+) -> Result<u64, AutomationError> {
+    if !checkpoint.verify_integrity() {
+        return Err(AutomationError::StaleEvidence {
+            reason: "empreinte d'intégrité du checkpoint invalide".to_owned(),
+        });
+    }
+    if checkpoint.workflow_digest != expected_workflow_digest {
+        return Err(AutomationError::StaleEvidence {
+            reason: "empreinte du workflow divergente : aucune substitution de version en reprise"
+                .to_owned(),
+        });
+    }
+    if checkpoint.data_revision_digest != expected_data_digest {
+        return Err(AutomationError::StaleEvidence {
+            reason: "empreinte de révision CSV divergente en reprise".to_owned(),
+        });
+    }
+    let blocks_digest = canonical_jcs_digest(&blocks)?;
+    if checkpoint.blocks_digest != blocks_digest {
+        return Err(AutomationError::StaleEvidence {
+            reason: "liste des blocs divergente par rapport au checkpoint épinglé".to_owned(),
+        });
+    }
+    if budget != &checkpoint.budget {
+        return Err(AutomationError::StaleEvidence {
+            reason: "budget de supervision divergent par rapport au checkpoint épinglé".to_owned(),
+        });
+    }
+    if checkpoint.mode != ExecutionMode::SupervisedBlocks
+        || checkpoint.model_policy != ModelPolicy::AllowedBounded
+    {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "checkpoint incompatible avec le mode supervisé".to_owned(),
+        });
+    }
+    if checkpoint.fence == 0 {
+        return Err(AutomationError::StaleEvidence {
+            reason: "fence nul invalide dans le checkpoint".to_owned(),
+        });
+    }
+    let Some(next_fence) = checkpoint.fence.checked_add(1) else {
+        return Err(AutomationError::StaleEvidence {
+            reason: "plafond u64::MAX de fence atteint : reprise impossible".to_owned(),
+        });
+    };
+    if checkpoint.next_block_index != checkpoint.completed_blocks.len()
+        || checkpoint.next_block_index > blocks.len()
+    {
+        return Err(AutomationError::ContractViolation {
+            reason: format!(
+                "index de reprise incohérent ({} vs {} blocs complétés sur {})",
+                checkpoint.next_block_index,
+                checkpoint.completed_blocks.len(),
+                blocks.len()
+            ),
+        });
+    }
+    for (idx, rec) in checkpoint.completed_blocks.iter().enumerate() {
+        let Some(block) = blocks.get(idx) else {
+            return Err(AutomationError::ContractViolation {
+                reason: "enregistrement de bloc achevé hors bornes".to_owned(),
+            });
+        };
+        if rec.block_id != block.block_id
+            || rec.action_count != block.action_count
+            || rec.fence == 0
+            || rec.fence > checkpoint.fence
+        {
+            return Err(AutomationError::ContractViolation {
+                reason: format!("historique de bloc incohérent à l'index {idx}"),
+            });
+        }
+    }
+    if matches!(checkpoint.state, SupervisionState::Completed { .. })
+        && checkpoint.next_block_index != blocks.len()
+    {
+        return Err(AutomationError::ContractViolation {
+            reason: "état Completed incohérent avec next_block_index".to_owned(),
+        });
+    }
+    Ok(next_fence)
 }
 
 // ---------------------------------------------------------------------------

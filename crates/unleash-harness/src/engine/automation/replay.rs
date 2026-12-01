@@ -18,8 +18,8 @@ use super::csv::{
     import_csv_revision,
 };
 use super::{
-    AutomationError, ExecutionMode, ModelCallPort, ModelDispatchGate, canonical_jcs_digest,
-    validate_workflow_mode,
+    AutomationError, ExecutionMode, ModelCallPort, ModelDispatchGate, OperationCapability,
+    builtin_replay_capabilities, canonical_jcs_digest, validate_workflow_for_mode,
 };
 
 /// Capacité globale par défaut du pool partagé d'admission (`INV-012`, `Q-15`).
@@ -270,7 +270,7 @@ pub enum AdmissionUnitKind {
 
 /// Pool global d'admission partagé (5 par défaut, 50 max) et sous-pool navigateur (`ADR-13`, `ADR-16`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawAdmissionPool")]
 pub struct AdmissionPool {
     global_limit: usize,
     browser_context_limit: usize,
@@ -278,6 +278,55 @@ pub struct AdmissionPool {
     active_replay_workers: BTreeSet<String>,
     active_probes: BTreeSet<String>,
     active_browser_contexts: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAdmissionPool {
+    global_limit: usize,
+    browser_context_limit: usize,
+    active_agents: BTreeSet<String>,
+    active_replay_workers: BTreeSet<String>,
+    active_probes: BTreeSet<String>,
+    active_browser_contexts: BTreeSet<String>,
+}
+
+impl TryFrom<RawAdmissionPool> for AdmissionPool {
+    type Error = AutomationError;
+
+    fn try_from(raw: RawAdmissionPool) -> Result<Self, Self::Error> {
+        if raw.global_limit == 0 || raw.global_limit > MAX_GLOBAL_ADMISSION_LIMIT {
+            return Err(AutomationError::BoundExceeded {
+                resource: "global_admission_pool",
+                actual: u64::try_from(raw.global_limit).unwrap_or(u64::MAX),
+                limit: u64::try_from(MAX_GLOBAL_ADMISSION_LIMIT).unwrap_or(50),
+            });
+        }
+        let active_total =
+            raw.active_agents.len() + raw.active_replay_workers.len() + raw.active_probes.len();
+        if active_total > MAX_GLOBAL_ADMISSION_LIMIT {
+            return Err(AutomationError::BoundExceeded {
+                resource: "global_admission_active_units",
+                actual: u64::try_from(active_total).unwrap_or(u64::MAX),
+                limit: u64::try_from(MAX_GLOBAL_ADMISSION_LIMIT).unwrap_or(50),
+            });
+        }
+        if raw.active_browser_contexts.len() > raw.browser_context_limit {
+            return Err(AutomationError::BoundExceeded {
+                resource: "browser_context_limit",
+                actual: u64::try_from(raw.active_browser_contexts.len()).unwrap_or(u64::MAX),
+                limit: u64::try_from(raw.browser_context_limit).unwrap_or(u64::MAX),
+            });
+        }
+        Ok(Self {
+            global_limit: raw.global_limit,
+            browser_context_limit: raw.browser_context_limit,
+            active_agents: raw.active_agents,
+            active_replay_workers: raw.active_replay_workers,
+            active_probes: raw.active_probes,
+            active_browser_contexts: raw.active_browser_contexts,
+        })
+    }
 }
 
 impl AdmissionPool {
@@ -465,16 +514,13 @@ pub fn authorize_action_grants(
 }
 
 /// Exécute un bloc `for_each` v1.2 de manière purement mécanique sous `ModelPolicy::Forbidden`
-/// (`INV-059`, `INV-060`, `workflow-data-iteration.md`).
+/// (`INV-059`, `INV-060`, `workflow-data-iteration.md`) avec contrôle fail-closed sur
+/// [`builtin_replay_capabilities`].
 ///
 /// # Errors
-/// Retourne [`AutomationError`] en cas de mode/politique incompatible, de dépassement de borne
-/// (`max_items`, `max_bytes`, `max_steps`), de cible manquante/ambiguë/dérivante, de postcondition
-/// métier fausse ou d'effet externe inconnu.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Orchestre de façon atomique les contrôles d'itération, bornes, lots et barrières d'effets"
-)]
+/// Retourne [`AutomationError`] en cas de mode/politique incompatible, d'opération non qualifiée,
+/// de dépassement de borne (`max_items`, `max_bytes`, `max_steps`, `max_concurrent_workers`),
+/// de cible manquante/ambiguë/dérivante, de postcondition métier fausse ou d'effet externe inconnu.
 pub fn execute_for_each_replay<A: ReplayActionPort, P: ModelCallPort>(
     definition: &Definition,
     items: &[Value],
@@ -482,6 +528,36 @@ pub fn execute_for_each_replay<A: ReplayActionPort, P: ModelCallPort>(
     action_port: &mut A,
     gate: &mut ModelDispatchGate<'_, P>,
     effect_barrier: &mut EffectBarrierRegistry,
+) -> Result<ForEachExecutionResult, AutomationError> {
+    let caps = builtin_replay_capabilities();
+    execute_for_each_replay_with_capabilities(
+        definition,
+        items,
+        budget,
+        action_port,
+        gate,
+        effect_barrier,
+        &caps,
+    )
+}
+
+/// Variante de [`execute_for_each_replay`] acceptant un registre explicite de capacités qualifiées.
+///
+/// # Errors
+/// Retourne [`AutomationError`] si le mode/politique diverge, si une opération manque du registre
+/// `capabilities` (fail-closed) ou si une borne/contrat échoue.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Orchestre de façon atomique les contrôles d'itération, bornes, lots et barrières d'effets"
+)]
+pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCallPort>(
+    definition: &Definition,
+    items: &[Value],
+    budget: &ReplayExecutionBudget,
+    action_port: &mut A,
+    gate: &mut ModelDispatchGate<'_, P>,
+    effect_barrier: &mut EffectBarrierRegistry,
+    capabilities: &[OperationCapability],
 ) -> Result<ForEachExecutionResult, AutomationError> {
     if definition.profile() != Profile::V1_2 {
         return Err(AutomationError::ModePolicyMismatch {
@@ -494,7 +570,24 @@ pub fn execute_for_each_replay<A: ReplayActionPort, P: ModelCallPort>(
             reason: "execute_for_each_replay exige un gate forbidden en mode replay".to_owned(),
         });
     }
-    validate_workflow_mode(definition, ExecutionMode::DeterministicReplay)?;
+    let max_template_items_usize = usize::try_from(MAX_TEMPLATE_ITEMS).unwrap_or(10_000);
+    if budget.max_concurrent_workers == 0
+        || budget.max_concurrent_workers > MAX_GLOBAL_ADMISSION_LIMIT
+    {
+        return Err(AutomationError::BoundExceeded {
+            resource: "replay_max_concurrent_workers",
+            actual: u64::try_from(budget.max_concurrent_workers).unwrap_or(u64::MAX),
+            limit: u64::try_from(MAX_GLOBAL_ADMISSION_LIMIT).unwrap_or(50),
+        });
+    }
+    if budget.max_items == 0 || budget.max_items > max_template_items_usize {
+        return Err(AutomationError::BoundExceeded {
+            resource: "replay_max_items",
+            actual: u64::try_from(budget.max_items).unwrap_or(u64::MAX),
+            limit: u64::from(MAX_TEMPLATE_ITEMS),
+        });
+    }
+    validate_workflow_for_mode(definition, ExecutionMode::DeterministicReplay, capabilities)?;
 
     let NodeKind::ForEach(fe) = definition.body().kind() else {
         return Err(AutomationError::ModePolicyMismatch {
@@ -577,11 +670,13 @@ pub fn execute_for_each_replay<A: ReplayActionPort, P: ModelCallPort>(
 
         for (offset, item) in chunk.iter().enumerate() {
             let item_index = start_index + offset;
+            // Clé logique dérivée du digest canonique de l'item (résiste au réordonnancement CSV, E1).
+            let item_digest = canonical_jcs_digest(item)?;
             let item_effect_key = format!(
                 "{}:{}:{}",
                 definition.workflow_id().as_str(),
                 body_step_id,
-                item_index
+                item_digest
             );
             effect_barrier.ensure_dispatchable(&item_effect_key)?;
 
@@ -595,9 +690,13 @@ pub fn execute_for_each_replay<A: ReplayActionPort, P: ModelCallPort>(
                     batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
                 }
                 EffectStatus::BusinessMismatch { detail } => {
+                    if outcome.mutation_count > 0 {
+                        effect_barrier.mark_unknown(&item_effect_key);
+                    }
                     return Err(AutomationError::BusinessPostconditionFailed { detail });
                 }
                 EffectStatus::Unknown { effect_key } => {
+                    effect_barrier.mark_unknown(&item_effect_key);
                     effect_barrier.mark_unknown(&effect_key);
                     return Err(AutomationError::UnresolvedEffect { effect_key });
                 }
@@ -756,6 +855,7 @@ pub enum ReconciliationDiscrepancy {
         /// Valeur brute à droite.
         right_value: String,
         /// Écart arithmétique (`left - right`) pour les colonnes de montants entiers.
+        #[serde(with = "super::option_decimal_i128")]
         amount_delta_minor: Option<i128>,
     },
 }
@@ -767,10 +867,13 @@ pub struct AmountColumnTotals {
     /// Nom de la colonne de montant.
     pub column: String,
     /// Somme côté gauche en unités mineures.
+    #[serde(with = "super::decimal_i128")]
     pub left_total_minor: i128,
     /// Somme côté droit en unités mineures.
+    #[serde(with = "super::decimal_i128")]
     pub right_total_minor: i128,
     /// Différence `left_total_minor - right_total_minor`.
+    #[serde(with = "super::decimal_i128")]
     pub delta_minor: i128,
 }
 

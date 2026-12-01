@@ -20,7 +20,8 @@ use super::replay::{
     execute_reconcile_csv,
 };
 use super::supervision::{
-    BlockSpec, ObservationReport, SupervisionBudget, SupervisionSession, SupervisorDecision,
+    BlockSpec, EffectState, ObservationReport, SupervisionBudget, SupervisionSession,
+    SupervisionState, SupervisorDecision,
 };
 use super::{
     AutomationError, ExecutionMode, ModelDispatchGate, NullModelPort, canonical_jcs_digest,
@@ -32,7 +33,7 @@ mod verdict_status_serde {
 
     use crate::contract::VerdictStatus;
 
-    #[allow(
+    #[expect(
         clippy::trivially_copy_pass_by_ref,
         reason = "Signature &VerdictStatus imposée par #[serde(with)]"
     )]
@@ -277,7 +278,16 @@ impl AutomationEvaluationReport {
     }
 }
 
-struct DryRunReplayPort;
+#[derive(Default)]
+struct DryRunCounters {
+    external_effects_count: u64,
+    model_denied_attempt_count: u64,
+}
+
+#[derive(Default)]
+struct DryRunReplayPort {
+    mutations_executed: u64,
+}
 
 impl ReplayActionPort for DryRunReplayPort {
     fn execute_item(
@@ -287,13 +297,15 @@ impl ReplayActionPort for DryRunReplayPort {
         _item: &Value,
         _scope_key: &str,
     ) -> Result<ActionInvocationOutcome, AutomationError> {
+        let mutation_count = 0_u64;
+        self.mutations_executed = self.mutations_executed.saturating_add(mutation_count);
         Ok(ActionInvocationOutcome {
             target: TargetObservation::UniqueMatch {
                 target_id: format!("dry-run:{step_id}:{index}"),
                 business_identity: format!("dry-run-item-{index}"),
             },
             effect: EffectStatus::Succeeded,
-            mutation_count: 0,
+            mutation_count,
         })
     }
 
@@ -330,7 +342,7 @@ pub fn evaluate_automation_draft(
     let spec = GuidedTemplateCatalog::get(request.template_id);
     let mut checks = Vec::new();
     let mut contradictions = Vec::new();
-    let mut model_denied_attempt_count = 0_u64;
+    let mut counters = DryRunCounters::default();
 
     // 1. Validation fermée des paramètres
     let validated_params = match validate_template_params(request.template_id, &request.parameters)
@@ -461,23 +473,39 @@ pub fn evaluate_automation_draft(
         ));
     }
 
-    // 5. Dry-run déterministe sur échantillons (0 effet externe)
+    // 5. Dry-run déterministe sur échantillons (compteurs réels observés sans effet externe)
     if let (Some(params), Some(wf)) = (validated_params.as_ref(), compiled.as_ref()) {
-        run_dry_run_sample(
-            request,
-            params,
-            wf,
-            &mut checks,
-            &mut contradictions,
-            &mut model_denied_attempt_count,
-        );
+        run_dry_run_sample(request, params, wf, &mut checks, &mut contradictions, &mut counters);
     }
 
-    checks.push(check_pass(
-        "external_effect_isolation",
-        "Isolation dry-run sans effet externe",
-        "0 effet externe émis (qualification_only=true)".to_owned(),
-    ));
+    if counters.external_effects_count == 0 {
+        checks.push(check_pass(
+            "external_effect_isolation",
+            "Isolation dry-run sans effet externe",
+            "0 effet externe émis (qualification_only=true)".to_owned(),
+        ));
+    } else {
+        checks.push(check_fail(
+            "external_effect_isolation",
+            "Isolation dry-run sans effet externe",
+            "CONTRACT_REJECTED",
+            format!(
+                "isolation dry-run rompue : {} effet(s) externe(s) observé(s)",
+                counters.external_effects_count
+            ),
+        ));
+    }
+
+    // 6. Vérification transverse de claim_check.claimed_success (E8)
+    if let Some(claim) = &request.claim_check
+        && claim.claimed_success
+        && checks.iter().any(|c| c.status == VerdictStatus::Fail)
+    {
+        contradictions.push(
+            "contradiction oracle : le générateur revendique un succès alors qu'un contrôle d'évaluation a échoué"
+                .to_owned(),
+        );
+    }
 
     let rule_results: Vec<RuleResult> = checks
         .iter()
@@ -510,9 +538,9 @@ pub fn evaluate_automation_draft(
         execution_mode: request.requested_mode,
         model_policy: request.requested_model_policy,
         qualification_only: true,
-        external_effects_count: 0,
+        external_effects_count: counters.external_effects_count,
         model_dispatch_count: 0,
-        model_denied_attempt_count,
+        model_denied_attempt_count: counters.model_denied_attempt_count,
         bounds_summary: &bounds_summary,
         checks: &checks,
         contradictions: &contradictions,
@@ -532,9 +560,9 @@ pub fn evaluate_automation_draft(
         execution_mode: request.requested_mode,
         model_policy: request.requested_model_policy,
         qualification_only: true,
-        external_effects_count: 0,
+        external_effects_count: counters.external_effects_count,
         model_dispatch_count: 0,
-        model_denied_attempt_count,
+        model_denied_attempt_count: counters.model_denied_attempt_count,
         bounds_summary,
         checks,
         contradictions,
@@ -551,7 +579,7 @@ fn run_dry_run_sample(
     compiled: &crate::templates::CompiledTemplateWorkflow,
     checks: &mut Vec<EvaluationCheckVerdict>,
     contradictions: &mut Vec<String>,
-    model_denied_attempt_count: &mut u64,
+    counters: &mut DryRunCounters,
 ) {
     match &request.sample_data {
         EvaluationSampleData::None => {
@@ -571,11 +599,11 @@ fn run_dry_run_sample(
                 (left_csv, right_csv),
                 checks,
                 contradictions,
-                model_denied_attempt_count,
+                counters,
             );
         }
         EvaluationSampleData::ReplayRows { rows_csv } => {
-            run_replay_rows_dry_run(compiled, rows_csv, checks);
+            run_replay_rows_dry_run(compiled, rows_csv, checks, counters);
         }
         EvaluationSampleData::SupervisedSample {
             blocks,
@@ -585,12 +613,11 @@ fn run_dry_run_sample(
         } => {
             run_supervised_dry_run(
                 request,
-                compiled.normalized_digest,
-                blocks,
-                observations,
-                decisions,
-                budget,
+                params,
+                compiled,
+                (blocks, observations, decisions, budget),
                 checks,
+                counters,
             );
         }
     }
@@ -602,7 +629,7 @@ fn run_reconcile_csv_dry_run(
     sources: (&[u8], &[u8]),
     checks: &mut Vec<EvaluationCheckVerdict>,
     contradictions: &mut Vec<String>,
-    model_denied_attempt_count: &mut u64,
+    counters: &mut DryRunCounters,
 ) {
     let (left_csv, right_csv) = sources;
     let GuidedTemplateParams::ReconcileCsv(csv_params) = params else {
@@ -633,9 +660,12 @@ fn run_reconcile_csv_dry_run(
     };
     let mut null_port = NullModelPort;
     let mut gate = ModelDispatchGate::forbidden(&mut null_port);
-    match execute_reconcile_csv(left_csv, right_csv, &cfg, &mut gate) {
+    let result = execute_reconcile_csv(left_csv, right_csv, &cfg, &mut gate);
+    counters.model_denied_attempt_count = counters
+        .model_denied_attempt_count
+        .saturating_add(gate.denied_attempt_count());
+    match result {
         Ok(report) => {
-            *model_denied_attempt_count = gate.denied_attempt_count();
             if let Some(claim) = &request.claim_check
                 && claim.expected_all_matched == Some(true)
                 && !report.all_matched
@@ -676,6 +706,7 @@ fn run_replay_rows_dry_run(
     compiled: &crate::templates::CompiledTemplateWorkflow,
     rows_csv: &[u8],
     checks: &mut Vec<EvaluationCheckVerdict>,
+    counters: &mut DryRunCounters,
 ) {
     let rev = match import_csv_revision(rows_csv, &CsvParseProfile::default(), None, 1, None) {
         Ok(rev) => rev,
@@ -694,25 +725,32 @@ fn run_replay_rows_dry_run(
         .iter()
         .map(|r| serde_json::json!({"row_id": r.row_id, "cells": r.raw_cells}))
         .collect();
-    let mut port = DryRunReplayPort;
+    let mut port = DryRunReplayPort::default();
     let mut null_port = NullModelPort;
     let mut gate = ModelDispatchGate::forbidden(&mut null_port);
     let mut barrier = EffectBarrierRegistry::default();
-    match execute_for_each_replay(
+    let res = execute_for_each_replay(
         &compiled.definition,
         &items,
         &ReplayExecutionBudget::default(),
         &mut port,
         &mut gate,
         &mut barrier,
-    ) {
+    );
+    counters.external_effects_count = counters
+        .external_effects_count
+        .saturating_add(port.mutations_executed);
+    counters.model_denied_attempt_count = counters
+        .model_denied_attempt_count
+        .saturating_add(gate.denied_attempt_count());
+    match res {
         Ok(res) => {
             checks.push(check_pass(
                 "dry_run_execution",
                 "Simulation dry-run sur échantillons",
                 format!(
-                    "Dry-run v1.2 for_each terminé ({} lignes, {} lots, 0 effet externe)",
-                    res.completed_count, res.batch_count
+                    "Dry-run v1.2 for_each terminé ({} lignes, {} lots, {} effet externe)",
+                    res.completed_count, res.batch_count, port.mutations_executed
                 ),
             ));
         }
@@ -727,32 +765,39 @@ fn run_replay_rows_dry_run(
 
 fn run_supervised_dry_run(
     request: &AutomationEvaluationRequest,
-    wf_digest: Sha256Digest,
-    blocks: &[BlockSpec],
-    observations: &[ObservationReport],
-    decisions: &[SupervisorDecision],
-    budget: &SupervisionBudget,
+    params: &GuidedTemplateParams,
+    compiled: &crate::templates::CompiledTemplateWorkflow,
+    sample: (
+        &[BlockSpec],
+        &[ObservationReport],
+        &[SupervisorDecision],
+        &SupervisionBudget,
+    ),
     checks: &mut Vec<EvaluationCheckVerdict>,
+    counters: &mut DryRunCounters,
 ) {
+    let (blocks, observations, decisions, budget) = sample;
+    if let Some(fail_check) =
+        validate_supervised_sample_inputs(params, compiled, observations, budget)
+    {
+        checks.push(fail_check);
+        return;
+    }
+
     let sample_data_digest = Sha256Digest::from_bytes(b"dry-run-supervised-sample");
     let mut session = match SupervisionSession::new(
         request.requested_mode,
         request.requested_model_policy,
         request.template_id.as_str().to_owned(),
         1,
-        wf_digest,
+        compiled.normalized_digest,
         sample_data_digest,
         blocks.to_vec(),
         budget.clone(),
     ) {
         Ok(session) => session,
         Err(err) => {
-            checks.push(check_fail(
-                "dry_run_execution",
-                "Simulation dry-run sur échantillons",
-                err.reason_code(),
-                err.to_string(),
-            ));
+            checks.push(dry_run_fail(err.reason_code(), err.to_string()));
             return;
         }
     };
@@ -760,47 +805,97 @@ fn run_supervised_dry_run(
     let fence = session.fence();
     let mut dec_iter = decisions.iter();
     for obs in observations {
+        if obs.effect_state == EffectState::Known {
+            counters.external_effects_count = counters
+                .external_effects_count
+                .saturating_add(u64::try_from(obs.action_refs.len().max(1)).unwrap_or(1));
+        }
         if let Err(err) = session.step_block(fence, obs.clone()) {
-            checks.push(check_fail(
-                "dry_run_execution",
-                "Simulation dry-run sur échantillons",
-                err.reason_code(),
-                err.to_string(),
-            ));
+            checks.push(dry_run_fail(err.reason_code(), err.to_string()));
             return;
         }
         if matches!(
             session.state(),
-            super::supervision::SupervisionState::AwaitingSupervisorDecision { .. }
+            SupervisionState::AwaitingSupervisorDecision { .. }
         ) {
             let Some(decision) = dec_iter.next() else {
-                checks.push(check_fail(
-                    "dry_run_execution",
-                    "Simulation dry-run sur échantillons",
+                checks.push(dry_run_fail(
                     "CONTRACT_REJECTED",
                     "décision de fixture manquante pour le checkpoint supervisé".to_owned(),
                 ));
                 return;
             };
             if let Err(err) = session.apply_supervisor_decision(fence, decision.clone()) {
-                checks.push(check_fail(
-                    "dry_run_execution",
-                    "Simulation dry-run sur échantillons",
-                    err.reason_code(),
-                    err.to_string(),
-                ));
+                checks.push(dry_run_fail(err.reason_code(), err.to_string()));
                 return;
             }
         }
     }
+
+    if !matches!(session.state(), SupervisionState::Completed { .. }) {
+        checks.push(dry_run_fail(
+            "CONTRACT_REJECTED",
+            format!(
+                "le dry-run supervisé doit atteindre l'état Completed (état observé : {:?})",
+                session.state()
+            ),
+        ));
+        return;
+    }
+
     checks.push(check_pass(
         "dry_run_execution",
         "Simulation dry-run sur échantillons",
         format!(
-            "Dry-run supervisé terminé ({} blocs simulés, 0 effet externe)",
-            session.completed_blocks().len()
+            "Dry-run supervisé terminé ({} blocs simulés, {} effet externe)",
+            session.completed_blocks().len(),
+            counters.external_effects_count
         ),
     ));
+}
+
+fn validate_supervised_sample_inputs(
+    params: &GuidedTemplateParams,
+    compiled: &crate::templates::CompiledTemplateWorkflow,
+    observations: &[ObservationReport],
+    budget: &SupervisionBudget,
+) -> Option<EvaluationCheckVerdict> {
+    if observations.is_empty() {
+        return Some(dry_run_fail(
+            "CONTRACT_REJECTED",
+            "au moins une observation de bloc est requise pour simuler un scénario supervisé"
+                .to_owned(),
+        ));
+    }
+    let (max_calls, max_cost) = match params {
+        GuidedTemplateParams::SupervisedReport(p) => (p.max_llm_calls, p.max_cost_microusd),
+        _ => (
+            u32::try_from(compiled.definition.budget().max_llm_calls().get()).unwrap_or(u32::MAX),
+            compiled.definition.budget().max_cost_microusd().get(),
+        ),
+    };
+    if budget.max_supervisor_calls == 0
+        || budget.max_supervisor_calls > max_calls
+        || budget.max_cost_microusd > max_cost
+    {
+        return Some(dry_run_fail(
+            "SUPERVISION_BUDGET_EXHAUSTED",
+            format!(
+                "budget d'échantillon supervisé hors plafond du template ({}/{} appels, {}/{} micro-USD)",
+                budget.max_supervisor_calls, max_calls, budget.max_cost_microusd, max_cost
+            ),
+        ));
+    }
+    None
+}
+
+fn dry_run_fail(reason_code: &str, detail: String) -> EvaluationCheckVerdict {
+    check_fail(
+        "dry_run_execution",
+        "Simulation dry-run sur échantillons",
+        reason_code,
+        detail,
+    )
 }
 
 fn check_pass(id: &str, label: &str, detail: String) -> EvaluationCheckVerdict {
@@ -833,6 +928,7 @@ fn build_human_summary(
         ExecutionMode::SupervisedBlocks => {
             "Superviser aux étapes prévues (allowed_bounded)".to_owned()
         }
+        ExecutionMode::AgentWorkflow => "Workflow agentique borné (allowed_bounded)".to_owned(),
     };
     let headline = match verdict {
         VerdictStatus::Pass if publish_eligible => {

@@ -6,7 +6,10 @@ use unleash_domain::{ModelPolicy, Sha256Digest};
 
 use crate::ast::{Definition, Node, NodeKind, decode};
 use crate::compiler::{validate_local_references, validate_result_visibility};
-use crate::engine::automation::{ExecutionMode, domain_model_policy, validate_workflow_mode};
+use crate::engine::automation::{
+    ExecutionMode, OperationCapability, builtin_replay_capabilities, domain_model_policy,
+    validate_workflow_for_mode,
+};
 use crate::profile::Profile;
 
 use super::params::{
@@ -56,14 +59,30 @@ pub fn compile_template_from_value(
 }
 
 /// Compile de manière purement déterministe un template Q-20 et ses paramètres validés
-/// vers une définition `unleash.workflow.v1.2` canonique et son empreinte SHA-256 RFC 8785.
+/// vers une définition `unleash.workflow.v1.2` canonique et son empreinte SHA-256 RFC 8785,
+/// en validant les opérations contre [`builtin_replay_capabilities`] (fail-closed sous
+/// `model_policy=forbidden`).
 ///
 /// # Errors
 /// Retourne [`TemplateError`] si les paramètres ne correspondent pas au template ou
-/// si la définition compilée dépasse une borne du profil `v1.2`.
+/// si la définition compilée dépasse une borne ou une capacité du profil `v1.2`.
 pub fn compile_template(
     template_id: GuidedTemplateId,
     params: &GuidedTemplateParams,
+) -> Result<CompiledTemplateWorkflow, TemplateError> {
+    let caps = builtin_replay_capabilities();
+    compile_template_with_capabilities(template_id, params, &caps)
+}
+
+/// Variante de [`compile_template`] acceptant un catalogue explicite de capacités qualifiées.
+///
+/// # Errors
+/// Retourne [`TemplateError`] si les paramètres ne correspondent pas au template, si une
+/// opération requise manque sous `forbidden`, ou si une borne `v1.2` est dépassée.
+pub fn compile_template_with_capabilities(
+    template_id: GuidedTemplateId,
+    params: &GuidedTemplateParams,
+    capabilities: &[OperationCapability],
 ) -> Result<CompiledTemplateWorkflow, TemplateError> {
     if params.template_id() != template_id {
         return Err(TemplateError::ParameterTemplateMismatch {
@@ -102,7 +121,7 @@ pub fn compile_template(
         )));
     }
 
-    validate_workflow_mode(&definition, spec.default_mode)
+    validate_workflow_for_mode(&definition, spec.default_mode, capabilities)
         .map_err(|err| TemplateError::Compilation(err.to_string()))?;
 
     let activation_upper_bound = compute_activation_bound(definition.body())?;

@@ -14,7 +14,7 @@ pub use catalog::{
 };
 pub use compile::{
     CompiledTemplateWorkflow, MAX_WORKFLOW_ACTIVATIONS, compile_template,
-    compile_template_from_value, compute_activation_bound,
+    compile_template_from_value, compile_template_with_capabilities, compute_activation_bound,
 };
 pub use params::{
     CsvSeparator, DevFeatureParams, DevMergeOnlyParams, DuplicateKeyPolicy, GitRefName,
