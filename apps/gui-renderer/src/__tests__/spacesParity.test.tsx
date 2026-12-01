@@ -43,8 +43,7 @@ const DISPATCH_ID = "00000000-0000-4000-8000-000000000304";
 const ACTION_ID = "00000000-0000-4000-8000-000000000305";
 const AUTHORITY_GENERATION = "00000000-0000-4000-8000-000000000900";
 const VALIDATION_REPORT_ID = "00000000-0000-4000-8000-000000000401";
-const NORMALIZED_DIGEST =
-  "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NORMALIZED_DIGEST = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OID_HEX_A = "1111111111111111111111111111111111111111";
 const OID_HEX_B = "2222222222222222222222222222222222222222";
 
@@ -197,9 +196,9 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     const liveStatus = screen.getByTestId("app-live-status");
     expect(liveStatus).toHaveAttribute("aria-live", "polite");
     expect(liveStatus).toHaveTextContent(/Espace actif : Agents/i);
-    expect(
-      container.querySelectorAll('div[aria-labelledby]:not([role="tabpanel"])'),
-    ).toHaveLength(0);
+    expect(container.querySelectorAll('div[aria-labelledby]:not([role="tabpanel"])')).toHaveLength(
+      0,
+    );
     expect(container.querySelectorAll("section[aria-labelledby]").length).toBeGreaterThanOrEqual(1);
 
     fireEvent.keyDown(tabs[1] as HTMLElement, { key: "End" });
@@ -214,16 +213,23 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     paletteBtn.focus();
     await user.click(paletteBtn);
     const palette = await screen.findByRole("dialog", { name: /Palette de commandes/i });
-    expect(palette).toHaveAttribute("aria-modal", "true");
+    expect(palette).toBeInTheDocument();
+    expect(palette.contains(document.activeElement)).toBe(true);
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
-      expect(screen.queryByRole("dialog", { name: /Palette de commandes/i })).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("dialog", { name: /Palette de commandes/i }),
+      ).not.toBeInTheDocument();
     });
+    expect(screen.getByRole("tablist")).toBeInTheDocument();
     expect(document.activeElement).toBe(paletteBtn);
 
-    // Ouverture via raccourci Ctrl+K (insensible à la casse), piège Tab et sélection d'espace
+    // Ouverture via raccourci Ctrl+K (insensible à la casse), piège Tab/Shift+Tab et sélection d'espace
     fireEvent.keyDown(window, { key: "K", ctrlKey: true });
     const reopened = await screen.findByRole("dialog", { name: /Palette de commandes/i });
+    await user.tab({ shift: true });
+    expect(reopened.contains(document.activeElement)).toBe(true);
     await user.tab();
     expect(reopened.contains(document.activeElement)).toBe(true);
     const search = within(reopened).getByRole("searchbox");
@@ -288,7 +294,9 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       },
     });
 
-    const { container } = render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} />);
+    const { container } = render(
+      <OverviewSpace transport={transport} onNavigateSpace={() => {}} />,
+    );
 
     expect(await screen.findByText(/3\s*\/\s*5.*50/)).toBeInTheDocument();
     // Aucun UUID par défaut ni "synchronized" fabriqué quand le daemon les omet
@@ -642,7 +650,13 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
         ]),
         ListAgents: okQuery(agents),
         ListInvocations: okQuery([
-          { invocation_id: DISPATCH_ID, agent_id: "leader-001", state: "running", attempt: 1, revision: 2 },
+          {
+            invocation_id: DISPATCH_ID,
+            agent_id: "leader-001",
+            state: "running",
+            attempt: 1,
+            revision: 2,
+          },
         ]),
         GetContextManifest: okQuery({
           manifest_id: "ctx-1",
@@ -811,7 +825,9 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       repo_id: "repo-unleash",
     });
 
-    await user.click(screen.getByRole("button", { name: /Déclarer intention \(DeclareWorkIntent\)/i }));
+    await user.click(
+      screen.getByRole("button", { name: /Déclarer intention \(DeclareWorkIntent\)/i }),
+    );
     expect(transport.commands("DeclareWorkIntent")[0]?.request.payload).toMatchObject({
       category: "technical_resource",
       objective: "Vérifier provenance ADR-09",
@@ -820,7 +836,9 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       deadline_at: null,
     });
 
-    await user.click(screen.getByRole("button", { name: /Lancer découverte \(DiscoverResources\)/i }));
+    await user.click(
+      screen.getByRole("button", { name: /Lancer découverte \(DiscoverResources\)/i }),
+    );
     const discoverReq = transport.commands("DiscoverResources")[0]?.request;
     expect(discoverReq?.payload).toMatchObject({
       intent_revision: 1,
@@ -968,7 +986,9 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
       screen.getByRole("button", { name: /Inspecter le reçu \(GetCommandReceipt\)/i }),
     );
     expect(transport.queries("GetCommandReceipt")).toHaveLength(1);
-    expect(await screen.findByTestId("terminals-command-feedback")).toHaveTextContent(/"lineage_status"/);
+    expect(await screen.findByTestId("terminals-command-feedback")).toHaveTextContent(
+      /"lineage_status"/,
+    );
 
     // Réconciliation manuelle exacte
     await user.click(screen.getByRole("button", { name: /Réconcilier action inconnue/i }));
@@ -1164,12 +1184,16 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
     // Onglet AI-Guard & Isolation : lit effective_isolation_mode === "strict"
     await user.click(screen.getByRole("button", { name: /AI-Guard & Isolation/i }));
-    expect(await screen.findByText(/strict \(confinement OS Seatbelt\/bubblewrap\)/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/strict \(confinement OS Seatbelt\/bubblewrap\)/i),
+    ).toBeInTheDocument();
     expect(screen.getByText(/Pool : 5\/50/i)).toBeInTheDocument();
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
 
     // SetSettings user/default doit envoyer aggregate_id = authority_generation et revision lue
-    await user.click(screen.getByRole("button", { name: /Enregistrer limite pool \(SetSettings\)/i }));
+    await user.click(
+      screen.getByRole("button", { name: /Enregistrer limite pool \(SetSettings\)/i }),
+    );
     expect(transport.commands("SetSettings")[0]?.request).toMatchObject({
       project_id: null,
       aggregate_id: AUTHORITY_GENERATION,

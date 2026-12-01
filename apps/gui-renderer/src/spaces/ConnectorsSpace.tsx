@@ -91,12 +91,7 @@ export function ConnectorsSpace({
   );
   const [allowedRoot, setAllowedRoot] = useState("/Specs");
 
-  const projectsDir = useProjectDirectory(
-    transport,
-    projectId,
-    attempt,
-    projectId === undefined,
-  );
+  const projectsDir = useProjectDirectory(transport, projectId, attempt, projectId === undefined);
   const activeProject = projectId ?? projectsDir.selectedProjectId;
 
   const accountReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);

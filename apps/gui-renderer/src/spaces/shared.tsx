@@ -561,11 +561,7 @@ function defaultPayloadTemplate(operation: OperationName, projectId: string | nu
     case "StopDaemon":
       return JSON.stringify({ reason: "", drain_timeout_ms: 5000 }, null, 2);
     case "PurgeHistory":
-      return JSON.stringify(
-        { scope_kind: "user", scope_id: "default", reason: "" },
-        null,
-        2,
-      );
+      return JSON.stringify({ scope_kind: "user", scope_id: "default", reason: "" }, null, 2);
     case "ReadSettings":
       return JSON.stringify(
         projectId
@@ -579,11 +575,7 @@ function defaultPayloadTemplate(operation: OperationName, projectId: string | nu
     case "GetRun":
       return JSON.stringify({ run_id: "" }, null, 2);
     case "ResolveActionOutcome":
-      return JSON.stringify(
-        { action_id: "", disposition: "abandon_effect", reason: "" },
-        null,
-        2,
-      );
+      return JSON.stringify({ action_id: "", disposition: "abandon_effect", reason: "" }, null, 2);
     case "ReconcileAction":
       return JSON.stringify(
         { action_id: "", outcome: "confirmed_failure_no_effect", reason: "" },

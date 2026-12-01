@@ -51,17 +51,10 @@ type RecoveryItemRow = {
 };
 
 type ReconcileOutcomeChoice =
-  | "confirmed_failure_no_effect"
-  | "still_running"
-  | "conflict"
-  | "unknown"
-  | "confirmed_success";
+  "confirmed_failure_no_effect" | "still_running" | "conflict" | "unknown" | "confirmed_success";
 
 type HumanDispositionChoice =
-  | ""
-  | "abandon_effect"
-  | "accept_risk_retry"
-  | "external_effect_confirmed_by_evidence";
+  "" | "abandon_effect" | "accept_risk_retry" | "external_effect_confirmed_by_evidence";
 
 function decodeProcesses(value: unknown): ProcessRow[] {
   return decodeRecordList(value, ["processes", "items"]).map((rec, idx) => {
@@ -265,15 +258,15 @@ export function TerminalsSpace({
   const canUseLease = Boolean(canControlTerminal && selectedProcess?.leaseId);
   const canReconcileProcess = Boolean(
     canControlTerminal &&
-      selectedRecoveryItem &&
-      selectedRecoveryItem.lastDispatchId &&
-      isValidUuid(selectedRecoveryItem.lastDispatchId),
+    selectedRecoveryItem &&
+    selectedRecoveryItem.lastDispatchId &&
+    isValidUuid(selectedRecoveryItem.lastDispatchId),
   );
   const canResolveOutcome = Boolean(
     selectedRecoveryItem &&
-      humanDisposition !== "" &&
-      humanOutcomeReason.trim().length > 0 &&
-      confirmResolveOutcome,
+    humanDisposition !== "" &&
+    humanOutcomeReason.trim().length > 0 &&
+    confirmResolveOutcome,
   );
 
   return (
@@ -468,8 +461,8 @@ export function TerminalsSpace({
             <h3>Lecture paginée PTY (offset {String(logOffset)})</h3>
             {!activeProject || !selectedProcess?.terminalId ? (
               <p className="space-empty-note">
-                Sélectionnez un terminal doté d&apos;un <code>terminal_id</code> pour lire le journal
-                PTY.
+                Sélectionnez un terminal doté d&apos;un <code>terminal_id</code> pour lire le
+                journal PTY.
               </p>
             ) : (
               <QueryStateView

@@ -184,17 +184,16 @@ export function WorkspacesSpace({
   }, [selectedWorktreePath, worktrees]);
   const activeMission =
     missionsRead.state === "ready" && missionsRead.data[0] ? missionsRead.data[0] : null;
-  const objectFormat =
-    worktreesRead.state === "ready" ? worktreesRead.data.objectFormat : "sha1";
+  const objectFormat = worktreesRead.state === "ready" ? worktreesRead.data.objectFormat : "sha1";
 
   const canPrepareIntegration = Boolean(
     activeProject &&
-      activeRepoId &&
-      activeMission &&
-      selectedWorktree?.headOid &&
-      expectedTargetOidHex.trim().length > 0 &&
-      isValidUuid(workflowRunId) &&
-      targetBranch.startsWith("refs/heads/"),
+    activeRepoId &&
+    activeMission &&
+    selectedWorktree?.headOid &&
+    expectedTargetOidHex.trim().length > 0 &&
+    isValidUuid(workflowRunId) &&
+    targetBranch.startsWith("refs/heads/"),
   );
 
   return (
@@ -246,9 +245,7 @@ export function WorkspacesSpace({
           <section className="space-subcard" aria-label="Worktrees Git observés">
             <h3>Branches &amp; Worktrees gérés</h3>
             {!activeProject || !activeRepoId ? (
-              <p className="space-empty-note">
-                Aucun dépôt Git rattaché au projet sélectionné.
-              </p>
+              <p className="space-empty-note">Aucun dépôt Git rattaché au projet sélectionné.</p>
             ) : (
               <QueryStateView
                 reading={worktreesRead}
@@ -359,12 +356,7 @@ export function WorkspacesSpace({
             className="control-button control-button-primary"
             isDisabled={!canPrepareIntegration}
             onPress={() => {
-              if (
-                !activeProject ||
-                !activeRepoId ||
-                !activeMission ||
-                !selectedWorktree?.headOid
-              ) {
+              if (!activeProject || !activeRepoId || !activeMission || !selectedWorktree?.headOid) {
                 return;
               }
               void cmd.submit("PrepareIntegration", {

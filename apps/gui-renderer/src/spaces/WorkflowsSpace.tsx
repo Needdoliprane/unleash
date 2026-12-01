@@ -183,7 +183,9 @@ function WorkflowDraftsSection({ transport }: { transport: TransportAdapter }) {
           )}
         </QueryStateView>
       ) : (
-        <p className="space-empty-note">Sélectionnez ou créez un projet pour gérer ses workflows.</p>
+        <p className="space-empty-note">
+          Sélectionnez ou créez un projet pour gérer ses workflows.
+        </p>
       )}
 
       {runs.length > 0 ? (
@@ -439,12 +441,7 @@ export function WorkflowsSpace({
   const headingId = useId();
   const [subView, setSubView] = useState<"runs" | "drafts" | "automations" | "timeline">("runs");
   const [attempt] = useState(0);
-  const projectsDir = useProjectDirectory(
-    transport,
-    null,
-    attempt,
-    subView === "automations",
-  );
+  const projectsDir = useProjectDirectory(transport, null, attempt, subView === "automations");
 
   return (
     <section className="space-stack" aria-labelledby={headingId}>

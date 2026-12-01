@@ -36,13 +36,7 @@ type WorktreeEntry = {
 };
 
 type ResourceCategory =
-  | "technical_resource"
-  | "skill"
-  | "role"
-  | "automation"
-  | "function"
-  | "api"
-  | "contract";
+  "technical_resource" | "skill" | "role" | "automation" | "function" | "api" | "contract";
 
 function decodeKnowledge(value: unknown): KnowledgeRow[] {
   return decodeRecordList(value, ["entries", "items", "results"]).map((rec, idx) => ({
@@ -101,10 +95,7 @@ export function KnowledgeSpace({
   const activeRepoId = projectsDir.selectedProject?.repositories[0]?.repoId ?? null;
 
   const searchReq = useMemo<GuiQueryInput | null>(
-    () =>
-      activeProject
-        ? { project_id: activeProject, payload: { query: searchQuery } }
-        : null,
+    () => (activeProject ? { project_id: activeProject, payload: { query: searchQuery } } : null),
     [activeProject, searchQuery],
   );
   const scopedReq = useMemo<GuiQueryInput | null>(
@@ -341,7 +332,9 @@ export function KnowledgeSpace({
           </Button>
           <Button
             className="control-button control-button-primary"
-            isDisabled={!activeProject || !declaredIntent || !(searchQuery.trim() || intentSummary.trim())}
+            isDisabled={
+              !activeProject || !declaredIntent || !(searchQuery.trim() || intentSummary.trim())
+            }
             onPress={() => {
               if (!activeProject || !declaredIntent) {
                 return;

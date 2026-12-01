@@ -381,10 +381,7 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
         </section>
       </div>
 
-      <section
-        className="space-subcard space-mt-3"
-        aria-label="Décisions et approbations"
-      >
+      <section className="space-subcard space-mt-3" aria-label="Décisions et approbations">
         <h3>Décisions &amp; approbations (confirmation explicite requise)</h3>
         <QueryStateView
           reading={decisionsRead}
@@ -452,10 +449,7 @@ export function MissionsSpace({ transport }: { transport: TransportAdapter }) {
           <Button
             className="control-button control-button-primary"
             isDisabled={
-              !activeProjectId ||
-              !activeMission ||
-              !confirmedDecision ||
-              !decisionReason.trim()
+              !activeProjectId || !activeMission || !confirmedDecision || !decisionReason.trim()
             }
             onPress={() => {
               if (!activeProjectId || !activeMission) {

@@ -82,8 +82,7 @@ function decodeGuardHealth(value: unknown): GuardHealthSummary {
 function decodePolicySummary(value: unknown): PolicySummaryView {
   const rec = asRecord(value);
   const rawMode = readOptionalString(rec, "effective_isolation_mode");
-  const effectiveIsolationMode =
-    rawMode === "standard" || rawMode === "strict" ? rawMode : null;
+  const effectiveIsolationMode = rawMode === "standard" || rawMode === "strict" ? rawMode : null;
   const globalPolicy = asOptionalRecord(rec.global_policy);
   const projectPolicy = asOptionalRecord(rec.project_policy);
   return {
@@ -681,8 +680,8 @@ function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
             }}
           />
           <span>
-            Confirmer la purge irréversible sous politique{" "}
-            <code>unleash.retention.default.v1</code> (PurgeHistory)
+            Confirmer la purge irréversible sous politique <code>unleash.retention.default.v1</code>{" "}
+            (PurgeHistory)
           </span>
         </label>
         <Button

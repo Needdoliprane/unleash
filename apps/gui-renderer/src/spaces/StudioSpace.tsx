@@ -73,12 +73,7 @@ export function StudioSpace({
   const [draftRevision, setDraftRevision] = useState(0);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
 
-  const projectsDir = useProjectDirectory(
-    transport,
-    projectId,
-    attempt,
-    projectId === undefined,
-  );
+  const projectsDir = useProjectDirectory(transport, projectId, attempt, projectId === undefined);
   const activeProject = projectId ?? projectsDir.selectedProjectId;
 
   const searchReq = useMemo<GuiQueryInput>(
