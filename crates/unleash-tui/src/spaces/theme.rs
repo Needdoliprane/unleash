@@ -5,11 +5,12 @@
 //! Chaque rôle sémantique associe systématiquement un badge textuel explicite à la couleur afin de
 //! rester intégralement lisible en mode `NO_COLOR`, monochrome, `--ascii` et lecture linéaire.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use unleash_domain::{AuthorityGeneration, CommandId, ProjectId, RequestId, Revision};
@@ -145,8 +146,18 @@ impl SpaceLoadState {
     /// Libellé textuel synthétique de l'état de chargement.
     #[must_use]
     pub fn summary(&self) -> String {
+        self.summary_for(false)
+    }
+
+    /// Libellé textuel synthétique adapté à `--ascii`.
+    #[must_use]
+    pub fn summary_for(&self, ascii_only: bool) -> String {
         match self {
-            Self::Loading => String::from("Chargement en cours…"),
+            Self::Loading => String::from(if ascii_only {
+                "Chargement en cours..."
+            } else {
+                "Chargement en cours…"
+            }),
             Self::Empty => String::from("Aucun élément dans le périmètre courant"),
             Self::Ready => String::from("Projection à jour"),
             Self::Error(detail) => format!("Erreur : {}", sanitize_single_line(detail)),
@@ -335,6 +346,7 @@ pub(crate) fn resolve_aggregate_id(raw: Option<&str>, project_id: Option<Project
 }
 
 /// Cible d'une mutation émise depuis un espace TUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommandTarget {
     /// Opération canonique du contrat IPC.
     pub operation: OperationName,
@@ -348,6 +360,143 @@ pub(crate) struct CommandTarget {
     pub expected_revision: Revision,
 }
 
+/// Demande de confirmation explicite avant émission d'une mutation ou action sensible (`E6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingConfirmation {
+    /// Cible et métadonnées de la commande préparée.
+    pub(crate) target: CommandTarget,
+    /// Charge utile prête à envoyer (jamais recalculée à l'approbation).
+    pub payload: Map<String, Value>,
+    /// Conséquence humaine affichée dans la modale de confirmation.
+    pub consequence: String,
+    /// Étiquette optionnelle pour post-traitement après envoi.
+    pub tag: &'static str,
+}
+
+impl PendingConfirmation {
+    /// Construit une demande de confirmation explicite (`y`/`Entrée` confirme, `n`/`Esc` annule).
+    pub(crate) fn new(
+        operation: OperationName,
+        label: impl Into<String>,
+        consequence: impl Into<String>,
+        project_id: Option<ProjectId>,
+        aggregate_id: Uuid,
+        expected_revision: Revision,
+        payload: Map<String, Value>,
+    ) -> Self {
+        Self {
+            target: CommandTarget {
+                operation,
+                label: label.into(),
+                project_id,
+                aggregate_id,
+                expected_revision,
+            },
+            payload,
+            consequence: consequence.into(),
+            tag: "",
+        }
+    }
+
+    /// Attache une étiquette de suivi optionnelle.
+    #[must_use]
+    pub(crate) const fn with_tag(mut self, tag: &'static str) -> Self {
+        self.tag = tag;
+        self
+    }
+
+    /// Résumé synthétique `Opération sur cible — conséquence`.
+    #[must_use]
+    pub fn banner_line(&self) -> String {
+        format!(
+            "[CONFIRMATION] {} sur {} ({}) — y/Entree: executer | n/Esc: annuler",
+            self.target.operation.as_str(),
+            sanitize_single_line(&self.target.label),
+            sanitize_single_line(&self.consequence),
+        )
+    }
+}
+
+/// Résultat du traitement clavier sur une confirmation explicite en attente.
+pub(crate) enum ConfirmStep {
+    /// Aucune confirmation en attente.
+    NonePending,
+    /// Annulée par `n`/`Esc`.
+    Cancelled,
+    /// Confirmée et envoyée au transport.
+    Confirmed {
+        tracked: Box<TrackedMutation>,
+        tag: &'static str,
+    },
+    /// Confirmée mais bloquée par garde-fou (hors ligne, reçu en attente, etc.).
+    Blocked,
+    /// Touche ignorée tant que la modale attend `y`/`Entrée`/`n`/`Esc`.
+    AwaitingDecision,
+}
+
+/// Traite `y`/`Entrée`/`n`/`Esc` lorsqu'une confirmation est ouverte.
+pub(crate) fn step_confirmation(
+    pending: &mut Option<PendingConfirmation>,
+    key: KeyEvent,
+    connection: &ConnectionBanner,
+    authority_generation: Option<AuthorityGeneration>,
+    tracked_slot: &mut Option<TrackedMutation>,
+    transport: Transport<'_>,
+    status_line: &mut String,
+) -> ConfirmStep {
+    if pending.is_none() {
+        return ConfirmStep::NonePending;
+    }
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if !plain {
+        return ConfirmStep::AwaitingDecision;
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+            if let Some(dropped) = pending.take() {
+                *status_line = format!(
+                    "Confirmation annulée ({} sur {})",
+                    dropped.target.operation.as_str(),
+                    sanitize_single_line(&dropped.target.label)
+                );
+            }
+            ConfirmStep::Cancelled
+        }
+        KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+            let Some(confirm) = pending.take() else {
+                return ConfirmStep::NonePending;
+            };
+            let tag = confirm.tag;
+            match dispatch_tracked_command(
+                connection,
+                authority_generation,
+                tracked_slot.as_ref(),
+                transport,
+                confirm.target,
+                confirm.payload,
+            ) {
+                DispatchAttempt::Sent(tracked) => {
+                    *status_line = tracked.status_line();
+                    *tracked_slot = Some(*tracked.clone());
+                    ConfirmStep::Confirmed { tracked, tag }
+                }
+                DispatchAttempt::Blocked(reason) => {
+                    *status_line = reason;
+                    ConfirmStep::Blocked
+                }
+            }
+        }
+        _ => {
+            if let Some(active) = pending.as_ref() {
+                *status_line = active.banner_line();
+            }
+            ConfirmStep::AwaitingDecision
+        }
+    }
+}
+
 /// Résultat du déclenchement d'une commande depuis un espace TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchAttempt {
@@ -355,6 +504,15 @@ pub enum DispatchAttempt {
     Sent(Box<TrackedMutation>),
     /// Non émise (hors ligne, lignée absente, file saturée ou mutation déjà en vol / inconnue).
     Blocked(String),
+}
+
+const fn is_reconciliation_operation(op: OperationName) -> bool {
+    matches!(
+        op,
+        OperationName::ReconcileAction
+            | OperationName::ReconcileProcess
+            | OperationName::ResolveActionOutcome
+    )
 }
 
 /// Vérifie connexion et lignée puis émet exactement une fois `CommandEnvelope`.
@@ -378,7 +536,7 @@ pub(crate) fn dispatch_tracked_command(
                 prev.operation, prev.envelope.command_id
             ));
         }
-        if prev.is_outcome_unknown() {
+        if prev.is_outcome_unknown() && !is_reconciliation_operation(target.operation) {
             return DispatchAttempt::Blocked(format!(
                 "Issue inconnue pour {} : réconciliation manuelle requise avant toute nouvelle commande",
                 prev.operation
@@ -465,6 +623,31 @@ pub fn visible_slice<T>(
     items.iter().enumerate().skip(start).take(clamped)
 }
 
+/// Remplace les ponctuations typographiques de séparation (`·`, `…`) lorsque `--ascii` est actif.
+pub(crate) fn format_ui_text(text: &str, ascii_only: bool) -> String {
+    let clean = sanitize_single_line(text);
+    if ascii_only {
+        clean.replace('·', "|").replace('…', "...")
+    } else {
+        clean
+    }
+}
+
+/// Assainit toutes les lignes et leurs spans avant rendu Ratatui (`B1`, `REQ-CLI-007`).
+pub(crate) fn sanitize_lines(lines: Vec<Line<'static>>, ascii_only: bool) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let clean_spans: Vec<Span<'static>> = line
+                .spans
+                .into_iter()
+                .map(|span| Span::styled(format_ui_text(&span.content, ascii_only), span.style))
+                .collect();
+            Line::from(clean_spans).style(line.style)
+        })
+        .collect()
+}
+
 /// Dessine la barre d'en-tête OVPT d'un espace (`Espace : <label> · <badge> <état>`).
 pub fn draw_space_header_bar(
     frame: &mut Frame<'_>,
@@ -475,18 +658,26 @@ pub fn draw_space_header_bar(
     caps: &TerminalCapabilities,
 ) {
     let (badge, badge_style) = status_badge(load_state.semantic_status(), caps.no_color);
+    let sep = if caps.ascii_only { "|" } else { "·" };
+    let clean_label = format_ui_text(space_label, caps.ascii_only);
+    let clean_sub = fit(
+        &format_ui_text(subtitle, caps.ascii_only),
+        area.width.saturating_sub(28),
+        caps,
+    );
+    let clean_state = fit(
+        &load_state.summary_for(caps.ascii_only),
+        area.width.saturating_sub(20),
+        caps,
+    );
     let line = Line::from(vec![
         Span::styled(
-            format!("Espace : {space_label}"),
+            format!("Espace : {clean_label}"),
             ovpt_accent_style(caps.no_color),
         ),
         Span::raw(" "),
         Span::styled(badge, badge_style),
-        Span::raw(format!(
-            " {} · {}",
-            fit(subtitle, area.width.saturating_sub(28), caps),
-            fit(&load_state.summary(), area.width.saturating_sub(20), caps)
-        )),
+        Span::raw(format!(" {clean_sub} {sep} {clean_state}")),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -563,12 +754,16 @@ pub fn draw_selectable_list(
         .borders(Borders::ALL)
         .border_set(border_set(caps.ascii_only))
         .border_style(focus_style(list.focused, caps.no_color))
-        .title(list.title.to_owned());
+        .title(format_ui_text(list.title, caps.ascii_only));
     let inner = block.inner(area);
     let height = usize::from(inner.height).max(1);
 
     let items: Vec<ListItem<'_>> = if list.rows.is_empty() {
-        vec![ListItem::new(fit(list.empty_label, inner.width, caps))]
+        vec![ListItem::new(fit(
+            &format_ui_text(list.empty_label, caps.ascii_only),
+            inner.width,
+            caps,
+        ))]
     } else {
         visible_slice(list.rows, list.selected, height)
             .map(|(idx, row)| {
@@ -581,7 +776,8 @@ pub fn draw_selectable_list(
                 } else {
                     Style::default()
                 };
-                ListItem::new(fit(&format!("{prefix}{row}"), inner.width, caps)).style(style)
+                let clean = format_ui_text(row, caps.ascii_only);
+                ListItem::new(fit(&format!("{prefix}{clean}"), inner.width, caps)).style(style)
             })
             .collect()
     };
@@ -601,9 +797,10 @@ pub fn draw_text_panel(
         .borders(Borders::ALL)
         .border_set(border_set(caps.ascii_only))
         .border_style(focus_style(focused, caps.no_color))
-        .title(title.to_owned());
+        .title(format_ui_text(title, caps.ascii_only));
+    let clean_lines = sanitize_lines(lines, caps.ascii_only);
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(clean_lines)
             .block(block)
             .wrap(Wrap { trim: false }),
         area,
@@ -613,10 +810,55 @@ pub fn draw_text_panel(
 /// Dessine la ligne d'aide contextuelle en bas d'espace.
 pub fn draw_hints_bar(frame: &mut Frame<'_>, area: Rect, hints: &str, caps: &TerminalCapabilities) {
     let line = Line::from(Span::styled(
-        fit(hints, area.width, caps),
+        fit(&format_ui_text(hints, caps.ascii_only), area.width, caps),
         ovpt_muted_style(caps.no_color),
     ));
     frame.render_widget(Paragraph::new(line), area);
+}
+
+/// Dessine une modale centrée de confirmation explicite (`y`/`Entrée` confirme, `n`/`Esc` annule).
+pub fn draw_confirmation_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    confirm: &PendingConfirmation,
+    caps: &TerminalCapabilities,
+) {
+    let width = area.width.saturating_sub(4).clamp(20, 76);
+    let height = area.height.saturating_sub(4).clamp(6, 9);
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+    let lines = vec![
+        Line::from(format!(
+            "Operation : {} (rev {})",
+            confirm.target.operation.as_str(),
+            confirm.target.expected_revision.as_u64()
+        )),
+        Line::from(format!(
+            "Cible : {}",
+            format_ui_text(&confirm.target.label, caps.ascii_only)
+        )),
+        Line::from(format!(
+            "Consequence : {}",
+            format_ui_text(&confirm.consequence, caps.ascii_only)
+        )),
+        Line::from("Touches : [y / Entree] Confirmer l'envoi | [n / Esc] Annuler"),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(border_set(caps.ascii_only))
+        .border_style(ovpt_accent_style(caps.no_color))
+        .title(" Confirmation explicite requise ");
+    frame.render_widget(
+        Paragraph::new(sanitize_lines(lines, caps.ascii_only))
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
 }
 
 /// Convertit un résultat d'erreur IPC en texte lisible sans dissimuler le code ni la classe retry.

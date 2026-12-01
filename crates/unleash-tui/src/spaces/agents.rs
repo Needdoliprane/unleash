@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Espace `Agents` (`PAR-AGENTS-01..05`) : hiérarchie `N+2/N+1/N` des agents logiques et sessions,
-//! file d'invocations et tentatives, manifeste de contexte (`autorisé`/`sélectionné`/`transmis`/
-//! `réception inconnue`) et actions explicites (`PauseMission`, `ResumeMission`,
-//! `RequestInterruption`, `RequestAgentReassignment`).
+//! file d'invocations et tentatives (`GetAgent`, `GetInvocation`), manifeste de contexte
+//! (`autorisé`/`sélectionné`/`transmis`/`réception inconnue`) et actions explicites confirmées
+//! (`PauseMission`, `ResumeMission`, `RequestInterruption`, `RequestAgentReassignment`,
+//! `CreateAgent`, `AssignTask`).
 
 use std::collections::HashSet;
 
@@ -18,10 +19,9 @@ use uuid::Uuid;
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
-    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
-    draw_text_panel, format_ipc_error, move_index, request_query, split_space_frame,
-    split_wide_columns,
+    ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
+    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
+    move_index, request_query, split_space_frame, split_wide_columns, step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -96,7 +96,7 @@ pub struct InvocationEntry {
     pub attempt_ordinal: u32,
     /// Statut (`queued`, `running`, `waiting_tool`, `completed`, `failed`, `interrupted`).
     pub state: String,
-    /// Outil ou étape attendue.
+    /// Outil, motif d'attente ou étape attendue.
     pub detail: String,
 }
 
@@ -140,14 +140,27 @@ impl AgentActionKind {
         }
     }
 
-    const fn label(self) -> &'static str {
+    const fn consequence(self) -> &'static str {
         match self {
-            Self::Pause => "PauseMission",
-            Self::Resume => "ResumeMission",
-            Self::Interrupt => "RequestInterruption",
-            Self::Reassign => "RequestAgentReassignment",
+            Self::Pause => "Mettre en pause la mission de rattachement",
+            Self::Resume => "Reprendre la mission en pause",
+            Self::Interrupt => "Demander l'interruption coopérative de l'invocation",
+            Self::Reassign => "Réaffecter la tâche au prochain point sûr",
         }
     }
+}
+
+/// Coordonnées d'une tâche prête pour `CreateAgent` / `AssignTask`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyTaskTarget {
+    /// Identifiant de la mission propriétaire.
+    pub mission_id: MissionId,
+    /// Révision de la mission.
+    pub mission_revision: Revision,
+    /// Identifiant de la tâche prête.
+    pub task_id: Uuid,
+    /// Révision de la tâche.
+    pub task_revision: Revision,
 }
 
 /// État complet de l'espace `Agents`.
@@ -169,8 +182,10 @@ pub struct AgentsState {
     pub selected_invocation: usize,
     /// Manifeste de contexte de l'agent/invocation sélectionné.
     pub context_manifest: Option<ContextManifestProjection>,
-    /// Confirmation explicite avant émission d'une interruption/pause/réaffectation.
-    pub pending_action: Option<(AgentActionKind, String)>,
+    /// Coordonnées éventuelles d'une tâche prête pour `CreateAgent` / `AssignTask`.
+    pub ready_task: Option<ReadyTaskTarget>,
+    /// Confirmation explicite avant émission d'une mutation (`y`/`Entrée`).
+    pub pending_confirm: Option<PendingConfirmation>,
     /// Dernière commande suivie.
     pub tracked_command: Option<TrackedMutation>,
 }
@@ -186,7 +201,8 @@ impl Default for AgentsState {
             invocations: Vec::new(),
             selected_invocation: 0,
             context_manifest: None,
-            pending_action: None,
+            ready_task: None,
+            pending_confirm: None,
             tracked_command: None,
         }
     }
@@ -217,6 +233,20 @@ impl AgentsState {
         key: KeyEvent,
         transport: Transport<'_>,
     ) -> KeyFlow {
+        if !matches!(
+            step_confirmation(
+                &mut state.spaces.agents.pending_confirm,
+                key,
+                &state.connection,
+                state.authority_generation,
+                &mut state.spaces.agents.tracked_command,
+                transport,
+                &mut state.status_line,
+            ),
+            ConfirmStep::NonePending
+        ) {
+            return KeyFlow::Handled;
+        }
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -230,90 +260,57 @@ impl AgentsState {
             .len();
         let ag = &mut state.spaces.agents;
         match key.code {
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 ag.pane = ag.pane.next();
                 KeyFlow::Handled
             }
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
                 ag.pane = ag.pane.prev();
                 KeyFlow::Handled
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                match ag.pane {
-                    AgentsPane::Tree => move_index(&mut ag.selected_agent, visible_len, true),
-                    AgentsPane::Invocations => {
-                        move_index(&mut ag.selected_invocation, ag.invocations.len(), true);
-                    }
-                    AgentsPane::Context => {}
-                }
+                move_agents_selection(ag, visible_len, true);
                 KeyFlow::Handled
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                match ag.pane {
-                    AgentsPane::Tree => move_index(&mut ag.selected_agent, visible_len, false),
-                    AgentsPane::Invocations => {
-                        move_index(&mut ag.selected_invocation, ag.invocations.len(), false);
-                    }
-                    AgentsPane::Context => {}
-                }
+                move_agents_selection(ag, visible_len, false);
                 KeyFlow::Handled
             }
             KeyCode::Enter => {
-                if ag.pane == AgentsPane::Tree {
-                    let target_id = ag
-                        .visible_entries(&state.filter_query)
-                        .get(ag.selected_agent)
-                        .map(|e| e.agent_id.clone());
-                    if let Some(id) = target_id
-                        && !ag.collapsed_ids.remove(&id)
-                    {
-                        ag.collapsed_ids.insert(id);
-                    }
-                }
+                toggle_selected_tree_node(ag, &state.filter_query);
                 KeyFlow::Handled
             }
             KeyCode::Char('r') => {
-                let project_id = state.spaces.overview.selected_project;
-                let sent =
-                    request_query(transport, OperationName::ListAgents, project_id, Map::new());
-                let _ = request_query(
-                    transport,
-                    OperationName::ListInvocations,
-                    project_id,
-                    Map::new(),
-                );
-                if sent {
-                    state.spaces.agents.load_state = SpaceLoadState::Loading;
-                    state.status_line =
-                        String::from("Agents : lecture de l'arbre et des invocations…");
-                } else {
-                    state.status_line =
-                        String::from("Transport indisponible : lecture Agents non émise");
-                }
+                refresh_agents(state, transport);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('g') => {
+                query_selected_agent_or_invocation(state, transport);
                 KeyFlow::Handled
             }
             KeyCode::Char('p') => {
-                request_agent_action(state, AgentActionKind::Pause, transport);
+                queue_agent_action(state, AgentActionKind::Pause);
                 KeyFlow::Handled
             }
             KeyCode::Char('u') => {
-                request_agent_action(state, AgentActionKind::Resume, transport);
+                queue_agent_action(state, AgentActionKind::Resume);
                 KeyFlow::Handled
             }
             KeyCode::Char('x') => {
-                request_agent_action(state, AgentActionKind::Interrupt, transport);
+                queue_agent_action(state, AgentActionKind::Interrupt);
                 KeyFlow::Handled
             }
             KeyCode::Char('t') => {
-                request_agent_action(state, AgentActionKind::Reassign, transport);
+                queue_agent_action(state, AgentActionKind::Reassign);
                 KeyFlow::Handled
             }
-            KeyCode::Esc => {
-                if state.spaces.agents.pending_action.take().is_some() {
-                    state.status_line = String::from("Action agent annulée");
-                    return KeyFlow::Handled;
-                }
-                KeyFlow::Unhandled
+            KeyCode::Char('c') => {
+                queue_create_agent(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('a') => {
+                queue_assign_task(state);
+                KeyFlow::Handled
             }
             _ => KeyFlow::Unhandled,
         }
@@ -365,7 +362,9 @@ impl AgentsState {
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
             OperationName::ListAgents => self.project_agents(result),
+            OperationName::GetAgent => self.project_single_agent(result),
             OperationName::ListInvocations => self.project_invocations(result),
+            OperationName::GetInvocation => self.project_single_invocation(result),
             OperationName::GetContextManifest | OperationName::GetInvocationManifest => {
                 self.project_context_manifest(result);
             }
@@ -385,51 +384,7 @@ impl AgentsState {
         self.entries = arr
             .iter()
             .enumerate()
-            .map(|(i, item)| AgentProjection {
-                agent_id: item
-                    .get("agent_id")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| format!("agent-{i}"), sanitize_single_line),
-                parent_id: item
-                    .get("parent_id")
-                    .and_then(Value::as_str)
-                    .map(sanitize_single_line),
-                level: item
-                    .get("level")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| String::from("N"), sanitize_single_line),
-                name: item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| format!("Agent-{i}"), sanitize_single_line),
-                role: item
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| String::from("worker"), sanitize_single_line),
-                logical_state: item
-                    .get("logical_state")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| String::from("dormant"), sanitize_single_line),
-                session_id: item
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .map(sanitize_single_line),
-                invocation_state: item
-                    .get("invocation_state")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| String::from("none"), sanitize_single_line),
-                model: item
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| String::from("non défini"), sanitize_single_line),
-                mission_id: item
-                    .get("mission_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse().ok()),
-                revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
-                depth: u8::try_from(item.get("depth").and_then(Value::as_u64).unwrap_or(0))
-                    .unwrap_or(2),
-            })
+            .map(|(i, item)| parse_agent_projection(i, item))
             .collect();
         self.selected_agent = 0;
         self.load_state = if self.entries.is_empty() {
@@ -437,6 +392,23 @@ impl AgentsState {
         } else {
             SpaceLoadState::Ready
         };
+    }
+
+    fn project_single_agent(&mut self, result: &Value) {
+        let Some(agent_id) = result.get("agent_id").and_then(Value::as_str) else {
+            return;
+        };
+        let parsed = parse_agent_projection(self.entries.len(), result);
+        if let Some(existing) = self.entries.iter_mut().find(|a| a.agent_id == agent_id) {
+            existing.level = parsed.level;
+            existing.logical_state = parsed.logical_state;
+            existing.revision = parsed.revision;
+            existing.session_id = parsed.session_id;
+            existing.parent_id = parsed.parent_id;
+        } else {
+            self.entries.push(parsed);
+        }
+        self.load_state = SpaceLoadState::Ready;
     }
 
     fn project_invocations(&mut self, result: &Value) {
@@ -471,11 +443,52 @@ impl AgentsState {
                     .map_or_else(|| String::from("queued"), sanitize_single_line),
                 detail: item
                     .get("detail")
+                    .or_else(|| item.get("wait_reason"))
                     .and_then(Value::as_str)
                     .map_or_else(String::new, sanitize_single_line),
             })
             .collect();
         self.selected_invocation = 0;
+    }
+
+    fn project_single_invocation(&mut self, result: &Value) {
+        let Some(inv_id) = result.get("invocation_id").and_then(Value::as_str) else {
+            return;
+        };
+        let attempt_ordinal = result
+            .get("attempts")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|a| a.get("ordinal"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(1);
+        let entry = InvocationEntry {
+            invocation_id: sanitize_single_line(inv_id),
+            agent_id: result
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map_or_else(|| String::from("-"), sanitize_single_line),
+            attempt_ordinal,
+            state: result
+                .get("state")
+                .and_then(Value::as_str)
+                .map_or_else(|| String::from("queued"), sanitize_single_line),
+            detail: result
+                .get("wait_reason")
+                .and_then(Value::as_str)
+                .map_or_else(String::new, sanitize_single_line),
+        };
+        if let Some(existing) = self
+            .invocations
+            .iter_mut()
+            .find(|i| i.invocation_id == inv_id)
+        {
+            *existing = entry;
+        } else {
+            self.invocations.push(entry);
+        }
+        self.load_state = SpaceLoadState::Ready;
     }
 
     fn project_context_manifest(&mut self, result: &Value) {
@@ -503,7 +516,144 @@ impl AgentsState {
     }
 }
 
-fn request_agent_action(state: &mut TuiState, kind: AgentActionKind, transport: Transport<'_>) {
+fn parse_agent_projection(idx: usize, item: &Value) -> AgentProjection {
+    AgentProjection {
+        agent_id: item
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("agent-{idx}"), sanitize_single_line),
+        parent_id: item
+            .get("parent_id")
+            .or_else(|| item.get("organization_parent_id"))
+            .and_then(Value::as_str)
+            .map(sanitize_single_line),
+        level: item
+            .get("level")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("N"), sanitize_single_line),
+        name: item
+            .get("name")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("Agent-{idx}"), sanitize_single_line),
+        role: item
+            .get("role")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("worker"), sanitize_single_line),
+        logical_state: item
+            .get("logical_state")
+            .or_else(|| item.get("state"))
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("dormant"), sanitize_single_line),
+        session_id: item
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line),
+        invocation_state: item
+            .get("invocation_state")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("none"), sanitize_single_line),
+        model: item
+            .get("model")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("non défini"), sanitize_single_line),
+        mission_id: item
+            .get("mission_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok()),
+        revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
+        depth: u8::try_from(item.get("depth").and_then(Value::as_u64).unwrap_or(0)).unwrap_or(2),
+    }
+}
+
+fn move_agents_selection(ag: &mut AgentsState, visible_len: usize, down: bool) {
+    match ag.pane {
+        AgentsPane::Tree => move_index(&mut ag.selected_agent, visible_len, down),
+        AgentsPane::Invocations => {
+            move_index(&mut ag.selected_invocation, ag.invocations.len(), down);
+        }
+        AgentsPane::Context => {}
+    }
+}
+
+fn toggle_selected_tree_node(ag: &mut AgentsState, filter_query: &str) {
+    if ag.pane != AgentsPane::Tree {
+        return;
+    }
+    let target_id = ag
+        .visible_entries(filter_query)
+        .get(ag.selected_agent)
+        .map(|e| e.agent_id.clone());
+    if let Some(id) = target_id
+        && !ag.collapsed_ids.remove(&id)
+    {
+        ag.collapsed_ids.insert(id);
+    }
+}
+
+fn refresh_agents(state: &mut TuiState, transport: Transport<'_>) {
+    let project_id = state.spaces.overview.selected_project;
+    let sent = request_query(transport, OperationName::ListAgents, project_id, Map::new());
+    let _ = request_query(
+        transport,
+        OperationName::ListInvocations,
+        project_id,
+        Map::new(),
+    );
+    if sent {
+        state.spaces.agents.load_state = SpaceLoadState::Loading;
+        state.status_line = String::from("Agents : lecture de l'arbre et des invocations...");
+    } else {
+        state.status_line = String::from("Transport indisponible : lecture Agents non émise");
+    }
+}
+
+fn query_selected_agent_or_invocation(state: &mut TuiState, transport: Transport<'_>) {
+    let project_id = state.spaces.overview.selected_project;
+    if state.spaces.agents.pane == AgentsPane::Invocations {
+        let Some(inv) = state
+            .spaces
+            .agents
+            .invocations
+            .get(state.spaces.agents.selected_invocation)
+            .cloned()
+        else {
+            state.status_line = String::from("Aucune invocation sélectionnée pour GetInvocation");
+            return;
+        };
+        let mut payload = Map::new();
+        payload.insert(
+            String::from("invocation_id"),
+            Value::String(inv.invocation_id.clone()),
+        );
+        payload.insert(String::from("after_attempt_ordinal"), Value::from(0u64));
+        payload.insert(String::from("limit"), Value::from(20u64));
+        if request_query(transport, OperationName::GetInvocation, project_id, payload) {
+            state.status_line = format!("GetInvocation {}...", inv.invocation_id);
+        }
+        return;
+    }
+    let Some(agent) = state
+        .spaces
+        .agents
+        .visible_entries(&state.filter_query)
+        .get(state.spaces.agents.selected_agent)
+        .copied()
+        .cloned()
+    else {
+        state.status_line = String::from("Aucun agent sélectionné pour GetAgent");
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("agent_id"),
+        Value::String(agent.agent_id.clone()),
+    );
+    if request_query(transport, OperationName::GetAgent, project_id, payload) {
+        state.status_line = format!("GetAgent {}...", agent.agent_id);
+    }
+}
+
+fn queue_agent_action(state: &mut TuiState, kind: AgentActionKind) {
     let target = state
         .spaces
         .agents
@@ -515,23 +665,22 @@ fn request_agent_action(state: &mut TuiState, kind: AgentActionKind, transport: 
         state.status_line = String::from("Aucun agent sélectionné : action non émise");
         return;
     };
-    let expected_key = (kind, agent.agent_id.clone());
-    if state.spaces.agents.pending_action.as_ref() != Some(&expected_key) {
-        state.spaces.agents.pending_action = Some(expected_key);
-        state.status_line = format!(
-            "Confirmation : rappuyer pour {} sur {} (Esc: annuler)",
-            kind.label(),
-            agent.agent_id
-        );
-        return;
-    }
-    state.spaces.agents.pending_action = None;
-
     let mut payload = Map::new();
-    payload.insert(
-        String::from("agent_id"),
-        Value::String(agent.agent_id.clone()),
-    );
+    match kind {
+        AgentActionKind::Pause | AgentActionKind::Resume => {
+            // MissionTransitionPayload (deny_unknown_fields) n'accepte QUE reason?: String.
+            payload.insert(
+                String::from("reason"),
+                Value::String(String::from("Action explicite depuis TUI Agents")),
+            );
+        }
+        AgentActionKind::Interrupt | AgentActionKind::Reassign => {
+            payload.insert(
+                String::from("agent_id"),
+                Value::String(agent.agent_id.clone()),
+            );
+        }
+    }
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = agent
         .mission_id
@@ -539,26 +688,87 @@ fn request_agent_action(state: &mut TuiState, kind: AgentActionKind, transport: 
         .or_else(|| agent.agent_id.parse::<Uuid>().ok())
         .unwrap_or_else(Uuid::nil);
 
-    match dispatch_tracked_command(
-        &state.connection,
-        state.authority_generation,
-        state.spaces.agents.tracked_command.as_ref(),
-        transport,
-        CommandTarget {
-            operation: kind.operation(),
-            label: agent.agent_id,
-            project_id,
-            aggregate_id,
-            expected_revision: agent.revision,
-        },
+    let confirm = PendingConfirmation::new(
+        kind.operation(),
+        agent.agent_id,
+        kind.consequence(),
+        project_id,
+        aggregate_id,
+        agent.revision,
         payload,
-    ) {
-        DispatchAttempt::Sent(tracked) => {
-            state.status_line = tracked.status_line();
-            state.spaces.agents.tracked_command = Some(*tracked);
-        }
-        DispatchAttempt::Blocked(reason) => state.status_line = reason,
-    }
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.agents.pending_confirm = Some(confirm);
+}
+
+fn queue_create_agent(state: &mut TuiState) {
+    let Some(task) = state.spaces.agents.ready_task.clone() else {
+        state.status_line = String::from(
+            "CreateAgent requiert une tâche prête (mission_id, mission_revision, task_id, task_revision)",
+        );
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("mission_id"),
+        Value::String(task.mission_id.to_string()),
+    );
+    payload.insert(
+        String::from("mission_revision"),
+        Value::from(task.mission_revision.as_u64()),
+    );
+    payload.insert(
+        String::from("task_id"),
+        Value::String(task.task_id.to_string()),
+    );
+    payload.insert(
+        String::from("task_revision"),
+        Value::from(task.task_revision.as_u64()),
+    );
+    let project_id = state.spaces.overview.selected_project;
+    let agent_id = crate::backend::fresh_uuid();
+    let confirm = PendingConfirmation::new(
+        OperationName::CreateAgent,
+        format!("task {}", task.task_id),
+        "Créer un agent logique N et sa session durable sur la tâche prête",
+        project_id,
+        agent_id,
+        Revision::INITIAL,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.agents.pending_confirm = Some(confirm);
+}
+
+fn queue_assign_task(state: &mut TuiState) {
+    let Some(task) = state.spaces.agents.ready_task.clone() else {
+        state.status_line = String::from("AssignTask requiert une tâche prête sélectionnée");
+        return;
+    };
+    let Some(agent_id) = state
+        .spaces
+        .agents
+        .visible_entries(&state.filter_query)
+        .get(state.spaces.agents.selected_agent)
+        .map(|a| a.agent_id.clone())
+    else {
+        state.status_line = String::from("Aucun agent sélectionné pour AssignTask");
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert(String::from("agent_id"), Value::String(agent_id.clone()));
+    let project_id = state.spaces.overview.selected_project;
+    let confirm = PendingConfirmation::new(
+        OperationName::AssignTask,
+        format!("task {} -> {agent_id}", task.task_id),
+        "Affecter durablement la tâche et mettre l'invocation en file",
+        project_id,
+        task.task_id,
+        task.task_revision,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.agents.pending_confirm = Some(confirm);
 }
 
 /// Dessine l'espace `Agents` (`120x40` multi-panneaux, `80x24` compact).
@@ -592,7 +802,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     draw_hints_bar(
         frame,
         hints,
-        "h/l: panneau · j/k: naviguer · p: pause · u: reprise · x: interrompre · t: réaffecter · r: relire",
+        "h/l/Tab: panneau · g: GetAgent/Inv · p/u: Pause/Reprise · x/t: Interr/Réaff · c/a: Create/Assign · r: relire",
         caps,
     );
 }
@@ -716,7 +926,7 @@ fn draw_narrow(
 }
 
 fn context_lines(ag: &AgentsState, visible: &[&AgentProjection]) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from(String::from("Espace : Agents"))];
+    let mut lines = Vec::new();
     if let Some(agent) = visible.get(ag.selected_agent) {
         lines.push(Line::from(format!(
             "Agent : {} ({}) · rôle {}",
@@ -747,6 +957,9 @@ fn context_lines(ag: &AgentsState, visible: &[&AgentProjection]) -> Vec<Line<'st
     } else {
         lines.push(Line::from("Manifeste contexte : aucune lecture chargée"));
     }
+    if let Some(confirm) = &ag.pending_confirm {
+        lines.push(Line::from(confirm.banner_line()));
+    }
     if let Some(tracked) = &ag.tracked_command {
         lines.push(Line::from(tracked.status_line()));
     }
@@ -758,7 +971,6 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let ag = &state.spaces.agents;
     let visible = ag.visible_entries(&state.filter_query);
     let mut lines = vec![
-        Line::from("Espace : Agents"),
         Line::from(format!("État Agents : {}", ag.load_state.summary())),
         Line::from(format!(
             "Agents chargés : {} ({} visibles) | Invocations : {}",

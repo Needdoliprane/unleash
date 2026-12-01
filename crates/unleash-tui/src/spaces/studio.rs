@@ -15,10 +15,10 @@ use crate::backend::BackendUpdate;
 use crate::editor::TuiEditor;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
-    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
-    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
-    split_space_frame, split_wide_columns,
+    ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
+    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
+    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
+    step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{FocusPane, InputMode, TuiState};
@@ -160,10 +160,6 @@ impl StudioLifecycleAction {
         }
     }
 
-    const fn requires_confirm(self) -> bool {
-        matches!(self, Self::Publish | Self::Deprecate | Self::Revoke)
-    }
-
     const fn label(self) -> &'static str {
         match self {
             Self::Validate => "valider",
@@ -187,8 +183,8 @@ pub struct StudioState {
     pub selected: usize,
     /// Lignes de diff ou diagnostics de contrat (`GetVersionDiff`).
     pub diff_lines: Vec<String>,
-    /// Confirmation en attente (`Publish` / `Deprecate` / `Revoke`).
-    pub pending_confirm: Option<(StudioLifecycleAction, String)>,
+    /// Confirmation explicite (`Validate` / `Publish` / `Deprecate` / `Revoke`).
+    pub pending_confirm: Option<PendingConfirmation>,
     /// Dernière commande suivie.
     pub tracked_command: Option<TrackedMutation>,
 }
@@ -200,6 +196,20 @@ impl StudioState {
         key: KeyEvent,
         transport: Transport<'_>,
     ) -> KeyFlow {
+        if !matches!(
+            step_confirmation(
+                &mut state.spaces.studio.pending_confirm,
+                key,
+                &state.connection,
+                state.authority_generation,
+                &mut state.spaces.studio.tracked_command,
+                transport,
+                &mut state.status_line,
+            ),
+            ConfirmStep::NonePending
+        ) {
+            return KeyFlow::Handled;
+        }
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -208,11 +218,11 @@ impl StudioState {
         }
         let studio = &mut state.spaces.studio;
         match key.code {
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 studio.pane = studio.pane.next();
                 KeyFlow::Handled
             }
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
                 studio.pane = studio.pane.prev();
                 KeyFlow::Handled
             }
@@ -266,27 +276,20 @@ impl StudioState {
                 KeyFlow::Handled
             }
             KeyCode::Char('v') => {
-                trigger_lifecycle(state, StudioLifecycleAction::Validate, transport);
+                queue_lifecycle(state, StudioLifecycleAction::Validate);
                 KeyFlow::Handled
             }
             KeyCode::Char('p') => {
-                trigger_lifecycle(state, StudioLifecycleAction::Publish, transport);
+                queue_lifecycle(state, StudioLifecycleAction::Publish);
                 KeyFlow::Handled
             }
             KeyCode::Char('d') => {
-                trigger_lifecycle(state, StudioLifecycleAction::Deprecate, transport);
+                queue_lifecycle(state, StudioLifecycleAction::Deprecate);
                 KeyFlow::Handled
             }
             KeyCode::Char('x') => {
-                trigger_lifecycle(state, StudioLifecycleAction::Revoke, transport);
+                queue_lifecycle(state, StudioLifecycleAction::Revoke);
                 KeyFlow::Handled
-            }
-            KeyCode::Esc => {
-                if state.spaces.studio.pending_confirm.take().is_some() {
-                    state.status_line = String::from("Action Studio annulée");
-                    return KeyFlow::Handled;
-                }
-                KeyFlow::Unhandled
             }
             _ => KeyFlow::Unhandled,
         }
@@ -428,11 +431,7 @@ fn parse_studio_entry(kind: ArtifactKind, idx: usize, item: &Value) -> StudioEnt
     }
 }
 
-fn trigger_lifecycle(
-    state: &mut TuiState,
-    action: StudioLifecycleAction,
-    transport: Transport<'_>,
-) {
+fn queue_lifecycle(state: &mut TuiState, action: StudioLifecycleAction) {
     let Some(entry) = state
         .spaces
         .studio
@@ -443,46 +442,28 @@ fn trigger_lifecycle(
         state.status_line = String::from("Aucun skill ou rôle sélectionné");
         return;
     };
-    if action.requires_confirm() {
-        let key = (action, entry.id.clone());
-        if state.spaces.studio.pending_confirm.as_ref() != Some(&key) {
-            state.spaces.studio.pending_confirm = Some(key);
-            state.status_line = format!(
-                "Confirmation : rappuyer pour {} {} {} (Esc: annuler)",
-                action.label(),
-                entry.kind.label(),
-                entry.id
-            );
-            return;
-        }
-        state.spaces.studio.pending_confirm = None;
-    }
-
     let mut payload = Map::new();
     payload.insert(String::from("artifact_id"), Value::String(entry.id.clone()));
-    payload.insert(String::from("version"), Value::String(entry.version));
+    payload.insert(
+        String::from("version"),
+        Value::String(entry.version.clone()),
+    );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = resolve_aggregate_id(Some(&entry.id), project_id);
-    match dispatch_tracked_command(
-        &state.connection,
-        state.authority_generation,
-        state.spaces.studio.tracked_command.as_ref(),
-        transport,
-        CommandTarget {
-            operation: action.operation(entry.kind),
-            label: entry.id,
-            project_id,
-            aggregate_id,
-            expected_revision: entry.revision,
-        },
+    let confirm = PendingConfirmation::new(
+        action.operation(entry.kind),
+        format!("{}@{} ({})", entry.id, entry.version, entry.kind.label()),
+        format!(
+            "Appliquer l'action `{}` sur le registre versionné",
+            action.label()
+        ),
+        project_id,
+        aggregate_id,
+        entry.revision,
         payload,
-    ) {
-        DispatchAttempt::Sent(tracked) => {
-            state.status_line = tracked.status_line();
-            state.spaces.studio.tracked_command = Some(*tracked);
-        }
-        DispatchAttempt::Blocked(reason) => state.status_line = reason,
-    }
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.studio.pending_confirm = Some(confirm);
 }
 
 /// Dessine l'espace `Skills Studio` (`120x40` multi-panneaux, `80x24` compact).
@@ -649,11 +630,8 @@ fn contracts_lines(studio: &StudioState) -> Vec<Line<'static>> {
     } else {
         lines.push(Line::from("Aucune version sélectionnée"));
     }
-    if let Some((action, target)) = &studio.pending_confirm {
-        lines.push(Line::from(format!(
-            "[ATTENTE] Confirmation requise : {} {target}",
-            action.label()
-        )));
+    if let Some(confirm) = &studio.pending_confirm {
+        lines.push(Line::from(confirm.banner_line()));
     }
     if let Some(tracked) = &studio.tracked_command {
         lines.push(Line::from(tracked.status_line()));
@@ -671,7 +649,6 @@ fn contracts_lines(studio: &StudioState) -> Vec<Line<'static>> {
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let studio = &state.spaces.studio;
     let mut lines = vec![
-        Line::from("Espace : Skills"),
         Line::from(format!("État Studio : {}", studio.load_state.summary())),
         Line::from(format!("Artefacts versionnés : {}", studio.entries.len())),
     ];

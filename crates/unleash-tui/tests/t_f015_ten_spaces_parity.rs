@@ -40,7 +40,7 @@ use unleash_tui::spaces::settings::{
 use unleash_tui::spaces::studio::{ArtifactKind, StudioEntry, VersionLifecycle};
 use unleash_tui::spaces::terminals::{ReconciliationStatus, TerminalProcessEntry};
 use unleash_tui::spaces::theme::SpaceLoadState;
-use unleash_tui::spaces::workspaces::{IntegrationView, WorktreeEntry};
+use unleash_tui::spaces::workspaces::{IntegrationView, WorktreeCleanliness, WorktreeEntry};
 use unleash_tui::{
     BackendCommand, BackendUpdate, InputMode, Space, TerminalCapabilities, TuiState,
     WorkflowsSubView, apply_backend_update, handle_terminal_event, render_once,
@@ -137,7 +137,10 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
         worktree_id: String::from("wt-m5"),
         branch: String::from("task/g0006-m5/tui-spaces"),
         path: String::from(".claude/worktrees/g0006-m5-tui-spaces"),
-        dirty: false,
+        dirty: WorktreeCleanliness::Clean,
+        head_oid: None,
+        ownership: String::from("managed"),
+        operations: Vec::new(),
         active_process: false,
         revision: Revision::new(3),
     }];
@@ -248,13 +251,17 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
 
     let term = &mut state.spaces.terminals;
     term.processes = vec![TerminalProcessEntry {
+        terminal_id: String::from("proc-pty-01"),
         process_run_uuid: String::from("proc-pty-01"),
+        project_id: Some(ProjectId::from_u128(PROJECT)),
         generation: 1,
         state: String::from("running"),
+        lease_state: String::from("held"),
         lease_id: Some(String::from("lease-1")),
         fence: 3,
         worktree: String::from(".claude/worktrees/g0006-m5-tui-spaces"),
         revision: Revision::new(1),
+        input_seq: 1,
     }];
     term.log_lines = vec![String::from("[stdout] démon prêt")];
     term.record_outcome_unknown(
@@ -284,11 +291,16 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
     let cfg = &mut state.spaces.settings;
     cfg.providers = vec![ProviderProfileView {
         profile_id: String::from("ollama-local"),
-        dialect: String::from("ollama"),
-        model_policy: String::from("allowed_bounded"),
-        local_only: true,
-        placement: String::from("verified_local"),
-        health: String::from("healthy"),
+        profile_version: 1,
+        profile_version_ref: String::from("ollama-local:1"),
+        provider_kind: String::from("ollama"),
+        model: String::from("qwen3"),
+        qualification: String::from("validated"),
+        dialect: Some(String::from("ollama_chat")),
+        model_policy: Some(String::from("allowed_bounded")),
+        local_only: Some(true),
+        placement: Some(String::from("verified_local")),
+        health: Some(String::from("ok")),
         secret_ref: None,
         revision: Revision::new(1),
     }];
@@ -313,12 +325,15 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
         },
     ];
     cfg.guard_health = GuardHealthProjection {
-        status: String::from("healthy"),
+        status: String::from("unknown"),
+        guard_mode: Some(String::from("broker_only")),
+        guard_mapping_profile: Some(String::from("none_accepted")),
+        capabilities: Vec::new(),
         present_guarantees: vec![String::from("secret_isolation")],
         missing_guarantees: Vec::new(),
         pending_approvals: 1,
     };
-    cfg.isolation_mode = IsolationMode::Strict;
+    cfg.isolation_mode = Some(IsolationMode::Strict);
     cfg.secret_refs = vec![SecretRefMetadata {
         ref_id: String::from("sec-ref-01"),
         scope: String::from("connector/notion"),
@@ -408,7 +423,7 @@ fn t_f015_001_all_58_par_groups_and_200_operations_covered_from_catalog() {
         assert!(count >= 5, "espace {space:?} sous-couvert ({count} PAR)");
     }
 
-    // Palette complète : contient les 58 PAR-* + préserve l'entrée "runs" en tête
+    // Palette complète : contient les 58 PAR-* + les 200 opérations exposées + entrée "runs" en tête
     let palette = build_palette_entries(false);
     for gid in expected_groups.keys() {
         assert!(
@@ -416,6 +431,14 @@ fn t_f015_001_all_58_par_groups_and_200_operations_covered_from_catalog() {
                 .iter()
                 .any(|entry| entry.par_group == Some(gid.as_str())),
             "groupe {gid} absent de la palette"
+        );
+    }
+    let palette_ops: BTreeSet<&str> = palette.iter().map(|e| e.operation.as_str()).collect();
+    for expected in expected_groups.values().flatten() {
+        assert!(
+            palette_ops.contains(expected.0.as_str()),
+            "opération exposée {} absente de la palette",
+            expected.0
         );
     }
 }
@@ -1167,7 +1190,10 @@ fn t_f015_terminals_real_contracts_no_deadlock_and_ansi_sanitized() {
     // Basculer sur Activity ('8') et déclencher 'b' (AcquireTerminal) -> confirmer 'y'
     handle_terminal_event(&mut state, key(KeyCode::Char('8')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('b')), transport);
-    assert!(drain(&mut cmd_rx).is_empty(), "confirmation requise pour AcquireTerminal");
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "confirmation requise pour AcquireTerminal"
+    );
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
     let cmds = drain(&mut cmd_rx);
     assert_eq!(cmds.len(), 1);
@@ -1206,7 +1232,7 @@ fn t_f015_terminals_real_contracts_no_deadlock_and_ansi_sanitized() {
 
     // Une commande non-réconciliation ('b') reste bloquée (zéro auto-retry), mais ReconcileAction ('c' -> 'y') DOIT passer !
     handle_terminal_event(&mut state, key(KeyCode::Char('b')), transport);
-    let _ = handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
     assert!(
         drain(&mut cmd_rx).is_empty(),
         "aucun retry non-réconciliation autorisé sous OutcomeUnknown"
@@ -1244,7 +1270,10 @@ fn t_f015_terminals_real_contracts_no_deadlock_and_ansi_sanitized() {
     );
     render_once(&mut term, &mut state).expect("render terminals");
     let rendered = buffer_text(&term);
-    assert!(!rendered.contains('\x1b'), "ANSI échappé interdit dans le rendu");
+    assert!(
+        !rendered.contains('\x1b'),
+        "ANSI échappé interdit dans le rendu"
+    );
     assert!(!rendered.contains('\x07'), "BEL interdit dans le rendu");
     assert!(rendered.contains("sortie ok"));
     assert!(rendered.contains("FAKE_PROMPT"));
@@ -1306,11 +1335,17 @@ fn t_f015_agents_knowledge_conversations_palette_ascii_and_linear_remediation() 
     // 1. Agents : PauseMission ne contient PAS agent_id et exige confirmation
     handle_terminal_event(&mut state, key(KeyCode::Char('3')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
-    assert!(drain(&mut cmd_rx).is_empty(), "confirmation requise dans Agents");
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "confirmation requise dans Agents"
+    );
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
     let ag_cmds = drain(&mut cmd_rx);
     assert_eq!(ag_cmds.len(), 1);
-    let BackendCommand::SendCommand { envelope: pause_env } = &ag_cmds[0] else {
+    let BackendCommand::SendCommand {
+        envelope: pause_env,
+    } = &ag_cmds[0]
+    else {
         panic!("PauseMission attendu");
     };
     assert_eq!(pause_env.command_type, "PauseMission");
@@ -1339,7 +1374,10 @@ fn t_f015_agents_knowledge_conversations_palette_ascii_and_linear_remediation() 
     assert!(conv_buf.contains("ligne 2 ROUGE"));
 
     handle_terminal_event(&mut state, key(KeyCode::Char('s')), transport);
-    assert!(drain(&mut cmd_rx).is_empty(), "SendHumanMessage exige confirmation");
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "SendHumanMessage exige confirmation"
+    );
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
     let msg_cmds = drain(&mut cmd_rx);
     assert_eq!(msg_cmds.len(), 1);
@@ -1473,3 +1511,214 @@ fn t_f015_agents_knowledge_conversations_palette_ascii_and_linear_remediation() 
     );
 }
 
+/// `E4` + `E6` + `M5` + `S1` : confirmations explicites et contrats exacts sur `OverviewMeta`
+/// (`dead_letter_count`, `ApplyGuidedSetup`), `Automations` (`EvaluateAutomationDraft`,
+/// `AcceptStep`, `Create`/`ValidateWorkflowDraft`), `Knowledge` (`DeclareWorkIntent`,
+/// `DiscoverResources`, `RecordDiscoveryDecision`), `Reports`, `Studio`, `Settings` (`SetPolicy`,
+/// `ConfigureGuard`, `SetSettings`, `ConnectAccount`) et rendu `PtyPanel` sous `PtyAttached`.
+#[test]
+fn t_f015_confirmations_dead_letters_discovery_workflow_draft_and_pty_panel() {
+    let mut state = connected_state(TerminalCapabilities::default());
+    populate_ready_ten_spaces(&mut state);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(32);
+    let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).expect("TestBackend 120x40");
+
+    // 1. dead_letter_count dans OverviewMeta depuis GetDaemonStatus
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetDaemonStatus,
+            result: json!({
+                "mode": "degraded",
+                "dead_letter_count": 3
+            }),
+            watermark: None,
+        },
+    );
+    assert_eq!(state.spaces.overview_meta.dead_letter_count, 3);
+    render_once(&mut term, &mut state).expect("render overview meta strip");
+    assert!(buffer_text(&term).contains("Dead-letters : 3"));
+
+    // Overview Dashboard -> 'a' exige confirmation
+    handle_terminal_event(&mut state, key(KeyCode::Char('g')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('a')), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "ApplyGuidedSetup exige confirmation"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
+    assert!(drain(&mut cmd_rx).is_empty());
+
+    // 2. Automations & Workflow Drafts (CreateWorkflowDraft -> Save -> Validate -> Publish)
+    handle_terminal_event(&mut state, key(KeyCode::Char('5')), transport);
+    let _ = drain(&mut cmd_rx);
+    handle_terminal_event(&mut state, key(KeyCode::Char('v')), transport);
+    assert_eq!(state.spaces.workflows_view, WorkflowsSubView::Automations);
+    handle_terminal_event(&mut state, key(KeyCode::Char('d')), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "EvaluateAutomationDraft exige confirmation"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let wf_cmds = drain(&mut cmd_rx);
+    assert_eq!(wf_cmds.len(), 1);
+    let BackendCommand::SendCommand {
+        envelope: draft_env,
+    } = &wf_cmds[0]
+    else {
+        panic!("CreateWorkflowDraft attendu");
+    };
+    assert_eq!(draft_env.command_type, "CreateWorkflowDraft");
+    assert_eq!(
+        draft_env
+            .payload
+            .get("source")
+            .and_then(|s| s.get("kind"))
+            .and_then(Value::as_str),
+        Some("text")
+    );
+
+    // 3. Knowledge : DeclareWorkIntent -> DiscoverResources -> RecordDiscoveryDecision
+    handle_terminal_event(&mut state, key(KeyCode::Char('7')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('w')), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "DeclareWorkIntent exige confirmation"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let intent_cmds = drain(&mut cmd_rx);
+    let BackendCommand::SendCommand {
+        envelope: intent_env,
+    } = &intent_cmds[0]
+    else {
+        panic!("DeclareWorkIntent attendu");
+    };
+    assert_eq!(intent_env.command_type, "DeclareWorkIntent");
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x9001),
+                command_id: intent_env.command_id,
+                accepted_at: "2026-12-01T00:00:00Z".parse().unwrap(),
+                aggregate_id: intent_env.aggregate_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(110)),
+                result_ref: None,
+            },
+        },
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('s')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let discover_cmds = drain(&mut cmd_rx);
+    let BackendCommand::SendCommand {
+        envelope: discover_env,
+    } = &discover_cmds[0]
+    else {
+        panic!("DiscoverResources attendu");
+    };
+    assert_eq!(discover_env.command_type, "DiscoverResources");
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x9002),
+                command_id: discover_env.command_id,
+                accepted_at: "2026-12-01T00:00:01Z".parse().unwrap(),
+                aggregate_id: discover_env.aggregate_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(111)),
+                result_ref: None,
+            },
+        },
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('d')), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "RecordDiscoveryDecision exige confirmation"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let rec_dec = drain(&mut cmd_rx);
+    let BackendCommand::SendCommand {
+        envelope: decision_env,
+    } = &rec_dec[0]
+    else {
+        panic!("RecordDiscoveryDecision attendu");
+    };
+    assert_eq!(decision_env.command_type, "RecordDiscoveryDecision");
+    assert_eq!(
+        decision_env.payload.get("purpose").and_then(Value::as_str),
+        Some("pre_creation")
+    );
+    assert_eq!(
+        decision_env.payload.get("decision").and_then(Value::as_str),
+        Some("create")
+    );
+    assert_eq!(
+        decision_env.payload.get("strategy").and_then(Value::as_str),
+        Some("new")
+    );
+    assert!(decision_env.payload.contains_key("query_ids"));
+    assert!(
+        decision_env
+            .payload
+            .contains_key("expected_catalog_revision")
+    );
+
+    // 4. Reports, Studio & Settings confirmations
+    handle_terminal_event(&mut state, key(KeyCode::Char('9')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('x')), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "ExportReport exige confirmation"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('6')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "PublishSkillVersion exige confirmation"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('0')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('o')), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "TestConnectorAccount/ConnectAccount exige confirmation"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('m')), transport);
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "SetPolicy exige confirmation"
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let pol_cmds = drain(&mut cmd_rx);
+    assert_eq!(pol_cmds.len(), 1);
+    let BackendCommand::SendCommand { envelope: pol_env } = &pol_cmds[0] else {
+        panic!("SetPolicy attendu");
+    };
+    assert_eq!(pol_env.command_type, "SetPolicy");
+    assert_eq!(pol_env.aggregate_id, uuid::Uuid::from_u128(LINEAGE));
+    assert!(pol_env.project_id.is_none());
+
+    // 5. Terminals PtyPanel rendu sous InputMode::PtyAttached
+    handle_terminal_event(&mut state, key(KeyCode::Char('8')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('a')), transport);
+    assert_eq!(state.mode, InputMode::PtyAttached);
+    state.pty.process_output(b"[PTY-LIVE] prompt> ");
+    render_once(&mut term, &mut state).expect("render pty attached");
+    assert!(buffer_text(&term).contains("[PTY-LIVE]"));
+    handle_terminal_event(&mut state, ctrl(']'), transport);
+    assert_eq!(state.mode, InputMode::Navigation);
+}

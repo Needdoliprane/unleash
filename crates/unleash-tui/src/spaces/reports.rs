@@ -15,10 +15,10 @@ use unleash_protocol::OperationName;
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
-    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
-    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
-    split_space_frame, split_wide_columns,
+    ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
+    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
+    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
+    step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -96,6 +96,8 @@ pub struct ReportsState {
     pub rows: Vec<ReportRowResult>,
     /// Preuves et statuts de fraîcheur.
     pub evidence_notes: Vec<String>,
+    /// Demande de confirmation explicite (`ExportReport`, `RepairAutomation`).
+    pub pending_confirm: Option<PendingConfirmation>,
     /// Dernière commande suivie (`ExportReport`, `RepairAutomation`, etc.).
     pub tracked_command: Option<TrackedMutation>,
 }
@@ -107,6 +109,20 @@ impl ReportsState {
         key: KeyEvent,
         transport: Transport<'_>,
     ) -> KeyFlow {
+        if !matches!(
+            step_confirmation(
+                &mut state.spaces.reports.pending_confirm,
+                key,
+                &state.connection,
+                state.authority_generation,
+                &mut state.spaces.reports.tracked_command,
+                transport,
+                &mut state.status_line,
+            ),
+            ConfirmStep::NonePending
+        ) {
+            return KeyFlow::Handled;
+        }
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -115,11 +131,11 @@ impl ReportsState {
         }
         let rep = &mut state.spaces.reports;
         match key.code {
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 rep.pane = rep.pane.next();
                 KeyFlow::Handled
             }
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
                 rep.pane = rep.pane.prev();
                 KeyFlow::Handled
             }
@@ -148,11 +164,19 @@ impl ReportsState {
                 KeyFlow::Handled
             }
             KeyCode::Char('x') => {
-                trigger_report_command(state, OperationName::ExportReport, transport);
+                queue_report_command(
+                    state,
+                    OperationName::ExportReport,
+                    "Exporter le rapport vers un artefact vérifié",
+                );
                 KeyFlow::Handled
             }
             KeyCode::Char('p') => {
-                trigger_report_command(state, OperationName::RepairAutomation, transport);
+                queue_report_command(
+                    state,
+                    OperationName::RepairAutomation,
+                    "Créer un nouveau brouillon/job de réparation mandaté",
+                );
                 KeyFlow::Handled
             }
             _ => KeyFlow::Unhandled,
@@ -282,7 +306,7 @@ impl ReportsState {
     }
 }
 
-fn trigger_report_command(state: &mut TuiState, op: OperationName, transport: Transport<'_>) {
+fn queue_report_command(state: &mut TuiState, op: OperationName, consequence: &str) {
     let Some(rep) = state
         .spaces
         .reports
@@ -300,26 +324,17 @@ fn trigger_report_command(state: &mut TuiState, op: OperationName, transport: Tr
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = resolve_aggregate_id(Some(&rep.report_id), project_id);
-    match dispatch_tracked_command(
-        &state.connection,
-        state.authority_generation,
-        state.spaces.reports.tracked_command.as_ref(),
-        transport,
-        CommandTarget {
-            operation: op,
-            label: rep.report_id,
-            project_id,
-            aggregate_id,
-            expected_revision: rep.revision,
-        },
+    let confirm = PendingConfirmation::new(
+        op,
+        rep.report_id,
+        consequence,
+        project_id,
+        aggregate_id,
+        rep.revision,
         payload,
-    ) {
-        DispatchAttempt::Sent(tracked) => {
-            state.status_line = tracked.status_line();
-            state.spaces.reports.tracked_command = Some(*tracked);
-        }
-        DispatchAttempt::Blocked(reason) => state.status_line = reason,
-    }
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.reports.pending_confirm = Some(confirm);
 }
 
 /// Dessine l'espace `Reports` (`120x40` multi-panneaux, `80x24` compact).
@@ -492,6 +507,9 @@ fn evidence_lines(rep: &ReportsState) -> Vec<Line<'static>> {
     for ev in rep.evidence_notes.iter().take(4) {
         lines.push(Line::from(format!("  - {ev}")));
     }
+    if let Some(confirm) = &rep.pending_confirm {
+        lines.push(Line::from(confirm.banner_line()));
+    }
     if let Some(tracked) = &rep.tracked_command {
         lines.push(Line::from(tracked.status_line()));
     }
@@ -502,7 +520,6 @@ fn evidence_lines(rep: &ReportsState) -> Vec<Line<'static>> {
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let rep = &state.spaces.reports;
     let mut lines = vec![
-        Line::from("Espace : Reports"),
         Line::from(format!("État Reports : {}", rep.load_state.summary())),
         Line::from(format!("Rapports lus : {}", rep.reports.len())),
     ];

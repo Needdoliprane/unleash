@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Espace `Knowledge` (`PAR-KNOWLEDGE-01..05`) : état de l'index de connaissance, recherche
-//! multi-sources, provenance, travaux non intégrés, reçus `DiscoveryReceipt` (`reuse`/`create`)
-//! et affectations `Pin`/`Scope`/`Watch` avec prévisualisation bornée.
+//! multi-sources, provenance, travaux non intégrés, intention/découverte (`DeclareWorkIntent`,
+//! `DiscoverResources`, `RecordDiscoveryDecision`) et affectations `Pin`/`Scope`/`Watch`.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::OperationName;
+use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
-    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
-    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
-    split_space_frame, split_wide_columns,
+    ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
+    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
+    move_index, request_query, split_space_frame, split_wide_columns, step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -52,15 +52,25 @@ impl KnowledgePane {
     }
 }
 
-/// État de fraîcheur de l'index de connaissance.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// État de fraîcheur de l'index de connaissance (`unknown` si non lu).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeIndexStatus {
-    /// Statut (`ready`, `stale`, `rebuilding`, `unavailable`).
+    /// Statut (`ready`, `stale`, `rebuilding`, `unavailable`, `unknown`).
     pub status: String,
     /// Couverture annoncée.
     pub coverage: String,
     /// Nombre d'éléments indexés.
     pub indexed_items: usize,
+}
+
+impl Default for KnowledgeIndexStatus {
+    fn default() -> Self {
+        Self {
+            status: String::from("unknown"),
+            coverage: String::from("inconnue"),
+            indexed_items: 0,
+        }
+    }
 }
 
 /// Résultat ou ressource de connaissance projeté.
@@ -95,9 +105,17 @@ pub struct KnowledgeState {
     pub selected: usize,
     /// Affectations `Pin`/`Scope`/`Watch` actives.
     pub assignments: Vec<String>,
-    /// Décisions `DiscoveryReceipt` (`reuse`/`create`).
+    /// Décisions `DiscoveryReceipt`.
     pub discovery_receipts: Vec<String>,
-    /// Dernière commande suivie (`DeclareWorkIntent`, `RecordDiscoveryDecision`, `RefreshResource`).
+    /// Intention active `(intent_id, intent_revision)`.
+    pub active_intent: Option<(Uuid, u64)>,
+    /// Dernière recherche enregistrée (`query_id`).
+    pub last_query_id: Option<Uuid>,
+    /// Révision attendue du catalogue de découverte.
+    pub catalog_revision: u64,
+    /// Demande de confirmation explicite en attente (`DeclareWorkIntent`, `DiscoverResources`, `RecordDiscoveryDecision`).
+    pub pending_confirm: Option<PendingConfirmation>,
+    /// Dernière commande suivie.
     pub tracked_command: Option<TrackedMutation>,
 }
 
@@ -108,6 +126,20 @@ impl KnowledgeState {
         key: KeyEvent,
         transport: Transport<'_>,
     ) -> KeyFlow {
+        if !matches!(
+            step_confirmation(
+                &mut state.spaces.knowledge.pending_confirm,
+                key,
+                &state.connection,
+                state.authority_generation,
+                &mut state.spaces.knowledge.tracked_command,
+                transport,
+                &mut state.status_line,
+            ),
+            ConfirmStep::NonePending
+        ) {
+            return KeyFlow::Handled;
+        }
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -116,11 +148,11 @@ impl KnowledgeState {
         }
         let kn = &mut state.spaces.knowledge;
         match key.code {
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 kn.pane = kn.pane.next();
                 KeyFlow::Handled
             }
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
                 kn.pane = kn.pane.prev();
                 KeyFlow::Handled
             }
@@ -155,15 +187,24 @@ impl KnowledgeState {
                 );
                 if sent {
                     state.spaces.knowledge.load_state = SpaceLoadState::Loading;
-                    state.status_line = String::from("Knowledge : recherche index et provenance…");
+                    state.status_line =
+                        String::from("Knowledge : recherche index et provenance...");
                 } else {
                     state.status_line =
                         String::from("Transport indisponible : recherche Knowledge non émise");
                 }
                 KeyFlow::Handled
             }
+            KeyCode::Char('w') => {
+                queue_declare_work_intent(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('s') => {
+                queue_discover_resources(state);
+                KeyFlow::Handled
+            }
             KeyCode::Char('d') => {
-                record_reuse_decision(state, transport);
+                queue_discovery_decision(state);
                 KeyFlow::Handled
             }
             _ => KeyFlow::Unhandled,
@@ -175,6 +216,14 @@ impl KnowledgeState {
         if let Some(tracked) = self.tracked_command.as_mut()
             && tracked.apply_backend_update(update)
         {
+            if let BackendUpdate::Receipt { receipt } = update {
+                if tracked.operation == OperationName::DeclareWorkIntent.as_str() {
+                    self.active_intent =
+                        Some((receipt.aggregate_id, receipt.new_revision.as_u64().max(1)));
+                } else if tracked.operation == OperationName::DiscoverResources.as_str() {
+                    self.last_query_id = Some(receipt.aggregate_id);
+                }
+            }
             return Some(tracked.status_line());
         }
         match update {
@@ -223,16 +272,19 @@ impl KnowledgeState {
                         status: idx
                             .get("status")
                             .and_then(Value::as_str)
-                            .map_or_else(|| String::from("ready"), sanitize_single_line),
+                            .map_or_else(|| String::from("unknown"), sanitize_single_line),
                         coverage: idx
                             .get("coverage")
                             .and_then(Value::as_str)
-                            .map_or_else(|| String::from("complète"), sanitize_single_line),
+                            .map_or_else(|| String::from("inconnue"), sanitize_single_line),
                         indexed_items: usize::try_from(
                             idx.get("count").and_then(Value::as_u64).unwrap_or(0),
                         )
                         .unwrap_or(usize::MAX),
                     };
+                }
+                if let Some(rev) = result.get("catalog_revision").and_then(Value::as_u64) {
+                    self.catalog_revision = rev;
                 }
                 if let Some(arr) = result
                     .get("items")
@@ -258,11 +310,11 @@ impl KnowledgeState {
                             provenance: item
                                 .get("provenance")
                                 .and_then(Value::as_str)
-                                .map_or_else(|| String::from("locale"), sanitize_single_line),
+                                .map_or_else(|| String::from("inconnue"), sanitize_single_line),
                             freshness: item
                                 .get("freshness")
                                 .and_then(Value::as_str)
-                                .map_or_else(|| String::from("fresh"), sanitize_single_line),
+                                .map_or_else(|| String::from("unknown"), sanitize_single_line),
                             preview: item
                                 .get("preview")
                                 .and_then(Value::as_str)
@@ -296,6 +348,12 @@ impl KnowledgeState {
                 if let Some(summary) = result.get("decision").and_then(Value::as_str) {
                     self.discovery_receipts.push(sanitize_single_line(summary));
                 }
+                if let Some(rev) = result
+                    .get("expected_catalog_revision")
+                    .and_then(Value::as_u64)
+                {
+                    self.catalog_revision = rev;
+                }
                 None
             }
             _ => None,
@@ -303,49 +361,174 @@ impl KnowledgeState {
     }
 }
 
-fn record_reuse_decision(state: &mut TuiState, transport: Transport<'_>) {
-    let Some(item) = state
+fn queue_declare_work_intent(state: &mut TuiState) {
+    let Some(project_id) = state.spaces.overview.selected_project else {
+        state.status_line = String::from("DeclareWorkIntent requiert un projet sélectionné");
+        return;
+    };
+    let intent_id = crate::backend::fresh_uuid();
+    let objective = if state.filter_query.trim().is_empty() {
+        String::from("Vérifier les ressources existantes avant création")
+    } else {
+        sanitize_single_line(state.filter_query.trim())
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("category"),
+        Value::String(String::from("document")),
+    );
+    payload.insert(String::from("objective"), Value::String(objective.clone()));
+    payload.insert(
+        String::from("mission_id"),
+        state
+            .spaces
+            .overview
+            .selected_mission
+            .map_or(Value::Null, |m| Value::String(m.to_string())),
+    );
+    payload.insert(String::from("constraints"), Value::Array(Vec::new()));
+    payload.insert(String::from("deadline_at"), Value::Null);
+
+    let confirm = PendingConfirmation::new(
+        OperationName::DeclareWorkIntent,
+        format!("intent {intent_id}"),
+        format!("Déclarer une intention pré-création : {objective}"),
+        Some(project_id),
+        intent_id,
+        Revision::INITIAL,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.knowledge.pending_confirm = Some(confirm);
+}
+
+fn queue_discover_resources(state: &mut TuiState) {
+    let Some(project_id) = state.spaces.overview.selected_project else {
+        state.status_line = String::from("DiscoverResources requiert un projet sélectionné");
+        return;
+    };
+    let Some((intent_id, intent_revision)) = state.spaces.knowledge.active_intent else {
+        state.status_line =
+            String::from("DiscoverResources requiert d'abord DeclareWorkIntent ('w')");
+        return;
+    };
+    let query_text = if state.filter_query.trim().is_empty() {
+        String::from("*")
+    } else {
+        sanitize_single_line(state.filter_query.trim())
+    };
+    let query_id = crate::backend::fresh_uuid();
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("intent_id"),
+        Value::String(intent_id.to_string()),
+    );
+    payload.insert(
+        String::from("intent_revision"),
+        Value::from(intent_revision),
+    );
+    payload.insert(
+        String::from("resource_kinds"),
+        json!(["document", "function"]),
+    );
+    payload.insert(String::from("query"), Value::String(query_text.clone()));
+    payload.insert(
+        String::from("scope"),
+        json!({
+            "project_id": project_id,
+            "repo_ids": [],
+            "source_binding_ids": [],
+            "registry_scopes": ["project", "global"]
+        }),
+    );
+    payload.insert(String::from("consumer_context_ref"), Value::Null);
+    payload.insert(String::from("include_unmerged"), Value::Bool(false));
+    payload.insert(
+        String::from("required_freshness"),
+        Value::String(String::from("current_or_explicitly_partial")),
+    );
+    payload.insert(String::from("limit"), Value::from(20u64));
+    payload.insert(String::from("opaque_cursor"), Value::Null);
+
+    let confirm = PendingConfirmation::new(
+        OperationName::DiscoverResources,
+        format!("query {query_id} ({query_text})"),
+        "Exécuter une recherche Discovery durable rattachée à l'intention active",
+        Some(project_id),
+        query_id,
+        Revision::INITIAL,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.knowledge.pending_confirm = Some(confirm);
+}
+
+fn queue_discovery_decision(state: &mut TuiState) {
+    let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
+    let Some((intent_id, intent_revision)) = state.spaces.knowledge.active_intent else {
+        state.status_line = String::from(
+            "RecordDiscoveryDecision requiert DeclareWorkIntent ('w') puis DiscoverResources ('s')",
+        );
+        return;
+    };
+    let Some(query_id) = state.spaces.knowledge.last_query_id else {
+        state.status_line = String::from(
+            "RecordDiscoveryDecision requiert un query_id issu de DiscoverResources ('s')",
+        );
+        return;
+    };
+    let receipt_id = crate::backend::fresh_uuid();
+    let justification = state
         .spaces
         .knowledge
         .items
         .get(state.spaces.knowledge.selected)
-        .cloned()
-    else {
-        state.status_line = String::from("Aucune ressource sélectionnée pour DiscoveryReceipt");
-        return;
-    };
+        .map_or_else(
+            || String::from("Décision pré-création confirmée après inspection"),
+            |it| format!("Validation décision sur {}", it.id),
+        );
+
     let mut payload = Map::new();
-    payload.insert(String::from("target_id"), Value::String(item.id.clone()));
+    payload.insert(
+        String::from("intent_id"),
+        Value::String(intent_id.to_string()),
+    );
+    payload.insert(
+        String::from("intent_revision"),
+        Value::from(intent_revision),
+    );
+    payload.insert(String::from("query_ids"), json!([query_id]));
+    payload.insert(
+        String::from("purpose"),
+        Value::String(String::from("pre_creation")),
+    );
     payload.insert(
         String::from("decision"),
-        Value::String(String::from("reuse")),
+        Value::String(String::from("create")),
     );
+    payload.insert(String::from("strategy"), Value::String(String::from("new")));
+    payload.insert(String::from("candidate_ids"), Value::Array(Vec::new()));
+    payload.insert(String::from("justification"), Value::String(justification));
+    payload.insert(String::from("target_resource_id"), Value::Null);
+    payload.insert(String::from("target_version_ref"), Value::Null);
+    payload.insert(String::from("supersedes_receipt_id"), Value::Null);
+    payload.insert(String::from("creation_use_id"), Value::Null);
     payload.insert(
-        String::from("strategy"),
-        Value::String(String::from("use_existing")),
+        String::from("expected_catalog_revision"),
+        Value::from(state.spaces.knowledge.catalog_revision),
     );
-    let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-    let aggregate_id = resolve_aggregate_id(Some(&item.id), project_id);
-    match dispatch_tracked_command(
-        &state.connection,
-        state.authority_generation,
-        state.spaces.knowledge.tracked_command.as_ref(),
-        transport,
-        CommandTarget {
-            operation: OperationName::RecordDiscoveryDecision,
-            label: item.id,
-            project_id,
-            aggregate_id,
-            expected_revision: Revision::INITIAL,
-        },
+
+    let confirm = PendingConfirmation::new(
+        OperationName::RecordDiscoveryDecision,
+        format!("receipt {receipt_id}"),
+        "Enregistrer le reçu durable pre_creation/create/new dans le catalogue",
+        project_id,
+        receipt_id,
+        Revision::INITIAL,
         payload,
-    ) {
-        DispatchAttempt::Sent(tracked) => {
-            state.status_line = tracked.status_line();
-            state.spaces.knowledge.tracked_command = Some(*tracked);
-        }
-        DispatchAttempt::Blocked(reason) => state.status_line = reason,
-    }
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.knowledge.pending_confirm = Some(confirm);
 }
 
 /// Dessine l'espace `Knowledge` (`120x40` multi-panneaux, `80x24` compact).
@@ -387,7 +570,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     draw_hints_bar(
         frame,
         hints,
-        "h/l: panneau · j/k: sélection · r: SearchKnowledge · d: DiscoveryReceipt reuse · i: détail",
+        "h/l/Tab: panneau · j/k: sélection · r: SearchKnowledge · w: WorkIntent · s: Discover · d: Decision",
         caps,
     );
 }
@@ -481,7 +664,7 @@ fn draw_narrow(
 
 fn preview_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
     let idx_status = if kn.index_status.status.is_empty() {
-        "non lu"
+        "unknown"
     } else {
         &kn.index_status.status
     };
@@ -518,9 +701,19 @@ fn scope_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
         lines.push(Line::from(format!("  - {a}")));
     }
     lines.push(Line::from(format!(
-        "DiscoveryReceipts : {}",
-        kn.discovery_receipts.len()
+        "DiscoveryReceipts : {} (cat rev {})",
+        kn.discovery_receipts.len(),
+        kn.catalog_revision
     )));
+    if let Some((intent_id, rev)) = kn.active_intent {
+        lines.push(Line::from(format!("Intention : {intent_id} (rev {rev})")));
+    }
+    if let Some(qid) = kn.last_query_id {
+        lines.push(Line::from(format!("Recherche : {qid}")));
+    }
+    if let Some(confirm) = &kn.pending_confirm {
+        lines.push(Line::from(confirm.banner_line()));
+    }
     if let Some(tracked) = &kn.tracked_command {
         lines.push(Line::from(tracked.status_line()));
     }
@@ -530,10 +723,10 @@ fn scope_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
 /// Lignes de `Knowledge` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let kn = &state.spaces.knowledge;
-    let mut lines = vec![
-        Line::from("Espace : Knowledge"),
-        Line::from(format!("État Knowledge : {}", kn.load_state.summary())),
-    ];
+    let mut lines = vec![Line::from(format!(
+        "État Knowledge : {}",
+        kn.load_state.summary()
+    ))];
     for (idx, it) in kn.items.iter().enumerate() {
         let mark = if idx == kn.selected { "> " } else { "  " };
         lines.push(Line::from(format!(

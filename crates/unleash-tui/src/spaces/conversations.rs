@@ -10,15 +10,15 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
-use unleash_protocol::OperationName;
+use unleash_protocol::{OperationName, ReceiptState};
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
-    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
-    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
-    split_space_frame, split_wide_columns,
+    ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
+    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
+    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
+    step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{InputMode, TuiState};
@@ -118,7 +118,7 @@ pub struct ConversationsState {
     /// Brouillon local conservé hors ligne sans soumission silencieuse (`PAR-CONVERSATIONS-05`).
     pub draft_message: String,
     /// Confirmation explicite exigée avant d'émettre une décision ou un message.
-    pub pending_decision_confirm: Option<String>,
+    pub pending_confirm: Option<PendingConfirmation>,
     /// Dernière commande suivie (`SendHumanMessage`, `RecordMissionDecision`).
     pub tracked_command: Option<TrackedMutation>,
 }
@@ -130,6 +130,20 @@ impl ConversationsState {
         key: KeyEvent,
         transport: Transport<'_>,
     ) -> KeyFlow {
+        if !matches!(
+            step_confirmation(
+                &mut state.spaces.conversations.pending_confirm,
+                key,
+                &state.connection,
+                state.authority_generation,
+                &mut state.spaces.conversations.tracked_command,
+                transport,
+                &mut state.status_line,
+            ),
+            ConfirmStep::NonePending
+        ) {
+            return KeyFlow::Handled;
+        }
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -138,11 +152,11 @@ impl ConversationsState {
         }
         let conv = &mut state.spaces.conversations;
         match key.code {
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 conv.pane = conv.pane.next();
                 KeyFlow::Handled
             }
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
                 conv.pane = conv.pane.prev();
                 KeyFlow::Handled
             }
@@ -205,25 +219,12 @@ impl ConversationsState {
                 KeyFlow::Handled
             }
             KeyCode::Char('c') => {
-                confirm_decision(state, transport);
+                queue_confirm_decision(state);
                 KeyFlow::Handled
             }
             KeyCode::Char('s') => {
-                send_draft_message(state, transport);
+                queue_send_draft_message(state);
                 KeyFlow::Handled
-            }
-            KeyCode::Esc => {
-                if state
-                    .spaces
-                    .conversations
-                    .pending_decision_confirm
-                    .take()
-                    .is_some()
-                {
-                    state.status_line = String::from("Confirmation de décision annulée");
-                    return KeyFlow::Handled;
-                }
-                KeyFlow::Unhandled
             }
             _ => KeyFlow::Unhandled,
         }
@@ -234,6 +235,14 @@ impl ConversationsState {
         if let Some(tracked) = self.tracked_command.as_mut()
             && tracked.apply_backend_update(update)
         {
+            if tracked.operation == OperationName::SendHumanMessage.as_str()
+                && matches!(
+                    update,
+                    BackendUpdate::Receipt { receipt } if receipt.state == ReceiptState::Completed
+                )
+            {
+                self.draft_message.clear();
+            }
             return Some(tracked.status_line());
         }
         match update {
@@ -403,7 +412,7 @@ impl ConversationsState {
     }
 }
 
-fn confirm_decision(state: &mut TuiState, transport: Transport<'_>) {
+fn queue_confirm_decision(state: &mut TuiState) {
     let Some(dec) = state
         .spaces
         .conversations
@@ -414,23 +423,6 @@ fn confirm_decision(state: &mut TuiState, transport: Transport<'_>) {
         state.status_line = String::from("Aucune décision sélectionnée à confirmer");
         return;
     };
-    if state
-        .spaces
-        .conversations
-        .pending_decision_confirm
-        .as_deref()
-        != Some(&dec.decision_id)
-    {
-        state.spaces.conversations.pending_decision_confirm = Some(dec.decision_id.clone());
-        state.status_line = format!(
-            "Confirmation explicite : rappuyer 'c' pour approuver {} {} (rev {})",
-            dec.target_kind,
-            dec.target_id,
-            dec.revision.as_u64()
-        );
-        return;
-    }
-    state.spaces.conversations.pending_decision_confirm = None;
     let op = if dec.target_kind == "goal" {
         OperationName::RecordGoalDecision
     } else {
@@ -447,29 +439,20 @@ fn confirm_decision(state: &mut TuiState, transport: Transport<'_>) {
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = resolve_aggregate_id(Some(&dec.target_id), project_id);
-    match dispatch_tracked_command(
-        &state.connection,
-        state.authority_generation,
-        state.spaces.conversations.tracked_command.as_ref(),
-        transport,
-        CommandTarget {
-            operation: op,
-            label: dec.target_id,
-            project_id,
-            aggregate_id,
-            expected_revision: dec.revision,
-        },
+    let confirm = PendingConfirmation::new(
+        op,
+        format!("{} {}", dec.target_kind, dec.target_id),
+        "Enregistrer l'approbation humaine explicite",
+        project_id,
+        aggregate_id,
+        dec.revision,
         payload,
-    ) {
-        DispatchAttempt::Sent(tracked) => {
-            state.status_line = tracked.status_line();
-            state.spaces.conversations.tracked_command = Some(*tracked);
-        }
-        DispatchAttempt::Blocked(reason) => state.status_line = reason,
-    }
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.conversations.pending_confirm = Some(confirm);
 }
 
-fn send_draft_message(state: &mut TuiState, transport: Transport<'_>) {
+fn queue_send_draft_message(state: &mut TuiState) {
     let draft = state.spaces.conversations.draft_message.trim().to_owned();
     if draft.is_empty() {
         state.status_line = String::from("Brouillon vide : saisir avec 'e' avant 's'");
@@ -493,27 +476,17 @@ fn send_draft_message(state: &mut TuiState, transport: Transport<'_>) {
     payload.insert(String::from("body"), Value::String(draft));
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = resolve_aggregate_id(Some(&thread.thread_id), project_id);
-
-    match dispatch_tracked_command(
-        &state.connection,
-        state.authority_generation,
-        state.spaces.conversations.tracked_command.as_ref(),
-        transport,
-        CommandTarget {
-            operation: OperationName::SendHumanMessage,
-            label: thread.thread_id,
-            project_id,
-            aggregate_id,
-            expected_revision: thread.revision,
-        },
+    let confirm = PendingConfirmation::new(
+        OperationName::SendHumanMessage,
+        thread.thread_id,
+        "Envoyer le message brouillon (conservé localement jusqu'à Completed)",
+        project_id,
+        aggregate_id,
+        thread.revision,
         payload,
-    ) {
-        DispatchAttempt::Sent(tracked) => {
-            state.status_line = tracked.status_line();
-            state.spaces.conversations.tracked_command = Some(*tracked);
-        }
-        DispatchAttempt::Blocked(reason) => state.status_line = reason,
-    }
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.conversations.pending_confirm = Some(confirm);
 }
 
 /// Dessine l'espace `Conversations` (Missions, Threads `N+2/N+1`, Décisions & Alertes).
@@ -649,14 +622,17 @@ fn message_lines(conv: &ConversationsState) -> Vec<Line<'static>> {
             lines.push(Line::from(format!("[{}] {}{cites}", msg.author, msg.body)));
         }
     }
-    lines.push(Line::from(format!(
-        "Brouillon local (conservé hors ligne) : {}",
-        if conv.draft_message.is_empty() {
-            "(vide)"
-        } else {
-            &conv.draft_message
+    if conv.draft_message.is_empty() {
+        lines.push(Line::from("Brouillon local (conservé hors ligne) : (vide)"));
+    } else {
+        lines.push(Line::from("Brouillon local (conservé hors ligne) :"));
+        for raw_line in conv.draft_message.split('\n').take(12) {
+            lines.push(Line::from(format!(
+                "  | {}",
+                sanitize_single_line(raw_line)
+            )));
         }
-    )));
+    }
     if let Some(tracked) = &conv.tracked_command {
         lines.push(Line::from(tracked.status_line()));
     }
@@ -679,10 +655,8 @@ fn decision_alert_lines(conv: &ConversationsState) -> Vec<Line<'static>> {
             dec.revision.as_u64()
         )));
     }
-    if let Some(pending) = &conv.pending_decision_confirm {
-        lines.push(Line::from(format!(
-            "[ATTENTE] Confirmation requise sur {pending} ('c' pour valider, Esc annuler)"
-        )));
+    if let Some(confirm) = &conv.pending_confirm {
+        lines.push(Line::from(confirm.banner_line()));
     }
     lines.push(Line::from(format!(
         "Alertes actives : {}",
@@ -698,7 +672,6 @@ fn decision_alert_lines(conv: &ConversationsState) -> Vec<Line<'static>> {
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let conv = &state.spaces.conversations;
     let mut lines = vec![
-        Line::from("Espace : Conversations"),
         Line::from(format!(
             "État Conversations : {}",
             conv.load_state.summary()

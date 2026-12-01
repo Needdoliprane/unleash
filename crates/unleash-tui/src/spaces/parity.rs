@@ -5,6 +5,8 @@
 //! Toute la table est embarquée à la compilation : le produit ne lit jamais `.claude/`
 //! à l'exécution (`INV-*`).
 
+use std::collections::BTreeSet;
+
 use unleash_protocol::{OperationKind, OperationName};
 
 use crate::state::{PaletteCommand, Space};
@@ -2560,12 +2562,15 @@ pub fn validate_registry_consistency() -> Result<(), String> {
     Ok(())
 }
 
-/// Construit les entrées de la palette de commandes : les 11 raccourcis directs initiaux
-/// suivis des 58 groupes `PAR-*` pour garantir zéro régression de navigation clavier.
+/// Construit les entrées de la palette de commandes : les 11 raccourcis directs initiaux,
+/// les 58 entrées primaires `PAR-*` puis l'ensemble des 200 opérations exposées rattachées
+/// à leur espace et groupe de parité.
 #[must_use]
 pub fn build_palette_entries(fixture: bool) -> Vec<PaletteCommand> {
     let mut entries = quick_palette_entries(fixture);
+    let mut seen_group_ops = BTreeSet::new();
     for group in PARITY_GROUPS {
+        seen_group_ops.insert(group.primary_operation.as_str());
         entries.push(PaletteCommand {
             operation: group.primary_operation,
             label: group.palette_label,
@@ -2574,6 +2579,20 @@ pub fn build_palette_entries(fixture: bool) -> Vec<PaletteCommand> {
             par_group: Some(group.id),
             ipc_name: operation_to_ipc_name(group.primary_operation),
         });
+    }
+    for group in PARITY_GROUPS {
+        for po in group.operations {
+            if seen_group_ops.insert(po.operation.as_str()) {
+                entries.push(PaletteCommand {
+                    operation: po.operation,
+                    label: po.operation.as_str(),
+                    space: group.space,
+                    shortcut: group.shortcut,
+                    par_group: Some(group.id),
+                    ipc_name: po.ipc_name,
+                });
+            }
+        }
     }
     entries
 }

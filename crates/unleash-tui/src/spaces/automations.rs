@@ -1,28 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Sous-vue `Automations` intégrée dans `Space::Workflows` (`PAR-AUTOMATION-01..04`,
-//! `PAR-WORKFLOWS-01..04`) : catalogue `Q-20` (6 templates dont `template.reconcile-csv`),
-//! validation de données `CSV` immuables, évaluation `dry-run` explicite et distinction stricte
-//! entre Replay sans modèle (`model_policy=forbidden`) et Supervision par blocs (`allowed_bounded` +
-//! checkpoints + reprise étape humaine via `AcceptStep`).
+//! `PAR-WORKFLOWS-01..04`) : catalogue `Q-20` partagé (6 templates dont `template.reconcile-csv`),
+//! validation de données `CSV` immuables, évaluation `dry-run` explicite, cycle brouillon/validation/
+//! publication workflow (`CreateWorkflowDraft`, `SaveWorkflowDraft`, `ValidateWorkflowDraft`,
+//! `PublishWorkflowVersion`) et distinction stricte Replay sans modèle (`model_policy=forbidden`) vs
+//! Supervision par blocs (`allowed_bounded` + checkpoints + `AcceptStep`).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::OperationName;
 
 use crate::backend::BackendUpdate;
+use crate::editor::TuiEditor;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
-    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
-    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
-    split_space_frame, split_wide_columns,
+    ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
+    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
+    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
+    step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
-use crate::state::TuiState;
+use crate::state::{FocusPane, InputMode, TuiState};
 
 /// Panneau actif dans la sous-vue `Automations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,7 +32,7 @@ pub enum AutomationsPane {
     /// Catalogue `Q-20` (6 gabarits dont `template.reconcile-csv`).
     #[default]
     TemplatesQ20,
-    /// Brouillons et révisions de données `CSV`.
+    /// Brouillons workflow/automation et révisions de données `CSV`.
     DraftsAndCsv,
     /// Évaluation `dry-run`, mode Replay/Supervision et checkpoints humains.
     DryRunAndCheckpoints,
@@ -96,9 +98,11 @@ pub struct CatalogTemplateQ20 {
     pub default_recommended: bool,
     /// Détail des prérequis ou checkpoints.
     pub details: &'static str,
+    /// Prérequis manquants par défaut sur un profil vierge.
+    pub default_missing: &'static [&'static str],
 }
 
-/// Les 6 templates `Q-20` canoniques (`guided-automation-experience.md`).
+/// Les 6 templates `Q-20` canoniques partagés entre `Overview` et `Workflows / Automations`.
 pub const Q20_CATALOG: [CatalogTemplateQ20; 6] = [
     CatalogTemplateQ20 {
         id: "template.reconcile-csv",
@@ -106,6 +110,7 @@ pub const Q20_CATALOG: [CatalogTemplateQ20; 6] = [
         policy: AutomationModelPolicy::Forbidden,
         default_recommended: true,
         details: "Recommandé par défaut · 0 dépôt, 0 agent, 0 appel modèle",
+        default_missing: &[],
     },
     CatalogTemplateQ20 {
         id: "template.replay-rows",
@@ -113,6 +118,7 @@ pub const Q20_CATALOG: [CatalogTemplateQ20; 6] = [
         policy: AutomationModelPolicy::Forbidden,
         default_recommended: false,
         details: "Requiert procédure publiée (et runtime navigateur si cible web)",
+        default_missing: &["Procédure publiée"],
     },
     CatalogTemplateQ20 {
         id: "template.supervised-report",
@@ -120,6 +126,7 @@ pub const Q20_CATALOG: [CatalogTemplateQ20; 6] = [
         policy: AutomationModelPolicy::AllowedBounded,
         default_recommended: false,
         details: "Checkpoints déclarés · plafond 1 appel / 1 USD · requiert fournisseur",
+        default_missing: &["Fournisseur actif"],
     },
     CatalogTemplateQ20 {
         id: "template.learn-browser",
@@ -127,6 +134,7 @@ pub const Q20_CATALOG: [CatalogTemplateQ20; 6] = [
         policy: AutomationModelPolicy::AllowedBounded,
         default_recommended: false,
         details: "Budget conception 2 USD · requiert fournisseur et runtime navigateur",
+        default_missing: &["Fournisseur actif", "Runtime navigateur"],
     },
     CatalogTemplateQ20 {
         id: "template.dev-merge-only",
@@ -134,6 +142,7 @@ pub const Q20_CATALOG: [CatalogTemplateQ20; 6] = [
         policy: AutomationModelPolicy::AllowedBounded,
         default_recommended: false,
         details: "Requiert dépôt enregistré · aucun test/audit non demandé",
+        default_missing: &["Dépôt enregistré"],
     },
     CatalogTemplateQ20 {
         id: "template.dev-feature",
@@ -141,8 +150,96 @@ pub const Q20_CATALOG: [CatalogTemplateQ20; 6] = [
         policy: AutomationModelPolicy::AllowedBounded,
         default_recommended: false,
         details: "Requiert dépôt enregistré",
+        default_missing: &["Dépôt enregistré"],
     },
 ];
+
+/// Entrée dynamique du catalogue `Q-20` alimentée par `ListGuidedTemplates`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuidedTemplateEntry {
+    /// Identifiant canonique (`template.reconcile-csv`, etc.).
+    pub id: String,
+    /// Titre lisible.
+    pub title: String,
+    /// Politique de modèle (`forbidden` ou `allowed_bounded`).
+    pub model_policy: String,
+    /// Indique si ce template est recommandé par défaut sur un profil vierge.
+    pub recommended_default: bool,
+    /// Détail ou notes de politique/plafond.
+    pub details: String,
+    /// Prérequis éventuellement manquants (jamais masqués).
+    pub missing_prerequisites: Vec<String>,
+}
+
+/// Construit le catalogue `Q-20` initial à partir de l'unique table canonique [`Q20_CATALOG`].
+#[must_use]
+pub fn default_q20_templates() -> Vec<GuidedTemplateEntry> {
+    Q20_CATALOG
+        .iter()
+        .map(|tpl| GuidedTemplateEntry {
+            id: tpl.id.to_owned(),
+            title: tpl.summary.to_owned(),
+            model_policy: tpl.policy.as_str().to_owned(),
+            recommended_default: tpl.default_recommended,
+            details: tpl.details.to_owned(),
+            missing_prerequisites: tpl
+                .default_missing
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        })
+        .collect()
+}
+
+/// Analyse la réponse `ListGuidedTemplates` sans jamais supposer d'éléments manquants.
+pub(crate) fn parse_guided_templates(result: &Value) -> Option<Vec<GuidedTemplateEntry>> {
+    let arr = result
+        .get("templates")
+        .and_then(Value::as_array)
+        .or_else(|| result.as_array())?;
+    let parsed: Vec<GuidedTemplateEntry> = arr
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("template_id").and_then(Value::as_str)?;
+            let title = item.get("title").and_then(Value::as_str).unwrap_or(id);
+            let model_policy = item
+                .get("model_policy")
+                .and_then(Value::as_str)
+                .unwrap_or("forbidden");
+            let recommended = item
+                .get("recommended")
+                .and_then(Value::as_bool)
+                .unwrap_or(id == "template.reconcile-csv");
+            let details = item
+                .get("details")
+                .and_then(Value::as_str)
+                .unwrap_or("Catalogue Q-20 lu depuis le daemon");
+            let missing = item
+                .get("missing_prerequisites")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(sanitize_single_line)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(GuidedTemplateEntry {
+                id: sanitize_single_line(id),
+                title: sanitize_single_line(title),
+                model_policy: sanitize_single_line(model_policy),
+                recommended_default: recommended,
+                details: sanitize_single_line(details),
+                missing_prerequisites: missing,
+            })
+        })
+        .collect();
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
 
 /// Résultat d'évaluation `dry-run` ou de validation de données `CSV`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,14 +256,49 @@ pub struct DryRunSummary {
     pub revision: Revision,
 }
 
-/// État complet de la sous-vue `Automations` (Q-20, CSV, Replay vs Supervision).
+/// État courant d'un brouillon de workflow `F006` (`CreateWorkflowDraft`..`PublishWorkflowVersion`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowDraftState {
+    /// Identifiant du draft créé (`DraftId`).
+    pub draft_id: Option<String>,
+    /// Révision courante du draft (`1+`).
+    pub draft_revision: Revision,
+    /// Texte YAML/JSON édité dans `TuiEditor`.
+    pub draft_text: String,
+    /// Identifiant logique cible pour publication (`workflow_id`).
+    pub workflow_id: String,
+    /// Dernier identifiant de rapport de validation valide (`validation_report_id`).
+    pub validation_report_id: Option<String>,
+    /// Digest normalisé du rapport de validation.
+    pub normalized_digest: Option<String>,
+    /// Statut de la validation (`valid`, `invalid`, `non validé`).
+    pub validation_status: String,
+}
+
+impl Default for WorkflowDraftState {
+    fn default() -> Self {
+        Self {
+            draft_id: None,
+            draft_revision: Revision::INITIAL,
+            draft_text: String::from("workflow_id: demo.workflow\nsteps: []\n"),
+            workflow_id: String::from("demo.workflow"),
+            validation_report_id: None,
+            normalized_digest: None,
+            validation_status: String::from("non validé"),
+        }
+    }
+}
+
+/// État complet de la sous-vue `Automations` (Q-20, CSV, Replay vs Supervision, Draft workflow).
 #[derive(Debug)]
 pub struct AutomationsState {
     /// État de projection.
     pub load_state: SpaceLoadState,
     /// Panneau focalisé.
     pub pane: AutomationsPane,
-    /// Index sélectionné dans `Q20_CATALOG`.
+    /// Catalogue dynamique `Q-20` alimenté par `ListGuidedTemplates`.
+    pub templates: Vec<GuidedTemplateEntry>,
+    /// Index sélectionné dans `templates`.
     pub selected_template: usize,
     /// Procédures publiées lues par `SearchAutomations`.
     pub published_automations: Vec<String>,
@@ -176,6 +308,10 @@ pub struct AutomationsState {
     pub csv_diagnostics: Vec<String>,
     /// Dernière évaluation `dry-run` ou checkpoint humain en attente.
     pub dry_run: Option<DryRunSummary>,
+    /// Brouillon workflow `F006` courant pour `Create`/`Save`/`Validate`/`PublishWorkflowVersion`.
+    pub workflow_draft: WorkflowDraftState,
+    /// Demande de confirmation explicite en attente (`y`/`Entrée`).
+    pub pending_confirm: Option<PendingConfirmation>,
     /// Dernière commande suivie.
     pub tracked_command: Option<TrackedMutation>,
 }
@@ -185,23 +321,69 @@ impl Default for AutomationsState {
         Self {
             load_state: SpaceLoadState::Ready,
             pane: AutomationsPane::TemplatesQ20,
+            templates: default_q20_templates(),
             selected_template: 0,
             published_automations: Vec::new(),
             csv_revision_digest: None,
             csv_diagnostics: Vec::new(),
             dry_run: None,
+            workflow_draft: WorkflowDraftState {
+                draft_id: None,
+                draft_revision: Revision::INITIAL,
+                draft_text: String::from("workflow_id: demo.workflow\nsteps: []\n"),
+                workflow_id: String::from("demo.workflow"),
+                validation_report_id: None,
+                normalized_digest: None,
+                validation_status: String::from("non validé"),
+            },
+            pending_confirm: None,
             tracked_command: None,
         }
     }
 }
 
 impl AutomationsState {
+    /// Retourne le gabarit `Q-20` actuellement sélectionné sans indexation directe.
+    #[must_use]
+    pub fn current_template(&self) -> Option<&GuidedTemplateEntry> {
+        self.templates
+            .get(self.selected_template)
+            .or_else(|| self.templates.first())
+    }
+
+    /// Synchronise le texte édité depuis `TuiEditor` au retour d'édition.
+    pub(crate) fn sync_draft_from_editor(&mut self, text: String) {
+        self.workflow_draft.draft_text = text;
+    }
+
     /// Gère les touches propres à la sous-vue `Automations`.
     pub(crate) fn handle_key(
         state: &mut TuiState,
         key: KeyEvent,
         transport: Transport<'_>,
     ) -> KeyFlow {
+        match step_confirmation(
+            &mut state.spaces.automations.pending_confirm,
+            key,
+            &state.connection,
+            state.authority_generation,
+            &mut state.spaces.automations.tracked_command,
+            transport,
+            &mut state.status_line,
+        ) {
+            ConfirmStep::Confirmed { tag, tracked } => {
+                if tag == "create_workflow_draft" {
+                    state.spaces.automations.workflow_draft.draft_id =
+                        Some(tracked.envelope.aggregate_id.to_string());
+                }
+                return KeyFlow::Handled;
+            }
+            ConfirmStep::Cancelled | ConfirmStep::Blocked | ConfirmStep::AwaitingDecision => {
+                return KeyFlow::Handled;
+            }
+            ConfirmStep::NonePending => {}
+        }
+
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -210,45 +392,58 @@ impl AutomationsState {
         }
         let auto = &mut state.spaces.automations;
         match key.code {
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 auto.pane = auto.pane.next();
                 KeyFlow::Handled
             }
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
                 auto.pane = auto.pane.prev();
                 KeyFlow::Handled
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                move_index(&mut auto.selected_template, Q20_CATALOG.len(), true);
+                move_index(&mut auto.selected_template, auto.templates.len(), true);
                 KeyFlow::Handled
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                move_index(&mut auto.selected_template, Q20_CATALOG.len(), false);
+                move_index(&mut auto.selected_template, auto.templates.len(), false);
                 KeyFlow::Handled
             }
             KeyCode::Char('r') => {
-                let project_id = state.spaces.overview.selected_project;
-                let sent = request_query(
-                    transport,
-                    OperationName::SearchAutomations,
-                    project_id,
-                    Map::new(),
+                refresh_automations(state, transport);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('e') => {
+                state.editor = TuiEditor::new(&state.spaces.automations.workflow_draft.draft_text);
+                state.spaces.automations.pane = AutomationsPane::DraftsAndCsv;
+                state.focus = FocusPane::Editor;
+                state.mode = InputMode::Editing;
+                state.status_line = String::from(
+                    "Workflows : édition brouillon (Esc: retour, brouillon conservé sans envoi)",
                 );
-                if sent {
-                    state.spaces.automations.load_state = SpaceLoadState::Loading;
-                    state.status_line = String::from("Automations : recherche du catalogue…");
-                } else {
-                    state.status_line =
-                        String::from("Transport indisponible : recherche Automations non émise");
-                }
+                KeyFlow::Handled
+            }
+            KeyCode::Char('n') => {
+                queue_create_or_save_draft(state, true);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('w') => {
+                queue_create_or_save_draft(state, false);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('b') => {
+                queue_validate_workflow_draft(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('p') => {
+                queue_publish_workflow_version(state);
                 KeyFlow::Handled
             }
             KeyCode::Char('d') => {
-                run_dry_run_evaluation(state, transport);
+                queue_dry_run_evaluation(state);
                 KeyFlow::Handled
             }
             KeyCode::Char('c') => {
-                accept_human_checkpoint(state, transport);
+                queue_accept_human_checkpoint(state);
                 KeyFlow::Handled
             }
             _ => KeyFlow::Unhandled,
@@ -260,6 +455,13 @@ impl AutomationsState {
         if let Some(tracked) = self.tracked_command.as_mut()
             && tracked.apply_backend_update(update)
         {
+            if let BackendUpdate::Receipt { receipt } = update
+                && (tracked.operation == OperationName::CreateWorkflowDraft.as_str()
+                    || tracked.operation == OperationName::SaveWorkflowDraft.as_str())
+            {
+                self.workflow_draft.draft_id = Some(receipt.aggregate_id.to_string());
+                self.workflow_draft.draft_revision = receipt.new_revision;
+            }
             return Some(tracked.status_line());
         }
         match update {
@@ -282,6 +484,8 @@ impl AutomationsState {
                     OperationName::SearchAutomations
                         | OperationName::GetAutomationEvaluation
                         | OperationName::GetAutomationDataRevision
+                        | OperationName::GetWorkflowDraft
+                        | OperationName::GetWorkflowValidation
                 ) =>
             {
                 let msg = format_ipc_error(error);
@@ -294,6 +498,14 @@ impl AutomationsState {
 
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
+            OperationName::ListGuidedTemplates => {
+                if let Some(parsed) = parse_guided_templates(result) {
+                    self.templates = parsed;
+                    self.selected_template = 0;
+                    self.load_state = SpaceLoadState::Ready;
+                }
+                None
+            }
             OperationName::SearchAutomations => {
                 if let Some(arr) = result
                     .get("items")
@@ -349,53 +561,223 @@ impl AutomationsState {
                 self.load_state = SpaceLoadState::Ready;
                 None
             }
+            OperationName::GetWorkflowDraft => {
+                if let Some(id) = result.get("draft_id").and_then(Value::as_str) {
+                    self.workflow_draft.draft_id = Some(sanitize_single_line(id));
+                }
+                if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
+                    self.workflow_draft.draft_revision = Revision::new(rev);
+                }
+                if let Some(text) = result.get("text").and_then(Value::as_str) {
+                    text.clone_into(&mut self.workflow_draft.draft_text);
+                }
+                self.load_state = SpaceLoadState::Ready;
+                None
+            }
+            OperationName::GetWorkflowValidation => {
+                self.workflow_draft.validation_report_id = result
+                    .get("validation_report_id")
+                    .and_then(Value::as_str)
+                    .map(sanitize_single_line);
+                self.workflow_draft.normalized_digest = result
+                    .get("normalized_digest")
+                    .and_then(Value::as_str)
+                    .map(sanitize_single_line);
+                if let Some(st) = result.get("status").and_then(Value::as_str) {
+                    self.workflow_draft.validation_status = sanitize_single_line(st);
+                }
+                self.load_state = SpaceLoadState::Ready;
+                None
+            }
             _ => None,
         }
     }
 }
 
-fn run_dry_run_evaluation(state: &mut TuiState, transport: Transport<'_>) {
-    let tpl = Q20_CATALOG
-        .get(state.spaces.automations.selected_template)
-        .unwrap_or(&Q20_CATALOG[0]);
+fn refresh_automations(state: &mut TuiState, transport: Transport<'_>) {
+    let project_id = state.spaces.overview.selected_project;
+    let sent = request_query(
+        transport,
+        OperationName::SearchAutomations,
+        project_id,
+        Map::new(),
+    );
+    let _ = request_query(
+        transport,
+        OperationName::ListGuidedTemplates,
+        None,
+        Map::new(),
+    );
+    if sent {
+        state.spaces.automations.load_state = SpaceLoadState::Loading;
+        state.status_line = String::from("Automations : recherche du catalogue...");
+    } else {
+        state.status_line =
+            String::from("Transport indisponible : recherche Automations non émise");
+    }
+}
+
+fn queue_create_or_save_draft(state: &mut TuiState, create: bool) {
+    let Some(project_id) = state.spaces.overview.selected_project else {
+        state.status_line = String::from("Create/SaveWorkflowDraft requiert un projet sélectionné");
+        return;
+    };
+    let draft = &state.spaces.automations.workflow_draft;
+    if create || draft.draft_id.is_none() {
+        let draft_id = crate::backend::fresh_uuid();
+        let mut payload = Map::new();
+        payload.insert(
+            String::from("source"),
+            json!({ "kind": "text", "text": draft.draft_text }),
+        );
+        let confirm = PendingConfirmation::new(
+            OperationName::CreateWorkflowDraft,
+            draft_id.to_string(),
+            "Créer un brouillon de workflow manuel (texte brut conservé sans exécution)",
+            Some(project_id),
+            draft_id,
+            Revision::INITIAL,
+            payload,
+        )
+        .with_tag("create_workflow_draft");
+        state.status_line = confirm.banner_line();
+        state.spaces.automations.pending_confirm = Some(confirm);
+        return;
+    }
+
+    let Some(draft_id_str) = draft.draft_id.clone() else {
+        return;
+    };
+    let aggregate_id = resolve_aggregate_id(Some(&draft_id_str), Some(project_id));
     let mut payload = Map::new();
     payload.insert(
-        String::from("template_id"),
-        Value::String(tpl.id.to_owned()),
+        String::from("text"),
+        Value::String(draft.draft_text.clone()),
     );
+    let confirm = PendingConfirmation::new(
+        OperationName::SaveWorkflowDraft,
+        draft_id_str,
+        "Enregistrer la nouvelle révision du brouillon workflow",
+        Some(project_id),
+        aggregate_id,
+        draft.draft_revision,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.automations.pending_confirm = Some(confirm);
+}
+
+fn queue_validate_workflow_draft(state: &mut TuiState) {
+    let Some(project_id) = state.spaces.overview.selected_project else {
+        state.status_line =
+            String::from("ValidateWorkflowDraft requiert un projet et un brouillon ('n')");
+        return;
+    };
+    let draft = &state.spaces.automations.workflow_draft;
+    let Some(draft_id) = draft.draft_id.clone() else {
+        state.status_line =
+            String::from("ValidateWorkflowDraft requiert d'abord CreateWorkflowDraft ('n')");
+        return;
+    };
+    let aggregate_id = resolve_aggregate_id(Some(&draft_id), Some(project_id));
+    let mut payload = Map::new();
+    payload.insert(String::from("draft_id"), Value::String(draft_id.clone()));
+    payload.insert(
+        String::from("draft_revision"),
+        Value::from(draft.draft_revision.as_u64().max(1)),
+    );
+    payload.insert(String::from("catalogue_snapshot_ref"), Value::Null);
+    let confirm = PendingConfirmation::new(
+        OperationName::ValidateWorkflowDraft,
+        draft_id,
+        "Compiler et produire un rapport WorkflowValidationProjection sans exécuter de run",
+        Some(project_id),
+        aggregate_id,
+        draft.draft_revision,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.automations.pending_confirm = Some(confirm);
+}
+
+fn queue_publish_workflow_version(state: &mut TuiState) {
+    let Some(project_id) = state.spaces.overview.selected_project else {
+        state.status_line = String::from("PublishWorkflowVersion requiert un projet sélectionné");
+        return;
+    };
+    let draft = &state.spaces.automations.workflow_draft;
+    let (Some(draft_id), Some(report_id), Some(digest)) = (
+        draft.draft_id.clone(),
+        draft.validation_report_id.clone(),
+        draft.normalized_digest.clone(),
+    ) else {
+        state.status_line = String::from(
+            "PublishWorkflowVersion requiert un rapport valide issu de ValidateWorkflowDraft ('b')",
+        );
+        return;
+    };
+    let aggregate_id = resolve_aggregate_id(Some(&draft_id), Some(project_id));
+    let mut payload = Map::new();
+    payload.insert(String::from("draft_id"), Value::String(draft_id));
+    payload.insert(
+        String::from("draft_revision"),
+        Value::from(draft.draft_revision.as_u64().max(1)),
+    );
+    payload.insert(
+        String::from("validation_report_id"),
+        Value::String(report_id),
+    );
+    payload.insert(String::from("normalized_digest"), Value::String(digest));
+    payload.insert(
+        String::from("workflow_id"),
+        Value::String(draft.workflow_id.clone()),
+    );
+    payload.insert(String::from("expected_previous_version"), Value::from(0u64));
+
+    let confirm = PendingConfirmation::new(
+        OperationName::PublishWorkflowVersion,
+        draft.workflow_id.clone(),
+        "Publier une version immuable du workflow validé",
+        Some(project_id),
+        aggregate_id,
+        draft.draft_revision,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.automations.pending_confirm = Some(confirm);
+}
+
+fn queue_dry_run_evaluation(state: &mut TuiState) {
+    let Some(tpl) = state.spaces.automations.current_template().cloned() else {
+        state.status_line = String::from("Aucun gabarit Q-20 sélectionné pour dry-run");
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert(String::from("template_id"), Value::String(tpl.id.clone()));
     payload.insert(
         String::from("target"),
         Value::String(String::from("fixture")),
     );
     payload.insert(
         String::from("model_policy"),
-        Value::String(tpl.policy.as_str().to_owned()),
+        Value::String(tpl.model_policy),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = resolve_aggregate_id(None, project_id);
-    match dispatch_tracked_command(
-        &state.connection,
-        state.authority_generation,
-        state.spaces.automations.tracked_command.as_ref(),
-        transport,
-        CommandTarget {
-            operation: OperationName::EvaluateAutomationDraft,
-            label: tpl.id.to_owned(),
-            project_id,
-            aggregate_id,
-            expected_revision: state.draft_base_revision,
-        },
+    let confirm = PendingConfirmation::new(
+        OperationName::EvaluateAutomationDraft,
+        tpl.id,
+        "Évaluer en dry-run sur cible fixture sans effet réel ni StartRun",
+        project_id,
+        aggregate_id,
+        state.draft_base_revision,
         payload,
-    ) {
-        DispatchAttempt::Sent(tracked) => {
-            state.status_line = tracked.status_line();
-            state.spaces.automations.tracked_command = Some(*tracked);
-        }
-        DispatchAttempt::Blocked(reason) => state.status_line = reason,
-    }
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.automations.pending_confirm = Some(confirm);
 }
 
-fn accept_human_checkpoint(state: &mut TuiState, transport: Transport<'_>) {
+fn queue_accept_human_checkpoint(state: &mut TuiState) {
     let Some(eval) = state.spaces.automations.dry_run.clone() else {
         state.status_line =
             String::from("Aucun checkpoint humain en attente (AUTOMATION_HUMAN_STEP_REQUIRED)");
@@ -408,26 +790,17 @@ fn accept_human_checkpoint(state: &mut TuiState, transport: Transport<'_>) {
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = resolve_aggregate_id(Some(&eval.draft_id), project_id);
-    match dispatch_tracked_command(
-        &state.connection,
-        state.authority_generation,
-        state.spaces.automations.tracked_command.as_ref(),
-        transport,
-        CommandTarget {
-            operation: OperationName::AcceptStep,
-            label: eval.draft_id,
-            project_id,
-            aggregate_id,
-            expected_revision: eval.revision,
-        },
+    let confirm = PendingConfirmation::new(
+        OperationName::AcceptStep,
+        eval.draft_id,
+        "Accepter explicitement l'étape humaine suspendue (AcceptStep)",
+        project_id,
+        aggregate_id,
+        eval.revision,
         payload,
-    ) {
-        DispatchAttempt::Sent(tracked) => {
-            state.status_line = tracked.status_line();
-            state.spaces.automations.tracked_command = Some(*tracked);
-        }
-        DispatchAttempt::Blocked(reason) => state.status_line = reason,
-    }
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.automations.pending_confirm = Some(confirm);
 }
 
 /// Dessine la sous-vue `Automations` (Q-20, Replay `forbidden` vs Supervision `allowed_bounded`, `CSV`).
@@ -442,20 +815,21 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         frame,
         hdr,
         "Workflows / Automations Q-20",
-        "Replay forbidden vs Supervision par blocs",
+        "Replay forbidden vs Supervision par blocs & Brouillons",
         &auto.load_state,
         caps,
     );
 
-    let tpl_rows: Vec<String> = Q20_CATALOG
+    let tpl_rows: Vec<String> = auto
+        .templates
         .iter()
         .map(|tpl| {
-            let rec = if tpl.default_recommended {
+            let rec = if tpl.recommended_default {
                 "[DEFAUT] "
             } else {
                 ""
             };
-            format!("{rec}{} [{}]", tpl.id, tpl.policy.as_str())
+            format!("{rec}{} [{}]", tpl.id, tpl.model_policy)
         })
         .collect();
     let csv_lines = draft_csv_lines(auto);
@@ -470,7 +844,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     draw_hints_bar(
         frame,
         hints,
-        "v/Esc: Workflows Runs · h/l: panneau · j/k: gabarit · d: dry-run · c: AcceptStep · r: catalogue",
+        "v/Esc: Runs · h/l/Tab: panneau · e: éditer · n/w/b/p: Draft/Save/Val/Pub · d: dry-run · c: AcceptStep",
         caps,
     );
 }
@@ -505,7 +879,7 @@ fn draw_wide(
         draw_text_panel(
             frame,
             area,
-            " Données CSV & Catalogue ",
+            " Brouillon Workflow & Données CSV ",
             csv_lines,
             auto.pane == AutomationsPane::DraftsAndCsv,
             caps,
@@ -550,7 +924,7 @@ fn draw_narrow(
             draw_text_panel(
                 frame,
                 body,
-                " Données CSV & Catalogue ",
+                " Brouillon Workflow & Données CSV ",
                 csv_lines,
                 true,
                 caps,
@@ -570,21 +944,35 @@ fn draw_narrow(
 }
 
 fn draft_csv_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
-    let tpl = Q20_CATALOG
-        .get(auto.selected_template)
-        .unwrap_or(&Q20_CATALOG[0]);
-    let mut lines = vec![
-        Line::from(format!("Modèle : {}", tpl.id)),
-        Line::from(tpl.summary.to_owned()),
-        Line::from(format!("Politique : {}", tpl.policy.label())),
-        Line::from(tpl.details.to_owned()),
-        Line::from(format!(
-            "Révision CSV : {}",
-            auto.csv_revision_digest
-                .as_deref()
-                .unwrap_or("aucune donnée importée (zéro conversion LLM cachée)")
-        )),
-    ];
+    let mut lines = Vec::new();
+    if let Some(tpl) = auto.current_template() {
+        let policy_desc = if tpl.model_policy == AutomationModelPolicy::Forbidden.as_str() {
+            AutomationModelPolicy::Forbidden.label()
+        } else {
+            AutomationModelPolicy::AllowedBounded.label()
+        };
+        lines.push(Line::from(format!("Modèle : {}", tpl.id)));
+        lines.push(Line::from(tpl.title.clone()));
+        lines.push(Line::from(format!("Politique : {policy_desc}")));
+        lines.push(Line::from(tpl.details.clone()));
+    } else {
+        lines.push(Line::from("Catalogue Q-20 vide"));
+    }
+    lines.push(Line::from(format!(
+        "Draft F006 : {} (rev {}, validation: {})",
+        auto.workflow_draft
+            .draft_id
+            .as_deref()
+            .unwrap_or("non créé"),
+        auto.workflow_draft.draft_revision.as_u64(),
+        auto.workflow_draft.validation_status
+    )));
+    lines.push(Line::from(format!(
+        "Révision CSV : {}",
+        auto.csv_revision_digest
+            .as_deref()
+            .unwrap_or("aucune donnée importée (zéro conversion LLM cachée)")
+    )));
     for err in auto.csv_diagnostics.iter().take(4) {
         lines.push(Line::from(format!("  CSV err: {err}")));
     }
@@ -596,17 +984,23 @@ fn draft_csv_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
 }
 
 fn dry_run_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
-    let tpl = Q20_CATALOG
-        .get(auto.selected_template)
-        .unwrap_or(&Q20_CATALOG[0]);
-    let mut lines = vec![
-        Line::from(format!("Mode : {}", tpl.policy.label())),
-        Line::from(if tpl.policy == AutomationModelPolicy::Forbidden {
+    let mut lines = Vec::new();
+    if let Some(tpl) = auto.current_template() {
+        let is_forbidden = tpl.model_policy == AutomationModelPolicy::Forbidden.as_str();
+        lines.push(Line::from(format!(
+            "Mode : {}",
+            if is_forbidden {
+                AutomationModelPolicy::Forbidden.label()
+            } else {
+                AutomationModelPolicy::AllowedBounded.label()
+            }
+        )));
+        lines.push(Line::from(if is_forbidden {
             "Replay : 0 appel modèle, 0 agent requis, pool partagé 5/50"
         } else {
             "Supervision : blocs bornés + ObservationReport + leader_decision + AcceptStep"
-        }),
-    ];
+        }));
+    }
     if let Some(eval) = &auto.dry_run {
         lines.push(Line::from(format!(
             "Dry-run {} (cible {}) : {} — {}",
@@ -617,6 +1011,9 @@ fn dry_run_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
             "Dry-run : aucun résultat (d: EvaluateAutomationDraft)",
         ));
     }
+    if let Some(confirm) = &auto.pending_confirm {
+        lines.push(Line::from(confirm.banner_line()));
+    }
     if let Some(tracked) = &auto.tracked_command {
         lines.push(Line::from(tracked.status_line()));
     }
@@ -626,11 +1023,11 @@ fn dry_run_lines(auto: &AutomationsState) -> Vec<Line<'static>> {
 /// Lignes de `Automations` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let auto = &state.spaces.automations;
-    let mut lines = vec![
-        Line::from("Espace : Workflows / Automations Q-20"),
-        Line::from(format!("Catalogue Q-20 : {} templates", Q20_CATALOG.len())),
-    ];
-    for (idx, tpl) in Q20_CATALOG.iter().enumerate() {
+    let mut lines = vec![Line::from(format!(
+        "Catalogue Q-20 : {} templates",
+        auto.templates.len()
+    ))];
+    for (idx, tpl) in auto.templates.iter().enumerate() {
         let mark = if idx == auto.selected_template {
             "> "
         } else {
@@ -638,9 +1035,7 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         };
         lines.push(Line::from(format!(
             "{mark}{} [{}] — {}",
-            tpl.id,
-            tpl.policy.as_str(),
-            tpl.summary
+            tpl.id, tpl.model_policy, tpl.title
         )));
     }
     lines.extend(draft_csv_lines(auto));

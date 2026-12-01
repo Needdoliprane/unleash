@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Volet complémentaire de l'espace `Overview` (`PAR-OVERVIEW-01..05`, `PAR-ONBOARDING-01`) :
-//! statut du daemon, capacité globale d'admission (`5/50`), tâches et approbations en attente,
-//! alertes actives (y compris hors filtre), état de connexion/resynchronisation et démarrage guidé `Q-20`.
+//! statut du daemon, capacité globale d'admission (`5/50`), `dead_letter_count`, tâches et
+//! approbations en attente, alertes actives (y compris hors filtre), état de connexion /
+//! resynchronisation et démarrage guidé `Q-20` (catalogue partagé avec `automations.rs`).
 //!
 //! Préserve intégralement `spaces/overview.rs` pour `Projects`/`Missions` et le suivi de `PauseMission`.
 
@@ -16,11 +17,13 @@ use unleash_protocol::OperationName;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
+pub use crate::spaces::automations::GuidedTemplateEntry;
+use crate::spaces::automations::{default_q20_templates, parse_guided_templates};
 use crate::spaces::theme::{
-    CommandTarget, DispatchAttempt, SelectableList, SemanticStatus, SpaceLoadState,
-    TrackedMutation, dispatch_tracked_command, draw_hints_bar, draw_selectable_list,
-    draw_space_header_bar, draw_text_panel, format_ipc_error, move_index, ovpt_muted_style,
-    request_query, resolve_aggregate_id, status_badge,
+    ConfirmStep, PendingConfirmation, SelectableList, SemanticStatus, SpaceLoadState,
+    TrackedMutation, draw_hints_bar, draw_space_header_bar, draw_text_panel, format_ipc_error,
+    format_ui_text, move_index, ovpt_muted_style, request_query, resolve_aggregate_id,
+    status_badge, step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport, fit, overview};
 use crate::state::{ConnectionBanner, TuiState};
@@ -48,22 +51,7 @@ pub struct AlertSummary {
     pub message: String,
 }
 
-/// Gabarit `Q-20` de démarrage guidé (`PAR-ONBOARDING-01`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GuidedTemplateEntry {
-    /// Identifiant canonique (`template.reconcile-csv`, etc.).
-    pub id: String,
-    /// Titre lisible.
-    pub title: String,
-    /// Politique de modèle (`forbidden` ou `allowed_bounded`).
-    pub model_policy: String,
-    /// Indique si ce template est recommandé par défaut sur un profil vierge.
-    pub recommended_default: bool,
-    /// Prérequis éventuellement manquants (jamais masqués).
-    pub missing_prerequisites: Vec<String>,
-}
-
-/// Statut daemon, capacité globale `5/50`, alertes et gabarits `Q-20` projetés dans `Overview`.
+/// Statut daemon, capacité globale `5/50`, `dead_letter_count`, alertes et gabarits `Q-20`.
 #[derive(Debug)]
 pub struct OverviewMetaState {
     /// Sous-vue courante (`Missions` par défaut pour préserver `overview.rs`).
@@ -80,6 +68,8 @@ pub struct OverviewMetaState {
     pub requested_limit: Option<u16>,
     /// Réserve de contrôle configurée.
     pub control_reserve: u16,
+    /// Nombre d'éléments `dead_letter` projeté depuis `GetDaemonStatus` / `GetHealth`.
+    pub dead_letter_count: usize,
     /// Invocations/tâches en attente dans la file.
     pub pending_tasks: usize,
     /// Approbations `AI-Guard` en attente de décision humaine.
@@ -88,10 +78,12 @@ pub struct OverviewMetaState {
     pub capacity_loaded: bool,
     /// Alertes lues depuis `ListAlerts`.
     pub alerts: Vec<AlertSummary>,
-    /// Gabarits `Q-20` (`ListGuidedTemplates` ou socle normatif).
+    /// Gabarits `Q-20` (`ListGuidedTemplates` ou socle partagé).
     pub templates: Vec<GuidedTemplateEntry>,
     /// Index du template `Q-20` sélectionné.
     pub selected_template: usize,
+    /// Demande de confirmation explicite (`ApplyGuidedSetup`).
+    pub pending_confirm: Option<PendingConfirmation>,
     /// Mutation suivie (`ApplyGuidedSetup`, etc.) avec reçu explicite.
     pub tracked_command: Option<TrackedMutation>,
 }
@@ -106,65 +98,17 @@ impl Default for OverviewMetaState {
             effective_limit: 5,
             requested_limit: None,
             control_reserve: 1,
+            dead_letter_count: 0,
             pending_tasks: 0,
             pending_approvals: 0,
             capacity_loaded: false,
             alerts: Vec::new(),
             templates: default_q20_templates(),
             selected_template: 0,
+            pending_confirm: None,
             tracked_command: None,
         }
     }
-}
-
-fn default_q20_templates() -> Vec<GuidedTemplateEntry> {
-    vec![
-        GuidedTemplateEntry {
-            id: String::from("template.reconcile-csv"),
-            title: String::from("Rapprocher deux exports CSV (GEN-03)"),
-            model_policy: String::from("forbidden"),
-            recommended_default: true,
-            missing_prerequisites: Vec::new(),
-        },
-        GuidedTemplateEntry {
-            id: String::from("template.replay-rows"),
-            title: String::from("Rejouer une procédure ligne par ligne (v1.2 for_each)"),
-            model_policy: String::from("forbidden"),
-            recommended_default: false,
-            missing_prerequisites: vec![String::from("Procédure publiée")],
-        },
-        GuidedTemplateEntry {
-            id: String::from("template.supervised-report"),
-            title: String::from("Rapport avec revue de bloc (GEN-05)"),
-            model_policy: String::from("allowed_bounded"),
-            recommended_default: false,
-            missing_prerequisites: vec![String::from("Fournisseur actif")],
-        },
-        GuidedTemplateEntry {
-            id: String::from("template.learn-browser"),
-            title: String::from("Préparer une procédure navigateur (GEN-01/02)"),
-            model_policy: String::from("allowed_bounded"),
-            recommended_default: false,
-            missing_prerequisites: vec![
-                String::from("Fournisseur actif"),
-                String::from("Runtime navigateur"),
-            ],
-        },
-        GuidedTemplateEntry {
-            id: String::from("template.dev-merge-only"),
-            title: String::from("Développer puis intégrer (workflow.merge-only)"),
-            model_policy: String::from("allowed_bounded"),
-            recommended_default: false,
-            missing_prerequisites: vec![String::from("Dépôt enregistré")],
-        },
-        GuidedTemplateEntry {
-            id: String::from("template.dev-feature"),
-            title: String::from("Feature parallèle et intégration (workflow.feature)"),
-            model_policy: String::from("allowed_bounded"),
-            recommended_default: false,
-            missing_prerequisites: vec![String::from("Dépôt enregistré")],
-        },
-    ]
 }
 
 impl OverviewMetaState {
@@ -183,14 +127,15 @@ impl OverviewMetaState {
         )
     }
 
-    /// Résumé des alertes, en isolant les alertes bloquantes toujours visibles hors filtre.
+    /// Résumé des alertes et `dead_letter_count`, toujours visible hors filtre.
     #[must_use]
     pub fn alerts_summary(&self) -> String {
         let blocking = self.alerts.iter().filter(|a| a.blocking).count();
         format!(
-            "Alertes : {} ({} bloquantes) · Tâches attente : {} · Approbations : {}",
+            "Alertes : {} ({} blq) · Dead-letters : {} · Tâches : {} · Approb : {}",
             self.alerts.len(),
             blocking,
+            self.dead_letter_count,
             self.pending_tasks,
             self.pending_approvals
         )
@@ -202,6 +147,20 @@ impl OverviewMetaState {
         key: KeyEvent,
         transport: Transport<'_>,
     ) -> KeyFlow {
+        if !matches!(
+            step_confirmation(
+                &mut state.spaces.overview_meta.pending_confirm,
+                key,
+                &state.connection,
+                state.authority_generation,
+                &mut state.spaces.overview_meta.tracked_command,
+                transport,
+                &mut state.status_line,
+            ),
+            ConfirmStep::NonePending
+        ) {
+            return KeyFlow::Handled;
+        }
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -239,6 +198,7 @@ impl OverviewMetaState {
             (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('r')) if plain => {
                 let sent_status =
                     request_query(transport, OperationName::GetDaemonStatus, None, Map::new());
+                let _ = request_query(transport, OperationName::GetHealth, None, Map::new());
                 let _ = request_query(transport, OperationName::ListAlerts, None, Map::new());
                 let _ = request_query(
                     transport,
@@ -248,8 +208,9 @@ impl OverviewMetaState {
                 );
                 if sent_status {
                     state.spaces.overview_meta.load_state = SpaceLoadState::Loading;
-                    state.status_line =
-                        String::from("Overview : lecture statut daemon, alertes et gabarits Q-20…");
+                    state.status_line = String::from(
+                        "Overview : lecture statut daemon, santé, alertes et gabarits Q-20...",
+                    );
                 } else {
                     state.status_line =
                         String::from("Transport indisponible : lecture Overview non émise");
@@ -257,7 +218,7 @@ impl OverviewMetaState {
                 KeyFlow::Handled
             }
             (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('a')) if plain => {
-                apply_selected_template(state, transport);
+                queue_apply_selected_template(state);
                 KeyFlow::Handled
             }
             _ => KeyFlow::Unhandled,
@@ -289,6 +250,7 @@ impl OverviewMetaState {
                 if matches!(
                     operation,
                     OperationName::GetDaemonStatus
+                        | OperationName::GetHealth
                         | OperationName::GetOverview
                         | OperationName::ListAlerts
                         | OperationName::ListGuidedTemplates
@@ -304,7 +266,9 @@ impl OverviewMetaState {
 
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
-            OperationName::GetDaemonStatus | OperationName::GetOverview => {
+            OperationName::GetDaemonStatus
+            | OperationName::GetHealth
+            | OperationName::GetOverview => {
                 self.project_overview_status(result);
             }
             OperationName::GetStateSnapshot => {
@@ -316,7 +280,13 @@ impl OverviewMetaState {
                 self.load_state = SpaceLoadState::Ready;
             }
             OperationName::ListAlerts => self.project_alerts(result),
-            OperationName::ListGuidedTemplates => self.project_guided_templates(result),
+            OperationName::ListGuidedTemplates => {
+                if let Some(parsed) = parse_guided_templates(result) {
+                    self.templates = parsed;
+                    self.selected_template = 0;
+                    self.load_state = SpaceLoadState::Ready;
+                }
+            }
             _ => {}
         }
         None
@@ -325,6 +295,11 @@ impl OverviewMetaState {
     fn project_overview_status(&mut self, result: &Value) {
         if let Some(mode) = result.get("mode").and_then(Value::as_str) {
             self.daemon_mode = Some(sanitize_single_line(mode));
+        }
+        if let Some(dl) = result.get("dead_letter_count").and_then(Value::as_u64) {
+            self.dead_letter_count = usize::try_from(dl).unwrap_or(usize::MAX);
+        } else if let Some(arr) = result.get("dead_letter").and_then(Value::as_array) {
+            self.dead_letter_count = arr.len();
         }
         if let Some(pool) = result.get("pool").or_else(|| result.get("admission")) {
             if let Some(v) = pool.get("active_slots").and_then(Value::as_u64) {
@@ -382,56 +357,9 @@ impl OverviewMetaState {
             self.load_state = SpaceLoadState::Ready;
         }
     }
-
-    fn project_guided_templates(&mut self, result: &Value) {
-        let Some(arr) = result
-            .get("templates")
-            .and_then(Value::as_array)
-            .or_else(|| result.as_array())
-        else {
-            return;
-        };
-        let parsed: Vec<GuidedTemplateEntry> = arr
-            .iter()
-            .filter_map(|item| {
-                let id = item.get("template_id").and_then(Value::as_str)?;
-                let title = item.get("title").and_then(Value::as_str).unwrap_or(id);
-                let model_policy = item
-                    .get("model_policy")
-                    .and_then(Value::as_str)
-                    .unwrap_or("forbidden");
-                let recommended = item
-                    .get("recommended")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(id == "template.reconcile-csv");
-                let missing = item
-                    .get("missing_prerequisites")
-                    .and_then(Value::as_array)
-                    .map(|list| {
-                        list.iter()
-                            .filter_map(Value::as_str)
-                            .map(sanitize_single_line)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Some(GuidedTemplateEntry {
-                    id: sanitize_single_line(id),
-                    title: sanitize_single_line(title),
-                    model_policy: sanitize_single_line(model_policy),
-                    recommended_default: recommended,
-                    missing_prerequisites: missing,
-                })
-            })
-            .collect();
-        if !parsed.is_empty() {
-            self.templates = parsed;
-            self.selected_template = 0;
-        }
-        self.load_state = SpaceLoadState::Ready;
-    }
 }
 
-fn apply_selected_template(state: &mut TuiState, transport: Transport<'_>) {
+fn queue_apply_selected_template(state: &mut TuiState) {
     let Some(tpl) = state
         .spaces
         .overview_meta
@@ -446,37 +374,25 @@ fn apply_selected_template(state: &mut TuiState, transport: Transport<'_>) {
     payload.insert(String::from("template_id"), Value::String(tpl.id.clone()));
     payload.insert(
         String::from("model_policy"),
-        Value::String(tpl.model_policy.clone()),
+        Value::String(tpl.model_policy),
     );
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = resolve_aggregate_id(None, project_id);
-    let attempt = dispatch_tracked_command(
-        &state.connection,
-        state.authority_generation,
-        state.spaces.overview_meta.tracked_command.as_ref(),
-        transport,
-        CommandTarget {
-            operation: OperationName::ApplyGuidedSetup,
-            label: tpl.id,
-            project_id,
-            aggregate_id,
-            expected_revision: state.draft_base_revision,
-        },
+    let confirm = PendingConfirmation::new(
+        OperationName::ApplyGuidedSetup,
+        tpl.id,
+        "Préparer les agrégats locaux de façon idempotente sans StartRun ni probe",
+        project_id,
+        aggregate_id,
+        state.draft_base_revision,
         payload,
     );
-    match attempt {
-        DispatchAttempt::Sent(tracked) => {
-            state.status_line = tracked.status_line();
-            state.spaces.overview_meta.tracked_command = Some(*tracked);
-        }
-        DispatchAttempt::Blocked(reason) => {
-            state.status_line = reason;
-        }
-    }
+    state.status_line = confirm.banner_line();
+    state.spaces.overview_meta.pending_confirm = Some(confirm);
 }
 
 /// Dessine l'espace `Overview` : préserve `overview::draw` en vue Missions tout en affichant
-/// l'état daemon / capacité `5/50` / alertes et la sous-vue `DashboardAndOnboarding`.
+/// l'état daemon / capacité `5/50` / `dead_letter_count` / alertes et `DashboardAndOnboarding`.
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let meta = &state.spaces.overview_meta;
     if meta.sub_view == OverviewSubView::DashboardAndOnboarding {
@@ -510,17 +426,21 @@ fn draw_meta_strip(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         caps.no_color,
     );
     let daemon_label = meta.daemon_mode.as_deref().unwrap_or("non lu");
-    let line1 = Line::from(vec![
-        Span::styled(badge, badge_style),
-        Span::raw(format!(
+    let raw_line1 = format_ui_text(
+        &format!(
             " Daemon: {daemon_label} · {} · {}",
             meta.capacity_summary(),
             meta.alerts_summary()
-        )),
-    ]);
+        ),
+        caps.ascii_only,
+    );
+    let line1 = Line::from(vec![Span::styled(badge, badge_style), Span::raw(raw_line1)]);
     let line2 = Line::from(Span::styled(
         fit(
-            "g: Tableau daemon & démarrage guidé Q-20 · p: pause mission · r: actualiser · i: détail",
+            &format_ui_text(
+                "g: Tableau daemon & démarrage guidé Q-20 · p: pause mission · r: actualiser · i: détail",
+                caps.ascii_only,
+            ),
             area.width,
             caps,
         ),
@@ -536,7 +456,7 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
-            Constraint::Length(4),
+            Constraint::Length(5),
             Constraint::Min(8),
             Constraint::Length(1),
         ])
@@ -592,6 +512,9 @@ fn dashboard_summary_lines(meta: &OverviewMetaState) -> Vec<Line<'static>> {
             TrackedMutation::status_line,
         )),
     ];
+    if let Some(confirm) = &meta.pending_confirm {
+        lines.push(Line::from(confirm.banner_line()));
+    }
     if let Some(blocking) = meta.alerts.iter().find(|a| a.blocking) {
         lines.push(Line::from(format!(
             "[BLOQUE] Alerte hors filtre : {} — {}",
@@ -639,7 +562,7 @@ fn draw_dashboard_templates(
             .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
             .split(body);
         if let (Some(left), Some(right)) = (cols.first().copied(), cols.get(1).copied()) {
-            draw_selectable_list(frame, left, &list, caps);
+            crate::spaces::theme::draw_selectable_list(frame, left, &list, caps);
             draw_text_panel(
                 frame,
                 right,
@@ -650,7 +573,7 @@ fn draw_dashboard_templates(
             );
         }
     } else {
-        draw_selectable_list(frame, body, &list, caps);
+        crate::spaces::theme::draw_selectable_list(frame, body, &list, caps);
     }
 }
 
@@ -692,9 +615,10 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let mut lines = overview::linear_lines(state);
     let meta = &state.spaces.overview_meta;
     lines.push(Line::from(format!(
-        "Daemon : {} | {}",
+        "Daemon : {} | {} | Dead-letters : {}",
         meta.daemon_mode.as_deref().unwrap_or("non lu"),
-        meta.capacity_summary()
+        meta.capacity_summary(),
+        meta.dead_letter_count
     )));
     lines.push(Line::from(meta.alerts_summary()));
     for alert in &meta.alerts {
@@ -705,11 +629,23 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             alert.message
         )));
     }
-    if let Some(tpl) = meta.templates.get(meta.selected_template) {
+    lines.push(Line::from(format!(
+        "Catalogue Q-20 ({} gabarits) :",
+        meta.templates.len()
+    )));
+    for (idx, tpl) in meta.templates.iter().enumerate() {
+        let mark = if idx == meta.selected_template {
+            "> "
+        } else {
+            "  "
+        };
         lines.push(Line::from(format!(
-            "Gabarit Q-20 sélectionné : {} ({})",
-            tpl.id, tpl.model_policy
+            "{mark}{} ({}) — {}",
+            tpl.id, tpl.model_policy, tpl.title
         )));
+    }
+    if let Some(confirm) = &meta.pending_confirm {
+        lines.push(Line::from(confirm.banner_line()));
     }
     if let Some(tracked) = &meta.tracked_command {
         lines.push(Line::from(tracked.status_line()));

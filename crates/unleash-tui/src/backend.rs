@@ -192,7 +192,7 @@ pub(crate) fn fresh_ids() -> (CommandId, RequestId) {
 
 /// Identifiant frais, unique par processus et par appel : deux intentions ne partagent jamais un
 /// `command_id`, y compris entre deux sessions TUI successives.
-fn fresh_uuid() -> Uuid {
+pub(crate) fn fresh_uuid() -> Uuid {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(1, |elapsed| elapsed.as_nanos());

@@ -2,24 +2,25 @@
 //! Espace `Settings` (`PAR-SETTINGS-01..05`, `PAR-LOCAL-01`) : profils fournisseurs locaux et
 //! distants (`LM Studio`, `Ollama`, `llama.cpp`, `OpenAI`, `Anthropic`), politiques de modèles,
 //! connecteurs (`Google Drive`, `OneDrive` via `OAuth PKCE`, `Notion` via jeton interne `SecretRef`),
-//! santé `AI-Guard` (`ReadGuardHealth`), isolation (`standard`/`strict`), rétention/reprise et
-//! flux masqué `BeginSecretImport` ne stockant ni n'affichant JAMAIS aucun octet de secret.
+//! santé `AI-Guard` (`ReadGuardHealth`), politique d'isolation (`ReadPolicySummary`), réglages
+//! (`ReadSettings`) et flux masqué `BeginSecretImport` ne stockant ni n'affichant JAMAIS aucun
+//! octet de secret.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use unleash_domain::{ProjectId, Revision};
 use unleash_protocol::OperationName;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
-    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
-    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
-    split_space_frame, split_wide_columns,
+    ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
+    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
+    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
+    step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{InputMode, TuiState};
@@ -32,9 +33,9 @@ pub enum SettingsPane {
     ProvidersAndModels,
     /// Connecteurs (`Google Drive`, `OneDrive`, `Notion`), état `OAuth PKCE`, portées et provenance.
     ConnectorsOAuth,
-    /// Santé `AI-Guard` (`ReadGuardHealth`) et mode d'isolation (`standard` / `strict`).
+    /// Santé `AI-Guard` (`ReadGuardHealth`) et mode d'isolation (`ReadPolicySummary`).
     GuardAndIsolation,
-    /// Coffre de secrets (`BeginSecretImport`), limites `5/50`, rétention et arrêt daemon.
+    /// Coffre de secrets (`BeginSecretImport`), limites `5/50`, rétention et réglages daemon.
     SecretsAndRecovery,
 }
 
@@ -58,11 +59,10 @@ impl SettingsPane {
     }
 }
 
-/// Mode d'isolation projet (`Q-05`, `security-boundaries.md`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Mode d'isolation effectif lu depuis `ReadPolicySummary` (`Q-05`, `security-boundaries.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationMode {
     /// Mode standard : non confiné pour le code lancé sous le même `UID`.
-    #[default]
     Standard,
     /// Mode strict avec isolation renforcée vérifiée.
     Strict,
@@ -79,22 +79,32 @@ impl IsolationMode {
     }
 }
 
-/// Profil fournisseur projeté (`PAR-SETTINGS-01`, `PAR-LOCAL-01`).
+/// Profil fournisseur projeté depuis `ListProviderProfiles` / `GetProviderProfile`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderProfileView {
     /// Identifiant du profil.
     pub profile_id: String,
-    /// Dialecte (`openai`, `anthropic`, `lmstudio`, `ollama`, `llama_cpp`, `openai_compatible`).
-    pub dialect: String,
-    /// Politique de modèle (`allowed`, `allowed_bounded`, `forbidden`).
-    pub model_policy: String,
-    /// Exigence stricte `local_only` (jamais déduite de loopback seul).
-    pub local_only: bool,
-    /// Placement vérifié (`verified_local`, `remote`, `unknown`).
-    pub placement: String,
-    /// État de santé passif observé (aucune génération lancée à l'ouverture).
-    pub health: String,
-    /// Référence opaque `SecretRef` éventuelle (facultative en local sans jeton).
+    /// Version active du profil.
+    pub profile_version: u64,
+    /// Référence versionnée (`prof:2`).
+    pub profile_version_ref: String,
+    /// Type de fournisseur exact retourné (`lmstudio`, `ollama`, `openai`, ...).
+    pub provider_kind: String,
+    /// Identifiant du modèle déclaré.
+    pub model: String,
+    /// Qualification réelle (`untested`, `validated`, `failed`, ...).
+    pub qualification: String,
+    /// Dialecte détaillé (renseigné uniquement par `GetProviderProfile`).
+    pub dialect: Option<String>,
+    /// Politique de modèle éventuelle (jamais fabriquée).
+    pub model_policy: Option<String>,
+    /// Exigence `local_only` (jamais inférée de loopback seul).
+    pub local_only: Option<bool>,
+    /// Placement vérifié éventuel.
+    pub placement: Option<String>,
+    /// Santé passive observée éventuelle.
+    pub health: Option<String>,
+    /// Référence opaque `SecretRef` éventuelle.
     pub secret_ref: Option<String>,
     /// Révision d'agrégat.
     pub revision: Revision,
@@ -120,10 +130,16 @@ pub struct ConnectorView {
 }
 
 /// État `AI-Guard` projeté par `ReadGuardHealth` (`PAR-SETTINGS-03`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardHealthProjection {
-    /// Statut (`healthy`, `degraded`, `offline`, `unconfigured`).
+    /// Statut réel (`non lu (ReadGuardHealth)`, `non configuré`, `unknown`, `healthy`, `degraded`, `unavailable`).
     pub status: String,
+    /// Mode de garde (`broker_only`, `guard_optional`, `guard_required`).
+    pub guard_mode: Option<String>,
+    /// Profil de mapping (`none_accepted`, `unverified`, ...).
+    pub guard_mapping_profile: Option<String>,
+    /// Capacités annoncées par la dernière sonde.
+    pub capabilities: Vec<String>,
     /// Garanties présentes.
     pub present_guarantees: Vec<String>,
     /// Garanties manquantes.
@@ -132,16 +148,34 @@ pub struct GuardHealthProjection {
     pub pending_approvals: usize,
 }
 
+impl Default for GuardHealthProjection {
+    fn default() -> Self {
+        Self {
+            status: String::from("non lu (ReadGuardHealth)"),
+            guard_mode: None,
+            guard_mapping_profile: None,
+            capabilities: Vec::new(),
+            present_guarantees: Vec::new(),
+            missing_guarantees: Vec::new(),
+            pending_approvals: 0,
+        }
+    }
+}
+
 /// État du flux masqué `BeginSecretImport` : stocke UNIQUEMENT métadonnées et compteur de
 /// caractères saisis — JAMAIS aucun octet de secret en clair dans l'état TUI (`REQ-CLI-012`) !
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretImportPrompt {
-    /// Namespace de destination (`provider`, `connector`).
+    /// Namespace de destination (`provider`, `connector`, `guard`).
     pub namespace: String,
-    /// Finalité (`api_key`, `integration_token`).
+    /// Finalité (`api_key`, `integration_token`, `oauth_refresh_token`).
     pub purpose: String,
-    /// Cible opaque (`openai`, `notion`, etc.).
-    pub target: String,
+    /// Catégorie fonctionnelle (`bearer_token`, `internal_token`, `oauth2_refresh`).
+    pub secret_kind: String,
+    /// Nature de la cible (`provider_profile`, `connector_account`, `guard_config`).
+    pub target_kind: String,
+    /// Cible opaque (`provider_id`, `account_id`, `default`).
+    pub target_id: String,
     /// Nombre de glyphes saisis pour affichage masqué (`*`) uniquement ; zéro octet conservé.
     pub masked_len: usize,
 }
@@ -174,14 +208,30 @@ pub struct SettingsState {
     pub selected_connector: usize,
     /// Santé `AI-Guard` (`ReadGuardHealth`).
     pub guard_health: GuardHealthProjection,
-    /// Mode d'isolation du projet actif (`standard` ou `strict`).
-    pub isolation_mode: IsolationMode,
-    /// Politique de rétention (`unleash.retention.default.v1`).
-    pub retention_policy: String,
+    /// Mode d'isolation effectif lu depuis `ReadPolicySummary` (`None` tant que non lu).
+    pub isolation_mode: Option<IsolationMode>,
+    /// Révision politique observée.
+    pub policy_revision: Revision,
+    /// Révision des réglages (`ReadSettings`).
+    pub settings_revision: Revision,
+    /// Résumé de rétention lu depuis l'objet `retention_policy` de `ReadSettings`.
+    pub retention_summary: Option<String>,
+    /// Préavis de raccourcissement éventuel.
+    pub pending_retention_notice: Option<String>,
+    /// Limite active du pool lue dans `execution_pool.max_active_executions`.
+    pub execution_pool_limit: Option<u64>,
+    /// Suspensions / révocations actives lues via `ReadPolicySummary`.
+    pub active_suspensions: u64,
+    /// Nombre de sujets révoqués lus via `ReadPolicySummary`.
+    pub active_revocations: u64,
     /// Références opaques `SecretRef` connues.
     pub secret_refs: Vec<SecretRefMetadata>,
+    /// Index du preset cible sélectionné pour `BeginSecretImport`.
+    pub secret_target_index: usize,
     /// Prompt actif pour saisie masquée `BeginSecretImport` (zéro secret stocké).
     pub secret_prompt: Option<SecretImportPrompt>,
+    /// Mutation sensible en attente de confirmation clavier explicite (`y`/`Entrée`).
+    pub pending_confirm: Option<PendingConfirmation>,
     /// Dernière commande suivie.
     pub tracked_command: Option<TrackedMutation>,
 }
@@ -195,29 +245,112 @@ impl Default for SettingsState {
             selected_provider: 0,
             connectors: Vec::new(),
             selected_connector: 0,
-            guard_health: GuardHealthProjection {
-                status: String::from("non lu (ReadGuardHealth)"),
-                present_guarantees: Vec::new(),
-                missing_guarantees: Vec::new(),
-                pending_approvals: 0,
-            },
-            isolation_mode: IsolationMode::Standard,
-            retention_policy: String::from("unleash.retention.default.v1"),
+            guard_health: GuardHealthProjection::default(),
+            isolation_mode: None,
+            policy_revision: Revision::INITIAL,
+            settings_revision: Revision::INITIAL,
+            retention_summary: None,
+            pending_retention_notice: None,
+            execution_pool_limit: None,
+            active_suspensions: 0,
+            active_revocations: 0,
             secret_refs: Vec::new(),
+            secret_target_index: 0,
             secret_prompt: None,
+            pending_confirm: None,
             tracked_command: None,
         }
     }
 }
 
 impl SettingsState {
+    /// Décrit les cibles de coffre disponibles pour `BeginSecretImport`.
+    #[must_use]
+    pub fn current_secret_target(
+        &self,
+    ) -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        String,
+    ) {
+        let provider_target = self
+            .providers
+            .get(self.selected_provider)
+            .map_or_else(|| String::from("default"), |p| p.profile_id.clone());
+        let connector_target = self
+            .connectors
+            .get(self.selected_connector)
+            .map_or_else(|| String::from("notion"), |c| c.account_id.clone());
+        match self.secret_target_index % 3 {
+            0 => (
+                "provider",
+                "api_key",
+                "bearer_token",
+                "provider_profile",
+                provider_target,
+            ),
+            1 => (
+                "connector",
+                "integration_token",
+                "internal_token",
+                "connector_account",
+                connector_target,
+            ),
+            _ => (
+                "guard",
+                "mtls_client_token",
+                "bearer_token",
+                "guard_config",
+                String::from("default"),
+            ),
+        }
+    }
+
+    /// Cycle la cible sélectionnée de `BeginSecretImport` (fournisseur / connecteur / garde).
+    pub fn cycle_secret_target(&mut self) {
+        self.secret_target_index = (self.secret_target_index + 1) % 3;
+        if self.secret_prompt.is_some() {
+            let (ns, purpose, kind, t_kind, t_id) = self.current_secret_target();
+            self.secret_prompt = Some(SecretImportPrompt {
+                namespace: String::from(ns),
+                purpose: String::from(purpose),
+                secret_kind: String::from(kind),
+                target_kind: String::from(t_kind),
+                target_id: t_id,
+                masked_len: 0,
+            });
+        }
+    }
+
     /// Ouvre le flux masqué `BeginSecretImport` sans jamais stocker d'octet de secret.
     pub fn open_secret_import(&mut self, namespace: &str, purpose: &str, target: &str) {
+        self.open_secret_import_full(
+            namespace,
+            purpose,
+            "bearer_token",
+            "provider_profile",
+            target,
+        );
+    }
+
+    /// Ouvre le flux masqué avec cible typée complète (`namespace`, `secret_kind`, `target_id`).
+    pub fn open_secret_import_full(
+        &mut self,
+        namespace: &str,
+        purpose: &str,
+        secret_kind: &str,
+        target_kind: &str,
+        target_id: &str,
+    ) {
         self.pane = SettingsPane::SecretsAndRecovery;
         self.secret_prompt = Some(SecretImportPrompt {
             namespace: sanitize_single_line(namespace),
             purpose: sanitize_single_line(purpose),
-            target: sanitize_single_line(target),
+            secret_kind: sanitize_single_line(secret_kind),
+            target_kind: sanitize_single_line(target_kind),
+            target_id: sanitize_single_line(target_id),
             masked_len: 0,
         });
     }
@@ -247,6 +380,20 @@ impl SettingsState {
         key: KeyEvent,
         transport: Transport<'_>,
     ) -> KeyFlow {
+        if !matches!(
+            step_confirmation(
+                &mut state.spaces.settings.pending_confirm,
+                key,
+                &state.connection,
+                state.authority_generation,
+                &mut state.spaces.settings.tracked_command,
+                transport,
+                &mut state.status_line,
+            ),
+            ConfirmStep::NonePending
+        ) {
+            return KeyFlow::Handled;
+        }
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -255,96 +402,69 @@ impl SettingsState {
         }
         let cfg = &mut state.spaces.settings;
         match key.code {
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 cfg.pane = cfg.pane.next();
                 KeyFlow::Handled
             }
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
                 cfg.pane = cfg.pane.prev();
                 KeyFlow::Handled
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                match cfg.pane {
-                    SettingsPane::ProvidersAndModels => {
-                        move_index(&mut cfg.selected_provider, cfg.providers.len(), true);
-                    }
-                    SettingsPane::ConnectorsOAuth => {
-                        move_index(&mut cfg.selected_connector, cfg.connectors.len(), true);
-                    }
-                    SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery => {}
-                }
+                move_settings_selection(cfg, true);
                 KeyFlow::Handled
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                match cfg.pane {
-                    SettingsPane::ProvidersAndModels => {
-                        move_index(&mut cfg.selected_provider, cfg.providers.len(), false);
-                    }
-                    SettingsPane::ConnectorsOAuth => {
-                        move_index(&mut cfg.selected_connector, cfg.connectors.len(), false);
-                    }
-                    SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery => {}
-                }
+                move_settings_selection(cfg, false);
                 KeyFlow::Handled
             }
             KeyCode::Char('r') => {
-                let project_id = state.spaces.overview.selected_project;
-                let sent = request_query(
-                    transport,
-                    OperationName::ListProviderProfiles,
-                    project_id,
-                    Map::new(),
-                );
-                let _ = request_query(
-                    transport,
-                    OperationName::ListConnectorAccounts,
-                    project_id,
-                    Map::new(),
-                );
-                let _ = request_query(
-                    transport,
-                    OperationName::ReadGuardHealth,
-                    project_id,
-                    Map::new(),
-                );
-                let _ = request_query(
-                    transport,
-                    OperationName::ReadSettings,
-                    project_id,
-                    Map::new(),
-                );
-                if sent {
-                    state.spaces.settings.load_state = SpaceLoadState::Loading;
-                    state.status_line = String::from(
-                        "Settings : lecture fournisseurs, connecteurs, AI-Guard et paramètres…",
-                    );
-                } else {
-                    state.status_line =
-                        String::from("Transport indisponible : lecture Settings non émise");
-                }
+                refresh_settings(state, transport);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('t') => {
+                state.spaces.settings.cycle_secret_target();
+                let (ns, purpose, kind, _, target_id) =
+                    state.spaces.settings.current_secret_target();
+                state.status_line =
+                    format!("Cible secret sélectionnée : {ns}/{purpose} ({kind}) -> {target_id}");
                 KeyFlow::Handled
             }
             KeyCode::Char('s') => {
-                state
-                    .spaces
-                    .settings
-                    .open_secret_import("provider", "api_key", "default");
-                state.mode = InputMode::SecretEntry;
-                state.status_line = String::from(
-                    "Import secret masqué (Entrée: BeginSecretImport · Esc: annuler · zéro log)",
-                );
+                open_secret_entry_modal(state);
                 KeyFlow::Handled
             }
             KeyCode::Char('o') => {
-                start_or_test_connector(state, transport);
+                queue_connector_action(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('v') => {
+                queue_test_provider(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('u') => {
+                queue_set_provider_profile(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('m') => {
+                queue_toggle_isolation(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('g') => {
+                queue_configure_guard(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('w') => {
+                queue_set_settings(state);
                 KeyFlow::Handled
             }
             _ => KeyFlow::Unhandled,
         }
     }
 
-    /// Soumet `BeginSecretImport` avec les seules métadonnées (`namespace`, `purpose`, `target`),
-    /// sans JAMAIS inclure d'octet secret dans `CommandEnvelope`, les logs ou l'état TUI.
+    /// Soumet `BeginSecretImport` avec les seules métadonnées (`namespace`, `purpose`, `secret_kind`,
+    /// `target_kind`, `target_id`), sans JAMAIS inclure d'octet secret dans `CommandEnvelope`, les
+    /// logs ou l'état TUI.
     pub(crate) fn submit_secret_import(state: &mut TuiState, transport: Transport<'_>) {
         let Some(prompt) = state.spaces.settings.secret_prompt.take() else {
             return;
@@ -356,32 +476,39 @@ impl SettingsState {
         );
         payload.insert(String::from("purpose"), Value::String(prompt.purpose));
         payload.insert(
-            String::from("secret_type"),
-            Value::String(String::from("opaque_token")),
+            String::from("secret_kind"),
+            Value::String(prompt.secret_kind),
         );
-        payload.insert(String::from("target"), Value::String(prompt.target.clone()));
+        payload.insert(
+            String::from("target_kind"),
+            Value::String(prompt.target_kind),
+        );
+        payload.insert(
+            String::from("target_id"),
+            Value::String(prompt.target_id.clone()),
+        );
 
         let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-        let aggregate_id = resolve_aggregate_id(None, project_id);
-        match dispatch_tracked_command(
+        let aggregate_id = resolve_aggregate_id(Some(&prompt.target_id), project_id);
+        match crate::spaces::theme::dispatch_tracked_command(
             &state.connection,
             state.authority_generation,
             state.spaces.settings.tracked_command.as_ref(),
             transport,
-            CommandTarget {
+            crate::spaces::theme::CommandTarget {
                 operation: OperationName::BeginSecretImport,
-                label: format!("{}/{}", prompt.namespace, prompt.target),
+                label: format!("{}/{}", prompt.namespace, prompt.target_id),
                 project_id,
                 aggregate_id,
                 expected_revision: state.draft_base_revision,
             },
             payload,
         ) {
-            DispatchAttempt::Sent(tracked) => {
+            crate::spaces::theme::DispatchAttempt::Sent(tracked) => {
                 state.status_line = tracked.status_line();
                 state.spaces.settings.tracked_command = Some(*tracked);
             }
-            DispatchAttempt::Blocked(reason) => state.status_line = reason,
+            crate::spaces::theme::DispatchAttempt::Blocked(reason) => state.status_line = reason,
         }
     }
 
@@ -417,6 +544,7 @@ impl SettingsState {
                         | OperationName::GetProviderProfile
                         | OperationName::ListConnectorAccounts
                         | OperationName::ReadGuardHealth
+                        | OperationName::ReadPolicySummary
                         | OperationName::ReadSettings
                 ) =>
             {
@@ -431,8 +559,10 @@ impl SettingsState {
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
             OperationName::ListProviderProfiles => self.project_provider_profiles(result),
+            OperationName::GetProviderProfile => self.project_provider_detail(result),
             OperationName::ListConnectorAccounts => self.project_connector_accounts(result),
             OperationName::ReadGuardHealth => self.project_guard_health(result),
+            OperationName::ReadPolicySummary => self.project_policy_summary(result),
             OperationName::ReadSettings => self.project_read_settings(result),
             _ => {}
         }
@@ -450,40 +580,92 @@ impl SettingsState {
         self.providers = arr
             .iter()
             .enumerate()
-            .map(|(i, item)| ProviderProfileView {
-                profile_id: item
-                    .get("profile_id")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| format!("prof-{i}"), sanitize_single_line),
-                dialect: item
-                    .get("dialect")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| String::from("openai"), sanitize_single_line),
-                model_policy: item
-                    .get("model_policy")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| String::from("allowed"), sanitize_single_line),
-                local_only: item
-                    .get("local_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                placement: item
-                    .get("placement")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| String::from("unknown"), sanitize_single_line),
-                health: item
-                    .get("health")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| String::from("non testé"), sanitize_single_line),
-                secret_ref: item
-                    .get("secret_ref")
-                    .and_then(Value::as_str)
-                    .map(sanitize_single_line),
-                revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
+            .map(|(i, item)| {
+                let qualification = item
+                    .get("qualification")
+                    .and_then(|q| {
+                        q.as_str()
+                            .or_else(|| q.get("status").and_then(Value::as_str))
+                    })
+                    .map_or_else(|| String::from("untested"), sanitize_single_line);
+                ProviderProfileView {
+                    profile_id: item
+                        .get("profile_id")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| format!("prof-{i}"), sanitize_single_line),
+                    profile_version: item
+                        .get("profile_version")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1),
+                    profile_version_ref: item
+                        .get("profile_version_ref")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| String::from("v1"), sanitize_single_line),
+                    provider_kind: item
+                        .get("provider_kind")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| String::from("non fourni"), sanitize_single_line),
+                    model: item
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| String::from("non fourni"), sanitize_single_line),
+                    qualification,
+                    dialect: item
+                        .get("dialect")
+                        .and_then(|d| d.as_str().or_else(|| d.get("kind").and_then(Value::as_str)))
+                        .map(sanitize_single_line),
+                    model_policy: item
+                        .get("model_policy")
+                        .and_then(Value::as_str)
+                        .map(sanitize_single_line),
+                    local_only: item.get("local_only").and_then(Value::as_bool),
+                    placement: item
+                        .get("placement")
+                        .and_then(Value::as_str)
+                        .map(sanitize_single_line),
+                    health: item
+                        .get("health")
+                        .and_then(Value::as_str)
+                        .map(sanitize_single_line),
+                    secret_ref: item
+                        .get("secret_ref")
+                        .and_then(Value::as_str)
+                        .map(sanitize_single_line),
+                    revision: Revision::new(
+                        item.get("revision").and_then(Value::as_u64).unwrap_or(0),
+                    ),
+                }
             })
             .collect();
         self.selected_provider = 0;
         self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_provider_detail(&mut self, result: &Value) {
+        let Some(pid) = result.get("profile_id").and_then(Value::as_str) else {
+            return;
+        };
+        if let Some(existing) = self.providers.iter_mut().find(|p| p.profile_id == pid) {
+            if let Some(d) = result
+                .get("dialect")
+                .and_then(|v| v.as_str().or_else(|| v.get("kind").and_then(Value::as_str)))
+            {
+                existing.dialect = Some(sanitize_single_line(d));
+            }
+            if let Some(l) = result.get("local_only").and_then(Value::as_bool) {
+                existing.local_only = Some(l);
+            }
+            if let Some(pl) = result.get("placement").and_then(Value::as_str) {
+                existing.placement = Some(sanitize_single_line(pl));
+            }
+            if let Some(h) = result.get("health").and_then(Value::as_str) {
+                existing.health = Some(sanitize_single_line(h));
+            }
+            if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
+                existing.revision = Revision::new(rev);
+            }
+            self.load_state = SpaceLoadState::Ready;
+        }
     }
 
     fn project_connector_accounts(&mut self, result: &Value) {
@@ -501,7 +683,7 @@ impl SettingsState {
                 let provider = item
                     .get("provider")
                     .and_then(Value::as_str)
-                    .unwrap_or("google_drive");
+                    .unwrap_or("non fourni");
                 let auth_mode = if provider == "notion" {
                     String::from("internal_token_secret_ref")
                 } else {
@@ -519,7 +701,7 @@ impl SettingsState {
                     flow_state: item
                         .get("flow_state")
                         .and_then(Value::as_str)
-                        .map_or_else(|| String::from("idle"), sanitize_single_line),
+                        .map_or_else(|| String::from("unknown"), sanitize_single_line),
                     scopes: item
                         .get("scopes")
                         .and_then(Value::as_array)
@@ -533,7 +715,7 @@ impl SettingsState {
                     changes_summary: item
                         .get("changes_summary")
                         .and_then(Value::as_str)
-                        .map_or_else(|| String::from("aucun"), sanitize_single_line),
+                        .map_or_else(|| String::from("non lu"), sanitize_single_line),
                     revision: Revision::new(
                         item.get("revision").and_then(Value::as_u64).unwrap_or(0),
                     ),
@@ -545,6 +727,19 @@ impl SettingsState {
     }
 
     fn project_guard_health(&mut self, result: &Value) {
+        if result.is_null() {
+            self.guard_health = GuardHealthProjection {
+                status: String::from("non configuré"),
+                guard_mode: None,
+                guard_mapping_profile: None,
+                capabilities: Vec::new(),
+                present_guarantees: Vec::new(),
+                missing_guarantees: Vec::new(),
+                pending_approvals: 0,
+            };
+            self.load_state = SpaceLoadState::Ready;
+            return;
+        }
         let list_str = |key: &str| {
             result
                 .get(key)
@@ -557,11 +752,22 @@ impl SettingsState {
                 })
                 .unwrap_or_default()
         };
+        let status = result
+            .get("health_status")
+            .or_else(|| result.get("status"))
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("unknown"), sanitize_single_line);
         self.guard_health = GuardHealthProjection {
-            status: result
-                .get("status")
+            status,
+            guard_mode: result
+                .get("guard_mode")
                 .and_then(Value::as_str)
-                .map_or_else(|| String::from("healthy"), sanitize_single_line),
+                .map(sanitize_single_line),
+            guard_mapping_profile: result
+                .get("guard_mapping_profile")
+                .and_then(Value::as_str)
+                .map(sanitize_single_line),
+            capabilities: list_str("capabilities"),
             present_guarantees: list_str("present_guarantees"),
             missing_guarantees: list_str("missing_guarantees"),
             pending_approvals: usize::try_from(
@@ -575,22 +781,169 @@ impl SettingsState {
         self.load_state = SpaceLoadState::Ready;
     }
 
-    fn project_read_settings(&mut self, result: &Value) {
-        if let Some(iso) = result.get("isolation_mode").and_then(Value::as_str) {
-            self.isolation_mode = if iso == "strict" {
-                IsolationMode::Strict
+    fn project_policy_summary(&mut self, result: &Value) {
+        self.isolation_mode = match result
+            .get("effective_isolation_mode")
+            .and_then(Value::as_str)
+        {
+            Some("strict") => Some(IsolationMode::Strict),
+            Some("standard") => Some(IsolationMode::Standard),
+            _ => None,
+        };
+        if let Some(rev) = result
+            .get("global_policy")
+            .and_then(|p| p.get("revision"))
+            .and_then(Value::as_u64)
+        {
+            self.policy_revision = Revision::new(rev);
+        }
+        self.active_suspensions = result
+            .get("active_suspensions_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.active_revocations = result
+            .get("active_revocations_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if let Some(guard_val) = result.get("guard_config") {
+            if guard_val.is_null() {
+                if self.guard_health.status == "non lu (ReadGuardHealth)" {
+                    self.guard_health.status = String::from("non configuré");
+                }
             } else {
-                IsolationMode::Standard
-            };
+                self.project_guard_health(guard_val);
+            }
         }
-        if let Some(ret) = result.get("retention_policy").and_then(Value::as_str) {
-            self.retention_policy = sanitize_single_line(ret);
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_read_settings(&mut self, result: &Value) {
+        if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
+            self.settings_revision = Revision::new(rev);
         }
+        self.execution_pool_limit = result
+            .pointer("/execution_pool/max_active_executions")
+            .and_then(Value::as_u64);
+        self.retention_summary = match result.get("retention_policy") {
+            Some(Value::Object(map)) => {
+                let version = map
+                    .get("policy_version")
+                    .and_then(Value::as_str)
+                    .map_or("version inconnue", |v| v);
+                let receipts = map
+                    .get("command_receipts_min_days")
+                    .and_then(Value::as_u64)
+                    .map_or_else(|| String::from("?"), |d| d.to_string());
+                let logs = map
+                    .get("tool_terminal_logs_days")
+                    .and_then(Value::as_u64)
+                    .map_or_else(|| String::from("?"), |d| d.to_string());
+                Some(sanitize_single_line(&format!(
+                    "{version} (receipts>={receipts}j, logs={logs}j)"
+                )))
+            }
+            Some(Value::String(s)) => Some(sanitize_single_line(s)),
+            _ => None,
+        };
+        self.pending_retention_notice = result
+            .get("pending_retention")
+            .filter(|v| !v.is_null())
+            .map(|v| sanitize_single_line(&v.to_string()));
         self.load_state = SpaceLoadState::Ready;
     }
 }
 
-fn start_or_test_connector(state: &mut TuiState, transport: Transport<'_>) {
+/// Construit le payload exact de `ReadSettings` (`scope_kind` / `scope_id`).
+pub(crate) fn settings_query_target(
+    project_id: Option<ProjectId>,
+) -> (Option<ProjectId>, Map<String, Value>) {
+    let mut payload = Map::new();
+    if let Some(pid) = project_id {
+        payload.insert(
+            String::from("scope_kind"),
+            Value::String(String::from("project")),
+        );
+        payload.insert(String::from("scope_id"), Value::String(pid.to_string()));
+        (Some(pid), payload)
+    } else {
+        payload.insert(
+            String::from("scope_kind"),
+            Value::String(String::from("user")),
+        );
+        payload.insert(
+            String::from("scope_id"),
+            Value::String(String::from("default")),
+        );
+        (None, payload)
+    }
+}
+
+fn move_settings_selection(cfg: &mut SettingsState, down: bool) {
+    match cfg.pane {
+        SettingsPane::ProvidersAndModels => {
+            move_index(&mut cfg.selected_provider, cfg.providers.len(), down);
+        }
+        SettingsPane::ConnectorsOAuth => {
+            move_index(&mut cfg.selected_connector, cfg.connectors.len(), down);
+        }
+        SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery => {}
+    }
+}
+
+fn open_secret_entry_modal(state: &mut TuiState) {
+    let (ns, purpose, kind, target_kind, target_id) = state.spaces.settings.current_secret_target();
+    state
+        .spaces
+        .settings
+        .open_secret_import_full(ns, purpose, kind, target_kind, &target_id);
+    state.inspector_open = true;
+    state.mode = InputMode::SecretEntry;
+    state.status_line = format!(
+        "Import secret masqué ({ns}/{target_id} — Tab: cible · Entrée: BeginSecretImport · Esc: annuler)"
+    );
+}
+
+fn refresh_settings(state: &mut TuiState, transport: Transport<'_>) {
+    let project_id = state.spaces.overview.selected_project;
+    let mut profiles_q = Map::new();
+    profiles_q.insert(String::from("limit"), Value::from(50));
+    let sent_profiles = request_query(
+        transport,
+        OperationName::ListProviderProfiles,
+        project_id,
+        profiles_q,
+    );
+    let _ = request_query(
+        transport,
+        OperationName::ListConnectorAccounts,
+        project_id,
+        Map::new(),
+    );
+    let _ = request_query(transport, OperationName::ReadGuardHealth, None, Map::new());
+    let _ = request_query(
+        transport,
+        OperationName::ReadPolicySummary,
+        project_id,
+        Map::new(),
+    );
+    let (settings_proj, settings_payload) = settings_query_target(project_id);
+    let sent_settings = request_query(
+        transport,
+        OperationName::ReadSettings,
+        settings_proj,
+        settings_payload,
+    );
+    if sent_profiles || sent_settings {
+        state.spaces.settings.load_state = SpaceLoadState::Loading;
+        state.status_line = String::from(
+            "Settings : lecture profils, connecteurs, AI-Guard, politique et réglages...",
+        );
+    } else {
+        state.status_line = String::from("Transport indisponible : lecture Settings non émise");
+    }
+}
+
+fn queue_connector_action(state: &mut TuiState) {
     let Some(acc) = state
         .spaces
         .settings
@@ -611,30 +964,285 @@ fn start_or_test_connector(state: &mut TuiState, transport: Transport<'_>) {
         String::from("account_id"),
         Value::String(acc.account_id.clone()),
     );
-    payload.insert(String::from("provider"), Value::String(acc.provider));
+    payload.insert(
+        String::from("provider"),
+        Value::String(acc.provider.clone()),
+    );
     payload.insert(String::from("auth_mode"), Value::String(acc.auth_mode));
     let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
     let aggregate_id = resolve_aggregate_id(Some(&acc.account_id), project_id);
-    match dispatch_tracked_command(
-        &state.connection,
-        state.authority_generation,
-        state.spaces.settings.tracked_command.as_ref(),
-        transport,
-        CommandTarget {
-            operation: op,
-            label: acc.account_id,
-            project_id,
-            aggregate_id,
-            expected_revision: acc.revision,
-        },
+    let confirm = PendingConfirmation::new(
+        op,
+        format!("{} ({})", acc.account_id, acc.provider),
+        "Connexion OAuth PKCE ou test passif du connecteur autorisé",
+        project_id,
+        aggregate_id,
+        acc.revision,
         payload,
-    ) {
-        DispatchAttempt::Sent(tracked) => {
-            state.status_line = tracked.status_line();
-            state.spaces.settings.tracked_command = Some(*tracked);
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.settings.pending_confirm = Some(confirm);
+}
+
+fn queue_test_provider(state: &mut TuiState) {
+    let Some(prof) = state
+        .spaces
+        .settings
+        .providers
+        .get(state.spaces.settings.selected_provider)
+        .cloned()
+    else {
+        state.status_line = String::from("Aucun profil fournisseur sélectionné pour test");
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("profile_id"),
+        Value::String(prof.profile_id.clone()),
+    );
+    payload.insert(
+        String::from("profile_version"),
+        Value::from(prof.profile_version),
+    );
+    payload.insert(
+        String::from("phase"),
+        Value::String(String::from("validate_config")),
+    );
+    payload.insert(String::from("capability_set"), Value::Array(Vec::new()));
+    payload.insert(
+        String::from("limits"),
+        json!({
+            "timeout_ms": 5000,
+            "max_calls": 1,
+            "max_output_tokens": 64,
+            "max_cost_usd_micros": 0
+        }),
+    );
+    let locality = if prof.local_only == Some(true) {
+        "local_only"
+    } else {
+        "external_allowed"
+    };
+    payload.insert(
+        String::from("locality"),
+        Value::String(String::from(locality)),
+    );
+    payload.insert(
+        String::from("mandate_ref"),
+        Value::String(String::from("tui:manual_validation")),
+    );
+    let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
+    let aggregate_id = resolve_aggregate_id(Some(&prof.profile_id), project_id);
+    let confirm = PendingConfirmation::new(
+        OperationName::TestProviderProfile,
+        format!("{} (v{})", prof.profile_id, prof.profile_version),
+        "Validation de configuration fournisseur (sans génération implicite)",
+        project_id,
+        aggregate_id,
+        prof.revision,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.settings.pending_confirm = Some(confirm);
+}
+
+fn queue_set_provider_profile(state: &mut TuiState) {
+    let selected = state
+        .spaces
+        .settings
+        .providers
+        .get(state.spaces.settings.selected_provider)
+        .cloned();
+    let (profile_id, revision, provider_kind, dialect_kind, endpoint, model) = match selected {
+        Some(p) => {
+            let pid = p.profile_id;
+            let (dk, ep) = match p.provider_kind.as_str() {
+                "anthropic" => ("anthropic_messages", "https://api.anthropic.com"),
+                "lmstudio" => ("openai_chat_completions", "http://127.0.0.1:1234/v1"),
+                "ollama" => ("ollama_chat", "http://127.0.0.1:11434"),
+                _ => ("openai_responses", "https://api.openai.com/v1"),
+            };
+            let pk = match p.provider_kind.as_str() {
+                "openai" | "anthropic" | "lmstudio" | "ollama" | "llama_cpp"
+                | "openai_compatible" => p.provider_kind,
+                _ => String::from("ollama"),
+            };
+            (pid, p.revision, pk, dk, ep, p.model)
         }
-        DispatchAttempt::Blocked(reason) => state.status_line = reason,
-    }
+        None => (
+            crate::backend::fresh_uuid().to_string(),
+            Revision::INITIAL,
+            String::from("ollama"),
+            "ollama_chat",
+            "http://127.0.0.1:11434",
+            String::from("qwen3"),
+        ),
+    };
+    let mut payload = Map::new();
+    payload.insert(String::from("provider_kind"), Value::String(provider_kind));
+    payload.insert(
+        String::from("dialect"),
+        json!({ "kind": dialect_kind, "version": 1 }),
+    );
+    payload.insert(
+        String::from("endpoint"),
+        Value::String(String::from(endpoint)),
+    );
+    payload.insert(String::from("model"), Value::String(model));
+    payload.insert(
+        String::from("locality"),
+        Value::String(String::from("local_only")),
+    );
+    payload.insert(
+        String::from("server_management"),
+        Value::String(String::from("user_managed")),
+    );
+    payload.insert(String::from("auth"), json!({ "kind": "none" }));
+    payload.insert(
+        String::from("limits"),
+        json!({
+            "max_inflight": 2,
+            "connect_timeout_ms": 2000,
+            "queue_timeout_ms": 5000,
+            "load_timeout_ms": 15000,
+            "first_token_timeout_ms": 15000,
+            "generation_timeout_ms": 60000
+        }),
+    );
+    payload.insert(String::from("declared_capabilities"), json!(["chat"]));
+    payload.insert(String::from("pricing"), json!({ "kind": "none_local" }));
+
+    let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
+    let aggregate_id = resolve_aggregate_id(Some(&profile_id), project_id);
+    let confirm = PendingConfirmation::new(
+        OperationName::SetProviderProfile,
+        profile_id,
+        "Enregistrer la révision de profil fournisseur (vérification serveur requise)",
+        project_id,
+        aggregate_id,
+        revision,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.settings.pending_confirm = Some(confirm);
+}
+
+fn queue_toggle_isolation(state: &mut TuiState) {
+    let Some(lineage) = state.authority_generation else {
+        state.status_line =
+            String::from("Lignée d'autorité absente (Hello requis avant SetPolicy)");
+        return;
+    };
+    let target_mode = match state.spaces.settings.isolation_mode {
+        Some(IsolationMode::Strict) => "standard",
+        Some(IsolationMode::Standard) | None => "strict",
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("scope_kind"),
+        Value::String(String::from("global")),
+    );
+    payload.insert(
+        String::from("scope_id"),
+        Value::String(String::from("global")),
+    );
+    payload.insert(
+        String::from("isolation_mode"),
+        Value::String(String::from(target_mode)),
+    );
+    payload.insert(
+        String::from("policy_version"),
+        Value::String(String::from("unleash.security.v1")),
+    );
+    payload.insert(
+        String::from("reason"),
+        Value::String(String::from("Changement explicite depuis TUI Settings")),
+    );
+    let confirm = PendingConfirmation::new(
+        OperationName::SetPolicy,
+        format!("global -> {target_mode}"),
+        "Basculer le mode d'isolation effectif (standard vs strict)",
+        None,
+        lineage.as_uuid(),
+        state.spaces.settings.policy_revision,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.settings.pending_confirm = Some(confirm);
+}
+
+fn queue_configure_guard(state: &mut TuiState) {
+    let Some(lineage) = state.authority_generation else {
+        state.status_line =
+            String::from("Lignée d'autorité absente (Hello requis avant ConfigureGuard)");
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("config"),
+        json!({
+            "config_id": "default",
+            "guard_mode": "broker_only",
+            "endpoint": null,
+            "transport": "none",
+            "secret_ref_id": null,
+            "evaluate_timeout_ms": 2000,
+            "health_check_interval_s": 30,
+            "decision_cache_max_age_s": 300,
+            "fallback_policy_ref": null,
+            "guard_mapping_profile": "none_accepted",
+            "reason": "Configuration AI-Guard broker_only depuis TUI Settings"
+        }),
+    );
+    let confirm = PendingConfirmation::new(
+        OperationName::ConfigureGuard,
+        "default (broker_only)",
+        "Configurer AI-Guard en mode broker_only sans endpoint externe",
+        None,
+        lineage.as_uuid(),
+        state.spaces.settings.policy_revision,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.settings.pending_confirm = Some(confirm);
+}
+
+fn queue_set_settings(state: &mut TuiState) {
+    let Some(lineage) = state.authority_generation else {
+        state.status_line =
+            String::from("Lignée d'autorité absente (Hello requis avant SetSettings)");
+        return;
+    };
+    let current_limit = state.spaces.settings.execution_pool_limit.unwrap_or(5);
+    let next_limit = if current_limit >= 10 { 5 } else { 10 };
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("scope_kind"),
+        Value::String(String::from("user")),
+    );
+    payload.insert(
+        String::from("scope_id"),
+        Value::String(String::from("default")),
+    );
+    payload.insert(
+        String::from("patch"),
+        json!({
+            "execution_pool": {
+                "max_active_executions": next_limit
+            }
+        }),
+    );
+    let confirm = PendingConfirmation::new(
+        OperationName::SetSettings,
+        format!("user/default max_active_executions={next_limit}"),
+        "Mettre à jour la capacité du pool d'admission (plafond 50)",
+        None,
+        lineage.as_uuid(),
+        state.spaces.settings.settings_revision,
+        payload,
+    );
+    state.status_line = confirm.banner_line();
+    state.spaces.settings.pending_confirm = Some(confirm);
 }
 
 /// Dessine l'espace `Settings` (`120x40` multi-panneaux, `80x24` compact).
@@ -667,7 +1275,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     draw_hints_bar(
         frame,
         hints,
-        "h/l: panneau · j/k: sélection · r: relire · s: BeginSecretImport (masqué) · o: Connect/Test · i: détail",
+        "h/l/Tab: panneau · r: relire · t/s: SecretImport · o: Connect · v/u: Profil · m: Isolation · g: Guard · w: Pool",
         caps,
     );
 }
@@ -676,14 +1284,22 @@ fn provider_rows(cfg: &SettingsState) -> Vec<String> {
     cfg.providers
         .iter()
         .map(|p| {
-            let local_tag = if p.local_only {
-                "local_only"
-            } else {
-                "cloud/hybride"
+            let dialect = p.dialect.as_deref().unwrap_or("non lu");
+            let local_tag = match p.local_only {
+                Some(true) => "local_only",
+                Some(false) => "cloud/hybride",
+                None => "localité n/c",
             };
+            let health = p.health.as_deref().unwrap_or("non testé");
+            let short_id: String = p.profile_id.chars().take(8).collect();
             format!(
-                "{} [{}|{}] {} ({}) · {}",
-                p.profile_id, p.dialect, p.model_policy, local_tag, p.placement, p.health
+                "{}:{} ({}) [{}] {short_id} · {} · {}",
+                p.provider_kind,
+                p.model,
+                p.profile_version_ref,
+                p.qualification,
+                local_tag,
+                if dialect == "non lu" { health } else { dialect }
             )
         })
         .collect()
@@ -809,30 +1425,62 @@ fn draw_narrow(
 }
 
 fn guard_and_secrets_lines(cfg: &SettingsState, secret_entry: bool) -> Vec<Line<'static>> {
+    let mode_label = cfg.guard_health.guard_mode.as_deref().unwrap_or("non lu");
+    let map_label = cfg
+        .guard_health
+        .guard_mapping_profile
+        .as_deref()
+        .unwrap_or("non lu");
+    let iso_label = cfg
+        .isolation_mode
+        .map_or("non lu", IsolationMode::description);
+    let ret_label = cfg
+        .retention_summary
+        .as_deref()
+        .unwrap_or("non lue (ReadSettings)");
+    let pool_label = cfg
+        .execution_pool_limit
+        .map_or_else(|| String::from("non lu"), |v| format!("{v} slots"));
+    let (ns, purpose, kind, _, target_id) = cfg.current_secret_target();
     let mut lines = vec![
+        Line::from(format!("AI-Guard : {}", cfg.guard_health.status)),
+        Line::from(format!("Mode : {mode_label} | Map : {map_label}")),
         Line::from(format!(
-            "AI-Guard (ReadGuardHealth) : {}",
-            cfg.guard_health.status
-        )),
-        Line::from(format!(
-            "Approbations en attente : {} | Garanties : +{} / -{}",
+            "Capacités : {} | Approbations : {} | Garanties : +{} / -{}",
+            if cfg.guard_health.capabilities.is_empty() {
+                String::from("aucune")
+            } else {
+                cfg.guard_health.capabilities.join(",")
+            },
             cfg.guard_health.pending_approvals,
             cfg.guard_health.present_guarantees.len(),
             cfg.guard_health.missing_guarantees.len()
         )),
         Line::from(format!(
-            "Isolation projet : {}",
-            cfg.isolation_mode.description()
+            "Isolation (ReadPolicySummary) : {iso_label} (susp {}, rév {})",
+            cfg.active_suspensions, cfg.active_revocations
         )),
-        Line::from(format!("Rétention : {}", cfg.retention_policy)),
-        Line::from(format!("SecretRefs opaques : {}", cfg.secret_refs.len())),
+        Line::from(format!(
+            "Rétention : {ret_label} | Pool : {pool_label} (rev {})",
+            cfg.settings_revision.as_u64()
+        )),
+        Line::from(format!(
+            "SecretRefs : {} | Cible import ('t') : {ns}/{purpose} ({kind}) -> {target_id}",
+            cfg.secret_refs.len()
+        )),
     ];
+    if let Some(notice) = &cfg.pending_retention_notice {
+        lines.push(Line::from(format!("Préavis rétention : {notice}")));
+    }
     if secret_entry && let Some(prompt) = &cfg.secret_prompt {
-        let mask = "*".repeat(prompt.masked_len);
+        let mask = "*".repeat(prompt.masked_len.min(64));
         lines.push(Line::from(format!(
-            "[SAISIE MASQUEE] {}/{}/{}: [{mask}] (Entrée: BeginSecretImport, Esc: annuler)",
-            prompt.namespace, prompt.purpose, prompt.target
+            "[SAISIE MASQUEE] {}/{}/{}/{}: [{mask}] (Entrée: BeginSecretImport, Esc: annuler)",
+            prompt.namespace, prompt.purpose, prompt.secret_kind, prompt.target_id
         )));
+    }
+    if let Some(confirm) = &cfg.pending_confirm {
+        lines.push(Line::from(confirm.banner_line()));
     }
     if let Some(tracked) = &cfg.tracked_command {
         lines.push(Line::from(tracked.status_line()));
@@ -844,7 +1492,6 @@ fn guard_and_secrets_lines(cfg: &SettingsState, secret_entry: bool) -> Vec<Line<
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let cfg = &state.spaces.settings;
     let mut lines = vec![
-        Line::from("Espace : Settings"),
         Line::from(format!("État Settings : {}", cfg.load_state.summary())),
         Line::from(format!("Fournisseurs : {}", cfg.providers.len())),
     ];
@@ -855,8 +1502,8 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             "  "
         };
         lines.push(Line::from(format!(
-            "{mark}{} [{}|{}] placement={}",
-            p.profile_id, p.dialect, p.model_policy, p.placement
+            "{mark}{} ({}) [{}|{}] qual={}",
+            p.profile_id, p.profile_version_ref, p.provider_kind, p.model, p.qualification
         )));
     }
     lines.push(Line::from(format!(

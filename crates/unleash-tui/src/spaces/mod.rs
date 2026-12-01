@@ -183,7 +183,10 @@ fn handle_workflows_key(state: &mut TuiState, key: KeyEvent, transport: Transpor
             }
         }
         WorkflowsSubView::Automations => {
-            if plain && key.code == KeyCode::Esc {
+            if state.spaces.automations.pending_confirm.is_none()
+                && plain
+                && key.code == KeyCode::Esc
+            {
                 state.spaces.workflows_view = WorkflowsSubView::Runs;
                 state.status_line = String::from("Workflows : retour aux runs");
                 if !state.fixture {
@@ -193,6 +196,26 @@ fn handle_workflows_key(state: &mut TuiState, key: KeyEvent, transport: Transpor
             }
             automations::AutomationsState::handle_key(state, key, transport)
         }
+    }
+}
+
+/// Retourne la confirmation explicite éventuellement ouverte dans l'espace actif.
+#[must_use]
+pub(crate) fn active_confirmation(state: &TuiState) -> Option<&theme::PendingConfirmation> {
+    match state.active_space {
+        Space::Overview => state.spaces.overview_meta.pending_confirm.as_ref(),
+        Space::Workspaces => state.spaces.workspaces.pending_confirm.as_ref(),
+        Space::Agents => state.spaces.agents.pending_confirm.as_ref(),
+        Space::Conversations => state.spaces.conversations.pending_confirm.as_ref(),
+        Space::Workflows => match state.spaces.workflows_view {
+            WorkflowsSubView::Runs => None,
+            WorkflowsSubView::Automations => state.spaces.automations.pending_confirm.as_ref(),
+        },
+        Space::Skills => state.spaces.studio.pending_confirm.as_ref(),
+        Space::Knowledge => state.spaces.knowledge.pending_confirm.as_ref(),
+        Space::Activity => state.spaces.terminals.pending_confirm.as_ref(),
+        Space::Reports => state.spaces.reports.pending_confirm.as_ref(),
+        Space::Settings => state.spaces.settings.pending_confirm.as_ref(),
     }
 }
 
@@ -212,6 +235,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
         Space::Activity => terminals::draw(frame, area, state),
         Space::Reports => reports::draw(frame, area, state),
         Space::Settings => settings::draw(frame, area, state),
+    }
+    if let Some(confirm) = active_confirmation(state) {
+        theme::draw_confirmation_overlay(frame, area, confirm, &state.capabilities);
     }
 }
 
@@ -243,9 +269,12 @@ fn draw_workflows(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .borders(Borders::ALL)
         .border_set(border_set(state.capabilities.ascii_only));
     let inner = block.inner(area);
-    let lines = state.workflows.lines(
-        usize::from(inner.height.saturating_sub(4)),
-        usize::from(inner.width),
+    let lines = theme::sanitize_lines(
+        state.workflows.lines(
+            usize::from(inner.height.saturating_sub(4)),
+            usize::from(inner.width),
+        ),
+        state.capabilities.ascii_only,
     );
     frame.render_widget(
         Paragraph::new(lines)
