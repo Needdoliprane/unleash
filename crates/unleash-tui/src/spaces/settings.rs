@@ -519,7 +519,12 @@ impl SettingsState {
         );
 
         let project_id: Option<ProjectId> = state.spaces.overview.selected_project;
-        let aggregate_id = resolve_aggregate_id(Some(&prompt.target_id), project_id);
+        let parsed_target = resolve_aggregate_id(Some(&prompt.target_id), None);
+        let aggregate_id = if parsed_target.is_nil() {
+            crate::backend::fresh_uuid()
+        } else {
+            parsed_target
+        };
         match crate::spaces::theme::dispatch_tracked_command(
             &state.connection,
             state.authority_generation,
@@ -530,7 +535,7 @@ impl SettingsState {
                 label: format!("{}/{}", prompt.namespace, prompt.target_id),
                 project_id,
                 aggregate_id,
-                expected_revision: state.draft_base_revision,
+                expected_revision: Revision::INITIAL,
             },
             payload,
         ) {
@@ -1106,15 +1111,15 @@ fn queue_test_provider(state: &mut TuiState) {
     state.spaces.settings.pending_confirm = Some(confirm);
 }
 
-struct ProviderProfilePreset {
-    dialect: &'static str,
-    endpoint: &'static str,
-    locality: &'static str,
-    is_local: bool,
-    requires_secret_ref: bool,
+pub(crate) struct ProviderProfilePreset {
+    pub(crate) dialect: &'static str,
+    pub(crate) endpoint: &'static str,
+    pub(crate) locality: &'static str,
+    pub(crate) is_local: bool,
+    pub(crate) requires_secret_ref: bool,
 }
 
-fn provider_profile_preset(kind: &str) -> ProviderProfilePreset {
+pub(crate) fn provider_profile_preset(kind: &str) -> ProviderProfilePreset {
     match kind {
         "openai" => ProviderProfilePreset {
             dialect: "openai_responses",
@@ -1161,7 +1166,7 @@ fn provider_profile_preset(kind: &str) -> ProviderProfilePreset {
     }
 }
 
-fn build_set_provider_profile_payload(
+pub(crate) fn build_set_provider_profile_payload(
     provider_kind: String,
     model: String,
     auth: Value,

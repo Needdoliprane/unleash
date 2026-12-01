@@ -43,6 +43,13 @@ pub fn handle_terminal_event(
                 state.load_event_page(0);
             } else if state.mode == InputMode::PtyAttached {
                 let _ = state.pty.queue_input(pasted.as_bytes());
+            } else if state.mode == InputMode::Navigation
+                && state
+                    .command_drawer
+                    .as_ref()
+                    .is_some_and(|drawer| drawer.editing_field)
+            {
+                spaces::command_form::CommandFormState::handle_paste(state, &pasted);
             } else if state.mode == InputMode::SecretEntry {
                 // Jamais conserver d'octets secrets dans l'état TUI : seul le masque est compté.
                 for _ in pasted.chars() {
@@ -225,6 +232,7 @@ fn handle_palette_key(
                         .spaces
                         .settings
                         .open_secret_import_full(ns, purpose, kind, t_kind, &t_id);
+                    state.command_drawer = None;
                     state.inspector_open = true;
                     state.mode = InputMode::SecretEntry;
                     state.status_line = format!(
@@ -232,12 +240,25 @@ fn handle_palette_key(
                     );
                     return;
                 }
-                state.status_line = format!("Palette : {label} ({})", op.as_str());
-                if let Some(tx) = backend_tx
-                    && op.kind() == OperationKind::Query
-                    && (space != Space::Workflows || op != OperationName::ListProjects)
-                {
-                    dispatch_palette_query(state, op, tx);
+                if op.kind() == OperationKind::Command {
+                    if let Some(drawer) =
+                        spaces::command_form::CommandFormState::open_operation(state, op)
+                    {
+                        state.status_line = format!(
+                            "Formulaire {} — Tab: champ · Entrée: éditer · Ctrl+S: soumettre · Esc: fermer",
+                            op.as_str()
+                        );
+                        state.command_drawer = Some(drawer);
+                    }
+                } else {
+                    state.command_drawer = None;
+                    state.status_line = format!("Palette : {label} ({})", op.as_str());
+                    if let Some(tx) = backend_tx
+                        && op.kind() == OperationKind::Query
+                        && (space != Space::Workflows || op != OperationName::ListProjects)
+                    {
+                        dispatch_palette_query(state, op, tx);
+                    }
                 }
             }
         }
@@ -461,6 +482,13 @@ fn handle_navigation_key(
         state.mode = InputMode::Palette;
         state.palette_query.clear();
         state.palette_selected = 0;
+        return;
+    }
+    if !state.fixture
+        && state.command_drawer.is_some()
+        && spaces::command_form::CommandFormState::handle_key(state, key, backend_tx)
+            == KeyFlow::Handled
+    {
         return;
     }
     if !state.fixture && spaces::handle_navigation_key(state, key, backend_tx) == KeyFlow::Handled {

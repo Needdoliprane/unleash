@@ -10,6 +10,7 @@ use crate::editor::TuiEditor;
 use crate::pty_view::PtyPanel;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::Spaces;
+use crate::spaces::command_form::CommandFormState;
 use crate::terminal::TerminalCapabilities;
 use crate::workflows::Workflows;
 
@@ -333,6 +334,8 @@ pub struct TuiState {
     pub should_quit: bool,
     /// État projeté de l'Overview.
     pub spaces: Spaces,
+    /// Tiroir/formulaire d'exécution clavier de commande (`FUN-002`, `FUN-004`).
+    pub command_drawer: Option<CommandFormState>,
     /// Lignée d'autorité annoncée par `Hello`, épinglée dans toute enveloppe nouvelle.
     pub authority_generation: Option<AuthorityGeneration>,
     /// Les données et leases simulés sont réservés au banc M0.
@@ -377,6 +380,7 @@ impl TuiState {
             ),
             should_quit: false,
             spaces: Spaces::default(),
+            command_drawer: None,
             authority_generation: None,
             fixture: false,
             workflows: Workflows::default(),
@@ -534,11 +538,13 @@ impl TuiState {
         self.event_page.get(self.selected_event_pos)
     }
 
-    /// Retourne les commandes de palette correspondant au filtre saisi.
+    /// Retourne les commandes de palette correspondant au filtre saisi (correspondance exacte
+    /// d'opération puis préfixe prioritaires sur sous-chaîne).
     #[must_use]
     pub fn filtered_palette_commands(&self) -> Vec<&PaletteCommand> {
         let needle = self.palette_query.trim().to_lowercase();
-        self.palette_commands
+        let mut matched: Vec<&PaletteCommand> = self
+            .palette_commands
             .iter()
             .filter(|cmd| {
                 needle.is_empty()
@@ -549,7 +555,25 @@ impl TuiState {
                         .par_group
                         .is_some_and(|par| par.to_lowercase().contains(&needle))
             })
-            .collect()
+            .collect();
+        if !needle.is_empty() {
+            matched.sort_by_key(|cmd| {
+                let op_low = cmd.operation.as_str().to_lowercase();
+                if op_low == needle
+                    || cmd.ipc_name == needle
+                    || cmd
+                        .par_group
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&needle))
+                {
+                    0u8
+                } else if op_low.starts_with(&needle) {
+                    1u8
+                } else {
+                    2u8
+                }
+            });
+        }
+        matched
     }
 }
 

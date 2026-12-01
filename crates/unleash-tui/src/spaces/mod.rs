@@ -23,6 +23,7 @@ use crate::ui::border_set;
 
 pub mod agents;
 pub mod automations;
+pub mod command_form;
 pub mod conversations;
 pub mod knowledge;
 pub mod overview;
@@ -345,9 +346,25 @@ pub(crate) fn apply_update(state: &mut TuiState, update: BackendUpdate, transpor
         _ => true,
     };
 
-    let notes = collect_space_notes(state, &update);
-    for note in notes {
-        state.push_notification(&note);
+    let is_mutation_outcome = matches!(
+        update,
+        BackendUpdate::Receipt { .. }
+            | BackendUpdate::CommandRefused { .. }
+            | BackendUpdate::CommandOutcomeUnknown { .. }
+            | BackendUpdate::CommandNotSent { .. }
+    );
+    let notes = collect_space_notes(state, &update, transport);
+    for note in &notes {
+        state.push_notification(note);
+    }
+    if is_mutation_outcome && let Some(first_note) = notes.first() {
+        state.status_line.clone_from(first_note);
+    }
+
+    if let Some(drawer_note) =
+        command_form::CommandFormState::apply_update(state, &update, transport)
+    {
+        state.push_notification(&drawer_note);
     }
 
     if forward_to_overview {
@@ -355,11 +372,15 @@ pub(crate) fn apply_update(state: &mut TuiState, update: BackendUpdate, transpor
     }
 }
 
-fn collect_space_notes(state: &mut TuiState, update: &BackendUpdate) -> Vec<String> {
+fn collect_space_notes(
+    state: &mut TuiState,
+    update: &BackendUpdate,
+    transport: Transport<'_>,
+) -> Vec<String> {
     let mut notes = Vec::new();
     let spaces = &mut state.spaces;
     for maybe in [
-        spaces.overview_meta.apply_update(update),
+        spaces.overview_meta.apply_update(update, transport),
         spaces.workspaces.apply_update(update),
         spaces.agents.apply_update(update),
         spaces.conversations.apply_update(update),

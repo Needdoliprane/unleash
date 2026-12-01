@@ -159,16 +159,24 @@ pub const Q20_CATALOG: [CatalogTemplateQ20; 6] = [
 pub struct GuidedTemplateEntry {
     /// Identifiant canonique (`template.reconcile-csv`, etc.).
     pub id: String,
-    /// Titre lisible.
+    /// Identifiant versionné du template (`template.reconcile-csv@1`).
+    pub version_id: String,
+    /// Empreinte SHA-256 du template si fournie par le catalogue daemon.
+    pub digest: Option<String>,
+    /// Titre lisible (`label` ou `title`).
     pub title: String,
     /// Politique de modèle (`forbidden` ou `allowed_bounded`).
     pub model_policy: String,
+    /// Mode guidé d'origine (`forbidden`, `supervised`, `dev_workflow`).
+    pub mode: String,
     /// Indique si ce template est recommandé par défaut sur un profil vierge.
     pub recommended_default: bool,
     /// Détail ou notes de politique/plafond.
     pub details: String,
     /// Prérequis éventuellement manquants (jamais masqués).
     pub missing_prerequisites: Vec<String>,
+    /// Sources requises déclarées par le template.
+    pub required_sources: Vec<String>,
 }
 
 /// Construit le catalogue `Q-20` initial à partir de l'unique table canonique [`Q20_CATALOG`].
@@ -178,8 +186,15 @@ pub fn default_q20_templates() -> Vec<GuidedTemplateEntry> {
         .iter()
         .map(|tpl| GuidedTemplateEntry {
             id: tpl.id.to_owned(),
+            version_id: format!("{}@1", tpl.id),
+            digest: None,
             title: tpl.summary.to_owned(),
             model_policy: tpl.policy.as_str().to_owned(),
+            mode: if tpl.policy == AutomationModelPolicy::Forbidden {
+                String::from("forbidden")
+            } else {
+                String::from("supervised")
+            },
             recommended_default: tpl.default_recommended,
             details: tpl.details.to_owned(),
             missing_prerequisites: tpl
@@ -187,50 +202,89 @@ pub fn default_q20_templates() -> Vec<GuidedTemplateEntry> {
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
+            required_sources: Vec::new(),
         })
         .collect()
+}
+
+fn str_list_field(item: &Value, key: &str) -> Vec<String> {
+    item.get(key)
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(sanitize_single_line)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Analyse la réponse `ListGuidedTemplates` sans jamais supposer d'éléments manquants.
 pub(crate) fn parse_guided_templates(result: &Value) -> Option<Vec<GuidedTemplateEntry>> {
     let arr = result
-        .get("templates")
+        .get("items")
         .and_then(Value::as_array)
+        .or_else(|| result.get("templates").and_then(Value::as_array))
         .or_else(|| result.as_array())?;
     let parsed: Vec<GuidedTemplateEntry> = arr
         .iter()
         .filter_map(|item| {
             let id = item.get("template_id").and_then(Value::as_str)?;
-            let title = item.get("title").and_then(Value::as_str).unwrap_or(id);
-            let model_policy = item
-                .get("model_policy")
+            let version = item.get("version").and_then(Value::as_u64).unwrap_or(1);
+            let version_id = item
+                .get("template_version_id")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("{id}@{version}"), sanitize_single_line);
+            let digest = item
+                .get("digest")
+                .and_then(Value::as_str)
+                .map(sanitize_single_line);
+            let title = item
+                .get("label")
+                .or_else(|| item.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            let mode = item
+                .get("mode")
+                .or_else(|| item.get("model_policy"))
                 .and_then(Value::as_str)
                 .unwrap_or("forbidden");
+            let model_policy =
+                item.get("model_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or(match mode {
+                        "forbidden" | "replay_forbidden" | "replay" => "forbidden",
+                        _ => "allowed_bounded",
+                    });
             let recommended = item
                 .get("recommended")
                 .and_then(Value::as_bool)
                 .unwrap_or(id == "template.reconcile-csv");
             let details = item
-                .get("details")
+                .get("description")
+                .or_else(|| item.get("details"))
                 .and_then(Value::as_str)
                 .unwrap_or("Catalogue Q-20 lu depuis le daemon");
-            let missing = item
-                .get("missing_prerequisites")
-                .and_then(Value::as_array)
-                .map(|list| {
-                    list.iter()
-                        .filter_map(Value::as_str)
-                        .map(sanitize_single_line)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+            let missing = if item.get("missing_prerequisites").is_some() {
+                str_list_field(item, "missing_prerequisites")
+            } else if status == "needs_prerequisites" {
+                str_list_field(item, "prerequisites")
+            } else {
+                Vec::new()
+            };
+            let required_sources = str_list_field(item, "required_sources");
             Some(GuidedTemplateEntry {
                 id: sanitize_single_line(id),
+                version_id,
+                digest,
                 title: sanitize_single_line(title),
                 model_policy: sanitize_single_line(model_policy),
+                mode: sanitize_single_line(mode),
                 recommended_default: recommended,
                 details: sanitize_single_line(details),
                 missing_prerequisites: missing,
+                required_sources,
             })
         })
         .collect();

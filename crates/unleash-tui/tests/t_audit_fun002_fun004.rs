@@ -64,8 +64,8 @@ use unleash_protocol::{
     CreateWorkflowDraftPayload, DeclareWorkIntentPayload, DiscoverResourcesPayload, ErrorCode,
     EventCursor, HelloRequest, HelloResponse, IpcError, MAX_FRAME_BYTES, OperationKind,
     OperationName, ProtocolVersion, PublishWorkflowVersionPayload, QueryEnvelope, QueryResponse,
-    ReasonCode, ReceiptState, ReconcileProcessPayload, RecordDiscoveryDecisionPayload,
-    RetryClass, SaveWorkflowDraftPayload, SetProviderProfilePayload, TestProviderProfilePayload,
+    ReasonCode, ReceiptState, ReconcileProcessPayload, RecordDiscoveryDecisionPayload, RetryClass,
+    SaveWorkflowDraftPayload, SetProviderProfilePayload, TestProviderProfilePayload,
     ValidateWorkflowDraftPayload, from_json_str_strict,
 };
 use unleash_testkit::local_test_dir;
@@ -82,10 +82,8 @@ const LINEAGE: u128 = 0x0000_0000_0000_4000_8000_0000_0000_0100;
 const PROJECT: u128 = 0xa73b_59d2_4579_4abc_a6b6_6e17_f1e8_0ea0;
 const MISSION: u128 = 0x15f6_5a93_7bdc_4276_bb74_2bf8_830b_5b57;
 const STREAM: u128 = 0x0202_0000_0000_0000_0000_0000_0000_0001;
-const ZERO_DIGEST: &str =
-    "sha256:0000000000000000000000000000000000000000000000000000000000000000";
-const ALT_DIGEST: &str =
-    "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const ZERO_DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+const ALT_DIGEST: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
 fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -149,7 +147,11 @@ fn completed_receipt(
 
 fn connected_empty_state() -> TuiState {
     let mut state = TuiState::new(TerminalCapabilities::default());
-    apply_backend_update_with_transport(&mut state, BackendUpdate::Connected { cursor: None }, None);
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::Connected { cursor: None },
+        None,
+    );
     apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::Lineage {
@@ -295,7 +297,10 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
 
     // 1. CreateGuidedSetupDraft ('n' -> 'y')
     handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
-    assert!(drain(&mut cmd_rx).is_empty(), "confirmation requise avant création");
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "confirmation requise avant création"
+    );
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
 
     let create_env = next_sent_command(&mut cmd_rx);
@@ -611,7 +616,9 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
     render_once(&mut term120, &mut state).unwrap();
     let s120 = buffer_text(&term120);
     assert!(
-        s120.contains("Créer mission finale") || s120.contains("Plan CSV v2") || s120.contains("replay"),
+        s120.contains("Créer mission finale")
+            || s120.contains("Plan CSV v2")
+            || s120.contains("replay"),
         "résumé preview visible en 120x40 :\n{s120}"
     );
     let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -625,7 +632,10 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
 
     // 7. ApplyGuidedSetup ('a' -> 'y') avec validation_id, preview_digest, draft_id & expected_revision!
     handle_terminal_event(&mut state, key(KeyCode::Char('a')), transport);
-    assert!(drain(&mut cmd_rx).is_empty(), "confirmation requise avant Apply");
+    assert!(
+        drain(&mut cmd_rx).is_empty(),
+        "confirmation requise avant Apply"
+    );
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
 
     let apply_env = next_sent_command(&mut cmd_rx);
@@ -637,13 +647,25 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
     let apply_payload: ApplyGuidedSetupPayload =
         serde_json::from_value(Value::Object(apply_env.payload.clone()))
             .expect("ApplyGuidedSetupPayload conforme");
-    assert_eq!(apply_payload.draft_id.as_deref(), Some(draft_id.to_string().as_str()));
-    assert_eq!(apply_payload.validation_id.as_deref(), Some(val2.to_string().as_str()));
     assert_eq!(
-        apply_payload.preview_digest.map(|d| d.as_prefixed_str()).as_deref(),
+        apply_payload.draft_id.as_deref(),
+        Some(draft_id.to_string().as_str())
+    );
+    assert_eq!(
+        apply_payload.validation_id.as_deref(),
+        Some(val2.to_string().as_str())
+    );
+    assert_eq!(
+        apply_payload
+            .preview_digest
+            .map(|d| d.as_prefixed_str())
+            .as_deref(),
         Some(ALT_DIGEST)
     );
-    assert_eq!(apply_payload.template_id.as_deref(), Some("template.reconcile-csv"));
+    assert_eq!(
+        apply_payload.template_id.as_deref(),
+        Some("template.reconcile-csv")
+    );
     assert_eq!(apply_payload.model_policy.as_deref(), Some("forbidden"));
 }
 
@@ -749,14 +771,14 @@ fn fun002_guided_setup_daemon_refusal_recovery_and_overview_capacity() {
         &mut state,
         BackendUpdate::CommandRefused {
             command_id: apply_env.command_id,
-            error: IpcError {
-                code: ErrorCode::RevisionConflict,
-                reason_code: Some(ReasonCode::ValidationMissing),
-                message: String::from("aperçu périmé : validation_id expiré"),
-                retry_class: RetryClass::AfterRefresh,
-                current_revision: Some(Revision::new(4)),
-                command_id: Some(apply_env.command_id),
-            },
+            error: IpcError::new(
+                ErrorCode::RevisionConflict,
+                Some(ReasonCode::ValidationMissing),
+                String::from("aperçu périmé : validation_id expiré"),
+                RetryClass::AfterRefresh,
+            )
+            .with_current_revision(Revision::new(4))
+            .with_command_id(apply_env.command_id),
         },
         transport,
     );
@@ -808,7 +830,10 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
         }
         OperationName::BeginSecretImport => {
             serde_json::from_value::<BeginSecretImportPayload>(val).unwrap();
-            assert!(!env.aggregate_id.is_nil(), "BeginSecretImport requiert aggregate_id non nul");
+            assert!(
+                !env.aggregate_id.is_nil(),
+                "BeginSecretImport requiert aggregate_id non nul"
+            );
             assert_eq!(env.expected_revision, Revision::INITIAL);
         }
         OperationName::BindRole => {
@@ -1023,7 +1048,8 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
             serde_json::from_value::<SetProviderProfilePayload>(val).unwrap();
         }
         OperationName::SetSecretReference => {
-            serde_json::from_value::<unleash_protocol::dto::SetSecretReferencePayload>(val).unwrap();
+            serde_json::from_value::<unleash_protocol::dto::SetSecretReferencePayload>(val)
+                .unwrap();
         }
         OperationName::SimulateWorkflow => {
             serde_json::from_value::<SimulateWorkflowPayload>(val).unwrap();
@@ -1065,22 +1091,46 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
         OperationName::CreateProject => {
             assert!(!env.aggregate_id.is_nil());
             assert_eq!(env.expected_revision, Revision::INITIAL);
-            assert!(env.payload.get("name").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
-            assert!(env.payload.get("weight").and_then(Value::as_i64).is_some_and(|w| (1..=10).contains(&w)));
+            assert!(
+                env.payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            );
+            assert!(
+                env.payload
+                    .get("weight")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|w| (1..=10).contains(&w))
+            );
         }
         OperationName::ReviseProject => {
             assert!(env.project_id.is_some());
             assert_eq!(env.project_id.unwrap().as_uuid(), env.aggregate_id);
-            for k in ["name", "description", "weight", "primary_root_path", "sources", "repositories", "settings_json"] {
+            for k in [
+                "name",
+                "description",
+                "weight",
+                "primary_root_path",
+                "sources",
+                "repositories",
+                "settings_json",
+            ] {
                 assert!(env.payload.contains_key(k), "ReviseProject manque {k}");
             }
-            assert!(env.payload["settings_json"].as_object().is_some_and(Map::is_empty));
+            assert!(
+                env.payload["settings_json"]
+                    .as_object()
+                    .is_some_and(Map::is_empty)
+            );
         }
         OperationName::AssignMission => {
             assert!(env.project_id.is_some());
             assert!(!env.aggregate_id.is_nil());
         }
-        OperationName::PauseMission | OperationName::ResumeMission | OperationName::CancelMission => {
+        OperationName::PauseMission
+        | OperationName::ResumeMission
+        | OperationName::CancelMission => {
             assert!(!env.aggregate_id.is_nil());
         }
         OperationName::CreateAgent => {
@@ -1109,9 +1159,20 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
             assert!(env.project_id.is_none());
             assert!(!env.aggregate_id.is_nil());
             assert_eq!(env.expected_revision, Revision::INITIAL);
-            assert_eq!(env.payload.get("scope_kind").and_then(Value::as_str), Some("user"));
-            assert_eq!(env.payload.get("scope_id").and_then(Value::as_str), Some("default"));
-            assert!(env.payload.get("reason").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
+            assert_eq!(
+                env.payload.get("scope_kind").and_then(Value::as_str),
+                Some("user")
+            );
+            assert_eq!(
+                env.payload.get("scope_id").and_then(Value::as_str),
+                Some("default")
+            );
+            assert!(
+                env.payload
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            );
         }
         OperationName::SetPolicy => {
             assert!(env.payload.contains_key("scope_kind"));
@@ -1123,15 +1184,33 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
         OperationName::ConfigureGuard => {
             assert!(env.project_id.is_none());
             assert_eq!(env.aggregate_id, Uuid::from_u128(LINEAGE));
-            let cfg = env.payload.get("config").and_then(Value::as_object).expect("config");
-            assert_eq!(cfg.get("config_id").and_then(Value::as_str), Some("default"));
-            assert_eq!(cfg.get("guard_mode").and_then(Value::as_str), Some("broker_only"));
-            assert_eq!(cfg.get("guard_mapping_profile").and_then(Value::as_str), Some("none_accepted"));
+            let cfg = env
+                .payload
+                .get("config")
+                .and_then(Value::as_object)
+                .expect("config");
+            assert_eq!(
+                cfg.get("config_id").and_then(Value::as_str),
+                Some("default")
+            );
+            assert_eq!(
+                cfg.get("guard_mode").and_then(Value::as_str),
+                Some("broker_only")
+            );
+            assert_eq!(
+                cfg.get("guard_mapping_profile").and_then(Value::as_str),
+                Some("none_accepted")
+            );
         }
         OperationName::SetSettings => {
             assert!(env.payload.contains_key("scope_kind"));
             assert!(env.payload.contains_key("scope_id"));
-            assert!(env.payload.get("patch").and_then(Value::as_object).is_some());
+            assert!(
+                env.payload
+                    .get("patch")
+                    .and_then(Value::as_object)
+                    .is_some()
+            );
         }
         OperationName::AcquireTerminal => {
             assert!(env.project_id.is_some());
@@ -1144,7 +1223,14 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
         }
         OperationName::SendTerminalInput => {
             assert!(env.project_id.is_some());
-            for k in ["terminal_id", "process_run_uuid", "lease_id", "fence", "input_seq", "payload_bytes"] {
+            for k in [
+                "terminal_id",
+                "process_run_uuid",
+                "lease_id",
+                "fence",
+                "input_seq",
+                "payload_bytes",
+            ] {
                 assert!(env.payload.contains_key(k), "SendTerminalInput manque {k}");
             }
             assert!(!env.payload["payload_bytes"].as_array().unwrap().is_empty());
@@ -1157,7 +1243,14 @@ fn parse_valid_command_payload(op: OperationName, env: &CommandEnvelope) {
         }
         OperationName::ResizeTerminal => {
             assert!(env.project_id.is_some());
-            for k in ["terminal_id", "process_run_uuid", "lease_id", "fence", "rows", "cols"] {
+            for k in [
+                "terminal_id",
+                "process_run_uuid",
+                "lease_id",
+                "fence",
+                "rows",
+                "cols",
+            ] {
                 assert!(env.payload.contains_key(k), "ResizeTerminal manque {k}");
             }
         }
@@ -1177,7 +1270,11 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
         .copied()
         .filter(|op| op.kind() == OperationKind::Command && op.is_exposed_to_gui())
         .collect();
-    assert_eq!(client_cmds.len(), 108, "exactement 108 commandes client attendues");
+    assert_eq!(
+        client_cmds.len(),
+        108,
+        "exactement 108 commandes client attendues"
+    );
     for op in &client_cmds {
         assert!(
             par_ops.contains(op),
@@ -1243,11 +1340,17 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
             handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
             handle_terminal_event(&mut state, ctrl('s'), transport);
             assert!(
-                drain(&mut cmd_rx).is_empty(),
+                !drain(&mut cmd_rx)
+                    .iter()
+                    .any(|c| matches!(c, BackendCommand::SendCommand { .. })),
                 "CreateProject sans nom doit être bloqué en validation locale"
             );
             handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
-            handle_terminal_event(&mut state, Event::Paste(String::from("Projet Audit")), transport);
+            handle_terminal_event(
+                &mut state,
+                Event::Paste(String::from("Projet Audit")),
+                transport,
+            );
             handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
         } else {
             handle_terminal_event(&mut state, key(KeyCode::Tab), transport);
@@ -1262,7 +1365,9 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
             .is_some_and(|drawer| drawer.pending_confirm.is_some())
         {
             assert!(
-                drain(&mut cmd_rx).is_empty(),
+                !drain(&mut cmd_rx)
+                    .iter()
+                    .any(|c| matches!(c, BackendCommand::SendCommand { .. })),
                 "{} : aucune mutation ne doit partir avant confirmation 'y'",
                 op.as_str()
             );
@@ -1281,14 +1386,13 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
             &mut state,
             BackendUpdate::CommandRefused {
                 command_id: env.command_id,
-                error: IpcError {
-                    code: ErrorCode::InvalidArgument,
-                    reason_code: Some(ReasonCode::ContractRejected),
-                    message: format!("rejet contrôlé {}", op.as_str()),
-                    retry_class: RetryClass::Never,
-                    current_revision: None,
-                    command_id: Some(env.command_id),
-                },
+                error: IpcError::new(
+                    ErrorCode::InvalidArgument,
+                    Some(ReasonCode::ContractRejected),
+                    format!("rejet contrôlé {}", op.as_str()),
+                    RetryClass::Never,
+                )
+                .with_command_id(env.command_id),
             },
             transport,
         );
@@ -1315,7 +1419,10 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
             handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
         }
         let env2 = next_sent_command(&mut cmd_rx);
-        assert_ne!(env2.command_id, env.command_id, "nouveau command_id après édition/rejeu");
+        assert_ne!(
+            env2.command_id, env.command_id,
+            "nouveau command_id après édition/rejeu"
+        );
         apply_backend_update_with_transport(
             &mut state,
             completed_receipt(
@@ -1363,7 +1470,7 @@ fn fun004_drawer_preserves_space_digits_when_not_dirty_and_direct_overview_short
         state
             .command_drawer
             .as_ref()
-            .and_then(|d| d.target_operation()),
+            .and_then(unleash_tui::spaces::command_form::CommandFormState::target_operation),
         Some(OperationName::CreateProject)
     );
     handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
@@ -1374,7 +1481,7 @@ fn fun004_drawer_preserves_space_digits_when_not_dirty_and_direct_overview_short
         state
             .command_drawer
             .as_ref()
-            .and_then(|d| d.target_operation()),
+            .and_then(unleash_tui::spaces::command_form::CommandFormState::target_operation),
         Some(OperationName::CreateGoal)
     );
     assert!(drain(&mut cmd_rx).is_empty());
@@ -1387,6 +1494,8 @@ struct LiveOnboardingDaemonState {
     validations: BTreeMap<String, (String, u64, String)>, // validation_id -> (draft_id, rev, digest)
     previews: BTreeMap<String, (u64, String)>,            // draft_id -> (rev, digest)
     commands_seen: Vec<CommandEnvelope>,
+    queries_seen: Vec<String>,
+    notify: Arc<tokio::sync::Notify>,
     seq: u64,
 }
 
@@ -1399,6 +1508,8 @@ impl LiveOnboardingDaemonState {
             validations: BTreeMap::new(),
             previews: BTreeMap::new(),
             commands_seen: Vec::new(),
+            queries_seen: Vec::new(),
+            notify: Arc::new(tokio::sync::Notify::new()),
             seq: 1,
         }
     }
@@ -1436,7 +1547,7 @@ async fn run_live_onboarding_conn(
     if stream.read_exact(&mut hdr).await.is_err() {
         return Ok(());
     }
-    let len = u32::from_be_bytes(hdr) as usize;
+    let len = usize::try_from(u32::from_be_bytes(hdr)).unwrap();
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body).await?;
     let _hello: HelloRequest = from_json_str_strict(&String::from_utf8(body).unwrap()).unwrap();
@@ -1459,13 +1570,14 @@ async fn run_live_onboarding_conn(
         if stream.read_exact(&mut h).await.is_err() {
             break;
         }
-        let n = u32::from_be_bytes(h) as usize;
+        let n = usize::try_from(u32::from_be_bytes(h)).unwrap();
         let mut b = vec![0u8; n];
         stream.read_exact(&mut b).await?;
         let text = String::from_utf8(b).unwrap();
         if let Ok(q) = from_json_str_strict::<QueryEnvelope>(&text) {
             let (resp_val, cur) = {
                 let mut st = shared.lock().unwrap();
+                st.queries_seen.push(q.query_type.clone());
                 let cur = st.next_cursor();
                 let val = match q.query_type.as_str() {
                     "GetStateSnapshot" => json!({
@@ -1512,7 +1624,12 @@ async fn run_live_onboarding_conn(
                         "next_cursor": null
                     }),
                     "GetGuidedSetupDraft" => {
-                        let did = q.payload.get("draft_id").and_then(Value::as_str).unwrap().to_owned();
+                        let did = q
+                            .payload
+                            .get("draft_id")
+                            .and_then(Value::as_str)
+                            .unwrap()
+                            .to_owned();
                         let (name, _doc, rev) = st.drafts.get(&did).cloned().unwrap();
                         json!({
                             "draft_id": did,
@@ -1531,7 +1648,12 @@ async fn run_live_onboarding_conn(
                         })
                     }
                     "GetGuidedSetupValidation" => {
-                        let did = q.payload.get("draft_id").and_then(Value::as_str).unwrap().to_owned();
+                        let did = q
+                            .payload
+                            .get("draft_id")
+                            .and_then(Value::as_str)
+                            .unwrap()
+                            .to_owned();
                         let (vid, (_, rev, digest)) = st
                             .validations
                             .iter()
@@ -1553,7 +1675,12 @@ async fn run_live_onboarding_conn(
                         })
                     }
                     "GetSetupPreview" => {
-                        let did = q.payload.get("draft_id").and_then(Value::as_str).unwrap().to_owned();
+                        let did = q
+                            .payload
+                            .get("draft_id")
+                            .and_then(Value::as_str)
+                            .unwrap()
+                            .to_owned();
                         let (_, _, rev) = st.drafts.get(&did).cloned().unwrap();
                         let digest = ALT_DIGEST.to_owned();
                         st.previews.insert(did.clone(), (rev, digest.clone()));
@@ -1585,163 +1712,129 @@ async fn run_live_onboarding_conn(
                 result: resp_val,
             };
             write_frame(&mut stream, serde_json::to_vec(&qresp).unwrap()).await;
+            shared.lock().unwrap().notify.notify_waiters();
             continue;
         }
 
         let cmd: CommandEnvelope = from_json_str_strict(&text).unwrap();
-        let mut st = shared.lock().unwrap();
-        st.commands_seen.push(cmd.clone());
-        let cur = st.next_cursor();
-        let outcome: Result<CommandReceipt, IpcError> = match cmd.command_type.as_str() {
-            "CreateProject" => {
-                let name = cmd
-                    .payload
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Projet")
-                    .to_owned();
-                st.projects.push(json!({
-                    "project_id": cmd.aggregate_id.to_string(),
-                    "name": name,
-                    "weight": 5,
-                    "state": "active",
-                    "revision": 1,
-                    "created_at_ms": 1,
-                }));
-                Ok(CommandReceipt {
-                    receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
-                    command_id: cmd.command_id,
-                    accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
-                    aggregate_id: cmd.aggregate_id,
-                    new_revision: Revision::new(1),
-                    operation_id: None,
-                    state: ReceiptState::Completed,
-                    event_cursor: cur,
-                    result_ref: Some(format!("project:{}", cmd.aggregate_id)),
-                })
-            }
-            "CreateGoal" => {
-                let p: CreateGoalPayload =
-                    serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
-                let pid = cmd.project_id.expect("project_id requis");
-                st.goals.push(json!({
-                    "goal_id": cmd.aggregate_id.to_string(),
-                    "project_id": pid.to_string(),
-                    "title": p.title,
-                    "owner_kind": "user",
-                    "owner_ref": "user:local",
-                    "owner_epoch": 0,
-                    "completion_policy": p.completion_policy,
-                    "state": "active",
-                    "definition_ref": p.definition_ref,
-                    "revision": 1,
-                    "created_at_ms": 1
-                }));
-                Ok(CommandReceipt {
-                    receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
-                    command_id: cmd.command_id,
-                    accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
-                    aggregate_id: cmd.aggregate_id,
-                    new_revision: Revision::new(1),
-                    operation_id: None,
-                    state: ReceiptState::Completed,
-                    event_cursor: cur,
-                    result_ref: Some(format!("goal:{}", cmd.aggregate_id)),
-                })
-            }
-            "CreateGuidedSetupDraft" => {
-                let p: CreateGuidedSetupDraftPayload =
-                    serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
-                let did = cmd.aggregate_id.to_string();
-                st.drafts.insert(
-                    did,
-                    (p.name.unwrap_or(p.template_id), Value::Object(cmd.payload.clone()), 1),
-                );
-                Ok(CommandReceipt {
-                    receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
-                    command_id: cmd.command_id,
-                    accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
-                    aggregate_id: cmd.aggregate_id,
-                    new_revision: Revision::new(1),
-                    operation_id: None,
-                    state: ReceiptState::Completed,
-                    event_cursor: cur,
-                    result_ref: Some(format!("guided-draft:{}", cmd.aggregate_id)),
-                })
-            }
-            "SaveGuidedSetupDraft" => {
-                let p: SaveGuidedSetupDraftPayload =
-                    serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
-                let did = cmd.aggregate_id.to_string();
-                let next_rev = st.drafts.get(&did).map_or(2, |(_, _, r)| r + 1);
-                st.drafts.insert(
-                    did,
-                    (
-                        p.name.unwrap_or_else(|| String::from("Brouillon CSV")),
-                        Value::Object(cmd.payload.clone()),
-                        next_rev,
-                    ),
-                );
-                Ok(CommandReceipt {
-                    receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
-                    command_id: cmd.command_id,
-                    accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
-                    aggregate_id: cmd.aggregate_id,
-                    new_revision: Revision::new(next_rev),
-                    operation_id: None,
-                    state: ReceiptState::Completed,
-                    event_cursor: cur,
-                    result_ref: None,
-                })
-            }
-            "ValidateGuidedSetup" => {
-                let _p: ValidateGuidedSetupPayload =
-                    serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
-                let did = cmd.aggregate_id.to_string();
-                let rev = st.drafts.get(&did).map_or(1, |(_, _, r)| *r);
-                let vid = Uuid::from_u128(0xCCCC_0000 + u128::from(st.seq)).to_string();
-                st.validations
-                    .insert(vid.clone(), (did, rev, ALT_DIGEST.to_owned()));
-                Ok(CommandReceipt {
-                    receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
-                    command_id: cmd.command_id,
-                    accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
-                    aggregate_id: cmd.aggregate_id,
-                    new_revision: Revision::new(rev),
-                    operation_id: None,
-                    state: ReceiptState::Completed,
-                    event_cursor: cur,
-                    result_ref: Some(format!("guided-validation:{vid}")),
-                })
-            }
-            "ApplyGuidedSetup" => {
-                let p: ApplyGuidedSetupPayload =
-                    serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
-                let did = cmd.aggregate_id.to_string();
-                let rev = st.drafts.get(&did).map_or(0, |(_, _, r)| *r);
-                let val_ok = p.validation_id.as_deref().is_some_and(|vid| {
-                    st.validations
-                        .get(vid)
-                        .is_some_and(|(d, r, _)| *d == did && *r == rev)
-                });
-                let prev_ok = p
-                    .preview_digest
-                    .as_ref()
-                    .is_some_and(|d| {
-                        st.previews
-                            .get(&did)
-                            .is_some_and(|(r, pd)| *r == rev && pd == &d.as_prefixed_str())
-                    });
-                if !val_ok || !prev_ok || cmd.expected_revision.as_u64() != rev {
-                    Err(IpcError {
-                        code: ErrorCode::InvalidArgument,
-                        reason_code: Some(ReasonCode::ValidationMissing),
-                        message: String::from("validation_id ou preview_digest absent ou périmé"),
-                        retry_class: RetryClass::Never,
-                        current_revision: Some(Revision::new(rev)),
-                        command_id: Some(cmd.command_id),
+        let (resp_bytes, notify) = {
+            let mut st = shared.lock().unwrap();
+            st.commands_seen.push(cmd.clone());
+            let cur = st.next_cursor();
+            let outcome: Result<CommandReceipt, IpcError> = match cmd.command_type.as_str() {
+                "CreateProject" => {
+                    let name = cmd
+                        .payload
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Projet")
+                        .to_owned();
+                    st.projects.push(json!({
+                        "project_id": cmd.aggregate_id.to_string(),
+                        "name": name,
+                        "weight": 5,
+                        "state": "active",
+                        "revision": 1,
+                        "created_at_ms": 1,
+                    }));
+                    Ok(CommandReceipt {
+                        receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
+                        command_id: cmd.command_id,
+                        accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
+                        aggregate_id: cmd.aggregate_id,
+                        new_revision: Revision::new(1),
+                        operation_id: None,
+                        state: ReceiptState::Completed,
+                        event_cursor: cur,
+                        result_ref: Some(format!("project:{}", cmd.aggregate_id)),
                     })
-                } else {
+                }
+                "CreateGoal" => {
+                    let p: CreateGoalPayload =
+                        serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
+                    let pid = cmd.project_id.expect("project_id requis");
+                    st.goals.push(json!({
+                        "goal_id": cmd.aggregate_id.to_string(),
+                        "project_id": pid.to_string(),
+                        "title": p.title,
+                        "owner_kind": "user",
+                        "owner_ref": "user:local",
+                        "owner_epoch": 0,
+                        "completion_policy": p.completion_policy,
+                        "state": "active",
+                        "definition_ref": p.definition_ref,
+                        "revision": 1,
+                        "created_at_ms": 1
+                    }));
+                    Ok(CommandReceipt {
+                        receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
+                        command_id: cmd.command_id,
+                        accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
+                        aggregate_id: cmd.aggregate_id,
+                        new_revision: Revision::new(1),
+                        operation_id: None,
+                        state: ReceiptState::Completed,
+                        event_cursor: cur,
+                        result_ref: Some(format!("goal:{}", cmd.aggregate_id)),
+                    })
+                }
+                "CreateGuidedSetupDraft" => {
+                    let p: CreateGuidedSetupDraftPayload =
+                        serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
+                    let did = cmd.aggregate_id.to_string();
+                    st.drafts.insert(
+                        did,
+                        (
+                            p.name.unwrap_or(p.template_id),
+                            Value::Object(cmd.payload.clone()),
+                            1,
+                        ),
+                    );
+                    Ok(CommandReceipt {
+                        receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
+                        command_id: cmd.command_id,
+                        accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
+                        aggregate_id: cmd.aggregate_id,
+                        new_revision: Revision::new(1),
+                        operation_id: None,
+                        state: ReceiptState::Completed,
+                        event_cursor: cur,
+                        result_ref: Some(format!("guided-draft:{}", cmd.aggregate_id)),
+                    })
+                }
+                "SaveGuidedSetupDraft" => {
+                    let p: SaveGuidedSetupDraftPayload =
+                        serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
+                    let did = cmd.aggregate_id.to_string();
+                    let next_rev = st.drafts.get(&did).map_or(2, |(_, _, r)| r + 1);
+                    st.drafts.insert(
+                        did,
+                        (
+                            p.name.unwrap_or_else(|| String::from("Brouillon CSV")),
+                            Value::Object(cmd.payload.clone()),
+                            next_rev,
+                        ),
+                    );
+                    Ok(CommandReceipt {
+                        receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
+                        command_id: cmd.command_id,
+                        accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
+                        aggregate_id: cmd.aggregate_id,
+                        new_revision: Revision::new(next_rev),
+                        operation_id: None,
+                        state: ReceiptState::Completed,
+                        event_cursor: cur,
+                        result_ref: None,
+                    })
+                }
+                "ValidateGuidedSetup" => {
+                    let _p: ValidateGuidedSetupPayload =
+                        serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
+                    let did = cmd.aggregate_id.to_string();
+                    let rev = st.drafts.get(&did).map_or(1, |(_, _, r)| *r);
+                    let vid = Uuid::from_u128(0xCCCC_0000 + u128::from(st.seq)).to_string();
+                    st.validations
+                        .insert(vid.clone(), (did, rev, ALT_DIGEST.to_owned()));
                     Ok(CommandReceipt {
                         receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
                         command_id: cmd.command_id,
@@ -1751,24 +1844,63 @@ async fn run_live_onboarding_conn(
                         operation_id: None,
                         state: ReceiptState::Completed,
                         event_cursor: cur,
-                        result_ref: Some(format!("guided-application:{did}")),
+                        result_ref: Some(format!("guided-validation:{vid}")),
                     })
                 }
-            }
-            other => Err(IpcError {
-                code: ErrorCode::InvalidArgument,
-                reason_code: None,
-                message: format!("commande inattendue {other}"),
-                retry_class: RetryClass::Never,
-                current_revision: None,
-                command_id: Some(cmd.command_id),
-            }),
+                "ApplyGuidedSetup" => {
+                    let p: ApplyGuidedSetupPayload =
+                        serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
+                    let did = cmd.aggregate_id.to_string();
+                    let rev = st.drafts.get(&did).map_or(0, |(_, _, r)| *r);
+                    let val_ok = p.validation_id.as_deref().is_some_and(|vid| {
+                        st.validations
+                            .get(vid)
+                            .is_some_and(|(d, r, _)| *d == did && *r == rev)
+                    });
+                    let prev_ok = p.preview_digest.as_ref().is_some_and(|d| {
+                        st.previews
+                            .get(&did)
+                            .is_some_and(|(r, pd)| *r == rev && *pd == d.as_prefixed_str())
+                    });
+                    if val_ok && prev_ok && cmd.expected_revision.as_u64() == rev {
+                        Ok(CommandReceipt {
+                            receipt_id: ReceiptId::from_u128(0xB000 + u128::from(st.seq)),
+                            command_id: cmd.command_id,
+                            accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
+                            aggregate_id: cmd.aggregate_id,
+                            new_revision: Revision::new(rev),
+                            operation_id: None,
+                            state: ReceiptState::Completed,
+                            event_cursor: cur,
+                            result_ref: Some(format!("guided-application:{did}")),
+                        })
+                    } else {
+                        Err(IpcError::new(
+                            ErrorCode::InvalidArgument,
+                            Some(ReasonCode::ValidationMissing),
+                            String::from("validation_id ou preview_digest absent ou périmé"),
+                            RetryClass::Never,
+                        )
+                        .with_current_revision(Revision::new(rev))
+                        .with_command_id(cmd.command_id))
+                    }
+                }
+                other => Err(IpcError::new(
+                    ErrorCode::InvalidArgument,
+                    None,
+                    format!("commande inattendue {other}"),
+                    RetryClass::Never,
+                )
+                .with_command_id(cmd.command_id)),
+            };
+            let bytes = match outcome {
+                Ok(receipt) => serde_json::to_vec(&receipt).unwrap(),
+                Err(err) => serde_json::to_vec(&err).unwrap(),
+            };
+            (bytes, Arc::clone(&st.notify))
         };
-        drop(st);
-        match outcome {
-            Ok(receipt) => write_frame(&mut stream, serde_json::to_vec(&receipt).unwrap()).await,
-            Err(err) => write_frame(&mut stream, serde_json::to_vec(&err).unwrap()).await,
-        }
+        write_frame(&mut stream, resp_bytes).await;
+        notify.notify_waiters();
     }
     Ok(())
 }
@@ -1813,22 +1945,31 @@ async fn fun004_empty_profile_onboarding_socket_roundtrip_via_unleash_client() {
 
     let shared_driver = Arc::clone(&shared);
     let driver = async move {
+        let notify = { Arc::clone(&shared_driver.lock().unwrap().notify) };
         let wait_until = |pred: Box<dyn Fn(&LiveOnboardingDaemonState) -> bool + Send>| {
             let shared_ref = Arc::clone(&shared_driver);
+            let n = Arc::clone(&notify);
             async move {
-                for _ in 0..100 {
+                loop {
+                    let notified = n.notified();
                     if pred(&shared_ref.lock().unwrap()) {
+                        for _ in 0..16 {
+                            tokio::task::yield_now().await;
+                        }
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    notified.await;
                 }
-                panic!("condition daemon non atteinte dans le délai");
             }
         };
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Attendre que la connexion + GetStateSnapshot initial aient répondu
+        wait_until(Box::new(|s| {
+            s.queries_seen.iter().any(|q| q == "GetStateSnapshot")
+        }))
+        .await;
 
-        // 1. Profil vierge : créer un projet via clavier ('c' -> saisir nom -> Ctrl+S -> confirmer 'y' si demandé)
+        // 1. Profil vierge : créer un projet via clavier ('c' -> saisir nom -> Ctrl+S)
         let _ = ev_tx.send(Ok(key(KeyCode::Char('c'))));
         let _ = ev_tx.send(Ok(key(KeyCode::Enter)));
         for _ in 0..24 {
@@ -1837,27 +1978,38 @@ async fn fun004_empty_profile_onboarding_socket_roundtrip_via_unleash_client() {
         let _ = ev_tx.send(Ok(Event::Paste(String::from("Projet V1 Socket"))));
         let _ = ev_tx.send(Ok(key(KeyCode::Enter)));
         let _ = ev_tx.send(Ok(ctrl('s')));
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let _ = ev_tx.send(Ok(key(KeyCode::Char('y'))));
-        wait_until(Box::new(|s| !s.projects.is_empty())).await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_until(Box::new(|s| {
+            !s.projects.is_empty()
+                && s.queries_seen
+                    .iter()
+                    .filter(|q| *q == "GetStateSnapshot")
+                    .count()
+                    >= 2
+        }))
+        .await;
 
-        // 2. Créer un goal via clavier ('G' -> Ctrl+S -> 'y')
+        // 2. Créer un goal via clavier ('G' -> Ctrl+S)
         let _ = ev_tx.send(Ok(key(KeyCode::Char('G'))));
         let _ = ev_tx.send(Ok(ctrl('s')));
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let _ = ev_tx.send(Ok(key(KeyCode::Char('y'))));
-        wait_until(Box::new(|s| !s.goals.is_empty())).await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_until(Box::new(|s| {
+            !s.goals.is_empty() && s.queries_seen.iter().any(|q| q == "ListGoals")
+        }))
+        .await;
 
         // 3. Cycle complet Guided Setup via clavier ('g' -> 'r' -> 'n'/'y' -> 'e' -> 'w'/'y' -> 't'/'y' -> 'p' -> 'a'/'y')
         let _ = ev_tx.send(Ok(key(KeyCode::Char('g'))));
         let _ = ev_tx.send(Ok(key(KeyCode::Char('r'))));
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_until(Box::new(|s| {
+            s.queries_seen.iter().any(|q| q == "ListGuidedTemplates")
+        }))
+        .await;
+
         let _ = ev_tx.send(Ok(key(KeyCode::Char('n'))));
         let _ = ev_tx.send(Ok(key(KeyCode::Char('y'))));
-        wait_until(Box::new(|s| !s.drafts.is_empty())).await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_until(Box::new(|s| {
+            !s.drafts.is_empty() && s.queries_seen.iter().any(|q| q == "GetGuidedSetupDraft")
+        }))
+        .await;
 
         // Éditer goal localement
         let _ = ev_tx.send(Ok(key(KeyCode::Char('e'))));
@@ -1870,17 +2022,31 @@ async fn fun004_empty_profile_onboarding_socket_roundtrip_via_unleash_client() {
         // Sauvegarder révision 2, valider, prévisualiser, appliquer
         let _ = ev_tx.send(Ok(key(KeyCode::Char('w'))));
         let _ = ev_tx.send(Ok(key(KeyCode::Char('y'))));
-        wait_until(Box::new(|s| s.drafts.values().any(|(_, _, rev)| *rev >= 2))).await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_until(Box::new(|s| {
+            s.drafts.values().any(|(_, _, rev)| *rev >= 2)
+                && s.queries_seen
+                    .iter()
+                    .filter(|q| *q == "GetGuidedSetupDraft")
+                    .count()
+                    >= 2
+        }))
+        .await;
 
         let _ = ev_tx.send(Ok(key(KeyCode::Char('t'))));
         let _ = ev_tx.send(Ok(key(KeyCode::Char('y'))));
-        wait_until(Box::new(|s| !s.validations.is_empty())).await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_until(Box::new(|s| {
+            !s.validations.is_empty()
+                && s.queries_seen
+                    .iter()
+                    .any(|q| q == "GetGuidedSetupValidation")
+        }))
+        .await;
 
         let _ = ev_tx.send(Ok(key(KeyCode::Char('p'))));
-        wait_until(Box::new(|s| !s.previews.is_empty())).await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_until(Box::new(|s| {
+            !s.previews.is_empty() && s.queries_seen.iter().any(|q| q == "GetSetupPreview")
+        }))
+        .await;
 
         let _ = ev_tx.send(Ok(key(KeyCode::Char('a'))));
         let _ = ev_tx.send(Ok(key(KeyCode::Char('y'))));
@@ -1888,15 +2054,15 @@ async fn fun004_empty_profile_onboarding_socket_roundtrip_via_unleash_client() {
             s.commands_seen
                 .iter()
                 .any(|c| c.command_type == "ApplyGuidedSetup")
+                && s.queries_seen.iter().filter(|q| *q == "ListGoals").count() >= 2
         }))
         .await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
 
         let _ = ev_tx.send(Ok(key(KeyCode::Char('q'))));
     };
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(loop_fut, driver);
+        tokio::join!(loop_fut, driver)
     })
     .await
     .expect("onboarding live complet dans le délai")
