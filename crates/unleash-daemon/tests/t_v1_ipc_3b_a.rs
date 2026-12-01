@@ -13,7 +13,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, params};
@@ -75,31 +75,38 @@ impl AuthVerifierPort for ScopedProjectAVerifier {
 
 /// Lanceur d'hôte terminal autonome s'appuyant sur le binaire sibling `unleash-process-host`
 /// s'il est déjà construit, ou sinon sur le driver de test `wave3ba_process_host_driver`.
-#[derive(Debug, Default)]
-struct Wave3baHostLauncher;
+#[derive(Debug, Clone)]
+struct Wave3baHostLauncher {
+    spawned_pids: Arc<StdMutex<Vec<u32>>>,
+}
 
 impl TerminalHostLauncher for Wave3baHostLauncher {
     fn spawn(&self, executable: &Path, bootstrap: &Path) -> std::io::Result<Child> {
-        if executable.is_file() {
-            return unleash_daemon::terminal_host_launcher::PackagedTerminalHostLauncher
-                .spawn(executable, bootstrap);
+        let child = if executable.is_file() {
+            unleash_daemon::terminal_host_launcher::PackagedTerminalHostLauncher
+                .spawn(executable, bootstrap)?
+        } else {
+            let self_exe = std::env::current_exe()?;
+            let mut command = Command::new(self_exe);
+            command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "wave3ba_process_host_driver",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(ENV_BOOTSTRAP, bootstrap.as_os_str())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unleash_process_host::configure_setsid_pre_exec(&mut command);
+            command.spawn()?
+        };
+        if let Ok(mut guard) = self.spawned_pids.lock() {
+            guard.push(child.id());
         }
-        let self_exe = std::env::current_exe()?;
-        let mut command = Command::new(self_exe);
-        command
-            .args([
-                "--ignored",
-                "--exact",
-                "wave3ba_process_host_driver",
-                "--nocapture",
-            ])
-            .env_clear()
-            .env(ENV_BOOTSTRAP, bootstrap.as_os_str())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        unleash_process_host::configure_setsid_pre_exec(&mut command);
-        command.spawn()
+        Ok(child)
     }
 }
 
@@ -124,6 +131,40 @@ struct DaemonHarness {
     admin: UnleashClient,
     scoped: UnleashClient,
     next_id: u128,
+    spawned_hosts: Arc<StdMutex<Vec<u32>>>,
+}
+
+impl Drop for DaemonHarness {
+    fn drop(&mut self) {
+        let pids = self
+            .spawned_hosts
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for pid in pids {
+            let pid_s = pid.to_string();
+            let Ok(out) = Command::new("ps").args(["-o", "args=", "-p", &pid_s]).output() else {
+                continue;
+            };
+            let args = String::from_utf8_lossy(&out.stdout);
+            if args.contains("t_v1_ipc_3b_a") || args.contains("unleash-process-host") {
+                let _ = Command::new("kill").args(["-KILL", &format!("-{pid}")]).output();
+                let _ = Command::new("kill").args(["-KILL", &pid_s]).output();
+                for _ in 0..40 {
+                    let Ok(probe) = Command::new("ps").args(["-o", "stat=", "-p", &pid_s]).output()
+                    else {
+                        break;
+                    };
+                    let stat = String::from_utf8_lossy(&probe.stdout);
+                    let trimmed = stat.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('Z') {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
 }
 
 impl DaemonHarness {
@@ -151,11 +192,14 @@ impl DaemonHarness {
     }
 
     async fn boot_daemon(rdv: TempDir, data: TempDir) -> Self {
+        let spawned_hosts = Arc::new(StdMutex::new(Vec::new()));
         let cfg = DaemonConfig {
             data_root: Some(data.path().to_path_buf()),
             rendezvous_dir: Some(rdv.path().to_path_buf()),
             auth_verifier: Arc::new(ScopedProjectAVerifier),
-            terminal_host_launcher: Arc::new(Wave3baHostLauncher),
+            terminal_host_launcher: Arc::new(Wave3baHostLauncher {
+                spawned_pids: Arc::clone(&spawned_hosts),
+            }),
             ..DaemonConfig::default()
         };
         let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
@@ -180,6 +224,7 @@ impl DaemonHarness {
             admin,
             scoped,
             next_id: 0x3ba1_0000,
+            spawned_hosts,
         }
     }
 
