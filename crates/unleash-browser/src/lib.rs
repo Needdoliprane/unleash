@@ -4,11 +4,12 @@
 //! via `fantoccini` pour le pilote de référence V1 (`Chrome for Testing` + `chromedriver`, Q-18),
 //! vérification cryptographique `SHA-256` et de version du runtime épinglé, contrôle strict de la
 //! matrice V1 des locators (`RoleName`, `Label`, `TestId`, `Css`) et de cardinalité/identité,
-//! proxy d'egress HTTP local par mandat ([`EgressProxy`]) et enforcement anti-modèle sous
-//! `model_policy = forbidden`.
+//! proxy d'egress HTTP local par mandat ([`EgressProxy`], [`EgressProxyBinding`]) et
+//! enforcement anti-modèle sous `model_policy = forbidden`.
 //!
 //! ## Dépendances admises
-//! - `unleash-domain` et `unleash-protocol` (identités, fences, politiques, erreurs IPC).
+//! - `unleash-domain`, `unleash-protocol` et `unleash-platform` (identités, fences, politiques,
+//!   erreurs IPC et implémentation partagée de [`EgressProxy`]).
 //! - `fantoccini` (`default-features = false` sur canal loopback HTTP sans TLS fictif), `tokio`,
 //!   `hyper`, `hyper-util`, `http`, `http-body-util`, `bytes`, `url`, `serde`, `serde_json`,
 //!   `thiserror`, `sha2`, `hex`, `tracing`, `uuid`.
@@ -29,7 +30,9 @@ pub mod types;
 pub mod webdriver_ext;
 
 pub use adapter::{FantocciniBrowserAdapter, MonotonicIdPort, SystemClockPort};
-pub use egress::{EgressAuditEvent, EgressPolicy, EgressProxy, normalize_origin};
+pub use egress::{
+    EgressAuditEvent, EgressPolicy, EgressProxy, EgressProxyBinding, normalize_origin,
+};
 pub use error::BrowserError;
 pub use locator::{
     ExpectedTargetIdentity, LocatorStrategy, RawLocatorRequest, ResolvedTarget, TargetSpec,

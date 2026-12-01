@@ -20,6 +20,13 @@
 //!   avec identité complète et génération socket revérifiées ; sans preuve de pair ou de confinement.
 //! - Abstraction du coffre de secrets OS ([`KeyringPort`]) et adaptateur local sécurisé de test
 //!   utilisant `secrecy` et `zeroize`.
+//! - Proxy d'egress HTTP/`CONNECT` partagé ([`EgressProxy`], [`EgressPolicy`]) avec garde `SSRF`,
+//!   filtrage des redirections `3xx` et blocage des canaris modèles (`Q-05`, `F017`, `F019`).
+//! - Générateurs d'isolation stricte (`Q-05`) macOS Seatbelt ([`MacOsSeatbeltProfile`]) et Linux
+//!   `bwrap` + `--unshare-net` + `seccomp` ([`LinuxBwrapPlan`]), et prévol OS réel fail-closed
+//!   ([`probe_host_isolation`]).
+//! - Abstraction de saisie native masquée de secret sur `TTY` ([`SecretPromptPort`],
+//!   [`TtySecretPrompt`], [`ScriptedSecretPrompt`]) avec rédaction et zéroïsation mémoire.
 //!
 //! ## Politique `unsafe`
 //! Le workspace impose `unsafe_code = "deny"`. Seuls les appels FFI OS strictement ciblés
@@ -31,19 +38,36 @@
 #![warn(missing_docs)]
 
 pub mod authority;
+pub mod egress;
 pub mod errors;
+pub mod isolation;
 pub mod keyring;
 pub mod paths;
 pub mod peer_cred;
 pub mod process_identity;
 pub mod rendezvous;
+pub mod secret_prompt;
 pub mod tcp_listener;
 
 pub use authority::{
     AUTHORITY_LOCK_FILENAME, AuthorityLock, AuthorityLockMetadata, SOCKET_FILENAME,
     authority_lock_held,
 };
+pub use egress::{
+    EgressAuditEvent, EgressError, EgressPolicy, EgressProxy, EgressProxyBinding, normalize_origin,
+    redact_url_for_audit,
+};
 pub use errors::PlatformError;
+pub use isolation::{
+    CONTAINER_EGRESS_BRIDGE_DIR, CONTAINER_EGRESS_BRIDGE_SOCKET, DEFAULT_LINUX_BWRAP_PATH,
+    DEFAULT_MACOS_SANDBOX_EXEC_PATH, HostIsolationCapability, HostIsolationOs,
+    HostIsolationProbeReport, IsolationPreflightPort, IsolationProfileKind, LinuxBwrapPlan,
+    LinuxEgressBridgePlan, LinuxSeccompArch, LinuxSeccompFilter, MacOsSeatbeltProfile,
+    OsIsolationPreflight, StrictIsolationError, StrictIsolationSpec, build_linux_bwrap_plan,
+    build_linux_bwrap_plan_for_arch, build_linux_bwrap_plan_with_context,
+    build_macos_seatbelt_profile, probe_host_isolation, probe_host_isolation_with,
+    render_macos_seatbelt_profile,
+};
 pub use keyring::{
     KeyringBackendKind, KeyringError, KeyringPort, LocalSecureKeyring, SecretStatus,
     UnavailableOsKeyring,
@@ -67,6 +91,11 @@ pub use rendezvous::{
     ensure_private_rendezvous_dir, read_admin_credential, read_private_file_to_string,
     validate_rendezvous_dir, validate_socket_file, validate_unix_socket_path_len,
     write_private_file_atomic,
+};
+pub use secret_prompt::{
+    DEFAULT_MAX_SECRET_BYTES, MAX_SECRET_PROMPT_BYTES, RedactedSecretInput, ScriptedSecretPrompt,
+    SecretBufferOutcome, SecretPromptError, SecretPromptOutcome, SecretPromptPort,
+    SecretPromptRequest, TtySecretPrompt, evaluate_tty_key_event, evaluate_tty_paste,
 };
 pub use tcp_listener::{
     TcpConnectionObservation, TcpListenerError, TcpListenerObservation, observe_owned_tcp_listener,

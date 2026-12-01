@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
-description = "OVPT Unleash — Adaptateurs OS (verrou d'autorité UID, rendez-vous socket 0700/0600, peer credentials, identité processus, coffre secrets et chemins ADR-14)"
+description = "OVPT Unleash — Adaptateurs OS (verrou d'autorité UID, sockets 0700/0600, coffre/saisie masquée, proxy egress anti-SSRF, prévols/profils Q-05 Seatbelt macOS et plan bwrap + seccomp-bpf Linux fail-closed hors câblage hôte)"
 
 [lints]
 workspace = true
@@ -15,6 +15,15 @@ workspace = true
 unleash-domain.workspace = true
 rustix.workspace = true
 libc.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+url.workspace = true
+tracing.workspace = true
+crossterm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
