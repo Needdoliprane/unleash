@@ -566,8 +566,8 @@ fn build_open_tag(
         }
         "failure" | "error" => {
             let is_error = tag_name == "error";
-            let attr_msg = find_attr(attrs, "message")
-                .map(|s| truncate_bounded(s, MAX_FAILURE_MESSAGE_BYTES));
+            let attr_msg =
+                find_attr(attrs, "message").map(|s| truncate_bounded(s, MAX_FAILURE_MESSAGE_BYTES));
             Ok(OpenTag::FailureLike {
                 is_error,
                 attr_msg,

@@ -442,7 +442,8 @@ fn t_junit_xml_parser_rejects_oom_amplification_nested_suites_and_bad_pi() {
     assert_eq!(counts.failed, 1);
 
     // 3. <testsuites> imbriqué et <testsuite> dans <testcase> interdits
-    let nested_ts = br#"<testsuites><testsuites><testsuite name="x" tests="0"/></testsuites></testsuites>"#;
+    let nested_ts =
+        br#"<testsuites><testsuites><testsuite name="x" tests="0"/></testsuites></testsuites>"#;
     assert_eq!(
         parse_test_report("parser.junit-xml", 1, nested_ts).parse_state,
         ParseState::Unavailable
@@ -455,7 +456,8 @@ fn t_junit_xml_parser_rejects_oom_amplification_nested_suites_and_bad_pi() {
     );
 
     // 4. <?xml-stylesheet ...?> ne doit pas être confondu avec <?xml ...?>
-    let bad_pi = br#"<?xml-stylesheet type="text/xsl" href="evil.xsl"?><testsuite name="x" tests="0"/>"#;
+    let bad_pi =
+        br#"<?xml-stylesheet type="text/xsl" href="evil.xsl"?><testsuite name="x" tests="0"/>"#;
     assert_eq!(
         parse_test_report("parser.junit-xml", 1, bad_pi).parse_state,
         ParseState::Unavailable

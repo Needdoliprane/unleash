@@ -478,8 +478,7 @@ impl SealedExecutionBinding {
                 "sealed_cursor.stream_id doit être un UUID valide",
             )));
         }
-        if self.sealed_cursor.sequence == 0 || self.sealed_cursor.sequence > MAX_SAFE_JSON_INTEGER
-        {
+        if self.sealed_cursor.sequence == 0 || self.sealed_cursor.sequence > MAX_SAFE_JSON_INTEGER {
             return Err(ExecutionValidationError::InvalidStructure(String::from(
                 "sealed_cursor.sequence doit être compris entre 1 et 9007199254740991",
             )));
