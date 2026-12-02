@@ -8,13 +8,16 @@ use serde_json::{Value, json};
 use unleash_domain::skill::is_supported_skill_format;
 use unleash_harness::{
     ast::{Binding, Definition, Guard, NodeKind, TaskNode, TaskType},
+    contract::definition::{
+        ValidatorCatalogVersion, validate_contract_definition_value,
+        validate_contract_profile_value, verify_contract_against_profile,
+    },
     contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule},
     profile::Profile,
     values::{Identifier, Version, VersionRef},
 };
 use unleash_protocol::{
-    canonical_sha256, canonicalize_to_vec, parse_json_value_strict,
-    workflow_validation::WorkflowValidationProfile,
+    canonicalize_to_vec, parse_json_value_strict, workflow_validation::WorkflowValidationProfile,
 };
 use unleash_store::{
     StoreError, UnleashStore, WorkflowValidationRegistryEntry, WorkflowValidationRegistryScope,
@@ -416,49 +419,22 @@ pub(super) fn local_contract_rules<'a>(
     profile_id: &str,
     profile_version: u64,
 ) -> Option<&'a [Value]> {
-    let contract = skill.get("contract")?.as_object()?;
-    if skill.get("contract_profile").is_some()
-        || contract.len() != 3
-        || contract.get("contract_id")?.as_str()? != profile_id
-        || contract.get("version")?.as_u64()? != profile_version
-    {
+    if skill.get("contract_profile").is_some() {
         return None;
     }
-    let rules = contract.get("rules")?.as_array()?;
-    if rules.is_empty() || rules.len() > 128 {
+    let contract = skill.get("contract")?;
+    let validated =
+        validate_contract_definition_value(contract, ValidatorCatalogVersion::V2).ok()?;
+    if validated.contract_id != profile_id || validated.version != profile_version {
         return None;
     }
-    let mut ids = BTreeSet::new();
-    for rule in rules {
-        if !ids.insert(local_schema_rule_id(rule)?) {
-            return None;
-        }
-    }
-    Some(rules)
+    contract.get("rules")?.as_array().map(Vec::as_slice)
 }
 
-fn local_schema_rule_id(rule: &Value) -> Option<&str> {
-    let fields = rule.as_object()?;
-    let parameters = fields.get("parameters")?.as_object()?;
-    if fields.len() != 6
-        || fields.get("validator")?.as_str()? != "json_schema"
-        || fields.get("severity")?.as_str()? != "required"
-        || !matches!(fields.get("on_unknown")?.as_str()?, "block" | "fail")
-        || parameters.len() != 1
-        || !matches!(
-            (
-                fields.get("phase")?.as_str()?,
-                parameters.get("target")?.as_str()?
-            ),
-            ("input", "input") | ("completion", "output")
-        )
-    {
-        return None;
-    }
-    let id = fields.get("id")?.as_str()?;
-    id.parse::<Identifier>().ok().map(|_| id)
-}
-
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Signature Result<bool, StoreError> conservée pour compatibilité avec workflows_auto et les tests existants"
+)]
 pub(super) fn matches_local_contract_profile(
     profile: &Value,
     profile_id: &str,
@@ -466,9 +442,35 @@ pub(super) fn matches_local_contract_profile(
     skill: &Value,
     rules: &[Value],
 ) -> Result<bool, StoreError> {
-    let Some(version @ (1 | 2)) = profile
-        .pointer("/execution_versions/validator_catalog/version")
-        .and_then(Value::as_u64)
+    let Ok(validated_profile) = validate_contract_profile_value(profile) else {
+        return Ok(false);
+    };
+    if validated_profile.profile_id != profile_id || validated_profile.version != profile_version {
+        return Ok(false);
+    }
+    let versions = &validated_profile.execution_versions;
+    if versions.compiler.id != "workflow-compiler"
+        || !matches!(versions.compiler.version, 1 | 2)
+        || versions.evaluator.id != "contract-evaluator"
+        || !matches!(versions.evaluator.version, 1 | 2)
+        || versions.validator_catalog.id != "validator-catalog"
+        || !matches!(versions.validator_catalog.version, 1 | 2)
+    {
+        return Ok(false);
+    }
+    let Some(contract_value) = skill.get("contract") else {
+        return Ok(false);
+    };
+    if contract_value
+        .get("rules")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        != Some(rules)
+    {
+        return Ok(false);
+    }
+    let Ok(validated_contract) =
+        validate_contract_definition_value(contract_value, ValidatorCatalogVersion::V2)
     else {
         return Ok(false);
     };
@@ -477,37 +479,13 @@ pub(super) fn matches_local_contract_profile(
     else {
         return Ok(false);
     };
-    let required = rules
-        .iter()
-        .map(|rule| {
-            let sha256 = canonical_sha256(rule)?.hex();
-            Ok(json!({"id": rule.get("id"), "sha256": sha256}))
-        })
-        .collect::<Result<Vec<_>, unleash_protocol::ProtocolError>>()?;
-    let Some(profile_rules) = profile.get("required_rules").and_then(Value::as_array) else {
-        return Ok(false);
-    };
-    if required.len() != profile_rules.len()
-        || !required.iter().all(|rule| profile_rules.contains(rule))
-    {
-        return Ok(false);
-    }
-    let expected = json!({
-        "schema_version": "unleash.contract-profile.v1",
-        "profile_id": profile_id,
-        "version": profile_version,
-        "canonicalization": "RFC8785",
-        "input_schema_sha256": canonical_sha256(input_schema)?.hex(),
-        "output_schema_sha256": canonical_sha256(output_schema)?.hex(),
-        "required_rules": profile_rules,
-        "allowed_extension_validators": [],
-        "execution_versions": {
-            "compiler": {"id": "workflow-compiler", "version": 1},
-            "evaluator": {"id": "contract-evaluator", "version": 1},
-            "validator_catalog": {"id": "validator-catalog", "version": version},
-        },
-    });
-    Ok(profile == &expected)
+    Ok(verify_contract_against_profile(
+        &validated_contract,
+        &validated_profile,
+        input_schema,
+        output_schema,
+    )
+    .is_ok())
 }
 
 fn scope_value(scope: WorkflowValidationRegistryScope) -> Value {
@@ -528,4 +506,85 @@ fn encode_manifest(
         profiles,
         versions,
     })?)
+}
+
+#[cfg(test)]
+mod tests {
+    use unleash_protocol::canonical_sha256;
+
+    use super::*;
+
+    #[test]
+    fn t_catalogue_retains_truth_rules_and_gates_validator_catalog_v2() {
+        let input_schema = json!({"type": "object"});
+        let output_schema = json!({"type": "object"});
+        let exec_rule = json!({
+            "id": "tests-required",
+            "validator": "test_execution_matches",
+            "phase": "completion",
+            "severity": "required",
+            "on_unknown": "block",
+            "parameters": {
+                "observation_pointer": "/output/observation_id",
+                "expectation_slot": "workspace-tests"
+            }
+        });
+        let truth_rule = json!({
+            "id": "claim-truth",
+            "validator": "claim_predicate_matches",
+            "phase": "completion",
+            "severity": "required",
+            "on_unknown": "block",
+            "parameters": {
+                "claim_pointer": "/output/claim_id",
+                "expectation_slot": "workspace-tests",
+                "predicate_ref": {"id": "test.expectation_satisfied", "version": 1}
+            }
+        });
+        let rules_arr = vec![exec_rule.clone(), truth_rule.clone()];
+        let skill = json!({
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            "contract": {
+                "contract_id": "contract.truth",
+                "version": 1,
+                "rules": rules_arr
+            }
+        });
+        let rules = local_contract_rules(&skill, "contract.truth", 1)
+            .expect("truth rules must be retained by local_contract_rules");
+        assert_eq!(rules.len(), 2);
+
+        let profile_v1 = json!({
+            "schema_version": "unleash.contract-profile.v1",
+            "profile_id": "contract.truth",
+            "version": 1,
+            "canonicalization": "RFC8785",
+            "input_schema_sha256": canonical_sha256(&input_schema).unwrap().hex(),
+            "output_schema_sha256": canonical_sha256(&output_schema).unwrap().hex(),
+            "required_rules": [
+                {"id": "tests-required", "sha256": canonical_sha256(&exec_rule).unwrap().hex()},
+                {"id": "claim-truth", "sha256": canonical_sha256(&truth_rule).unwrap().hex()}
+            ],
+            "allowed_extension_validators": ["test_execution_matches", "claim_predicate_matches"],
+            "execution_versions": {
+                "compiler": {"id": "workflow-compiler", "version": 1},
+                "evaluator": {"id": "contract-evaluator", "version": 1},
+                "validator_catalog": {"id": "validator-catalog", "version": 1}
+            }
+        });
+        assert!(
+            !matches_local_contract_profile(&profile_v1, "contract.truth", 1, &skill, rules)
+                .unwrap()
+        );
+
+        let mut profile_v2 = profile_v1;
+        *profile_v2
+            .pointer_mut("/execution_versions/validator_catalog/version")
+            .unwrap() = json!(2);
+        assert!(
+            matches_local_contract_profile(&profile_v2, "contract.truth", 1, &skill, rules)
+                .unwrap()
+        );
+    }
 }
