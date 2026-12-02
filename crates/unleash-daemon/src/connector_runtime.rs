@@ -14,7 +14,7 @@ use unleash_connectors::{
     BoxFuture, ClientProfile, ConnectorConfig, ConnectorError, ConnectorGrant, ConnectorProvider,
     ConnectorSecret, DEFAULT_AUTH_SESSION_TTL_MS, EndpointSecurityPolicy, GoogleDriveConnector,
     HttpTimeouts, LoopbackCallbackListener, McpAccountProbeConfig, NotionConnector,
-    OAuthAuthorizationCode, OAuthAuthorizationConfig, OAuthTokenSet, OidcIdentityProbeInput,
+    OAuthAuthorizationConfig, OAuthTokenSet, OidcIdentityProbeInput,
     OidcJwkSet, OneDriveConnector, PkceAuthorizationSession, ProviderAccountObservation,
     SystemConnectorClock, ValidatedOidcIdentity, check_required_scopes,
     exchange_authorization_code, fetch_oidc_jwks, parse_scope_list, refresh_access_token,
@@ -464,9 +464,8 @@ impl ConnectorRuntimeRegistry {
             let mut guard = self.in_flight_pkce.lock().await;
             let keys: Vec<String> = guard
                 .iter()
-                .filter_map(|(cid, entry)| {
-                    (entry.account_id.as_deref() == Some(account_id)).then(|| cid.clone())
-                })
+                .filter(|(_, entry)| entry.account_id.as_deref() == Some(account_id))
+                .map(|(cid, _)| cid.clone())
                 .collect();
             let mut out = Vec::with_capacity(keys.len());
             for key in keys {
@@ -834,8 +833,14 @@ pub(crate) struct PkceCallbackTaskParams {
     pub(crate) done_notify: Arc<Notify>,
 }
 
-/// Exécute la boucle asynchrone d'attente callback loopback -> échange PKCE -> OIDC -> keyring -> SQLite.
+/// Exécute la boucle asynchrone d'attente callback loopback -> échange PKCE -> OIDC -> keyring -> `SQLite`.
 pub(crate) async fn run_pkce_callback_task(params: PkceCallbackTaskParams) {
+    enum WaitOutcome {
+        Callback(Result<String, ConnectorError>),
+        Cancelled,
+        Draining,
+    }
+
     let PkceCallbackTaskParams {
         state: weak_state,
         registry,
@@ -857,12 +862,6 @@ pub(crate) async fn run_pkce_callback_task(params: PkceCallbackTaskParams) {
         mut drain_rx,
         done_notify,
     } = params;
-
-    enum WaitOutcome {
-        Callback(Result<String, ConnectorError>),
-        Cancelled,
-        Draining,
-    }
 
     let wait_timeout = Duration::from_millis(u64::try_from(ttl_ms.max(1)).unwrap_or(600_000));
     let wait_outcome = tokio::select! {
@@ -905,7 +904,7 @@ pub(crate) async fn run_pkce_callback_task(params: PkceCallbackTaskParams) {
             if *cancel_rx.borrow() || *drain_rx.borrow() {
                 pkce_session.zeroize_secrets();
             } else {
-                let auth_res = process_verified_callback(
+                process_verified_callback(
                     &weak_state,
                     &registry,
                     &connection_id,
@@ -924,7 +923,6 @@ pub(crate) async fn run_pkce_callback_task(params: PkceCallbackTaskParams) {
                 )
                 .await;
                 pkce_session.zeroize_secrets();
-                let _ = auth_res;
             }
         }
     }
@@ -957,25 +955,21 @@ async fn process_verified_callback(
     drain_rx: &mut watch::Receiver<bool>,
 ) {
     let now_ms = SystemConnectorClock.now_ms();
-    let code: OAuthAuthorizationCode =
-        match verify_oauth_callback(pkce_session, callback_url, now_ms) {
-            Ok(code) => code,
-            Err(_) => {
-                let reason = unleash_connectors::oauth_error_from_callback_url(callback_url)
-                    .unwrap_or_else(|| "oauth_callback_rejected".to_owned());
-                terminate_connection_async(
-                    weak_state,
-                    actor_id,
-                    authority_generation,
-                    connection_id,
-                    expected_conn_rev,
-                    ConnectionTerminationOutcome::Failed,
-                    Some(reason),
-                )
-                .await;
-                return;
-            }
-        };
+    let Ok(code) = verify_oauth_callback(pkce_session, callback_url, now_ms) else {
+        let reason = unleash_connectors::oauth_error_from_callback_url(callback_url)
+            .unwrap_or_else(|| "oauth_callback_rejected".to_owned());
+        terminate_connection_async(
+            weak_state,
+            actor_id,
+            authority_generation,
+            connection_id,
+            expected_conn_rev,
+            ConnectionTerminationOutcome::Failed,
+            Some(reason),
+        )
+        .await;
+        return;
+    };
 
     let expected_nonce = Zeroizing::new(pkce_session.nonce().to_owned());
     let exchanged = tokio::select! {
@@ -984,42 +978,40 @@ async fn process_verified_callback(
         _ = drain_rx.wait_for(|&d| d) => return,
         res = exchange_authorization_code(oauth_cfg, pkce_session, &code, now_ms) => res,
     };
-    let mut token_set = match exchanged {
-        Ok(tokens) => tokens,
-        Err(_) => {
-            terminate_connection_async(
-                weak_state,
-                actor_id,
-                authority_generation,
-                connection_id,
-                expected_conn_rev,
-                ConnectionTerminationOutcome::Failed,
-                Some("oauth_token_exchange_failed".to_owned()),
-            )
-            .await;
-            return;
-        }
+    let Ok(mut token_set) = exchanged else {
+        terminate_connection_async(
+            weak_state,
+            actor_id,
+            authority_generation,
+            connection_id,
+            expected_conn_rev,
+            ConnectionTerminationOutcome::Failed,
+            Some("oauth_token_exchange_failed".to_owned()),
+        )
+        .await;
+        return;
     };
 
     let mut granted_scopes = match token_set.scope.as_deref() {
         Some(raw) => {
-            match check_required_scopes(oauth_cfg.provider, required_scopes, &parse_scope_list(raw))
-            {
-                Ok(scopes) => scopes,
-                Err(_) => {
-                    terminate_connection_async(
-                        weak_state,
-                        actor_id,
-                        authority_generation,
-                        connection_id,
-                        expected_conn_rev,
-                        ConnectionTerminationOutcome::Failed,
-                        Some("oauth_scope_insufficient".to_owned()),
-                    )
-                    .await;
-                    return;
-                }
-            }
+            let Ok(scopes) = check_required_scopes(
+                oauth_cfg.provider,
+                required_scopes,
+                &parse_scope_list(raw),
+            ) else {
+                terminate_connection_async(
+                    weak_state,
+                    actor_id,
+                    authority_generation,
+                    connection_id,
+                    expected_conn_rev,
+                    ConnectionTerminationOutcome::Failed,
+                    Some("oauth_scope_insufficient".to_owned()),
+                )
+                .await;
+                return;
+            };
+            scopes
         }
         None => Vec::new(),
     };
@@ -1052,21 +1044,18 @@ async fn process_verified_callback(
         return;
     };
 
-    let jwks = match resolve_jwks(oauth_cfg.provider, client_cfg, now_ms).await {
-        Ok(set) => set,
-        Err(_) => {
-            terminate_connection_async(
-                weak_state,
-                actor_id,
-                authority_generation,
-                connection_id,
-                expected_conn_rev,
-                ConnectionTerminationOutcome::Failed,
-                Some("oidc_jwks_unavailable".to_owned()),
-            )
-            .await;
-            return;
-        }
+    let Ok(jwks) = resolve_jwks(oauth_cfg.provider, client_cfg, now_ms).await else {
+        terminate_connection_async(
+            weak_state,
+            actor_id,
+            authority_generation,
+            connection_id,
+            expected_conn_rev,
+            ConnectionTerminationOutcome::Failed,
+            Some("oidc_jwks_unavailable".to_owned()),
+        )
+        .await;
+        return;
     };
 
     let oidc_cfg = unleash_connectors::OidcValidationConfig {
@@ -1077,21 +1066,18 @@ async fn process_verified_callback(
         clock_skew_secs: registry.config.clock_skew_secs,
         now_ms,
     };
-    let validated_identity = match validate_oidc_id_token(&id_token, &jwks, &oidc_cfg) {
-        Ok(id) => id,
-        Err(_) => {
-            terminate_connection_async(
-                weak_state,
-                actor_id,
-                authority_generation,
-                connection_id,
-                expected_conn_rev,
-                ConnectionTerminationOutcome::Failed,
-                Some("oidc_validation_failed".to_owned()),
-            )
-            .await;
-            return;
-        }
+    let Ok(validated_identity) = validate_oidc_id_token(&id_token, &jwks, &oidc_cfg) else {
+        terminate_connection_async(
+            weak_state,
+            actor_id,
+            authority_generation,
+            connection_id,
+            expected_conn_rev,
+            ConnectionTerminationOutcome::Failed,
+            Some("oidc_validation_failed".to_owned()),
+        )
+        .await;
+        return;
     };
 
     let Some(refresh_token) = token_set.refresh_token.take().filter(|s| !s.is_empty()) else {
@@ -1318,6 +1304,8 @@ fn synthetic_cmd_ctx(
 }
 
 async fn publish_receipt_events(state: &DaemonRuntimeState, receipt_id: unleash_domain::ReceiptId) {
+    use rusqlite::OptionalExtension as _;
+
     let store = Arc::clone(&state.store);
     let seq_res = tokio::task::spawn_blocking(move || {
         store.read_snapshot(|conn, _| {
@@ -1328,15 +1316,13 @@ async fn publish_receipt_events(state: &DaemonRuntimeState, receipt_id: unleash_
                     [&rid],
                     |r| r.get(0),
                 )
-                .ok()
+                .optional()?
                 .flatten();
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM events WHERE command_receipt_id = ?1",
-                    [&rid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(1);
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE causation_receipt_id = ?1",
+                [&rid],
+                |r| r.get(0),
+            )?;
             Ok((seq, usize::try_from(count.max(1)).unwrap_or(1)))
         })
     })
@@ -2049,7 +2035,7 @@ fn mcp_observation_to_store_binding(
     ))
 }
 
-/// Résout l'identité attribuée distante pour `ConnectAccount(secret_ref_id)` hors verrou SQLite.
+/// Résout l'identité attribuée distante pour `ConnectAccount(secret_ref_id)` hors verrou `SQLite`.
 ///
 /// Retourne `Ok(None)` uniquement pour `Mcp` lorsque aucune sonde HTTP `mcp_probe` n'est
 /// configurée ; pour `Notion`, exige toujours un secret actif dans [`KeyringPort`] et une

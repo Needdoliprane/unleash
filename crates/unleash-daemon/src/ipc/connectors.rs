@@ -942,19 +942,18 @@ async fn cmd_connect_account_secret_ref(
                         existing.binding_digest.clone(),
                     )
                 } else {
-                    let (binding, digest_str) = match resolved_opt {
-                        Some(resolved) => (resolved.principal_binding, resolved.binding_digest),
-                        None => {
-                            let binding = default_secret_principal_binding(
-                                store_provider,
-                                &target_account_id,
-                                &secret_ref_id,
-                            );
-                            let digest_str = binding
-                                .compute_binding_digest(store_provider)?
-                                .as_prefixed_str();
-                            (binding, digest_str)
-                        }
+                    let (binding, digest_str) = if let Some(resolved) = resolved_opt {
+                        (resolved.principal_binding, resolved.binding_digest)
+                    } else {
+                        let binding = default_secret_principal_binding(
+                            store_provider,
+                            &target_account_id,
+                            &secret_ref_id,
+                        );
+                        let digest_str = binding
+                            .compute_binding_digest(store_provider)?
+                            .as_prefixed_str();
+                        (binding, digest_str)
                     };
                     let next_rev = Revision::new(1);
                     tx.execute(
@@ -1814,7 +1813,7 @@ async fn commit_test_account_verdict(
         let receipt = read_committed_receipt_conn(&store, &actor, cmd_clone.command_id)?;
         let num_events = store.read_snapshot(|conn, _| {
             let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM events WHERE command_receipt_id = ?1",
+                "SELECT COUNT(*) FROM events WHERE causation_receipt_id = ?1",
                 [&rid_str],
                 |r| r.get(0),
             )?;

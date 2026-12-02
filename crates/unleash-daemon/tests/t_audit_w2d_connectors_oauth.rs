@@ -1277,7 +1277,7 @@ async fn audit_fun006_google_and_onedrive_real_pkce_e2e_restart_and_secret_hygie
                     for blob in rows {
                         assert!(!blob.contains("rt-google-secret-init-1"), "plaintext refresh_token in {table_query}");
                         assert!(!blob.contains("at-google-secret-1"), "plaintext access_token in {table_query}");
-                        assert!(!blob.contains(verifier_secret), "plaintext code_verifier in {table_query}");
+                        assert!(!blob.contains(&verifier_secret), "plaintext code_verifier in {table_query}");
                     }
                 }
                 Ok(opaque)
