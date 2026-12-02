@@ -3584,10 +3584,9 @@ async fn cmd_record_observation(
                         outbox_destinations: &["clients"],
                     },
                 )?;
-                if seq_bind.as_u64() != expected_bind_seq {
+                if u64::try_from(seq_bind).ok() != Some(expected_bind_seq) {
                     return Err(StoreError::InvariantViolation(format!(
-                        "séquence ExecutionBindingSealed divergente : attendue {expected_bind_seq}, observée {}",
-                        seq_bind.as_u64()
+                        "séquence ExecutionBindingSealed divergente : attendue {expected_bind_seq}, observée {seq_bind}"
                     )));
                 }
                 (seq_bind, 2_usize)
@@ -9240,7 +9239,7 @@ fn resolve_contract_truth_spec_conn(
                 message: format!("profil contractuel de référence invalide : {err}"),
             })?;
         for ext in &profile.allowed_extension_validators {
-            if ext != "json_schema" {
+            if *ext != ValidatorKind::JsonSchema {
                 spec.has_truth_rules = true;
             }
         }
@@ -10171,9 +10170,9 @@ fn evaluate_all_scope_claims_against_pool(
     all_claims: &[(VerifiedJudgmentClaim, bool)],
     statuses: &mut Vec<VerdictStatus>,
     priorities: &mut Vec<(BlockingPriority, String)>,
-) -> (Vec<Value>, BTreeSet<PredicateRef>) {
+) -> (Vec<Value>, Vec<PredicateRef>) {
     let mut claim_checks = Vec::with_capacity(all_claims.len());
-    let mut satisfied_preds: BTreeSet<PredicateRef> = BTreeSet::new();
+    let mut satisfied_preds: Vec<PredicateRef> = Vec::new();
     for (claim, is_linked) in all_claims {
         if !is_linked {
             let snap_sha = claim
@@ -10197,8 +10196,10 @@ fn evaluate_all_scope_claims_against_pool(
         if let Some(p) = prio_opt {
             priorities.push((p, eval.detail.clone()));
         }
-        if let Some(vp) = verified_pred {
-            let _ = satisfied_preds.insert(vp);
+        if let Some(vp) = verified_pred
+            && !satisfied_preds.contains(&vp)
+        {
+            satisfied_preds.push(vp);
         }
         claim_checks.push(json!({
             "claim_id": claim.evidence_id,

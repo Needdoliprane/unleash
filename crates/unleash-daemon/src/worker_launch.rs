@@ -2783,12 +2783,12 @@ mod w2c_contract_unit_tests {
     use unleash_domain::{ActorId, AgentLevel, InvocationId, Revision, RunState, Sha256Digest};
     use unleash_harness::contract::{AuthorityKind, ParseState, VerdictStatus};
     use unleash_platform::effective_uid;
-    use unleash_protocol::{ReasonCode, canonical_sha256, canonicalize_to_vec};
+    use unleash_protocol::{ReasonCode, ReceiptState, canonical_sha256, canonicalize_to_vec};
     use unleash_store::{
-        AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
-        CommitOutcome, ConfiguredProviderProfile, PreparedTaskAssignment,
-        ProviderProfileConfiguration, ProviderProfilePreparation, ReadEventsOutcome, StoreConfig,
-        StoreError, UnleashStore, WriteCriticality,
+        AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome,
+        ConfiguredProviderProfile, PreparedTaskAssignment, ProviderProfileConfiguration,
+        ProviderProfilePreparation, ReadEventsOutcome, StoreConfig, StoreError, UnleashStore,
+        WriteCriticality,
     };
     use unleash_testkit::local_test_dir;
     use uuid::Uuid;
@@ -3121,15 +3121,14 @@ mod w2c_contract_unit_tests {
     mod w2c_seq_helpers {
         use super::*;
         use unleash_harness::contract::{
-            ExactRef, ObservedExecutionResult, ProcessState, SealedExecutionBinding, SnapshotKind,
-            SnapshotRef, SubjectRef, TestExecutionObservation, VersionedId,
+            ExactRef, ObservedExecutionResult, ProcessState, SealedExecutionBinding,
+            TestExecutionObservation, VersionedId,
         };
         use unleash_store::WorkflowEntryRulePass;
 
         pub(super) fn configure_truth_native_skill(
             skill: &mut Value,
             profile: &mut Value,
-            project: unleash_domain::ProjectId,
             on_unknown: &str,
         ) -> Sha256Digest {
             let mut native: Value = serde_json::from_str(include_str!(
@@ -3138,7 +3137,7 @@ mod w2c_contract_unit_tests {
             .unwrap();
             *native.get_mut("skill_id").unwrap() = json!("skill.fixture");
             *native.get_mut("version").unwrap() = json!(1);
-            *native.get_mut("scope").unwrap() = json!({"kind": "project", "owner_id": project});
+            *native.get_mut("scope").unwrap() = skill.get("scope").unwrap().clone();
             *native.get_mut("output_schema").unwrap() = json!({
                 "type": "object",
                 "required": ["sha256"],
@@ -3291,14 +3290,12 @@ mod w2c_contract_unit_tests {
             config.min_free_space_bytes = 64 * 1024 * 1024;
             let snap_sha = Sha256Digest::from_bytes(b"snap-w2c-real-1");
             let mut contract_digest = Sha256Digest::from_bytes(b"init");
-            let mut project_out = unleash_domain::ProjectId::from_u128(1);
 
             let (fixture, create, caller) = workflow_run::prepare_with_role_and_entry_documents(
                 config,
                 ActorId::new("user:w2c-seq-fixture").unwrap(),
                 AgentLevel::N,
                 |wf, scopes, project| {
-                    project_out = project;
                     *scopes.pointer_mut("/scopes/implementation").unwrap() =
                         json!({"scope_id": project, "scope_revision": 1});
                     let task = wf.get_mut("body").unwrap().take();
@@ -3316,10 +3313,10 @@ mod w2c_contract_unit_tests {
                     assert!(workflow_run::without_worktree(role));
                 },
                 |skill, profile| {
-                    contract_digest =
-                        configure_truth_native_skill(skill, profile, project_out, on_unknown);
+                    contract_digest = configure_truth_native_skill(skill, profile, on_unknown);
                 },
             );
+            let project_out = create.project_id.unwrap();
 
             if include_expectation {
                 install_workflow_expectation(&fixture, project_out, contract_digest, snap_sha);
