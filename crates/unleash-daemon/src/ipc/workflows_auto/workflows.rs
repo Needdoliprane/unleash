@@ -6,9 +6,15 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
-use unleash_domain::{CommandId, DraftId, ProjectId, Revision, RunId, Sha256Digest, StepId};
+use unleash_domain::{
+    CommandId, DataLocality, DraftId, ProjectId, Revision, RunId, Sha256Digest, StepId,
+};
 use unleash_harness::ast::{
     self, ChoiceNode, Definition, ForEachNode, Guard, Node, NodeKind, RepeatNode,
+};
+use unleash_harness::intent_compiler::{
+    IntentCompilationRequest, IntentCompilerError, IntentContextRef, IntentModelConstraint,
+    IntentProfileLocality, IntentSynthesisPort, StructuredIntentCompiler,
 };
 use unleash_harness::values::Scalar;
 use unleash_protocol::dto::workflows_auto::{
@@ -563,6 +569,99 @@ async fn cmd_draft_workflow_from_intent(
 ) -> Result<CommandReceipt, IpcError> {
     let cid = cmd.command_id;
     let auth = check_authority(&state.store, cmd).await?;
+    let (payload, project_id, wf_id, wire_digest) = validate_draft_intent_command(session, cmd)?;
+    let draft_id = cmd.aggregate_id.to_string();
+    let expected_ref = format!("workflow-draft:{draft_id}");
+
+    if let Some(receipt) = check_replay_by_wire(
+        state,
+        session,
+        cmd,
+        auth,
+        ReplayCheckSpec {
+            expected_result_ref: Some(&expected_ref),
+            expected_receipt_aggregate_id: Some(cmd.aggregate_id),
+        },
+    )
+    .await?
+    {
+        return Ok(receipt);
+    }
+
+    if cmd.expected_revision != Revision::INITIAL {
+        return Err(StoreError::RevisionConflict {
+            current_revision: Revision::INITIAL,
+            expected_revision: cmd.expected_revision,
+            command_id: Some(cid),
+        }
+        .to_ipc_error());
+    }
+
+    let normalized_profile_ref = payload
+        .provider_profile_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let prepared = prepare_intent_context(
+        &state.store,
+        project_id,
+        &draft_id,
+        normalized_profile_ref,
+        wire_digest,
+        cid,
+    )
+    .await?;
+    let intent_trimmed = payload.intent_text.trim().to_owned();
+    let compiled = StructuredIntentCompiler
+        .synthesize_draft(&IntentCompilationRequest {
+            workflow_id: &wf_id,
+            intent_text: &intent_trimmed,
+            intent_id: payload.intent_id.as_deref(),
+            provider_profile_ref: normalized_profile_ref,
+            provider_locality: prepared.provider_locality,
+            requested_profile_allowed_by_policy: prepared.requested_profile_allowed_by_policy,
+            model_constraint: prepared.model_constraint,
+            budget_micros: payload.budget_micros,
+            context_refs: prepared.context_refs,
+        })
+        .map_err(|err| intent_compiler_error_to_ipc(&err, cid))?;
+    let initial_text_utf8 = serde_json::to_string_pretty(&compiled.document).map_err(|_| {
+        internal_ipc_error("Sérialisation brouillon intention impossible", Some(cid))
+    })?;
+    tracing::debug!(
+        workflow_id = %wf_id,
+        summary = %truncate_display(&compiled.provenance.validation_summary, 160),
+        "Brouillon structuré compilé depuis intention"
+    );
+
+    let req = DraftWorkflowFromIntentRequest {
+        command_id: cid,
+        request_id: cmd.request_id,
+        actor_id: session.actor_id.clone(),
+        authority_generation: auth,
+        draft_id,
+        project_id,
+        intent_text: intent_trimmed,
+        initial_text_utf8,
+        assumptions: compiled.assumptions,
+        open_questions: compiled.open_questions,
+    };
+    commit_intent_draft(state, session, cmd, req, wire_digest, project_id).await
+}
+
+fn validate_draft_intent_command(
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+) -> Result<
+    (
+        DraftWorkflowFromIntentPayload,
+        ProjectId,
+        String,
+        Sha256Digest,
+    ),
+    IpcError,
+> {
+    let cid = cmd.command_id;
     let payload: DraftWorkflowFromIntentPayload =
         decode_command_payload(cmd, "Payload DraftWorkflowFromIntent invalide")?;
     if cmd.aggregate_id.is_nil() {
@@ -591,54 +690,18 @@ async fn cmd_draft_workflow_from_intent(
     let wf_id = sanitize_workflow_identifier(payload.target_workflow_id.as_deref())
         .map_err(|err| err.with_command_id(cid))?;
     let (wire_digest, _) = wire_digest_and_hex(cmd)?;
-    let draft_id = cmd.aggregate_id.to_string();
-    let expected_ref = format!("workflow-draft:{draft_id}");
+    Ok((payload, project_id, wf_id, wire_digest))
+}
 
-    if let Some(receipt) = check_replay_by_wire(
-        state,
-        session,
-        cmd,
-        auth,
-        ReplayCheckSpec {
-            expected_result_ref: Some(&expected_ref),
-            expected_receipt_aggregate_id: Some(cmd.aggregate_id),
-        },
-    )
-    .await?
-    {
-        return Ok(receipt);
-    }
-
-    if cmd.expected_revision != Revision::INITIAL {
-        return Err(StoreError::RevisionConflict {
-            current_revision: Revision::INITIAL,
-            expected_revision: cmd.expected_revision,
-            command_id: Some(cid),
-        }
-        .to_ipc_error());
-    }
-
-    ensure_intent_draft_absent(&state.store, project_id, &draft_id, cid).await?;
-    let intent_trimmed = payload.intent_text.trim().to_owned();
-    let doc = build_intent_draft_doc(&wf_id, &intent_trimmed);
-    let initial_text_utf8 = serde_json::to_string_pretty(&doc).map_err(|_| {
-        internal_ipc_error("Sérialisation brouillon intention impossible", Some(cid))
-    })?;
-    let wire_tag = format!("wire_digest:{}", wire_digest.as_prefixed_str());
-    let (assumptions, open_questions) = build_intent_metadata(wire_tag, &payload);
-
-    let req = DraftWorkflowFromIntentRequest {
-        command_id: cid,
-        request_id: cmd.request_id,
-        actor_id: session.actor_id.clone(),
-        authority_generation: auth,
-        draft_id,
-        project_id,
-        intent_text: intent_trimmed,
-        initial_text_utf8,
-        assumptions,
-        open_questions,
-    };
+async fn commit_intent_draft(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+    req: DraftWorkflowFromIntentRequest,
+    wire_digest: Sha256Digest,
+    project_id: ProjectId,
+) -> Result<CommandReceipt, IpcError> {
+    let cid = cmd.command_id;
     let store = Arc::clone(&state.store);
     let actor_for_wire = session.actor_id.clone();
     let cmd_clone = cmd.clone();
@@ -662,92 +725,105 @@ async fn cmd_draft_workflow_from_intent(
     Ok(commit.receipt)
 }
 
-async fn ensure_intent_draft_absent(
+struct PreparedIntentContext {
+    model_constraint: IntentModelConstraint,
+    provider_locality: Option<IntentProfileLocality>,
+    requested_profile_allowed_by_policy: bool,
+    context_refs: Vec<IntentContextRef>,
+}
+
+async fn prepare_intent_context(
     store: &Arc<UnleashStore>,
     project_id: ProjectId,
     draft_id: &str,
+    normalized_profile_ref: Option<&str>,
+    wire_digest: Sha256Digest,
     cid: CommandId,
-) -> Result<(), IpcError> {
+) -> Result<PreparedIntentContext, IpcError> {
     let store_check = Arc::clone(store);
     let check_draft = draft_id.to_owned();
-    tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+    let profile_lookup = normalized_profile_ref.map(ToOwned::to_owned);
+    tokio::task::spawn_blocking(move || -> Result<PreparedIntentContext, StoreError> {
         check_project_exists_blocking(&store_check, project_id)?;
-        let exists: bool = store_check.read_snapshot(move |conn, _| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workflow_drafts WHERE draft_id = ?1)",
-                [check_draft],
-                |r| r.get(0),
-            )
-            .map_err(StoreError::from_rusqlite)
-        })?;
-        if exists {
-            return Err(StoreError::RevisionConflict {
-                current_revision: Revision::new(1),
-                expected_revision: Revision::INITIAL,
-                command_id: Some(cid),
+        let (
+            project,
+            resolved_profile,
+            (is_forbidden, is_local_only, requested_profile_allowed_by_policy),
+        ) = store_check.read_intent_compilation_inputs(
+            project_id,
+            &check_draft,
+            profile_lookup.as_deref(),
+            cid,
+        )?;
+        let mut context_refs = vec![IntentContextRef {
+            kind: "wire_digest".to_owned(),
+            value: wire_digest.as_prefixed_str(),
+        }];
+        if let Some(root) = project
+            .primary_root_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            context_refs.push(IntentContextRef {
+                kind: "project_root".to_owned(),
+                value: unleash_platform::redact_url_for_audit(root),
             });
         }
-        Ok(())
+        for (idx, src) in project.sources.iter().take(8).enumerate() {
+            let clean_target = unleash_platform::redact_url_for_audit(src.path_or_uri.trim());
+            let clean_label = unleash_platform::redact_url_for_audit(src.label.trim());
+            let kind = src.kind.trim();
+            let descriptor = if clean_label.is_empty() {
+                format!("{kind}:{clean_target}")
+            } else {
+                format!("{kind}:{clean_label}:{clean_target}")
+            };
+            context_refs.push(IntentContextRef {
+                kind: format!("project_source_{idx}"),
+                value: descriptor,
+            });
+        }
+        let provider_locality =
+            resolved_profile.map(|cfg| match cfg.configuration.payload.locality() {
+                DataLocality::LocalOnly => IntentProfileLocality::LocalOnly,
+                DataLocality::ApprovedRemote => IntentProfileLocality::ApprovedRemote,
+            });
+        let model_constraint = if is_forbidden {
+            IntentModelConstraint::Forbidden
+        } else if is_local_only {
+            IntentModelConstraint::LocalOnly
+        } else {
+            IntentModelConstraint::Unbounded
+        };
+        Ok(PreparedIntentContext {
+            model_constraint,
+            provider_locality,
+            requested_profile_allowed_by_policy,
+            context_refs,
+        })
     })
     .await
-    .map_err(|_| internal_ipc_error("Vérification du brouillon interrompue", Some(cid)))?
+    .map_err(|_| internal_ipc_error("Préparation du contexte d'intention interrompue", Some(cid)))?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))
 }
 
-fn build_intent_draft_doc(wf_id: &str, intent_trimmed: &str) -> Value {
-    json!({
-        "schema_version": "unleash.workflow.v1.1",
-        "workflow_id": wf_id,
-        "version": 1,
-        "name": format!("Brouillon : {}", truncate_display(intent_trimmed, 80)),
-        "description": intent_trimmed,
-        "model_policy": "forbidden",
-        "bindings": {},
-        "budget": {
-            "max_duration_seconds": 60,
-            "max_step_activations": 1,
-            "max_llm_calls": 0,
-            "max_output_tokens": 0,
-            "max_cost_microusd": 0,
-            "max_agent_executions": 0,
-            "max_concurrent_action_executions": 0
-        },
-        "body": {
-            "id": "intent_root",
-            "kind": "fail",
-            "code": "INTENT_DRAFT",
-            "message": "Brouillon initialisé depuis intention, en attente de finalisation"
-        },
-        "completion": {
-            "success_when": {
-                "op": "eq",
-                "path": "/results/intent_root/status",
-                "value": "succeeded"
-            }
+fn intent_compiler_error_to_ipc(err: &IntentCompilerError, cid: CommandId) -> IpcError {
+    match err {
+        IntentCompilerError::EmptyIntent | IntentCompilerError::InvalidWorkflowId(_) => {
+            invalid_cmd_err(cid, err.to_string())
         }
-    })
-}
-
-fn build_intent_metadata(
-    wire_tag: String,
-    payload: &DraftWorkflowFromIntentPayload,
-) -> (Vec<String>, Vec<String>) {
-    let mut assumptions = vec![
-        wire_tag,
-        "Brouillon initialisé en profil déterministe unleash.workflow.v1.1 (model_policy=forbidden)"
-            .to_owned(),
-    ];
-    if let Some(ref profile) = payload.provider_profile_ref {
-        assumptions.push(format!(
-            "Profil suggéré noté sans exécution modèle : {profile}"
-        ));
+        IntentCompilerError::ModelPolicyForbidden { .. } => {
+            reason_cmd_err(cid, ReasonCode::ModelCallsForbidden, err.to_string())
+        }
+        IntentCompilerError::DataLocalityViolation { .. } => {
+            reason_cmd_err(cid, ReasonCode::DataLocalityViolation, err.to_string())
+        }
+        IntentCompilerError::RemoteSynthesisUnavailable { .. } => {
+            reason_cmd_err(cid, ReasonCode::CapabilityUnavailable, err.to_string())
+        }
+        _ => reason_cmd_err(cid, ReasonCode::ContractRejected, err.to_string()),
     }
-    if let Some(budget) = payload.budget_micros {
-        assumptions.push(format!("Plafond budgétaire déclaré : {budget} micro-USD"));
-    }
-    let open_questions =
-        vec!["Compléter les étapes opérationnelles et revalider avant exécution.".to_owned()];
-    (assumptions, open_questions)
 }
 
 async fn cmd_normalize_workflow_draft(
