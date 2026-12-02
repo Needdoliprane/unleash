@@ -12,7 +12,7 @@ use unleash_domain::{
     ReplayWorkerId, ReservationId, Revision, RunEvent, RunId, Sha256Digest, StepId, TimestampMs,
     WaitReason, transition_run,
 };
-use unleash_protocol::{EventCursor, canonical_sha256, canonicalize_to_vec};
+use unleash_protocol::{EventCursor, ReasonCode, canonical_sha256, canonicalize_to_vec};
 use uuid::Uuid;
 
 use crate::admission::{
@@ -268,7 +268,7 @@ impl UnleashStore {
                  WHERE r.state = 'running'
                    AND r.purpose = 'operational'
                    AND s.state IN ('ready', 'queued', 'running')
-                   AND w.state IN ('queued', 'admitted', 'running', 'checkpointing', 'reconciling')
+                   AND w.state IN ('queued', 'admitted', 'running', 'checkpointing', 'reconciling', 'waiting_durable')
                    AND EXISTS(
                        SELECT 1 FROM command_receipts cr
                        WHERE cr.aggregate_id = r.run_id AND cr.command_type = 'StartRun'
@@ -320,7 +320,7 @@ impl UnleashStore {
             if daemon.mode != DaemonMode::Ready {
                 return Ok(None);
             }
-            read_eligible_worker_snapshot(conn, &daemon, replay_worker_id)
+            read_eligible_worker_snapshot(conn, &cfg, &daemon, replay_worker_id)
         })?;
         let Some(snap) = initial else {
             return Ok(None);
@@ -460,17 +460,36 @@ impl UnleashStore {
     /// Rattrape l'avancement du curseur `for_each_cursors` lorsqu'une interruption est survenue
     /// après confirmation `observed_success` d'un item mais avant la mise à jour du curseur.
     ///
+    /// Exige que le daemon soit `ready` et que le worker détienne un bail et un fence actifs.
+    ///
     /// # Errors
-    /// Retourne [`StoreError`] si la transaction ou l'état de curseur échoue.
+    /// Retourne [`StoreError::StaleFence`] si le bail ou fence est obsolète, ou [`StoreError`] si la transaction échoue.
     pub fn advance_confirmed_for_each_cursor(
         &self,
         run_id: RunId,
         step_id: StepId,
+        replay_worker_id: ReplayWorkerId,
+        lease_id: LeaseId,
+        fence: Fence,
         adv: ItemCursorAdvance,
     ) -> Result<Option<EventCursor>, StoreError> {
         let cfg = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
+            if daemon.mode != DaemonMode::Ready {
+                return Err(StoreError::RecoveryInProgress(
+                    "avancement curseur replay refusé hors mode ready".to_owned(),
+                ));
+            }
+            validate_running_worker_step_fence_tx(
+                tx,
+                &daemon,
+                run_id,
+                step_id,
+                replay_worker_id,
+                lease_id,
+                fence,
+            )?;
             let next_idx: Option<i64> = tx
                 .query_row(
                     "SELECT next_index FROM for_each_cursors WHERE step_id = ?1 AND run_id = ?2",
@@ -496,7 +515,8 @@ impl UnleashStore {
         })
     }
 
-    /// Clôt une action `after_batch` et referme le lot sur `for_each_cursors` uniquement si `observed_success`.
+    /// Clôt une action `after_batch` sans refermer prématurément `for_each_cursors`
+    /// (`close_confirmed_after_batch_cursor` referme le lot une fois le sous-arbre `after_batch` complet achevé).
     ///
     /// # Errors
     /// Retourne [`StoreError::StaleFence`] ou [`StoreError::InvalidArgument`] si l'état diverge.
@@ -519,19 +539,82 @@ impl UnleashStore {
                 req.fence,
                 &req.outcome_state,
             )?;
-            if req.outcome_state != "observed_success" {
-                return Ok(meta.cursor);
+            if meta.step_id != req.step_id {
+                return Err(invalid(
+                    "step_id incoherent lors de la clôture d'action after_batch",
+                ));
             }
-            tx_close_after_batch_cursor(
+            Ok(meta.cursor)
+        })
+    }
+
+    /// Referme durablement `for_each_cursors` (`phase = 'body'`, `batch_start = next_index`)
+    /// après achèvement complet du sous-arbre `after_batch` sous bail/fence valides.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::StaleFence`] si le bail/fence est obsolète, ou [`StoreError`] si la phase diverge.
+    pub fn close_confirmed_after_batch_cursor(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+        replay_worker_id: ReplayWorkerId,
+        lease_id: LeaseId,
+        fence: Fence,
+        end_exclusive: u64,
+    ) -> Result<Option<EventCursor>, StoreError> {
+        let cfg = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let daemon = read_daemon_state_tx(tx)?;
+            if daemon.mode != DaemonMode::Ready {
+                return Err(StoreError::RecoveryInProgress(
+                    "clôture curseur after_batch refusée hors mode ready".to_owned(),
+                ));
+            }
+            validate_running_worker_step_fence_tx(
+                tx,
+                &daemon,
+                run_id,
+                step_id,
+                replay_worker_id,
+                lease_id,
+                fence,
+            )?;
+            let cursor_row: Option<(i64, i64, String)> = tx
+                .query_row(
+                    "SELECT next_index, batch_start, phase
+                     FROM for_each_cursors WHERE step_id = ?1 AND run_id = ?2",
+                    params![step_id.to_string(), run_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((next_index, batch_start, phase)) = cursor_row else {
+                return Ok(None);
+            };
+            if phase == "body" && u64::try_from(batch_start).unwrap_or(0) >= end_exclusive {
+                return Ok(None);
+            }
+            if phase != "after_batch" || u64::try_from(next_index).unwrap_or(0) != end_exclusive {
+                return Err(invalid(
+                    "phase ou borne for_each_cursors incohérente à after_batch",
+                ));
+            }
+            let proj_s: String = tx.query_row(
+                "SELECT m.project_id FROM workflow_runs r JOIN missions m ON m.mission_id = r.mission_id WHERE r.run_id = ?1",
+                [run_id.to_string()],
+                |r| r.get(0),
+            )?;
+            let project: ProjectId = proj_s.parse()?;
+            let cursor = tx_close_after_batch_cursor(
                 tx,
                 &cfg,
                 &daemon,
                 now,
-                meta.project,
-                meta.run_id,
-                req.step_id,
-                req.end_exclusive,
-            )
+                Some(project),
+                run_id,
+                step_id,
+                end_exclusive,
+            )?;
+            Ok(Some(cursor))
         })
     }
 
@@ -821,6 +904,74 @@ fn validate_worker_lease_tx(
     )
 }
 
+fn validate_running_worker_step_fence_tx(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    run_id: RunId,
+    step_id: StepId,
+    replay_worker_id: ReplayWorkerId,
+    lease_id: LeaseId,
+    fence: Fence,
+) -> Result<(), StoreError> {
+    validate_worker_lease_tx(tx, daemon, replay_worker_id, lease_id, fence)?;
+    let valid_worker: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM replay_workers
+             WHERE replay_worker_id = ?1 AND run_id = ?2 AND step_id = ?3
+               AND state = 'running' AND fence = ?4
+        )",
+        params![
+            replay_worker_id.to_string(),
+            run_id.to_string(),
+            step_id.to_string(),
+            i64::try_from(fence.as_u64()).unwrap_or(i64::MAX),
+        ],
+        |r| r.get(0),
+    )?;
+    if !valid_worker {
+        return Err(StoreError::StaleFence {
+            message: "worker replay inactif ou fence obsolète pour mise à jour du curseur"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_optional_worker_res_lease_tx(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    replay_worker_id: ReplayWorkerId,
+    reservation_lease: Option<(ReservationId, LeaseId, Fence)>,
+) -> Result<(), StoreError> {
+    let Some((res_id, lease_id, fence)) = reservation_lease else {
+        return Ok(());
+    };
+    validate_worker_lease_tx(tx, daemon, replay_worker_id, lease_id, fence)?;
+    let valid_res_and_fence: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM capacity_reservations c
+            JOIN replay_workers w ON w.replay_worker_id = c.owner_id
+             WHERE c.reservation_id = ?1
+               AND c.owner_type = 'replay_worker'
+               AND c.owner_id = ?2
+               AND c.state = 'held'
+               AND w.fence = ?3
+        )",
+        params![
+            res_id.to_string(),
+            replay_worker_id.to_string(),
+            i64::try_from(fence.as_u64()).unwrap_or(i64::MAX),
+        ],
+        |r| r.get(0),
+    )?;
+    if !valid_res_and_fence {
+        return Err(StoreError::StaleFence {
+            message: "réservation ou fence worker replay obsolète".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_terminal_action_outcome(outcome_state: &str) -> Result<(), StoreError> {
     if !matches!(
         outcome_state,
@@ -846,7 +997,7 @@ fn tx_record_replay_eligibility(
     {
         return Ok(None);
     }
-    let Some(current) = read_eligible_worker_snapshot(tx, &daemon, replay_worker_id)? else {
+    let Some(current) = read_eligible_worker_snapshot(tx, cfg, &daemon, replay_worker_id)? else {
         return Ok(None);
     };
     if &current != snap {
@@ -1071,12 +1222,36 @@ fn tx_begin_replay_action(
         });
     }
 
-    // Déduplication idempotente sur clé métier exacte déjà observée réussie.
+    // Effets explicitement abandonnés : aucun re-dispatch ni confirmation silencieuse autorisé.
+    if let Some(abandoned_id) = tx
+        .query_row(
+            "SELECT action_id FROM actions
+             WHERE run_id = ?1 AND origin_kind = 'replay'
+               AND provider_idempotency_key = ?2
+               AND disposition = 'abandon_effect'
+             ORDER BY rowid DESC LIMIT 1",
+            params![run_str, req.provider_idempotency_key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!(
+                "effet '{abandoned_id}' abandonné par décision abandon_effect : re-dispatch interdit"
+            ),
+        });
+    }
+
+    // Déduplication idempotente sur clé métier exacte déjà observée réussie ou confirmée par preuve.
     if let Some(existing_id) = tx
         .query_row(
             "SELECT action_id FROM actions
              WHERE run_id = ?1 AND origin_kind = 'replay'
-               AND provider_idempotency_key = ?2 AND state = 'observed_success'
+               AND provider_idempotency_key = ?2
+               AND (state = 'observed_success'
+                    OR (state = 'outcome_unknown'
+                        AND disposition = 'external_effect_confirmed_by_evidence'))
              ORDER BY rowid DESC LIMIT 1",
             params![run_str, req.provider_idempotency_key],
             |r| r.get::<_, String>(0),
@@ -1460,6 +1635,34 @@ fn tx_transition_checkpoint_run_state(
     Ok(fallback_cursor)
 }
 
+pub(crate) fn ensure_mechanical_scopes_not_frozen_tx(
+    conn: &Connection,
+    config: &StoreConfig,
+    project_id: Option<ProjectId>,
+    run_id: RunId,
+) -> Result<(), StoreError> {
+    crate::commands::ensure_scope_not_frozen_tx(conn, project_id, None, Some(run_id))?;
+    for scope_id in crate::workflow_run_plan::read_mechanical_run_scope_ids(conn, config, run_id)? {
+        crate::commands::ensure_scope_not_frozen_tx(
+            conn,
+            project_id,
+            Some(scope_id.as_str()),
+            Some(run_id),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn requeue_paused_replay_worker_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+) -> Result<bool, StoreError> {
+    Ok(tx_requeue_worker_for_run(tx, cfg, daemon, now, run_id)?.is_some())
+}
+
 fn tx_recover_or_requeue_worker(
     tx: &Transaction<'_>,
     cfg: &StoreConfig,
@@ -1470,16 +1673,27 @@ fn tx_recover_or_requeue_worker(
     if daemon.mode != DaemonMode::Ready {
         return Ok(None);
     }
-    let run_state: String = tx
+    let run_row: Option<(String, String)> = tx
         .query_row(
-            "SELECT state FROM workflow_runs WHERE run_id = ?1",
+            "SELECT r.state, m.project_id
+             FROM workflow_runs r
+             JOIN missions m ON m.mission_id = r.mission_id
+             WHERE r.run_id = ?1",
             [run_id.to_string()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-        .ok_or_else(|| StoreError::NotFound(format!("run {run_id}")))?;
+        .optional()?;
+    let Some((run_state, proj_str)) = run_row else {
+        return Err(StoreError::NotFound(format!("run {run_id}")));
+    };
     if run_state != "running" {
         return Ok(None);
+    }
+    let project_id: ProjectId = proj_str.parse()?;
+    match ensure_mechanical_scopes_not_frozen_tx(tx, cfg, Some(project_id), run_id) {
+        Ok(()) => {}
+        Err(StoreError::RecoveryInProgress(_)) => return Ok(None),
+        Err(err) => return Err(err),
     }
     if let Some(action_str) = tx
         .query_row(
@@ -1499,6 +1713,16 @@ fn tx_recover_or_requeue_worker(
         });
     }
 
+    tx_requeue_worker_for_run(tx, cfg, &daemon, now, run_id)
+}
+
+fn tx_requeue_worker_for_run(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    run_id: RunId,
+) -> Result<Option<ReplayWorkerId>, StoreError> {
     let worker: Option<(String, String, i64, i64, String, Option<String>)> = tx
         .query_row(
             "SELECT w.replay_worker_id, w.step_id, w.daemon_epoch, w.revision, w.state,
@@ -1535,7 +1759,7 @@ fn tx_recover_or_requeue_worker(
         )?;
         tx.execute(
             "UPDATE step_instances SET state = 'ready', revision = revision + 1
-             WHERE step_id = ?1 AND state = 'running'",
+             WHERE step_id = ?1 AND state IN ('running', 'queued')",
             [&step_str],
         )?;
         return Ok(Some(worker_id));
@@ -1550,7 +1774,7 @@ fn tx_recover_or_requeue_worker(
         tx_requeue_stale_replay_worker(
             tx,
             cfg,
-            &daemon,
+            daemon,
             now,
             run_id,
             worker_id,
@@ -1614,7 +1838,7 @@ fn tx_requeue_stale_replay_worker(
     )?;
     tx.execute(
         "UPDATE step_instances SET state = 'ready', revision = revision + 1
-         WHERE step_id = ?1 AND state = 'running'",
+         WHERE step_id = ?1 AND state IN ('running', 'queued')",
         [step_str],
     )?;
     let project = proj_str.map(str::parse::<ProjectId>).transpose()?;
@@ -1800,6 +2024,7 @@ fn tx_block_replay_on_unknown(
     code: &str,
     message: &str,
 ) -> Result<EventCursor, StoreError> {
+    validate_optional_worker_res_lease_tx(tx, daemon, row.replay_worker_id, reservation_lease)?;
     let cur_state = parse_run_state(&row.run_state)?;
     let blocked = transition_run(cur_state, RunEvent::EffectUnknown)?;
     let next_run_rev = Revision::new(u64::try_from(row.run_rev).unwrap_or(0).saturating_add(1));
@@ -1822,14 +2047,19 @@ fn tx_block_replay_on_unknown(
         ],
     )?;
     if let Some((res_id, lease_id, _)) = reservation_lease {
-        tx.execute(
+        let cap_changed = tx.execute(
             "UPDATE capacity_reservations SET state = 'reconciling' WHERE reservation_id = ?1 AND state = 'held'",
             [res_id.to_string()],
         )?;
-        tx.execute(
+        let lease_changed = tx.execute(
             "UPDATE resource_leases SET state = 'reconciling' WHERE lease_id = ?1 AND state = 'held'",
             [lease_id.to_string()],
         )?;
+        if cap_changed != 1 || lease_changed != 1 {
+            return Err(StoreError::StaleFence {
+                message: "réservation ou bail replay déjà libéré lors du blocage".to_owned(),
+            });
+        }
     }
     append_internal_event(
         tx,
@@ -1868,6 +2098,7 @@ fn tx_fail_replay_run(
     code: &str,
     message: &str,
 ) -> Result<EventCursor, StoreError> {
+    validate_optional_worker_res_lease_tx(tx, daemon, row.replay_worker_id, reservation_lease)?;
     let cur_state = parse_run_state(&row.run_state)?;
     let failed = transition_run(
         cur_state,
@@ -1906,8 +2137,8 @@ fn tx_fail_replay_run(
         [&run_str],
     )?;
     if let Some((res_id, lease_id, _)) = reservation_lease {
-        let _ = tx_release_lease(tx, lease_id);
-        let _ = tx_release_capacity_reservation_verified(tx, now, res_id);
+        tx_release_lease(tx, lease_id)?;
+        tx_release_capacity_reservation_verified(tx, now, res_id)?;
     }
     append_internal_event(
         tx,
@@ -1944,6 +2175,7 @@ struct EligibleWorkerSnapshot {
 
 fn read_eligible_worker_snapshot(
     conn: &Connection,
+    cfg: &StoreConfig,
     daemon: &DaemonStateRow,
     replay_worker_id: ReplayWorkerId,
 ) -> Result<Option<EligibleWorkerSnapshot>, StoreError> {
@@ -1978,7 +2210,7 @@ fn read_eligible_worker_snapshot(
     };
     let project: ProjectId = proj_str.parse()?;
     let run_id: RunId = run_id_str.parse()?;
-    match crate::commands::ensure_scope_not_frozen_tx(conn, Some(project), None, Some(run_id)) {
+    match ensure_mechanical_scopes_not_frozen_tx(conn, cfg, Some(project), run_id) {
         Ok(()) => {}
         Err(StoreError::RecoveryInProgress(_)) => return Ok(None),
         Err(err) => return Err(err),

@@ -1,6 +1,9 @@
 //! Resolve a published workflow and its exact role, skill, contract and scope inputs.
 
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{
@@ -1538,7 +1541,7 @@ pub(crate) struct EntryMechanicalReplay {
     pub data_digest: Sha256Digest,
     pub item_count: u64,
     pub has_for_each: bool,
-    pub scope_key: Option<String>,
+    pub scope_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1952,15 +1955,13 @@ impl RunPlan {
             }
             None => (self.definition_hash, 0_u64),
         };
-        let scope_key = first_action_scope_key(body)
-            .and_then(|key| self.scopes.get(key))
-            .map(|scope| scope.scope_id.clone());
+        let scope_ids = collect_mechanical_scope_ids(body, &self.scopes);
         Ok(EntryMechanicalReplay {
             node_id,
             data_digest,
             item_count,
             has_for_each,
-            scope_key,
+            scope_ids,
         })
     }
 }
@@ -1987,15 +1988,76 @@ fn contains_json_for_each(root: &Value) -> bool {
     false
 }
 
-fn first_action_scope_key(root: &Value) -> Option<&str> {
+pub(crate) fn collect_mechanical_scope_ids(
+    root: &Value,
+    scopes: &BTreeMap<String, ExecutionScope>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
-        if node.get("kind").and_then(Value::as_str) == Some("action") {
-            return node.get("scope_key").and_then(Value::as_str);
+        if let Some(key) = node.get("scope_key").and_then(Value::as_str)
+            && !key.trim().is_empty()
+        {
+            if let Some(scope) = scopes.get(key) {
+                let _ = seen.insert(scope.scope_id.clone());
+            }
+            let _ = seen.insert(key.to_owned());
         }
         push_workflow_children(&mut pending, node);
     }
-    None
+    seen.into_iter().collect()
+}
+
+/// Lit en best-effort sûr les `scope_id` et `scope_key` déclarés par l'AST d'un run mécanique.
+///
+/// Retourne `Ok(Vec::new())` lorsque le run ou son CAS/manifest est absent (fixtures synthétiques).
+pub(crate) fn read_mechanical_run_scope_ids(
+    conn: &Connection,
+    config: &StoreConfig,
+    run_id: unleash_domain::RunId,
+) -> Result<Vec<String>, StoreError> {
+    let row: Option<(String, String, bool, bool)> = conn
+        .query_row(
+            "SELECT r.effective_bundle_hash, v.content_hash,
+                    EXISTS(SELECT 1 FROM object_records o WHERE o.object_hash = v.content_hash AND o.state = 'live'),
+                    EXISTS(SELECT 1 FROM object_records o WHERE o.object_hash = r.effective_bundle_hash AND o.state = 'live')
+             FROM workflow_runs r
+             JOIN workflow_versions v ON v.workflow_version_id = r.workflow_version_id
+             WHERE r.run_id = ?1",
+            [run_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((bundle_hash_str, def_hash_str, def_live, bundle_live)) = row else {
+        return Ok(Vec::new());
+    };
+    if !def_live {
+        return Ok(Vec::new());
+    }
+    let Ok(def_hash) = parse_hash(&def_hash_str) else {
+        return Ok(Vec::new());
+    };
+    let Ok(def_bytes) = read_verified_object_bytes_conn(conn, config, def_hash) else {
+        return Ok(Vec::new());
+    };
+    let Ok(def_json) = serde_json::from_slice::<Value>(&def_bytes) else {
+        return Ok(Vec::new());
+    };
+    let Some(body) = def_json.get("body") else {
+        return Ok(Vec::new());
+    };
+    let scopes: BTreeMap<String, ExecutionScope> = if bundle_live {
+        parse_hash(&bundle_hash_str)
+            .ok()
+            .and_then(|hash| read_verified_object_bytes_conn(conn, config, hash).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|v| v.get("scopes").cloned())
+            .and_then(|s| serde_json::from_value(s).ok())
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    Ok(collect_mechanical_scope_ids(body, &scopes))
 }
 
 fn has_zero_model_budget(workflow: &Value) -> bool {

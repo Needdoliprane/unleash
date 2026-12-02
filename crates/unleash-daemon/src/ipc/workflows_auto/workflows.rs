@@ -1583,6 +1583,9 @@ async fn cmd_run_control(
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
     publish_command_events(state, &commit.receipt, 1, !commit.replayed, false).await;
+    if cmd.command_type == "ResumeRun" && commit.state == unleash_domain::RunState::Running {
+        super::spawn_mechanical_replay_for_run(state, run_id);
+    }
     Ok(commit.receipt)
 }
 

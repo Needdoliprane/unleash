@@ -225,6 +225,18 @@ pub trait ReplayActionPort {
     ) -> Result<(), AutomationError> {
         Ok(())
     }
+
+    /// Notifie le port que le sous-arbre `after_batch` complet d'un lot `for_each` a réussi.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si la clôture du curseur de lot échoue.
+    fn on_for_each_batch_completed(
+        &mut self,
+        _loop_id: &str,
+        _batch: &BatchSummary,
+    ) -> Result<(), AutomationError> {
+        Ok(())
+    }
 }
 
 /// Registre des barrières d'effets logiques empêchant tout retry aveugle sur `OutcomeUnknown`
@@ -323,6 +335,11 @@ impl EffectBarrierRegistry {
         let _ = self
             .effects
             .insert(effect_key.into(), ActionState::ObservedSuccess);
+    }
+
+    /// Marque un effet comme abandonné/refusé (`abandon_effect`) afin d'interdire tout re-dispatch.
+    pub fn mark_abandoned(&mut self, effect_key: impl Into<String>) {
+        let _ = self.effects.insert(effect_key.into(), ActionState::Denied);
     }
 
     /// Retourne la clé logique préférée (ou la clé d'item à défaut) pour guider la réconciliation.
@@ -1178,6 +1195,11 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
     ) -> Result<Value, AutomationError> {
         self.account_step()?;
         let pre_results = self.results.clone();
+        let pre_unknown: BTreeSet<String> = self
+            .effect_barrier
+            .pending_unknown_keys()
+            .into_iter()
+            .collect();
         let mut branch_outputs = serde_json::Map::new();
         let mut successes = 0_usize;
         let mut first_err: Option<AutomationError> = None;
@@ -1191,14 +1213,26 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                     let _ = branch_outputs.insert(branch.id().as_str().to_owned(), out);
                 }
                 Err(err) => {
-                    if matches!(
-                        err,
-                        AutomationError::UnresolvedEffect { .. }
-                            | AutomationError::PermissionDenied { .. }
-                            | AutomationError::ModelCallsForbidden { .. }
-                            | AutomationError::IsolationUnavailable { .. }
-                            | AutomationError::BoundExceeded { .. }
-                    ) {
+                    let branch_recorded_unknown = self
+                        .effect_barrier
+                        .pending_unknown_keys()
+                        .into_iter()
+                        .any(|key| !pre_unknown.contains(&key));
+                    if branch_recorded_unknown
+                        || matches!(
+                            err,
+                            AutomationError::UnresolvedEffect { .. }
+                                | AutomationError::BusinessPostconditionFailed {
+                                    locked_effect_key: Some(_),
+                                    ..
+                                }
+                                | AutomationError::HumanStepRequired { .. }
+                                | AutomationError::PermissionDenied { .. }
+                                | AutomationError::ModelCallsForbidden { .. }
+                                | AutomationError::IsolationUnavailable { .. }
+                                | AutomationError::BoundExceeded { .. }
+                        )
+                    {
                         self.results = pre_results;
                         return Err(err);
                     }
@@ -1209,6 +1243,14 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             }
         }
         self.results = pre_results;
+        if let Some(effect_key) = self
+            .effect_barrier
+            .pending_unknown_keys()
+            .into_iter()
+            .find(|key| !pre_unknown.contains(key))
+        {
+            return Err(AutomationError::UnresolvedEffect { effect_key });
+        }
         let joined = match par.join() {
             Join::All => successes == par.branches().len(),
             Join::AnySuccess => successes >= 1,
@@ -1503,6 +1545,8 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             let after_res = self.execute_node(after_node, &after_frame);
             let _ = self.item_scopes.remove(ctx.loop_id);
             after_res?;
+            self.action_port
+                .on_for_each_batch_completed(ctx.loop_id, &summary)?;
         }
         Ok(summary)
     }

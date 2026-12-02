@@ -1103,7 +1103,12 @@ where
     {
         crate::provider_probes::validate_admission_budgets(tx, probe, &budgets)?;
     }
-    validate_scope_and_subjects(tx, candidate.unit, candidate.project_id)?;
+    validate_scope_and_subjects_with_config(
+        tx,
+        Some(config),
+        candidate.unit,
+        candidate.project_id,
+    )?;
     validate_deltas(snapshot, candidate, &deficit_deltas, consecutive_controls)?;
     let now = if let Some(invocation) = assigned_invocation {
         invocation_eligibility::require_budget_evidence(
@@ -1344,6 +1349,15 @@ fn validate_scope_and_subjects(
     unit: AdmissionUnit,
     project_id: Option<ProjectId>,
 ) -> Result<(), StoreError> {
+    validate_scope_and_subjects_with_config(tx, None, unit, project_id)
+}
+
+fn validate_scope_and_subjects_with_config(
+    tx: &Transaction<'_>,
+    config: Option<&StoreConfig>,
+    unit: AdmissionUnit,
+    project_id: Option<ProjectId>,
+) -> Result<(), StoreError> {
     use crate::policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx};
     let (run, scope): (Option<String>, Option<String>) = match unit {
         AdmissionUnit::Invocation(id) => {
@@ -1371,6 +1385,13 @@ fn validate_scope_and_subjects(
     let run = run
         .map(|raw| uuid(&raw).map(unleash_domain::RunId::from_uuid))
         .transpose()?;
+    if matches!(unit, AdmissionUnit::Replay(_))
+        && let (Some(cfg), Some(run_id)) = (config, run)
+    {
+        return crate::mechanical_replay::ensure_mechanical_scopes_not_frozen_tx(
+            tx, cfg, project_id, run_id,
+        );
+    }
     ensure_scope_not_frozen_tx(tx, project_id, scope.as_deref(), run)
 }
 

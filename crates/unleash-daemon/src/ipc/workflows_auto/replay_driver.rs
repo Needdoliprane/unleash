@@ -131,7 +131,12 @@ impl DriverRegistration {
         if self.reschedule.swap(false, Ordering::AcqRel) {
             return true;
         }
-        guard.remove(&self.key);
+        if guard
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.reschedule))
+        {
+            let _ = guard.remove(&self.key);
+        }
         false
     }
 }
@@ -141,7 +146,12 @@ impl Drop for DriverRegistration {
         let mut guard = active_drivers()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.remove(&self.key);
+        if guard
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.reschedule))
+        {
+            let _ = guard.remove(&self.key);
+        }
     }
 }
 
@@ -406,7 +416,7 @@ async fn execute_replay_body(
 ) {
     let run_id = state.run_id;
     let worker_id = state.worker.replay_worker_id;
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<EventCursor>();
+    let (ev_tx, mut ev_rx) = mpsc::channel::<EventCursor>(256);
     let rt_pub = runtime.clone();
     let pub_handle = tokio::spawn(async move {
         while let Some(cur) = ev_rx.recv().await {
@@ -464,7 +474,7 @@ fn run_blocking_ast_replay(
     runtime: &MechanicalReplayRuntime,
     state: &MechanicalReplayState,
     active: &unleash_store::ActiveMechanicalReservation,
-    ev_tx: &mpsc::UnboundedSender<EventCursor>,
+    ev_tx: &mpsc::Sender<EventCursor>,
 ) -> BlockingReplayOutcome {
     let Ok(def_bytes) = serde_json::to_vec(&state.workflow_json) else {
         return BlockingReplayOutcome::Failed {
@@ -566,14 +576,18 @@ fn rebuild_effect_barrier(
         if !key.starts_with(&wf_prefix) {
             continue;
         }
-        if act.disposition.is_some() {
-            continue;
-        }
-        match act.state.as_str() {
-            "observed_success" => barrier.mark_succeeded(key.as_str()),
-            "dispatching" | "in_flight" | "outcome_unknown" | "cancel_requested" => {
+        match (act.state.as_str(), act.disposition.as_deref()) {
+            ("observed_success", _)
+            | ("outcome_unknown", Some("external_effect_confirmed_by_evidence")) => {
+                barrier.mark_succeeded(key.as_str());
+            }
+            ("outcome_unknown", Some("abandon_effect")) => {
+                barrier.mark_abandoned(key.as_str());
+            }
+            ("dispatching" | "in_flight" | "outcome_unknown" | "cancel_requested", None) => {
                 barrier.mark_unknown_with_alias(key.as_str(), act.action_id.to_string());
             }
+            // Inclut `outcome_unknown` résolu par `accept_risk_retry` (reprise autorisée) et les états résolus.
             _ => {}
         }
     }
@@ -587,11 +601,13 @@ struct DurableReplayPort<'a> {
     worker_id: ReplayWorkerId,
     lease_id: LeaseId,
     fence: Fence,
+    top_for_each_id: Option<String>,
     next_cursor_index: u64,
     node_operations: BTreeMap<String, String>,
     node_scopes: BTreeMap<String, String>,
     confirmed_keys: HashSet<String>,
-    ev_tx: &'a mpsc::UnboundedSender<EventCursor>,
+    abandoned_keys: HashSet<String>,
+    ev_tx: &'a mpsc::Sender<EventCursor>,
     interrupted: bool,
     pause_requested: bool,
 }
@@ -602,11 +618,15 @@ impl<'a> DurableReplayPort<'a> {
         state: &MechanicalReplayState,
         active: &unleash_store::ActiveMechanicalReservation,
         definition: &Definition,
-        ev_tx: &'a mpsc::UnboundedSender<EventCursor>,
+        ev_tx: &'a mpsc::Sender<EventCursor>,
     ) -> Self {
         let mut node_operations = BTreeMap::new();
         let mut node_scopes = BTreeMap::new();
+        let mut top_for_each_id = None;
         for node in definition.body().walk() {
+            if top_for_each_id.is_none() && matches!(node.kind(), NodeKind::ForEach(_)) {
+                top_for_each_id = Some(node.id().as_str().to_owned());
+            }
             if let NodeKind::Action(action) = node.kind() {
                 node_operations.insert(
                     node.id().as_str().to_owned(),
@@ -622,12 +642,23 @@ impl<'a> DurableReplayPort<'a> {
             .cursor
             .as_ref()
             .map_or(0, |c| u64::try_from(c.next_index).unwrap_or(0));
-        let confirmed_keys = state
-            .actions
-            .iter()
-            .filter(|a| a.state == "observed_success")
-            .filter_map(|a| a.provider_idempotency_key.clone())
-            .collect();
+        let mut confirmed_keys = HashSet::new();
+        let mut abandoned_keys = HashSet::new();
+        for act in &state.actions {
+            let Some(key) = act.provider_idempotency_key.as_ref() else {
+                continue;
+            };
+            match (act.state.as_str(), act.disposition.as_deref()) {
+                ("observed_success", _)
+                | ("outcome_unknown", Some("external_effect_confirmed_by_evidence")) => {
+                    let _ = confirmed_keys.insert(key.clone());
+                }
+                ("outcome_unknown", Some("abandon_effect")) => {
+                    let _ = abandoned_keys.insert(key.clone());
+                }
+                _ => {}
+            }
+        }
         Self {
             runtime,
             run_id: state.run_id,
@@ -635,10 +666,12 @@ impl<'a> DurableReplayPort<'a> {
             worker_id: state.worker.replay_worker_id,
             lease_id: active.lease_id,
             fence: active.fence,
+            top_for_each_id,
             next_cursor_index,
             node_operations,
             node_scopes,
             confirmed_keys,
+            abandoned_keys,
             ev_tx,
             interrupted: false,
             pause_requested: false,
@@ -735,6 +768,13 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         scope_key: &str,
         effect_key: &str,
     ) -> Result<ActionInvocationOutcome, AutomationError> {
+        if self.abandoned_keys.contains(effect_key) {
+            return Err(AutomationError::PermissionDenied {
+                reason: format!(
+                    "effet `{effect_key}` abandonné par décision abandon_effect : re-dispatch interdit"
+                ),
+            });
+        }
         if self.confirmed_keys.contains(effect_key) {
             return Ok(ActionInvocationOutcome {
                 target: TargetObservation::UniqueMatch {
@@ -771,7 +811,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                 advance_item: None,
             })
             .map_err(map_store_err_to_automation)?;
-        let _ = self.ev_tx.send(cursor);
+        let _ = self.ev_tx.blocking_send(cursor);
         let _ = self.confirmed_keys.insert(effect_key.to_owned());
         Ok(ActionInvocationOutcome {
             target: TargetObservation::UniqueMatch {
@@ -785,11 +825,18 @@ impl ReplayActionPort for DurableReplayPort<'_> {
 
     fn on_for_each_item_completed(
         &mut self,
-        _loop_id: &str,
+        loop_id: &str,
         item_index: usize,
         batch_size: usize,
         has_after_batch: bool,
     ) -> Result<(), AutomationError> {
+        if self
+            .top_for_each_id
+            .as_deref()
+            .is_some_and(|top| top != loop_id)
+        {
+            return Ok(());
+        }
         let idx_u64 = u64::try_from(item_index).unwrap_or(u64::MAX);
         if idx_u64 < self.next_cursor_index {
             return Ok(());
@@ -800,6 +847,9 @@ impl ReplayActionPort for DurableReplayPort<'_> {
             .advance_confirmed_for_each_cursor(
                 self.run_id,
                 self.step_id,
+                self.worker_id,
+                self.lease_id,
+                self.fence,
                 ItemCursorAdvance {
                     item_index: idx_u64,
                     batch_size: u64::try_from(batch_size.max(1)).unwrap_or(1),
@@ -810,7 +860,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
             .map_err(map_store_err_to_automation)?
         {
             self.next_cursor_index = idx_u64.saturating_add(1);
-            let _ = self.ev_tx.send(cursor);
+            let _ = self.ev_tx.blocking_send(cursor);
         }
         Ok(())
     }
@@ -831,6 +881,13 @@ impl ReplayActionPort for DurableReplayPort<'_> {
         effect_key: &str,
     ) -> Result<(), AutomationError> {
         self.checkpoint_poll()?;
+        if self.abandoned_keys.contains(effect_key) {
+            return Err(AutomationError::PermissionDenied {
+                reason: format!(
+                    "effet `{effect_key}` abandonné par décision abandon_effect : re-dispatch interdit"
+                ),
+            });
+        }
         if self.confirmed_keys.contains(effect_key) {
             return Ok(());
         }
@@ -854,8 +911,39 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                 end_exclusive,
             })
             .map_err(map_store_err_to_automation)?;
-        let _ = self.ev_tx.send(cursor);
+        let _ = self.ev_tx.blocking_send(cursor);
         let _ = self.confirmed_keys.insert(effect_key.to_owned());
+        Ok(())
+    }
+
+    fn on_for_each_batch_completed(
+        &mut self,
+        loop_id: &str,
+        batch: &BatchSummary,
+    ) -> Result<(), AutomationError> {
+        if self
+            .top_for_each_id
+            .as_deref()
+            .is_some_and(|top| top != loop_id)
+        {
+            return Ok(());
+        }
+        let end_exclusive = u64::try_from(batch.end_exclusive).unwrap_or(u64::MAX);
+        if let Some(cursor) = self
+            .runtime
+            .store
+            .close_confirmed_after_batch_cursor(
+                self.run_id,
+                self.step_id,
+                self.worker_id,
+                self.lease_id,
+                self.fence,
+                end_exclusive,
+            )
+            .map_err(map_store_err_to_automation)?
+        {
+            let _ = self.ev_tx.blocking_send(cursor);
+        }
         Ok(())
     }
 }

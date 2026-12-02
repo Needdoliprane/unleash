@@ -1478,21 +1478,31 @@ fn compute_costs_section_conn(
     req: &CreateReportSnapshotRequest,
 ) -> Result<Value, StoreError> {
     let cost_sql = format!(
-        "SELECT bacc.currency,
+        "SELECT dedup.currency,
                 COUNT(*),
-                SUM(CASE WHEN br.state = 'settled' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN br.state = 'settled' AND br.settled_micros IS NOT NULL THEN br.settled_micros ELSE 0 END),
-                SUM(CASE WHEN br.state = 'held' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN br.state = 'held' THEN br.reserved_micros ELSE 0 END),
-                SUM(CASE WHEN br.state = 'unknown' OR (br.state = 'settled' AND br.settled_micros IS NULL) THEN 1 ELSE 0 END)
-           FROM budget_reservations br
-           JOIN budget_accounts bacc ON bacc.account_id = br.account_id
-           JOIN (
-                SELECT a.action_id AS scoped_action_id
-                  {ACTION_SCOPE_JOIN_AND_WHERE}
-           ) sa ON sa.scoped_action_id = br.action_id
-          GROUP BY bacc.currency
-          ORDER BY bacc.currency ASC"
+                SUM(CASE WHEN dedup.has_settled = 1 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN dedup.has_settled = 1 THEN dedup.settled_micros ELSE 0 END),
+                SUM(CASE WHEN dedup.has_settled = 0 AND dedup.has_held = 1 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN dedup.has_settled = 0 AND dedup.has_held = 1 THEN dedup.reserved_micros ELSE 0 END),
+                SUM(CASE WHEN dedup.is_unknown = 1 THEN 1 ELSE 0 END)
+           FROM (
+                SELECT bacc.currency AS currency,
+                       br.action_id AS action_id,
+                       MAX(CASE WHEN br.state = 'unknown' OR (br.state = 'settled' AND br.settled_micros IS NULL) THEN 1 ELSE 0 END) AS is_unknown,
+                       MAX(CASE WHEN br.state = 'settled' AND br.settled_micros IS NOT NULL THEN 1 ELSE 0 END) AS has_settled,
+                       MAX(CASE WHEN br.state = 'settled' AND br.settled_micros IS NOT NULL THEN br.settled_micros ELSE 0 END) AS settled_micros,
+                       MAX(CASE WHEN br.state = 'held' THEN 1 ELSE 0 END) AS has_held,
+                       MAX(CASE WHEN br.state = 'held' THEN br.reserved_micros ELSE 0 END) AS reserved_micros
+                  FROM budget_reservations br
+                  JOIN budget_accounts bacc ON bacc.account_id = br.account_id
+                  JOIN (
+                       SELECT a.action_id AS scoped_action_id
+                         {ACTION_SCOPE_JOIN_AND_WHERE}
+                  ) sa ON sa.scoped_action_id = br.action_id
+                 GROUP BY br.action_id, bacc.currency
+           ) dedup
+          GROUP BY dedup.currency
+          ORDER BY dedup.currency ASC"
     );
     let mut cost_stmt = conn.prepare(&cost_sql)?;
     let currency_rows = cost_stmt

@@ -6589,36 +6589,32 @@ async fn handle_retire_worktree_command(
             (branch_ref, head_oid)
         }
         WorktreeGitObservation::Unavailable { reason } => {
-            let store_rec = Arc::clone(&state.store);
-            let cmd_rec = req.command.clone();
-            let exp_rev = cmd.expected_revision;
-            let reason_cp = reason.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                store_rec.mark_worktree_needs_reconciliation(
-                    cmd_project,
-                    worktree_id,
-                    exp_rev,
-                    &cmd_rec,
-                    &reason_cp,
-                )
-            })
-            .await;
-            return Err(IpcError::from_reason(
-                ReasonCode::GitOutcomeUnknown,
-                format!("Retrait du worktree bloqué : {reason} ; réconciliation requise"),
+            return Err(fail_retire_worktree_unknown(
+                state,
+                cid,
+                cmd_project,
+                worktree_id,
+                cmd.expected_revision,
+                &req.command,
+                &reason,
             )
-            .with_command_id(cid));
+            .await);
         }
     };
 
     let repo_root = match resolve_git_common_repo_root(&wt_path).await {
         Ok(root) => root,
         Err(reason) => {
-            return Err(IpcError::from_reason(
-                ReasonCode::GitOutcomeUnknown,
-                format!("Retrait du worktree bloqué : {reason} ; réconciliation requise"),
+            return Err(fail_retire_worktree_unknown(
+                state,
+                cid,
+                cmd_project,
+                worktree_id,
+                cmd.expected_revision,
+                &req.command,
+                &reason,
             )
-            .with_command_id(cid));
+            .await);
         }
     };
     match check_worktree_retention_and_reachability(
@@ -6640,11 +6636,16 @@ async fn handle_retire_worktree_command(
             ));
         }
         Err(obs_err) => {
-            return Err(IpcError::from_reason(
-                ReasonCode::GitOutcomeUnknown,
-                format!("Retrait du worktree bloqué : {obs_err} ; réconciliation requise"),
+            return Err(fail_retire_worktree_unknown(
+                state,
+                cid,
+                cmd_project,
+                worktree_id,
+                cmd.expected_revision,
+                &req.command,
+                &obs_err,
             )
-            .with_command_id(cid));
+            .await);
         }
     }
 
@@ -6735,6 +6736,35 @@ async fn handle_retire_worktree_command(
     )
     .await;
     Ok(fin_res)
+}
+
+async fn fail_retire_worktree_unknown(
+    state: &DaemonRuntimeState,
+    cid: CommandId,
+    project_id: ProjectId,
+    worktree_id: WorktreeId,
+    expected_revision: Revision,
+    command: &IntegrationCommandContext,
+    reason: &str,
+) -> IpcError {
+    let store_rec = Arc::clone(&state.store);
+    let cmd_rec = command.clone();
+    let reason_cp = reason.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        store_rec.mark_worktree_needs_reconciliation(
+            project_id,
+            worktree_id,
+            expected_revision,
+            &cmd_rec,
+            &reason_cp,
+        )
+    })
+    .await;
+    IpcError::from_reason(
+        ReasonCode::GitOutcomeUnknown,
+        format!("Retrait du worktree bloqué : {reason} ; réconciliation requise"),
+    )
+    .with_command_id(cid)
 }
 
 fn inspect_retire_receipt_blocking(

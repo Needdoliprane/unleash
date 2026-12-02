@@ -387,12 +387,25 @@ pub(crate) fn commit_tx(
             "run coordinates changed before start".to_owned(),
         ));
     }
-    let scope = match &prepared.entry.kind {
-        RunEntryKind::Task(task) => Some(task.scope.scope_id.as_str()),
-        RunEntryKind::MechanicalReplay(mech) => mech.scope_key.as_deref(),
-        RunEntryKind::Fail { .. } => None,
-    };
-    ensure_scope_not_frozen_tx(tx, Some(project), scope, Some(id))?;
+    match &prepared.entry.kind {
+        RunEntryKind::Task(task) => {
+            ensure_scope_not_frozen_tx(
+                tx,
+                Some(project),
+                Some(task.scope.scope_id.as_str()),
+                Some(id),
+            )?;
+        }
+        RunEntryKind::MechanicalReplay(mech) => {
+            ensure_scope_not_frozen_tx(tx, Some(project), None, Some(id))?;
+            for scope_id in &mech.scope_ids {
+                ensure_scope_not_frozen_tx(tx, Some(project), Some(scope_id.as_str()), Some(id))?;
+            }
+        }
+        RunEntryKind::Fail { .. } => {
+            ensure_scope_not_frozen_tx(tx, Some(project), None, Some(id))?;
+        }
+    }
     ensure_subject_not_blocked_tx(
         tx,
         SubjectKind::Actor,

@@ -875,11 +875,14 @@ fn t_f012_006_local_configured_probe_refuses_an_account_already_beyond_its_limit
 // F012-R01 : une enveloppe insuffisante (ex. 50 µUSD pour ceil(32 * 2_000_000 / 1e6) = 64 µUSD)
 // est refusée avant toute admission ou réservation ; la borne exacte (64 µUSD) est admise une
 // seule fois et réserve la borne calculée, y compris avec coût d'entrée et appels multiples.
-fn configure_priced_profile_with_input_rate(
+fn configure_priced_profile_with_rates(
     store: &UnleashStore,
     caller: &CallerAuthority,
     project: ProjectId,
     input_rate: u64,
+    cached_input_rate: Option<u64>,
+    cache_write_rate: Option<u64>,
+    output_rate: u64,
 ) {
     let mut preparation = generation_fixture::prepare(store, 1, Some(project), "exact-model");
     let mut payload = serde_json::to_value(&preparation.configuration.payload).unwrap();
@@ -894,9 +897,9 @@ fn configure_priced_profile_with_input_rate(
                 "entry":{
                     "currency":"USD",
                     "input_micros_per_million":input_rate,
-                    "cached_input_micros_per_million":null,
-                    "cache_write_micros_per_million":null,
-                    "output_micros_per_million":2_000_000,
+                    "cached_input_micros_per_million":cached_input_rate,
+                    "cache_write_micros_per_million":cache_write_rate,
+                    "output_micros_per_million":output_rate,
                     "observed_at_ms":0,
                     "valid_until_ms":120_000,
                     "source_url":null
@@ -918,6 +921,15 @@ fn configure_priced_profile_with_input_rate(
             0xf012_8801,
         ))
         .unwrap();
+}
+
+fn configure_priced_profile_with_input_rate(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    project: ProjectId,
+    input_rate: u64,
+) {
+    configure_priced_profile_with_rates(store, caller, project, input_rate, None, None, 2_000_000);
 }
 
 fn issue_scoped_mandate_for_r01(
@@ -1148,4 +1160,146 @@ fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurren
     );
 
     assert_multi_call_bound(&store, &caller, project, mandate);
+}
+
+fn assert_worst_case_overflow_rejected(
+    store_with_live_probe: &UnleashStore,
+    probe: ProviderProbeId,
+) {
+    let (ov_store, ov_caller, _ov_pool, _ov_dir) = open_bench("f012-r01-overflow");
+    let ov_proj = ProjectId::from_u128(0xf012_8840);
+    insert_project(&ov_store, ov_proj);
+    let max_wire_price = 9_007_199_254_740_991_u64;
+    configure_priced_profile_with_rates(
+        &ov_store,
+        &ov_caller,
+        ov_proj,
+        max_wire_price,
+        None,
+        None,
+        max_wire_price,
+    );
+    let ov_limits = ProviderTestLimits::new(1_000, 3, 512, MicrosAmount::new(100_000));
+    let ov_mandate = issue_scoped_mandate_for_r01(
+        &ov_store,
+        &ov_caller,
+        ov_proj,
+        ov_limits.clone(),
+        0xf012_8841,
+    );
+    let ov_req = TestProviderProfilePayload::try_new(
+        generation_fixture::PROFILE.to_string(),
+        1,
+        ProviderTestPhase::GenerationProbe,
+        vec!["text".to_owned()],
+        ov_limits,
+        DataLocality::ApprovedRemote,
+        ov_mandate.to_string(),
+    )
+    .unwrap();
+    let ov_probe = ProviderProbeId::from_u128(0xf012_8842);
+    let ov_cmd = generation_fixture::generation_envelope(
+        &ov_store,
+        &ov_caller,
+        ov_probe,
+        Some(ov_proj),
+        &ov_req,
+    );
+    let ov_err = ov_store.commit_provider_generation_preparation(&ov_cmd, &ov_caller);
+    assert!(matches!(
+        ov_err,
+        Err(StoreError::InvalidArgument {
+            reason: Some(unleash_protocol::ReasonCode::BudgetExhausted),
+            ..
+        })
+    ));
+
+    // Vérifier aussi la protection arithmétique contre dépassement i64::MAX / u64::MAX
+    // dans `remote_probe_worst_case_micros` directement.
+    let mut prep = store_with_live_probe
+        .inspect_provider_probe(probe)
+        .unwrap()
+        .unwrap()
+        .context
+        .preparation;
+    prep.limits.max_calls = u64::MAX;
+    let arith_err = store_with_live_probe
+        .read_snapshot(|conn, _| super::remote_probe_worst_case_micros(conn, &prep))
+        .unwrap_err();
+    assert!(matches!(
+        arith_err,
+        StoreError::InvalidArgument {
+            reason: Some(unleash_protocol::ReasonCode::BudgetExhausted),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn t_f012_r01_nonzero_input_rate_cache_rates_and_checked_overflow() {
+    let (store, caller, _pool, _dir) = open_bench("f012-r01-nonzero-input-cache");
+    let project = ProjectId::from_u128(0xf012_8830);
+    insert_project(&store, project);
+    configure_priced_profile_with_rates(
+        &store,
+        &caller,
+        project,
+        500_000,
+        Some(800_000),
+        Some(1_000_000),
+        2_000_000,
+    );
+    account(
+        &store,
+        0xf012_8831,
+        BudgetScopeType::Global,
+        "global",
+        MicrosAmount::new(10_000),
+    );
+    account(
+        &store,
+        0xf012_8832,
+        BudgetScopeType::Project,
+        &project.to_string(),
+        MicrosAmount::new(10_000),
+    );
+    let wide = ProviderTestLimits::new(1_000, 3, 10, MicrosAmount::new(10_000));
+    let mandate = issue_scoped_mandate_for_r01(&store, &caller, project, wide, 0xf012_8833);
+    let limits = ProviderTestLimits::new(1_000, 2, 10, MicrosAmount::new(1_000));
+    let probe = prepare_probe_with_limits(&store, &caller, project, mandate, 0xf012_8834, limits);
+    let inspected = store.inspect_provider_probe(probe).unwrap().unwrap();
+    let body_bytes: u64 = store
+        .read_snapshot(|conn, _| {
+            let len: i64 = conn.query_row(
+                "SELECT byte_length FROM object_records WHERE object_hash=?1 AND state='live'",
+                [inspected
+                    .context
+                    .preparation
+                    .payload_manifest_hash
+                    .to_string()],
+                |r| r.get(0),
+            )?;
+            Ok(u64::try_from(len).unwrap())
+        })
+        .unwrap();
+    assert!(body_bytes > 0);
+    // worst_input_rate = max(500_000, 800_000, 1_000_000) = 1_000_000
+    // per_call = ceil((body_bytes * 1_000_000 + 10 * 2_000_000) / 1_000_000)
+    let expected_per_call =
+        (u128::from(body_bytes) * 1_000_000 + 10_u128 * 2_000_000).div_ceil(1_000_000);
+    let expected_total = u64::try_from(expected_per_call * 2).unwrap();
+    let prop = store
+        .provider_probe_budget_proposal(probe)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prop.charges.first().unwrap().max_micros,
+        MicrosAmount::new(expected_total)
+    );
+    assert!(
+        expected_total > 40,
+        "non-zero cache-write rate must contribute to bound"
+    );
+
+    assert_worst_case_overflow_rejected(&store, probe);
 }
