@@ -64,7 +64,7 @@ const DECISION_REF: &str = "remote-probe-fixture";
 const WAITING: &str = "provider_probe_transport_unqualified";
 /// (1200 × 1000 + 30 × 2000) / 1 000 000 = 1,26 → 2 micro-USD, arrondi vers le haut.
 const EXPECTED_COST_MICROS: u64 = 2;
-/// Borne calculée pré-dispatch pour le tarif par défaut (1000 / 2000), max_calls=1, max_output_tokens=32.
+/// Borne calculée pré-dispatch pour le tarif par défaut (1000 / 2000), `max_calls=1`, `max_output_tokens=32`.
 fn computed_worst_case() -> MicrosAmount {
     MicrosAmount::new(1)
 }
@@ -2030,7 +2030,7 @@ fn t_f012_r03_disjoint_cache_categories_settle_exact_1000_micro_usd() {
         .provider_probe_budget_proposal(probe)
         .unwrap()
         .unwrap();
-    let expected_reserved = proposal.charges[0].max_micros;
+    let expected_reserved = proposal.charges.first().unwrap().max_micros;
     assert_eq!(
         bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
         expected_reserved

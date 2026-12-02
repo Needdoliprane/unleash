@@ -1026,6 +1026,52 @@ fn assert_worst_case_exceeding_envelope_is_refused() {
     );
 }
 
+fn assert_multi_call_bound(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    project: ProjectId,
+    mandate: unleash_domain::ReceiptId,
+) {
+    // `max_calls = 2` double le plafond par appel -> 128 µUSD > enveloppe 100 refusée.
+    let two_calls_low = ProviderTestLimits::new(1_000, 2, 32, MicrosAmount::new(100));
+    let req_2 = TestProviderProfilePayload::try_new(
+        generation_fixture::PROFILE.to_string(),
+        1,
+        ProviderTestPhase::GenerationProbe,
+        vec!["text".to_owned()],
+        two_calls_low,
+        DataLocality::ApprovedRemote,
+        mandate.to_string(),
+    )
+    .unwrap();
+    let cmd_3 = generation_fixture::generation_envelope(
+        store,
+        caller,
+        ProviderProbeId::from_u128(0xf012_8826),
+        Some(project),
+        &req_2,
+    );
+    assert!(matches!(
+        store.commit_provider_generation_preparation(&cmd_3, caller),
+        Err(StoreError::InvalidArgument {
+            reason: Some(unleash_protocol::ReasonCode::BudgetExhausted),
+            ..
+        })
+    ));
+
+    let two_calls_ok = ProviderTestLimits::new(1_000, 2, 32, MicrosAmount::new(128));
+    let probe4 =
+        prepare_probe_with_limits(store, caller, project, mandate, 0xf012_8827, two_calls_ok);
+    let prop4 = store
+        .provider_probe_budget_proposal(probe4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prop4.charges.first().unwrap().max_micros,
+        MicrosAmount::new(128)
+    );
+}
+
 #[test]
 fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurrency() {
     // 1. Cas critique : 32 * 2_000_000 = 64 µUSD > enveloppe 50 µUSD -> refus total avant effets.
@@ -1101,42 +1147,5 @@ fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurren
         MicrosAmount::new(64)
     );
 
-    // 3. Multi-appel : `max_calls = 2` double le plafond par appel -> 128 µUSD > enveloppe 100 refusée.
-    let two_calls_low = ProviderTestLimits::new(1_000, 2, 32, MicrosAmount::new(100));
-    let req_2 = TestProviderProfilePayload::try_new(
-        generation_fixture::PROFILE.to_string(),
-        1,
-        ProviderTestPhase::GenerationProbe,
-        vec!["text".to_owned()],
-        two_calls_low,
-        DataLocality::ApprovedRemote,
-        mandate.to_string(),
-    )
-    .unwrap();
-    let cmd_3 = generation_fixture::generation_envelope(
-        &store,
-        &caller,
-        ProviderProbeId::from_u128(0xf012_8826),
-        Some(project),
-        &req_2,
-    );
-    assert!(matches!(
-        store.commit_provider_generation_preparation(&cmd_3, &caller),
-        Err(StoreError::InvalidArgument {
-            reason: Some(unleash_protocol::ReasonCode::BudgetExhausted),
-            ..
-        })
-    ));
-
-    let two_calls_ok = ProviderTestLimits::new(1_000, 2, 32, MicrosAmount::new(128));
-    let probe4 =
-        prepare_probe_with_limits(&store, &caller, project, mandate, 0xf012_8827, two_calls_ok);
-    let prop4 = store
-        .provider_probe_budget_proposal(probe4)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        prop4.charges.first().unwrap().max_micros,
-        MicrosAmount::new(128)
-    );
+    assert_multi_call_bound(&store, &caller, project, mandate);
 }

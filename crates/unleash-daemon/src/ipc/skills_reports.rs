@@ -1389,14 +1389,14 @@ async fn query_search_knowledge(
         .into_iter()
         .map(|it| {
             let has_proof = knowledge_entry_has_individual_proof(&it);
-            let confidence = if !has_proof {
-                "unverified"
-            } else {
+            let confidence = if has_proof {
                 match result.freshness.status {
                     KnowledgeFreshnessStatus::Current => "verified",
                     KnowledgeFreshnessStatus::Stale => "inferred",
                     KnowledgeFreshnessStatus::Unavailable => "unverified",
                 }
+            } else {
+                "unverified"
             };
             let provenance = KnowledgeEntryProvenance {
                 source_kind: it.provenance_kind,
@@ -12623,29 +12623,32 @@ async fn reobserve_post_cas_real(
     Ok((oid, inv))
 }
 
-async fn execute_ref_cas_with_observer<F, Fut>(
-    repo: &Path,
-    target_ref: &str,
-    old_oid: Option<&GitObjectId>,
-    new_oid: &GitObjectId,
-    reobserve: F,
-) -> GitCasPublishOutcome
-where
-    F: FnOnce(std::path::PathBuf, String, GitObjectFormat) -> Fut,
-    Fut: std::future::Future<
-            Output = Result<(GitObjectId, git_inspector::WorktreeInventory), String>,
-        >,
-{
-    let pre_old = old_oid.cloned();
-    let empty_post = GitCasPostObservation {
+fn empty_git_cas_post_observation() -> GitCasPostObservation {
+    GitCasPostObservation {
         observed_new_oid: None,
         inventory_coverage: None,
         target_checked_out: None,
         git_profile_digest: None,
         detail: None,
-    };
+    }
+}
+
+struct CasPrecheckOk {
+    inventory: git_inspector::WorktreeInventory,
+    format: GitObjectFormat,
+    before: Option<GitObjectId>,
+}
+
+async fn prepare_cas_publication_prechecks(
+    repo: &Path,
+    target_ref: &str,
+    old_oid: Option<&GitObjectId>,
+    new_oid: &GitObjectId,
+) -> Result<CasPrecheckOk, GitCasPublishOutcome> {
+    let pre_old = old_oid.cloned();
+    let empty_post = empty_git_cas_post_observation();
     if !is_worktree_branch_ref(target_ref) {
-        return GitCasPublishOutcome::FailedOrUnknown {
+        return Err(GitCasPublishOutcome::FailedOrUnknown {
             error: IpcError::new(
                 ErrorCode::InvalidArgument,
                 None,
@@ -12655,21 +12658,21 @@ where
             reconciliation_status: "target_diverged",
             observed_old_oid: pre_old,
             post: empty_post,
-        };
+        });
     }
     let inventory = match collect_git_inventory_ipc(repo).await {
         Ok(inv) => inv,
         Err(error) => {
-            return GitCasPublishOutcome::FailedOrUnknown {
+            return Err(GitCasPublishOutcome::FailedOrUnknown {
                 error,
                 reconciliation_status: "observation_unavailable",
                 observed_old_oid: pre_old,
                 post: empty_post,
-            };
+            });
         }
     };
     if target_is_checked_out_or_reserved(&inventory, target_ref) {
-        return GitCasPublishOutcome::FailedOrUnknown {
+        return Err(GitCasPublishOutcome::FailedOrUnknown {
             error: IpcError::from_reason(
                 ReasonCode::TargetCheckedOut,
                 "La branche cible est checkout ou réservée par une opération Git",
@@ -12683,10 +12686,10 @@ where
                 git_profile_digest: Some(inventory.git_profile_digest),
                 detail: Some(String::from("cible checkout avant CAS")),
             },
-        };
+        });
     }
     if inventory.coverage.status != InventoryCoverageStatus::Complete {
-        return GitCasPublishOutcome::FailedOrUnknown {
+        return Err(GitCasPublishOutcome::FailedOrUnknown {
             error: IpcError::new(
                 ErrorCode::ResourceBusy,
                 None,
@@ -12702,12 +12705,43 @@ where
                 git_profile_digest: Some(inventory.git_profile_digest),
                 detail: Some(String::from("inventaire incomplet avant CAS")),
             },
-        };
+        });
     }
     let format = inventory.object_format;
+    verify_cas_commit_oids(repo, format, old_oid, new_oid).await?;
+    let before = if old_oid.is_some() {
+        match read_direct_ref_oid(repo, target_ref, format).await {
+            Ok(oid) => Some(oid),
+            Err(error) => {
+                return Err(GitCasPublishOutcome::FailedOrUnknown {
+                    error,
+                    reconciliation_status: "observation_unavailable",
+                    observed_old_oid: pre_old,
+                    post: empty_post,
+                });
+            }
+        }
+    } else {
+        None
+    };
+    Ok(CasPrecheckOk {
+        inventory,
+        format,
+        before,
+    })
+}
+
+async fn verify_cas_commit_oids(
+    repo: &Path,
+    format: GitObjectFormat,
+    old_oid: Option<&GitObjectId>,
+    new_oid: &GitObjectId,
+) -> Result<(), GitCasPublishOutcome> {
+    let pre_old = old_oid.cloned();
+    let empty_post = empty_git_cas_post_observation();
     for oid in old_oid.into_iter().chain(std::iter::once(new_oid)) {
         if oid.format != format || oid.is_null() || GitObjectId::parse(format, &oid.hex).is_err() {
-            return GitCasPublishOutcome::FailedOrUnknown {
+            return Err(GitCasPublishOutcome::FailedOrUnknown {
                 error: IpcError::new(
                     ErrorCode::InvalidArgument,
                     None,
@@ -12717,21 +12751,21 @@ where
                 reconciliation_status: "target_diverged",
                 observed_old_oid: pre_old,
                 post: empty_post,
-            };
+            });
         }
         let object = match run_git_cas_command(repo, &["cat-file", "-t", &oid.hex]).await {
             Ok(o) => o,
             Err(error) => {
-                return GitCasPublishOutcome::FailedOrUnknown {
+                return Err(GitCasPublishOutcome::FailedOrUnknown {
                     error,
                     reconciliation_status: "observation_unavailable",
                     observed_old_oid: pre_old,
                     post: empty_post,
-                };
+                });
             }
         };
         if !object.status.success() || object.stdout.as_slice() != b"commit\n" {
-            return GitCasPublishOutcome::FailedOrUnknown {
+            return Err(GitCasPublishOutcome::FailedOrUnknown {
                 error: IpcError::new(
                     ErrorCode::InvalidArgument,
                     None,
@@ -12741,160 +12775,125 @@ where
                 reconciliation_status: "target_diverged",
                 observed_old_oid: pre_old,
                 post: empty_post,
-            };
+            });
         }
     }
+    Ok(())
+}
 
-    let before = if old_oid.is_some() {
-        match read_direct_ref_oid(repo, target_ref, format).await {
-            Ok(oid) => Some(oid),
-            Err(error) => {
-                return GitCasPublishOutcome::FailedOrUnknown {
-                    error,
-                    reconciliation_status: "observation_unavailable",
-                    observed_old_oid: pre_old,
-                    post: empty_post,
-                };
-            }
-        }
-    } else {
-        None
-    };
-
-    let expected_cas_old = match old_oid {
-        Some(old) => old.hex.as_str(),
-        None => match format {
-            GitObjectFormat::Sha1 => "0000000000000000000000000000000000000000",
-            GitObjectFormat::Sha256 => {
-                "0000000000000000000000000000000000000000000000000000000000000000"
-            }
-        },
-    };
-    let outcome = match run_git_cas_command(
-        repo,
-        &[
-            "update-ref",
-            "--no-deref",
-            target_ref,
-            &new_oid.hex,
-            expected_cas_old,
-        ],
-    )
-    .await
-    {
-        Ok(out) => out,
-        Err(_) => {
+async fn verify_post_cas_observation(
+    repo: &Path,
+    target_ref: &str,
+    pre_old: Option<GitObjectId>,
+    new_oid: &GitObjectId,
+    format: GitObjectFormat,
+    obs_res: Result<(GitObjectId, git_inspector::WorktreeInventory), String>,
+) -> GitCasPublishOutcome {
+    let (post_oid, post_inv) = match obs_res {
+        Ok(obs) => obs,
+        Err(detail) => {
+            let fallback_oid = read_direct_ref_oid(repo, target_ref, format).await.ok();
             return GitCasPublishOutcome::FailedOrUnknown {
                 error: IpcError::from_reason(
                     ReasonCode::GitOutcomeUnknown,
-                    "Issue du CAS Git à réconcilier",
-                ),
-                reconciliation_status: "outcome_unknown",
-                observed_old_oid: pre_old,
-                post: empty_post,
-            };
-        }
-    };
-
-    if outcome.status.success() {
-        let (post_oid, post_inv) =
-            match reobserve(repo.to_path_buf(), target_ref.to_owned(), format).await {
-                Ok(obs) => obs,
-                Err(detail) => {
-                    let fallback_oid = read_direct_ref_oid(repo, target_ref, format).await.ok();
-                    return GitCasPublishOutcome::FailedOrUnknown {
-                        error: IpcError::from_reason(
-                            ReasonCode::GitOutcomeUnknown,
-                            "Réobservation post-CAS impossible ; réconciliation requise",
-                        ),
-                        reconciliation_status: "observation_unavailable",
-                        observed_old_oid: pre_old,
-                        post: GitCasPostObservation {
-                            observed_new_oid: fallback_oid,
-                            inventory_coverage: None,
-                            target_checked_out: None,
-                            git_profile_digest: None,
-                            detail: Some(detail),
-                        },
-                    };
-                }
-            };
-        let checked_out_now = target_is_checked_out_or_reserved(&post_inv, target_ref);
-        if post_inv.coverage.status != InventoryCoverageStatus::Complete {
-            return GitCasPublishOutcome::FailedOrUnknown {
-                error: IpcError::from_reason(
-                    ReasonCode::GitOutcomeUnknown,
-                    "Inventaire post-CAS incomplet ; réconciliation requise",
+                    "Réobservation post-CAS impossible ; réconciliation requise",
                 ),
                 reconciliation_status: "observation_unavailable",
                 observed_old_oid: pre_old,
                 post: GitCasPostObservation {
-                    observed_new_oid: Some(post_oid),
-                    inventory_coverage: Some(post_inv.coverage.status),
-                    target_checked_out: Some(checked_out_now),
-                    git_profile_digest: Some(post_inv.git_profile_digest),
-                    detail: Some(String::from("inventaire post-CAS incomplet")),
-                },
-            };
-        }
-        if checked_out_now {
-            return GitCasPublishOutcome::FailedOrUnknown {
-                error: IpcError::from_reason(
-                    ReasonCode::GitOutcomeUnknown,
-                    "La branche cible est devenue checkout ou réservée pendant le CAS ; réconciliation requise",
-                ),
-                reconciliation_status: "target_diverged",
-                observed_old_oid: pre_old,
-                post: GitCasPostObservation {
-                    observed_new_oid: Some(post_oid),
-                    inventory_coverage: Some(post_inv.coverage.status),
-                    target_checked_out: Some(true),
-                    git_profile_digest: Some(post_inv.git_profile_digest),
-                    detail: Some(String::from("checkout ou opération apparue après CAS")),
-                },
-            };
-        }
-        if &post_oid != new_oid {
-            let detail = format!(
-                "OID réobservé post-CAS ({}) diffère de candidate.new_oid ({})",
-                post_oid.hex, new_oid.hex
-            );
-            return GitCasPublishOutcome::FailedOrUnknown {
-                error: IpcError::from_reason(
-                    ReasonCode::GitOutcomeUnknown,
-                    "Divergence post-CAS de la branche cible ; réconciliation requise",
-                ),
-                reconciliation_status: "target_diverged",
-                observed_old_oid: pre_old,
-                post: GitCasPostObservation {
-                    observed_new_oid: Some(post_oid),
-                    inventory_coverage: Some(post_inv.coverage.status),
-                    target_checked_out: Some(false),
-                    git_profile_digest: Some(post_inv.git_profile_digest),
+                    observed_new_oid: fallback_oid,
+                    inventory_coverage: None,
+                    target_checked_out: None,
+                    git_profile_digest: None,
                     detail: Some(detail),
                 },
             };
         }
-        return GitCasPublishOutcome::VerifiedSuccess {
+    };
+    let checked_out_now = target_is_checked_out_or_reserved(&post_inv, target_ref);
+    if post_inv.coverage.status != InventoryCoverageStatus::Complete {
+        return GitCasPublishOutcome::FailedOrUnknown {
+            error: IpcError::from_reason(
+                ReasonCode::GitOutcomeUnknown,
+                "Inventaire post-CAS incomplet ; réconciliation requise",
+            ),
+            reconciliation_status: "observation_unavailable",
             observed_old_oid: pre_old,
-            observed_new_oid: post_oid.clone(),
+            post: GitCasPostObservation {
+                observed_new_oid: Some(post_oid),
+                inventory_coverage: Some(post_inv.coverage.status),
+                target_checked_out: Some(checked_out_now),
+                git_profile_digest: Some(post_inv.git_profile_digest),
+                detail: Some(String::from("inventaire post-CAS incomplet")),
+            },
+        };
+    }
+    if checked_out_now {
+        return GitCasPublishOutcome::FailedOrUnknown {
+            error: IpcError::from_reason(
+                ReasonCode::GitOutcomeUnknown,
+                "La branche cible est devenue checkout ou réservée pendant le CAS ; réconciliation requise",
+            ),
+            reconciliation_status: "target_diverged",
+            observed_old_oid: pre_old,
+            post: GitCasPostObservation {
+                observed_new_oid: Some(post_oid),
+                inventory_coverage: Some(post_inv.coverage.status),
+                target_checked_out: Some(true),
+                git_profile_digest: Some(post_inv.git_profile_digest),
+                detail: Some(String::from("checkout ou opération apparue après CAS")),
+            },
+        };
+    }
+    if &post_oid != new_oid {
+        let detail = format!(
+            "OID réobservé post-CAS ({}) diffère de candidate.new_oid ({})",
+            post_oid.hex, new_oid.hex
+        );
+        return GitCasPublishOutcome::FailedOrUnknown {
+            error: IpcError::from_reason(
+                ReasonCode::GitOutcomeUnknown,
+                "Divergence post-CAS de la branche cible ; réconciliation requise",
+            ),
+            reconciliation_status: "target_diverged",
+            observed_old_oid: pre_old,
             post: GitCasPostObservation {
                 observed_new_oid: Some(post_oid),
                 inventory_coverage: Some(post_inv.coverage.status),
                 target_checked_out: Some(false),
                 git_profile_digest: Some(post_inv.git_profile_digest),
-                detail: None,
+                detail: Some(detail),
             },
         };
     }
+    GitCasPublishOutcome::VerifiedSuccess {
+        observed_old_oid: pre_old,
+        observed_new_oid: post_oid.clone(),
+        post: GitCasPostObservation {
+            observed_new_oid: Some(post_oid),
+            inventory_coverage: Some(post_inv.coverage.status),
+            target_checked_out: Some(false),
+            git_profile_digest: Some(post_inv.git_profile_digest),
+            detail: None,
+        },
+    }
+}
 
+async fn classify_cas_non_zero_exit(
+    repo: &Path,
+    target_ref: &str,
+    old_oid: Option<&GitObjectId>,
+    pre: &CasPrecheckOk,
+    outcome: &std::process::Output,
+) -> GitCasPublishOutcome {
+    let pre_old = old_oid.cloned();
     let stderr_text = String::from_utf8_lossy(&outcome.stderr);
     let has_lock_issue = stderr_text.contains(".lock")
         || stderr_text.contains("Unable to create")
         || stderr_text.contains("File exists");
-    let after_oid = read_direct_ref_oid(repo, target_ref, format).await.ok();
+    let after_oid = read_direct_ref_oid(repo, target_ref, pre.format).await.ok();
     if outcome.status.code().is_some() && !has_lock_issue {
-        if let (Some(expected_old), Some(before_oid)) = (old_oid, before.as_ref())
+        if let (Some(expected_old), Some(before_oid)) = (old_oid, pre.before.as_ref())
             && before_oid != expected_old
             && after_oid.as_ref().is_some_and(|after| after == before_oid)
         {
@@ -12907,9 +12906,9 @@ where
                 observed_old_oid: pre_old,
                 post: GitCasPostObservation {
                     observed_new_oid: after_oid,
-                    inventory_coverage: Some(inventory.coverage.status),
+                    inventory_coverage: Some(pre.inventory.coverage.status),
                     target_checked_out: Some(false),
-                    git_profile_digest: Some(inventory.git_profile_digest),
+                    git_profile_digest: Some(pre.inventory.git_profile_digest),
                     detail: Some(String::from("cible déplacée avant CAS")),
                 },
             };
@@ -12928,9 +12927,9 @@ where
                 observed_old_oid: pre_old,
                 post: GitCasPostObservation {
                     observed_new_oid: after_oid,
-                    inventory_coverage: Some(inventory.coverage.status),
+                    inventory_coverage: Some(pre.inventory.coverage.status),
                     target_checked_out: Some(false),
-                    git_profile_digest: Some(inventory.git_profile_digest),
+                    git_profile_digest: Some(pre.inventory.git_profile_digest),
                     detail: Some(String::from("référence cible déjà créée avant CAS")),
                 },
             };
@@ -12951,6 +12950,71 @@ where
             detail: Some(String::from("issue CAS Git incertaine")),
         },
     }
+}
+
+async fn execute_ref_cas_with_observer<F, Fut>(
+    repo: &Path,
+    target_ref: &str,
+    old_oid: Option<&GitObjectId>,
+    new_oid: &GitObjectId,
+    reobserve: F,
+) -> GitCasPublishOutcome
+where
+    F: FnOnce(std::path::PathBuf, String, GitObjectFormat) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<(GitObjectId, git_inspector::WorktreeInventory), String>,
+        >,
+{
+    let pre = match prepare_cas_publication_prechecks(repo, target_ref, old_oid, new_oid).await {
+        Ok(pre) => pre,
+        Err(err_outcome) => return err_outcome,
+    };
+    let expected_cas_old = match old_oid {
+        Some(old) => old.hex.as_str(),
+        None => match pre.format {
+            GitObjectFormat::Sha1 => "0000000000000000000000000000000000000000",
+            GitObjectFormat::Sha256 => {
+                "0000000000000000000000000000000000000000000000000000000000000000"
+            }
+        },
+    };
+    let Ok(outcome) = run_git_cas_command(
+        repo,
+        &[
+            "update-ref",
+            "--no-deref",
+            target_ref,
+            &new_oid.hex,
+            expected_cas_old,
+        ],
+    )
+    .await
+    else {
+        return GitCasPublishOutcome::FailedOrUnknown {
+            error: IpcError::from_reason(
+                ReasonCode::GitOutcomeUnknown,
+                "Issue du CAS Git à réconcilier",
+            ),
+            reconciliation_status: "outcome_unknown",
+            observed_old_oid: old_oid.cloned(),
+            post: empty_git_cas_post_observation(),
+        };
+    };
+
+    if outcome.status.success() {
+        let obs_res = reobserve(repo.to_path_buf(), target_ref.to_owned(), pre.format).await;
+        return verify_post_cas_observation(
+            repo,
+            target_ref,
+            old_oid.cloned(),
+            new_oid,
+            pre.format,
+            obs_res,
+        )
+        .await;
+    }
+
+    classify_cas_non_zero_exit(repo, target_ref, old_oid, &pre, &outcome).await
 }
 
 async fn apply_adoption_ref_cas(

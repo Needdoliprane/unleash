@@ -4,7 +4,7 @@
 //! Prend en charge tout run opérationnel `model_policy=forbidden` démarré via `StartRun`,
 //! observe et fait admettre son worker de replay dans le pool global 5/50 sans appel modèle,
 //! exécute l'AST v1.1/v1.2 (`for_each`, séquences, choix, actions) sur un `EffectBarrierRegistry`
-//! réhydraté depuis SQLite et réagit aux pauses, annulations, redémarrages et drainages.
+//! réhydraté depuis `SQLite` et réagit aux pauses, annulations, redémarrages et drainages.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -657,11 +657,10 @@ impl<'a> DurableReplayPort<'a> {
             .get(leaf_id)
             .map_or(fallback_scope, String::as_str)
             .to_owned();
-        let payload_bytes = if effect_key.len() <= MAX_LOCAL_PAYLOAD_BYTES {
-            effect_key.as_bytes()
-        } else {
-            &effect_key.as_bytes()[..MAX_LOCAL_PAYLOAD_BYTES]
-        };
+        let payload_bytes = effect_key
+            .as_bytes()
+            .get(..MAX_LOCAL_PAYLOAD_BYTES)
+            .unwrap_or(effect_key.as_bytes());
         let req = BeginMechanicalActionRequest {
             run_id: self.run_id,
             step_id: self.step_id,

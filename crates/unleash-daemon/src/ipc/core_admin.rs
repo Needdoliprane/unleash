@@ -6391,23 +6391,37 @@ async fn execute_physical_worktree_retirement(
         branch_deleted = del_out.status.success();
     }
 
-    let disk_gone = matches!(tokio::fs::try_exists(&wt_canon).await, Ok(false))
+    verify_physical_worktree_gone(
+        repo_root,
+        wt_path,
+        &wt_canon,
+        retention_policy,
+        branch_deleted,
+    )
+    .await
+}
+
+async fn verify_physical_worktree_gone(
+    repo_root: &Path,
+    wt_path: &Path,
+    wt_canon: &Path,
+    retention_policy: &str,
+    branch_deleted: bool,
+) -> RetireWorktreePhysicalOutcome {
+    let disk_gone = matches!(tokio::fs::try_exists(wt_canon).await, Ok(false))
         && matches!(tokio::fs::try_exists(wt_path).await, Ok(false));
-    let inv = match crate::git_inspector::collect(repo_root, None).await {
-        Ok(inv) => inv,
-        Err(_) => {
-            return RetireWorktreePhysicalOutcome::FailedOrUncertain {
-                reconciliation_status: "observation_unavailable",
-                detail: String::from(
-                    "réobservation Git après git worktree remove indisponible ; réconciliation requise",
-                ),
-                observation_json: json!({
-                    "phase": "post_remove_verify",
-                    "disk_gone": disk_gone,
-                    "inventory_complete": false,
-                }),
-            };
-        }
+    let Ok(inv) = crate::git_inspector::collect(repo_root, None).await else {
+        return RetireWorktreePhysicalOutcome::FailedOrUncertain {
+            reconciliation_status: "observation_unavailable",
+            detail: String::from(
+                "réobservation Git après git worktree remove indisponible ; réconciliation requise",
+            ),
+            observation_json: json!({
+                "phase": "post_remove_verify",
+                "disk_gone": disk_gone,
+                "inventory_complete": false,
+            }),
+        };
     };
     let still_in_git = inv
         .items
