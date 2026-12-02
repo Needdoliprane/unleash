@@ -557,9 +557,7 @@ export function App({
 
   const overviewSummary = connectedOverviewSummary;
   const overviewError = connectedOverviewRead.state === "error";
-  const projectsError =
-    connectedProjectsDir.projectsRead.state === "error" &&
-    connectedProjectsDir.projects.length === 0;
+  const projectsError = connectedProjectsDir.projectsRead.state === "error";
   const countersUnavailable = overviewError || projectsError;
   const connectedReportWithCost =
     connectedReportsRead.state === "ready"

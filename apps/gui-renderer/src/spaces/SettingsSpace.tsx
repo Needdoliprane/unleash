@@ -32,13 +32,15 @@ type GuardHealthSummary = {
   readonly capabilities: string[];
 };
 
+type GuardMappingProfileChoice = "none_accepted" | "unleash.guard_mapping.approval_v1";
+
 type GuardConfigView = {
   readonly guardMode: "broker_only" | "guard_optional" | "guard_required";
-  readonly transport: "none" | "unix_socket" | "https_tls" | "https_mtls";
+  readonly transport: "none" | "https_tls" | "https_mtls" | "http";
   readonly endpoint: string;
   readonly secretRefId: string;
   readonly fallbackPolicyRef: string;
-  readonly guardMappingProfile: string;
+  readonly guardMappingProfile: GuardMappingProfileChoice;
   readonly revision: number;
 };
 
@@ -127,10 +129,17 @@ function normalizeGuardMode(raw: string | null): GuardConfigView["guardMode"] {
 }
 
 function normalizeGuardTransport(raw: string | null): GuardConfigView["transport"] {
-  if (raw === "unix_socket" || raw === "https_tls" || raw === "https_mtls") {
+  if (raw === "https_tls" || raw === "https_mtls" || raw === "http") {
     return raw;
   }
   return "none";
+}
+
+function normalizeGuardMappingProfile(raw: string | null): GuardMappingProfileChoice {
+  if (raw === "unleash.guard_mapping.approval_v1") {
+    return raw;
+  }
+  return "none_accepted";
 }
 
 function decodePolicySummary(value: unknown): PolicySummaryView {
@@ -147,7 +156,9 @@ function decodePolicySummary(value: unknown): PolicySummaryView {
         endpoint: readString(rawGuard, "endpoint", ""),
         secretRefId: readString(rawGuard, "secret_ref_id", ""),
         fallbackPolicyRef: readString(rawGuard, "fallback_policy_ref", ""),
-        guardMappingProfile: readString(rawGuard, "guard_mapping_profile", "none_accepted"),
+        guardMappingProfile: normalizeGuardMappingProfile(
+          readOptionalString(rawGuard, "guard_mapping_profile"),
+        ),
         revision: readNumber(rawGuard, "revision", 0),
       }
     : null;
@@ -207,6 +218,7 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
   const [guardEndpointEdit, setGuardEndpointEdit] = useState<string | null>(null);
   const [guardSecretRefEdit, setGuardSecretRefEdit] = useState<string | null>(null);
   const [guardFallbackEdit, setGuardFallbackEdit] = useState<string | null>(null);
+  const [guardMappingEdit, setGuardMappingEdit] = useState<GuardMappingProfileChoice | null>(null);
   const [guardConfigReason, setGuardConfigReason] = useState(
     "Configuration AI-Guard depuis Settings",
   );
@@ -270,6 +282,8 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
   const effectiveGuardEndpoint = guardEndpointEdit ?? loadedGuardCfg?.endpoint ?? "";
   const effectiveGuardSecretRef = guardSecretRefEdit ?? loadedGuardCfg?.secretRefId ?? "";
   const effectiveGuardFallback = guardFallbackEdit ?? loadedGuardCfg?.fallbackPolicyRef ?? "";
+  const effectiveGuardMappingProfile: GuardMappingProfileChoice =
+    guardMappingEdit ?? loadedGuardCfg?.guardMappingProfile ?? "none_accepted";
   const secretRefs = useMemo(
     () => (secretRefsRead.state === "ready" ? secretRefsRead.data : []),
     [secretRefsRead],
@@ -592,7 +606,11 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
               className="control-input mono"
               value={effectiveGuardMode}
               onChange={(e) => {
-                setGuardModeEdit(normalizeGuardMode(e.currentTarget.value));
+                const nextMode = normalizeGuardMode(e.currentTarget.value);
+                setGuardModeEdit(nextMode);
+                if (nextMode !== "broker_only" && effectiveGuardTransport === "none") {
+                  setGuardTransportEdit("https_tls");
+                }
               }}
             >
               <option value="broker_only">broker_only (sans endpoint externe)</option>
@@ -612,9 +630,30 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
               }}
             >
               <option value="none">none</option>
-              <option value="unix_socket">unix_socket</option>
               <option value="https_tls">https_tls</option>
               <option value="https_mtls">https_mtls</option>
+              <option value="http">http</option>
+            </select>
+          </label>
+          <label className="space-field">
+            <span>Profil mapping AI-Guard</span>
+            <select
+              aria-label="Profil mapping AI-Guard"
+              className="control-input mono"
+              value={
+                effectiveGuardMode === "broker_only"
+                  ? "none_accepted"
+                  : effectiveGuardMappingProfile
+              }
+              disabled={effectiveGuardMode === "broker_only"}
+              onChange={(e) => {
+                setGuardMappingEdit(normalizeGuardMappingProfile(e.currentTarget.value));
+              }}
+            >
+              <option value="none_accepted">none_accepted</option>
+              <option value="unleash.guard_mapping.approval_v1">
+                unleash.guard_mapping.approval_v1
+              </option>
             </select>
           </label>
           <label className="space-field">
@@ -623,7 +662,7 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
               aria-label="Endpoint AI-Guard"
               className="control-input mono"
               value={effectiveGuardEndpoint}
-              placeholder="unix:///run/guard.sock ou https://guard.local"
+              placeholder="https://guard.local:8443 ou http://127.0.0.1:8080"
               disabled={effectiveGuardMode === "broker_only"}
               onChange={(e) => {
                 setGuardEndpointEdit(e.currentTarget.value);
@@ -709,7 +748,9 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
                       effectiveGuardFallback.trim().length > 0
                         ? effectiveGuardFallback.trim()
                         : null,
-                    guard_mapping_profile: isBrokerOnly ? "none_accepted" : "ext_guard.v1",
+                    guard_mapping_profile: isBrokerOnly
+                      ? "none_accepted"
+                      : effectiveGuardMappingProfile,
                     reason: guardConfigReason.trim(),
                   },
                 },
@@ -865,8 +906,12 @@ function GuardAndIsolationSection({ transport }: { transport: TransportAdapter }
 
 function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
   const [attempt, setAttempt] = useState(0);
+  const [targetPreset, setTargetPreset] = useState<"native_os_prompt" | "connector">(
+    "native_os_prompt",
+  );
   const [namespace, setNamespace] = useState("providers.openai");
   const [purpose, setPurpose] = useState("api_key");
+  const [connectorTargetId, setConnectorTargetId] = useState(() => newUuid());
   const [selectedRefId, setSelectedRefId] = useState<string | null>(null);
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
   const secretRefsRead = useIpcRead(
@@ -898,6 +943,8 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
   }, [refs, selectedRefId]);
 
   const revocableUuid = selectedRef?.aggregateId ?? null;
+  const connectorTargetValid =
+    targetPreset !== "connector" || isValidUuid(connectorTargetId.trim());
 
   return (
     <section className="panel-card space-panel" aria-label="Import natif de secrets OS">
@@ -929,7 +976,15 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
                 className="space-list-row"
                 data-selected={selectedRef?.refId === item.refId}
               >
-                <strong className="mono">{item.refId}</strong>
+                <div>
+                  <strong className="mono">{item.refId}</strong>
+                  <div className="mono space-muted">
+                    {item.namespace}
+                    {item.purpose ? ` · ${item.purpose}` : ""}
+                    {item.targetKind ? ` · ${item.targetKind}` : ""}
+                    {item.targetId ? ` · cible=${item.targetId}` : ""}
+                  </div>
+                </div>
                 <div className="header-meta">
                   <span className="badge badge-success">{item.status}</span>
                   <Button
@@ -950,8 +1005,32 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
 
       <div className="space-inline-form">
         <label className="space-field">
+          <span>Cible import secret</span>
+          <select
+            aria-label="Cible import secret"
+            className="control-input mono"
+            value={targetPreset}
+            onChange={(e) => {
+              const next = e.currentTarget.value;
+              if (next === "connector") {
+                setTargetPreset("connector");
+                setNamespace("connectors");
+                setPurpose("connector_auth");
+              } else {
+                setTargetPreset("native_os_prompt");
+                setNamespace("providers.openai");
+                setPurpose("api_key");
+              }
+            }}
+          >
+            <option value="native_os_prompt">Général / Fournisseur (native_os_prompt)</option>
+            <option value="connector">Connecteur Notion (connector_auth · target_id)</option>
+          </select>
+        </label>
+        <label className="space-field">
           <span>Namespace cible</span>
           <input
+            aria-label="Namespace cible"
             className="control-input mono"
             value={namespace}
             onChange={(e) => {
@@ -962,6 +1041,7 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
         <label className="space-field">
           <span>Usage (purpose)</span>
           <input
+            aria-label="Usage (purpose)"
             className="control-input mono"
             value={purpose}
             onChange={(e) => {
@@ -969,22 +1049,63 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
             }}
           />
         </label>
+        {targetPreset === "connector" ? (
+          <label className="space-field">
+            <span>Compte connecteur cible (target_id UUID)</span>
+            <input
+              aria-label="Compte connecteur cible (target_id UUID)"
+              className="control-input mono"
+              value={connectorTargetId}
+              onChange={(e) => {
+                setConnectorTargetId(e.currentTarget.value);
+              }}
+            />
+          </label>
+        ) : null}
       </div>
 
       <div className="space-actions space-mt-2">
         <Button
           className="control-button control-button-primary"
+          isDisabled={!connectorTargetValid}
           onPress={() => {
+            if (!connectorTargetValid) {
+              return;
+            }
+            const cleanTargetId = connectorTargetId.trim();
             void cmd.submit("BeginSecretImport", {
               projectId: null,
-              aggregateId: newUuid(),
+              aggregateId: targetPreset === "connector" ? cleanTargetId : newUuid(),
               expectedRevision: 0,
-              payload: { namespace, purpose, target_kind: "native_os_prompt" },
+              payload:
+                targetPreset === "connector"
+                  ? {
+                      namespace: namespace.trim() || "connectors",
+                      purpose: purpose.trim() || "connector_auth",
+                      secret_kind: "bearer_token",
+                      target_kind: "connector",
+                      target_id: cleanTargetId,
+                    }
+                  : {
+                      namespace,
+                      purpose,
+                      target_kind: "native_os_prompt",
+                    },
             });
           }}
         >
           Ouvrir saisie native OS (BeginSecretImport)
         </Button>
+        {targetPreset === "connector" ? (
+          <Button
+            className="control-button"
+            onPress={() => {
+              setConnectorTargetId(newUuid());
+            }}
+          >
+            Régénérer UUID cible
+          </Button>
+        ) : null}
         <Button
           className="control-button"
           isDisabled={!revocableUuid || !selectedRef}

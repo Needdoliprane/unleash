@@ -140,10 +140,13 @@ export function OverviewSpace({
     "human",
   );
   const [editGoalReason, setEditGoalReason] = useState("Révision depuis Vue d'ensemble");
-  const [showConflictCompare, setShowConflictCompare] = useState(false);
+  const [conflictTarget, setConflictTarget] = useState<"project" | "goal" | null>(null);
 
   const guidedHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const createProjectInputRef = useRef<HTMLInputElement | null>(null);
+  const resumeNonceRef = useRef(0);
+  const syncedProjectIdRef = useRef<string | null>(null);
+  const syncedGoalIdRef = useRef<string | null>(null);
 
   const isLoaded = loadedExplicitly || autoLoad;
 
@@ -207,10 +210,13 @@ export function OverviewSpace({
     effectiveAttempt,
   );
 
-  const goals = useMemo<readonly ConnectedGoalSummary[]>(
-    () => (goalsRead.state === "ready" ? goalsRead.data : (goalsRead.previousData ?? [])),
-    [goalsRead],
-  );
+  const goals = useMemo<readonly ConnectedGoalSummary[]>(() => {
+    const raw = goalsRead.state === "ready" ? goalsRead.data : (goalsRead.previousData ?? []);
+    if (!projectsDir.selectedProjectId) {
+      return raw;
+    }
+    return raw.filter((g) => !g.projectId || g.projectId === projectsDir.selectedProjectId);
+  }, [goalsRead, projectsDir.selectedProjectId]);
   const selectedGoal = useMemo(
     () =>
       (selectedGoalId ? goals.find((g) => g.goalId === selectedGoalId) : undefined) ??
@@ -229,36 +235,59 @@ export function OverviewSpace({
     transport,
     (operation) => {
       if (operation === "ReviseProject" || operation === "ReviseGoal") {
-        setShowConflictCompare(false);
+        setConflictTarget(null);
       }
       refresh();
       onMutation?.();
     },
     (operation) => {
-      if (operation === "ReviseProject" || operation === "ReviseGoal") {
-        setShowConflictCompare(true);
+      if (operation === "ReviseProject") {
+        setConflictTarget("project");
+      } else if (operation === "ReviseGoal") {
+        setConflictTarget("goal");
       }
     },
   );
 
+  const syncProjectFormFields = useCallback((proj: typeof selectedProject) => {
+    syncedProjectIdRef.current = proj?.id ?? null;
+    setEditProjectName(proj?.name ?? "");
+    setEditProjectDesc(proj?.description ?? "");
+    setEditProjectWeight(proj ? proj.weight || 1 : 1);
+  }, []);
+
+  const syncGoalFormFields = useCallback((goal: ConnectedGoalSummary | null) => {
+    syncedGoalIdRef.current = goal?.goalId ?? null;
+    setEditGoalDefRef(goal?.definitionRef ?? "");
+    setEditGoalPolicy(
+      goal && (goal.completionPolicy === "mechanical" || goal.completionPolicy === "owner_agent")
+        ? goal.completionPolicy
+        : "human",
+    );
+  }, []);
+
   const openInlineRevise = useCallback(() => {
-    if (selectedProject) {
-      setEditProjectName(selectedProject.name);
-      setEditProjectDesc(selectedProject.description);
-      setEditProjectWeight(selectedProject.weight || 1);
-    }
-    if (selectedGoal) {
-      setEditGoalDefRef(selectedGoal.definitionRef);
-      setEditGoalPolicy(
-        selectedGoal.completionPolicy === "mechanical" ||
-          selectedGoal.completionPolicy === "owner_agent"
-          ? selectedGoal.completionPolicy
-          : "human",
-      );
-    }
-    setShowConflictCompare(false);
+    syncProjectFormFields(selectedProject);
+    syncGoalFormFields(selectedGoal);
+    setConflictTarget(null);
     setShowInlineRevise(true);
-  }, [selectedGoal, selectedProject]);
+  }, [selectedGoal, selectedProject, syncGoalFormFields, syncProjectFormFields]);
+
+  useEffect(() => {
+    if (!showInlineRevise) {
+      return;
+    }
+    const nextProjectId = selectedProject?.id ?? null;
+    if (nextProjectId !== syncedProjectIdRef.current) {
+      syncProjectFormFields(selectedProject);
+      setConflictTarget((prev) => (prev === "project" ? null : prev));
+    }
+    const nextGoalId = selectedGoal?.goalId ?? null;
+    if (nextGoalId !== syncedGoalIdRef.current) {
+      syncGoalFormFields(selectedGoal);
+      setConflictTarget((prev) => (prev === "goal" ? null : prev));
+    }
+  }, [selectedGoal, selectedProject, showInlineRevise, syncGoalFormFields, syncProjectFormFields]);
 
   const handleCreateProject = async (): Promise<void> => {
     const trimmed = projectName.trim();
@@ -300,7 +329,11 @@ export function OverviewSpace({
 
   const displayedOverview =
     overviewRead.state === "ready" ? overviewRead.data : (overviewRead.previousData ?? null);
-  const isOverviewStale = overviewRead.state !== "ready" && displayedOverview !== null;
+  const overviewCountersError =
+    overviewRead.state === "error" || projectsDir.projectsRead.state === "error";
+  const isOverviewStale =
+    (overviewRead.state !== "ready" || projectsDir.projectsRead.state === "error") &&
+    displayedOverview !== null;
   const pendingApprovals = approvalsRead.state === "ready" ? approvalsRead.data : [];
 
   return (
@@ -366,7 +399,7 @@ export function OverviewSpace({
               </p>
             ) : null}
 
-            {overviewRead.state === "error" ? (
+            {overviewCountersError ? (
               <div className="space-error-box space-mt-2" role="alert">
                 <span>Compteurs indisponibles · Réessayer</span>
                 <Button className="control-button" onPress={refresh}>
@@ -454,13 +487,14 @@ export function OverviewSpace({
                                 if (draft.projectId) {
                                   projectsDir.setSelectedProjectId(draft.projectId);
                                 }
+                                resumeNonceRef.current += 1;
                                 setResumeDraftTarget({
                                   draftId: draft.draftId,
                                   name: draft.name,
                                   templateVersionId: draft.templateVersionId,
                                   revision: draft.revision,
                                   state: draft.state,
-                                  nonce: Date.now(),
+                                  nonce: resumeNonceRef.current,
                                 });
                                 setShowGuidedSetup(true);
                               }}
@@ -759,7 +793,7 @@ export function OverviewSpace({
                 >
                   Enregistrer projet
                 </Button>
-                {showConflictCompare ? (
+                {conflictTarget === "project" ? (
                   <Button
                     className="control-button"
                     onPress={() => {
@@ -771,10 +805,14 @@ export function OverviewSpace({
                 ) : null}
               </div>
 
-              {showConflictCompare ? (
-                <div className="space-warning-box space-mt-2" role="status">
+              {conflictTarget === "project" ? (
+                <div
+                  className="space-warning-box space-mt-2"
+                  role="status"
+                  data-testid="revise-conflict-compare"
+                >
                   <span>
-                    Votre saisie : « {editProjectName} » · Valeur serveur actuelle (rév{" "}
+                    Votre saisie projet : « {editProjectName} » · Valeur serveur actuelle (rév{" "}
                     {String(selectedProject.revision)}) : « {selectedProject.name} »
                   </span>
                 </div>
@@ -788,17 +826,10 @@ export function OverviewSpace({
                       className="control-input"
                       value={selectedGoal.goalId}
                       onChange={(e) => {
-                        const next = goals.find((g) => g.goalId === e.currentTarget.value);
+                        const next = goals.find((g) => g.goalId === e.currentTarget.value) ?? null;
                         setSelectedGoalId(e.currentTarget.value);
-                        if (next) {
-                          setEditGoalDefRef(next.definitionRef);
-                          setEditGoalPolicy(
-                            next.completionPolicy === "mechanical" ||
-                              next.completionPolicy === "owner_agent"
-                              ? next.completionPolicy
-                              : "human",
-                          );
-                        }
+                        syncGoalFormFields(next);
+                        setConflictTarget((prev) => (prev === "goal" ? null : prev));
                       }}
                     >
                       {goals.map((g) => (
@@ -870,6 +901,30 @@ export function OverviewSpace({
                   >
                     Enregistrer goal
                   </Button>
+                  {conflictTarget === "goal" ? (
+                    <Button
+                      className="control-button"
+                      onPress={() => {
+                        refresh();
+                      }}
+                    >
+                      Comparer à la révision relue
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {conflictTarget === "goal" && selectedGoal ? (
+                <div
+                  className="space-warning-box space-mt-2"
+                  role="status"
+                  data-testid="revise-conflict-compare"
+                >
+                  <span>
+                    Votre saisie goal : « {editGoalDefRef} » ({editGoalPolicy}) · Valeur serveur
+                    actuelle (rév {String(selectedGoal.revision)}) : « {selectedGoal.definitionRef}{" "}
+                    » ({selectedGoal.completionPolicy})
+                  </span>
                 </div>
               ) : null}
             </div>

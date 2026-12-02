@@ -342,6 +342,98 @@ function readStringArray(rec: Record<string, unknown>, key: string): string[] {
   return raw.filter((v): v is string => typeof v === "string" && v.length > 0);
 }
 
+type DecodedGuidedValidation = {
+  readonly validationId: string | null;
+  readonly draftRevision: number | null;
+  readonly contentHash: string | null;
+  readonly previewDigest: string | null;
+  readonly report: ValidationReportSummary;
+};
+
+function defaultFieldsForTemplate(templateId: string): {
+  readonly goalText: string;
+  readonly completionCriteriaText: string;
+  readonly sourcesText: string;
+  readonly parametersJson: string;
+  readonly policyMode: GuidedPolicyModeChoice;
+  readonly providerProfileRef: string;
+  readonly budgetMicrosText: string;
+  readonly policyRefsText: string;
+} {
+  if (templateId === "template.reconcile-csv") {
+    return {
+      goalText: "Rapprocher deux fichiers CSV sans appel modèle",
+      completionCriteriaText: "Écarts rapprochés sans anomalie bloquante",
+      sourcesText: "",
+      parametersJson: "{}",
+      policyMode: "",
+      providerProfileRef: "",
+      budgetMicrosText: "",
+      policyRefsText: "",
+    };
+  }
+  return {
+    goalText: "",
+    completionCriteriaText: "",
+    sourcesText: "",
+    parametersJson: "{}",
+    policyMode: "",
+    providerProfileRef: "",
+    budgetMicrosText: "",
+    policyRefsText: "",
+  };
+}
+
+function decodeGuidedValidationResult(
+  result: unknown,
+  fallbackValidationId: string | null = null,
+): DecodedGuidedValidation {
+  const valRec = asRecord(result);
+  const validationId = readOptionalString(valRec, "validation_id") ?? fallbackValidationId;
+  const rawStatus = readOptionalString(valRec, "status");
+  const status: ValidationStatusKind =
+    rawStatus === "valid" || rawStatus === "invalid" || rawStatus === "needs_prerequisites"
+      ? rawStatus
+      : "unknown";
+  const parsedDiagnostics = Array.isArray(valRec.diagnostics)
+    ? valRec.diagnostics.flatMap((entry) => {
+        const d = asOptionalRecord(entry);
+        if (!d) {
+          return [];
+        }
+        return [
+          {
+            code: readString(d, "code", "DIAGNOSTIC"),
+            path: readString(d, "path", ""),
+            severity: readString(d, "severity", "info"),
+            message: readString(d, "message", ""),
+          },
+        ];
+      })
+    : [];
+  const diagnostics =
+    status === "unknown" && parsedDiagnostics.length === 0
+      ? [
+          {
+            code: "VALIDATION_STATUS_UNKNOWN",
+            path: "status",
+            severity: "error",
+            message: `Statut de validation absent ou inconnu (${rawStatus ?? "absent"}) — application bloquée.`,
+          },
+        ]
+      : parsedDiagnostics;
+  const missingPrerequisites = Array.isArray(valRec.missing_prerequisites)
+    ? valRec.missing_prerequisites.filter((p): p is string => typeof p === "string")
+    : [];
+  return {
+    validationId,
+    draftRevision: readOptionalNumber(valRec, "draft_revision"),
+    contentHash: readOptionalString(valRec, "content_hash"),
+    previewDigest: readOptionalString(valRec, "preview_digest"),
+    report: { status, diagnostics, missingPrerequisites },
+  };
+}
+
 export function AutomationsSpace({
   transport,
   projectId = null,
@@ -387,6 +479,8 @@ export function AutomationsSpace({
   const [confirmRealTarget, setConfirmRealTarget] = useState(false);
 
   const [draftId, setDraftId] = useState(() => newUuid());
+  const activeDraftIdRef = useRef(draftId);
+  activeDraftIdRef.current = draftId;
   const [setupDraftRevision, setSetupDraftRevision] = useState<number>(0);
   const [draftState, setDraftState] = useState<GuidedDraftLifecycleState>("uncreated");
   const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
@@ -439,47 +533,88 @@ export function AutomationsSpace({
     }
   }, [autoFocusHeading, headingElRef, resumeDraft?.nonce]);
 
-  const applySnapshotToForm = useCallback((snap: GuidedDraftFormSnapshot) => {
-    setDraftId(snap.draftId);
-    setSelectedTemplate(snap.templateId);
-    setDraftName(snap.name);
-    setGoalText(snap.goalText);
-    setCompletionCriteriaText(snap.completionCriteriaText);
-    setSourcesText(snap.sourcesText);
-    setParametersJson(snap.parametersJson);
-    setPolicyMode(snap.policyMode);
-    setProviderProfileRef(snap.providerProfileRef);
-    setBudgetMicrosText(snap.budgetMicrosText);
-    setPolicyRefsText(snap.policyRefsText);
-    setSetupDraftRevision(snap.revision);
-    setDraftState(snap.state);
-    setDraftContentHash(snap.contentHash);
-    setValidationId(snap.validationId);
-    setValidationReport(
-      snap.validationId ? { status: "valid", diagnostics: [], missingPrerequisites: [] } : null,
-    );
-    setValidationQueryError(null);
-    setPreviewDigest(snap.previewDigest);
-    setHasUnsavedEdits(false);
-    setLastSavedSnapshot(snap);
-  }, []);
+  const applySnapshotToForm = useCallback(
+    (snap: GuidedDraftFormSnapshot, verifiedValidation: ValidationReportSummary | null) => {
+      const proofsVerified =
+        verifiedValidation?.status === "valid" && snap.validationId !== null;
+      const retainedValidationId = proofsVerified ? snap.validationId : null;
+      const retainedPreviewDigest = proofsVerified ? snap.previewDigest : null;
+      activeDraftIdRef.current = snap.draftId;
+      setDraftId(snap.draftId);
+      setSelectedTemplate(snap.templateId);
+      setDraftName(snap.name);
+      setGoalText(snap.goalText);
+      setCompletionCriteriaText(snap.completionCriteriaText);
+      setSourcesText(snap.sourcesText);
+      setParametersJson(snap.parametersJson);
+      setPolicyMode(snap.policyMode);
+      setProviderProfileRef(snap.providerProfileRef);
+      setBudgetMicrosText(snap.budgetMicrosText);
+      setPolicyRefsText(snap.policyRefsText);
+      setSetupDraftRevision(snap.revision);
+      setDraftState(snap.state);
+      setDraftContentHash(snap.contentHash);
+      setValidationId(retainedValidationId);
+      setValidationReport(verifiedValidation);
+      setValidationQueryError(null);
+      setPreviewDigest(retainedPreviewDigest);
+      setHasUnsavedEdits(false);
+      setLastSavedSnapshot({
+        ...snap,
+        validationId: retainedValidationId,
+        previewDigest: retainedPreviewDigest,
+      });
+    },
+    [],
+  );
 
   const hydrateDraftFromDaemon = useCallback(
     async (targetDraftId: string, fallbackMeta?: GuidedResumeTarget | null) => {
+      const switchingDraft = activeDraftIdRef.current !== targetDraftId;
+      activeDraftIdRef.current = targetDraftId;
       const cached = loadGuidedDraftSnapshot(transport, targetDraftId);
-      if (cached && fallbackMeta) {
-        applySnapshotToForm(cached);
-      } else if (fallbackMeta) {
-        setDraftId(fallbackMeta.draftId);
-        if (fallbackMeta.name && fallbackMeta.name !== fallbackMeta.draftId) {
-          setDraftName(fallbackMeta.name);
-        }
-        if (fallbackMeta.templateVersionId) {
-          setSelectedTemplate(stripTemplateVersion(fallbackMeta.templateVersionId));
-        }
-        if (fallbackMeta.revision && fallbackMeta.revision > 0) {
-          setSetupDraftRevision(fallbackMeta.revision);
-          setDraftState(fallbackMeta.state === "applied" ? "applied" : "draft");
+      if (switchingDraft) {
+        setValidationId(null);
+        setValidationReport(null);
+        setValidationQueryError(null);
+        setPreviewDigest(null);
+        setSetupPreview({ status: "idle" });
+        setAppliedReceipt(null);
+        setReceiptRejection(null);
+        setStaleRecoveryError(null);
+        setResumeNotice(null);
+        setHasUnsavedEdits(false);
+        if (cached && fallbackMeta) {
+          applySnapshotToForm({ ...cached, validationId: null, previewDigest: null }, null);
+        } else if (fallbackMeta) {
+          const fallbackTpl = fallbackMeta.templateVersionId
+            ? stripTemplateVersion(fallbackMeta.templateVersionId)
+            : "template.reconcile-csv";
+          const defaults = defaultFieldsForTemplate(fallbackTpl);
+          setDraftId(fallbackMeta.draftId);
+          setSelectedTemplate(fallbackTpl);
+          setDraftName(
+            fallbackMeta.name && fallbackMeta.name !== fallbackMeta.draftId
+              ? fallbackMeta.name
+              : "",
+          );
+          setGoalText(defaults.goalText);
+          setCompletionCriteriaText(defaults.completionCriteriaText);
+          setSourcesText(defaults.sourcesText);
+          setParametersJson(defaults.parametersJson);
+          setPolicyMode(defaults.policyMode);
+          setProviderProfileRef(defaults.providerProfileRef);
+          setBudgetMicrosText(defaults.budgetMicrosText);
+          setPolicyRefsText(defaults.policyRefsText);
+          setDraftContentHash(null);
+          if (fallbackMeta.revision && fallbackMeta.revision > 0) {
+            setSetupDraftRevision(fallbackMeta.revision);
+            setDraftState(fallbackMeta.state === "applied" ? "applied" : "draft");
+          } else {
+            setSetupDraftRevision(0);
+            setDraftState("draft");
+          }
+          setLastSavedSnapshot(null);
         }
       }
 
@@ -488,6 +623,9 @@ export function AutomationsSpace({
           project_id: projectId,
           payload: { draft_id: targetDraftId },
         });
+        if (activeDraftIdRef.current !== targetDraftId) {
+          return;
+        }
         const rec = asRecord(resp.result);
         const rawServerRev = readOptionalNumber(rec, "revision");
         if (!fallbackMeta && (rawServerRev === null || rawServerRev <= 0)) {
@@ -505,38 +643,99 @@ export function AutomationsSpace({
           serverName && serverName !== targetDraftId ? serverName : (cached?.name ?? "");
         const rawTplVer =
           readOptionalString(rec, "template_version_id") ?? readOptionalString(rec, "template_id");
+        const fallbackTpl = fallbackMeta?.templateVersionId
+          ? stripTemplateVersion(fallbackMeta.templateVersionId)
+          : selectedTemplate;
         const resolvedTemplate = rawTplVer
           ? stripTemplateVersion(rawTplVer)
-          : (cached?.templateId ?? selectedTemplate);
-        const serverGoal = readOptionalString(rec, "goal") ?? cached?.goalText ?? goalText;
+          : (cached?.templateId ?? fallbackTpl);
+        const defaults = defaultFieldsForTemplate(resolvedTemplate);
+
+        const serverGoal =
+          readOptionalString(rec, "goal") ?? cached?.goalText ?? defaults.goalText;
         const serverCriteria =
           stringListField(rec, "completion_criteria") ??
           cached?.completionCriteriaText ??
-          completionCriteriaText;
-        const serverSources = stringListField(rec, "sources") ?? cached?.sourcesText ?? sourcesText;
+          defaults.completionCriteriaText;
+        const serverSources =
+          stringListField(rec, "sources") ?? cached?.sourcesText ?? defaults.sourcesText;
         const serverParams = asOptionalRecord(rec.parameters)
           ? JSON.stringify(rec.parameters, null, 2)
-          : (cached?.parametersJson ?? parametersJson);
+          : (cached?.parametersJson ?? defaults.parametersJson);
         const serverPolicyMode =
           normalizePolicyChoice(readOptionalString(rec, "model_policy")) ||
-          (cached?.policyMode ?? policyMode);
+          (cached?.policyMode ?? defaults.policyMode);
         const serverProvider =
-          readOptionalString(rec, "provider_profile_ref") ?? cached?.providerProfileRef ?? "";
+          readOptionalString(rec, "provider_profile_ref") ??
+          cached?.providerProfileRef ??
+          defaults.providerProfileRef;
         const serverBudget = readOptionalNumber(rec, "budget_micros");
         const resolvedBudget =
-          serverBudget !== null ? String(serverBudget) : (cached?.budgetMicrosText ?? "");
+          serverBudget !== null
+            ? String(serverBudget)
+            : (cached?.budgetMicrosText ?? defaults.budgetMicrosText);
         const serverPolicyRefs =
-          stringListField(rec, "policy_refs") ?? cached?.policyRefsText ?? "";
+          stringListField(rec, "policy_refs") ??
+          cached?.policyRefsText ??
+          defaults.policyRefsText;
 
-        const sameRevision = cached !== null && cached.revision === rev;
-        const sameHash = !serverHash || !cached?.contentHash || cached.contentHash === serverHash;
+        const sameRevision = cached === null ? true : cached.revision === rev;
+        const sameHash =
+          cached === null
+            ? true
+            : !serverHash || !cached.contentHash || cached.contentHash === serverHash;
         const proofsStillValid = sameRevision && sameHash;
-        const resolvedValidationId =
-          readOptionalString(rec, "validation_receipt_id") ??
-          (proofsStillValid ? cached.validationId : null);
-        const resolvedPreviewDigest =
-          readOptionalString(rec, "preview_hash") ??
-          (proofsStillValid ? cached.previewDigest : null);
+
+        // S-01 : jamais rec.validation_receipt_id comme validation_id ; vérifier GetGuidedSetupValidation
+        let resolvedValidationId: string | null = null;
+        let resolvedValidationReport: ValidationReportSummary | null = null;
+        let resolvedPreviewDigest: string | null = null;
+        let validationMismatch = false;
+
+        if (proofsStillValid && rev > 0) {
+          try {
+            const valResp = await transport.executeQuery("GetGuidedSetupValidation", {
+              project_id: projectId,
+              payload: {
+                draft_id: targetDraftId,
+                draft_revision: rev,
+              },
+            });
+            if (activeDraftIdRef.current !== targetDraftId) {
+              return;
+            }
+            const decodedVal = decodeGuidedValidationResult(valResp.result);
+            const valRevMatches =
+              decodedVal.draftRevision === null || decodedVal.draftRevision === rev;
+            const valHashMatches =
+              !serverHash ||
+              (decodedVal.contentHash !== null && decodedVal.contentHash === serverHash);
+            if (
+              decodedVal.report.status === "valid" &&
+              decodedVal.validationId !== null &&
+              valRevMatches &&
+              valHashMatches
+            ) {
+              resolvedValidationId = decodedVal.validationId;
+              resolvedValidationReport = decodedVal.report;
+              const candidateDigest =
+                readOptionalString(rec, "preview_hash") ?? (cached?.previewDigest ?? null);
+              if (
+                candidateDigest !== null &&
+                (!decodedVal.previewDigest || candidateDigest === decodedVal.previewDigest)
+              ) {
+                resolvedPreviewDigest = candidateDigest;
+              }
+            } else {
+              validationMismatch = true;
+              if (decodedVal.report.status !== "valid" && valRevMatches && valHashMatches) {
+                resolvedValidationReport = decodedVal.report;
+              }
+            }
+          } catch {
+            validationMismatch = true;
+          }
+        }
 
         const nextSnapshot: GuidedDraftFormSnapshot = {
           draftId: targetDraftId,
@@ -558,8 +757,11 @@ export function AutomationsSpace({
           previewDigest: resolvedPreviewDigest,
         };
         saveGuidedDraftSnapshot(transport, nextSnapshot);
-        applySnapshotToForm(nextSnapshot);
-        if (cached && (!sameRevision || !sameHash)) {
+        applySnapshotToForm(nextSnapshot, resolvedValidationReport);
+        if (
+          (cached !== null && (!sameRevision || !sameHash)) ||
+          (validationMismatch && cached?.validationId)
+        ) {
           setResumeNotice(
             `Version distante relue (rév ${String(rev)}) — revalidation requise avant application.`,
           );
@@ -567,20 +769,12 @@ export function AutomationsSpace({
           setResumeNotice(null);
         }
       } catch {
-        // Fallback sûr sur le snapshot local si lecture distante indisponible
+        if (activeDraftIdRef.current === targetDraftId && cached && fallbackMeta) {
+          applySnapshotToForm({ ...cached, validationId: null, previewDigest: null }, null);
+        }
       }
     },
-    [
-      applySnapshotToForm,
-      completionCriteriaText,
-      goalText,
-      parametersJson,
-      policyMode,
-      projectId,
-      selectedTemplate,
-      sourcesText,
-      transport,
-    ],
+    [applySnapshotToForm, projectId, selectedTemplate, transport],
   );
 
   const hydratedNonceRef = useRef<number | null>(null);
@@ -919,54 +1113,19 @@ export function AutomationsSpace({
           project_id: projectId,
           payload: valQueryPayload,
         });
-        const valRec = asRecord(valResponse.result);
-        const resolvedValidationId = readOptionalString(valRec, "validation_id") ?? receiptValId;
-        const rawStatus = readOptionalString(valRec, "status");
-        const status: ValidationStatusKind =
-          rawStatus === "valid" || rawStatus === "invalid" || rawStatus === "needs_prerequisites"
-            ? rawStatus
-            : "unknown";
-        const contentHash = readOptionalString(valRec, "content_hash");
-        if (contentHash) {
-          setDraftContentHash(contentHash);
+        const decoded = decodeGuidedValidationResult(valResponse.result, receiptValId);
+        if (decoded.contentHash) {
+          setDraftContentHash(decoded.contentHash);
         }
-        const parsedDiagnostics = Array.isArray(valRec.diagnostics)
-          ? valRec.diagnostics.flatMap((entry) => {
-              const d = asOptionalRecord(entry);
-              if (!d) {
-                return [];
-              }
-              return [
-                {
-                  code: readString(d, "code", "DIAGNOSTIC"),
-                  path: readString(d, "path", ""),
-                  severity: readString(d, "severity", "info"),
-                  message: readString(d, "message", ""),
-                },
-              ];
-            })
-          : [];
-        const diagnostics =
-          status === "unknown" && parsedDiagnostics.length === 0
-            ? [
-                {
-                  code: "VALIDATION_STATUS_UNKNOWN",
-                  path: "status",
-                  severity: "error",
-                  message: `Statut de validation absent ou inconnu (${rawStatus ?? "absent"}) — application bloquée.`,
-                },
-              ]
-            : parsedDiagnostics;
-        const missingPrerequisites = Array.isArray(valRec.missing_prerequisites)
-          ? valRec.missing_prerequisites.filter((p): p is string => typeof p === "string")
-          : [];
+        const resolvedValidationId =
+          decoded.report.status === "valid" ? decoded.validationId : null;
         setValidationId(resolvedValidationId);
-        setValidationReport({ status, diagnostics, missingPrerequisites });
+        setValidationReport(decoded.report);
         setValidationQueryError(null);
-        if (status === "valid" && resolvedValidationId !== null) {
+        if (decoded.report.status === "valid" && resolvedValidationId !== null) {
           updateGuidedDraftProofs(transport, targetDraftId, {
             revision: effectiveRev,
-            ...(contentHash ? { contentHash } : {}),
+            ...(decoded.contentHash ? { contentHash: decoded.contentHash } : {}),
             validationId: resolvedValidationId,
           });
           return { validationId: resolvedValidationId, effectiveRevision: effectiveRev };
@@ -1554,45 +1713,65 @@ export function AutomationsSpace({
               emptyLabel="Aucun gabarit disponible."
               onRetry={refresh}
             >
-              {(templates) => (
-                <ul className="space-list">
-                  {templates.map((tpl) => {
-                    const badge = modeBadge(tpl.mode);
-                    return (
-                      <li
-                        key={tpl.id}
-                        className="space-list-row"
-                        data-selected={selectedTemplate === tpl.id}
-                      >
-                        <div className="space-row-main">
-                          <strong>{tpl.label}</strong>
-                          <span className="space-muted">{tpl.summary}</span>
-                          {tpl.prerequisites.length > 0 ? (
-                            <span className="space-muted">
-                              Prérequis : {tpl.prerequisites.join(", ")}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="header-meta">
-                          {tpl.recommended ? (
-                            <span className="badge badge-success">Recommandé</span>
-                          ) : null}
-                          <span className={badge.className}>{badge.label}</span>
-                          <Button
-                            className="control-button"
-                            aria-pressed={selectedTemplate === tpl.id}
-                            onPress={() => {
-                              handleSelectTemplate(tpl.id);
-                            }}
-                          >
-                            Sélectionner ({tpl.label})
-                          </Button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
+              {(templates) => {
+                const primaryTemplates = templates.filter(
+                  (tpl) => tpl.recommended || tpl.id === selectedTemplate,
+                );
+                const visiblePrimary =
+                  primaryTemplates.length > 0 ? primaryTemplates : templates.slice(0, 1);
+                const primaryIds = new Set(visiblePrimary.map((tpl) => tpl.id));
+                const otherTemplates = templates.filter((tpl) => !primaryIds.has(tpl.id));
+                const renderTemplateRow = (tpl: TemplateRow) => {
+                  const badge = modeBadge(tpl.mode);
+                  return (
+                    <li
+                      key={tpl.id}
+                      className="space-list-row"
+                      data-selected={selectedTemplate === tpl.id}
+                    >
+                      <div className="space-row-main">
+                        <strong>{tpl.label}</strong>
+                        <span className="space-muted">{tpl.summary}</span>
+                        {tpl.prerequisites.length > 0 ? (
+                          <span className="space-muted">
+                            Prérequis : {tpl.prerequisites.join(", ")}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="header-meta">
+                        {tpl.recommended ? (
+                          <span className="badge badge-success">Recommandé</span>
+                        ) : null}
+                        <span className={badge.className}>{badge.label}</span>
+                        <Button
+                          className="control-button"
+                          aria-pressed={selectedTemplate === tpl.id}
+                          onPress={() => {
+                            handleSelectTemplate(tpl.id);
+                          }}
+                        >
+                          Sélectionner ({tpl.label})
+                        </Button>
+                      </div>
+                    </li>
+                  );
+                };
+                return (
+                  <>
+                    <ul className="space-list">{visiblePrimary.map(renderTemplateRow)}</ul>
+                    {otherTemplates.length > 0 ? (
+                      <details className="q20-tech-details" data-testid="q20-other-templates">
+                        <summary>
+                          Autres gabarits disponibles ({String(otherTemplates.length)})
+                        </summary>
+                        <ul className="space-list space-mt-2">
+                          {otherTemplates.map(renderTemplateRow)}
+                        </ul>
+                      </details>
+                    ) : null}
+                  </>
+                );
+              }}
             </QueryStateView>
 
             <div className="space-form-grid">

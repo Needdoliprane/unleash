@@ -309,6 +309,7 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     // Changer de template à l'Étape 1 réinitialise validation/preview et brouillon
     await user.selectOptions(screen.getByLabelText(/Mode \/ Politique modèle/i), "supervised");
     await user.click(screen.getByRole("button", { name: /Étape 1/i }));
+    await user.click(screen.getByText(/Autres gabarits disponibles/i));
     const rowsBtn = screen.getByRole("button", {
       name: /Sélectionner \(Rejouer une procédure publiée/i,
     });

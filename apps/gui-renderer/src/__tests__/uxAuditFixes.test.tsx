@@ -29,6 +29,9 @@ const AUTHORITY_GENERATION = "00000000-0000-4000-8000-000000000701";
 const VALIDATION_ID_1 = "00000000-0000-4000-8000-000000000801";
 const DIGEST_1 = `sha256:${"33".repeat(32)}`;
 const CONTENT_HASH_1 = `sha256:${"44".repeat(32)}`;
+const CONTENT_HASH_2 = `sha256:${"55".repeat(32)}`;
+const VALIDATION_RECEIPT_ID = "00000000-0000-4000-8000-000000000987";
+const NOTION_ACCOUNT_TARGET_ID = "00000000-0000-4000-8000-000000000902";
 const WATERMARK: EventCursor = { stream_id: STREAM_ID, sequence: 10 };
 
 function okQuery(result: unknown, sequence = 10): QueryResponse {
@@ -327,7 +330,17 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       expect(homeSummary).toHaveTextContent(/Compteurs indisponibles/i);
     });
     expect(homeSummary).toHaveTextContent(/Projets : 1 · Goals : 2/i);
+    expect(homeSummary).toHaveTextContent(/\(périmé\)/i);
     expect(homeSummary).not.toHaveTextContent(/Projets : 0/);
+
+    // Rétablissement GetOverview puis coupure post-succès de ListProjects : affiche (périmé) + Compteurs indisponibles
+    overviewMode = "ok";
+    projectsMode = "error";
+    await user.click(screen.getByRole("button", { name: /Actualiser la vue/i }));
+    await waitFor(() => {
+      expect(homeSummary).toHaveTextContent(/Compteurs indisponibles/i);
+    });
+    expect(homeSummary).toHaveTextContent(/\(périmé\)/i);
   });
 
   it("V1-02 : unifie un seul contrôle Envoyer au terminal avec contrat exact, conservation texte et focus au refus", async () => {
@@ -797,7 +810,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       "true",
     );
 
-    // Dans un champ texte, taper "2" ne change pas d'onglet !
+    // Dans un champ texte, textarea, select, CodeMirror ou xterm, taper "2" ne change pas d'onglet !
     const projectInput = screen.getByLabelText(/Nom du projet/i);
     projectInput.focus();
     fireEvent.keyDown(projectInput, { key: "2" });
@@ -805,6 +818,26 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       "aria-selected",
       "true",
     );
+
+    const textareaEl = document.createElement("textarea");
+    const selectEl = document.createElement("select");
+    const cmWrap = document.createElement("div");
+    cmWrap.className = "cm-editor";
+    const cmInner = document.createElement("div");
+    cmWrap.appendChild(cmInner);
+    const xtermWrap = document.createElement("div");
+    xtermWrap.className = "xterm";
+    const xtermInner = document.createElement("div");
+    xtermWrap.appendChild(xtermInner);
+    container.append(textareaEl, selectEl, cmWrap, xtermWrap);
+
+    for (const target of [textareaEl, selectEl, cmInner, xtermInner]) {
+      fireEvent.keyDown(target, { key: "8" });
+      expect(screen.getByRole("tab", { name: /^Overview/u })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    }
 
     // Passage à 1440 px -> aria-orientation vertical
     act(() => {
@@ -817,9 +850,196 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     );
   });
 
+  it("S-01 : distingue validation_receipt_id vs validation_id via GetGuidedSetupValidation, invalide les preuves périmées et isole deux brouillons consécutifs", async () => {
+    const user = userEvent.setup();
+    const DRAFT_A_ID = "00000000-0000-4000-8000-000000000a01";
+    const DRAFT_B_ID = "00000000-0000-4000-8000-000000000b02";
+    let validationHashForA = CONTENT_HASH_1;
+    let draftRevForA = 2;
+
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: okQuery({ mode: "ready", authority_generation: AUTHORITY_GENERATION }),
+        ListProjects: okQuery([{ project_id: PROJECT_A_ID, name: "Atlas", revision: 1 }]),
+        ListGoals: okQuery([]),
+        GetOverview: () =>
+          Promise.resolve(
+            okQuery({
+              mode: "ready",
+              projects_count: 1,
+              active_goals_count: 0,
+              active_missions_count: 0,
+              active_runs_count: 0,
+              tasks: [],
+              alerts: [],
+              guided_setup_drafts: [
+                {
+                  draft_id: DRAFT_A_ID,
+                  name: "Brouillon Alpha",
+                  project_id: PROJECT_A_ID,
+                  template_version_id: "template.reconcile-csv@1",
+                  state: "draft",
+                  revision: draftRevForA,
+                },
+                {
+                  draft_id: DRAFT_B_ID,
+                  name: "Brouillon Beta",
+                  project_id: PROJECT_A_ID,
+                  template_version_id: "template.supervised-report@1",
+                  state: "draft",
+                  revision: 1,
+                },
+              ],
+            }),
+          ),
+        ListAlerts: okQuery([]),
+        ListGuidedTemplates: okQuery([
+          { template_id: "template.reconcile-csv", version: 1, mode: "forbidden", status: "ready" },
+          {
+            template_id: "template.supervised-report",
+            version: 1,
+            mode: "allowed_bounded",
+            status: "ready",
+          },
+        ]),
+        SearchAutomations: okQuery([]),
+        GetGuidedSetupDraft: ({ payload }) => {
+          const targetId = payload.draft_id;
+          if (targetId === DRAFT_B_ID) {
+            return Promise.resolve(
+              okQuery({
+                draft_id: DRAFT_B_ID,
+                name: "Brouillon Beta",
+                project_id: PROJECT_A_ID,
+                template_version_id: "template.supervised-report@1",
+                revision: 1,
+                state: "draft",
+                content_hash: CONTENT_HASH_2,
+              }),
+            );
+          }
+          return Promise.resolve(
+            okQuery({
+              draft_id: DRAFT_A_ID,
+              name: "Brouillon Alpha",
+              project_id: PROJECT_A_ID,
+              template_version_id: "template.reconcile-csv@1",
+              revision: draftRevForA,
+              state: "draft",
+              content_hash: CONTENT_HASH_1,
+              validation_receipt_id: VALIDATION_RECEIPT_ID,
+              preview_hash: DIGEST_1,
+              goal: "Objectif Alpha serveur",
+              sources: ["alpha_1.csv", "alpha_2.csv"],
+            }),
+          );
+        },
+        GetGuidedSetupValidation: ({ payload }) => {
+          if (payload.draft_id === DRAFT_B_ID) {
+            return Promise.reject(new Error("Validation non exécutée pour Draft B"));
+          }
+          return Promise.resolve(
+            okQuery({
+              validation_id: VALIDATION_ID_1,
+              draft_id: DRAFT_A_ID,
+              draft_revision: draftRevForA,
+              content_hash: validationHashForA,
+              preview_digest: DIGEST_1,
+              status: "valid",
+              diagnostics: [],
+              missing_prerequisites: [],
+            }),
+          );
+        },
+        GetSetupPreview: () =>
+          Promise.resolve(
+            okQuery({
+              draft_id: DRAFT_A_ID,
+              template_id: "template.reconcile-csv",
+              draft_revision: draftRevForA,
+              preview_digest: DIGEST_1,
+            }),
+          ),
+      },
+      commands: {
+        ApplyGuidedSetup: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, draftRevForA, `guided-application:${aggregate_id}`),
+      },
+    });
+
+    render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} />);
+    const draftsRegion = await screen.findByRole("region", {
+      name: /Tâches et approbations en attente/i,
+    });
+    const resumeButtons = await within(draftsRegion).findAllByRole("button", { name: /Reprendre/i });
+    expect(resumeButtons).toHaveLength(2);
+
+    // 1. Reprendre Draft A -> lit validation_id réel via GetGuidedSetupValidation (jamais validation_receipt_id!)
+    await user.click(resumeButtons[0] as HTMLButtonElement);
+    await screen.findByTestId("q20-guide-heading");
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(VALIDATION_ID_1);
+    });
+    expect(screen.getByTestId("guided-draft-status-strip")).not.toHaveTextContent(
+      VALIDATION_RECEIPT_ID,
+    );
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(DIGEST_1);
+    expect(screen.getByTestId("q20-other-templates")).toHaveTextContent(
+      /Autres gabarits disponibles \(1\)/i,
+    );
+
+    await user.click(screen.getByRole("button", { name: /Étape 5/i }));
+    const applyBtn = screen.getByRole("button", { name: /Appliquer la préparation/i });
+    expect(applyBtn).toBeEnabled();
+    await user.click(applyBtn);
+    await waitFor(() => {
+      expect(transport.commands("ApplyGuidedSetup")).toHaveLength(1);
+    });
+    expect(transport.commands("ApplyGuidedSetup")[0]?.request.payload).toMatchObject({
+      draft_id: DRAFT_A_ID,
+      validation_id: VALIDATION_ID_1,
+      preview_digest: DIGEST_1,
+    });
+    expect(transport.commands("ApplyGuidedSetup")[0]?.request.payload).not.toMatchObject({
+      validation_id: VALIDATION_RECEIPT_ID,
+    });
+
+    // 2. Bascule directe vers Draft B monté : ne fuit ni sourcesText ni goalText ni preuves de Draft A
+    const afterApplyButtons = await within(draftsRegion).findAllByRole("button", {
+      name: /Reprendre/i,
+    });
+    await user.click(afterApplyButtons[1] as HTMLButtonElement);
+    await user.click(screen.getByRole("button", { name: /Étape 1/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Nom du brouillon/i)).toHaveValue("Brouillon Beta");
+    });
+    expect(screen.getByLabelText(/Objectif du setup guidé/i)).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: /Étape 2/i }));
+    expect(screen.getByLabelText(/Sources/i)).toHaveValue("");
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/Validation requise/i);
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/Aperçu requis/i);
+
+    // 3. Reprise Draft A avec content_hash périmé sur GetGuidedSetupValidation : efface validation/preview et bloque Apply
+    validationHashForA = CONTENT_HASH_2;
+    draftRevForA = 3;
+    const latestResumeButtons = await within(draftsRegion).findAllByRole("button", {
+      name: /Reprendre/i,
+    });
+    await user.click(latestResumeButtons[0] as HTMLButtonElement);
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/rev 3/i);
+    });
+    expect(screen.getByTestId("guided-draft-status-strip")).not.toHaveTextContent(VALIDATION_ID_1);
+    expect(screen.getByTestId("guided-draft-status-strip")).not.toHaveTextContent(DIGEST_1);
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/Validation requise/i);
+    await user.click(screen.getByRole("button", { name: /Étape 5/i }));
+    expect(screen.getByRole("button", { name: /Appliquer la préparation/i })).toBeDisabled();
+  });
+
   it("V1-09 : modification en ligne projet (ReviseProject) et goal (ReviseGoal) avec conservation en cas de RevisionConflict", async () => {
     const user = userEvent.setup();
-    let failConflict = true;
+    let failProjectConflict = true;
+    let failGoalConflict = true;
     const transport = new FixtureTransport({
       queries: {
         GetDaemonStatus: okQuery({ mode: "ready", authority_generation: AUTHORITY_GENERATION }),
@@ -870,7 +1090,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       },
       commands: {
         ReviseProject: ({ command_id, aggregate_id }) => {
-          if (failConflict) {
+          if (failProjectConflict) {
             return Promise.reject(
               Object.assign(new Error("RevisionConflict: current=5 expected=4"), {
                 code: "RevisionConflict",
@@ -880,7 +1100,17 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
           }
           return okReceipt(command_id, aggregate_id, 6);
         },
-        ReviseGoal: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, 3),
+        ReviseGoal: ({ command_id, aggregate_id }) => {
+          if (failGoalConflict) {
+            return Promise.reject(
+              Object.assign(new Error("RevisionConflict: current=3 expected=2"), {
+                code: "RevisionConflict",
+                retry_class: "never",
+              }),
+            );
+          }
+          return okReceipt(command_id, aggregate_id, 3);
+        },
       },
     });
 
@@ -889,11 +1119,16 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     await waitFor(() => {
       expect(within(projectSelect).getByRole("option", { name: /Beta/ })).toBeInTheDocument();
     });
-    await user.selectOptions(projectSelect, PROJECT_B_ID);
 
+    // Ouvre la révision sur Alpha puis bascule vers Beta : resynchronise sans garder les champs d'Alpha
     await user.click(screen.getByRole("button", { name: /Modifier le nom ou le mandat/i }));
     const editProjectInput = screen.getByLabelText(/Nom mis à jour du projet/i);
-    expect(editProjectInput).toHaveValue("Beta");
+    expect(editProjectInput).toHaveValue("Alpha");
+    await user.selectOptions(projectSelect, PROJECT_B_ID);
+    await waitFor(() => {
+      expect(editProjectInput).toHaveValue("Beta");
+    });
+
     await user.clear(editProjectInput);
     await user.type(editProjectInput, "Beta V2");
     await user.click(screen.getByRole("button", { name: /Enregistrer projet/i }));
@@ -907,8 +1142,11 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     expect(
       screen.getByRole("button", { name: /Comparer à la révision relue/i }),
     ).toBeInTheDocument();
+    expect(screen.getByTestId("revise-conflict-compare")).toHaveTextContent(
+      /Votre saisie projet : « Beta V2 »/i,
+    );
 
-    failConflict = false;
+    failProjectConflict = false;
     await user.click(screen.getByRole("button", { name: /Enregistrer projet/i }));
     await waitFor(() => {
       expect(transport.commands("ReviseProject")).toHaveLength(2);
@@ -926,22 +1164,35 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       },
     });
 
+    // RevisionConflict sur ReviseGoal : affiche les champs du goal dans le bandeau compare
+    const goalDefInput = screen.getByLabelText(/Référence définition \/ mandat/i);
+    await user.clear(goalDefInput);
+    await user.type(goalDefInput, "goal:beta.v2");
     await user.click(screen.getByRole("button", { name: /Enregistrer goal/i }));
     await waitFor(() => {
-      expect(transport.commands("ReviseGoal")).toHaveLength(1);
+      expect(screen.getByTestId("revise-conflict-compare")).toHaveTextContent(
+        /Votre saisie goal : « goal:beta\.v2 »/i,
+      );
     });
-    expect(transport.commands("ReviseGoal")[0]?.request).toMatchObject({
+    expect(screen.getByTestId("revise-conflict-compare")).toHaveTextContent(/goal:beta/);
+
+    failGoalConflict = false;
+    await user.click(screen.getByRole("button", { name: /Enregistrer goal/i }));
+    await waitFor(() => {
+      expect(transport.commands("ReviseGoal")).toHaveLength(2);
+    });
+    expect(transport.commands("ReviseGoal")[1]?.request).toMatchObject({
       project_id: PROJECT_B_ID,
       aggregate_id: GOAL_ID,
       expected_revision: 2,
       payload: {
-        definition_ref: "goal:beta",
+        definition_ref: "goal:beta.v2",
         completion_policy: "human",
       },
     });
   });
 
-  it("S-02 : file d'approbations lisible + Examiner/Approuver sans ressaisir le digest, et champs Guard complets", async () => {
+  it("S-02 : file d'approbations lisible + Examiner/Approuver sans ressaisir le digest, et ConfigureGuard conforme", async () => {
     const user = userEvent.setup();
     const transport = new FixtureTransport({
       queries: {
@@ -1043,24 +1294,75 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       },
     });
 
-    // Champs Guard (mode, transport, endpoint, référence secret)
-    expect(screen.getByLabelText(/Mode AI-Guard/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/Endpoint AI-Guard/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/Référence secret AI-Guard/i)).toBeInTheDocument();
+    // Champs Guard + soumission ConfigureGuard (jamais ext_guard.v1 ; enum GuardTransport canonique)
+    const transportSelect = screen.getByLabelText(/Transport AI-Guard/i);
+    const transportOptionValues = Array.from((transportSelect as HTMLSelectElement).options).map(
+      (opt) => opt.value,
+    );
+    expect(transportOptionValues).toEqual(["none", "https_tls", "https_mtls", "http"]);
+
+    await user.selectOptions(screen.getByLabelText(/Mode AI-Guard/i), "guard_optional");
+    await user.selectOptions(transportSelect, "https_tls");
+    await user.type(screen.getByLabelText(/Endpoint AI-Guard/i), "https://guard.local:8443");
+    await user.selectOptions(screen.getByLabelText(/Référence secret AI-Guard/i), "sec-guard-token");
+    await user.type(
+      screen.getByLabelText(/Politique de repli AI-Guard/i),
+      "policy.local.fallback.v1",
+    );
+
+    await user.click(screen.getByRole("button", { name: /Configurer AI-Guard \(ConfigureGuard\)/i }));
+    await waitFor(() => {
+      expect(transport.commands("ConfigureGuard")).toHaveLength(1);
+    });
+    expect(transport.commands("ConfigureGuard")[0]?.request).toMatchObject({
+      project_id: null,
+      aggregate_id: AUTHORITY_GENERATION,
+      expected_revision: 2,
+      payload: {
+        config: {
+          config_id: "default",
+          guard_mode: "guard_optional",
+          transport: "https_tls",
+          endpoint: "https://guard.local:8443",
+          secret_ref_id: "sec-guard-token",
+          fallback_policy_ref: "policy.local.fallback.v1",
+          guard_mapping_profile: "none_accepted",
+        },
+      },
+    });
+
+    // Sélection explicite de unleash.guard_mapping.approval_v1 + transport http
+    await user.selectOptions(transportSelect, "http");
+    await user.selectOptions(
+      screen.getByLabelText(/Profil mapping AI-Guard/i),
+      "unleash.guard_mapping.approval_v1",
+    );
+    await user.click(screen.getByRole("button", { name: /Configurer AI-Guard \(ConfigureGuard\)/i }));
+    await waitFor(() => {
+      expect(transport.commands("ConfigureGuard")).toHaveLength(2);
+    });
+    expect(transport.commands("ConfigureGuard")[1]?.request.payload).toMatchObject({
+      config: {
+        transport: "http",
+        guard_mapping_profile: "unleash.guard_mapping.approval_v1",
+      },
+    });
   });
 
-  it("S-03 : connecteurs lisent status=active et consented_scopes, flux secret_ref pour Notion et projet nommé", async () => {
+  it("S-03 : connecteurs filtrent connectors/connector_auth, lient target_id sur ConnectAccount et BeginSecretImport supporte le preset connecteur", async () => {
     const user = userEvent.setup();
+    const EXISTING_NOTION_ACC_ID = "00000000-0000-4000-8000-000000000901";
     const transport = new FixtureTransport({
       queries: {
         ListProjects: okQuery([
           { project_id: PROJECT_A_ID, name: "Atlas", revision: 1 },
           { project_id: PROJECT_B_ID, name: "Zephyr", revision: 1 },
         ]),
+        ListProviderProfiles: okQuery({ profiles: [], next_after_profile_id: null }),
         ListConnectorAccounts: okQuery({
           accounts: [
             {
-              account_id: "00000000-0000-4000-8000-000000000901",
+              account_id: EXISTING_NOTION_ACC_ID,
               provider: "notion",
               client_profile: "internal_token",
               secret_ref_id: "sec-notion-1",
@@ -1075,8 +1377,29 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
         GetSecretReferenceStatus: okQuery({
           items: [
             {
+              secret_ref_id: "sec-openai-only",
+              namespace: "providers.openai",
+              purpose: "api_key",
+              target_kind: "provider_profile",
+              target_id: "00000000-0000-4000-8000-000000000991",
+              status: "active",
+              revision: 1,
+            },
+            {
+              secret_ref_id: "sec-notion-new",
+              namespace: "connectors",
+              purpose: "connector_auth",
+              target_kind: "connector",
+              target_id: NOTION_ACCOUNT_TARGET_ID,
+              status: "active",
+              revision: 1,
+            },
+            {
               secret_ref_id: "sec-notion-1",
-              namespace: "connector",
+              namespace: "connectors",
+              purpose: "connector_auth",
+              target_kind: "connector",
+              target_id: EXISTING_NOTION_ACC_ID,
               status: "active",
               revision: 1,
             },
@@ -1085,10 +1408,11 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       },
       commands: {
         ConnectAccount: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, 1),
+        BeginSecretImport: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, 1),
       },
     });
 
-    render(<ConnectorsSpace transport={transport} />);
+    const { unmount } = render(<ConnectorsSpace transport={transport} />);
     const accountsRegion = await screen.findByRole("region", { name: /Comptes documentaires/i });
     const statusBadge = await within(accountsRegion).findByText(/Actif · lecture/i);
     expect(statusBadge).toHaveClass("badge", "badge-success");
@@ -1100,20 +1424,70 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       screen.getByRole("option", { name: /Atlas \(00000000-0000-4000-8000-000000000101\)/ }),
     ).toBeInTheDocument();
 
-    // Sélection Notion -> secret_ref sans pkce=true
+    // Sélection Notion -> filtre les refs non-connecteur (sec-openai-only exclu) et lie aggregate_id = target_id
     await user.selectOptions(screen.getByLabelText(/Fournisseur documentaire/i), "notion");
-    await user.selectOptions(screen.getByLabelText(/Référence secret \(Notion\)/i), "sec-notion-1");
+    const secretSelect = screen.getByLabelText(/Référence secret \(Notion\)/i);
+    expect(within(secretSelect).queryByRole("option", { name: /sec-openai-only/ })).toBeNull();
+    expect(within(secretSelect).getByRole("option", { name: /sec-notion-new/ })).toBeInTheDocument();
+
+    await user.selectOptions(secretSelect, "sec-notion-new");
     await user.click(screen.getByRole("button", { name: /Connecter avec référence de secret/i }));
     await waitFor(() => {
       expect(transport.commands("ConnectAccount")).toHaveLength(1);
     });
-    const notionCmd = transport.commands("ConnectAccount")[0]?.request.payload;
-    expect(notionCmd).toMatchObject({
+    const notionRequest = transport.commands("ConnectAccount")[0]?.request;
+    expect(notionRequest?.aggregate_id).toBe(NOTION_ACCOUNT_TARGET_ID);
+    expect(notionRequest?.expected_revision).toBe(0);
+    expect(notionRequest?.payload).toMatchObject({
       provider: "notion",
       auth_mode: "secret_ref",
       client_profile: "internal_token",
-      secret_ref_id: "sec-notion-1",
+      secret_ref_id: "sec-notion-new",
     });
-    expect(notionCmd).not.toHaveProperty("pkce", true);
+    expect(notionRequest?.payload).not.toHaveProperty("pkce", true);
+    expect(notionRequest?.payload).not.toHaveProperty("account_id");
+
+    // Reconnexion sur compte existant : expected_revision=2 et account_id explicite
+    await user.selectOptions(secretSelect, "sec-notion-1");
+    await user.click(screen.getByRole("button", { name: /Connecter avec référence de secret/i }));
+    await waitFor(() => {
+      expect(transport.commands("ConnectAccount")).toHaveLength(2);
+    });
+    expect(transport.commands("ConnectAccount")[1]?.request).toMatchObject({
+      aggregate_id: EXISTING_NOTION_ACC_ID,
+      expected_revision: 2,
+      payload: {
+        provider: "notion",
+        auth_mode: "secret_ref",
+        secret_ref_id: "sec-notion-1",
+        account_id: EXISTING_NOTION_ACC_ID,
+      },
+    });
+    unmount();
+
+    // SettingsSpace -> BeginSecretImport preset connecteur (namespace=connectors, purpose=connector_auth, target_kind=connector)
+    render(<SettingsSpace transport={transport} />);
+    await user.click(screen.getByRole("button", { name: /Secrets natifs/i }));
+    await user.selectOptions(screen.getByLabelText(/Cible import secret/i), "connector");
+    const targetInput = screen.getByLabelText(/Compte connecteur cible \(target_id UUID\)/i);
+    await user.clear(targetInput);
+    await user.type(targetInput, NOTION_ACCOUNT_TARGET_ID);
+    await user.click(
+      screen.getByRole("button", { name: /Ouvrir saisie native OS \(BeginSecretImport\)/i }),
+    );
+    await waitFor(() => {
+      expect(transport.commands("BeginSecretImport")).toHaveLength(1);
+    });
+    expect(transport.commands("BeginSecretImport")[0]?.request).toMatchObject({
+      aggregate_id: NOTION_ACCOUNT_TARGET_ID,
+      expected_revision: 0,
+      payload: {
+        namespace: "connectors",
+        purpose: "connector_auth",
+        secret_kind: "bearer_token",
+        target_kind: "connector",
+        target_id: NOTION_ACCOUNT_TARGET_ID,
+      },
+    });
   });
 });

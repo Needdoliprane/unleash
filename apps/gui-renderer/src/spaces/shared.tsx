@@ -157,6 +157,9 @@ export type SecretRefRow = {
   readonly refId: string;
   readonly aggregateId: string | null;
   readonly namespace: string;
+  readonly purpose: string;
+  readonly targetKind: string;
+  readonly targetId: string | null;
   readonly status: string;
   readonly revision: number;
 };
@@ -167,12 +170,16 @@ export function decodeSecretRefs(value: unknown): SecretRefRow[] {
       readOptionalString(rec, "secret_ref_id") ??
       readOptionalString(rec, "ref_id") ??
       `sec-${String(idx)}`;
+    const targetId = readOptionalString(rec, "target_id");
     return {
       refId,
       aggregateId: isValidUuid(refId)
         ? refId
-        : (readOptionalString(rec, "target_id") ?? readOptionalString(rec, "secret_ref_id")),
+        : (targetId ?? readOptionalString(rec, "secret_ref_id")),
       namespace: readString(rec, "namespace", "default"),
+      purpose: readString(rec, "purpose", ""),
+      targetKind: readString(rec, "target_kind", ""),
+      targetId,
       status: readString(rec, "status", "active"),
       revision: readNumber(rec, "revision", 1),
     };

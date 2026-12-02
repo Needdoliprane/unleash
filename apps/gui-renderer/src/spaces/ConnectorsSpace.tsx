@@ -203,7 +203,30 @@ export function ConnectorsSpace({
     () => (secretRefsRead.state === "ready" ? secretRefsRead.data : []),
     [secretRefsRead],
   );
-  const effectiveSecretRef = selectedSecretRefId || secretRefs[0]?.refId || "";
+  const connectorSecretRefs = useMemo(
+    () =>
+      secretRefs.filter(
+        (ref) =>
+          ref.status === "active" &&
+          ref.namespace === "connectors" &&
+          ref.purpose === "connector_auth" &&
+          ref.targetKind === "connector",
+      ),
+    [secretRefs],
+  );
+  const effectiveSecretRef = useMemo(() => {
+    if (
+      selectedSecretRefId &&
+      connectorSecretRefs.some((ref) => ref.refId === selectedSecretRefId)
+    ) {
+      return selectedSecretRefId;
+    }
+    return connectorSecretRefs[0]?.refId ?? "";
+  }, [connectorSecretRefs, selectedSecretRefId]);
+  const selectedConnectorRef = useMemo(
+    () => connectorSecretRefs.find((ref) => ref.refId === effectiveSecretRef) ?? null,
+    [connectorSecretRefs, effectiveSecretRef],
+  );
 
   const selectedAccount = useMemo(() => {
     if (selectedAccountId) {
@@ -214,6 +237,19 @@ export function ConnectorsSpace({
     }
     return accounts[0] ?? null;
   }, [accounts, selectedAccountId]);
+
+  const boundNotionTargetId =
+    selectedConnectorRef?.targetId && isValidUuid(selectedConnectorRef.targetId)
+      ? selectedConnectorRef.targetId.trim()
+      : selectedConnectorRef &&
+          !selectedConnectorRef.targetId &&
+          selectedAccount &&
+          isValidUuid(selectedAccount.id)
+        ? selectedAccount.id
+        : null;
+  const matchingNotionAccount = boundNotionTargetId
+    ? (accounts.find((acc) => acc.id === boundNotionTargetId) ?? null)
+    : null;
 
   const useSecretRefFlow = selectedProvider === "notion" && notionAuthMode === "secret_ref";
 
@@ -430,10 +466,15 @@ export function ConnectorsSpace({
                 setSelectedSecretRefId(e.currentTarget.value);
               }}
             >
-              <option value="">— Choisir une référence de secret —</option>
-              {secretRefs.map((ref) => (
+              <option value="">
+                {connectorSecretRefs.length === 0
+                  ? "— Aucune référence connector_auth active —"
+                  : "— Choisir une référence de secret —"}
+              </option>
+              {connectorSecretRefs.map((ref) => (
                 <option key={ref.refId} value={ref.refId}>
-                  {ref.refId} ({ref.status})
+                  {ref.refId} ({ref.status}
+                  {ref.targetId ? ` · cible ${ref.targetId}` : ""})
                 </option>
               ))}
             </select>
@@ -499,9 +540,9 @@ export function ConnectorsSpace({
         {useSecretRefFlow ? (
           <Button
             className="control-button control-button-primary"
-            isDisabled={!effectiveSecretRef}
+            isDisabled={!selectedConnectorRef || !boundNotionTargetId}
             onPress={() => {
-              if (!effectiveSecretRef) {
+              if (!selectedConnectorRef || !boundNotionTargetId) {
                 return;
               }
               const scopes = requestedScopesInput
@@ -510,13 +551,14 @@ export function ConnectorsSpace({
                 .filter((s) => s.length > 0);
               void cmd.submit("ConnectAccount", {
                 projectId: null,
-                aggregateId: newUuid(),
-                expectedRevision: 0,
+                aggregateId: boundNotionTargetId,
+                expectedRevision: matchingNotionAccount ? matchingNotionAccount.revision : 0,
                 payload: {
                   provider: "notion",
                   auth_mode: "secret_ref",
                   client_profile: "internal_token",
-                  secret_ref_id: effectiveSecretRef,
+                  secret_ref_id: selectedConnectorRef.refId,
+                  ...(matchingNotionAccount ? { account_id: matchingNotionAccount.id } : {}),
                   ...(scopes.length > 0 ? { requested_scopes: scopes } : {}),
                 },
               });
