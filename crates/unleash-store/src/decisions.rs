@@ -7041,7 +7041,7 @@ mod tests {
                     "INSERT INTO decision_chains(decision_chain_id, subject_kind, subject_id, category, policy_version,
                         consecutive_turns, cumulative_turns, reserved_turns, state, revision)
                      VALUES(?1, 'agent', ?2, ?3, ?4, 0, 0, 0, 'open', 1)",
-                    params![chain_id, aid, MANAGER_DECISION_CATEGORY, DEFAULT_POLICY_VERSION],
+                    params![chain_id, aid, MANAGER_DECISION_CATEGORY, DECISION_CHAIN_POLICY_VERSION],
                 )?;
                 tx.execute(
                     "INSERT INTO events(event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
