@@ -2,10 +2,12 @@
 //! (limites 1 Mio, profondeur 64, 128 règles, catalogue allowlisté v1/v2, digeste RFC 8785).
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io::{self, Write};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
 use thiserror::Error;
 use unleash_domain::Sha256Digest;
 
@@ -651,18 +653,142 @@ pub fn validate_json_pointer(
     Ok(())
 }
 
+enum StrictJsonRejection {
+    Depth,
+    DuplicateKey(String),
+}
+
+struct StrictBoundedValueSeed<'a> {
+    parent_depth: usize,
+    rejection: &'a mut Option<StrictJsonRejection>,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictBoundedValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictBoundedValueSeed<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("une valeur JSON bornée sans clé dupliquée")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| de::Error::custom(format!("nombre flottant JSON invalide : {v}")))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        if self.parent_depth >= MAX_CONTRACT_JSON_DEPTH {
+            *self.rejection = Some(StrictJsonRejection::Depth);
+            return Err(de::Error::custom("profondeur JSON dépassée"));
+        }
+        let next_depth = self.parent_depth.saturating_add(1);
+        let mut items = Vec::new();
+        while let Some(elem) = seq.next_element_seed(StrictBoundedValueSeed {
+            parent_depth: next_depth,
+            rejection: self.rejection,
+        })? {
+            items.push(elem);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map_access: A) -> Result<Self::Value, A::Error> {
+        if self.parent_depth >= MAX_CONTRACT_JSON_DEPTH {
+            *self.rejection = Some(StrictJsonRejection::Depth);
+            return Err(de::Error::custom("profondeur JSON dépassée"));
+        }
+        let next_depth = self.parent_depth.saturating_add(1);
+        let mut map = Map::new();
+        while let Some(key) = map_access.next_key::<String>()? {
+            if map.contains_key(&key) {
+                *self.rejection = Some(StrictJsonRejection::DuplicateKey(key));
+                return Err(de::Error::custom("clé JSON dupliquée"));
+            }
+            let val = map_access.next_value_seed(StrictBoundedValueSeed {
+                parent_depth: next_depth,
+                rejection: self.rejection,
+            })?;
+            map.insert(key, val);
+        }
+        Ok(Value::Object(map))
+    }
+}
+
+fn parse_strict_bounded_json(bytes: &[u8]) -> Result<Value, ContractDefinitionError> {
+    check_json_bounds_bytes(bytes, MAX_CONTRACT_BYTES, MAX_CONTRACT_JSON_DEPTH)?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| ContractDefinitionError::InvalidJson(String::from("document non UTF-8")))?;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let mut rejection = None;
+    let value = StrictBoundedValueSeed {
+        parent_depth: 0,
+        rejection: &mut rejection,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|err| match rejection {
+        Some(StrictJsonRejection::Depth) => ContractDefinitionError::SchemaLimitExceeded(
+            "profondeur JSON maximale dépassée (64 niveaux)",
+        ),
+        Some(StrictJsonRejection::DuplicateKey(key)) => {
+            ContractDefinitionError::InvalidJson(format!("clé JSON dupliquée : {key}"))
+        }
+        None => ContractDefinitionError::InvalidJson(err.to_string()),
+    })?;
+    deserializer
+        .end()
+        .map_err(|err| ContractDefinitionError::InvalidJson(err.to_string()))?;
+    Ok(value)
+}
+
 /// Parse et valide une définition de contrat (`{ contract_id, version, rules }`) depuis des octets JSON.
 ///
 /// # Errors
-/// Retourne [`ContractDefinitionError`] si les bornes, la syntaxe JSON, les champs ou les règles
-/// sont invalides.
+/// Retourne [`ContractDefinitionError`] si les bornes, la syntaxe JSON, les clés dupliquées,
+/// les champs ou les règles sont invalides.
 pub fn validate_contract_definition_bytes(
     bytes: &[u8],
     catalog: ValidatorCatalogVersion,
 ) -> Result<ValidatedContractDefinition, ContractDefinitionError> {
-    check_json_bounds_bytes(bytes, MAX_CONTRACT_BYTES, MAX_CONTRACT_JSON_DEPTH)?;
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|err| ContractDefinitionError::InvalidJson(err.to_string()))?;
+    let value = parse_strict_bounded_json(bytes)?;
     validate_contract_definition_value(&value, catalog)
 }
 
@@ -1109,13 +1235,11 @@ fn validate_discovery_receipt_params(
 /// Parse et valide un profil de contrat (`unleash.contract-profile.v1`) depuis des octets JSON.
 ///
 /// # Errors
-/// Retourne [`ContractDefinitionError`] en cas de dépassement de limites ou de format invalide.
+/// Retourne [`ContractDefinitionError`] en cas de dépassement de limites, clé dupliquée ou format invalide.
 pub fn validate_contract_profile_bytes(
     bytes: &[u8],
 ) -> Result<ValidatedContractProfile, ContractDefinitionError> {
-    check_json_bounds_bytes(bytes, MAX_CONTRACT_BYTES, MAX_CONTRACT_JSON_DEPTH)?;
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|err| ContractDefinitionError::InvalidJson(err.to_string()))?;
+    let value = parse_strict_bounded_json(bytes)?;
     validate_contract_profile_value(&value)
 }
 
@@ -1196,6 +1320,7 @@ fn parse_profile_required_rules(
             "nombre maximal de règles dans required_rules dépassé (128)",
         ));
     }
+    let mut seen_req = BTreeSet::new();
     let mut required_rules = Vec::with_capacity(req_arr.len());
     for item in req_arr {
         let item_obj = item.as_object().ok_or_else(|| {
@@ -1210,6 +1335,11 @@ fn parse_profile_required_rules(
         }
         let id = required_ident_field(item_obj, "id")
             .map_err(|e| ContractDefinitionError::InvalidContractProfile(e.to_string()))?;
+        if !seen_req.insert(id.clone()) {
+            return Err(ContractDefinitionError::InvalidContractProfile(format!(
+                "identifiant de règle obligatoire en double : {id}"
+            )));
+        }
         let sha256 = required_hex_sha256(item_obj, "sha256")?;
         required_rules.push(RequiredRuleDigest { id, sha256 });
     }

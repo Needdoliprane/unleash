@@ -13,8 +13,12 @@ pub const MAX_JUNIT_XML_DEPTH: usize = 64;
 pub const MAX_JUNIT_XML_ELEMENTS: usize = 200_000;
 /// Nombre maximal d'attributs par balise XML.
 pub const MAX_JUNIT_ATTRS_PER_TAG: usize = 64;
+/// Longueur maximale conservée pour le nom d'une suite, classe ou cas de test.
+const MAX_CASE_IDENTIFIER_BYTES: usize = 512;
 /// Longueur maximale conservée pour un message d'échec ou d'erreur.
 const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
+/// Budget mémoire maximal des cas conservés en mémoire (16 Mio).
+const MAX_RETAINED_CASE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Default)]
 struct DeclaredSuiteSummary {
@@ -28,11 +32,10 @@ struct DeclaredSuiteSummary {
 struct SuiteAccumulator {
     name: Option<String>,
     declared: DeclaredSuiteSummary,
-    has_child_suite: bool,
-    direct_total: u32,
-    direct_failures: u32,
-    direct_errors: u32,
-    direct_skipped: u32,
+    total: u32,
+    failures: u32,
+    errors: u32,
+    skipped: u32,
 }
 
 struct ActiveTestCase {
@@ -152,6 +155,7 @@ struct JunitParserState {
     stack: Vec<(String, OpenTag)>,
     active_case: Option<ActiveTestCase>,
     cases: Vec<ParsedTestCase>,
+    retained_case_bytes: usize,
     element_count: usize,
     root_seen: bool,
     root_closed: bool,
@@ -272,7 +276,7 @@ impl JunitParserState {
             &tag_name,
             &attrs,
             self.stack.len(),
-            &mut self.stack,
+            &self.stack,
             &mut self.active_case,
         )?;
         if self_closing {
@@ -332,15 +336,22 @@ impl JunitParserState {
                 self.root_summary = Some(summary);
             }
             OpenTag::TestSuite(acc) => {
-                if !acc.has_child_suite {
-                    check_summary_matches(
-                        acc.declared,
-                        acc.direct_total,
-                        acc.direct_failures,
-                        acc.direct_errors,
-                        acc.direct_skipped,
-                        acc.name.as_deref().unwrap_or("testsuite"),
-                    )?;
+                check_summary_matches(
+                    acc.declared,
+                    acc.total,
+                    acc.failures,
+                    acc.errors,
+                    acc.skipped,
+                    acc.name.as_deref().unwrap_or("testsuite"),
+                )?;
+                if let Some(parent_suite) = self.stack.iter_mut().rev().find_map(|(_, t)| match t {
+                    OpenTag::TestSuite(parent) => Some(parent),
+                    _ => None,
+                }) {
+                    parent_suite.total = parent_suite.total.saturating_add(acc.total);
+                    parent_suite.failures = parent_suite.failures.saturating_add(acc.failures);
+                    parent_suite.errors = parent_suite.errors.saturating_add(acc.errors);
+                    parent_suite.skipped = parent_suite.skipped.saturating_add(acc.skipped);
                 }
             }
             OpenTag::TestCase => self.finish_active_case(depth)?,
@@ -389,16 +400,16 @@ impl JunitParserState {
             OpenTag::TestSuite(acc) => Some(acc),
             _ => None,
         }) {
-            parent_suite.direct_total = parent_suite.direct_total.saturating_add(1);
+            parent_suite.total = parent_suite.total.saturating_add(1);
             match finished.outcome {
                 TestCaseOutcome::Failed => {
-                    parent_suite.direct_failures = parent_suite.direct_failures.saturating_add(1);
+                    parent_suite.failures = parent_suite.failures.saturating_add(1);
                 }
                 TestCaseOutcome::Errored => {
-                    parent_suite.direct_errors = parent_suite.direct_errors.saturating_add(1);
+                    parent_suite.errors = parent_suite.errors.saturating_add(1);
                 }
                 TestCaseOutcome::Skipped => {
-                    parent_suite.direct_skipped = parent_suite.direct_skipped.saturating_add(1);
+                    parent_suite.skipped = parent_suite.skipped.saturating_add(1);
                 }
                 TestCaseOutcome::Passed => {}
             }
@@ -406,6 +417,16 @@ impl JunitParserState {
         if self.cases.len() >= MAX_PARSED_CASES {
             return Err(unavailable("nombre maximal de cas JUnit dépassé"));
         }
+        let case_bytes = std::mem::size_of::<ParsedTestCase>()
+            .saturating_add(finished.suite.as_ref().map_or(0, String::len))
+            .saturating_add(finished.classname.as_ref().map_or(0, String::len))
+            .saturating_add(finished.name.len())
+            .saturating_add(finished.message.as_ref().map_or(0, String::len));
+        let next_bytes = self.retained_case_bytes.saturating_add(case_bytes);
+        if next_bytes > MAX_RETAINED_CASE_BYTES {
+            return Err(unavailable("budget mémoire des cas JUnit dépassé (16 Mio)"));
+        }
+        self.retained_case_bytes = next_bytes;
         self.cases.push(ParsedTestCase {
             suite: finished.suite,
             classname: finished.classname,
@@ -423,11 +444,14 @@ fn run_parser(
 ) -> Result<ParsedTestReport, (ParseState, String)> {
     let mut cursor = XmlCursor::new(text);
     cursor.skip_ws();
-    if cursor.starts_with("<?xml") {
+    if let Some(after) = cursor.rest().strip_prefix("<?xml") {
+        if !after.starts_with(|c: char| c.is_ascii_whitespace()) && !after.starts_with("?>") {
+            return Err(unavailable("instruction de traitement XML non autorisée"));
+        }
         let decl = cursor
             .take_until("?>")
             .ok_or_else(|| unavailable("déclaration XML non fermée"))?;
-        if decl.contains("<!") {
+        if decl.contains("<!") || decl.get(5..).is_some_and(|rest| rest.contains("<?")) {
             return Err(unavailable("déclaration DTD interdite dans <?xml?>"));
         }
         cursor.skip_ws();
@@ -483,21 +507,33 @@ fn append_bounded(target: &mut String, extra: &str, max_bytes: usize) {
     }
 }
 
+fn truncate_bounded(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    append_bounded(&mut out, raw, max_bytes);
+    out
+}
+
 fn build_open_tag(
     tag_name: &str,
     attrs: &[(String, String)],
     depth: usize,
-    stack: &mut [(String, OpenTag)],
+    stack: &[(String, OpenTag)],
     active_case: &mut Option<ActiveTestCase>,
 ) -> Result<OpenTag, (ParseState, String)> {
     match tag_name {
-        "testsuites" => Ok(OpenTag::TestSuites(parse_declared_summary(attrs)?)),
+        "testsuites" => {
+            if !stack.is_empty() || active_case.is_some() {
+                return Err(unavailable("<testsuites> imbriqué interdit"));
+            }
+            Ok(OpenTag::TestSuites(parse_declared_summary(attrs)?))
+        }
         "testsuite" => {
-            if let Some((_, OpenTag::TestSuite(parent))) = stack.last_mut() {
-                parent.has_child_suite = true;
+            if active_case.is_some() {
+                return Err(unavailable("<testsuite> interdit dans un <testcase>"));
             }
             let declared = parse_declared_summary(attrs)?;
-            let name = find_attr(attrs, "name").map(str::to_owned);
+            let name =
+                find_attr(attrs, "name").map(|s| truncate_bounded(s, MAX_CASE_IDENTIFIER_BYTES));
             Ok(OpenTag::TestSuite(SuiteAccumulator {
                 name,
                 declared,
@@ -508,11 +544,12 @@ fn build_open_tag(
             if active_case.is_some() {
                 return Err(unavailable("<testcase> imbriqué interdit"));
             }
-            let name = find_attr(attrs, "name")
+            let raw_name = find_attr(attrs, "name")
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| unavailable("attribut name requis sur <testcase>"))?
-                .to_owned();
-            let classname = find_attr(attrs, "classname").map(str::to_owned);
+                .ok_or_else(|| unavailable("attribut name requis sur <testcase>"))?;
+            let name = truncate_bounded(raw_name, MAX_CASE_IDENTIFIER_BYTES);
+            let classname = find_attr(attrs, "classname")
+                .map(|s| truncate_bounded(s, MAX_CASE_IDENTIFIER_BYTES));
             let suite = stack.iter().rev().find_map(|(_, t)| match t {
                 OpenTag::TestSuite(acc) => acc.name.clone(),
                 _ => None,
@@ -529,7 +566,8 @@ fn build_open_tag(
         }
         "failure" | "error" => {
             let is_error = tag_name == "error";
-            let attr_msg = find_attr(attrs, "message").map(str::to_owned);
+            let attr_msg = find_attr(attrs, "message")
+                .map(|s| truncate_bounded(s, MAX_FAILURE_MESSAGE_BYTES));
             Ok(OpenTag::FailureLike {
                 is_error,
                 attr_msg,

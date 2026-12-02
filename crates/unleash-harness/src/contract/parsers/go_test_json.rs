@@ -12,8 +12,12 @@ use super::{
 
 /// Nombre maximal de lignes NDJSON acceptées pour un flux `go test -json`.
 pub const MAX_GO_TEST_LINES: usize = 200_000;
+/// Longueur maximale conservée pour un identifiant de paquet ou de test.
+const MAX_GO_IDENT_BYTES: usize = 512;
 /// Longueur maximale conservée pour la sortie d'un test en échec.
 const MAX_GO_OUTPUT_BYTES: usize = 4096;
+/// Budget mémoire maximal des cas conservés en mémoire (16 Mio).
+const MAX_GO_RETAINED_CASE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,7 +35,7 @@ struct GoTestEvent {
     #[serde(rename = "Output")]
     output: Option<String>,
     #[serde(rename = "ImportPath")]
-    _import_path: Option<String>,
+    import_path: Option<String>,
     #[serde(rename = "FailedBuild")]
     _failed_build: Option<String>,
 }
@@ -46,6 +50,7 @@ struct TestState {
 struct PackageState {
     name: String,
     outcome: Option<PackageOutcome>,
+    build_failed: bool,
 }
 
 /// Parse un flux NDJSON produit par `go test -json` en vérifiant la complétude
@@ -89,6 +94,7 @@ pub fn parse_go_test_json(bytes: &[u8]) -> ParsedTestReport {
     let mut pkg_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut tests: Vec<TestState> = Vec::new();
     let mut test_index: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut retained_case_bytes: usize = 0;
     let mut build_failed = false;
 
     for (line_idx, raw_line) in text.lines().enumerate() {
@@ -116,6 +122,18 @@ pub fn parse_go_test_json(bytes: &[u8]) -> ParsedTestReport {
         }
         if ev.action == "build-fail" {
             build_failed = true;
+            if let Some(pkg) = ev
+                .package
+                .as_deref()
+                .or(ev.import_path.as_deref())
+                .map(|s| s.split(' ').next().unwrap_or(s))
+                .filter(|s| !s.is_empty())
+            {
+                let p_idx = ensure_package(&mut packages, &mut pkg_index, pkg);
+                if let Some(pkg_entry) = packages.get_mut(p_idx) {
+                    pkg_entry.build_failed = true;
+                }
+            }
             continue;
         }
 
@@ -129,11 +147,17 @@ pub fn parse_go_test_json(bytes: &[u8]) -> ParsedTestReport {
         let p_idx = ensure_package(&mut packages, &mut pkg_index, pkg);
 
         if let Some(test_name) = ev.test.as_deref().filter(|s| !s.is_empty()) {
-            let Some(t_idx) = ensure_test(&mut tests, &mut test_index, pkg, test_name) else {
+            let Some(t_idx) = ensure_test(
+                &mut tests,
+                &mut test_index,
+                &mut retained_case_bytes,
+                pkg,
+                test_name,
+            ) else {
                 return bad_report(
                     report_sha256,
                     ParseState::Unavailable,
-                    "nombre maximal de cas go test dépassé",
+                    "nombre maximal ou budget mémoire des cas go test dépassé",
                 );
             };
             let Some(test_entry) = tests.get_mut(t_idx) else {
@@ -147,7 +171,18 @@ pub fn parse_go_test_json(bytes: &[u8]) -> ParsedTestReport {
                 "run" | "pause" | "cont" | "bench" => {}
                 "output" => {
                     if let Some(out) = ev.output.as_deref() {
+                        let prev_len = test_entry.output.len();
                         append_bounded(&mut test_entry.output, out, MAX_GO_OUTPUT_BYTES);
+                        let added = test_entry.output.len().saturating_sub(prev_len);
+                        let next_bytes = retained_case_bytes.saturating_add(added);
+                        if next_bytes > MAX_GO_RETAINED_CASE_BYTES {
+                            return bad_report(
+                                report_sha256,
+                                ParseState::Unavailable,
+                                "budget mémoire des cas go test dépassé (16 Mio)",
+                            );
+                        }
+                        retained_case_bytes = next_bytes;
                     }
                 }
                 "pass" => {
@@ -209,6 +244,14 @@ pub fn parse_go_test_json(bytes: &[u8]) -> ParsedTestReport {
         }
     }
 
+    if packages.is_empty() && tests.is_empty() && !build_failed {
+        return bad_report(
+            report_sha256,
+            ParseState::Incomplete,
+            "flux go test -json sans événement de test ou de paquet terminal",
+        );
+    }
+
     for test in &tests {
         if test.outcome.is_none() {
             return bad_report(
@@ -221,18 +264,16 @@ pub fn parse_go_test_json(bytes: &[u8]) -> ParsedTestReport {
             );
         }
     }
-    if !build_failed {
-        for pkg in &packages {
-            if pkg.outcome.is_none() {
-                return bad_report(
-                    report_sha256,
-                    ParseState::Incomplete,
-                    &format!(
-                        "flux go test tronqué : paquet {} sans événement terminal pass/fail/skip",
-                        pkg.name
-                    ),
-                );
-            }
+    for pkg in &packages {
+        if !pkg.build_failed && pkg.outcome.is_none() {
+            return bad_report(
+                report_sha256,
+                ParseState::Incomplete,
+                &format!(
+                    "flux go test tronqué : paquet {} sans événement terminal pass/fail/skip",
+                    pkg.name
+                ),
+            );
         }
     }
 
@@ -314,6 +355,12 @@ pub fn parse_go_test_json(bytes: &[u8]) -> ParsedTestReport {
     }
 }
 
+fn truncate_bounded(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    append_bounded(&mut out, raw, max_bytes);
+    out
+}
+
 fn ensure_package(
     packages: &mut Vec<PackageState>,
     pkg_index: &mut BTreeMap<String, usize>,
@@ -324,8 +371,9 @@ fn ensure_package(
     }
     let idx = packages.len();
     packages.push(PackageState {
-        name: pkg.to_owned(),
+        name: truncate_bounded(pkg, MAX_GO_IDENT_BYTES),
         outcome: None,
+        build_failed: false,
     });
     pkg_index.insert(pkg.to_owned(), idx);
     idx
@@ -334,6 +382,7 @@ fn ensure_package(
 fn ensure_test(
     tests: &mut Vec<TestState>,
     test_index: &mut BTreeMap<(String, String), usize>,
+    retained_case_bytes: &mut usize,
     pkg: &str,
     name: &str,
 ) -> Option<usize> {
@@ -344,10 +393,20 @@ fn ensure_test(
     if tests.len() >= MAX_PARSED_CASES {
         return None;
     }
+    let bounded_pkg = truncate_bounded(pkg, MAX_GO_IDENT_BYTES);
+    let bounded_name = truncate_bounded(name, MAX_GO_IDENT_BYTES);
+    let footprint = std::mem::size_of::<TestState>()
+        .saturating_add(bounded_pkg.len())
+        .saturating_add(bounded_name.len());
+    let next_bytes = retained_case_bytes.saturating_add(footprint);
+    if next_bytes > MAX_GO_RETAINED_CASE_BYTES {
+        return None;
+    }
+    *retained_case_bytes = next_bytes;
     let idx = tests.len();
     tests.push(TestState {
-        package: pkg.to_owned(),
-        name: name.to_owned(),
+        package: bounded_pkg,
+        name: bounded_name,
         outcome: None,
         output: String::new(),
     });

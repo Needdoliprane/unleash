@@ -2,6 +2,8 @@
 //! projection d'observation (`TestExecutionObservation`) et évaluation de
 //! `test_execution_matches` (REQ-CONTRACT-005).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 use unleash_domain::Sha256Digest;
@@ -289,6 +291,8 @@ pub struct ObservationMetadata {
     pub expected_report_sha256: Option<Sha256Digest>,
     /// Indique un échec au niveau paquet (ex. `TestMain` / `build-fail` Go) même avec 0 cas en échec.
     pub has_package_failure: bool,
+    /// Exige la présence effective de `observation_cursor` (activé côté daemon/store).
+    pub require_observation_cursor: bool,
 }
 
 impl Default for ObservationMetadata {
@@ -300,6 +304,7 @@ impl Default for ObservationMetadata {
             report_sha256: None,
             expected_report_sha256: None,
             has_package_failure: false,
+            require_observation_cursor: false,
         }
     }
 }
@@ -426,6 +431,62 @@ impl ExpectedTestExecution {
 }
 
 impl SealedExecutionBinding {
+    /// Vérifie les invariants structurels fermés de `unleash.expected-execution-binding.v1`.
+    ///
+    /// # Errors
+    /// Retourne [`ExecutionValidationError::InvalidStructure`] si un champ, identifiant, curseur
+    /// ou référence est invalide ou hors bornes.
+    pub fn validate(&self) -> Result<(), ExecutionValidationError> {
+        if self.schema_version != "unleash.expected-execution-binding.v1" {
+            return Err(ExecutionValidationError::InvalidStructure(String::from(
+                "schema_version doit valoir unleash.expected-execution-binding.v1",
+            )));
+        }
+        check_nonempty_str(&self.binding_id, "binding_id")?;
+        check_exact_ref(&self.contract_ref, "contract_ref")?;
+        if self.rule_ids.is_empty() || self.rule_ids.len() > 128 {
+            return Err(ExecutionValidationError::InvalidStructure(String::from(
+                "rule_ids doit contenir entre 1 et 128 règles",
+            )));
+        }
+        let mut seen_rules = BTreeSet::new();
+        for rule_id in &self.rule_ids {
+            if !validate_identifier(rule_id) {
+                return Err(ExecutionValidationError::InvalidStructure(format!(
+                    "rule_id invalide : {rule_id}"
+                )));
+            }
+            if !seen_rules.insert(rule_id.as_str()) {
+                return Err(ExecutionValidationError::InvalidStructure(format!(
+                    "rule_id dupliqué : {rule_id}"
+                )));
+            }
+        }
+        if !validate_identifier(&self.expectation_slot) {
+            return Err(ExecutionValidationError::InvalidStructure(format!(
+                "expectation_slot invalide : {}",
+                self.expectation_slot
+            )));
+        }
+        check_exact_ref(&self.expectation_ref, "expectation_ref")?;
+        validate_subject(&self.subject)?;
+        check_nonempty_str(&self.activation_ref.id, "activation_ref.id")?;
+        check_safe_u64(self.activation_ref.revision, "activation_ref.revision")?;
+        check_nonempty_str(&self.action_id, "action_id")?;
+        if !is_valid_uuid_str(&self.sealed_cursor.stream_id) {
+            return Err(ExecutionValidationError::InvalidStructure(String::from(
+                "sealed_cursor.stream_id doit être un UUID valide",
+            )));
+        }
+        if self.sealed_cursor.sequence == 0 || self.sealed_cursor.sequence > MAX_SAFE_JSON_INTEGER
+        {
+            return Err(ExecutionValidationError::InvalidStructure(String::from(
+                "sealed_cursor.sequence doit être compris entre 1 et 9007199254740991",
+            )));
+        }
+        Ok(())
+    }
+
     /// Scelle avant effet une attente autoritaire à un sujet, un contrat, un slot et une action.
     ///
     /// # Errors
@@ -445,35 +506,7 @@ impl SealedExecutionBinding {
         sealed_cursor: SealedCursor,
     ) -> Result<Self, ExecutionValidationError> {
         let expectation_ref = expectation.exact_ref()?;
-        check_nonempty_str(&binding_id, "binding_id")?;
-        check_exact_ref(&contract_ref, "contract_ref")?;
-        if rule_ids.is_empty() || rule_ids.len() > 128 {
-            return Err(ExecutionValidationError::InvalidStructure(String::from(
-                "rule_ids doit contenir entre 1 et 128 règles",
-            )));
-        }
-        for rule_id in &rule_ids {
-            if !validate_identifier(rule_id) {
-                return Err(ExecutionValidationError::InvalidStructure(format!(
-                    "rule_id invalide : {rule_id}"
-                )));
-            }
-        }
-        if !validate_identifier(&expectation_slot) {
-            return Err(ExecutionValidationError::InvalidStructure(format!(
-                "expectation_slot invalide : {expectation_slot}"
-            )));
-        }
-        check_nonempty_str(&activation_ref.id, "activation_ref.id")?;
-        check_safe_u64(activation_ref.revision, "activation_ref.revision")?;
-        check_nonempty_str(&action_id, "action_id")?;
-        check_nonempty_str(&sealed_cursor.stream_id, "sealed_cursor.stream_id")?;
-        if sealed_cursor.sequence == 0 || sealed_cursor.sequence > MAX_SAFE_JSON_INTEGER {
-            return Err(ExecutionValidationError::InvalidStructure(String::from(
-                "sealed_cursor.sequence doit être >= 1",
-            )));
-        }
-        Ok(Self {
+        let binding = Self {
             schema_version: String::from("unleash.expected-execution-binding.v1"),
             binding_id,
             contract_ref,
@@ -484,7 +517,9 @@ impl SealedExecutionBinding {
             activation_ref,
             action_id,
             sealed_cursor,
-        })
+        };
+        binding.validate()?;
+        Ok(binding)
     }
 
     /// Vérifie que ce binding correspond fidèlement à l'[`ExpectedTestExecution`] donné.
@@ -495,7 +530,7 @@ impl SealedExecutionBinding {
         &self,
         expectation: &ExpectedTestExecution,
     ) -> Result<(), ExecutionMatchReason> {
-        if self.schema_version != "unleash.expected-execution-binding.v1" {
+        if self.validate().is_err() {
             return Err(ExecutionMatchReason::EvidenceProjectionInvalid);
         }
         let Ok(computed_ref) = expectation.exact_ref() else {
@@ -516,8 +551,9 @@ impl SealedExecutionBinding {
     /// Calcule l'empreinte SHA-256 RFC 8785 du binding scellé.
     ///
     /// # Errors
-    /// Retourne [`ExecutionValidationError::Canonicalization`] si la sérialisation échoue.
+    /// Retourne [`ExecutionValidationError`] si le binding est invalide ou si la sérialisation échoue.
     pub fn digest(&self) -> Result<Sha256Digest, ExecutionValidationError> {
+        self.validate()?;
         canonical_rfc8785_sha256(self)
             .map_err(|e| ExecutionValidationError::Canonicalization(e.to_string()))
     }
@@ -571,6 +607,18 @@ pub fn observe_from_parsed_report(
     exit_code: Option<i32>,
     parsed: &ParsedTestReport,
 ) -> Result<TestExecutionObservation, ExecutionValidationError> {
+    binding.validate()?;
+    if observed_command.parser_ref.id != parsed.parser_id
+        || observed_command.parser_ref.version != parsed.parser_version
+    {
+        return Err(ExecutionValidationError::InvalidStructure(format!(
+            "parser_ref observé ({}@{}) diverge du parseur du rapport ({}@{})",
+            observed_command.parser_ref.id,
+            observed_command.parser_ref.version,
+            parsed.parser_id,
+            parsed.parser_version
+        )));
+    }
     if (process_state == ProcessState::Exited) != exit_code.is_some() {
         return Err(ExecutionValidationError::InvalidStructure(String::from(
             "exit_code doit être présent si et seulement si process_state == exited",
@@ -702,6 +750,9 @@ fn check_single_observation_correspondence(
         && actual_rep != expected_rep
     {
         return Some(ExecutionMatchReason::EvidenceProjectionInvalid);
+    }
+    if meta.require_observation_cursor && meta.observation_cursor.is_none() {
+        return Some(ExecutionMatchReason::StaleEvidence);
     }
     if let Some(obs_cursor) = &meta.observation_cursor
         && (obs_cursor.stream_id != binding.sealed_cursor.stream_id
@@ -869,13 +920,30 @@ fn evaluate_cases_policy(
     Ok(VerdictStatus::Pass)
 }
 
-fn validate_subject(subject: &SubjectRef) -> Result<(), ExecutionValidationError> {
+pub(crate) fn validate_subject(subject: &SubjectRef) -> Result<(), ExecutionValidationError> {
     check_nonempty_str(&subject.subject_id, "subject.subject_id")?;
     check_safe_u64(subject.subject_revision, "subject.subject_revision")?;
     check_nonempty_str(&subject.scope_id, "subject.scope_id")?;
     check_safe_u64(subject.scope_revision, "subject.scope_revision")?;
     check_nonempty_str(&subject.snapshot_ref.id, "subject.snapshot_ref.id")?;
     Ok(())
+}
+
+fn is_valid_uuid_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
 }
 
 fn validate_command_spec(cmd: &CommandSpec) -> Result<(), ExecutionValidationError> {
@@ -899,7 +967,7 @@ fn validate_command_spec(cmd: &CommandSpec) -> Result<(), ExecutionValidationErr
     Ok(())
 }
 
-fn check_exact_ref(r: &ExactRef, label: &str) -> Result<(), ExecutionValidationError> {
+pub(crate) fn check_exact_ref(r: &ExactRef, label: &str) -> Result<(), ExecutionValidationError> {
     check_nonempty_str(&r.id, label)?;
     check_safe_version(r.version, label)?;
     Ok(())

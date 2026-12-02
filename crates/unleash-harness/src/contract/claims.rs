@@ -7,8 +7,8 @@ use super::definition::{ClosedPredicateId, PredicateRef};
 use super::execution::{
     ExactRef, ExecutionMatchDisposition, ExecutionMatchReason, ExecutionValidationError,
     ExpectedTestExecution, ObservationMetadata, ProcessState, SealedExecutionBinding, SubjectRef,
-    TestExecutionObservation, VerifiedActionObservation, evaluate_test_execution_matches,
-    verify_action_observations,
+    TestExecutionObservation, VerifiedActionObservation, check_exact_ref,
+    evaluate_test_execution_matches, validate_subject, verify_action_observations,
 };
 use super::verdict::VerdictStatus;
 
@@ -126,8 +126,7 @@ pub fn parse_claim_value(value: &Value) -> Result<ContractClaim, ExecutionValida
         }
     }
     for key in obj.keys() {
-        if !expected_keys.contains(&key.as_str()) && !matches!(key.as_str(), "run_id" | "action_id")
-        {
+        if !expected_keys.contains(&key.as_str()) {
             return Err(ExecutionValidationError::InvalidStructure(format!(
                 "champ inconnu dans claim : {key}"
             )));
@@ -145,6 +144,7 @@ pub fn parse_claim_value(value: &Value) -> Result<ContractClaim, ExecutionValida
     let subject: SubjectRef =
         serde_json::from_value(obj.get("subject").cloned().unwrap_or(Value::Null))
             .map_err(|err| ExecutionValidationError::InvalidStructure(err.to_string()))?;
+    validate_subject(&subject)?;
 
     let obs_arr = obj
         .get("observation_ids")
@@ -238,6 +238,7 @@ fn parse_proposition(val: Option<&Value>) -> Result<ClaimProposition, ExecutionV
             let expectation_ref: ExactRef =
                 serde_json::from_value(obj.get("expectation_ref").cloned().unwrap_or(Value::Null))
                     .map_err(|err| ExecutionValidationError::InvalidStructure(err.to_string()))?;
+            check_exact_ref(&expectation_ref, "expectation_ref")?;
             let execution_binding_id = required_bounded_str(obj, "execution_binding_id", 256)?;
             let asserted = obj.get("asserted_value").ok_or_else(|| {
                 ExecutionValidationError::InvalidStructure(String::from("asserted_value requis"))
