@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-mission-error:1",
+  "title": "AIFM Worker Mission Error v1",
+  "description": "Corps d'erreur fermé et sans détail interne retourné par les endpoints /internal/v1/worker-missions/* (ADR-24).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "code",
+    "retryable"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-mission-error.v1"
+    },
+    "code": {
+      "type": "string",
+      "enum": [
+        "INVALID_REQUEST",
+        "MISSION_NOT_ADMITTED",
+        "NOT_FOUND",
+        "METHOD_NOT_ALLOWED",
+        "ACKNOWLEDGEMENT_CONFLICT",
+        "BODY_TOO_LARGE",
+        "UNSUPPORTED_MEDIA_TYPE",
+        "MISSION_UNAVAILABLE"
+      ]
+    },
+    "retryable": {
+      "type": "boolean"
+    }
+  }
+}

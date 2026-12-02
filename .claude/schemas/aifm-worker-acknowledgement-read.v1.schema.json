@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-acknowledgement-read:1",
+  "title": "AIFM Worker Acknowledgement Read Request v1",
+  "description": "Requête fermée de relecture du reçu durable sur POST /internal/v1/worker-missions/acknowledgement après perte de réponse (ADR-24).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mission_id",
+    "attempt_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-acknowledgement-read.v1"
+    },
+    "mission_id": {
+      "$ref": "#/$defs/CanonicalUuid"
+    },
+    "attempt_id": {
+      "$ref": "#/$defs/CanonicalUuid"
+    }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  }
+}

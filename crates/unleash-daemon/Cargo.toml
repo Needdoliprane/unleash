@@ -45,11 +45,14 @@ zeroize.workspace = true
 sqlx = { workspace = true, optional = true }
 
 [dev-dependencies]
+unleash-aifm-bootstrap.workspace = true
 unleash-cli = { version = "0.1.0", path = "../unleash-cli" }
 unleash-client.workspace = true
 unleash-testkit.workspace = true
 unleash-tui.workspace = true
 unleash-gui.workspace = true
+base64 = "0.23"
+sha2.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 futures-core.workspace = true

@@ -6093,6 +6093,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "unleash-aifm-bootstrap"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "reqwest",
+ "rustix",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "unleash-client",
+ "unleash-domain",
+ "unleash-platform",
+ "unleash-protocol",
+ "unleash-testkit",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "unleash-browser"
 version = "0.1.0"
 dependencies = [
@@ -6136,6 +6163,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "unleash-aifm-bootstrap",
  "unleash-client",
  "unleash-domain",
  "unleash-gui",
@@ -6191,6 +6219,7 @@ dependencies = [
 name = "unleash-daemon"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "clap",
  "crossterm",
@@ -6201,6 +6230,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tauri",
  "tempfile",
@@ -6210,6 +6240,7 @@ dependencies = [
  "tracing",
  "unleash-action-broker",
  "unleash-agent-worker",
+ "unleash-aifm-bootstrap",
  "unleash-browser",
  "unleash-cli",
  "unleash-client",

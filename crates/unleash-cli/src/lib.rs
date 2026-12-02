@@ -40,11 +40,13 @@ pub mod dev_seed;
 pub mod provider;
 pub mod terminal;
 pub mod update;
+pub mod worker_bootstrap;
 
 use configuration::{ConfigurationArgs, ConfigurationTarget};
 use provider::ProviderCommand;
 use terminal::ProcessCommand;
 use update::UpdateCommand;
+use worker_bootstrap::WorkerBootstrapArgs;
 
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -130,6 +132,10 @@ pub enum CliError {
     /// Erreur du pipeline de mise à jour signée (`unleash update`, `ADR-14`, `Q-16`).
     #[error("Erreur de mise à jour : {0}")]
     Update(#[from] unleash_update::UpdateError),
+
+    /// Erreur du bootstrap worker opt-in AIFM (`unleash worker bootstrap`, `ADR-24`).
+    #[error("Erreur de bootstrap worker AIFM : {0}")]
+    Bootstrap(#[from] unleash_aifm_bootstrap::BootstrapError),
 }
 
 /// Options et sous-commandes de la CLI `unleash`.
@@ -242,6 +248,19 @@ pub enum Commands {
         #[command(subcommand)]
         action: UpdateCommand,
     },
+    /// Opérations worker opt-in (bootstrap AIFM C12 explicite uniquement, `ADR-24`).
+    Worker {
+        /// Action worker (`bootstrap`).
+        #[command(subcommand)]
+        action: WorkerCommand,
+    },
+}
+
+/// Sous-commandes `unleash worker`.
+#[derive(Debug, Subcommand)]
+pub enum WorkerCommand {
+    /// Initialise le daemon local à partir d'une configuration AIFM explicite, sans démarrer de run.
+    Bootstrap(WorkerBootstrapArgs),
 }
 
 /// Sous-commandes `unleash dev`.
@@ -414,6 +433,13 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
     if let Commands::Update { action } = &cli.command {
         return update::run_update_command(action, timeout).await;
     }
+    if let Commands::Worker { action } = &cli.command {
+        return match action {
+            WorkerCommand::Bootstrap(args) => {
+                worker_bootstrap::run(args, cli.socket.as_deref(), timeout).await
+            }
+        };
+    }
     let explicit_socket = cli.socket.clone();
     let socket_path =
         tokio::task::spawn_blocking(move || resolve_socket_path(explicit_socket.as_deref()))
@@ -507,6 +533,10 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
         // Les mises à jour sont exécutées hors daemon avant toute résolution de socket.
         Commands::Update { .. } => Err(CliError::InvalidArgument(String::from(
             "action de mise à jour inconnue",
+        ))),
+        // Le bootstrap worker AIFM est résolu avant la découverte par défaut du socket.
+        Commands::Worker { .. } => Err(CliError::InvalidArgument(String::from(
+            "action worker inconnue",
         ))),
     }
 }

@@ -5023,6 +5023,16 @@
         "subject": "ADR-23"
       },
       "related_ids": []
+    },
+    {
+      "id": "ADR-24",
+      "status": "proposed",
+      "title": "ADR-24 — Pull opt-in de mission worker depuis AIFM C12 sans dépendance obligatoire",
+      "source": {
+        "path": "architecture/adr/ADR-24-aifm-worker-pull.md",
+        "subject": "ADR-24"
+      },
+      "related_ids": []
     }
   ],
   "assumptions": [

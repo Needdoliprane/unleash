@@ -69,6 +69,7 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [architecture/adr/ADR-20-contribution-signoff.md](architecture/adr/ADR-20-contribution-signoff.md) — ADR-20 — Mention Signed-off-by facultative
 - [architecture/adr/ADR-21-mysql-persistence.md](architecture/adr/ADR-21-mysql-persistence.md) — ADR-21 — Stockage d’autorité sur un serveur MySQL
 - [architecture/adr/ADR-23-current-database-schema.md](architecture/adr/ADR-23-current-database-schema.md) — ADR-23 — Schéma de base courant avant la V1 publiable
+- [architecture/adr/ADR-24-aifm-worker-pull.md](architecture/adr/ADR-24-aifm-worker-pull.md) — ADR-24 — Pull opt-in de mission worker depuis AIFM C12 sans dépendance obligatoire
 - [architecture/adr/README.md](architecture/adr/README.md) — Architecture Decision Records
 - [architecture/automation-artifact-model.md](architecture/automation-artifact-model.md) — Automatisations réutilisables — artefacts, données et exécutions
 - [architecture/automation-execution-profile.md](architecture/automation-execution-profile.md) — Profil d’exécution des automatismes — workflow v1.1
@@ -408,6 +409,12 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 ## schemas
 
 - [schemas/README.md](schemas/README.md) — Schémas et fixtures de conception
+- [schemas/aifm-worker-acknowledgement-read.v1.schema.json](schemas/aifm-worker-acknowledgement-read.v1.schema.json)
+- [schemas/aifm-worker-acknowledgement-request.v1.schema.json](schemas/aifm-worker-acknowledgement-request.v1.schema.json)
+- [schemas/aifm-worker-acknowledgement.v1.schema.json](schemas/aifm-worker-acknowledgement.v1.schema.json)
+- [schemas/aifm-worker-mission-error.v1.schema.json](schemas/aifm-worker-mission-error.v1.schema.json)
+- [schemas/aifm-worker-mission-request.v1.schema.json](schemas/aifm-worker-mission-request.v1.schema.json)
+- [schemas/aifm-worker-mission.v1.schema.json](schemas/aifm-worker-mission.v1.schema.json)
 - [schemas/automation-observation.schema.json](schemas/automation-observation.schema.json)
 - [schemas/context-manifest.schema.json](schemas/context-manifest.schema.json)
 - [schemas/contract-claim.schema.json](schemas/contract-claim.schema.json)
@@ -447,6 +454,7 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [specs/acceptance-criteria.md](specs/acceptance-criteria.md) — Critères d'acceptation de la V1 complète
 - [specs/agent-hierarchy.md](specs/agent-hierarchy.md) — Hiérarchie agente et décisions — spécification acceptée (ADR-12)
 - [specs/ai-guard.md](specs/ai-guard.md) — AI-Guard : frontière retenue côté Unleash, contrat externe à qualifier
+- [specs/aifm-worker-pull.md](specs/aifm-worker-pull.md) — Bootstrap worker AIFM C12 — Spécification tranche 1
 - [specs/browser-automation.md](specs/browser-automation.md) — Automatisation navigateur réutilisable — spécification R3
 - [specs/connectors.md](specs/connectors.md) — Connecteurs documentaires — Explore, Pin, Scope, Watch
 - [specs/contract-enforcement.md](specs/contract-enforcement.md) — Moteur de contrats et preuves

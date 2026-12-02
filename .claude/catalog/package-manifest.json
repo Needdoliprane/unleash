@@ -14,12 +14,12 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "dc078ecfe141afe0432aec4651031e7e7492b732bfdc57999de888ab4a98d2be",
+  "source_tree_digest": "a9ff13908eec83da691ab570a8e81b878c1a23e4e11b38e3a6f675b30598f237",
   "files": [
     {
       "path": "INDEX.md",
-      "sha256": "f5877b620596eddd4f9d7632409b420ec93bda4b7823f5999b0a582a8d585b29",
-      "bytes": 49023,
+      "sha256": "00aa70fbd151d79952b587d6e86785633002050a9206de2fb5bfa7eacd3ad2c0",
+      "bytes": 49970,
       "media_type": "text/markdown"
     },
     {
@@ -305,9 +305,15 @@
       "media_type": "text/markdown"
     },
     {
+      "path": "architecture/adr/ADR-24-aifm-worker-pull.md",
+      "sha256": "7752f2a2519b8f11468c2c88bb36495eb2e3cf53ec61e1a4d7352be0d272a583",
+      "bytes": 4750,
+      "media_type": "text/markdown"
+    },
+    {
       "path": "architecture/adr/README.md",
-      "sha256": "371ffaf45de4851d7591566e98a2642ae45c36026d6303138d0b53c0a776055a",
-      "bytes": 5314,
+      "sha256": "316660b98298b989eda9804d23ac8ccd0bdc6ded583133fdceabbca1b211ad65",
+      "bytes": 5524,
       "media_type": "text/markdown"
     },
     {
@@ -750,8 +756,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "797627a1bb0fac88f750993c2086c3c5670b24ebfe397d08787ac8f5468ccdd6",
-      "bytes": 264656,
+      "sha256": "5aa74974ad08d692ab280ebd803760d01c142060a36267ada50271dfbd8da0ab",
+      "bytes": 264965,
       "media_type": "application/json"
     },
     {
@@ -2243,6 +2249,42 @@
       "media_type": "text/markdown"
     },
     {
+      "path": "schemas/aifm-worker-acknowledgement-read.v1.schema.json",
+      "sha256": "e88c623543aeec20b375d5ad39a4e40bbcbc9152221c841129bbb2c2525092df",
+      "bytes": 886,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/aifm-worker-acknowledgement-request.v1.schema.json",
+      "sha256": "c61775c9223337e17efd834f7151491ebfd1d349794ff22a3a0c968506fdad8d",
+      "bytes": 3174,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/aifm-worker-acknowledgement.v1.schema.json",
+      "sha256": "9687a5fcf50e8c58ed67acae3cfc70ffb647caecf5949070d6f317a8bb6c4dba",
+      "bytes": 5880,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/aifm-worker-mission-error.v1.schema.json",
+      "sha256": "7c4baf14b149a9edeb0defcea6597e6f245dad9118096809177cd10a1bf5e9d8",
+      "bytes": 877,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/aifm-worker-mission-request.v1.schema.json",
+      "sha256": "ecd98c6d6c5594267fe9af6ac78160aeb140a8a16f9c14354a8b2336b260f677",
+      "bytes": 843,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/aifm-worker-mission.v1.schema.json",
+      "sha256": "26c4a7816187832f699bc0fa906124e20637393b7bf5e5b71fdcf949a1a24186",
+      "bytes": 2863,
+      "media_type": "application/json"
+    },
+    {
       "path": "schemas/automation-observation.schema.json",
       "sha256": "f180581512816637fb2046b7ce70bb29dee6d68c26efdd5101d747b62c07ab50",
       "bytes": 3052,
@@ -2444,6 +2486,12 @@
       "path": "specs/ai-guard.md",
       "sha256": "7e0060d02b2539a4ddf3dbfb74cb12eb77e3a023a47af044014655c7e62223b8",
       "bytes": 13691,
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "specs/aifm-worker-pull.md",
+      "sha256": "d1684b6e9e2b45a92538c4218b5f1933f71a21e911f0bfefa9bfd99388263c30",
+      "bytes": 7406,
       "media_type": "text/markdown"
     },
     {

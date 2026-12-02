@@ -39,6 +39,10 @@ Une supersession conserve l’ADR ancien et pointe vers le nouveau. Toutes les q
 
 [ADR-23](ADR-23-current-database-schema.md) fixe la création du schéma courant sur base vide et remplace les clauses de migration de base pré-V1.
 
+## Proposition du 2 décembre 2026
+
+- [ADR-24](ADR-24-aifm-worker-pull.md) fixe le bootstrap opt-in des workers éphémères depuis AIFM C12 sans dépendance obligatoire et sans démarrage métier préalable.
+
 ## Décisions R6
 
 - [ADR-18](ADR-18-bounded-data-iteration.md) : itération de données bornée, curseurs et diagnostic sous blocage.
