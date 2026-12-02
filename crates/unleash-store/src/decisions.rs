@@ -4805,7 +4805,13 @@ fn subject_chain_blocks_wakeup_tx(
     }
     let (sk, sid, _) =
         resolve_message_chain_subject_conn(conn, mission_id, Some(recipient_agent_id), project_id)?
-            .unwrap_or_else(|| ("agent".to_owned(), recipient_agent_id.to_string(), project_id));
+            .unwrap_or_else(|| {
+                (
+                    "agent".to_owned(),
+                    recipient_agent_id.to_string(),
+                    project_id,
+                )
+            });
     if is_subject_closed_or_terminal_tx(conn, &sk, &sid)? {
         return Ok(true);
     }
@@ -6206,7 +6212,9 @@ fn mission_owns_event_tx(
             params![agg_id, mission_id],
             |r| r.get(0),
         )?),
-        "domain_decision" => domain_decision_belongs_to_mission_tx(conn, mission_id, agg_id, payload),
+        "domain_decision" => {
+            domain_decision_belongs_to_mission_tx(conn, mission_id, agg_id, payload)
+        }
         "agent" => Ok(conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM missions
@@ -6344,7 +6352,11 @@ fn control_worker_exit_requires_failure_tx(
         return Ok(true);
     };
     let payload: Value = serde_json::from_str(&payload_raw)?;
-    if payload.get("process_exit_observed").and_then(Value::as_bool) != Some(true) {
+    if payload
+        .get("process_exit_observed")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
         return Ok(true);
     }
     if let Some(exit_code_val) = payload.get("exit_code")
@@ -6413,10 +6425,8 @@ fn tx_settle_control_wakeup_invocation(
         return Ok(None);
     };
     let terminal_state = if failed { "failed" } else { "completed" };
-    let existing =
-        read_decision_chain_conn(tx, &ctx.subject_kind, &ctx.subject_id, &ctx.category)?;
-    let subject_closed =
-        is_subject_closed_or_terminal_tx(tx, &ctx.subject_kind, &ctx.subject_id)?;
+    let existing = read_decision_chain_conn(tx, &ctx.subject_kind, &ctx.subject_id, &ctx.category)?;
+    let subject_closed = is_subject_closed_or_terminal_tx(tx, &ctx.subject_kind, &ctx.subject_id)?;
     if existing.is_none() || subject_closed {
         // La chaîne a pu être fermée avant la sortie du worker : libérer l'invocation sans rouvrir.
         return finalize_control_invocation_tx(tx, config, now_ms, invocation_id, terminal_state)
@@ -6433,14 +6443,8 @@ fn tx_settle_control_wakeup_invocation(
         progress_kind: None,
         finalize_invocation_as_completed: true,
     };
-    let (_, finish_cur, extra_cursors) = tx_record_decision_chain_turn_outcome(
-        tx,
-        config,
-        now_ms,
-        &req,
-        terminal_state,
-        policy,
-    )?;
+    let (_, finish_cur, extra_cursors) =
+        tx_record_decision_chain_turn_outcome(tx, config, now_ms, &req, terminal_state, policy)?;
     Ok(Some((
         finish_cur,
         1_usize.saturating_add(extra_cursors.len()),
@@ -7179,49 +7183,50 @@ mod tests {
         let n0_target = AgentId::from_u128(0x72b9_3013);
         let hash = Sha256Digest::from_bytes(b"baseline-evidence");
 
-        let make_snap = |requested_level: &str,
-                         target_agent_id: AgentId,
-                         ancestor_chain: Vec<HierarchyAgentSnapshot>,
-                         owner: HierarchyAgentSnapshot| DirectDelegationSnapshot {
-            caller: CallerAuthority {
-                actor_id: ActorId::new("uid:1000").unwrap(),
-                role: CallerRole::HumanOperator,
-            },
-            caller_agent: None,
-            target_agent_id,
-            target_project_id: project_id,
-            requested_level: requested_level.to_owned(),
-            mission_id,
-            mission_state: "active".to_owned(),
-            mission_project_id: project_id,
-            mission_owner_kind: "user".to_owned(),
-            mission_owner_user_id: Some("uid:1000".to_owned()),
-            mission_owner_agent_id: None,
-            mission_leader_agent_id: None,
-            prior_delegated_owner_agent_id: None,
-            mission_owner_epoch: 0,
-            mission_revision: Revision::new(1),
-            requested_mission_revision: Revision::new(1),
-            role_binding_ref: "binding:leader".to_owned(),
-            scope_ref: "scope:default".to_owned(),
-            ancestor_chain,
-            proposed_owner: Some(owner),
-            evidence: DirectDelegationEvidenceSnapshot {
-                evidence_id: "ev-1".to_owned(),
-                kind: "observation".to_owned(),
-                available: true,
-                project_id: Some(project_id),
-                mission_id: Some(mission_id),
-                expected_digest: Some(hash),
-                observed_digest: Some(hash),
-            },
-            model_calls_forbidden: false,
-            chain_stalled: false,
-            chain_consecutive_turns: 0,
-            chain_max_no_progress_turns: 8,
-            objective: "Direct N+2 cap baseline".to_owned(),
-            envelope_expected_revision: Revision::INITIAL,
-        };
+        let make_snap =
+            |requested_level: &str,
+             target_agent_id: AgentId,
+             ancestor_chain: Vec<HierarchyAgentSnapshot>,
+             owner: HierarchyAgentSnapshot| DirectDelegationSnapshot {
+                caller: CallerAuthority {
+                    actor_id: ActorId::new("uid:1000").unwrap(),
+                    role: CallerRole::HumanOperator,
+                },
+                caller_agent: None,
+                target_agent_id,
+                target_project_id: project_id,
+                requested_level: requested_level.to_owned(),
+                mission_id,
+                mission_state: "active".to_owned(),
+                mission_project_id: project_id,
+                mission_owner_kind: "user".to_owned(),
+                mission_owner_user_id: Some("uid:1000".to_owned()),
+                mission_owner_agent_id: None,
+                mission_leader_agent_id: None,
+                prior_delegated_owner_agent_id: None,
+                mission_owner_epoch: 0,
+                mission_revision: Revision::new(1),
+                requested_mission_revision: Revision::new(1),
+                role_binding_ref: "binding:leader".to_owned(),
+                scope_ref: "scope:default".to_owned(),
+                ancestor_chain,
+                proposed_owner: Some(owner),
+                evidence: DirectDelegationEvidenceSnapshot {
+                    evidence_id: "ev-1".to_owned(),
+                    kind: "observation".to_owned(),
+                    available: true,
+                    project_id: Some(project_id),
+                    mission_id: Some(mission_id),
+                    expected_digest: Some(hash),
+                    observed_digest: Some(hash),
+                },
+                model_calls_forbidden: false,
+                chain_stalled: false,
+                chain_consecutive_turns: 0,
+                chain_max_no_progress_turns: 8,
+                objective: "Direct N+2 cap baseline".to_owned(),
+                envelope_expected_revision: Revision::INITIAL,
+            };
 
         let n2_global_node = HierarchyAgentSnapshot {
             agent_id: n2_global,

@@ -2698,19 +2698,19 @@ async fn fun_012_manager_wakeup_respects_global_five_slot_admission_cap_inv_012(
             .count(),
         1
     );
-        {
-            let conn = open_ro(daemon.data_root());
-            let held_slots: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(amount), 0) FROM capacity_reservations WHERE state IN ('held', 'reconciling')",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(held_slots, 4);
-        }
-        drop(verifier);
-        daemon.shutdown().await;
+    {
+        let conn = open_ro(daemon.data_root());
+        let held_slots: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(amount), 0) FROM capacity_reservations WHERE state IN ('held', 'reconciling')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held_slots, 4);
+    }
+    drop(verifier);
+    daemon.shutdown().await;
 }
 
 fn seed_stalled_mission_and_goal_with_parked_wakeup(
@@ -2889,7 +2889,8 @@ fn seed_stalled_mission_and_goal_with_parked_wakeup(
 // atomically reset stalled mission+goal decision chains (consecutive_turns=0, state='open'),
 // resolve NO_PROGRESS_LIMIT alerts, and unpark `waiting_owner` invocations to run to completed.
 #[tokio::test]
-async fn fun_012_request_correction_and_accept_step_ipc_atomically_rearm_and_unpark_waiting_owner() {
+async fn fun_012_request_correction_and_accept_step_ipc_atomically_rearm_and_unpark_waiting_owner()
+{
     let script_dir = local_test_dir("w2b-step-rearm-worker").unwrap();
     let worker_script = script_dir.path().join("ctrl_worker.py");
     let worker_log = script_dir.path().join("worker_starts.log");
@@ -3100,9 +3101,15 @@ async fn fun_012_request_correction_and_accept_step_ipc_atomically_rearm_and_unp
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .unwrap();
-            assert_eq!(st, "open", "{sk} chain must be re-armed by RequestCorrection");
+            assert_eq!(
+                st, "open",
+                "{sk} chain must be re-armed by RequestCorrection"
+            );
             assert!(cum >= 8, "{sk} cumulative_turns never resets");
-            assert!(last_prog.is_some(), "{sk} last_progress_event_id must be recorded");
+            assert!(
+                last_prog.is_some(),
+                "{sk} last_progress_event_id must be recorded"
+            );
         }
         let active_alerts: i64 = conn
             .query_row(
@@ -3200,7 +3207,10 @@ async fn fun_012_request_correction_and_accept_step_ipc_atomically_rearm_and_unp
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(cleared_count >= 1, "AcceptStep tx must emit InvocationWaitCleared for parked wakeup");
+        assert!(
+            cleared_count >= 1,
+            "AcceptStep tx must emit InvocationWaitCleared for parked wakeup"
+        );
     }
 
     let dl2 = tokio::time::Instant::now() + Duration::from_secs(6);
