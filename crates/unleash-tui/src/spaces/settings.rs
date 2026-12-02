@@ -16,11 +16,12 @@ use unleash_protocol::OperationName;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
+use crate::spaces::command_form::CommandFormState;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
     draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
-    step_confirmation,
+    move_index, request_query, resolve_aggregate_id, restore_selection_by_id, split_space_frame,
+    split_wide_columns, step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{InputMode, TuiState};
@@ -484,6 +485,25 @@ impl SettingsState {
                 queue_configure_guard(state);
                 KeyFlow::Handled
             }
+            KeyCode::Char('G') => {
+                if let Some(drawer) =
+                    CommandFormState::open_operation(state, OperationName::ConfigureGuard)
+                {
+                    state.status_line = String::from(
+                        "Configuration AI-Guard (Tab: champ · Espace: option · Ctrl+S: appliquer)",
+                    );
+                    state.command_drawer = Some(drawer);
+                }
+                KeyFlow::Handled
+            }
+            KeyCode::Char('A') => {
+                crate::spaces::terminals::open_selected_approval_form(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('B') => {
+                crate::spaces::terminals::cycle_selected_backup(state);
+                KeyFlow::Handled
+            }
             KeyCode::Char('w') => {
                 queue_set_settings(state);
                 KeyFlow::Handled
@@ -653,11 +673,16 @@ impl SettingsState {
     fn project_provider_profiles(&mut self, result: &Value) {
         let Some(arr) = result
             .get("profiles")
+            .or_else(|| result.get("items"))
             .and_then(Value::as_array)
             .or_else(|| result.as_array())
         else {
             return;
         };
+        let previous_id = self
+            .providers
+            .get(self.selected_provider)
+            .map(|p| p.profile_id.clone());
         self.providers = arr
             .iter()
             .enumerate()
@@ -718,7 +743,12 @@ impl SettingsState {
                 }
             })
             .collect();
-        self.selected_provider = 0;
+        restore_selection_by_id(
+            &self.providers,
+            previous_id.as_deref(),
+            &mut self.selected_provider,
+            |p| p.profile_id.as_str(),
+        );
         self.load_state = SpaceLoadState::Ready;
     }
 
@@ -752,11 +782,16 @@ impl SettingsState {
     fn project_connector_accounts(&mut self, result: &Value) {
         let Some(arr) = result
             .get("accounts")
+            .or_else(|| result.get("items"))
             .and_then(Value::as_array)
             .or_else(|| result.as_array())
         else {
             return;
         };
+        let previous_id = self
+            .connectors
+            .get(self.selected_connector)
+            .map(|c| c.account_id.clone());
         self.connectors = arr
             .iter()
             .enumerate()
@@ -769,9 +804,45 @@ impl SettingsState {
                     String::from("internal_token_secret_ref")
                 } else {
                     item.get("auth_mode")
+                        .or_else(|| item.get("client_profile"))
                         .and_then(Value::as_str)
                         .map_or_else(|| String::from("oauth_pkce"), sanitize_single_line)
                 };
+                let flow_state = item
+                    .get("status")
+                    .or_else(|| item.get("flow_state"))
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("unknown"), sanitize_single_line);
+                let scopes = item
+                    .get("consented_scopes")
+                    .or_else(|| item.get("scopes"))
+                    .and_then(Value::as_array)
+                    .map_or_else(
+                        || {
+                            item.get("scope")
+                                .and_then(Value::as_str)
+                                .map(|raw| {
+                                    raw.split_whitespace().map(sanitize_single_line).collect()
+                                })
+                                .unwrap_or_default()
+                        },
+                        |s| {
+                            s.iter()
+                                .filter_map(Value::as_str)
+                                .map(sanitize_single_line)
+                                .collect::<Vec<_>>()
+                        },
+                    );
+                let changes_summary = item
+                    .get("changes_summary")
+                    .and_then(Value::as_str)
+                    .map(sanitize_single_line)
+                    .or_else(|| {
+                        item.get("secret_ref_id")
+                            .and_then(Value::as_str)
+                            .map(|sr| format!("SecretRef: {}", sanitize_single_line(sr)))
+                    })
+                    .unwrap_or_else(|| String::from("non lu"));
                 ConnectorView {
                     account_id: item
                         .get("account_id")
@@ -779,31 +850,21 @@ impl SettingsState {
                         .map_or_else(|| format!("acc-{i}"), sanitize_single_line),
                     provider: sanitize_single_line(provider),
                     auth_mode,
-                    flow_state: item
-                        .get("flow_state")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("unknown"), sanitize_single_line),
-                    scopes: item
-                        .get("scopes")
-                        .and_then(Value::as_array)
-                        .map(|s| {
-                            s.iter()
-                                .filter_map(Value::as_str)
-                                .map(sanitize_single_line)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    changes_summary: item
-                        .get("changes_summary")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("non lu"), sanitize_single_line),
+                    flow_state,
+                    scopes,
+                    changes_summary,
                     revision: Revision::new(
                         item.get("revision").and_then(Value::as_u64).unwrap_or(0),
                     ),
                 }
             })
             .collect();
-        self.selected_connector = 0;
+        restore_selection_by_id(
+            &self.connectors,
+            previous_id.as_deref(),
+            &mut self.selected_connector,
+            |c| c.account_id.as_str(),
+        );
         self.load_state = SpaceLoadState::Ready;
     }
 
@@ -1142,7 +1203,7 @@ fn queue_connector_action(state: &mut TuiState) {
         state.status_line = String::from("Aucun connecteur sélectionné");
         return;
     };
-    let op = if acc.flow_state == "connected" {
+    let op = if matches!(acc.flow_state.as_str(), "connected" | "active") {
         OperationName::TestConnectorAccount
     } else {
         OperationName::ConnectAccount
@@ -1565,7 +1626,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
     let prov_rows = provider_rows(cfg);
     let conn_rows = connector_rows(cfg);
-    let guard_lines = guard_and_secrets_lines(cfg, state.mode == InputMode::SecretEntry);
+    let guard_lines = guard_and_secrets_lines(state, state.mode == InputMode::SecretEntry);
 
     if area.width >= 100 {
         draw_wide(frame, body, state, &prov_rows, &conn_rows, guard_lines);
@@ -1576,7 +1637,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     draw_hints_bar(
         frame,
         hints,
-        "h/l/Tab: panneau · r: relire · t/s: SecretImport · o: Connect · v/u: Profil · m: Isolation · g: Guard · w: Pool",
+        "h/l/Tab: panneau · r: relire · t/s: SecretImport · o: Connect · v/u: Profil · m: Isolation · g/G: Guard · A: Approuver · w: Pool",
         caps,
     );
 }
@@ -1610,13 +1671,27 @@ fn connector_rows(cfg: &SettingsState) -> Vec<String> {
     cfg.connectors
         .iter()
         .map(|c| {
-            format!(
-                "{} ({}) [{}|{}] scopes:{}",
-                c.account_id,
-                c.provider,
-                c.auth_mode,
-                c.flow_state,
+            let status_lbl = match c.flow_state.as_str() {
+                "active" | "connected" => "actif",
+                "revoked" => "révoqué",
+                "expired" => "expiré",
+                "user_action_required" => "action requise",
+                other => other,
+            };
+            let auth_lbl = if c.provider == "notion" || c.auth_mode == "internal_token_secret_ref" {
+                "Notion: SecretRef"
+            } else {
+                c.auth_mode.as_str()
+            };
+            let scopes_lbl = if c.scopes.is_empty() {
+                String::from("aucune portée")
+            } else {
                 c.scopes.join(",")
+            };
+            let short_id: String = c.account_id.chars().take(8).collect();
+            format!(
+                "{} [{status_lbl}] {scopes_lbl} · {auth_lbl} ({short_id})",
+                c.provider
             )
         })
         .collect()
@@ -1725,7 +1800,25 @@ fn draw_narrow(
     }
 }
 
-fn guard_and_secrets_lines(cfg: &SettingsState, secret_entry: bool) -> Vec<Line<'static>> {
+fn project_scope_lines(state: &TuiState) -> Vec<Line<'static>> {
+    let Some(pid) = state.spaces.overview.selected_project else {
+        return vec![Line::from("Projet : global (tous projets)")];
+    };
+    let name = state
+        .spaces
+        .overview
+        .projects
+        .iter()
+        .find(|p| p.project_id == pid)
+        .map_or("projet sélectionné", |p| p.name.as_str());
+    vec![
+        Line::from(format!("Projet : {}", sanitize_single_line(name))),
+        Line::from(pid.to_string()),
+    ]
+}
+
+fn guard_and_secrets_lines(state: &TuiState, secret_entry: bool) -> Vec<Line<'static>> {
+    let cfg = &state.spaces.settings;
     let mode_label = cfg.guard_health.guard_mode.as_deref().unwrap_or("non lu");
     let map_label = cfg
         .guard_health
@@ -1743,9 +1836,12 @@ fn guard_and_secrets_lines(cfg: &SettingsState, secret_entry: bool) -> Vec<Line<
         .execution_pool_limit
         .map_or_else(|| String::from("non lu"), |v| format!("{v} slots"));
     let (ns, purpose, kind, _, target_id) = cfg.current_secret_target();
-    let mut lines = vec![
+    let mut lines = project_scope_lines(state);
+    lines.extend([
         Line::from(format!("AI-Guard : {}", cfg.guard_health.status)),
-        Line::from(format!("Mode : {mode_label} | Map : {map_label}")),
+        Line::from(format!(
+            "Mode ('G': cfg) : {mode_label} | Map : {map_label}"
+        )),
         Line::from(format!(
             "Capacités : {} | Approbations : {} | Garanties : +{} / -{}",
             if cfg.guard_health.capabilities.is_empty() {
@@ -1753,7 +1849,9 @@ fn guard_and_secrets_lines(cfg: &SettingsState, secret_entry: bool) -> Vec<Line<
             } else {
                 cfg.guard_health.capabilities.join(",")
             },
-            cfg.guard_health.pending_approvals,
+            cfg.guard_health
+                .pending_approvals
+                .max(state.spaces.terminals.approvals.len()),
             cfg.guard_health.present_guarantees.len(),
             cfg.guard_health.missing_guarantees.len()
         )),
@@ -1769,7 +1867,28 @@ fn guard_and_secrets_lines(cfg: &SettingsState, secret_entry: bool) -> Vec<Line<
             "SecretRefs : {} | Cible import ('t') : {ns}/{purpose} ({kind}) -> {target_id}",
             cfg.secret_refs.len()
         )),
-    ];
+    ]);
+    if let Some(conn) = cfg.connectors.get(cfg.selected_connector) {
+        let scopes = if conn.scopes.is_empty() {
+            String::from("aucune")
+        } else {
+            conn.scopes.join(", ")
+        };
+        lines.push(Line::from(format!(
+            "Connecteur : {} ({}) · {}",
+            conn.provider, conn.auth_mode, conn.flow_state
+        )));
+        lines.push(Line::from(format!("Portées : {scopes}")));
+    }
+    if let Some(backup) = state.spaces.terminals.selected_backup_entry() {
+        lines.push(Line::from("Sauvegarde sélectionnée ('B'):"));
+        lines.push(Line::from(backup.backup_id.clone()));
+        lines.push(Line::from(format!(
+            "validation: {}",
+            backup.validation_status
+        )));
+        lines.push(Line::from(format!("lignée: {}", backup.lineage_status)));
+    }
     if let Some(notice) = &cfg.pending_retention_notice {
         lines.push(Line::from(format!("Préavis rétention : {notice}")));
     }
@@ -1786,16 +1905,25 @@ fn guard_and_secrets_lines(cfg: &SettingsState, secret_entry: bool) -> Vec<Line<
     if let Some(tracked) = &cfg.tracked_command {
         lines.push(Line::from(tracked.status_line()));
     }
+    lines.extend(crate::spaces::terminals::approval_lines(
+        &state.spaces.terminals.approvals,
+        state.spaces.terminals.selected_approval,
+    ));
     lines
 }
 
 /// Lignes de `Settings` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let cfg = &state.spaces.settings;
-    let mut lines = vec![
-        Line::from(format!("État Settings : {}", cfg.load_state.summary())),
-        Line::from(format!("Fournisseurs : {}", cfg.providers.len())),
-    ];
+    let mut lines = vec![Line::from(format!(
+        "État Settings : {}",
+        cfg.load_state.summary()
+    ))];
+    lines.extend(project_scope_lines(state));
+    lines.push(Line::from(format!(
+        "Fournisseurs : {}",
+        cfg.providers.len()
+    )));
     for (idx, p) in cfg.providers.iter().enumerate() {
         let mark = if idx == cfg.selected_provider {
             "> "
@@ -1818,12 +1946,16 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             "  "
         };
         lines.push(Line::from(format!(
-            "{mark}{} ({}) [{}|{}]",
-            c.account_id, c.provider, c.auth_mode, c.flow_state
+            "{mark}{} ({}) [{}|{}] scopes:{}",
+            c.account_id,
+            c.provider,
+            c.auth_mode,
+            c.flow_state,
+            c.scopes.join(",")
         )));
     }
     lines.extend(guard_and_secrets_lines(
-        cfg,
+        state,
         state.mode == InputMode::SecretEntry,
     ));
     lines

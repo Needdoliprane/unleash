@@ -101,6 +101,23 @@ impl PtyPanel {
         true
     }
 
+    /// Consulte les octets actuellement en attente sans les consommer.
+    #[must_use]
+    pub fn peek_pending_input(&self) -> &[u8] {
+        &self.pending_tx_bytes
+    }
+
+    /// Restaure des octets en tête de la file d'attente (après refus ou annulation).
+    pub fn restore_pending_input(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut combined = Vec::with_capacity(bytes.len() + self.pending_tx_bytes.len());
+        combined.extend_from_slice(bytes);
+        combined.extend_from_slice(&self.pending_tx_bytes);
+        self.pending_tx_bytes = combined;
+    }
+
     /// Consomme les octets en attente d'envoi vers `SendTerminalInput`.
     pub fn drain_pending_input(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.pending_tx_bytes)
@@ -108,31 +125,36 @@ impl PtyPanel {
 
     /// Rend l'écran `vt100` via [`tui_term::widget::PseudoTerminal`].
     pub fn render_into(&self, area: Rect, buf: &mut Buffer, ascii_only: bool, no_color: bool) {
+        let sep = if ascii_only { "-" } else { "·" };
+        let dash = if ascii_only { "--" } else { "—" };
         let title = match &self.attach_state {
             PtyAttachState::Detached if self.process_run_uuid.is_empty() => {
-                String::from(" PTY · aucun processus chargé ")
+                format!(" PTY {sep} aucun processus charge ")
             }
             PtyAttachState::Detached => {
-                format!(" PTY {} [DETACHE — 'a' attacher] ", self.process_run_uuid)
+                format!(
+                    " PTY {} [DETACHE {dash} 'a' attacher] ",
+                    self.process_run_uuid
+                )
             }
             PtyAttachState::Attached { lease_id, fence } => format!(
-                " PTY {} [ATTACHE lease={} fence={} — Ctrl+] detacher] ",
+                " PTY {} [ATTACHE lease={} fence={} {dash} Ctrl+] detacher] ",
                 self.process_run_uuid, lease_id, fence
             ),
         };
-        let border_set = if ascii_only {
-            ratatui::symbols::border::PLAIN
-        } else {
-            ratatui::symbols::border::ROUNDED
-        };
+        let border_set = crate::ui::border_set(ascii_only);
         let border_style = if no_color {
-            Style::default()
+            if self.is_attached() {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+            }
         } else if self.is_attached() {
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::DarkGray)
+            Style::default().fg(Color::Gray)
         };
         let block = Block::default()
             .title(title)

@@ -358,11 +358,24 @@ impl StudioState {
                     .and_then(Value::as_array)
                     .or_else(|| result.as_array())
                 {
+                    let prev_key = self
+                        .entries
+                        .get(self.selected)
+                        .map(|e| (e.kind, e.id.clone()));
                     self.entries.retain(|e| e.kind != kind);
                     for (i, item) in arr.iter().enumerate() {
                         self.entries.push(parse_studio_entry(kind, i, item));
                     }
-                    self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+                    if let Some((pk, pid)) = prev_key
+                        && let Some(pos) = self
+                            .entries
+                            .iter()
+                            .position(|e| e.kind == pk && e.id == pid)
+                    {
+                        self.selected = pos;
+                    } else {
+                        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+                    }
                     self.load_state = if self.entries.is_empty() {
                         SpaceLoadState::Empty
                     } else {
@@ -603,9 +616,13 @@ fn draw_studio_editor(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState, f
             " Éditeur SKILL/Rôle ({} lignes) [e: éditer] ",
             state.editor.line_count()
         ));
-    state
-        .editor
-        .render_into(area, frame.buffer_mut(), block, state.capabilities.no_color);
+    state.editor.render_into_with_ascii(
+        area,
+        frame.buffer_mut(),
+        block,
+        state.capabilities.ascii_only,
+        state.capabilities.no_color,
+    );
 }
 
 fn contracts_lines(studio: &StudioState) -> Vec<Line<'static>> {

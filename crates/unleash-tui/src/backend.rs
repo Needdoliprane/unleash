@@ -440,17 +440,33 @@ async fn dispatch(
             Some(client),
         ) => {
             let request_id = RequestId::from_uuid(fresh_uuid());
-            let result = client.get_run(request_id, project_id, run_id).await;
-            workflow_read(result, |result| BackendUpdate::WorkflowDetail {
-                ticket,
-                result: result.and_then(|detail| {
-                    detail
+            match client.get_run(request_id, project_id, run_id).await {
+                Err(error @ ClientError::Disconnected { .. }) => Err(error),
+                Ok(detail) => {
+                    announce(
+                        upd_tx,
+                        BackendUpdate::QueryAnswered {
+                            operation: OperationName::GetRun,
+                            result: detail.result.clone(),
+                            watermark: Some(detail.watermark),
+                        },
+                    )
+                    .await;
+                    let summary = detail
                         .workflow_version_id()
                         .filter(|version| !version.is_empty())
                         .map(|version| (version.to_owned(), detail.watermark))
-                        .ok_or_else(|| String::from("Version engagée absente du détail du run"))
+                        .ok_or_else(|| String::from("Version engagée absente du détail du run"));
+                    Ok(BackendUpdate::WorkflowDetail {
+                        ticket,
+                        result: summary,
+                    })
+                }
+                Err(error) => Ok(BackendUpdate::WorkflowDetail {
+                    ticket,
+                    result: Err(error.to_string()),
                 }),
-            })
+            }
         }
     };
     match result {

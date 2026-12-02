@@ -23,7 +23,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use unleash_domain::{
     AuthorityGeneration, CommandId, MissionId, ProjectId, ReceiptId, Revision, RunId, RunState,
@@ -115,7 +115,11 @@ fn receipt_with_state(
 
 fn connected_state(caps: TerminalCapabilities) -> TuiState {
     let mut state = TuiState::new(caps);
-    apply_backend_update_with_transport(&mut state, BackendUpdate::Connected { cursor: None }, None);
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::Connected { cursor: None },
+        None,
+    );
     apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::Lineage {
@@ -219,7 +223,11 @@ fn v1_05_command_form_long_utf8_path_cursor_window_80x24_and_140x40_color_and_no
                 "le champ Sources doit être en saisie active"
             );
 
-            handle_terminal_event(&mut state, Event::Paste(long_utf8_path.to_owned()), transport);
+            handle_terminal_event(
+                &mut state,
+                Event::Paste(long_utf8_path.to_owned()),
+                transport,
+            );
             type_str(&mut state, "XYZ", transport);
 
             let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -630,7 +638,7 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
                 operation: OperationName::GetGuidedSetupDraft,
                 payload,
                 ..
-            } if payload.get("draft_id").and_then(|v| v.as_str()) == Some(&saved_b_id.to_string())
+            } if payload.get("draft_id").and_then(Value::as_str) == Some(&saved_b_id.to_string())
         )),
         "reprendre un brouillon sauvegardé doit interroger GetGuidedSetupDraft : {resume_cmds:?}"
     );
@@ -796,7 +804,7 @@ fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedba
     let send_env = next_sent_command(&mut cmd_rx);
     assert_eq!(send_env.command_type, "SendTerminalInput");
     assert_eq!(
-        send_env.payload.get("input_seq").and_then(|v| v.as_u64()),
+        send_env.payload.get("input_seq").and_then(Value::as_u64),
         Some(7),
         "input_seq doit refléter le séquenceur courant du processus"
     );
@@ -950,15 +958,10 @@ fn v1_03_backup_selection_validation_status_and_restore_impact_confirmation() {
     handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
     let drawer = state.command_drawer.as_ref().unwrap();
     assert_eq!(drawer.expected_revision, Revision::INITIAL);
-    let b_field = drawer
-        .fields
-        .iter()
-        .find(|f| f.key == "backup_id")
-        .unwrap();
+    let b_field = drawer.fields.iter().find(|f| f.key == "backup_id").unwrap();
     assert_eq!(b_field.value, backup_2.to_string());
     assert!(
-        drawer.summary.contains("Sauvegarde sélectionnée")
-            || drawer.summary.contains("validation"),
+        drawer.summary.contains("Sauvegarde sélectionnée") || drawer.summary.contains("validation"),
         "résumé RestoreBackup doit nommer la sauvegarde et son statut : {}",
         drawer.summary
     );
@@ -1502,7 +1505,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
                 operation: OperationName::SearchEvents,
                 payload,
                 ..
-            } if payload.get("aggregate_id").and_then(|v| v.as_str()) == Some(&run_id.to_string())
+            } if payload.get("aggregate_id").and_then(Value::as_str) == Some(&run_id.to_string())
         )),
         "ouvrir un run doit interroger SearchEvents pour ce run : {after_detail_cmds:?}"
     );

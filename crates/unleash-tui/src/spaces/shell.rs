@@ -5,7 +5,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 
@@ -175,14 +175,7 @@ fn draw_agent_tree(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
                 agent.level, agent.name, agent.logical_state, agent.invocation_state
             );
             let style = if vis_idx == state.selected_agent_pos {
-                if state.capabilities.no_color {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::default()
-                        .bg(Color::DarkGray)
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD)
-                }
+                crate::spaces::theme::ovpt_accent_style(state.capabilities.no_color)
             } else {
                 Style::default()
             };
@@ -196,11 +189,21 @@ fn draw_agent_tree(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
 
 fn draw_timeline(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let focused = state.focus == FocusPane::Timeline;
+    let sep = if state.capabilities.ascii_only {
+        "|"
+    } else {
+        "·"
+    };
+    let dash = if state.capabilities.ascii_only {
+        "-"
+    } else {
+        "–"
+    };
     let title = if state.event_page.is_empty() {
-        String::from(" Activité · aucun événement chargé ")
+        format!(" Activité {sep} aucun événement chargé ")
     } else {
         format!(
-            " Activité (page {}–{}) ",
+            " Activité (page {}{dash}{}) ",
             state.event_page_offset + 1,
             state.event_page_offset + state.event_page.len()
         )
@@ -274,9 +277,13 @@ fn draw_editor(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
             " Editeur integre ({} lignes) [e: editer, Esc: naviguer] ",
             state.editor.line_count()
         ));
-    state
-        .editor
-        .render_into(area, frame.buffer_mut(), block, state.capabilities.no_color);
+    state.editor.render_into_with_ascii(
+        area,
+        frame.buffer_mut(),
+        block,
+        state.capabilities.ascii_only,
+        state.capabilities.no_color,
+    );
 }
 
 fn draw_inspector(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {

@@ -107,7 +107,7 @@ pub struct CatalogTemplateQ20 {
 pub const Q20_CATALOG: [CatalogTemplateQ20; 6] = [
     CatalogTemplateQ20 {
         id: "template.reconcile-csv",
-        summary: "Rapprocher deux exports CSV (GEN-03) · demo.reconcile.csv",
+        summary: "Rapprocher deux fichiers CSV · demo.reconcile.csv",
         policy: AutomationModelPolicy::Forbidden,
         default_recommended: true,
         details: "Recommandé par défaut · 0 dépôt, 0 agent, 0 appel modèle",
@@ -559,8 +559,11 @@ impl AutomationsState {
         match operation {
             OperationName::ListGuidedTemplates => {
                 if let Some(parsed) = parse_guided_templates(result) {
+                    let prev_id = self.current_template().map(|t| t.id.clone());
                     self.templates = parsed;
-                    self.selected_template = 0;
+                    self.selected_template = prev_id
+                        .and_then(|id| self.templates.iter().position(|t| t.id == id))
+                        .unwrap_or(0);
                     self.load_state = SpaceLoadState::Ready;
                 }
             }

@@ -337,11 +337,15 @@ pub(crate) fn apply_update(state: &mut TuiState, update: BackendUpdate, transpor
     let forward_to_overview = match &update {
         BackendUpdate::QueryAnswered { operation, .. } => matches!(
             operation,
-            OperationName::GetStateSnapshot | OperationName::ListProjects
+            OperationName::GetStateSnapshot
+                | OperationName::ListProjects
+                | OperationName::GetProject
         ),
         BackendUpdate::QueryRefused { operation, .. } => matches!(
             operation,
-            OperationName::GetStateSnapshot | OperationName::ListProjects
+            OperationName::GetStateSnapshot
+                | OperationName::ListProjects
+                | OperationName::GetProject
         ),
         _ => true,
     };

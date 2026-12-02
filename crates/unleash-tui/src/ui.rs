@@ -84,19 +84,40 @@ fn draw_inner(frame: &mut Frame<'_>, state: &mut TuiState, area: Rect) {
     }
 }
 
+/// Jeu de bordures ASCII pur utilisé lorsque `--ascii` est actif.
+const ASCII_BORDER_SET: ratatui::symbols::border::Set<'static> = ratatui::symbols::border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
+
 fn scrub_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
     let area = buf.area;
     for y in area.y..area.y.saturating_add(area.height) {
         for x in area.x..area.x.saturating_add(area.width) {
             if let Some(cell) = buf.cell_mut((x, y)) {
-                match cell.symbol() {
-                    "·" => {
-                        cell.set_symbol("|");
+                let sym = cell.symbol();
+                let replacement = match sym {
+                    "·" | "│" | "┃" | "┆" | "┇" | "┊" | "┋" | "║" => Some("|"),
+                    "…" => Some("~"),
+                    "•" | "–" | "—" | "─" | "━" | "┄" | "┅" | "┈" | "┉" | "═" => {
+                        Some("-")
                     }
-                    "…" => {
-                        cell.set_symbol("~");
-                    }
-                    _ => {}
+                    _ => sym
+                        .chars()
+                        .next()
+                        .filter(|ch| {
+                            sym.len() == ch.len_utf8() && ('\u{2500}'..='\u{257F}').contains(ch)
+                        })
+                        .map(|_| "+"),
+                };
+                if let Some(ascii) = replacement {
+                    cell.set_symbol(ascii);
                 }
             }
         }
@@ -106,7 +127,7 @@ fn scrub_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
 /// Jeu de bordures : ASCII pur sur demande, arrondies sinon.
 pub(crate) fn border_set(ascii_only: bool) -> ratatui::symbols::border::Set<'static> {
     if ascii_only {
-        ratatui::symbols::border::PLAIN
+        ASCII_BORDER_SET
     } else {
         ratatui::symbols::border::ROUNDED
     }
@@ -122,10 +143,10 @@ pub(crate) fn focus_style(focused: bool, no_color: bool) -> Style {
         }
     } else if focused {
         Style::default()
-            .fg(Color::Cyan)
+            .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(Color::Gray)
     }
 }
 
@@ -154,14 +175,7 @@ fn draw_context_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let header_line = Line::from(vec![
         Span::styled(
             " OVPT Unleash ",
-            if state.capabilities.no_color {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            },
+            crate::spaces::theme::ovpt_accent_style(state.capabilities.no_color),
         ),
         Span::raw(format!(
             " {sep} {}",
@@ -321,9 +335,9 @@ const fn help_text() -> &'static str {
     "1..0 : changer d'espace (10 espaces OVPT)\n\
      h / l / Tab : changer de panneau dans l'espace\n\
      j / k / Haut / Bas : defiler / selectionner\n\
-     n / p / r : page / action contextuelle / actualiser daemon\n\
+     n / p / r / Esc : page / pause / actualiser / retour\n\
      / : filtrer | Ctrl+P : palette de commandes (58 groupes PAR-*)\n\
-     e : editeur multiligne | v : Automations Q-20 / Onboarding\n\
+     e : editer | g / v : demarrage guide Q-20 (Overview/Workflows)\n\
      i : ouvrir/fermer inspecteur | q : quitter sans arreter le daemon"
 }
 

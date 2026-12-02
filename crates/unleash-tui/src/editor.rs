@@ -311,6 +311,18 @@ impl TuiEditor {
 
     /// Rend l'éditeur dans `area` avec un curseur visuel explicite et respect du mode `no_color`.
     pub fn render_into(&mut self, area: Rect, buf: &mut Buffer, block: Block<'_>, no_color: bool) {
+        self.render_into_with_ascii(area, buf, block, false, no_color);
+    }
+
+    /// Rend l'éditeur dans `area` en respectant explicitement `--ascii` et `NO_COLOR`.
+    pub fn render_into_with_ascii(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        block: Block<'_>,
+        ascii_only: bool,
+        no_color: bool,
+    ) {
         let inner = block.inner(area);
         block.render(area, buf);
         if inner.height == 0 || inner.width == 0 {
@@ -324,14 +336,15 @@ impl TuiEditor {
             self.scroll_row = self.cursor_line + 1 - visible_rows;
         }
 
+        let gutter_sep = if ascii_only { "|" } else { "│" };
         let mut lines = Vec::with_capacity(visible_rows);
         for row_idx in self.scroll_row..min(self.line_count(), self.scroll_row + visible_rows) {
-            let line_num = format!("{:>3} │ ", row_idx + 1);
+            let line_num = format!("{:>3} {gutter_sep} ", row_idx + 1);
             let content = self.line_string_without_newline(row_idx);
             let num_style = if no_color {
                 Style::default()
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(Color::Gray)
             };
 
             if row_idx == self.cursor_line {
@@ -349,7 +362,7 @@ impl TuiEditor {
                     Style::default().add_modifier(Modifier::REVERSED)
                 } else {
                     Style::default()
-                        .bg(Color::Cyan)
+                        .bg(Color::Yellow)
                         .fg(Color::Black)
                         .add_modifier(Modifier::BOLD)
                 };

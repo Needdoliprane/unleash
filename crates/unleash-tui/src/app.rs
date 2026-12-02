@@ -653,9 +653,9 @@ pub fn apply_backend_update_with_transport(
         }
         BackendUpdate::WorkflowProjects { result } => state.workflows.projects_read(result),
         BackendUpdate::WorkflowPage { ticket, result } => state.workflows.page_read(ticket, result),
-        BackendUpdate::WorkflowDetail { ticket, result } => {
-            state.workflows.detail_read(ticket, result)
-        }
+        BackendUpdate::WorkflowDetail { ticket, result } => state
+            .workflows
+            .detail_read_with_transport(ticket, result, backend_tx),
         BackendUpdate::Disconnected { reason } => {
             state.authority_generation = None;
             state.workflows.disconnect(&reason);
@@ -671,6 +671,14 @@ pub fn apply_backend_update_with_transport(
             None
         }
         other => {
+            if let BackendUpdate::QueryAnswered {
+                operation: operation @ (OperationName::GetRun | OperationName::SearchEvents),
+                ref result,
+                ..
+            } = other
+            {
+                state.workflows.apply_query_answered(operation, result);
+            }
             spaces::apply_update(state, other, backend_tx);
             None
         }

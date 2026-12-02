@@ -17,8 +17,8 @@ use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
     draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
-    step_confirmation,
+    move_index, request_query, resolve_aggregate_id, restore_selection_by_id, split_space_frame,
+    split_wide_columns, step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -233,6 +233,7 @@ impl ReportsState {
                     .and_then(Value::as_array)
                     .or_else(|| result.as_array())
                 {
+                    let previous_id = self.reports.get(self.selected).map(|r| r.report_id.clone());
                     self.reports = arr
                         .iter()
                         .enumerate()
@@ -261,7 +262,12 @@ impl ReportsState {
                             ),
                         })
                         .collect();
-                    self.selected = 0;
+                    restore_selection_by_id(
+                        &self.reports,
+                        previous_id.as_deref(),
+                        &mut self.selected,
+                        |r| r.report_id.as_str(),
+                    );
                     self.load_state = if self.reports.is_empty() {
                         SpaceLoadState::Empty
                     } else {
