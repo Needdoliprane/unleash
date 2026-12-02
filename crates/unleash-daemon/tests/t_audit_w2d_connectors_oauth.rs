@@ -25,13 +25,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
-use unleash_connectors::{EndpointSecurityPolicy, HttpTimeouts, McpAccountProbeConfig};
+use unleash_connectors::{
+    ClientProfile, ConnectorConfig, ConnectorError, ConnectorGrant, ConnectorProvider,
+    ConnectorSecret, EndpointSecurityPolicy, HttpTimeouts, McpAccountProbeConfig,
+    OAuthAuthorizationConfig, OidcIdentityProbeInput, OneDriveConnector, PrincipalSubjectType,
+    ProviderPrincipalBinding, SystemConnectorClock, ValidatedOidcIdentity, refresh_access_token,
+};
 use unleash_daemon::{
     AuthVerifierPort, AuthenticatedSession, Capability, ConnectorOAuthClientConfig,
     ConnectorRuntimeConfig, DaemonConfig, DaemonHandle, DaemonStartOutcome,
     NotionConnectorEndpointConfig, PeerUidAuthVerifier, UnleashDaemon,
 };
-use unleash_domain::{ActorId, CommandId, ProjectId, RequestId, Revision, SecretRef, Sha256Digest};
+use unleash_domain::{
+    ActorId, ClockPort, CommandId, ProjectId, RequestId, Revision, SecretRef, Sha256Digest,
+};
 use unleash_platform::{
     KeyringPort, LocalSecureKeyring, PeerCredentials, UnavailableOsKeyring, effective_uid,
 };
@@ -306,12 +313,17 @@ struct MockProviderState {
     google_scope: String,
     google_refresh_token: String,
     google_access_token: String,
+    google_expected_refresh_token: String,
+    google_expected_access_token: String,
     ms_oid: String,
     ms_tid: String,
     ms_aud: String,
     ms_scope: String,
     ms_refresh_token: String,
     ms_access_token: String,
+    ms_expected_refresh_token: String,
+    ms_expected_access_token: String,
+    ms_userinfo_omit_iss: bool,
     token_error: Option<(u16, Value)>,
     about_override: Option<(u16, Value)>,
     userinfo_override: Option<(u16, Value)>,
@@ -319,9 +331,11 @@ struct MockProviderState {
     notion_override: Option<(u16, Value)>,
     mcp_override: Option<(u16, Value)>,
     expected_notion_version: String,
+    expected_notion_token: String,
     notion_bot_id: String,
     notion_ws_id: String,
     notion_scopes: Vec<String>,
+    expected_mcp_token: String,
     mcp_subject_id: String,
     mcp_issuer: String,
     mcp_ws_id: String,
@@ -338,12 +352,17 @@ impl Default for MockProviderState {
             google_scope: "openid https://www.googleapis.com/auth/drive.readonly".to_owned(),
             google_refresh_token: "rt-google-secret-init-1".to_owned(),
             google_access_token: "at-google-secret-1".to_owned(),
+            google_expected_refresh_token: "rt-google-secret-init-1".to_owned(),
+            google_expected_access_token: "at-google-secret-1".to_owned(),
             ms_oid: "ms-oid-77".to_owned(),
             ms_tid: "ms-tid-7".to_owned(),
             ms_aud: "byo-ms-client-01".to_owned(),
             ms_scope: "openid offline_access https://graph.microsoft.com/Files.Read".to_owned(),
             ms_refresh_token: "rt-ms-secret-init-1".to_owned(),
             ms_access_token: "at-ms-secret-1".to_owned(),
+            ms_expected_refresh_token: "rt-ms-secret-init-1".to_owned(),
+            ms_expected_access_token: "at-ms-secret-1".to_owned(),
+            ms_userinfo_omit_iss: false,
             token_error: None,
             about_override: None,
             userinfo_override: None,
@@ -351,9 +370,11 @@ impl Default for MockProviderState {
             notion_override: None,
             mcp_override: None,
             expected_notion_version: "2022-06-28".to_owned(),
+            expected_notion_token: "tok-notion-sec004".to_owned(),
             notion_bot_id: "bot-notion-alice-1".to_owned(),
             notion_ws_id: "ws-notion-1".to_owned(),
             notion_scopes: vec!["read_content".to_owned()],
+            expected_mcp_token: "tok-mcp-sec004".to_owned(),
             mcp_subject_id: "svc-mcp-docs-1".to_owned(),
             mcp_issuer: "https://mcp.example.internal".to_owned(),
             mcp_ws_id: "ws-mcp-1".to_owned(),
@@ -481,6 +502,30 @@ impl Drop for MockOAuthProviderServer {
     }
 }
 
+fn has_exact_bearer(req: &CapturedHttpRequest, expected_token: &str) -> bool {
+    !expected_token.is_empty()
+        && req
+            .headers
+            .get("authorization")
+            .and_then(|val| val.strip_prefix("Bearer "))
+            == Some(expected_token)
+}
+
+fn sync_issued_tokens(state_mutex: &Mutex<MockProviderState>, is_google: bool) {
+    let mut guard = state_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    if is_google {
+        let access = guard.google_access_token.clone();
+        let refresh = guard.google_refresh_token.clone();
+        guard.google_expected_access_token = access;
+        guard.google_expected_refresh_token = refresh;
+    } else {
+        let access = guard.ms_access_token.clone();
+        let refresh = guard.ms_refresh_token.clone();
+        guard.ms_expected_access_token = access;
+        guard.ms_expected_refresh_token = refresh;
+    }
+}
+
 fn route_mock_provider(
     req: &CapturedHttpRequest,
     state_mutex: &Mutex<MockProviderState>,
@@ -538,9 +583,7 @@ fn route_mock_provider(
                 }
             }
             let nonce = format!("nonce-from-auth-or-bound:{code}");
-            // Note: tests pass nonce dynamically via set or match caller's session nonce if needed.
-            // Better: caller passes expected nonce? Look: OAuth /token doesn't receive nonce in RFC 6749!
-            // Instead the AS associates nonce with `code`; in test we record `code -> nonce` alongside challenge!
+            // AS associates nonce with `code` from test challenge map.
             let nonce_val = st
                 .expected_code_challenges
                 .get(&format!("nonce:{code}"))
@@ -567,6 +610,7 @@ fn route_mock_provider(
                 })
             };
             let id_token = auth.sign_jwt(&claims);
+            sync_issued_tokens(state_mutex, is_google);
             return (
                 200,
                 json!({
@@ -581,6 +625,22 @@ fn route_mock_provider(
         }
 
         if grant_type == "refresh_token" {
+            let expected_rt = if is_google {
+                &st.google_expected_refresh_token
+            } else {
+                &st.ms_expected_refresh_token
+            };
+            if expected_rt.is_empty()
+                || form.get("refresh_token").map(String::as_str) != Some(expected_rt.as_str())
+            {
+                return (
+                    400,
+                    json!({
+                        "error": "invalid_grant",
+                        "error_description": "wrong or stale refresh_token"
+                    }),
+                );
+            }
             let exp = now_epoch_secs() + 3600;
             let claims = if is_google {
                 json!({
@@ -600,6 +660,7 @@ fn route_mock_provider(
                 })
             };
             let id_token = auth.sign_jwt(&claims);
+            sync_issued_tokens(state_mutex, is_google);
             return (
                 200,
                 json!({
@@ -616,6 +677,9 @@ fn route_mock_provider(
     }
 
     if path == "/drive/v3/about" {
+        if !has_exact_bearer(req, &st.google_expected_access_token) {
+            return (401, json!({"error": "unauthorized"}));
+        }
         if let Some(ov) = st.about_override {
             return ov;
         }
@@ -629,6 +693,9 @@ fn route_mock_provider(
     }
 
     if path == "/google/userinfo" {
+        if !has_exact_bearer(req, &st.google_expected_access_token) {
+            return (401, json!({"error": "unauthorized"}));
+        }
         if let Some(ov) = st.userinfo_override {
             return ov;
         }
@@ -643,6 +710,9 @@ fn route_mock_provider(
     }
 
     if path == "/graph/v1.0/me" {
+        if !has_exact_bearer(req, &st.ms_expected_access_token) {
+            return (401, json!({"error": "unauthorized"}));
+        }
         if let Some(ov) = st.graph_me_override {
             return ov;
         }
@@ -658,22 +728,37 @@ fn route_mock_provider(
     }
 
     if path == "/ms/userinfo" {
+        if !has_exact_bearer(req, &st.ms_expected_access_token) {
+            return (401, json!({"error": "unauthorized"}));
+        }
         if let Some(ov) = st.userinfo_override {
             return ov;
         }
-        return (
-            200,
-            json!({
-                "sub": "opaque-ms-sub",
-                "oid": st.ms_oid,
-                "tid": st.ms_tid,
-                "iss": format!("https://login.microsoftonline.com/{}/v2.0", st.ms_tid),
-                "scope": st.ms_scope
-            }),
-        );
+        let mut body = json!({
+            "sub": "opaque-ms-sub",
+            "oid": st.ms_oid,
+            "tid": st.ms_tid,
+            "scope": st.ms_scope
+        });
+        if !st.ms_userinfo_omit_iss {
+            body.as_object_mut().unwrap().insert(
+                "iss".to_owned(),
+                json!(format!(
+                    "https://login.microsoftonline.com/{}/v2.0",
+                    st.ms_tid
+                )),
+            );
+        }
+        return (200, body);
     }
 
     if path == "/notion/v1/users/me" {
+        if !has_exact_bearer(req, &st.expected_notion_token) {
+            return (
+                401,
+                json!({"code": "unauthorized", "message": "invalid bearer"}),
+            );
+        }
         if req.headers.get("notion-version").map(String::as_str)
             != Some(st.expected_notion_version.as_str())
         {
@@ -698,6 +783,9 @@ fn route_mock_provider(
     }
 
     if path == "/mcp/probe" {
+        if !has_exact_bearer(req, &st.expected_mcp_token) {
+            return (401, json!({"error": "unauthorized"}));
+        }
         if let Some(ov) = st.mcp_override {
             return ov;
         }
@@ -1044,6 +1132,30 @@ async fn audit_fun006_unconfigured_oauth_clients_and_non_pkce_providers_fail_clo
         );
     }
 
+    // PKCE providers (GoogleDrive / MicrosoftGraph) reject secret_ref auth_mode fail-closed
+    for (idx, prov) in ["google_drive", "microsoft_graph"].iter().enumerate() {
+        let err_sref = assert_ipc_error(
+            cli.send_command(&cmd_env(
+                &cli,
+                0xA020 + u128::try_from(idx).unwrap(),
+                Uuid::from_u128(0xA001_0020 + u128::try_from(idx).unwrap()),
+                Revision::INITIAL,
+                "ConnectAccount",
+                json!({
+                    "provider": prov,
+                    "auth_mode": "secret_ref",
+                    "secret_ref_id": format!("sec-rejected-{idx}")
+                }),
+            ))
+            .await,
+            ErrorCode::InvalidArgument,
+        );
+        assert_eq!(
+            err_sref.reason_code,
+            Some(ReasonCode::InvalidRuleParameters)
+        );
+    }
+
     drop(cli);
     handle.shutdown_graceful("fail-closed done").await.unwrap();
 }
@@ -1318,6 +1430,32 @@ async fn audit_fun006_google_and_onedrive_real_pkce_e2e_restart_and_secret_hygie
     // Rotated refresh token stored into KeyringPort before usage
     let rotated = keyring.load(&SecretRef::new(&opaque_ref).unwrap()).unwrap();
     assert_eq!(rotated.expose_secret(), "rt-google-rotated-2");
+
+    // Stale pre-rotation refresh_token must now be rejected (HTTP 400 invalid_grant -> Unauthorized)
+    let stale_oauth_cfg = OAuthAuthorizationConfig {
+        provider: ConnectorProvider::GoogleDrive,
+        client_profile: ClientProfile::OvptOfficial,
+        client_id: "ovpt-test-google-client".to_owned(),
+        public_client_credential: None,
+        authorization_endpoint: format!("{}/google/oauth2/v2/auth", mock.base_url),
+        token_endpoint: format!("{}/google/token", mock.base_url),
+        redirect_uri: "http://127.0.0.1:43210/callback".to_owned(),
+        scopes: vec!["drive.readonly".to_owned()],
+        security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
+        timeouts: HttpTimeouts::default(),
+    };
+    let stale_err = refresh_access_token(
+        &stale_oauth_cfg,
+        &ConnectorSecret::new("rt-google-secret-init-1"),
+        None,
+        SystemConnectorClock.now_ms(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(stale_err, ConnectorError::Unauthorized { .. }),
+        "expected Unauthorized on stale refresh_token, got {stale_err:?}"
+    );
 
     // DisconnectAccount deletes keyring secret cleanly
     cli2.send_command(&cmd_env(
@@ -1689,10 +1827,175 @@ async fn audit_fun006_cancel_abort_expiry_denied_and_identity_mismatch_on_reconn
     h_exp.shutdown_graceful("ttl done").await.unwrap();
 }
 
+async fn exercise_direct_onedrive_verify(mock: &MockOAuthProviderServer) {
+    let conn = OneDriveConnector::new(ConnectorConfig::for_loopback_test(
+        format!("{}/graph/v1.0", mock.base_url),
+        Arc::new(SystemConnectorClock),
+    ))
+    .unwrap();
+    let req_scopes = vec!["Files.Read".to_owned()];
+    let scope_set: std::collections::BTreeSet<String> = req_scopes.iter().cloned().collect();
+    let base_probe = OidcIdentityProbeInput {
+        verified_oidc_identity: None,
+        userinfo_endpoint: Some(format!("{}/ms/userinfo", mock.base_url)),
+        expected_issuer: None,
+        token_observed_scopes: Vec::new(),
+    };
+
+    // Wrong Bearer token rejected with HTTP 401 -> Unauthorized
+    let grant_wrong = ConnectorGrant::new(
+        "ms-direct-probe",
+        ConnectorProvider::OneDrive,
+        scope_set.clone(),
+        std::collections::BTreeSet::new(),
+        true,
+        ConnectorSecret::new("at-wrong-bearer"),
+    )
+    .unwrap();
+    let err_401 = conn
+        .verify_account(&grant_wrong, &req_scopes, &base_probe)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_401, ConnectorError::Unauthorized { .. }),
+        "expected Unauthorized on wrong Bearer, got {err_401:?}"
+    );
+
+    let grant_ok = ConnectorGrant::new(
+        "ms-direct-probe",
+        ConnectorProvider::OneDrive,
+        scope_set,
+        std::collections::BTreeSet::new(),
+        true,
+        ConnectorSecret::new("at-ms-secret-1"),
+    )
+    .unwrap();
+
+    // Graph /me 503 -> TransportUnavailable (daemon maps to AccessUnverified)
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .graph_me_override = Some((503, json!({"error": "service_unavailable"})));
+    }
+    let err_503 = conn
+        .verify_account(&grant_ok, &req_scopes, &base_probe)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_503,
+            ConnectorError::TransportUnavailable { .. } | ConnectorError::AccessUnverified { .. }
+        ),
+        "expected TransportUnavailable/AccessUnverified on 503, got {err_503:?}"
+    );
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .graph_me_override = None;
+    }
+
+    // Missing Files.Read scope -> ScopeDenied (daemon maps to AccessUnverified)
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        "openid offline_access User.Read".clone_into(&mut st.ms_scope);
+    }
+    let err_scope = conn
+        .verify_account(&grant_ok, &req_scopes, &base_probe)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_scope, ConnectorError::ScopeDenied { .. }),
+        "expected ScopeDenied without Files.Read, got {err_scope:?}"
+    );
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        "openid offline_access https://graph.microsoft.com/Files.Read".clone_into(&mut st.ms_scope);
+    }
+
+    // Graph /me oid diverges from /ms/userinfo -> AccountIdentityMismatch
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .graph_me_override = Some((
+            200,
+            json!({
+                "id": "ms-oid-other-me",
+                "oid": "ms-oid-other-me",
+                "tid": "ms-tid-7",
+                "scope": "https://graph.microsoft.com/Files.Read"
+            }),
+        ));
+    }
+    let err_mis = conn
+        .verify_account(&grant_ok, &req_scopes, &base_probe)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_mis, ConnectorError::AccountIdentityMismatch { .. }),
+        "expected AccountIdentityMismatch on /me vs /userinfo, got {err_mis:?}"
+    );
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .graph_me_override = None;
+    }
+
+    // /ms/userinfo omits `iss` -> falls back to verified_oidc_identity.issuer
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ms_userinfo_omit_iss = true;
+    }
+    let custom_iss = "https://custom-idp.example/ms-tid-7/v2.0";
+    let custom_binding = ProviderPrincipalBinding::new(
+        ConnectorProvider::OneDrive,
+        custom_iss,
+        PrincipalSubjectType::User,
+        "ms-oid-77",
+        Some("ms-tid-7".to_owned()),
+    )
+    .unwrap();
+    let probe_fallback = OidcIdentityProbeInput {
+        verified_oidc_identity: Some(ValidatedOidcIdentity {
+            binding: custom_binding,
+            subject: "ms-oid-77".to_owned(),
+            tenant_id: Some("ms-tid-7".to_owned()),
+            issuer: custom_iss.to_owned(),
+            expires_at_secs: now_epoch_secs() + 3600,
+        }),
+        userinfo_endpoint: Some(format!("{}/ms/userinfo", mock.base_url)),
+        expected_issuer: None,
+        token_observed_scopes: Vec::new(),
+    };
+    let obs_ok = conn
+        .verify_account(&grant_ok, &req_scopes, &probe_fallback)
+        .await
+        .unwrap();
+    assert_eq!(obs_ok.binding.issuer, custom_iss);
+    assert_eq!(obs_ok.binding.subject_id, "ms-oid-77");
+    assert_eq!(
+        obs_ok.binding.tenant_or_workspace_id.as_deref(),
+        Some("ms-tid-7")
+    );
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ms_userinfo_omit_iss = false;
+    }
+}
+
 #[tokio::test]
 async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_all_providers() {
     let authority = Arc::new(RsaOidcAuthority::new("k-rsa-sec004"));
     let mock = MockOAuthProviderServer::start(authority).await;
+    exercise_direct_onedrive_verify(&mock).await;
+
     let data = local_test_dir("w2d-sec004-dat").unwrap();
     let rdv = local_test_dir("w2d-sec004-rdv").unwrap();
     let keyring = Arc::new(LocalSecureKeyring::new());
@@ -1823,6 +2126,8 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
             )
         })
         .collect();
+    let n_acc_str = n_acc.to_string();
+    let m_acc_str = m_acc.to_string();
     tokio::task::spawn_blocking(move || {
         let store = UnleashStore::open(sc).unwrap();
         store
@@ -1851,6 +2156,17 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
                         rusqlite::params![aid, pk, cp, pr, iss, st, sid, tid, digest, sec_id, scopes, state, now.as_i64()],
                     )?;
                 }
+                // Additional bound secret_references for reconnect identity-mismatch checks
+                for (sec_id, opaque, aid) in [
+                    ("sec-n-rot", "keychain://ovpt/test/sec-n-rot", n_acc_str),
+                    ("sec-m-rot", "keychain://ovpt/test/sec-m-rot", m_acc_str),
+                ] {
+                    tx.execute(
+                        "INSERT INTO secret_references(secret_ref_id,opaque_secret_ref,namespace,purpose,secret_kind,target_kind,target_id,scope_kind,scope_id,backend_kind,status,revision,created_at_ms,updated_at_ms)
+                         VALUES(?1,?2,'connectors','connector_auth','api_token','connector',?3,'user','default','local_keyring','active',1,?4,?4)",
+                        rusqlite::params![sec_id, opaque, aid, now.as_i64()],
+                    )?;
+                }
                 Ok(())
             })
             .unwrap();
@@ -1859,12 +2175,14 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
 
-    // Seed keyring for g, ms, m (intentionally omit n initially to prove missing-keyring = AuthRequired!)
+    // Seed keyring for g, ms, m, m_mis, and reconnect secrets (omit n initially for missing-keyring check)
     for (opaque, val) in [
         ("keychain://ovpt/test/sec-d-g", "rt-g-sec004"),
         ("keychain://ovpt/test/sec-d-ms", "rt-ms-sec004"),
         ("keychain://ovpt/test/sec-d-m", "tok-mcp-sec004"),
         ("keychain://ovpt/test/sec-d-mm", "tok-mm-sec004"),
+        ("keychain://ovpt/test/sec-n-rot", "tok-notion-recon-2"),
+        ("keychain://ovpt/test/sec-m-rot", "tok-mcp-recon-2"),
     ] {
         keyring
             .store(
@@ -1872,6 +2190,13 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
                 SecretString::new(val.into()),
             )
             .unwrap();
+    }
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.google_expected_refresh_token = "rt-g-sec004".to_owned();
+        st.ms_expected_refresh_token = "rt-ms-sec004".to_owned();
+        st.expected_notion_token = "tok-notion-sec004".to_owned();
+        st.expected_mcp_token = "tok-mm-sec004".to_owned();
     }
 
     let handle = start_daemon_with_cfg(
@@ -1933,7 +2258,8 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         ConnectorAccountState::AuthRequired
     );
 
-    // Insert Notion token into keyring, then test 503 unreachable -> AccessUnverified (rev -> 3)
+    // Insert Notion token into keyring, test 503 unreachable -> AccessUnverified (rev -> 3),
+    // then wrong Bearer -> AuthRequired (rev -> 4)
     keyring
         .store(
             &SecretRef::new("keychain://ovpt/test/sec-d-n").unwrap(),
@@ -1963,6 +2289,32 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         ConnectorAccountState::AccessUnverified
     );
 
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.notion_override = None;
+        st.expected_notion_token = "tok-notion-different".to_owned();
+    }
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD005_0001,
+        n_acc,
+        Revision::new(3),
+        "TestConnectorAccount",
+        json!({ "connector_account_id": n_acc.to_string(), "provider": "notion" }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        get_account(&mut cli, &n_acc.to_string(), 0xD005_0002)
+            .await
+            .status,
+        ConnectorAccountState::AuthRequired
+    );
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        "tok-notion-sec004".clone_into(&mut st.expected_notion_token);
+    }
+
     // 2. IdentityMismatch account on unreachable MCP probe stays IdentityMismatch (never masked to AccessUnverified!)
     {
         mock.state
@@ -1986,6 +2338,11 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
             .status,
         ConnectorAccountState::IdentityMismatch
     );
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.mcp_override = None;
+        st.expected_mcp_token = "tok-mcp-sec004".to_owned();
+    }
 
     // 3. Google Drive with downgraded scopes (drive.metadata.readonly < drive.readonly) stays AccessUnverified
     {
@@ -2037,16 +2394,217 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     );
     keyring.unlock();
 
-    // 5. Wrong identity on OneDrive -> IdentityMismatch (rev -> 2)
+    // 5. OneDrive full verification matrix via Daemon IPC:
+    // 5a: Graph /me 503 -> AccessUnverified (rev -> 2)
     {
-        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.ms_oid = "ms-oid-wrong-intruder".to_owned();
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .graph_me_override = Some((503, json!({"error": "down"})));
     }
     cli.send_command(&cmd_env(
         &cli,
-        0xD012,
+        0xD012_0001,
         ms_acc,
         Revision::new(1),
+        "TestConnectorAccount",
+        json!({ "connector_account_id": ms_acc.to_string(), "provider": "microsoft_graph" }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        get_account(&mut cli, &ms_acc.to_string(), 0xD012_0002)
+            .await
+            .status,
+        ConnectorAccountState::AccessUnverified
+    );
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .graph_me_override = None;
+    }
+
+    // 5b: Missing Files.Read scope -> AccessUnverified (rev -> 3)
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        "openid offline_access User.Read".clone_into(&mut st.ms_scope);
+    }
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD012_0003,
+        ms_acc,
+        Revision::new(2),
+        "TestConnectorAccount",
+        json!({ "connector_account_id": ms_acc.to_string(), "provider": "microsoft_graph" }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        get_account(&mut cli, &ms_acc.to_string(), 0xD012_0004)
+            .await
+            .status,
+        ConnectorAccountState::AccessUnverified
+    );
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.ms_scope = "openid offline_access https://graph.microsoft.com/Files.Read".to_owned();
+        st.ms_userinfo_omit_iss = true;
+    }
+
+    // 5c: Healthy OneDrive with userinfo omitting `iss` recovers to Active via id_token issuer fallback (rev -> 4)
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD012_0005,
+        ms_acc,
+        Revision::new(3),
+        "TestConnectorAccount",
+        json!({ "connector_account_id": ms_acc.to_string(), "provider": "microsoft_graph" }),
+    ))
+    .await
+    .unwrap();
+    let ms_active = get_account(&mut cli, &ms_acc.to_string(), 0xD012_0006).await;
+    assert_eq!(ms_active.status, ConnectorAccountState::Active);
+    assert_eq!(
+        ms_active.principal_issuer,
+        "https://login.microsoftonline.com/ms-tid-7/v2.0"
+    );
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ms_userinfo_omit_iss = false;
+    }
+
+    // 5d: Configure active watch on ms_acc, then trigger /graph/v1.0/me mismatch -> IdentityMismatch (rev -> 5) & pauses watch!
+    let ms_watch_id = Uuid::from_u128(0xD110_0001);
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD012_0007,
+        ms_watch_id,
+        Revision::INITIAL,
+        "ConfigureWatch",
+        json!({
+            "connector_account_id": ms_acc.to_string(),
+            "scope": { "root": "/" },
+            "poll_interval_s": 60,
+            "state": "active"
+        }),
+    ))
+    .await
+    .unwrap();
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .graph_me_override = Some((
+            200,
+            json!({
+                "id": "ms-oid-wrong-me",
+                "oid": "ms-oid-wrong-me",
+                "tid": "ms-tid-7",
+                "scope": "https://graph.microsoft.com/Files.Read"
+            }),
+        ));
+    }
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD012_0008,
+        ms_acc,
+        Revision::new(4),
+        "TestConnectorAccount",
+        json!({ "connector_account_id": ms_acc.to_string(), "provider": "microsoft_graph" }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        get_account(&mut cli, &ms_acc.to_string(), 0xD012_0009)
+            .await
+            .status,
+        ConnectorAccountState::IdentityMismatch
+    );
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .graph_me_override = None;
+    }
+
+    // 5e: Recover ms_acc (rev -> 6), re-activate ms_watch_id (rev 2 -> 3), then trigger /ms/userinfo mismatch (rev -> 7)!
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD012_000A,
+        ms_acc,
+        Revision::new(5),
+        "TestConnectorAccount",
+        json!({ "connector_account_id": ms_acc.to_string(), "provider": "microsoft_graph" }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        get_account(&mut cli, &ms_acc.to_string(), 0xD012_000B)
+            .await
+            .status,
+        ConnectorAccountState::Active
+    );
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD012_000C,
+        ms_watch_id,
+        Revision::new(2),
+        "ConfigureWatch",
+        json!({
+            "connector_account_id": ms_acc.to_string(),
+            "scope": { "root": "/" },
+            "poll_interval_s": 60,
+            "state": "active"
+        }),
+    ))
+    .await
+    .unwrap();
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .userinfo_override = Some((
+            200,
+            json!({
+                "sub": "opaque-ms-sub",
+                "oid": "ms-oid-wrong-ui",
+                "tid": "ms-tid-7",
+                "iss": "https://login.microsoftonline.com/ms-tid-7/v2.0",
+                "scope": "https://graph.microsoft.com/Files.Read"
+            }),
+        ));
+    }
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD012_000D,
+        ms_acc,
+        Revision::new(6),
+        "TestConnectorAccount",
+        json!({ "connector_account_id": ms_acc.to_string(), "provider": "microsoft_graph" }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        get_account(&mut cli, &ms_acc.to_string(), 0xD012_000E)
+            .await
+            .status,
+        ConnectorAccountState::IdentityMismatch
+    );
+    {
+        mock.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .userinfo_override = None;
+    }
+    // 5f: Recover ms_acc cleanly back to Active (rev -> 8)
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD012_000F,
+        ms_acc,
+        Revision::new(7),
         "TestConnectorAccount",
         json!({ "connector_account_id": ms_acc.to_string(), "provider": "microsoft_graph" }),
     ))
@@ -2056,10 +2614,10 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         get_account(&mut cli, &ms_acc.to_string(), 0xD013)
             .await
             .status,
-        ConnectorAccountState::IdentityMismatch
+        ConnectorAccountState::Active
     );
 
-    // 6. Restore healthy attributed responses across Google, Notion, MCP -> Active!
+    // 6. Restore healthy attributed responses across Google, Notion, MCP (plus wrong Bearer check on MCP) -> Active!
     {
         let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.google_scope = "openid https://www.googleapis.com/auth/drive.readonly".to_owned();
@@ -2092,7 +2650,7 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
             &cli,
             0xD022,
             n_acc,
-            Revision::new(3),
+            Revision::new(4),
             "TestConnectorAccount",
             json!({ "connector_account_id": n_acc.to_string(), "provider": "notion" }),
         ))
@@ -2108,12 +2666,37 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     );
     assert_eq!(n_proj.provider, ConnectorProviderKind::Notion);
 
+    // Wrong Bearer on MCP -> AuthRequired (rev 1 -> 2), then matching Bearer -> Active (rev 2 -> 3)
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        "tok-mcp-wrong".clone_into(&mut st.expected_mcp_token);
+    }
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD024_0001,
+        m_acc,
+        Revision::new(1),
+        "TestConnectorAccount",
+        json!({ "connector_account_id": m_acc.to_string(), "provider": "mcp" }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        get_account(&mut cli, &m_acc.to_string(), 0xD024_0002)
+            .await
+            .status,
+        ConnectorAccountState::AuthRequired
+    );
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        "tok-mcp-sec004".clone_into(&mut st.expected_mcp_token);
+    }
     let _ = cli
         .send_command(&cmd_env(
             &cli,
             0xD024,
             m_acc,
-            Revision::new(1),
+            Revision::new(2),
             "TestConnectorAccount",
             json!({ "connector_account_id": m_acc.to_string(), "provider": "mcp" }),
         ))
@@ -2124,12 +2707,151 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     assert_eq!(m_proj.principal_issuer, "https://mcp.example.internal");
     assert_eq!(m_proj.principal_subject_id, "svc-mcp-docs-1");
 
-    // 7. 403 revocation on Notion -> AccessRevoked sticky
+    // 7A. Notion & MCP ConnectAccount(secret_ref_id) reconnect identity mismatch transitions atomically to IdentityMismatch,
+    // pauses active watches, preserves immutable binding & secret_ref_id, and replays deterministically!
+    let n_watch_id = Uuid::from_u128(0xD110_0002);
+    let m_watch_id = Uuid::from_u128(0xD110_0003);
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD026,
+        n_watch_id,
+        Revision::INITIAL,
+        "ConfigureWatch",
+        json!({
+            "connector_account_id": n_acc.to_string(),
+            "scope": { "root": "/" },
+            "poll_interval_s": 60,
+            "state": "active"
+        }),
+    ))
+    .await
+    .unwrap();
+    cli.send_command(&cmd_env(
+        &cli,
+        0xD027,
+        m_watch_id,
+        Revision::INITIAL,
+        "ConfigureWatch",
+        json!({
+            "connector_account_id": m_acc.to_string(),
+            "scope": { "root": "/" },
+            "poll_interval_s": 60,
+            "state": "active"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    // Notion reconnect mismatch
     {
-        mock.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .notion_override = Some((
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.expected_notion_token = "tok-notion-recon-2".to_owned();
+        st.notion_bot_id = "bot-notion-attacker".to_owned();
+    }
+    let n_recon_cmd = cmd_env(
+        &cli,
+        0xD028,
+        Uuid::from_u128(0xD120_0001),
+        r_n_ok.new_revision,
+        "ConnectAccount",
+        json!({
+            "provider": "notion",
+            "account_id": n_acc.to_string(),
+            "auth_mode": "secret_ref",
+            "secret_ref_id": "sec-n-rot"
+        }),
+    );
+    let n_mis_err = assert_ipc_error(
+        cli.send_command(&n_recon_cmd).await,
+        ErrorCode::CapabilityDenied,
+    );
+    assert_eq!(
+        n_mis_err.reason_code,
+        Some(ReasonCode::AccountIdentityMismatch)
+    );
+
+    let n_after_mis = get_account(&mut cli, &n_acc.to_string(), 0xD028_0001).await;
+    assert_eq!(n_after_mis.status, ConnectorAccountState::IdentityMismatch);
+    assert_eq!(n_after_mis.principal_subject_id, "bot-notion-alice-1");
+    assert_eq!(n_after_mis.secret_ref_id.as_deref(), Some("sec-d-n"));
+    assert_eq!(n_after_mis.revision, 6);
+
+    let mut n_recon_replay = n_recon_cmd.clone();
+    n_recon_replay.request_id = RequestId::from_u128(0xD028_0002);
+    let n_replay_err = assert_ipc_error(
+        cli.send_command(&n_recon_replay).await,
+        ErrorCode::CapabilityDenied,
+    );
+    assert_eq!(
+        n_replay_err.reason_code,
+        Some(ReasonCode::AccountIdentityMismatch)
+    );
+
+    let mut n_recon_conflict = n_recon_cmd.clone();
+    n_recon_conflict.request_id = RequestId::from_u128(0xD028_0003);
+    n_recon_conflict.payload = serde_json::from_value(json!({
+        "provider": "notion",
+        "account_id": n_acc.to_string(),
+        "auth_mode": "secret_ref",
+        "secret_ref_id": "sec-d-n"
+    }))
+    .unwrap();
+    assert_ipc_error(
+        cli.send_command(&n_recon_conflict).await,
+        ErrorCode::IdempotencyConflict,
+    );
+
+    // MCP reconnect mismatch
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.expected_mcp_token = "tok-mcp-recon-2".to_owned();
+        st.mcp_subject_id = "svc-mcp-attacker".to_owned();
+    }
+    let m_recon_cmd = cmd_env(
+        &cli,
+        0xD029,
+        Uuid::from_u128(0xD120_0002),
+        Revision::new(m_proj.revision),
+        "ConnectAccount",
+        json!({
+            "provider": "mcp",
+            "account_id": m_acc.to_string(),
+            "auth_mode": "secret_ref",
+            "secret_ref_id": "sec-m-rot"
+        }),
+    );
+    let m_mis_err = assert_ipc_error(
+        cli.send_command(&m_recon_cmd).await,
+        ErrorCode::CapabilityDenied,
+    );
+    assert_eq!(
+        m_mis_err.reason_code,
+        Some(ReasonCode::AccountIdentityMismatch)
+    );
+
+    let m_after_mis = get_account(&mut cli, &m_acc.to_string(), 0xD029_0001).await;
+    assert_eq!(m_after_mis.status, ConnectorAccountState::IdentityMismatch);
+    assert_eq!(m_after_mis.principal_subject_id, "svc-mcp-docs-1");
+    assert_eq!(m_after_mis.secret_ref_id.as_deref(), Some("sec-d-m"));
+    assert_eq!(m_after_mis.revision, 4);
+
+    let mut m_recon_replay = m_recon_cmd.clone();
+    m_recon_replay.request_id = RequestId::from_u128(0xD029_0002);
+    let m_replay_err = assert_ipc_error(
+        cli.send_command(&m_recon_replay).await,
+        ErrorCode::CapabilityDenied,
+    );
+    assert_eq!(
+        m_replay_err.reason_code,
+        Some(ReasonCode::AccountIdentityMismatch)
+    );
+
+    // Restore Notion identity & verify 403 revocation on Notion -> AccessRevoked sticky
+    {
+        let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.expected_notion_token = "tok-notion-sec004".to_owned();
+        st.notion_bot_id = "bot-notion-alice-1".to_owned();
+        st.notion_override = Some((
             403,
             json!({"code": "restricted_resource", "message": "revoked"}),
         ));
@@ -2138,7 +2860,7 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         &cli,
         0xD030,
         n_acc,
-        r_n_ok.new_revision,
+        Revision::new(n_after_mis.revision),
         "TestConnectorAccount",
         json!({ "connector_account_id": n_acc.to_string(), "provider": "notion" }),
     ))
@@ -2198,8 +2920,52 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     drop(cli);
     handle.shutdown_graceful("sec004 done").await.unwrap();
 
-    // UnavailableOsKeyring + unconfigured mcp_probe never promote Mcp from local secret_references,
-    // and ConnectAccount(notion) fails closed when keyring is unavailable!
+    // Verify SQLite watch pauses and rejected receipts from IdentityMismatch transitions
+    let mut sc_check = StoreConfig::new(data.path());
+    sc_check.owner_uid = effective_uid();
+    let watch_ids = [
+        ms_watch_id.to_string(),
+        n_watch_id.to_string(),
+        m_watch_id.to_string(),
+    ];
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(sc_check).unwrap();
+        store
+            .read_snapshot(|conn, _| {
+                for wid in &watch_ids {
+                    let st_watch: String = conn.query_row(
+                        "SELECT state FROM connector_watches WHERE watch_id = ?1",
+                        [wid],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(
+                        st_watch, "paused",
+                        "active watch {wid} must be paused on IdentityMismatch"
+                    );
+                }
+                let paused_events: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM events
+                      WHERE event_type = 'ConnectorWatchConfigured'
+                        AND payload_json LIKE '%\"state\":\"paused\"%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(paused_events >= 4, "expected >=4 watch pause events, got {paused_events}");
+                let rejected_cnt: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM command_receipts WHERE command_type = 'ConnectAccount' AND state = 'rejected'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(rejected_cnt, 2, "expected 2 rejected secret_ref reconnect receipts");
+                Ok(())
+            })
+            .unwrap();
+        store.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+
+    // 9. UnavailableOsKeyring AND LocalSecureKeyring without mcp_probe both fail closed for Mcp & Notion
     let data_unavail = local_test_dir("w2d-unavail-dat").unwrap();
     let rdv_unavail = local_test_dir("w2d-unavail-rdv").unwrap();
     let h_u = start_daemon_with_cfg(
@@ -2210,22 +2976,16 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         proj_a,
     )
     .await;
-    let mut cli_u = UnleashClient::connect(ClientConfig::new(
-        h_u.socket_path().to_path_buf(),
-        ClientKind::Cli,
-        "w2d-unavail",
-    ))
-    .await
-    .unwrap();
-    let mcp_u = Uuid::from_u128(0xD200_0001);
-    let notion_u = Uuid::from_u128(0xD200_0002);
-    drop(cli_u);
     h_u.shutdown_graceful("seed unavail").await.unwrap();
 
+    let mcp_u = Uuid::from_u128(0xD200_0001);
+    let notion_u = Uuid::from_u128(0xD200_0002);
+    let mcp_u_mis = Uuid::from_u128(0xD200_0003);
     let mut sc_u = StoreConfig::new(data_unavail.path());
     sc_u.owner_uid = effective_uid();
     let acc_u_str = mcp_u.to_string();
     let notion_u_str = notion_u.to_string();
+    let mcp_u_mis_str = mcp_u_mis.to_string();
     tokio::task::spawn_blocking(move || {
         let store = UnleashStore::open(sc_u).unwrap();
         store
@@ -2240,6 +3000,25 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
                      VALUES('sec-u-notion','sec-u-notion','connectors','connector_auth','api_token','connector',?1,'user','default','local_keyring','active',1,?2,?2)",
                     rusqlite::params![notion_u_str, now.as_i64()],
                 )?;
+                tx.execute(
+                    "INSERT INTO secret_references(secret_ref_id,opaque_secret_ref,namespace,purpose,secret_kind,target_kind,target_id,scope_kind,scope_id,backend_kind,status,revision,created_at_ms,updated_at_ms)
+                     VALUES('sec-u-mcp-mis','sec-u-mcp-mis','connectors','connector_auth','api_token','connector',?1,'user','default','local_keyring','active',1,?2,?2)",
+                    rusqlite::params![mcp_u_mis_str, now.as_i64()],
+                )?;
+                let mis_digest = unleash_protocol::canonical_sha256(&json!({
+                    "provider_kind": "mcp",
+                    "principal_issuer": "https://mcp.example.internal",
+                    "principal_subject_type": "service",
+                    "principal_subject_id": "svc-mcp-docs-1",
+                    "tenant_or_workspace_id": "ws-mcp-1",
+                }))
+                .unwrap()
+                .as_prefixed_str();
+                tx.execute(
+                    "INSERT INTO connector_accounts(connector_account_id,provider_kind,client_profile,profile_ref,principal_issuer,principal_subject_type,principal_subject_id,tenant_or_workspace_id,binding_digest,auth_generation,secret_ref_id,consented_scopes_json,state,revision,created_at_ms,updated_at_ms)
+                     VALUES(?1,'mcp','internal_token',NULL,'https://mcp.example.internal','service','svc-mcp-docs-1','ws-mcp-1',?2,1,'sec-u-mcp-mis','[\"read:metadata\"]','identity_mismatch',1,?3,?3)",
+                    rusqlite::params![mcp_u_mis_str, mis_digest, now.as_i64()],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -2248,6 +3027,7 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
 
+    // 9A: UnavailableOsKeyring rejects BOTH Notion AND MCP ConnectAccount fail-closed
     let h_u2 = start_daemon_with_cfg(
         data_unavail.path(),
         rdv_unavail.path(),
@@ -2256,18 +3036,104 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         proj_a,
     )
     .await;
-    cli_u = UnleashClient::connect(ClientConfig::new(
+    let mut cli_u = UnleashClient::connect(ClientConfig::new(
         h_u2.socket_path().to_path_buf(),
         ClientKind::Cli,
         "w2d-unavail2",
     ))
     .await
     .unwrap();
-    assert_ipc_error(
-        cli_u
+    for (idx, (prov, agg, sec)) in [
+        ("notion", notion_u, "sec-u-notion"),
+        ("mcp", mcp_u, "sec-u-mcp"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let err = assert_ipc_error(
+            cli_u
+                .send_command(&cmd_env(
+                    &cli_u,
+                    0xD200 + u128::try_from(idx).unwrap(),
+                    agg,
+                    Revision::INITIAL,
+                    "ConnectAccount",
+                    json!({
+                        "provider": prov,
+                        "auth_mode": "secret_ref",
+                        "secret_ref_id": sec
+                    }),
+                ))
+                .await,
+            ErrorCode::CapabilityDenied,
+        );
+        assert_eq!(err.reason_code, Some(ReasonCode::ConnectorAccessUnverified));
+    }
+    drop(cli_u);
+    h_u2.shutdown_graceful("unavail done").await.unwrap();
+
+    // 9B: Even with valid secrets in LocalSecureKeyring, mcp_probe = None fails closed:
+    // - locked keyring -> SecretStoreLocked (proves KeyringPort loads BEFORE mcp_probe check)
+    // - missing secret -> ConnectorAuthRequired
+    // - unlocked + valid secret + mcp_probe = None -> ConnectorAccessUnverified (never creates Active)
+    // - never reactivates an existing IdentityMismatch Mcp account!
+    let kr_no_probe = Arc::new(LocalSecureKeyring::new());
+    for (sec_ref, tok) in [
+        ("sec-u-mcp", "tok-mcp-unprobed"),
+        ("sec-u-mcp-mis", "tok-mcp-mis-unprobed"),
+    ] {
+        kr_no_probe
+            .store(
+                &SecretRef::new(sec_ref).unwrap(),
+                SecretString::new(tok.into()),
+            )
+            .unwrap();
+    }
+    let h_u3 = start_daemon_with_cfg(
+        data_unavail.path(),
+        rdv_unavail.path(),
+        Arc::clone(&kr_no_probe) as Arc<dyn KeyringPort>,
+        ConnectorRuntimeConfig::default(),
+        proj_a,
+    )
+    .await;
+    let mut cli_u3 = UnleashClient::connect(ClientConfig::new(
+        h_u3.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "w2d-no-probe",
+    ))
+    .await
+    .unwrap();
+
+    kr_no_probe.lock();
+    let err_locked_mcp = assert_ipc_error(
+        cli_u3
             .send_command(&cmd_env(
-                &cli_u,
-                0xD200,
+                &cli_u3,
+                0xD20E,
+                mcp_u,
+                Revision::INITIAL,
+                "ConnectAccount",
+                json!({
+                    "provider": "mcp",
+                    "auth_mode": "secret_ref",
+                    "secret_ref_id": "sec-u-mcp"
+                }),
+            ))
+            .await,
+        ErrorCode::CapabilityDenied,
+    );
+    assert_eq!(
+        err_locked_mcp.reason_code,
+        Some(ReasonCode::SecretStoreLocked)
+    );
+    kr_no_probe.unlock();
+
+    let err_missing_notion = assert_ipc_error(
+        cli_u3
+            .send_command(&cmd_env(
+                &cli_u3,
+                0xD20F,
                 notion_u,
                 Revision::INITIAL,
                 "ConnectAccount",
@@ -2280,31 +3146,91 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
             .await,
         ErrorCode::CapabilityDenied,
     );
-    cli_u
-        .send_command(&cmd_env(
-            &cli_u,
-            0xD201,
-            mcp_u,
-            Revision::INITIAL,
-            "ConnectAccount",
-            json!({ "provider": "mcp", "auth_mode": "secret_ref", "secret_ref_id": "sec-u-mcp" }),
+    assert_eq!(
+        err_missing_notion.reason_code,
+        Some(ReasonCode::ConnectorAuthRequired)
+    );
+
+    let err_new_mcp = assert_ipc_error(
+        cli_u3
+            .send_command(&cmd_env(
+                &cli_u3,
+                0xD210,
+                mcp_u,
+                Revision::INITIAL,
+                "ConnectAccount",
+                json!({
+                    "provider": "mcp",
+                    "auth_mode": "secret_ref",
+                    "secret_ref_id": "sec-u-mcp"
+                }),
+            ))
+            .await,
+        ErrorCode::CapabilityDenied,
+    );
+    assert_eq!(
+        err_new_mcp.reason_code,
+        Some(ReasonCode::ConnectorAccessUnverified)
+    );
+    let query_missing = cli_u3
+        .query(&query_env(
+            0xD211,
+            "GetConnectorAccount",
+            json!({ "connector_account_id": mcp_u.to_string() }),
         ))
-        .await
-        .unwrap();
-    cli_u
+        .await;
+    assert!(
+        matches!(
+            query_missing,
+            Err(ClientError::Remote(ref e)) if e.code == ErrorCode::NotFoundOrHidden
+        ),
+        "new MCP account must NOT be created when mcp_probe is None: got {query_missing:?}"
+    );
+
+    let err_reactivate_mis = assert_ipc_error(
+        cli_u3
+            .send_command(&cmd_env(
+                &cli_u3,
+                0xD212,
+                Uuid::from_u128(0xD200_0099),
+                Revision::new(1),
+                "ConnectAccount",
+                json!({
+                    "provider": "mcp",
+                    "account_id": mcp_u_mis.to_string(),
+                    "auth_mode": "secret_ref",
+                    "secret_ref_id": "sec-u-mcp-mis"
+                }),
+            ))
+            .await,
+        ErrorCode::CapabilityDenied,
+    );
+    assert_eq!(
+        err_reactivate_mis.reason_code,
+        Some(ReasonCode::ConnectorAccessUnverified)
+    );
+    assert_eq!(
+        get_account(&mut cli_u3, &mcp_u_mis.to_string(), 0xD213)
+            .await
+            .status,
+        ConnectorAccountState::IdentityMismatch
+    );
+
+    cli_u3
         .send_command(&cmd_env(
-            &cli_u,
-            0xD202,
-            mcp_u,
+            &cli_u3,
+            0xD214,
+            mcp_u_mis,
             Revision::new(1),
             "TestConnectorAccount",
-            json!({ "connector_account_id": mcp_u.to_string(), "provider": "mcp" }),
+            json!({ "connector_account_id": mcp_u_mis.to_string(), "provider": "mcp" }),
         ))
         .await
         .unwrap();
-    let st_u = get_account(&mut cli_u, &mcp_u.to_string(), 0xD203).await;
-    assert_ne!(st_u.status, ConnectorAccountState::Active);
+    let mis_after = get_account(&mut cli_u3, &mcp_u_mis.to_string(), 0xD215).await;
+    assert_eq!(mis_after.status, ConnectorAccountState::IdentityMismatch);
+    assert_eq!(mis_after.revision, 2);
 
-    drop(cli_u);
-    h_u2.shutdown_graceful("unavail done").await.unwrap();
+    drop(cli_u3);
+    h_u3.shutdown_graceful("no-probe done").await.unwrap();
 }

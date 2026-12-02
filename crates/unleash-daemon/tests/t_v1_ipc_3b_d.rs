@@ -4164,7 +4164,30 @@ async fn t_3b_d_05_review_guards_scopes_exports_and_redaction() {
 async fn t_3b_d_06_connector_pkce_scopes_pagination_and_freezes() {
     let proj_a = ProjectId::from_u128(0x60A1);
     let proj_b = ProjectId::from_u128(0x60B2);
-    let bench = TestBench::new("w3bd-conn6", proj_a);
+    let acc_mcp_uuid = Uuid::from_u128(0x6100_0001);
+    let acc_mcp_id = acc_mcp_uuid.to_string();
+    let sec_mcp = String::from("sec-mcp-01");
+    let sec_wrong = String::from("sec-wrong-target");
+    let watch_id = Uuid::from_u128(0x6200_0001);
+
+    let double = TestConnectorHttpDouble::start().await;
+    let keyring = Arc::new(LocalSecureKeyring::new());
+    keyring
+        .store(
+            &SecretRef::new(&sec_mcp).unwrap(),
+            SecretString::new("secret_3bd_mcp_06".into()),
+        )
+        .unwrap();
+    let mut bench = TestBench::new("w3bd-conn6", proj_a);
+    bench.config.provider_keyring = keyring;
+    bench.config.connector_runtime = Arc::new(ConnectorRuntimeConfig {
+        mcp_probe: Some(McpAccountProbeConfig {
+            probe_url: format!("{}/mcp/probe", double.base_url),
+            security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
+            timeouts: HttpTimeouts::default(),
+        }),
+        ..ConnectorRuntimeConfig::default()
+    });
     let handle = bench.start().await;
     let mut cli = bench.connect(&handle, ClientKind::Cli).await;
 
@@ -4181,12 +4204,6 @@ async fn t_3b_d_06_connector_pkce_scopes_pagination_and_freezes() {
         .await
         .unwrap();
     }
-
-    let acc_mcp_uuid = Uuid::from_u128(0x6100_0001);
-    let acc_mcp_id = acc_mcp_uuid.to_string();
-    let sec_mcp = String::from("sec-mcp-01");
-    let sec_wrong = String::from("sec-wrong-target");
-    let watch_id = Uuid::from_u128(0x6200_0001);
 
     drop(cli);
     handle.shutdown_graceful("seed conn6").await.unwrap();

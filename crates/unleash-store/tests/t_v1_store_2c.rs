@@ -21,7 +21,7 @@ use unleash_store::connectors::{
     ConnectorRevisionPolicy, ConnectorTargetKind, ConnectorWatchState, DisconnectAccountRequest,
     ListAssignmentsQuery, ListConnectorAccountsQuery, PreviewResourceQuery, PrincipalSubjectType,
     ProviderPrincipalBinding, RefreshResourceRequest, RemoveAssignmentRequest,
-    SearchResourcesQuery, TestConnectorAccountRequest,
+    SearchResourcesQuery, TestConnectorAccountAttributedRequest,
 };
 use unleash_store::integration_publication::{
     GetWorkspaceDiffQuery, GitReconciliationStatus, IntegrationCommandContext,
@@ -460,28 +460,48 @@ fn t_f013_connect_complete_identity_guard_cancel_test_disconnect() -> TestResult
     );
 
     // 5. TestConnectorAccount -> transitions active / auth_required / access_unverified / access_revoked
-    let tested = store.test_connector_account(TestConnectorAccountRequest {
-        command: conn_cmd(auth, 7)?,
-        connector_account_id: "acc-1".to_owned(),
-        expected_revision: Revision::new(1),
-        outcome: ConnectorAccountTestOutcome::AuthRequired,
-        observed_scopes: None,
-        detail: Some("token expired".to_owned()),
-    })?;
+    let tested =
+        store.test_connector_account_attributed(TestConnectorAccountAttributedRequest {
+            command: conn_cmd(auth, 7)?,
+            connector_account_id: "acc-1".to_owned(),
+            expected_revision: Revision::new(1),
+            outcome: ConnectorAccountTestOutcome::AuthRequired,
+            verification: None,
+            auth_mode: None,
+            detail: Some("token expired".to_owned()),
+        })?;
     assert_eq!(tested.account.state, ConnectorAccountState::AuthRequired);
     assert_eq!(tested.account.revision, Revision::new(2));
 
     // Révision obsolète -> RevisionConflict
     assert!(matches!(
-        store.test_connector_account(TestConnectorAccountRequest {
+        store.test_connector_account_attributed(TestConnectorAccountAttributedRequest {
             command: conn_cmd(auth, 8)?,
             connector_account_id: "acc-1".to_owned(),
             expected_revision: Revision::new(1),
             outcome: ConnectorAccountTestOutcome::Active,
-            observed_scopes: None,
+            verification: None,
+            auth_mode: None,
             detail: None,
         }),
         Err(StoreError::RevisionConflict { .. })
+    ));
+
+    // Promotion Active sans preuve distante attribuée -> ContractRejected
+    assert!(matches!(
+        store.test_connector_account_attributed(TestConnectorAccountAttributedRequest {
+            command: conn_cmd(auth, 10)?,
+            connector_account_id: "acc-1".to_owned(),
+            expected_revision: Revision::new(2),
+            outcome: ConnectorAccountTestOutcome::Active,
+            verification: None,
+            auth_mode: None,
+            detail: None,
+        }),
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            ..
+        })
     ));
 
     // 6. GetConnectorAccount + ListConnectorAccounts
@@ -1153,12 +1173,13 @@ fn t_f013_adversarial_revocation_isolation_and_strict_guards() -> TestResult {
     );
 
     // E3 : compte passé en access_revoked puis identity_mismatch bloque browse/search/watch/refresh
-    store.test_connector_account(TestConnectorAccountRequest {
+    store.test_connector_account_attributed(TestConnectorAccountAttributedRequest {
         command: conn_cmd(auth, 54)?,
         connector_account_id: "acc-adv".to_owned(),
         expected_revision: Revision::new(1),
         outcome: ConnectorAccountTestOutcome::AccessRevoked,
-        observed_scopes: None,
+        verification: None,
+        auth_mode: None,
         detail: Some("403 revoked".to_owned()),
     })?;
     assert_eq!(

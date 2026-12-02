@@ -2035,9 +2035,10 @@ fn mcp_observation_to_store_binding(
 
 /// Résout l'identité attribuée distante pour `ConnectAccount(secret_ref_id)` hors verrou `SQLite`.
 ///
-/// Retourne `Ok(None)` uniquement pour `Mcp` lorsque aucune sonde HTTP `mcp_probe` n'est
-/// configurée ; pour `Notion`, exige toujours un secret actif dans [`KeyringPort`] et une
-/// observation réelle de `GET /v1/users/me`.
+/// Pour `Notion` et `Mcp`, exige toujours un secret actif dans [`KeyringPort`] ET une
+/// vérification distante attribuée réussie (`GET /v1/users/me` pour Notion, `mcp_probe` pour `Mcp`).
+/// Refuse de manière fermée `GoogleDrive`/`MicrosoftGraph` en mode `secret_ref`, toute absence
+/// ou verrouillage du coffre OS, ainsi que `Mcp` sans sonde `mcp_probe` configurée.
 pub(crate) async fn resolve_secret_ref_connection(
     runtime: &ConnectorRuntimeRegistry,
     keyring: &dyn KeyringPort,
@@ -2045,7 +2046,7 @@ pub(crate) async fn resolve_secret_ref_connection(
     account_id: &str,
     opaque_secret_ref: &str,
     requested_scopes: &[String],
-) -> Result<Option<ResolvedSecretRefIdentity>, StoreError> {
+) -> Result<ResolvedSecretRefIdentity, StoreError> {
     match provider {
         StoreProviderKind::GoogleDrive | StoreProviderKind::MicrosoftGraph => {
             Err(invalid_rule_err(
@@ -2072,21 +2073,24 @@ pub(crate) async fn resolve_secret_ref_connection(
             .await
             .map_err(|e| connector_probe_err_to_store_err(&e))?;
             let (_, binding, digest) = to_store_binding(&obs.binding)?;
-            Ok(Some(ResolvedSecretRefIdentity {
+            Ok(ResolvedSecretRefIdentity {
                 principal_binding: binding,
                 binding_digest: digest.as_prefixed_str(),
                 consented_scopes: obs.observed_scopes,
-            }))
+            })
         }
         StoreProviderKind::Mcp => {
-            let Some(ref probe_cfg) = runtime.config.mcp_probe else {
-                return Ok(None);
-            };
             let bearer = load_connect_secret(
                 keyring,
                 opaque_secret_ref,
                 "secret MCP vide dans le coffre OS",
             )?;
+            let Some(ref probe_cfg) = runtime.config.mcp_probe else {
+                return Err(StoreError::CapabilityDenied {
+                    reason: unleash_protocol::ReasonCode::ConnectorAccessUnverified,
+                    message: String::from("aucune sonde MCP configurée pour vérifier ce compte"),
+                });
+            };
             let required_scopes = if requested_scopes.is_empty() {
                 vec![String::from("read:metadata")]
             } else {
@@ -2098,11 +2102,11 @@ pub(crate) async fn resolve_secret_ref_connection(
                     .await
                     .map_err(|e| connector_probe_err_to_store_err(&e))?;
             let (binding, digest, observed_scopes, _) = mcp_observation_to_store_binding(obs)?;
-            Ok(Some(ResolvedSecretRefIdentity {
+            Ok(ResolvedSecretRefIdentity {
                 principal_binding: binding,
                 binding_digest: digest.as_prefixed_str(),
                 consented_scopes: observed_scopes,
-            }))
+            })
         }
     }
 }

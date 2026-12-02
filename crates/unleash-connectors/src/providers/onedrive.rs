@@ -128,6 +128,12 @@ impl OneDriveConnector {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .or_else(|| oidc_probe.expected_issuer.clone())
+                .or_else(|| {
+                    oidc_probe
+                        .verified_oidc_identity
+                        .as_ref()
+                        .map(|id| id.issuer.clone())
+                })
                 .unwrap_or_else(|| format!("https://login.microsoftonline.com/{tid}/v2.0"));
             let ui_binding = ProviderPrincipalBinding::new(
                 ConnectorProvider::OneDrive,
@@ -715,4 +721,117 @@ struct RawMicrosoftUserInfo {
     iss: Option<String>,
     scopes: Option<Vec<String>>,
     scope: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::oauth::ValidatedOidcIdentity;
+    use crate::providers::SystemConnectorClock;
+    use crate::types::ConnectorSecret;
+
+    #[tokio::test]
+    async fn verify_account_uses_verified_oidc_issuer_when_userinfo_omits_iss() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0_u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = if target.starts_with("/graph/v1.0/me") {
+                    json!({
+                        "id": "oid-gov-1",
+                        "oid": "oid-gov-1",
+                        "tid": "tid-gov-1",
+                        "scope": "Files.Read"
+                    })
+                } else {
+                    json!({
+                        "sub": "sub-gov-1",
+                        "oid": "oid-gov-1",
+                        "tid": "tid-gov-1",
+                        "scope": "Files.Read"
+                    })
+                };
+                let payload = serde_json::to_vec(&body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&payload).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let cfg = ConnectorConfig {
+            base_url: format!("{base}/graph/v1.0"),
+            upload_base_url: None,
+            security_policy: crate::EndpointSecurityPolicy::LoopbackHttpForTest,
+            timeouts: crate::HttpTimeouts::default(),
+            clock: Arc::new(SystemConnectorClock),
+            notion_version: "2022-06-28".to_owned(),
+        };
+        let connector = OneDriveConnector::new(cfg).unwrap();
+        let required = vec!["Files.Read".to_owned()];
+        let grant = ConnectorGrant::new(
+            "acc-od-gov",
+            ConnectorProvider::OneDrive,
+            required.iter().cloned().collect(),
+            BTreeSet::new(),
+            true,
+            ConnectorSecret::new("tok-od-gov"),
+        )
+        .unwrap();
+        let gov_issuer = "https://login.microsoftonline.us/tid-gov-1/v2.0".to_owned();
+        let oidc_binding = ProviderPrincipalBinding::new(
+            ConnectorProvider::OneDrive,
+            gov_issuer.clone(),
+            PrincipalSubjectType::User,
+            "oid-gov-1",
+            Some("tid-gov-1".to_owned()),
+        )
+        .unwrap();
+        let probe = OidcIdentityProbeInput {
+            userinfo_endpoint: Some(format!("{base}/oidc/userinfo")),
+            expected_issuer: None,
+            verified_oidc_identity: Some(ValidatedOidcIdentity {
+                binding: oidc_binding,
+                subject: "oid-gov-1".to_owned(),
+                tenant_id: Some("tid-gov-1".to_owned()),
+                issuer: gov_issuer.clone(),
+                expires_at_secs: 2_000_000_000,
+            }),
+            token_observed_scopes: required.clone(),
+        };
+
+        let obs = connector
+            .verify_account(&grant, &required, &probe)
+            .await
+            .unwrap();
+        assert_eq!(obs.binding.issuer, gov_issuer);
+        assert_eq!(obs.binding.subject_id, "oid-gov-1");
+        assert_eq!(
+            obs.binding.tenant_or_workspace_id.as_deref(),
+            Some("tid-gov-1")
+        );
+        let _ = server.await;
+    }
 }

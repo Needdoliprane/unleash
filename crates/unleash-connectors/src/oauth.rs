@@ -35,6 +35,7 @@ pub const DEFAULT_AUTH_SESSION_TTL_MS: i64 = 600_000;
 const STATIC_CALLBACK_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>OVPT Unleash</title></head><body><h1>Authorization complete</h1><p>You may close this window and return to Unleash.</p></body></html>";
 const STATIC_ERROR_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>OVPT Unleash</title></head><body><h1>Authorization failed</h1><p>Authorization was denied or cancelled. You may close this window.</p></body></html>";
 const MAX_OIDC_TOKEN_BYTES: usize = 65_536;
+const DEFAULT_LOOPBACK_CONN_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Session `PKCE` à usage unique avec `state` et `nonce` anti-CSRF générés par `getrandom`.
 pub struct PkceAuthorizationSession {
@@ -312,6 +313,7 @@ pub struct LoopbackCallbackListener {
     base_origin: String,
     expected_path: String,
     redirect_uri: String,
+    conn_read_timeout: Duration,
 }
 
 fn validate_callback_path(path: &str) -> Result<(), ConnectorError> {
@@ -372,7 +374,14 @@ impl LoopbackCallbackListener {
             base_origin,
             expected_path: path.to_owned(),
             redirect_uri,
+            conn_read_timeout: DEFAULT_LOOPBACK_CONN_READ_TIMEOUT,
         })
+    }
+
+    #[cfg(test)]
+    const fn with_connection_read_timeout_for_test(mut self, timeout: Duration) -> Self {
+        self.conn_read_timeout = timeout;
+        self
     }
 
     /// Retourne le port TCP éphémère effectivement lié (`> 0`).
@@ -441,7 +450,10 @@ impl LoopbackCallbackListener {
                     reason: format!("échec d'acceptation loopback : {err}"),
                 })?;
 
-            let Some(request_line) = read_request_line_until(&mut stream, deadline).await? else {
+            let conn_deadline = deadline.min(tokio::time::Instant::now() + self.conn_read_timeout);
+            let Some(request_line) =
+                read_request_line_until(&mut stream, conn_deadline, deadline).await?
+            else {
                 continue;
             };
             let mut parts = request_line.split_whitespace();
@@ -451,7 +463,7 @@ impl LoopbackCallbackListener {
             let path_matches = target == self.expected_path || target.starts_with(&query_prefix);
             if method != "GET" || !path_matches {
                 let _ = tokio::time::timeout_at(
-                    deadline,
+                    conn_deadline,
                     stream.write_all(
                         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     ),
@@ -465,8 +477,13 @@ impl LoopbackCallbackListener {
             if let Some(expected) = expected_state
                 && !callback_state_matches(&callback_url, expected)
             {
-                send_loopback_html(&mut stream, deadline, "400 Bad Request", STATIC_ERROR_HTML)
-                    .await;
+                send_loopback_html(
+                    &mut stream,
+                    conn_deadline,
+                    "400 Bad Request",
+                    STATIC_ERROR_HTML,
+                )
+                .await;
                 invalid_attempts = invalid_attempts.saturating_add(1);
                 if invalid_attempts >= MAX_INVALID_STATE_ATTEMPTS {
                     return Err(ConnectorError::Unauthorized {
@@ -486,7 +503,7 @@ impl LoopbackCallbackListener {
                 ("200 OK", STATIC_CALLBACK_HTML)
             };
 
-            send_loopback_html(&mut stream, deadline, status_line, body).await;
+            send_loopback_html(&mut stream, conn_deadline, status_line, body).await;
             return Ok(callback_url);
         }
     }
@@ -524,19 +541,26 @@ fn callback_state_matches(callback_url: &str, expected_state: &str) -> bool {
 
 async fn read_request_line_until(
     stream: &mut tokio::net::TcpStream,
-    deadline: tokio::time::Instant,
+    conn_deadline: tokio::time::Instant,
+    global_deadline: tokio::time::Instant,
 ) -> Result<Option<String>, ConnectorError> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 2048];
     let header_end = loop {
-        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
-            .await
-            .map_err(|_| ConnectorError::Unauthorized {
-                reason: "délai global dépassé pendant la lecture du callback loopback".to_owned(),
-            })?
-            .map_err(|err| ConnectorError::TransportUnavailable {
-                reason: format!("lecture callback loopback impossible : {err}"),
-            })?;
+        let Ok(inner) = tokio::time::timeout_at(conn_deadline, stream.read(&mut chunk)).await
+        else {
+            if tokio::time::Instant::now() >= global_deadline {
+                return Err(ConnectorError::Unauthorized {
+                    reason: "délai global dépassé pendant la lecture du callback loopback"
+                        .to_owned(),
+                });
+            }
+            let _ = stream.shutdown().await;
+            return Ok(None);
+        };
+        let n = inner.map_err(|err| ConnectorError::TransportUnavailable {
+            reason: format!("lecture callback loopback impossible : {err}"),
+        })?;
         if n == 0 {
             return Ok(None);
         }
@@ -546,7 +570,7 @@ async fn read_request_line_until(
         }
         if buffer.len() > 16_384 {
             let _ = tokio::time::timeout_at(
-                deadline,
+                conn_deadline,
                 stream.write_all(
                     b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 ),
@@ -1890,6 +1914,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(code.expose_secret(), "good-code");
+    }
+
+    #[tokio::test]
+    async fn loopback_slow_loris_stalled_connection_does_not_abort_session() {
+        let listener = LoopbackCallbackListener::bind(LoopbackHost::Ipv4Localhost, "/callback")
+            .await
+            .unwrap()
+            .with_connection_read_timeout_for_test(Duration::from_millis(80));
+        let port = listener.port();
+        let session = generate_pkce_session_with_ttl(
+            ConnectorProvider::GoogleDrive,
+            listener.redirect_uri(),
+            TimestampMs::new(1_760_000_000_000),
+            60_000,
+        )
+        .unwrap();
+        let expected_state = session.state().to_owned();
+
+        let wait_task = tokio::spawn(async move {
+            listener
+                .await_verified_callback(&expected_state, Duration::from_secs(5))
+                .await
+        });
+
+        // Ouvre une connexion lente muette ("slow-loris") sans envoyer \r\n\r\n.
+        let _stalled = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(140)).await;
+
+        let r_ok = send_raw_get(
+            port,
+            &format!("/callback?code=ok-after-stall&state={}", session.state()),
+        )
+        .await;
+        assert!(r_ok.starts_with("HTTP/1.1 200 "));
+
+        let callback_url = wait_task.await.unwrap().unwrap();
+        let mut session = session;
+        let code = verify_oauth_callback(
+            &mut session,
+            &callback_url,
+            TimestampMs::new(1_760_000_001_000),
+        )
+        .unwrap();
+        assert_eq!(code.expose_secret(), "ok-after-stall");
     }
 
     #[test]

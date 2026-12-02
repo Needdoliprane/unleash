@@ -945,24 +945,6 @@ pub struct DisconnectAccountRequest {
     pub expected_revision: Revision,
 }
 
-/// Requête d'enregistrement d'un résultat de vérification (`TestConnectorAccount`, F013).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TestConnectorAccountRequest {
-    /// Contexte d'autorité et d'idempotence.
-    pub command: ConnectorCommandContext,
-    /// Compte vérifié.
-    pub connector_account_id: String,
-    /// Révision attendue du compte.
-    pub expected_revision: Revision,
-    /// Résultat observé de la vérification.
-    pub outcome: ConnectorAccountTestOutcome,
-    /// Scopes effectivement observés s'ils ont été rafraîchis.
-    pub observed_scopes: Option<Vec<String>>,
-    /// Détail diagnostique non sensible éventuel.
-    pub detail: Option<String>,
-}
-
 /// Preuve distante attribuée et scopée exigée pour toute activation par `TestConnectorAccount`
 /// (`SEC-004`, `R6`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1525,35 +1507,6 @@ impl UnleashStore {
                 });
             }
             tx_disconnect_account(tx, &config, now, &request, digest)
-        })
-    }
-
-    /// Enregistre le verdict d'une vérification de compte (`TestConnectorAccount`, F013).
-    ///
-    /// # Errors
-    /// Refuse un compte inexistant ou déconnecté, toute promotion `Active` d'un compte dégradé
-    /// sans scopes observés, un conflit de révision ou d'idempotence.
-    pub fn test_connector_account(
-        &self,
-        request: TestConnectorAccountRequest,
-    ) -> Result<ConnectorAccountResult, StoreError> {
-        validate_non_empty(&request.connector_account_id, "connector_account_id")?;
-        let config = self.config().clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let digest = compute_digest("TestConnectorAccount", &request)?;
-            if let Some(replayed) =
-                check_replay_tx(tx, &request.command, "TestConnectorAccount", digest)?
-            {
-                let account =
-                    read_connector_account_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
-                        StoreError::StorageCorrupt("compte absent au rejeu".to_owned())
-                    })?;
-                return Ok(ConnectorAccountResult {
-                    receipt_id: replayed.receipt.receipt_id,
-                    account,
-                });
-            }
-            tx_test_connector_account(tx, &config, now, &request, digest)
         })
     }
 
@@ -2654,102 +2607,6 @@ fn ensure_test_account_preconditions(
         });
     }
     Ok(())
-}
-
-fn tx_test_connector_account(
-    tx: &Transaction<'_>,
-    config: &StoreConfig,
-    now: TimestampMs,
-    req: &TestConnectorAccountRequest,
-    digest: Sha256Digest,
-) -> Result<ConnectorAccountResult, StoreError> {
-    let mut current = read_connector_account_conn(tx, &req.connector_account_id)?
-        .ok_or_else(|| StoreError::NotFound("compte connecteur".to_owned()))?;
-    ensure_test_account_preconditions(
-        &current,
-        req.expected_revision,
-        req.command.command_id,
-        req.outcome,
-    )?;
-    if req.outcome == ConnectorAccountTestOutcome::Active
-        && matches!(
-            current.state,
-            ConnectorAccountState::AccessUnverified
-                | ConnectorAccountState::IdentityMismatch
-                | ConnectorAccountState::AuthRequired
-        )
-        && req.observed_scopes.as_ref().is_none_or(Vec::is_empty)
-    {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: String::from(
-                "promotion Active d'un compte dégradé interdite sans scopes observés",
-            ),
-        });
-    }
-    let next_state = req.outcome.to_account_state();
-    let next_scopes = req
-        .observed_scopes
-        .clone()
-        .unwrap_or_else(|| current.consented_scopes.clone());
-    let scopes_json = serde_json::to_string(&next_scopes)?;
-    let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
-    let next_rev = current.revision.next();
-    tx.execute(
-        "UPDATE connector_accounts
-            SET state = ?1,
-                consented_scopes_json = ?2,
-                revision = ?3,
-                updated_at_ms = ?4
-          WHERE connector_account_id = ?5",
-        params![
-            next_state.as_str(),
-            scopes_json,
-            rev_to_i64(next_rev)?,
-            now.as_i64(),
-            req.connector_account_id,
-        ],
-    )?;
-    current.state = next_state;
-    current.consented_scopes = next_scopes;
-    current.revision = next_rev;
-    current.updated_at_ms = now;
-
-    let payload = json!({
-        "connector_account_id": req.connector_account_id,
-        "state": next_state.as_str(),
-        "detail": req.detail,
-    });
-    let seq = append_event_tx(
-        tx,
-        config,
-        now,
-        &req.command,
-        receipt_id,
-        "connector_account",
-        &req.connector_account_id,
-        next_rev,
-        "ConnectorAccountTested",
-        None,
-        &payload,
-    )?;
-    record_receipt_tx(
-        tx,
-        config,
-        now,
-        &req.command,
-        receipt_id,
-        "TestConnectorAccount",
-        digest,
-        &req.connector_account_id,
-        next_rev,
-        Some(seq),
-        Some(format!("connector-account:{}", req.connector_account_id)),
-    )?;
-    Ok(ConnectorAccountResult {
-        receipt_id,
-        account: current,
-    })
 }
 
 fn pause_active_watches_for_account_tx(
@@ -5411,12 +5268,13 @@ mod tests {
             ConnectorAccountState::AccessUnverified
         );
         assert!(matches!(
-            store.test_connector_account(TestConnectorAccountRequest {
+            store.test_connector_account_attributed(TestConnectorAccountAttributedRequest {
                 command: cmd(auth, 6),
                 connector_account_id: "acc-g-1".to_owned(),
                 expected_revision: Revision::new(2),
                 outcome: ConnectorAccountTestOutcome::Active,
-                observed_scopes: None,
+                verification: None,
+                auth_mode: None,
                 detail: None,
             }),
             Err(StoreError::ContractViolation {

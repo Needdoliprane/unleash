@@ -22,7 +22,8 @@ use unleash_connectors::{
     build_authorization_url, generate_pkce_session_with_ttl,
 };
 use unleash_domain::{
-    ActorId, ClockPort, ProjectId, ReceiptId, Revision, SecretRef, Sha256Digest, TimestampMs,
+    ActorId, ClockPort, IdGeneratorPort, ProjectId, ReceiptId, Revision, SecretRef, Sha256Digest,
+    StreamId, TimestampMs,
 };
 use unleash_protocol::dto::RevocationScope;
 use unleash_protocol::dto::connectors::{
@@ -69,7 +70,7 @@ use crate::connector_runtime::{
 use crate::error::store_error_to_ipc_error;
 
 use super::skills_reports::{
-    DirectEventParams, check_daemon_guard_conn, check_direct_replay_tx,
+    DaemonGuardContext, DirectEventParams, check_daemon_guard_conn, check_direct_replay_tx,
     compute_store_request_digest, compute_wire_digest, derive_uuid, deterministic_version_uuid,
     enforce_target_project_visibility, ensure_active_user_principal_tx, ensure_query_project_scope,
     finalize_verified_replay_receipt, has_command_receipt_conn, insert_direct_event_and_outbox_tx,
@@ -612,7 +613,16 @@ enum SecretRefConnectPrep {
         target_account_id: String,
         secret_ref_id: String,
         opaque_secret_ref: String,
-        existing_account: Option<StoreAccountRecord>,
+    },
+}
+
+enum SecretRefCommitOutcome {
+    Replayed(CommandReceipt),
+    Connected(CommandReceipt),
+    IdentityMismatch {
+        stream_id: StreamId,
+        last_seq: u64,
+        num_events: usize,
     },
 }
 
@@ -680,6 +690,18 @@ fn validate_secret_ref_target_sql(
     Ok((existing_conn, existing_account))
 }
 
+fn check_secret_ref_replay(
+    replay: super::skills_reports::DirectReplayOutcome,
+) -> Result<CommandReceipt, StoreError> {
+    if replay.db_state == ReceiptState::Rejected {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::AccountIdentityMismatch,
+            message: String::from("identité distante divergente du compte connecteur existant"),
+        });
+    }
+    Ok(replay.receipt)
+}
+
 fn prepare_secret_ref_connect_conn(
     conn: &Connection,
     actor_id: &ActorId,
@@ -708,7 +730,20 @@ fn prepare_secret_ref_connect_conn(
         wire_digest,
         daemon.authority_generation,
     )? {
-        return Ok(SecretRefConnectPrep::Replayed(replay.receipt));
+        return Ok(SecretRefConnectPrep::Replayed(check_secret_ref_replay(
+            replay,
+        )?));
+    }
+    if matches!(
+        store_provider,
+        StoreProviderKind::GoogleDrive | StoreProviderKind::MicrosoftGraph
+    ) {
+        return Err(StoreError::InvalidArgument {
+            reason: Some(ReasonCode::InvalidRuleParameters),
+            message: String::from(
+                "Google Drive et Microsoft Graph exigent le flux OAuth PKCE (pkce=true)",
+            ),
+        });
     }
 
     let connection_id = format!("conn-{}", cmd.aggregate_id);
@@ -724,7 +759,7 @@ fn prepare_secret_ref_connect_conn(
         .account_id
         .clone()
         .unwrap_or_else(|| cmd.aggregate_id.to_string());
-    let (_, existing_account) = validate_secret_ref_target_sql(
+    let _ = validate_secret_ref_target_sql(
         conn,
         cmd,
         &connection_id,
@@ -744,7 +779,311 @@ fn prepare_secret_ref_connect_conn(
         target_account_id,
         secret_ref_id,
         opaque_secret_ref,
-        existing_account,
+    })
+}
+
+struct ConnectionRowUpsert<'a> {
+    connection_id: &'a str,
+    existing_conn: Option<&'a ConnectorConnectionRecord>,
+    target_account_id: &'a str,
+    store_provider: StoreProviderKind,
+    client_profile: StoreClientProfile,
+    profile_ref: Option<&'a str>,
+    req_scopes_json: &'a str,
+    state_str: &'a str,
+    remediation_json: Option<&'a str>,
+    failure_reason_code: Option<&'a str>,
+    receipt_id: ReceiptId,
+    expires_at_ms: i64,
+    actor_id: &'a ActorId,
+    now: TimestampMs,
+}
+
+fn upsert_connection_row_tx(
+    tx: &Connection,
+    params_in: &ConnectionRowUpsert<'_>,
+) -> Result<Revision, StoreError> {
+    if let Some(conn_row) = params_in.existing_conn {
+        let next_conn_rev = conn_row.revision.next();
+        let next_conn_i64 = i64::try_from(next_conn_rev.as_u64()).map_err(|_| {
+            StoreError::InvariantViolation(String::from("connection revision overflow"))
+        })?;
+        tx.execute(
+            "UPDATE connector_account_connections
+                SET connector_account_id = ?1,
+                    provider_kind = ?2,
+                    client_profile = ?3,
+                    profile_ref = ?4,
+                    requested_scopes_json = ?5,
+                    state = ?6,
+                    remediation_json = ?7,
+                    failure_reason_code = ?8,
+                    command_receipt_id = ?9,
+                    revision = ?10,
+                    updated_at_ms = ?11
+              WHERE connection_id = ?12",
+            params![
+                params_in.target_account_id,
+                params_in.store_provider.as_str(),
+                params_in.client_profile.as_str(),
+                params_in.profile_ref,
+                params_in.req_scopes_json,
+                params_in.state_str,
+                params_in.remediation_json,
+                params_in.failure_reason_code,
+                params_in.receipt_id.to_string(),
+                next_conn_i64,
+                params_in.now.as_i64(),
+                params_in.connection_id,
+            ],
+        )?;
+        Ok(next_conn_rev)
+    } else {
+        tx.execute(
+            "INSERT INTO connector_account_connections(
+                connection_id, connector_account_id, provider_kind, client_profile, profile_ref,
+                requested_scopes_json, state, consent_url, remediation_json, failure_reason_code,
+                command_receipt_id, expires_at_ms, created_by_actor, revision, created_at_ms,
+                updated_at_ms
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?13)",
+            params![
+                params_in.connection_id,
+                params_in.target_account_id,
+                params_in.store_provider.as_str(),
+                params_in.client_profile.as_str(),
+                params_in.profile_ref,
+                params_in.req_scopes_json,
+                params_in.state_str,
+                params_in.remediation_json,
+                params_in.failure_reason_code,
+                params_in.receipt_id.to_string(),
+                params_in.expires_at_ms,
+                params_in.actor_id.as_str(),
+                params_in.now.as_i64(),
+            ],
+        )?;
+        Ok(Revision::new(1))
+    }
+}
+
+struct SecretRefMismatchContext<'a> {
+    daemon: &'a DaemonGuardContext,
+    consumer_ver: &'a str,
+    retention_days: u32,
+    id_gen: &'a dyn IdGeneratorPort,
+    actor_ref: &'a str,
+    actor_id: &'a ActorId,
+    cmd: &'a CommandEnvelope,
+    wire_digest: Sha256Digest,
+    connection_id: &'a str,
+    existing_conn: Option<&'a ConnectorConnectionRecord>,
+    existing_account: &'a StoreAccountRecord,
+    store_provider: StoreProviderKind,
+    client_profile: StoreClientProfile,
+    profile_ref: Option<&'a str>,
+    req_scopes_json: &'a str,
+    expires_at_ms: i64,
+    observed_binding: &'a ProviderPrincipalBinding,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Transition atomique identity_mismatch sur reconnexion SecretRef : compte, veilles, connexion, outbox et reçu"
+)]
+fn commit_secret_ref_identity_mismatch_tx(
+    tx: &rusqlite::Transaction<'_>,
+    now: TimestampMs,
+    ctx: &SecretRefMismatchContext<'_>,
+) -> Result<SecretRefCommitOutcome, StoreError> {
+    let existing = ctx.existing_account;
+    let receipt_id = ReceiptId::from_uuid(ctx.id_gen.new_uuid());
+    let next_acc_rev = existing.revision.next();
+    let next_acc_i64 = i64::try_from(next_acc_rev.as_u64())
+        .map_err(|_| StoreError::InvariantViolation(String::from("account revision overflow")))?;
+    // specs/connectors.md:69 : conserver principal_binding, binding_digest et secret_ref_id existants.
+    tx.execute(
+        "UPDATE connector_accounts
+            SET state = 'identity_mismatch',
+                revision = ?1,
+                updated_at_ms = ?2
+          WHERE connector_account_id = ?3",
+        params![next_acc_i64, now.as_i64(), existing.connector_account_id],
+    )?;
+
+    let expected_summary = format!(
+        "{}:{}:{}",
+        existing.provider_kind.as_str(),
+        existing.principal_binding.principal_issuer,
+        existing.principal_binding.principal_subject_id
+    );
+    let observed_summary = format!(
+        "{}:{}:{}",
+        ctx.store_provider.as_str(),
+        ctx.observed_binding.principal_issuer,
+        ctx.observed_binding.principal_subject_id
+    );
+    let remediation = json!({
+        "reason_code": "ACCOUNT_IDENTITY_MISMATCH",
+        "expected": expected_summary,
+        "observed": observed_summary,
+    });
+    let remediation_json = serde_json::to_string(&remediation)?;
+    let next_conn_rev = upsert_connection_row_tx(
+        tx,
+        &ConnectionRowUpsert {
+            connection_id: ctx.connection_id,
+            existing_conn: ctx.existing_conn,
+            target_account_id: &existing.connector_account_id,
+            store_provider: ctx.store_provider,
+            client_profile: ctx.client_profile,
+            profile_ref: ctx.profile_ref,
+            req_scopes_json: ctx.req_scopes_json,
+            state_str: "failed",
+            remediation_json: Some(&remediation_json),
+            failure_reason_code: Some("account_identity_mismatch"),
+            receipt_id,
+            expires_at_ms: ctx.expires_at_ms,
+            actor_id: ctx.actor_id,
+            now,
+        },
+    )?;
+
+    let first_seq = insert_direct_event_and_outbox_tx(
+        tx,
+        ctx.daemon,
+        ctx.consumer_ver,
+        now,
+        ctx.id_gen.new_uuid(),
+        ctx.actor_ref,
+        ctx.actor_id,
+        ctx.cmd,
+        receipt_id,
+        DirectEventParams {
+            aggregate_type: "connector_account",
+            aggregate_id: &existing.connector_account_id,
+            aggregate_revision: next_acc_rev,
+            event_ordinal: 0,
+            event_type: "ConnectorAccountIdentityMismatch",
+            project_id: None,
+            sensitivity: "project",
+            payload: &json!({
+                "connector_account_id": existing.connector_account_id,
+                "connection_id": ctx.connection_id,
+                "state": "identity_mismatch",
+                "expected": expected_summary,
+                "observed": observed_summary,
+            }),
+            outbox_destinations: &["clients"],
+        },
+    )?;
+    let mut num_events = 1_usize;
+
+    let mut watch_stmt = tx.prepare(
+        "SELECT watch_id, revision
+           FROM connector_watches
+          WHERE connector_account_id = ?1 AND state = 'active'
+          ORDER BY watch_id ASC",
+    )?;
+    let active_watches = watch_stmt
+        .query_map([&existing.connector_account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(watch_stmt);
+
+    for (watch_id, rev_i64) in active_watches {
+        let next_w_rev = parse_db_revision(rev_i64, "connector_watches.revision")?.next();
+        let next_w_i64 = i64::try_from(next_w_rev.as_u64())
+            .map_err(|_| StoreError::InvariantViolation(String::from("watch revision overflow")))?;
+        tx.execute(
+            "UPDATE connector_watches
+                SET state = 'paused', revision = ?1, updated_at_ms = ?2
+              WHERE watch_id = ?3",
+            params![next_w_i64, now.as_i64(), watch_id],
+        )?;
+        let _w_seq = insert_direct_event_and_outbox_tx(
+            tx,
+            ctx.daemon,
+            ctx.consumer_ver,
+            now,
+            ctx.id_gen.new_uuid(),
+            ctx.actor_ref,
+            ctx.actor_id,
+            ctx.cmd,
+            receipt_id,
+            DirectEventParams {
+                aggregate_type: "connector_watch",
+                aggregate_id: &watch_id,
+                aggregate_revision: next_w_rev,
+                event_ordinal: 0,
+                event_type: "ConnectorWatchConfigured",
+                project_id: None,
+                sensitivity: "project",
+                payload: &json!({
+                    "watch_id": watch_id,
+                    "connector_account_id": existing.connector_account_id,
+                    "state": "paused",
+                }),
+                outbox_destinations: &["clients"],
+            },
+        )?;
+        num_events = num_events.saturating_add(1);
+    }
+
+    let last_seq = insert_direct_event_and_outbox_tx(
+        tx,
+        ctx.daemon,
+        ctx.consumer_ver,
+        now,
+        ctx.id_gen.new_uuid(),
+        ctx.actor_ref,
+        ctx.actor_id,
+        ctx.cmd,
+        receipt_id,
+        DirectEventParams {
+            aggregate_type: "connector_connection",
+            aggregate_id: ctx.connection_id,
+            aggregate_revision: next_conn_rev,
+            event_ordinal: 0,
+            event_type: "ConnectorAccountConnectionFailed",
+            project_id: None,
+            sensitivity: "project",
+            payload: &json!({
+                "connection_id": ctx.connection_id,
+                "state": "failed",
+                "failure_reason_code": "account_identity_mismatch",
+            }),
+            outbox_destinations: &["clients"],
+        },
+    )?;
+    num_events = num_events.saturating_add(1);
+
+    let agg_uuid = parse_or_derive_uuid(&existing.connector_account_id);
+    let _rejected_receipt = insert_direct_receipt_last_tx(
+        tx,
+        ctx.daemon,
+        ctx.retention_days,
+        now,
+        ctx.actor_id,
+        ctx.cmd,
+        receipt_id,
+        ctx.wire_digest,
+        agg_uuid,
+        next_acc_rev,
+        ReceiptState::Rejected,
+        Some(first_seq),
+        Some(last_seq),
+        Some(format!("connector-connection:{}", ctx.connection_id)),
+    )?;
+    let last_seq_u64 = u64::try_from(last_seq).map_err(|_| {
+        StoreError::StorageCorrupt(String::from(
+            "last_event_seq négative pour mismatch identité",
+        ))
+    })?;
+    Ok(SecretRefCommitOutcome::IdentityMismatch {
+        stream_id: ctx.daemon.stream_id,
+        last_seq: last_seq_u64,
+        num_events,
     })
 }
 
@@ -785,35 +1124,27 @@ async fn cmd_connect_account_secret_ref(
         .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?
     };
 
-    let (
-        store_provider,
-        client_profile,
-        target_account_id,
-        secret_ref_id,
-        opaque_secret_ref,
-        existing_preflight,
-    ) = match prep {
-        SecretRefConnectPrep::Replayed(r) => return Ok(r),
-        SecretRefConnectPrep::Proceed {
-            store_provider,
-            client_profile,
-            target_account_id,
-            secret_ref_id,
-            opaque_secret_ref,
-            existing_account,
-        } => (
-            store_provider,
-            client_profile,
-            target_account_id,
-            secret_ref_id,
-            opaque_secret_ref,
-            existing_account,
-        ),
-    };
+    let (store_provider, client_profile, target_account_id, secret_ref_id, opaque_secret_ref) =
+        match prep {
+            SecretRefConnectPrep::Replayed(r) => return Ok(r),
+            SecretRefConnectPrep::Proceed {
+                store_provider,
+                client_profile,
+                target_account_id,
+                secret_ref_id,
+                opaque_secret_ref,
+            } => (
+                store_provider,
+                client_profile,
+                target_account_id,
+                secret_ref_id,
+                opaque_secret_ref,
+            ),
+        };
 
     // Résolution KeyringPort + attribution distante HORS verrou SQLite (FUN-006, SEC-004).
     let registry = runtime_for_state(state);
-    let resolved_opt: Option<ResolvedSecretRefIdentity> = resolve_secret_ref_connection(
+    let resolved: ResolvedSecretRefIdentity = resolve_secret_ref_connection(
         &registry,
         state.provider_transport.keyring.as_ref(),
         store_provider,
@@ -824,26 +1155,13 @@ async fn cmd_connect_account_secret_ref(
     .await
     .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
 
-    if let (Some(existing), Some(resolved)) = (&existing_preflight, &resolved_opt)
-        && (resolved.principal_binding != existing.principal_binding
-            || resolved.binding_digest != existing.binding_digest)
-    {
-        return Err(store_error_to_ipc_error(
-            &StoreError::CapabilityDenied {
-                reason: ReasonCode::AccountIdentityMismatch,
-                message: String::from("identité distante divergente du compte connecteur existant"),
-            },
-            Some(cmd.command_id),
-        ));
-    }
-
     let store = Arc::clone(&state.store);
     let cmd_clone = cmd.clone();
     let actor_id = session.actor_id.clone();
     let actor_ref = session.actor_ref.clone();
     let client_kind = session.client_kind;
 
-    let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         let id_gen = Arc::clone(&store.config().id_generator);
         let consumer_ver = store.config().consumer_version.clone();
         let retention_days = store.config().default_receipt_retention_days;
@@ -858,7 +1176,9 @@ async fn cmd_connect_account_secret_ref(
                 wire_digest,
                 daemon.authority_generation,
             )? {
-                return Ok((replay.receipt, false));
+                return Ok(SecretRefCommitOutcome::Replayed(check_secret_ref_replay(
+                    replay,
+                )?));
             }
             ensure_active_user_principal_tx(tx, client_kind, &actor_ref, &actor_id, now)?;
 
@@ -872,38 +1192,56 @@ async fn cmd_connect_account_secret_ref(
                 payload.account_id.is_some(),
             )?;
 
-            let consented_scopes = if let Some(ref resolved) = resolved_opt {
-                resolved.consented_scopes.clone()
-            } else if payload.requested_scopes.is_empty() {
-                vec![String::from("read:metadata"), String::from("read:content")]
-            } else {
-                payload.requested_scopes.clone()
-            };
-            let scopes_json = serde_json::to_string(&consented_scopes)?;
             let req_scopes_json = serde_json::to_string(&payload.requested_scopes)?;
             let expires_at_ms = now.as_i64().saturating_add(CONNECTION_TTL_MS);
+
+            if let Some(ref existing) = existing_account
+                && (existing.provider_kind != store_provider
+                    || resolved.principal_binding != existing.principal_binding
+                    || resolved.binding_digest != existing.binding_digest)
+            {
+                return commit_secret_ref_identity_mismatch_tx(
+                    tx,
+                    now,
+                    &SecretRefMismatchContext {
+                        daemon: &daemon,
+                        consumer_ver: &consumer_ver,
+                        retention_days,
+                        id_gen: id_gen.as_ref(),
+                        actor_ref: &actor_ref,
+                        actor_id: &actor_id,
+                        cmd: &cmd_clone,
+                        wire_digest,
+                        connection_id: &connection_id,
+                        existing_conn: existing_conn.as_ref(),
+                        existing_account: existing,
+                        store_provider,
+                        client_profile,
+                        profile_ref: payload.profile_ref.as_deref(),
+                        req_scopes_json: &req_scopes_json,
+                        expires_at_ms,
+                        observed_binding: &resolved.principal_binding,
+                    },
+                );
+            }
+
+            let scopes_json = serde_json::to_string(&resolved.consented_scopes)?;
             let receipt_id = ReceiptId::from_uuid(id_gen.new_uuid());
 
             let (next_acc_rev, auth_gen, principal_binding, binding_digest) =
                 if let Some(ref existing) = existing_account {
-                    if existing.provider_kind != store_provider {
-                        return Err(StoreError::CapabilityDenied {
-                            reason: ReasonCode::AccountIdentityMismatch,
-                            message: String::from(
-                                "fournisseur différent du compte connecteur enregistré",
-                            ),
-                        });
-                    }
-                    if let Some(ref resolved) = resolved_opt
-                        && (resolved.principal_binding != existing.principal_binding
-                            || resolved.binding_digest != existing.binding_digest)
+                    if let Some(ref prev_sec_id) = existing.secret_ref_id
+                        && prev_sec_id != &secret_ref_id
                     {
-                        return Err(StoreError::CapabilityDenied {
-                            reason: ReasonCode::AccountIdentityMismatch,
-                            message: String::from(
-                                "identité distante divergente du compte connecteur existant",
-                            ),
-                        });
+                        tx.execute(
+                            "UPDATE secret_references
+                                SET status = CASE WHEN status = 'revoked_remote' THEN 'revoked_remote' ELSE 'revoked_local' END,
+                                    local_revoked_at_ms = COALESCE(local_revoked_at_ms, ?1),
+                                    revision = revision + 1,
+                                    updated_at_ms = ?1
+                              WHERE secret_ref_id = ?2",
+                            params![now.as_i64(), prev_sec_id],
+                        )?;
                     }
                     let next_rev = existing.revision.next();
                     let next_auth = existing.auth_generation.saturating_add(1);
@@ -942,19 +1280,6 @@ async fn cmd_connect_account_secret_ref(
                         existing.binding_digest.clone(),
                     )
                 } else {
-                    let (binding, digest_str) = if let Some(resolved) = resolved_opt {
-                        (resolved.principal_binding, resolved.binding_digest)
-                    } else {
-                        let binding = default_secret_principal_binding(
-                            store_provider,
-                            &target_account_id,
-                            &secret_ref_id,
-                        );
-                        let digest_str = binding
-                            .compute_binding_digest(store_provider)?
-                            .as_prefixed_str();
-                        (binding, digest_str)
-                    };
                     let next_rev = Revision::new(1);
                     tx.execute(
                         "INSERT INTO connector_accounts(
@@ -968,70 +1293,43 @@ async fn cmd_connect_account_secret_ref(
                             store_provider.as_str(),
                             client_profile.as_str(),
                             payload.profile_ref,
-                            binding.principal_issuer,
-                            binding.principal_subject_type.as_str(),
-                            binding.principal_subject_id,
-                            binding.tenant_or_workspace_id,
-                            digest_str,
+                            resolved.principal_binding.principal_issuer,
+                            resolved.principal_binding.principal_subject_type.as_str(),
+                            resolved.principal_binding.principal_subject_id,
+                            resolved.principal_binding.tenant_or_workspace_id,
+                            resolved.binding_digest,
                             secret_ref_id,
                             scopes_json,
                             now.as_i64(),
                         ],
                     )?;
-                    (next_rev, 1, binding, digest_str)
+                    (
+                        next_rev,
+                        1,
+                        resolved.principal_binding,
+                        resolved.binding_digest,
+                    )
                 };
 
-            if let Some(ref conn_row) = existing_conn {
-                let next_conn_rev = conn_row.revision.next();
-                let next_conn_i64 = i64::try_from(next_conn_rev.as_u64()).map_err(|_| {
-                    StoreError::InvariantViolation(String::from("connection revision overflow"))
-                })?;
-                tx.execute(
-                    "UPDATE connector_account_connections
-                        SET connector_account_id = ?1,
-                            provider_kind = ?2,
-                            client_profile = ?3,
-                            profile_ref = ?4,
-                            requested_scopes_json = ?5,
-                            state = 'connected',
-                            command_receipt_id = ?6,
-                            revision = ?7,
-                            updated_at_ms = ?8
-                      WHERE connection_id = ?9",
-                    params![
-                        target_account_id,
-                        store_provider.as_str(),
-                        client_profile.as_str(),
-                        payload.profile_ref,
-                        req_scopes_json,
-                        receipt_id.to_string(),
-                        next_conn_i64,
-                        now.as_i64(),
-                        connection_id,
-                    ],
-                )?;
-            } else {
-                tx.execute(
-                    "INSERT INTO connector_account_connections(
-                        connection_id, connector_account_id, provider_kind, client_profile, profile_ref,
-                        requested_scopes_json, state, consent_url, remediation_json, failure_reason_code,
-                        command_receipt_id, expires_at_ms, created_by_actor, revision, created_at_ms,
-                        updated_at_ms
-                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'connected', NULL, NULL, NULL, ?7, ?8, ?9, 1, ?10, ?10)",
-                    params![
-                        connection_id,
-                        target_account_id,
-                        store_provider.as_str(),
-                        client_profile.as_str(),
-                        payload.profile_ref,
-                        req_scopes_json,
-                        receipt_id.to_string(),
-                        expires_at_ms,
-                        actor_id.as_str(),
-                        now.as_i64(),
-                    ],
-                )?;
-            }
+            let _conn_rev = upsert_connection_row_tx(
+                tx,
+                &ConnectionRowUpsert {
+                    connection_id: &connection_id,
+                    existing_conn: existing_conn.as_ref(),
+                    target_account_id: &target_account_id,
+                    store_provider,
+                    client_profile,
+                    profile_ref: payload.profile_ref.as_deref(),
+                    req_scopes_json: &req_scopes_json,
+                    state_str: "connected",
+                    remediation_json: None,
+                    failure_reason_code: None,
+                    receipt_id,
+                    expires_at_ms,
+                    actor_id: &actor_id,
+                    now,
+                },
+            )?;
 
             let seq = insert_direct_event_and_outbox_tx(
                 tx,
@@ -1080,7 +1378,7 @@ async fn cmd_connect_account_secret_ref(
                 Some(seq),
                 Some(format!("connector-account:{target_account_id}")),
             )?;
-            Ok((receipt, true))
+            Ok(SecretRefCommitOutcome::Connected(receipt))
         })
     })
     .await
@@ -1092,17 +1390,36 @@ async fn cmd_connect_account_secret_ref(
     })?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
 
-    if newly_committed {
-        publish_committed_events_ordered(
-            state,
-            receipt.event_cursor.stream_id,
-            receipt.event_cursor.sequence.as_u64(),
-            1,
-            &[],
-        )
-        .await;
+    match outcome {
+        SecretRefCommitOutcome::Replayed(receipt) => Ok(receipt),
+        SecretRefCommitOutcome::Connected(receipt) => {
+            publish_committed_events_ordered(
+                state,
+                receipt.event_cursor.stream_id,
+                receipt.event_cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+            Ok(receipt)
+        }
+        SecretRefCommitOutcome::IdentityMismatch {
+            stream_id,
+            last_seq,
+            num_events,
+        } => {
+            publish_committed_events_ordered(state, stream_id, last_seq, num_events, &[]).await;
+            Err(store_error_to_ipc_error(
+                &StoreError::CapabilityDenied {
+                    reason: ReasonCode::AccountIdentityMismatch,
+                    message: String::from(
+                        "identité distante divergente du compte connecteur existant",
+                    ),
+                },
+                Some(cmd.command_id),
+            ))
+        }
     }
-    Ok(receipt)
 }
 
 #[expect(
@@ -3600,19 +3917,6 @@ fn connector_ctx(actor_id: &ActorId, cmd: &CommandEnvelope) -> ConnectorCommandC
 
 fn parse_or_derive_uuid(raw: &str) -> Uuid {
     Uuid::parse_str(raw.trim()).unwrap_or_else(|_| derive_uuid(Uuid::NAMESPACE_OID, raw))
-}
-
-fn default_secret_principal_binding(
-    provider: StoreProviderKind,
-    account_id: &str,
-    secret_ref_id: &str,
-) -> ProviderPrincipalBinding {
-    ProviderPrincipalBinding {
-        principal_issuer: format!("local-secret:{}", provider.as_str()),
-        principal_subject_type: PrincipalSubjectType::Integration,
-        principal_subject_id: format!("{account_id}:{secret_ref_id}"),
-        tenant_or_workspace_id: None,
-    }
 }
 
 fn resolve_client_profile(
