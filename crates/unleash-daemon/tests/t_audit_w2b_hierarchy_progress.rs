@@ -150,9 +150,9 @@ fn write_eof_hanging_control_worker_script(path: &Path, started_log: &Path) {
 fn write_python_control_worker(path: &Path, started_log: &Path, hang_after_eof: bool) {
     let py = find_python3();
     let tail = if hang_after_eof {
-        "import time\ntime.sleep(10.0)\nsys.exit(1)\n"
+        "import time\nsys.stdout.buffer.flush()\nos.close(1)\ntime.sleep(10.0)\nsys.exit(1)\n"
     } else {
-        "sys.exit(0)\n"
+        "sys.stdout.buffer.close()\nsys.exit(0)\n"
     };
     let script = format!(
         r#"#!{py}
@@ -192,7 +192,6 @@ if permit is None:
 write_frame({{"wire_version": wv, "kind": "activated", "pid": pid, "binding": binding}})
 with open(LOG, "a") as f:
     f.write(f"{{pid}}\n")
-sys.stdout.buffer.close()
 {tail}"#,
         py = py.display(),
         log = started_log.to_string_lossy().as_ref(),
@@ -2820,6 +2819,14 @@ fn seed_stalled_mission_and_goal_with_parked_wakeup(
                     )?;
                 }
             }
+
+            tx.execute(
+                "UPDATE agents
+                    SET state = 'eligible',
+                        revision = revision + 1
+                  WHERE agent_id = ?1 AND state = 'dormant'",
+                [N1_AGENT.to_string()],
+            )?;
 
             let sess_id: String = tx.query_row(
                 "SELECT session_id FROM sessions WHERE agent_id = ?1 AND state = 'open' LIMIT 1",
