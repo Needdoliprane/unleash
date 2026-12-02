@@ -44,7 +44,7 @@ use unleash_protocol::dto::{
     SearchKnowledgeResponse, WorkspaceProjection, WorkspaceState,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, DraftId, ErrorCode, HelloRequest, ProtocolVersion, QueryEnvelope,
+    ClientKind, CommandEnvelope, ErrorCode, HelloRequest, ProtocolVersion, QueryEnvelope,
     QueryResponse, ReceiptState, canonicalize_to_vec,
 };
 use unleash_store::{
@@ -288,7 +288,7 @@ async fn read_export_via_ipc(
     let mut offset = 0_u64;
     let mut req_seq = 0xAA00_0000_u128 + offset as u128;
     let mut assembled = Vec::new();
-    let mut last_ref = Value::Null;
+    let mut last_ref: Option<Value> = None;
     loop {
         req_seq += 1;
         let q = query_env(
@@ -308,7 +308,7 @@ async fn read_export_via_ipc(
         let decoded = decode_base64_std(&block.data_base64);
         assert!(decoded.len() <= chunk_limit);
         assembled.extend_from_slice(&decoded);
-        last_ref = block.artifact_ref;
+        last_ref = Some(block.artifact_ref);
         match block.next_offset_bytes {
             Some(next) => {
                 assert_eq!(next, offset + u64::try_from(decoded.len()).unwrap());
@@ -317,7 +317,7 @@ async fn read_export_via_ipc(
             None => break,
         }
     }
-    (assembled, last_ref)
+    (assembled, last_ref.unwrap_or(Value::Null))
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -1138,6 +1138,7 @@ async fn t_git01_and_git03_unicode_diff_pagination_and_real_worktree_retire() {
     let wt_id = WorktreeId::from_u128(0x6173_0001);
     let repo_canon = repo_dir.path().canonicalize().unwrap();
     let wt_canon = wt_path.canonicalize().unwrap();
+    let wt_canon_sql = wt_canon.clone();
 
     {
         let store = UnleashStore::open(bench.store_config()).unwrap();
@@ -1157,12 +1158,12 @@ async fn t_git01_and_git03_unicode_diff_pagination_and_real_worktree_retire() {
                 tx.execute(
                     "INSERT INTO worktrees(worktree_id, project_id, repo_id, canonical_path, state, revision, created_at_ms)
                      VALUES(?1, ?2, 'repo-main', ?3, 'active', 1, ?4)",
-                    params![wt_id.to_string(), proj.to_string(), wt_canon.to_string_lossy().as_ref(), ts],
+                    params![wt_id.to_string(), proj.to_string(), wt_canon_sql.to_string_lossy().as_ref(), ts],
                 )?;
                 tx.execute(
                     "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms)
                      VALUES('ws-git03', ?1, 'git_worktree', ?2, ?3, NULL, 'active', 1, ?4, ?4)",
-                    params![proj.to_string(), wt_id.to_string(), wt_canon.to_string_lossy().as_ref(), ts],
+                    params![proj.to_string(), wt_id.to_string(), wt_canon_sql.to_string_lossy().as_ref(), ts],
                 )?;
                 Ok(())
             })
@@ -1867,7 +1868,7 @@ async fn t_auto01_interrupt_after_row_zero_and_resume_across_restart_renewed_fen
             .unwrap();
         let snap = store.execution_admission_snapshot(pool).unwrap();
         let mut deltas = BTreeMap::new();
-        deltas.insert(proj, 0);
+        deltas.insert(Some(proj), 0);
         let (AdmissionOutcome::Admitted(commit_1), ()) = store
             .commit_execution_admission_with_report(pool, snap.token, |_| {
                 Ok((

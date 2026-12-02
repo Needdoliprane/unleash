@@ -326,51 +326,54 @@ pub async fn execute_remote_probe(
     take_permit: impl FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTransportError> + Send + 'static,
     roots: &ProbeTlsRoots,
 ) -> Result<ProbeExecution, ProbeTransportError> {
-    let executor = ProbeExecutor {
-        digest: request.digest,
-        request,
-        action: dispatch.action,
-        clock: dispatch.clock,
-        port,
-        take_permit: Mutex::new(Some(Box::new(take_permit) as TakePermit)),
-        roots: roots.clone(),
-        consumed: AtomicBool::new(false),
-        refusal: Mutex::new(None),
-        rate_limit: Mutex::new(None),
-        divergence: Mutex::new(None),
-    };
-    let receipt = dispatch
-        .broker
-        .execute_authorized(
-            dispatch.action,
-            dispatch.decision,
-            dispatch.fence,
-            dispatch.authority,
-            &executor,
-            dispatch.secrets,
-        )
-        .await;
-    let refusal = executor
-        .refusal
-        .lock()
-        .map(|slot| *slot)
-        .map_err(|_| ProbeTransportError::StagingUnavailable);
-    let rate_limited = executor
-        .rate_limit
-        .lock()
-        .map(|slot| *slot)
-        .map_err(|_| ProbeTransportError::StagingUnavailable);
-    let divergence = executor
-        .divergence
-        .lock()
-        .map(|slot| slot.clone())
-        .map_err(|_| ProbeTransportError::StagingUnavailable);
-    Ok(ProbeExecution {
-        receipt,
-        refusal,
-        rate_limited,
-        divergence,
+    Box::pin(async move {
+        let executor = ProbeExecutor {
+            digest: request.digest,
+            request,
+            action: dispatch.action,
+            clock: dispatch.clock,
+            port,
+            take_permit: Mutex::new(Some(Box::new(take_permit) as TakePermit)),
+            roots: roots.clone(),
+            consumed: AtomicBool::new(false),
+            refusal: Mutex::new(None),
+            rate_limit: Mutex::new(None),
+            divergence: Mutex::new(None),
+        };
+        let receipt = dispatch
+            .broker
+            .execute_authorized(
+                dispatch.action,
+                dispatch.decision,
+                dispatch.fence,
+                dispatch.authority,
+                &executor,
+                dispatch.secrets,
+            )
+            .await;
+        let refusal = executor
+            .refusal
+            .lock()
+            .map(|slot| *slot)
+            .map_err(|_| ProbeTransportError::StagingUnavailable);
+        let rate_limited = executor
+            .rate_limit
+            .lock()
+            .map(|slot| *slot)
+            .map_err(|_| ProbeTransportError::StagingUnavailable);
+        let divergence = executor
+            .divergence
+            .lock()
+            .map(|slot| slot.clone())
+            .map_err(|_| ProbeTransportError::StagingUnavailable);
+        Ok(ProbeExecution {
+            receipt,
+            refusal,
+            rate_limited,
+            divergence,
+        })
     })
+    .await
 }
 
 struct ProbeExecutor<'a> {

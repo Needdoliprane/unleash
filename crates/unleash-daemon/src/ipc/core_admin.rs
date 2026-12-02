@@ -7236,15 +7236,18 @@ mod tests {
         let (entries, lines) = super::parse_unified_diff(diff_text);
         assert_eq!(lines.len(), 17);
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].0, 0);
-        assert_eq!(entries[0].1.path, "café.txt");
-        assert_eq!(entries[0].1.change_kind, "modified");
-        assert_eq!(entries[0].1.hunks.len(), 7);
-        assert_eq!(entries[1].0, 7);
-        assert_eq!(entries[1].1.path, "dir with spaces/my file.txt");
-        assert_eq!(entries[1].1.change_kind, "added");
-        assert_eq!(entries[2].0, 13);
-        assert_eq!(entries[2].1.path, "new \"q\" café.txt");
-        assert_eq!(entries[2].1.change_kind, "renamed");
+        let e0 = entries.first().unwrap();
+        let e1 = entries.get(1).unwrap();
+        let e2 = entries.get(2).unwrap();
+        assert_eq!(e0.0, 0);
+        assert_eq!(e0.1.path, "café.txt");
+        assert_eq!(e0.1.change_kind, "modified");
+        assert_eq!(e0.1.hunks.len(), 7);
+        assert_eq!(e1.0, 7);
+        assert_eq!(e1.1.path, "dir with spaces/my file.txt");
+        assert_eq!(e1.1.change_kind, "added");
+        assert_eq!(e2.0, 13);
+        assert_eq!(e2.1.path, "new \"q\" café.txt");
+        assert_eq!(e2.1.change_kind, "renamed");
     }
 }

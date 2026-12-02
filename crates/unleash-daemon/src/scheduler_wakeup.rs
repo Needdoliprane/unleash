@@ -1291,7 +1291,6 @@ mod tests {
 
     #[expect(
         clippy::too_many_lines,
-        clippy::too_many_arguments,
         reason = "Témoin live daemon FUN-007 vérifiant checkpoint + wake_scheduler + réadmission unique worker 2"
     )]
     mod fun007_live_tests {
@@ -1762,7 +1761,7 @@ sys.exit(0)
             let pref = json!({
                 "profile_id": PROFILE_ID,
                 "profile_version": 1,
-                "digest": prof_q["configuration_digest"],
+                "digest": prof_q.get("configuration_digest").cloned().unwrap_or(Value::Null),
             });
             let scope = json!({ "kind": "project", "owner_id": project_id });
             client
@@ -1852,14 +1851,15 @@ sys.exit(0)
                     source_field: "proof".to_owned(),
                 })
                 .unwrap();
+            let first_attempt = inv_proj.attempts.first().unwrap();
             let obs = ExecutionCheckpointObservation {
                 reservation_id: res_id,
                 unit: AdmissionUnit::Invocation(inv_id),
                 unit_revision: Revision::new(inv_proj.revision),
                 lease_id,
                 authority_generation: auth,
-                daemon_epoch: DaemonEpoch::new(inv_proj.attempts[0].daemon_epoch),
-                fence: Fence::new(inv_proj.attempts[0].fence),
+                daemon_epoch: DaemonEpoch::new(first_attempt.daemon_epoch),
+                fence: Fence::new(first_attempt.fence),
                 boot_identity,
                 checkpoint_published: Uuid::from_u128(0xF707_E001),
                 local_model_quiescent: Uuid::from_u128(0xF707_E002),
@@ -1972,7 +1972,7 @@ sys.exit(0)
             let inv1_rec =
                 wait_inv_state(&mut cli, project_id, inv1, "reconciling", &mut seq).await;
             assert_eq!(inv1_rec.attempts.len(), 1);
-            assert_eq!(inv1_rec.attempts[0].state, "reconciling");
+            assert_eq!(inv1_rec.attempts.first().unwrap().state, "reconciling");
 
             // While inv1 is reconciling in the 1-seat pool, switching script and waking scheduler MUST NOT admit inv2!
             assert!(handle.select_packaged_worker(script2));
