@@ -36,7 +36,7 @@ use unleash_daemon::{
     DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
 };
 use unleash_domain::{
-    ActionId, ActorId, AgentId, AgentLevel, AttemptId, CommandId, DaemonEpoch, EvidenceId, Fence,
+    ActionId, ActorId, AgentLevel, AttemptId, CommandId, DaemonEpoch, EvidenceId, Fence,
     InvocationId, LeaseId, ProjectId, RequestId, ReservationId, Revision, RunId, Sequence,
     Sha256Digest,
 };
@@ -3564,7 +3564,6 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
         tokio::task::spawn_blocking(move || {
             let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
             let mut contract_digest = Sha256Digest::from_bytes(b"init");
-            let mut exp_json_out = Value::Null;
             let (fixture, create_run_cmd, caller) = workflow_run::prepare_with_entry_documents(
                 cfg,
                 actor.clone(),
@@ -3799,7 +3798,7 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
                     "require_all_passed": true,
                 },
             });
-            exp_json_out = exp_val.clone();
+            let exp_json_out = exp_val.clone();
             let seals = fixture
                 .store
                 .prepare_worker_pre_dispatch_seal(&prep, |_, _, _, _| {
