@@ -1770,9 +1770,7 @@ where
         }
         let ancestor_chain = crate::decisions::load_ancestor_chain_tx(tx, new_parent, req.agent_id)
             .map_err(|err| match err {
-                StoreError::InvalidArgument { message, .. }
-                    if message.contains("introuvable") =>
-                {
+                StoreError::InvalidArgument { message, .. } if message.contains("introuvable") => {
                     StoreError::NotFound(message)
                 }
                 other => other,

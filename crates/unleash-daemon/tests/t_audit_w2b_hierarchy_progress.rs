@@ -1250,7 +1250,10 @@ async fn fun_011_direct_n2_delegation_creates_dormant_agent_and_enforces_atomic_
             .await,
     );
     assert_eq!(err_claim_ev.code, ErrorCode::ContractViolation);
-    assert_eq!(err_claim_ev.reason_code, Some(ReasonCode::EvidenceUnavailable));
+    assert_eq!(
+        err_claim_ev.reason_code,
+        Some(ReasonCode::EvidenceUnavailable)
+    );
 
     let err_corrupt_ev = expect_remote_error(
         n2_client
@@ -1274,7 +1277,10 @@ async fn fun_011_direct_n2_delegation_creates_dormant_agent_and_enforces_atomic_
             .await,
     );
     assert_eq!(err_corrupt_ev.code, ErrorCode::ContractViolation);
-    assert_eq!(err_corrupt_ev.reason_code, Some(ReasonCode::EvidenceUnavailable));
+    assert_eq!(
+        err_corrupt_ev.reason_code,
+        Some(ReasonCode::EvidenceUnavailable)
+    );
 
     // Negative 8: Bogus or revoked role_binding_ref and invalid scope_ref MUST be refused.
     let err_bad_role = expect_remote_error(
@@ -1365,7 +1371,13 @@ async fn fun_011_direct_n2_delegation_creates_dormant_agent_and_enforces_atomic_
     }
 
     // Negative 10: SubjectKind::Agent suspension check on organization_parent_id (`N1_OTHER`) MUST block delegation.
-    drop((n2_client, n1_client, n0_client, observer_client, scoped_client));
+    drop((
+        n2_client,
+        n1_client,
+        n0_client,
+        observer_client,
+        scoped_client,
+    ));
     daemon = daemon
         .restart_with_store_mutation(|store| {
             store
@@ -1517,11 +1529,7 @@ async fn send_wakeup_turn_and_wait_live_settlement(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        std::fs::read_to_string(worker_log)
-            .unwrap()
-            .lines()
-            .count()
-            >= expected_worker_count,
+        std::fs::read_to_string(worker_log).unwrap().lines().count() >= expected_worker_count,
         "worker_starts must reach {expected_worker_count}"
     );
     inv
@@ -2321,7 +2329,10 @@ async fn fun_012_progress_validation_and_waiting_owner_unparking_via_revise_goal
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(is_parked, "control invocation hitting 8-turn limit at admission must park with wait_reason='waiting_owner'");
+    assert!(
+        is_parked,
+        "control invocation hitting 8-turn limit at admission must park with wait_reason='waiting_owner'"
+    );
 
     // Now ReviseGoal atomically re-arms child mission chain, clears wait_reason='waiting_owner', and wakes scheduler -> runs to completed!
     let revise_goal_rec = admin

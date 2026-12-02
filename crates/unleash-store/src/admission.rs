@@ -1155,7 +1155,9 @@ where
             ],
         )?;
         if changed != 1 {
-            return Err(invalid("statut invocation modifié pendant stationnement waiting_owner"));
+            return Err(invalid(
+                "statut invocation modifié pendant stationnement waiting_owner",
+            ));
         }
         let _wait_cursor = append_event(
             tx,

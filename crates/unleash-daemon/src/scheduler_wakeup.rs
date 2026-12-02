@@ -92,7 +92,6 @@ impl Default for SchedulerWakeup {
     }
 }
 
-impl SchedulerWakeup {
 /// Adaptateur officiel injectant [`orch_progress::Policy`] (`unleash-harness`)
 /// dans `unleash-store::decisions`.
 pub(crate) struct HarnessDecisionProgressPolicy;
@@ -128,7 +127,9 @@ const fn to_harness_lifecycle(state: DecisionChainStateKind) -> orch_progress::C
     }
 }
 
-const fn from_harness_lifecycle(state: orch_progress::ChainLifecycleState) -> DecisionChainStateKind {
+const fn from_harness_lifecycle(
+    state: orch_progress::ChainLifecycleState,
+) -> DecisionChainStateKind {
     match state {
         orch_progress::ChainLifecycleState::Open => DecisionChainStateKind::Open,
         orch_progress::ChainLifecycleState::Stalled => DecisionChainStateKind::Stalled,
@@ -187,11 +188,17 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
         true
     }
 
-    fn check_stall(&self, state: &DecisionChainPolicyState) -> Result<PolicyStallDecision, StoreError> {
+    fn check_stall(
+        &self,
+        state: &DecisionChainPolicyState,
+    ) -> Result<PolicyStallDecision, StoreError> {
         let policy = orch_progress::Policy::new(state.max_no_progress_turns)
             .map_err(progress_error_to_store)?;
         let mut chain = to_harness_chain_state(state);
-        match policy.check_stall(&mut chain).map_err(progress_error_to_store)? {
+        match policy
+            .check_stall(&mut chain)
+            .map_err(progress_error_to_store)?
+        {
             Some(notice) => Ok(PolicyStallDecision::Stalled {
                 newly_stalled: notice.newly_stalled,
                 next_revision: chain.revision,
@@ -374,7 +381,8 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
     }
 }
 
-/// Retient le worker empaqueté choisi par le runtime hôte.
+impl SchedulerWakeup {
+    /// Retient le worker empaqueté choisi par le runtime hôte.
     pub(crate) fn select_packaged_worker(&self, executable: PathBuf) {
         ensure_harness_progress_policy_registered();
         self.state
