@@ -1668,16 +1668,16 @@ sys.exit(0)
                 ))
                 .await
                 .unwrap();
-            let task_id: Uuid = store
+            let task_id_str: String = store
                 .read_snapshot(|db, _| {
-                    let s: String = db.query_row(
+                    Ok(db.query_row(
                         "SELECT task_id FROM tasks WHERE run_id = ?1 LIMIT 1",
                         [run_id.to_string()],
                         |r| r.get(0),
-                    )?;
-                    Ok(s.parse()?)
+                    )?)
                 })
                 .unwrap();
+            let task_id: Uuid = task_id_str.parse().unwrap();
             client
                 .send_command(&cmd_env(
                     auth,

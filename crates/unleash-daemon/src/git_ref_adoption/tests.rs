@@ -186,7 +186,7 @@ async fn t_git02_post_cas_divergence_or_checkout_yields_outcome_unknown() -> Tes
         &old,
         &candidate,
         |r, _tref, _format| async move {
-            let inv = git_inspector::collect(r, None).await.map_err(|_| {
+            let inv = git_inspector::collect(&r, None).await.map_err(|_| {
                 unleash_protocol::IpcError::from_reason(ReasonCode::GitOutcomeUnknown, "inv")
             })?;
             Ok((divergent, inv))

@@ -16385,10 +16385,159 @@ mod delta_tests {
         assert_eq!(kept.reason_code, Some(ReasonCode::GitOutcomeUnknown));
     }
 
+    fn make_publish_cmd(
+        auth: unleash_domain::AuthorityGeneration,
+        actor_str: &str,
+        project_id: ProjectId,
+        cid: unleash_store::IntegrationCandidateId,
+        target_ref: &str,
+        salt: u128,
+    ) -> CommandEnvelope {
+        CommandEnvelope {
+            protocol_version: unleash_protocol::ProtocolVersion,
+            request_id: unleash_domain::RequestId::from_u128(0x6172_2000 + salt),
+            command_id: CommandId::from_u128(0x6172_3000 + salt),
+            authority_generation: auth,
+            actor_ref: Some(actor_str.to_owned()),
+            project_id: Some(project_id),
+            aggregate_id: cid.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "PublishIntegration".to_owned(),
+            payload: serde_json::from_value(json!({
+                "candidate_id": cid.to_string(),
+                "target_ref": target_ref,
+                "repo_id": "repo-1",
+            }))
+            .unwrap(),
+        }
+    }
+
+    async fn setup_git02_bench(
+        repo: &Path,
+        old_oid: &GitObjectId,
+        new_oid: &GitObjectId,
+    ) -> (
+        tempfile::TempDir,
+        Arc<UnleashStore>,
+        unleash_domain::AuthorityGeneration,
+        ProjectId,
+        [unleash_store::IntegrationCandidateId; 3],
+    ) {
+        use unleash_store::{
+            DirectIntegrationTarget, IntegrationTargetPrecondition,
+            PreparedIntegrationCandidateInput, ProjectRepositorySpec, StoreConfig,
+        };
+        let data_dir = unleash_testkit::local_test_dir("git02-postcas-store").unwrap();
+        let store = Arc::new(UnleashStore::open(StoreConfig::new(data_dir.path())).unwrap());
+        store.initialize_daemon_principals().unwrap();
+        let auth = store.daemon_state().unwrap().authority_generation;
+        let actor_str = "user:git02-test";
+        let project_id = ProjectId::from_u128(0x6172_0001);
+        store
+            .register_principal(actor_str, "user", actor_str)
+            .unwrap();
+        let repos_json = serde_json::to_string(&vec![ProjectRepositorySpec {
+            repo_id: "repo-1".to_owned(),
+            root_path: repo.to_string_lossy().into_owned(),
+            default_branch: None,
+        }])
+        .unwrap();
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                tx.execute(
+                    "INSERT INTO projects(project_id, name, state, repositories_json, created_at_ms, revision)
+                     VALUES(?1, 'GIT02', 'active', ?2, ?3, 1)",
+                    params![project_id.to_string(), repos_json, now.as_i64()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let base_inv = git_inspector::collect(repo, None).await.unwrap();
+        let mut cids = Vec::new();
+        for tref in [
+            "refs/heads/integration_ok",
+            "refs/heads/integration_chk",
+            "refs/heads/integration_unavail",
+        ] {
+            let rec = store
+                .record_prepared_integration_candidate(PreparedIntegrationCandidateInput {
+                    project_id,
+                    expected_project_revision: Revision::INITIAL,
+                    repo_id: "repo-1".to_owned(),
+                    target: DirectIntegrationTarget {
+                        ref_name: tref.to_owned(),
+                        precondition: IntegrationTargetPrecondition::ObservedOid(old_oid.clone()),
+                        git_profile_digest: base_inv.git_profile_digest,
+                    },
+                    source_oid: old_oid.clone(),
+                    new_oid: new_oid.clone(),
+                })
+                .unwrap();
+            cids.push(rec.candidate_id);
+        }
+        let trio: [unleash_store::IntegrationCandidateId; 3] = cids.try_into().unwrap();
+        (data_dir, store, auth, project_id, trio)
+    }
+
+    async fn run_git02_case<F, Fut>(
+        store: &Arc<UnleashStore>,
+        repo: &Path,
+        auth: unleash_domain::AuthorityGeneration,
+        project_id: ProjectId,
+        (cid, target_ref): (unleash_store::IntegrationCandidateId, &str),
+        (old_oid, new_oid, salt): (&GitObjectId, &GitObjectId, u128),
+        reobserve: F,
+    ) -> (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    )
+    where
+        F: FnOnce(std::path::PathBuf, String, GitObjectFormat) -> Fut,
+        Fut: std::future::Future<
+                Output = Result<(GitObjectId, git_inspector::WorktreeInventory), String>,
+            >,
+    {
+        let actor_str = "user:git02-test";
+        let actor_id = ActorId::new(actor_str).unwrap();
+        let cmd = make_publish_cmd(auth, actor_str, project_id, cid, target_ref, salt);
+        let payload: PublishIntegrationPayload =
+            serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
+        let digest = compute_wire_digest(&cmd).unwrap();
+        let prep = prepare_and_record_integration_intent_tx(
+            store, &cmd, &actor_id, actor_str, digest, &payload, cid, None,
+        )
+        .unwrap()
+        .unwrap();
+        let outcome =
+            execute_ref_cas_with_observer(repo, target_ref, Some(old_oid), new_oid, reobserve)
+                .await;
+        let err =
+            finalize_integration_publish(store, &cmd, &actor_id, actor_str, digest, &prep, outcome)
+                .unwrap_err()
+                .0;
+        assert_eq!(err.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(err.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+        store
+            .read_snapshot(|conn, _| {
+                conn.query_row(
+                    "SELECT p.state, p.reconciliation_status, p.observed_new_oid_json, p.evidence_id, l.state
+                       FROM integration_publications p
+                       JOIN resource_leases l ON l.lease_id = p.lease_id
+                      WHERE p.publication_id = ?1",
+                    [&prep.publication_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .map_err(StoreError::from_rusqlite)
+            })
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn t_git02_post_cas_divergence_or_checkout_keeps_outcome_unknown_and_lease() {
         use crate::git_ref_adoption::tests::GitFixture;
-        use unleash_store::{IntegrationCandidateStrategy, PrepareObjectRequest, StoreConfig};
 
         let fixture = GitFixture::initialize("main").await.unwrap();
         let repo = fixture.path().canonicalize().unwrap();
@@ -16401,170 +16550,26 @@ mod delta_tests {
             .commit_after(&new_oid, "concurrent post-cas push")
             .await
             .unwrap();
-        fixture
-            .git(&["branch", "integration_ok", &old_oid.hex])
-            .await
-            .unwrap();
-        fixture
-            .git(&["branch", "integration_chk", &old_oid.hex])
-            .await
-            .unwrap();
-        fixture
-            .git(&["branch", "integration_unavail", &old_oid.hex])
-            .await
-            .unwrap();
-
-        let data_dir = unleash_testkit::local_test_dir("git02-postcas-store").unwrap();
-        let store = Arc::new(UnleashStore::open(StoreConfig::new(data_dir.path())).unwrap());
-        store.initialize_daemon_principals().unwrap();
-        let auth = store.daemon_state().unwrap().authority_generation;
-        let actor_str = "user:git02-test";
-        let actor_id = ActorId::new(actor_str).unwrap();
-        let project_id = ProjectId::from_u128(0x6172_0001);
-        store
-            .register_principal(actor_str, "user", actor_str)
-            .unwrap();
-
-        let source_bytes = canonicalize_to_vec(&json!({ "kind": "source", "n": 1 })).unwrap();
-        let src_hash = Sha256Digest::from_bytes(&source_bytes);
-        let src_pin = store
-            .prepare_object(PrepareObjectRequest {
-                object_hash: src_hash,
-                byte_length: u64::try_from(source_bytes.len()).unwrap(),
-                media_type: "application/json".to_owned(),
-                owner_kind: "project".to_owned(),
-                owner_id: project_id.to_string(),
-            })
-            .unwrap();
-        store
-            .write_prepared_object_bytes(&src_pin, &source_bytes)
-            .unwrap();
-        store
-            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-                let ts = now.as_i64();
-                tx.execute(
-                    "INSERT INTO projects(project_id, name, state, repositories_json, created_at_ms, revision)
-                     VALUES(?1, 'GIT02', 'active', '[]', ?2, 1)",
-                    params![project_id.to_string(), ts],
-                )?;
-                tx.execute(
-                    "INSERT INTO object_pins(pin_id, object_hash, object_generation, owner_kind, owner_id, source_field, authority_generation, state, created_at_ms)
-                     VALUES(?1, ?2, ?3, 'project', ?4, 'src', ?5, 'live', ?6)",
-                    params![
-                        src_pin.pin_id,
-                        src_hash.as_prefixed_str(),
-                        src_pin.object_generation,
-                        project_id.to_string(),
-                        auth.to_string(),
-                        ts
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE object_records SET state = 'live' WHERE object_hash = ?1",
-                    [src_hash.as_prefixed_str()],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-
-        let cand_div = IntegrationCandidateId::from_u128(0x6172_1001);
-        let cand_chk = IntegrationCandidateId::from_u128(0x6172_1002);
-        let cand_unavail = IntegrationCandidateId::from_u128(0x6172_1003);
-        let base_inv = git_inspector::collect(&repo, None).await.unwrap();
-        let cand_rec = |cid: IntegrationCandidateId, target_ref: &str| IntegrationCandidateRecord {
-            candidate_id: cid,
-            project_id,
-            repo_id: "repo-1".to_owned(),
-            repository_root_path: repo.to_string_lossy().into_owned(),
-            target: DirectIntegrationTarget {
-                ref_name: target_ref.to_owned(),
-                precondition: IntegrationTargetPrecondition::ObservedOid(old_oid.clone()),
-            },
-            base_snapshot_id: None,
-            source_oid: old_oid.clone(),
-            new_oid: new_oid.clone(),
-            strategy: IntegrationCandidateStrategy::RebaseFastForward,
-            validation_status: unleash_store::IntegrationValidationStatus::NotRequested,
-            validation_report_id: None,
-            validation_policy_hash: src_hash,
-            git_profile_digest: base_inv.git_profile_digest,
-            preparation_worktree_id: None,
-            source_manifest_hash: src_hash,
-            revision: Revision::INITIAL,
-            created_at_ms: TimestampMs::new(100),
-            updated_at_ms: TimestampMs::new(100),
-        };
-        for (cid, tref) in [
-            (cand_div, "refs/heads/integration_ok"),
-            (cand_chk, "refs/heads/integration_chk"),
-            (cand_unavail, "refs/heads/integration_unavail"),
-        ] {
-            let rec = cand_rec(cid, tref);
-            let target_json = serde_json::to_string(&rec.target).unwrap();
-            let src_json = serde_json::to_string(&rec.source_oid).unwrap();
-            let new_json = serde_json::to_string(&rec.new_oid).unwrap();
-            store
-                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-                    tx.execute(
-                        "INSERT INTO integration_candidates(
-                            candidate_id, project_id, repo_id, repository_root_path, target_ref, target_json,
-                            base_snapshot_id, source_oid_json, new_oid_json, strategy, validation_status,
-                            validation_report_id, validation_policy_hash, git_profile_digest,
-                            preparation_worktree_id, source_manifest_hash, revision, created_at_ms, updated_at_ms
-                         ) VALUES(?1,?2,?3,?4,?5,?6,NULL,?7,?8,'rebase_fast_forward','not_requested',NULL,?9,?10,NULL,?9,0,?11,?11)",
-                        params![
-                            rec.candidate_id.to_string(),
-                            rec.project_id.to_string(),
-                            rec.repo_id,
-                            rec.repository_root_path,
-                            rec.target.ref_name,
-                            target_json,
-                            src_json,
-                            new_json,
-                            rec.source_manifest_hash.as_prefixed_str(),
-                            rec.git_profile_digest.as_prefixed_str(),
-                            now.as_i64(),
-                        ],
-                    )?;
-                    Ok(())
-                })
+        for branch in ["integration_ok", "integration_chk", "integration_unavail"] {
+            fixture
+                .git(&["branch", branch, &old_oid.hex])
+                .await
                 .unwrap();
         }
+        let (_data_dir, store, auth, project_id, [cand_div, cand_chk, cand_unavail]) =
+            setup_git02_bench(&repo, &old_oid, &new_oid).await;
 
         // 1. Divergence post-CAS : update-ref réussit, mais la réobservation lit `diverged_oid` != `new_oid`
-        let cmd1 = CommandEnvelope {
-            protocol_version: unleash_protocol::ProtocolVersion,
-            request_id: RequestId::from_u128(0x6172_2001),
-            command_id: CommandId::from_u128(0x6172_3001),
-            authority_generation: auth,
-            actor_ref: Some(actor_str.to_owned()),
-            project_id: Some(project_id),
-            aggregate_id: cand_div.as_uuid(),
-            expected_revision: Revision::INITIAL,
-            command_type: "PublishIntegration".to_owned(),
-            payload: serde_json::from_value(json!({
-                "candidate_id": cand_div.to_string(),
-                "target_ref": "refs/heads/integration_ok",
-                "repo_id": "repo-1",
-            }))
-            .unwrap(),
-        };
-        let p1: PublishIntegrationPayload =
-            serde_json::from_value(Value::Object(cmd1.payload.clone())).unwrap();
-        let digest1 = compute_wire_digest(&cmd1).unwrap();
-        let prep1 = prepare_and_record_integration_intent_tx(
-            &store, &cmd1, &actor_id, actor_str, digest1, &p1, cand_div, None,
-        )
-        .unwrap()
-        .unwrap();
-        let outcome1 = execute_ref_cas_with_observer(
+        let (state1, rec1, obs_new1, ev1, lease1) = run_git02_case(
+            &store,
             &repo,
-            "refs/heads/integration_ok",
-            Some(&old_oid),
-            &new_oid,
-            |r, _tref, _fmt| {
+            auth,
+            project_id,
+            (cand_div, "refs/heads/integration_ok"),
+            (&old_oid, &new_oid, 1),
+            {
                 let d = diverged_oid.clone();
-                async move {
+                |r, _tref, _fmt| async move {
                     let inv = git_inspector::collect(&r, None)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -16573,32 +16578,6 @@ mod delta_tests {
             },
         )
         .await;
-        let err1 = finalize_integration_publish(
-            &store, &cmd1, &actor_id, actor_str, digest1, &prep1, outcome1,
-        )
-        .unwrap_err()
-        .0;
-        assert_eq!(err1.code, ErrorCode::OutcomeUnknown);
-        assert_eq!(err1.reason_code, Some(ReasonCode::GitOutcomeUnknown));
-        let (state1, rec1, obs_new1, ev1, lease1): (
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-        ) = store
-            .read_snapshot(|conn, _| {
-                conn.query_row(
-                    "SELECT p.state, p.reconciliation_status, p.observed_new_oid_json, p.evidence_id, l.state
-                       FROM integration_publications p
-                       JOIN resource_leases l ON l.lease_id = p.lease_id
-                      WHERE p.publication_id = ?1",
-                    [&prep1.publication_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .map_err(StoreError::from_rusqlite)
-            })
-            .unwrap();
         assert_eq!(state1, "outcome_unknown");
         assert_eq!(rec1.as_deref(), Some("target_diverged"));
         let parsed_new1: GitObjectId = serde_json::from_str(obs_new1.as_deref().unwrap()).unwrap();
@@ -16607,34 +16586,16 @@ mod delta_tests {
         assert_eq!(lease1, "held");
 
         // 2. Apparition checkout post-CAS -> outcome_unknown + target_diverged + bail non libéré
-        let cmd2 = CommandEnvelope {
-            request_id: RequestId::from_u128(0x6172_2002),
-            command_id: CommandId::from_u128(0x6172_3002),
-            aggregate_id: cand_chk.as_uuid(),
-            payload: serde_json::from_value(json!({
-                "candidate_id": cand_chk.to_string(),
-                "target_ref": "refs/heads/integration_chk",
-                "repo_id": "repo-1",
-            }))
-            .unwrap(),
-            ..cmd1.clone()
-        };
-        let p2: PublishIntegrationPayload =
-            serde_json::from_value(Value::Object(cmd2.payload.clone())).unwrap();
-        let digest2 = compute_wire_digest(&cmd2).unwrap();
-        let prep2 = prepare_and_record_integration_intent_tx(
-            &store, &cmd2, &actor_id, actor_str, digest2, &p2, cand_chk, None,
-        )
-        .unwrap()
-        .unwrap();
-        let outcome2 = execute_ref_cas_with_observer(
+        let (state2, rec2, _, _, lease2) = run_git02_case(
+            &store,
             &repo,
-            "refs/heads/integration_chk",
-            Some(&old_oid),
-            &new_oid,
-            |r, tref, _fmt| {
+            auth,
+            project_id,
+            (cand_chk, "refs/heads/integration_chk"),
+            (&old_oid, &new_oid, 2),
+            {
                 let n = new_oid.clone();
-                async move {
+                |r, tref, _fmt| async move {
                     let mut inv = git_inspector::collect(&r, None)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -16646,79 +16607,23 @@ mod delta_tests {
             },
         )
         .await;
-        let err2 = finalize_integration_publish(
-            &store, &cmd2, &actor_id, actor_str, digest2, &prep2, outcome2,
-        )
-        .unwrap_err()
-        .0;
-        assert_eq!(err2.code, ErrorCode::OutcomeUnknown);
-        assert_eq!(err2.reason_code, Some(ReasonCode::GitOutcomeUnknown));
-        let (state2, rec2): (String, Option<String>) = store
-            .read_snapshot(|conn, _| {
-                conn.query_row(
-                    "SELECT state, reconciliation_status FROM integration_publications WHERE publication_id = ?1",
-                    [&prep2.publication_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(StoreError::from_rusqlite)
-            })
-            .unwrap();
         assert_eq!(state2, "outcome_unknown");
         assert_eq!(rec2.as_deref(), Some("target_diverged"));
+        assert_eq!(lease2, "held");
 
         // 3. Observation post-CAS indisponible -> outcome_unknown + observation_unavailable
-        let cmd3 = CommandEnvelope {
-            request_id: RequestId::from_u128(0x6172_2003),
-            command_id: CommandId::from_u128(0x6172_3003),
-            aggregate_id: cand_unavail.as_uuid(),
-            payload: serde_json::from_value(json!({
-                "candidate_id": cand_unavail.to_string(),
-                "target_ref": "refs/heads/integration_unavail",
-                "repo_id": "repo-1",
-            }))
-            .unwrap(),
-            ..cmd1
-        };
-        let p3: PublishIntegrationPayload =
-            serde_json::from_value(Value::Object(cmd3.payload.clone())).unwrap();
-        let digest3 = compute_wire_digest(&cmd3).unwrap();
-        let prep3 = prepare_and_record_integration_intent_tx(
+        let (state3, rec3, _, _, lease3) = run_git02_case(
             &store,
-            &cmd3,
-            &actor_id,
-            actor_str,
-            digest3,
-            &p3,
-            cand_unavail,
-            None,
-        )
-        .unwrap()
-        .unwrap();
-        let outcome3 = execute_ref_cas_with_observer(
             &repo,
-            "refs/heads/integration_unavail",
-            Some(&old_oid),
-            &new_oid,
+            auth,
+            project_id,
+            (cand_unavail, "refs/heads/integration_unavail"),
+            (&old_oid, &new_oid, 3),
             |_r, _tref, _fmt| async { Err(String::from("inventaire post-CAS indisponible")) },
         )
         .await;
-        let err3 = finalize_integration_publish(
-            &store, &cmd3, &actor_id, actor_str, digest3, &prep3, outcome3,
-        )
-        .unwrap_err()
-        .0;
-        assert_eq!(err3.code, ErrorCode::OutcomeUnknown);
-        let (state3, rec3): (String, Option<String>) = store
-            .read_snapshot(|conn, _| {
-                conn.query_row(
-                    "SELECT state, reconciliation_status FROM integration_publications WHERE publication_id = ?1",
-                    [&prep3.publication_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(StoreError::from_rusqlite)
-            })
-            .unwrap();
         assert_eq!(state3, "outcome_unknown");
         assert_eq!(rec3.as_deref(), Some("observation_unavailable"));
+        assert_eq!(lease3, "held");
     }
 }

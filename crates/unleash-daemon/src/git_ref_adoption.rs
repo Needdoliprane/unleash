@@ -44,8 +44,8 @@ pub(crate) async fn apply_adoption_ref_cas(
         old_oid,
         new_oid,
         |r, tref, format| async move {
-            let oid = direct_ref_oid(r, tref, format).await?;
-            let inv = git_inspector::collect(r, None).await.map_err(|err| {
+            let oid = direct_ref_oid(&r, &tref, format).await?;
+            let inv = git_inspector::collect(&r, None).await.map_err(|err| {
                 IpcError::from_reason(
                     ReasonCode::GitOutcomeUnknown,
                     format!("Réobservation inventaire post-CAS impossible : {err}"),
@@ -65,7 +65,7 @@ pub(crate) async fn apply_adoption_ref_cas_with_reobserver<F, Fut>(
     reobserve: F,
 ) -> Result<(), IpcError>
 where
-    F: FnOnce(&Path, &str, GitObjectFormat) -> Fut,
+    F: FnOnce(std::path::PathBuf, String, GitObjectFormat) -> Fut,
     Fut: Future<Output = Result<(GitObjectId, WorktreeInventory), IpcError>>,
 {
     if !is_worktree_branch_ref(target_ref) {
@@ -125,9 +125,10 @@ where
     .await
     .map_err(|_| unknown_outcome())?;
     if outcome.status.success() {
-        let (observed_oid, post_inventory) = reobserve(repo, target_ref, format)
-            .await
-            .map_err(|_| unknown_outcome())?;
+        let (observed_oid, post_inventory) =
+            reobserve(repo.to_path_buf(), target_ref.to_owned(), format)
+                .await
+                .map_err(|_| unknown_outcome())?;
         if post_inventory.coverage.status != InventoryCoverageStatus::Complete
             || has_target_checkout_or_operation(&post_inventory, target_ref)
             || &observed_oid != new_oid
