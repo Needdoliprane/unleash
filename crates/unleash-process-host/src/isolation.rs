@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use unleash_domain::Sha256Digest;
+#[cfg(any(target_os = "linux", test))]
+use unleash_platform::isolation::{
+    LinuxSeccompArch, build_linux_bwrap_plan_with_context, resolve_os_home_dir,
+};
 use unleash_platform::isolation::{
     OsIsolationPreflight, StrictIsolationError,
     build_linux_bwrap_plan as platform_build_linux_bwrap_plan,
@@ -99,6 +103,16 @@ pub trait IsolationBackendProbe: Send + Sync {
 
     /// Vérifie si `bwrap` sait créer un espace de noms isolé (`--unshare-all --unshare-net`).
     fn probe_linux_bwrap(&self, bwrap_path: &Path) -> SandboxProbeOutcome;
+
+    /// Vérifie si `bwrap` sait appliquer exactement les montages, masques, `--clearenv` et
+    /// `--seccomp <fd>` du [`LinuxBwrapPlan`] préparé.
+    fn probe_linux_bwrap_plan(
+        &self,
+        bwrap_path: &Path,
+        _plan: &LinuxBwrapPlan,
+    ) -> SandboxProbeOutcome {
+        self.probe_linux_bwrap(bwrap_path)
+    }
 }
 
 /// Sonde OS réelle de production utilisant [`OsIsolationPreflight`] (`unleash-platform`).
@@ -147,6 +161,14 @@ impl IsolationBackendProbe for OsIsolationBackendProbe {
         use unleash_platform::isolation::IsolationPreflightPort as _;
         map_preflight_outcome(self.inner.preflight_linux_bwrap(bwrap_path))
     }
+
+    fn probe_linux_bwrap_plan(
+        &self,
+        bwrap_path: &Path,
+        plan: &LinuxBwrapPlan,
+    ) -> SandboxProbeOutcome {
+        map_preflight_outcome(self.inner.preflight_linux_bwrap_plan(bwrap_path, plan))
+    }
 }
 
 fn map_preflight_outcome(res: Result<String, StrictIsolationError>) -> SandboxProbeOutcome {
@@ -186,19 +208,21 @@ pub(crate) fn prepare_strict_launch_command(
     args: &[String],
     clean_env: BTreeMap<String, String>,
     spec: &StrictIsolationSpec,
+    cwd: Option<&Path>,
     probe: &dyn IsolationBackendProbe,
 ) -> Result<PreparedLaunchCommand, ProcessHostError> {
     #[cfg(target_os = "macos")]
     {
+        let _ = cwd;
         prepare_macos_seatbelt_launch(program, args, clean_env, spec, probe)
     }
     #[cfg(target_os = "linux")]
     {
-        prepare_linux_bwrap_launch(program, args, clean_env, spec, probe)
+        prepare_linux_bwrap_launch(program, args, clean_env, spec, cwd, probe)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (program, args, clean_env, spec, probe);
+        let _ = (program, args, clean_env, spec, cwd, probe);
         Err(ProcessHostError::IsolationBackendMissing {
             backend: String::from("unsupported-os"),
             remediation: String::from(
@@ -301,17 +325,42 @@ pub fn build_linux_bwrap_plan(
 }
 
 #[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_linux_bwrap_plan_for_cwd(
+    program: &str,
+    args: &[String],
+    clean_env: &BTreeMap<String, String>,
+    spec: &StrictIsolationSpec,
+    cwd: &Path,
+) -> Result<LinuxBwrapPlan, ProcessHostError> {
+    let os_home = resolve_os_home_dir();
+    build_linux_bwrap_plan_with_context(
+        program,
+        args,
+        clean_env,
+        spec,
+        LinuxSeccompArch::for_host(),
+        os_home.as_deref(),
+        Some(cwd),
+    )
+    .map_err(map_strict_isolation_error)
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn prepare_linux_bwrap_launch(
     program: &str,
     args: &[String],
     clean_env: BTreeMap<String, String>,
     spec: &StrictIsolationSpec,
+    cwd: Option<&Path>,
     probe: &dyn IsolationBackendProbe,
 ) -> Result<PreparedLaunchCommand, ProcessHostError> {
     let bwrap_path = probe.linux_bwrap_path();
-    let plan = build_linux_bwrap_plan(program, args, &clean_env, spec)?;
+    let plan = match cwd {
+        Some(cwd_dir) => build_linux_bwrap_plan_for_cwd(program, args, &clean_env, spec, cwd_dir)?,
+        None => build_linux_bwrap_plan(program, args, &clean_env, spec)?,
+    };
 
-    match probe.probe_linux_bwrap(bwrap_path) {
+    match probe.probe_linux_bwrap_plan(bwrap_path, &plan) {
         SandboxProbeOutcome::Supported => {}
         SandboxProbeOutcome::MissingBackend { detail } => {
             return Err(ProcessHostError::IsolationBackendMissing {
@@ -455,6 +504,7 @@ mod tests {
             &["hi".into()],
             BTreeMap::new(),
             &spec,
+            None,
             &probe,
         )
         .unwrap_err();
@@ -617,7 +667,7 @@ mod tests {
 
         let spec = StrictIsolationSpec {
             profile_kind: IsolationProfileKind::WorkspaceCommand,
-            assigned_write_roots: vec![work],
+            assigned_write_roots: vec![work.clone()],
             data_root: data,
             socket_dir: sock,
             keychain_paths: vec![],
@@ -635,6 +685,7 @@ mod tests {
             &["hi".into()],
             BTreeMap::new(),
             &spec,
+            Some(&work),
             &ok_probe,
         )
         .unwrap();
@@ -649,6 +700,7 @@ mod tests {
             &["hi".into()],
             BTreeMap::new(),
             &proxy_spec,
+            Some(&work),
             &ok_probe,
         )
         .unwrap();
@@ -670,17 +722,24 @@ mod tests {
         .unwrap();
         assert_eq!(mac_ok.backend_name, "macos-seatbelt");
 
+        assert_launcher_refuses(&spec, &work);
+    }
+
+    fn assert_launcher_refuses(spec: &StrictIsolationSpec, work: &Path) {
+        let run_linux = |probe: &dyn IsolationBackendProbe| {
+            prepare_linux_bwrap_launch("/bin/echo", &[], BTreeMap::new(), spec, Some(work), probe)
+        };
         let miss_probe = FakeProbe {
             outcome: SandboxProbeOutcome::MissingBackend {
                 detail: "absent".into(),
             },
         };
         assert!(matches!(
-            prepare_linux_bwrap_launch("/bin/echo", &[], BTreeMap::new(), &spec, &miss_probe),
+            run_linux(&miss_probe),
             Err(ProcessHostError::IsolationBackendMissing { .. })
         ));
         assert!(matches!(
-            prepare_macos_seatbelt_launch("/bin/echo", &[], BTreeMap::new(), &spec, &miss_probe),
+            prepare_macos_seatbelt_launch("/bin/echo", &[], BTreeMap::new(), spec, &miss_probe),
             Err(ProcessHostError::IsolationBackendMissing { .. })
         ));
 
@@ -690,11 +749,11 @@ mod tests {
             },
         };
         assert!(matches!(
-            prepare_linux_bwrap_launch("/bin/echo", &[], BTreeMap::new(), &spec, &unenf_probe),
+            run_linux(&unenf_probe),
             Err(ProcessHostError::IsolationObligationUnenforceable { .. })
         ));
         assert!(matches!(
-            prepare_macos_seatbelt_launch("/bin/echo", &[], BTreeMap::new(), &spec, &unenf_probe),
+            prepare_macos_seatbelt_launch("/bin/echo", &[], BTreeMap::new(), spec, &unenf_probe),
             Err(ProcessHostError::IsolationObligationUnenforceable { .. })
         ));
     }

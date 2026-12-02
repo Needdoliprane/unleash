@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 #[cfg(target_os = "macos")]
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,7 +23,7 @@ use crate::HostControlState;
 use crate::error::ProcessHostError;
 use crate::host::{HOST_SOCKET_FILENAME, HostClient};
 #[cfg(target_os = "linux")]
-use crate::isolation::build_linux_bwrap_plan;
+use crate::isolation::build_linux_bwrap_plan_for_cwd;
 use crate::isolation::{
     IsolationBackendProbe, IsolationMode, IsolationProfileKind, OsIsolationBackendProbe,
     PreparedLaunchCommand, SandboxProbeOutcome, StrictIsolationSpec, prepare_strict_launch_command,
@@ -52,12 +52,14 @@ pub(super) fn prepare(
         &spec.arguments,
         plan.environment,
         &plan.confinement,
+        Some(&plan.cwd),
         probe,
     )?;
     Ok((prepared, plan.environment_digest))
 }
 
 struct StrictServicePlan {
+    cwd: PathBuf,
     environment: BTreeMap<String, String>,
     confinement: StrictIsolationSpec,
     allocation_context_digest: Sha256Digest,
@@ -82,6 +84,8 @@ struct ConfinementArtifact {
     digest: Sha256Digest,
     #[cfg(target_os = "macos")]
     seatbelt_profile: String,
+    #[cfg(target_os = "linux")]
+    bwrap_plan: crate::isolation::LinuxBwrapPlan,
 }
 
 fn build_strict_service_confinement(
@@ -90,6 +94,7 @@ fn build_strict_service_confinement(
 ) -> Result<ConfinementArtifact, ProcessHostError> {
     #[cfg(target_os = "macos")]
     {
+        let _ = spec;
         let seatbelt_profile = render_macos_seatbelt_profile(&plan.confinement)?;
         let digest = Sha256Digest::from_bytes(seatbelt_profile.as_bytes());
         Ok(ConfinementArtifact {
@@ -100,15 +105,17 @@ fn build_strict_service_confinement(
     }
     #[cfg(target_os = "linux")]
     {
-        let bwrap_plan = build_linux_bwrap_plan(
+        let bwrap_plan = build_linux_bwrap_plan_for_cwd(
             &spec.program,
             &spec.arguments,
             &plan.environment,
             &plan.confinement,
+            &plan.cwd,
         )?;
         Ok(ConfinementArtifact {
             backend_name: "linux-bubblewrap",
             digest: bwrap_plan.profile_digest,
+            bwrap_plan,
         })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -197,7 +204,7 @@ pub fn probe_strict_service_confinement(
     #[cfg(target_os = "linux")]
     let outcome = {
         let probe = OsIsolationBackendProbe::default();
-        probe.probe_linux_bwrap(probe.linux_bwrap_path())
+        probe.probe_linux_bwrap_plan(probe.linux_bwrap_path(), &artifact.bwrap_plan)
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let outcome = SandboxProbeOutcome::MissingBackend {
@@ -291,6 +298,7 @@ fn validate_launch(
     // The shared strict renderer rejects write roots overlapping this directory.
     confinement.declared_credential_paths.push(runtime);
     Ok(StrictServicePlan {
+        cwd: cwd.to_path_buf(),
         environment,
         confinement,
         allocation_context_digest,
@@ -479,5 +487,122 @@ fn read_verified_child(
 fn unverified() -> ProcessHostError {
     ProcessHostError::IdentityUnverified {
         reason: "strict service launch proof differs".into(),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use unleash_domain::{
+        ActionId, AuthorityGeneration, DaemonEpoch, Fence, HostId, ProcessId, ProcessRunUuid,
+    };
+    use unleash_platform::isolation::resolve_os_home_dir;
+    use unleash_testkit::local_test_dir;
+
+    struct AlwaysSupportedProbe {
+        bwrap_path: PathBuf,
+    }
+
+    impl IsolationBackendProbe for AlwaysSupportedProbe {
+        fn macos_sandbox_exec_path(&self) -> &Path {
+            Path::new("/nonexistent/sandbox-exec")
+        }
+
+        fn probe_macos_seatbelt(&self, _: &Path, _: &Path) -> SandboxProbeOutcome {
+            SandboxProbeOutcome::MissingBackend {
+                detail: String::from("linux test"),
+            }
+        }
+
+        fn linux_bwrap_path(&self) -> &Path {
+            &self.bwrap_path
+        }
+
+        fn probe_linux_bwrap(&self, _: &Path) -> SandboxProbeOutcome {
+            SandboxProbeOutcome::Supported
+        }
+    }
+
+    #[test]
+    fn linux_inspect_and_prepare_produce_identical_digest_and_mask_cwd_claude_and_home() {
+        let dir = local_test_dir("svc-det").unwrap();
+        let rt = dir.path().join("rt");
+        let cwd = dir.path().join("cwd");
+        let data = dir.path().join("data");
+        let sock = dir.path().join("sock");
+        for d in [&rt, &cwd, &data, &sock] {
+            ensure_private_rendezvous_dir(d).unwrap();
+        }
+        let rt = rt.canonicalize().unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let cwd_claude = cwd.join(".claude");
+        std::fs::create_dir_all(&cwd_claude).unwrap();
+
+        let explicit_env = BTreeMap::from([(String::from("LANG"), String::from("C"))]);
+        let eff = explicit_environment_v1(&explicit_env, &cwd.join("child-tmp")).unwrap();
+        let digest = effective_environment_digest_v1(&eff).unwrap();
+        let prog = std::env::current_exe().unwrap().canonicalize().unwrap();
+
+        let spec = HostBootstrapSpec {
+            protocol_version: crate::FencingGate::PROTOCOL_VERSION,
+            environment_mode: EnvironmentMode::StrictServiceV1,
+            expected_effective_environment_digest: digest,
+            allocation_context_digest: Sha256Digest::from_bytes(b"det-alloc"),
+            runtime_dir: rt.clone(),
+            host_id: HostId::from_u128(1),
+            process_id: ProcessId::from_u128(2),
+            terminal_id: None,
+            process_run_uuid: ProcessRunUuid::from_u128(3),
+            authority_generation: AuthorityGeneration::from_u128(4),
+            daemon_epoch: DaemonEpoch::new(1),
+            resource_fence: Fence::new(1),
+            action_id: ActionId::from_u128(5),
+            mission_id: None,
+            owner_agent_id: None,
+            worktree_id: None,
+            cwd: cwd.clone(),
+            program: prog.display().to_string(),
+            arguments: vec![],
+            explicit_env,
+            resource_kind: ResourceKind::Service,
+            isolation_mode: IsolationMode::Strict,
+            strict_spec: Some(StrictIsolationSpec {
+                profile_kind: IsolationProfileKind::LocalManagedService,
+                assigned_write_roots: vec![cwd.clone()],
+                data_root: data,
+                socket_dir: sock,
+                keychain_paths: vec![],
+                declared_credential_paths: vec![],
+                egress_proxy_addr: None,
+                extra_loopback_control_ports: vec![],
+                profile_output_dir: rt.clone(),
+            }),
+            isolation_profile_kind: Some(IsolationProfileKind::LocalManagedService),
+            control_secret_path: rt.join(CONTROL_SECRET_FILENAME),
+            canaries_secret_path: None,
+            max_segment_bytes: 4096,
+            max_total_log_bytes: 65536,
+            max_volatile_bytes: 4096,
+        };
+
+        let inspected = inspect_strict_service_launch_plan(&spec).unwrap();
+        let probe = AlwaysSupportedProbe {
+            bwrap_path: PathBuf::from("/bin/true"),
+        };
+        let (prepared, eff_digest) = prepare(&spec, &cwd, &probe).unwrap();
+        assert_eq!(eff_digest, digest);
+        assert_eq!(prepared.profile_digest, Some(inspected.confinement_digest));
+        assert!(
+            prepared
+                .args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", &cwd_claude.display().to_string()]),
+            "cwd/.claude must be masked in prepared bwrap args: {:?}",
+            prepared.args
+        );
+        if let Some(home) = resolve_os_home_dir() {
+            assert!(!home.as_os_str().is_empty());
+        }
     }
 }

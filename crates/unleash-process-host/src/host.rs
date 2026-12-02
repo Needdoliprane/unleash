@@ -734,6 +734,7 @@ fn prepare_explicit_v1_strict(
         &spec.arguments,
         clean_env,
         &confinement,
+        Some(canon_cwd),
         isolation_probe,
     )?;
     if matches!(spec.resource_kind, ResourceKind::Pty { .. }) && prepared.seccomp_bpf.is_some() {

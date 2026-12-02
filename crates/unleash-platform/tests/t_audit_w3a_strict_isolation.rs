@@ -241,7 +241,7 @@ async fn t_sec_002_egress_unix_bridge_relays_http_and_connect_and_aborts_on_revo
     let (status_ssrf, _) = send_http_get(uds_ssrf, "http://169.254.169.254/latest/meta-data").await;
     assert_eq!(status_ssrf, StatusCode::FORBIDDEN);
 
-    // 2. Tunnel CONNECT actif via UDS, puis coupure immédiate sur proxy.revoke().
+    // 2. Tunnel CONNECT actif via UDS, puis coupure bidirectionnelle immédiate sur proxy.revoke().
     let uds_connect = UnixStream::connect(&sock_path).await.unwrap();
     let mut uds_tunnel = open_connect_tunnel(uds_connect, echo_addr, b"udsp").await;
     proxy.revoke();
@@ -250,6 +250,16 @@ async fn t_sec_002_egress_unix_bridge_relays_http_and_connect_and_aborts_on_revo
         .await
         .expect("UDS-relayed CONNECT tunnel must abort immediately on revoke()");
     assert!(matches!(closed, Ok(0) | Err(_)));
+    let write_after_revoke = tokio::time::timeout(Duration::from_secs(2), async {
+        uds_tunnel.write_all(b"after-revoke").await?;
+        uds_tunnel.flush().await
+    })
+    .await
+    .expect("write after revoke on UDS tunnel must fail immediately without hang");
+    assert!(
+        write_after_revoke.is_err(),
+        "expected EPIPE/closed after bidirectional teardown on revoke()"
+    );
 
     // 3. Nouvelle requête via UDS après revoke() -> 403 mandate_revoked.
     let uds_after = UnixStream::connect(&sock_path).await.unwrap();
@@ -287,13 +297,17 @@ async fn verify_drop_cleanup_while_proxy_alive(sock: &Path) {
 }
 
 #[tokio::test]
-async fn t_sec_002_sync_egress_unix_bridge_relays_and_cleans_up_on_drop() {
+async fn t_sec_002_sync_egress_unix_bridge_relays_and_aborts_connect_on_revoke_without_hang() {
     let dir = local_test_dir("w3a-sync-uds").unwrap();
     let sock_path = dir.path().join("sync-bridge/proxy.sock");
 
+    let (echo_addr, mut echo_tasks) = start_hold_echo_server().await;
     let (http_addr, mut http_tasks) = start_ok_http_server().await;
-    let policy =
-        EgressPolicy::from_urls_allowing_loopback(&[&format!("http://{http_addr}")]).unwrap();
+    let policy = EgressPolicy::from_urls_allowing_loopback(&[
+        &format!("https://{echo_addr}"),
+        &format!("http://{http_addr}"),
+    ])
+    .unwrap();
     let proxy = EgressProxy::start(
         RunId::from_u128(0x5EC0_0207),
         LeaseId::from_u128(0x5EC0_0208),
@@ -313,9 +327,42 @@ async fn t_sec_002_sync_egress_unix_bridge_relays_and_cleans_up_on_drop() {
     .unwrap();
     validate_socket_file(&sock_path).unwrap();
 
+    // 1. Requête HTTP autorisée + tunnel CONNECT actif via SyncEgressUnixBridge.
     let uds = UnixStream::connect(&sock_path).await.unwrap();
     let (status, _) = send_http_get(uds, &format!("http://{http_addr}/sync-bridge")).await;
     assert_eq!(status, StatusCode::OK);
+
+    let uds_connect = UnixStream::connect(&sock_path).await.unwrap();
+    let mut uds_tunnel = open_connect_tunnel(uds_connect, echo_addr, b"sync-tunnel").await;
+
+    // 2. Révocation : SyncEgressUnixBridge doit rompre lecture ET écriture < 2 s (zéro 300 s hang).
+    proxy.revoke();
+    let mut eof = [0_u8; 8];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), uds_tunnel.read(&mut eof))
+        .await
+        .expect("SyncEgressUnixBridge read must abort immediately on revoke()");
+    assert!(matches!(read_res, Ok(0) | Err(_)));
+    let write_res = tokio::time::timeout(Duration::from_secs(2), async {
+        uds_tunnel.write_all(b"post-revoke").await?;
+        uds_tunnel.flush().await
+    })
+    .await
+    .expect("SyncEgressUnixBridge write must abort immediately on revoke()");
+    assert!(
+        write_res.is_err(),
+        "SyncEgressUnixBridge must close unix write half immediately on revoke()"
+    );
+
+    // 3. Requête suivante via SyncEgressUnixBridge encore actif -> 403 mandate_revoked.
+    let uds_after = UnixStream::connect(&sock_path).await.unwrap();
+    let (status_after, reason_after) = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_http_get(uds_after, &format!("http://{http_addr}/sync-after-revoke")),
+    )
+    .await
+    .expect("post-revoke HTTP through SyncEgressUnixBridge must return promptly");
+    assert_eq!(status_after, StatusCode::FORBIDDEN);
+    assert_eq!(reason_after.as_deref(), Some("mandate_revoked"));
 
     tokio::task::spawn_blocking(move || drop(bridge))
         .await
@@ -326,6 +373,7 @@ async fn t_sec_002_sync_egress_unix_bridge_relays_and_cleans_up_on_drop() {
     );
 
     proxy.shutdown().await;
+    echo_tasks.shutdown().await;
     http_tasks.shutdown().await;
 }
 
@@ -372,12 +420,19 @@ fn t_sec_002_linux_bwrap_plan_binds_egress_bridge_and_seccomp_pipe_delivers_exac
 
         let bridge = plan.egress_bridge.as_ref().unwrap();
         let host_bridge_str = bridge.host_bridge_dir.display().to_string();
-        assert!(plan.bwrap_args.windows(2).any(|w| w == ["--tmpfs", "/run"]));
+        let tmpfs_run_pos = plan
+            .bwrap_args
+            .windows(2)
+            .position(|w| w == ["--tmpfs", "/run"])
+            .expect("plan must mount --tmpfs /run before egress bridge bind");
+        let bind_egress_pos = plan
+            .bwrap_args
+            .windows(3)
+            .position(|w| w == ["--bind", &host_bridge_str, "/run/unleash/egress"])
+            .expect("plan must bind-mount host_bridge_dir onto /run/unleash/egress");
         assert!(
-            plan.bwrap_args
-                .windows(3)
-                .any(|w| w == ["--bind", &host_bridge_str, "/run/unleash/egress"]),
-            "plan must bind-mount host_bridge_dir onto /run/unleash/egress: {:?}",
+            tmpfs_run_pos < bind_egress_pos,
+            "--tmpfs /run ({tmpfs_run_pos}) must precede --bind bridge ({bind_egress_pos}): {:?}",
             plan.bwrap_args
         );
         assert!(plan.bwrap_args.windows(3).any(|w| {
@@ -480,4 +535,75 @@ fn t_sec_002_linux_bwrap_preflight_proves_seccomp_or_fails_closed() {
         }
         Err(other) => panic!("unexpected real preflight error: {other:?}"),
     }
+}
+
+#[test]
+fn t_sec_002_linux_bwrap_plan_preflight_validates_prepared_plan_and_cleans_bridge_dir() {
+    let dir = local_test_dir("w3a-plan-preflight").unwrap();
+    let work = dir.path().join("work");
+    let data = dir.path().join("data");
+    let sock = dir.path().join("sock");
+    let prof = dir.path().join("prof");
+    for d in [&work, &data, &sock, &prof] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let spec = StrictIsolationSpec {
+        profile_kind: IsolationProfileKind::LocalManagedService,
+        assigned_write_roots: vec![work],
+        data_root: data,
+        socket_dir: sock,
+        keychain_paths: vec![],
+        declared_credential_paths: vec![],
+        egress_proxy_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 18080))),
+        extra_loopback_control_ports: vec![],
+        profile_output_dir: prof,
+    };
+    let plan = build_linux_bwrap_plan_for_arch(
+        "/bin/echo",
+        &[String::from("service-arg")],
+        &BTreeMap::new(),
+        &spec,
+        LinuxSeccompArch::for_host(),
+    )
+    .unwrap();
+    let bridge = plan.egress_bridge.as_ref().unwrap();
+    assert!(!bridge.host_bridge_dir.exists());
+
+    let captured_args = dir.path().join("plan-preflight.args");
+    let captured_bpf = dir.path().join("plan-preflight.bpf");
+    let fake_bwrap = dir.path().join("fake-plan-bwrap.sh");
+    let script = format!(
+        "#!/bin/bash\nset -eu\ntest -d \"{}\"\nprintf '%s\\n' \"$@\" > \"{}\"\nseccomp_fd=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --seccomp) seccomp_fd=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n[ -n \"$seccomp_fd\" ]\n/bin/cat <&\"$seccomp_fd\" > \"{}\"\n",
+        bridge.host_bridge_dir.display(),
+        captured_args.display(),
+        captured_bpf.display(),
+    );
+    fs::write(&fake_bwrap, script).unwrap();
+    fs::set_permissions(&fake_bwrap, PermissionsExt::from_mode(0o700)).unwrap();
+
+    let preflight = OsIsolationPreflight::with_paths(
+        PathBuf::from("/nonexistent/sandbox-exec"),
+        fake_bwrap.clone(),
+    );
+    let abi = preflight
+        .preflight_linux_bwrap_plan(&fake_bwrap, &plan)
+        .unwrap();
+    assert_eq!(abi, "linux-bwrap-unshare-net-seccomp-v1");
+    assert!(
+        !bridge.host_bridge_dir.exists(),
+        "temporary egress-bridge probe dir must be removed on guard drop"
+    );
+
+    let args_text = fs::read_to_string(&captured_args).unwrap();
+    assert!(args_text.contains("--clearenv\n"));
+    assert!(args_text.contains("/run/unleash/egress\n"));
+    assert!(args_text.contains("--seccomp\n"));
+    assert!(args_text.ends_with("/bin/true\n") || args_text.ends_with("/usr/bin/true\n"));
+    assert!(!args_text.contains("/bin/echo\n"));
+    assert!(!args_text.contains("service-arg\n"));
+    assert_eq!(
+        fs::read(&captured_bpf).unwrap(),
+        plan.seccomp_filter.to_bpf_bytes()
+    );
 }

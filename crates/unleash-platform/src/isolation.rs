@@ -721,6 +721,20 @@ impl OsIsolationPreflight {
     ) -> Result<String, StrictIsolationError> {
         run_macos_seatbelt_preflight(sandbox_exec, Some(profile_path))
     }
+
+    /// Sonde Linux `bwrap` avec les montages, masques, `--clearenv`, pont egress et `--seccomp <fd>`
+    /// exacts d'un [`LinuxBwrapPlan`] préparé (en substituant `/bin/true` après `--`).
+    ///
+    /// # Errors
+    /// Retourne [`StrictIsolationError::StrictIsolationUnavailable`] si `bwrap` manque ou échoue à
+    /// appliquer les montages, masques ou le filtre `--seccomp <fd>`.
+    pub fn preflight_linux_bwrap_plan(
+        &self,
+        bwrap: &Path,
+        plan: &LinuxBwrapPlan,
+    ) -> Result<String, StrictIsolationError> {
+        run_linux_bwrap_plan_preflight(bwrap, plan)
+    }
 }
 
 impl IsolationPreflightPort for OsIsolationPreflight {
@@ -825,65 +839,62 @@ fn run_macos_seatbelt_preflight(
     }
 }
 
-fn run_linux_bwrap_preflight(bwrap_path: &Path) -> Result<String, StrictIsolationError> {
-    if !is_executable_file(bwrap_path) {
-        return Err(StrictIsolationError::StrictIsolationUnavailable {
-            backend: String::from("linux-bubblewrap"),
-            reason: format!(
-                "exécutable bubblewrap '{}' introuvable ou non exécutable",
-                bwrap_path.display()
-            ),
-            backend_missing: true,
-            remediation: String::from(
-                "Installer bubblewrap (bwrap) ou repasser explicitement le projet en mode standard",
-            ),
-        });
-    }
-
-    let probe_target = if Path::new("/bin/true").exists() {
+fn linux_bwrap_probe_target() -> &'static str {
+    if Path::new("/bin/true").exists() {
         "/bin/true"
     } else {
         "/usr/bin/true"
-    };
+    }
+}
 
-    let seccomp_filter = LinuxSeccompFilter::for_arch(LinuxSeccompArch::for_host()).map_err(
-        |err| StrictIsolationError::StrictIsolationUnavailable {
-            backend: String::from("linux-bubblewrap"),
-            reason: format!("impossible de compiler le filtre seccomp-bpf : {err}"),
-            backend_missing: false,
-            remediation: String::from(
-                "Vérifier l'architecture hôte ou repasser explicitement le projet en mode standard",
-            ),
-        },
-    )?;
-    let seccomp_pipe = SeccompBpfPipe::from_bpf_bytes(&seccomp_filter.to_bpf_bytes()).map_err(
-        |err| StrictIsolationError::StrictIsolationUnavailable {
+fn ensure_bwrap_executable(bwrap_path: &Path) -> Result<(), StrictIsolationError> {
+    if is_executable_file(bwrap_path) {
+        return Ok(());
+    }
+    Err(StrictIsolationError::StrictIsolationUnavailable {
+        backend: String::from("linux-bubblewrap"),
+        reason: format!(
+            "exécutable bubblewrap '{}' introuvable ou non exécutable",
+            bwrap_path.display()
+        ),
+        backend_missing: true,
+        remediation: String::from(
+            "Installer bubblewrap (bwrap) ou repasser explicitement le projet en mode standard",
+        ),
+    })
+}
+
+fn run_linux_bwrap_command(
+    bwrap_path: &Path,
+    base_args: &[String],
+    seccomp_bpf: &[u8],
+) -> Result<String, StrictIsolationError> {
+    ensure_bwrap_executable(bwrap_path)?;
+    let seccomp_pipe = SeccompBpfPipe::from_bpf_bytes(seccomp_bpf).map_err(|err| {
+        StrictIsolationError::StrictIsolationUnavailable {
             backend: String::from("linux-bubblewrap"),
             reason: format!("impossible de préparer le descripteur --seccomp : {err}"),
             backend_missing: false,
             remediation: String::from(
                 "Vérifier les descripteurs de fichiers disponibles ou repasser en mode standard",
             ),
-        },
-    )?;
-    let seccomp_fd_arg = seccomp_pipe.raw_fd().to_string();
+        }
+    })?;
+    let launch_args = insert_seccomp_fd_arg(base_args, seccomp_pipe.raw_fd()).map_err(|err| {
+        StrictIsolationError::StrictIsolationUnavailable {
+            backend: String::from("linux-bubblewrap"),
+            reason: format!("impossible d'injecter --seccomp <fd> : {err}"),
+            backend_missing: false,
+            remediation: String::from("Régénérer le plan d'isolation Linux"),
+        }
+    })?;
 
     let mut cmd = Command::new(bwrap_path);
-    cmd.args([
-        "--unshare-all",
-        "--unshare-net",
-        "--ro-bind",
-        "/",
-        "/",
-        "--die-with-parent",
-        "--seccomp",
-        &seccomp_fd_arg,
-        probe_target,
-    ])
-    .env_clear()
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(&launch_args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     seccomp_pipe.configure_child_inherit(&mut cmd);
 
     let spawned = cmd.spawn();
@@ -894,6 +905,81 @@ fn run_linux_bwrap_preflight(bwrap_path: &Path) -> Result<String, StrictIsolatio
     };
 
     interpret_linux_bwrap_preflight_output(bwrap_path, output)
+}
+
+fn run_linux_bwrap_preflight(bwrap_path: &Path) -> Result<String, StrictIsolationError> {
+    ensure_bwrap_executable(bwrap_path)?;
+    let seccomp_filter = LinuxSeccompFilter::for_arch(LinuxSeccompArch::for_host()).map_err(
+        |err| StrictIsolationError::StrictIsolationUnavailable {
+            backend: String::from("linux-bubblewrap"),
+            reason: format!("impossible de compiler le filtre seccomp-bpf : {err}"),
+            backend_missing: false,
+            remediation: String::from(
+                "Vérifier l'architecture hôte ou repasser explicitement le projet en mode standard",
+            ),
+        },
+    )?;
+    let base_args = vec![
+        String::from("--unshare-all"),
+        String::from("--unshare-net"),
+        String::from("--ro-bind"),
+        String::from("/"),
+        String::from("/"),
+        String::from("--die-with-parent"),
+        String::from("--"),
+        String::from(linux_bwrap_probe_target()),
+    ];
+    run_linux_bwrap_command(bwrap_path, &base_args, &seccomp_filter.to_bpf_bytes())
+}
+
+struct ProbeBridgeDirGuard {
+    created_dir: Option<PathBuf>,
+}
+
+impl Drop for ProbeBridgeDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.created_dir.take() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn run_linux_bwrap_plan_preflight(
+    bwrap_path: &Path,
+    plan: &LinuxBwrapPlan,
+) -> Result<String, StrictIsolationError> {
+    ensure_bwrap_executable(bwrap_path)?;
+
+    let mut guard = ProbeBridgeDirGuard { created_dir: None };
+    if let Some(ref bridge) = plan.egress_bridge
+        && !bridge.host_bridge_dir.exists()
+    {
+        crate::rendezvous::ensure_private_rendezvous_dir(&bridge.host_bridge_dir).map_err(
+            |err| StrictIsolationError::StrictIsolationUnavailable {
+                backend: String::from("linux-bubblewrap"),
+                reason: format!("impossible de préparer le montage de sonde pont egress : {err}"),
+                backend_missing: false,
+                remediation: String::from(
+                    "Vérifier les permissions du répertoire runtime pour la sonde stricte",
+                ),
+            },
+        )?;
+        guard.created_dir = Some(bridge.host_bridge_dir.clone());
+    }
+
+    let mut probe_args = Vec::with_capacity(plan.bwrap_args.len());
+    for arg in &plan.bwrap_args {
+        if arg == "--" {
+            break;
+        }
+        probe_args.push(arg.clone());
+    }
+    probe_args.push(String::from("--"));
+    probe_args.push(String::from(linux_bwrap_probe_target()));
+
+    let res = run_linux_bwrap_command(bwrap_path, &probe_args, &plan.seccomp_filter.to_bpf_bytes());
+    drop(guard);
+    res
 }
 
 fn interpret_linux_bwrap_preflight_output(
@@ -1072,6 +1158,66 @@ pub fn build_linux_bwrap_plan(
     build_linux_bwrap_plan_for_arch(program, args, clean_env, spec, LinuxSeccompArch::for_host())
 }
 
+/// Résout de façon déterministe le répertoire personnel de l'utilisateur OS courant
+/// indépendamment de l'effacement d'environnement (`env_clear()`), en consultant d'abord la base
+/// système (`getpwuid_r(geteuid())` sous Unix) puis en dernier recours `HOME`.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn resolve_os_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        // SAFETY: `geteuid` et `sysconf` lisent sans état muté des métadonnées POSIX du processus.
+        let (uid, initial) =
+            unsafe { (libc::geteuid(), libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX)) };
+        let mut buf_len = usize::try_from(initial)
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(1024)
+            .min(16_384);
+        for _ in 0..6 {
+            let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let mut buf = vec![0_u8; buf_len];
+            // SAFETY: `pwd`, `buf` et `result` sont exclusifs et dimensionnés pour `getpwuid_r`.
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    uid,
+                    pwd.as_mut_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &raw mut result,
+                )
+            };
+            if rc == libc::ERANGE {
+                buf_len = buf_len.saturating_mul(2);
+                if buf_len > 65_536 {
+                    break;
+                }
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                break;
+            }
+            // SAFETY: `rc == 0 && !result.is_null()`, donc `pwd` est initialisé et pointe dans `buf`.
+            let pwd = unsafe { pwd.assume_init() };
+            if !pwd.pw_dir.is_null() {
+                // SAFETY: `pw_dir` est une chaîne C valide terminée par NUL dans `buf`.
+                let bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+                if !bytes.is_empty() {
+                    return Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+                }
+            }
+            break;
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Variante de [`build_linux_bwrap_plan`] ciblant explicitement `arch` (tests multi-architectures).
 ///
 /// # Errors
@@ -1083,7 +1229,7 @@ pub fn build_linux_bwrap_plan_for_arch(
     spec: &StrictIsolationSpec,
     arch: LinuxSeccompArch,
 ) -> Result<LinuxBwrapPlan, StrictIsolationError> {
-    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+    let os_home = resolve_os_home_dir();
     let env_cwd = std::env::current_dir().ok();
     build_linux_bwrap_plan_with_context(
         program,
@@ -1091,7 +1237,7 @@ pub fn build_linux_bwrap_plan_for_arch(
         clean_env,
         spec,
         arch,
-        env_home.as_deref(),
+        os_home.as_deref(),
         env_cwd.as_deref(),
     )
 }
