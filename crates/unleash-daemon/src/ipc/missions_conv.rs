@@ -66,9 +66,8 @@ use unleash_store::conversations::{
     SendHumanMessageRequest,
 };
 use unleash_store::decisions::{
-    ClosureCheckSnapshot, ClosureVerdict, CommandAdmissibleProgressRequest,
-    DecisionChainProgressKind, DirectDelegationSnapshot, DomainDecisionKind, DomainDecisionRecord,
-    HierarchyAgentSnapshot, ListDecisionsQuery as StoreListDecisionsQuery,
+    ClosureCheckSnapshot, ClosureVerdict, DirectDelegationSnapshot, DomainDecisionKind,
+    DomainDecisionRecord, HierarchyAgentSnapshot, ListDecisionsQuery as StoreListDecisionsQuery,
     RecordGoalDecisionRequest, RecordMissionDecisionRequest, looks_like_direct_delegation_payload,
     parse_direct_delegation_payload,
 };
@@ -5093,8 +5092,7 @@ fn execute_request_correction(
         ));
     }
 
-    let (actual_run_id, step_proj, mission_id, goal_id_opt) =
-        load_step_run_and_project(store, step_id, cid)?;
+    let (actual_run_id, step_proj, _, _) = load_step_run_and_project(store, step_id, cid)?;
     ensure_entity_scope(allowed, cmd.project_id, Some(step_proj), Some(cid))?;
     if let Some(req_run_id) = payload.run_id
         && req_run_id != actual_run_id
@@ -5126,7 +5124,6 @@ fn execute_request_correction(
     let reason = payload
         .reason
         .unwrap_or_else(|| payload.instructions.clone());
-    let reason_for_progress = reason.clone();
     let evidence_bundle_id = payload.evidence_ids.first().map(ToString::to_string);
     let wire_digest = gate.marker().map(|m| m.wire_digest.as_prefixed_str());
     let extra_payload = json!({
@@ -5138,79 +5135,32 @@ fn execute_request_correction(
     });
 
     let commit = store
-        .request_correction(RequestCorrectionRequest {
-            command_id: cid,
-            request_id: cmd.request_id,
-            actor_id: session.actor_id.clone(),
-            authority_generation: cmd.authority_generation,
-            decision_id,
-            step_id,
-            expected_step_revision: cmd.expected_revision,
-            decided_by_principal_id: session.actor_ref.clone(),
-            owner_epoch: None,
-            evidence_bundle_id,
-            reason,
-            payload: extra_payload,
-        })
-        .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
-    let (receipt, newly_committed) =
-        finish_cmd_with_marker(store, &gate, commit.receipt, commit.replayed)?;
-    let extra_cursors = if newly_committed && !gate.is_legacy_replay() {
-        record_correction_chain_progress(
-            store,
-            step_proj,
-            mission_id,
-            goal_id_opt,
-            receipt.event_cursor,
-            &reason_for_progress,
-            cid,
-        )?
-    } else {
-        Vec::new()
-    };
-    Ok((receipt, newly_committed, extra_cursors))
-}
-
-fn record_correction_chain_progress(
-    store: &UnleashStore,
-    project_id: ProjectId,
-    mission_id: MissionId,
-    goal_id_opt: Option<GoalId>,
-    progress_cursor: EventCursor,
-    reason: &str,
-    cid: CommandId,
-) -> Result<Vec<EventCursor>, IpcError> {
-    let mut extra_cursors = store
-        .record_command_admissible_progress_with(
-            CommandAdmissibleProgressRequest {
-                subject_kind: "mission".to_owned(),
-                subject_id: mission_id.to_string(),
-                project_id: Some(project_id),
-                progress_cursor,
-                kind: DecisionChainProgressKind::StepTransitionWithEvidence,
-                reason: reason.to_owned(),
+        .request_correction_with(
+            RequestCorrectionRequest {
+                command_id: cid,
+                request_id: cmd.request_id,
+                actor_id: session.actor_id.clone(),
+                authority_generation: cmd.authority_generation,
+                decision_id,
+                step_id,
+                expected_step_revision: cmd.expected_revision,
+                decided_by_principal_id: session.actor_ref.clone(),
+                owner_epoch: None,
+                evidence_bundle_id,
+                reason,
+                payload: extra_payload,
             },
             &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
         )
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
-    if let Some(goal_id) = goal_id_opt {
-        extra_cursors.extend(
-            store
-                .record_command_admissible_progress_with(
-                    CommandAdmissibleProgressRequest {
-                        subject_kind: "goal".to_owned(),
-                        subject_id: goal_id.to_string(),
-                        project_id: Some(project_id),
-                        progress_cursor,
-                        kind: DecisionChainProgressKind::StepTransitionWithEvidence,
-                        reason: reason.to_owned(),
-                    },
-                    &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
-                )
-                .map_err(|e| map_store_or_hidden(&e, Some(cid)))?,
-        );
-    }
-    Ok(extra_cursors)
+    let (receipt, newly_committed) =
+        finish_cmd_with_marker(store, &gate, commit.receipt, commit.replayed)?;
+    let extra_cursors = if newly_committed && !gate.is_legacy_replay() {
+        commit.extra_event_cursors
+    } else {
+        Vec::new()
+    };
+    Ok((receipt, newly_committed, extra_cursors))
 }
 
 fn load_step_run_and_project(

@@ -329,8 +329,15 @@ async fn run_worker(
         && !*draining.borrow()
         && let Some(inv_id) = invocation_id
     {
-        settle_control_wakeup_turn(&store, inv_id, output_failed, sink_for_settlement.as_ref())
-            .await;
+        let channel_closed = matches!(outcome, OutputCollection::ChannelClosed);
+        settle_control_wakeup_turn(
+            &store,
+            inv_id,
+            output_failed,
+            channel_closed,
+            sink_for_settlement.as_ref(),
+        )
+        .await;
     }
     drop(store);
     closed
@@ -353,7 +360,7 @@ async fn settle_if_pre_activation_error(
         )
         && let Some(inv_id) = invocation_id
     {
-        settle_control_wakeup_turn(store, inv_id, true, event_sink).await;
+        settle_control_wakeup_turn(store, inv_id, true, false, event_sink).await;
     }
 }
 
@@ -361,11 +368,18 @@ async fn settle_control_wakeup_turn(
     store: &Arc<UnleashStore>,
     invocation_id: InvocationId,
     failed: bool,
+    channel_closed: bool,
     event_sink: Option<&WorkerEventSink>,
 ) {
     let settle_store = Arc::clone(store);
     let settled = tokio::task::spawn_blocking(move || {
-        if failed {
+        if channel_closed {
+            settle_store.settle_control_wakeup_on_channel_closed_with(
+                invocation_id,
+                failed,
+                &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+            )
+        } else if failed {
             settle_store.settle_failed_control_wakeup_invocation_with(
                 invocation_id,
                 &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,

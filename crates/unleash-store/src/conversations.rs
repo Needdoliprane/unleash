@@ -1803,7 +1803,6 @@ where
             descendant_max_depth,
             child_levels,
         })?;
-        verify_reassignment_parent_tx(tx, req.agent_id, &current.level, new_parent)?;
     }
 
     let reconciling_action_ids = list_in_flight_agent_actions_conn(tx, req.agent_id)?;
@@ -3017,60 +3016,6 @@ pub(crate) fn commit_event_and_receipt_tx(
     )?;
 
     Ok(CommittedEventReceipt { receipt, event_id })
-}
-
-/// Vérifie la parenté hiérarchique (`N` < `N+1` < `N+2`) et l'absence de cycle transitif.
-fn verify_reassignment_parent_tx(
-    tx: &Transaction<'_>,
-    agent_id: AgentId,
-    agent_level: &str,
-    new_parent: AgentId,
-) -> Result<(), StoreError> {
-    if new_parent == agent_id {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::DependencyCycle),
-            message: "un agent ne peut pas être son propre parent organisationnel".to_owned(),
-        });
-    }
-    let parent = read_agent_summary_conn(tx, new_parent)?;
-    if parent.state == "retired" {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::TerminalImmutable),
-            message: format!("parent organisationnel {new_parent} retiré"),
-        });
-    }
-    let mut visited = HashSet::new();
-    let mut cursor = parent.organization_parent_id;
-    while let Some(ancestor_id) = cursor {
-        if ancestor_id == agent_id {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::DependencyCycle),
-                message: format!(
-                    "cycle transitif détecté dans la hiérarchie organisationnelle pour {agent_id}"
-                ),
-            });
-        }
-        if !visited.insert(ancestor_id) {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::DependencyCycle),
-                message: "cycle préexistant détecté dans la chaîne organisationnelle".to_owned(),
-            });
-        }
-        let anc = read_agent_summary_conn(tx, ancestor_id)?;
-        cursor = anc.organization_parent_id;
-    }
-    let child_rank = agent_level_rank(agent_level)?;
-    let parent_rank = agent_level_rank(&parent.level)?;
-    if parent_rank <= child_rank {
-        return Err(StoreError::InvalidArgument {
-            reason: None,
-            message: format!(
-                "hiérarchie invalide : parent '{}' ({}) doit être strictement supérieur à l'enfant '{}'",
-                new_parent, parent.level, agent_level
-            ),
-        });
-    }
-    Ok(())
 }
 
 fn tier_ancestors_for_reparent(

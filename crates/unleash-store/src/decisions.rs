@@ -2586,21 +2586,28 @@ fn enforce_direct_delegation_baseline(snap: &DirectDelegationSnapshot) -> Result
             message: "parent organisationnel manquant".to_owned(),
         });
     };
-    if parent.level == "N" || snap.ancestor_chain.len() >= 3 {
+    let tier_ancestors = effective_tier_ancestors_for_delegation(
+        &snap.ancestor_chain,
+        child_level,
+        snap.target_project_id,
+    );
+    if parent.level == "N" || tier_ancestors.len() >= 3 {
         return Err(StoreError::InvalidArgument {
             reason: None,
             message: "quatrième niveau hiérarchique interdit (max 3 niveaux N+2/N+1/N)".to_owned(),
         });
     }
-    let parent_level = parse_agent_level_str(&parent.level)?;
-    if level_rank_num(parent_level) <= child_rank {
-        return Err(StoreError::InvalidArgument {
-            reason: None,
-            message: format!(
-                "hiérarchie invalide : parent ({}) <= enfant ({})",
-                parent.level, snap.requested_level
-            ),
-        });
+    if !tier_ancestors.is_empty() {
+        let parent_level = parse_agent_level_str(&parent.level)?;
+        if level_rank_num(parent_level) <= child_rank {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: format!(
+                    "hiérarchie invalide : parent ({}) <= enfant ({})",
+                    parent.level, snap.requested_level
+                ),
+            });
+        }
     }
     let Some(owner) = &snap.proposed_owner else {
         return Err(StoreError::ContractViolation {
@@ -2633,6 +2640,28 @@ fn enforce_direct_delegation_baseline(snap: &DirectDelegationSnapshot) -> Result
         });
     }
     Ok(())
+}
+
+fn effective_tier_ancestors_for_delegation(
+    ancestor_chain: &[HierarchyAgentSnapshot],
+    subject_level: AgentLevel,
+    subject_project_id: ProjectId,
+) -> &[HierarchyAgentSnapshot] {
+    let Some((last, prefix)) = ancestor_chain.split_last() else {
+        return ancestor_chain;
+    };
+    if last.level != "N+2" || last.project_id.is_some() || last.organization_parent_id.is_some() {
+        return ancestor_chain;
+    }
+    let caps_project_n2 = match prefix.last() {
+        Some(prev) => prev.level == "N+2" && prev.project_id == Some(subject_project_id),
+        None => subject_level == AgentLevel::NPlus2,
+    };
+    if caps_project_n2 {
+        prefix
+    } else {
+        ancestor_chain
+    }
 }
 
 fn parse_agent_level_str(raw: &str) -> Result<AgentLevel, StoreError> {
@@ -3448,46 +3477,7 @@ impl UnleashStore {
     ) -> Result<Option<(EventCursor, usize)>, StoreError> {
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            let Some(ctx) = load_manager_wakeup_chain_context_conn(tx, invocation_id)? else {
-                return Ok(None);
-            };
-            let existing =
-                read_decision_chain_conn(tx, &ctx.subject_kind, &ctx.subject_id, &ctx.category)?;
-            let subject_closed =
-                is_subject_closed_or_terminal_tx(tx, &ctx.subject_kind, &ctx.subject_id)?;
-            if existing.is_none() || subject_closed {
-                return finalize_control_invocation_tx(
-                    tx,
-                    &config,
-                    now_ms,
-                    invocation_id,
-                    "completed",
-                )
-                .map(|cur_opt| cur_opt.map(|c| (c, 1)));
-            }
-            let req = DecisionChainTurnOutcomeRequest {
-                subject_kind: ctx.subject_kind,
-                subject_id: ctx.subject_id,
-                category: ctx.category,
-                project_id: ctx.project_id,
-                invocation_id,
-                cost_micros: ctx.cost_micros,
-                progress_event_id: None,
-                progress_kind: None,
-                finalize_invocation_as_completed: true,
-            };
-            let (_, finish_cur, extra_cursors) = tx_record_decision_chain_turn_outcome(
-                tx,
-                &config,
-                now_ms,
-                &req,
-                "completed",
-                policy,
-            )?;
-            Ok(Some((
-                finish_cur,
-                1_usize.saturating_add(extra_cursors.len()),
-            )))
+            tx_settle_control_wakeup_invocation(tx, &config, now_ms, invocation_id, false, policy)
         })
     }
 
@@ -3503,54 +3493,28 @@ impl UnleashStore {
     ) -> Result<Option<(EventCursor, usize)>, StoreError> {
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            let state_opt: Option<String> = tx
-                .query_row(
-                    "SELECT state FROM invocations WHERE invocation_id = ?1",
-                    [invocation_id.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(state) = state_opt else {
-                return Ok(None);
-            };
-            if !matches!(
-                state.as_str(),
-                "admitted" | "running" | "checkpointing" | "reconciling"
-            ) {
-                return Ok(None);
-            }
-            let Some(ctx) = load_manager_wakeup_chain_context_conn(tx, invocation_id)? else {
-                return Ok(None);
-            };
-            let existing =
-                read_decision_chain_conn(tx, &ctx.subject_kind, &ctx.subject_id, &ctx.category)?;
-            let subject_closed =
-                is_subject_closed_or_terminal_tx(tx, &ctx.subject_kind, &ctx.subject_id)?;
-            if existing.is_none() || subject_closed {
-                // La chaîne a pu être fermée avant la sortie du worker : libérer l'invocation sans rouvrir.
-                return finalize_control_invocation_tx(
-                    tx,
-                    &config,
-                    now_ms,
-                    invocation_id,
-                    "failed",
-                )
-                .map(|cur_opt| cur_opt.map(|c| (c, 1)));
-            }
-            let req = DecisionChainTurnOutcomeRequest {
-                subject_kind: ctx.subject_kind,
-                subject_id: ctx.subject_id,
-                category: ctx.category,
-                project_id: ctx.project_id,
-                invocation_id,
-                cost_micros: ctx.cost_micros,
-                progress_event_id: None,
-                progress_kind: None,
-                finalize_invocation_as_completed: true,
-            };
-            let (_, cur, extra_cursors) =
-                tx_record_decision_chain_turn_outcome(tx, &config, now_ms, &req, "failed", policy)?;
-            Ok(Some((cur, 1_usize.saturating_add(extra_cursors.len()))))
+            tx_settle_control_wakeup_invocation(tx, &config, now_ms, invocation_id, true, policy)
+        })
+    }
+
+    /// Règle une invocation de réveil manager après fermeture de canal (`OutputCollection::ChannelClosed`)
+    /// en vérifiant les preuves persistées de sortie processus (`process_exit_observed`, `exit_code`,
+    /// `exit_signal`, `termination_reason`, `invocation_attempts.error_code`) afin qu'une sortie
+    /// anormale ou tuée sur timeout EOF soit réglée en `failed` (`InvocationFailed`) et jamais `completed`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si l'état durable est incohérent.
+    pub fn settle_control_wakeup_on_channel_closed_with(
+        &self,
+        invocation_id: InvocationId,
+        output_failed: bool,
+        policy: &'static dyn DecisionProgressPolicyPort,
+    ) -> Result<Option<(EventCursor, usize)>, StoreError> {
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+            let failed =
+                output_failed || control_worker_exit_requires_failure_tx(tx, invocation_id)?;
+            tx_settle_control_wakeup_invocation(tx, &config, now_ms, invocation_id, failed, policy)
         })
     }
 
@@ -4138,7 +4102,7 @@ fn close_decision_chain_for_subject_tx(
     clippy::too_many_arguments,
     reason = "Application atomique d'une progression vérifiée depuis une commande domaine avec CAS"
 )]
-fn record_admissible_progress_in_tx(
+pub(crate) fn record_admissible_progress_in_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
@@ -4235,6 +4199,77 @@ fn record_admissible_progress_in_tx(
     )?;
     emitted_cursors.push(prog_cursor);
     Ok(Some(emitted_cursors))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Propagation atomique d'une décision d'étape (AcceptStep/RequestCorrection) aux chaînes mission et goal"
+)]
+pub(crate) fn record_step_decision_progress_in_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    run_id: unleash_domain::RunId,
+    project_id: ProjectId,
+    progress_cursor: EventCursor,
+    reason: &str,
+    policy: &dyn DecisionProgressPolicyPort,
+) -> Result<Vec<EventCursor>, StoreError> {
+    let seq_i64 = i64::try_from(progress_cursor.sequence.as_u64()).map_err(|_| {
+        StoreError::InvariantViolation("séquence d'événement hors plage i64".to_owned())
+    })?;
+    let ev_id_str: String = tx
+        .query_row(
+            "SELECT event_id FROM events WHERE stream_id = ?1 AND sequence = ?2",
+            params![progress_cursor.stream_id.to_string(), seq_i64],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "événement de progression {}:{} introuvable",
+                progress_cursor.stream_id, progress_cursor.sequence
+            ))
+        })?;
+    let ev_id = parse_uuid(&ev_id_str)?;
+    let (mission_id_str, goal_id_opt): (String, Option<String>) = tx.query_row(
+        "SELECT m.mission_id, m.goal_id
+           FROM workflow_runs wr
+           JOIN missions m ON m.mission_id = wr.mission_id
+          WHERE wr.run_id = ?1",
+        [run_id.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut extra = record_admissible_progress_in_tx(
+        tx,
+        config,
+        now_ms,
+        "mission",
+        &mission_id_str,
+        Some(project_id),
+        ev_id,
+        DecisionChainProgressKind::StepTransitionWithEvidence,
+        reason,
+        policy,
+    )?
+    .unwrap_or_default();
+    if let Some(goal_id_str) = goal_id_opt
+        && let Some(goal_cursors) = record_admissible_progress_in_tx(
+            tx,
+            config,
+            now_ms,
+            "goal",
+            &goal_id_str,
+            Some(project_id),
+            ev_id,
+            DecisionChainProgressKind::StepTransitionWithEvidence,
+            reason,
+            policy,
+        )?
+    {
+        extra.extend(goal_cursors);
+    }
+    Ok(extra)
 }
 
 fn unpark_waiting_owner_invocations_tx(
@@ -4742,6 +4777,48 @@ struct WakeupGroup {
     coalesce_inputs: Vec<WakeupCoalesceInput>,
 }
 
+fn agent_has_non_terminal_invocation_tx(
+    conn: &Connection,
+    agent_id: AgentId,
+) -> Result<bool, StoreError> {
+    let active: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM invocations
+             WHERE agent_id = ?1 AND state NOT IN ('completed', 'failed', 'cancelled')
+         )",
+        [agent_id.to_string()],
+        |r| r.get(0),
+    )?;
+    Ok(active)
+}
+
+fn subject_chain_blocks_wakeup_tx(
+    conn: &Connection,
+    mission_id: Option<MissionId>,
+    recipient_agent_id: AgentId,
+    project_id: Option<ProjectId>,
+) -> Result<bool, StoreError> {
+    if let Some(mid) = mission_id
+        && mission_has_forbidden_active_run_tx(conn, mid)?
+    {
+        return Ok(true);
+    }
+    let (sk, sid, _) =
+        resolve_message_chain_subject_conn(conn, mission_id, Some(recipient_agent_id), project_id)?
+            .unwrap_or_else(|| ("agent".to_owned(), recipient_agent_id.to_string(), project_id));
+    if is_subject_closed_or_terminal_tx(conn, &sk, &sid)? {
+        return Ok(true);
+    }
+    if let Some(chain) = read_decision_chain_conn(conn, &sk, &sid, MANAGER_DECISION_CATEGORY)?
+        && (chain.state == "stalled"
+            || chain.consecutive_turns.saturating_add(chain.reserved_turns)
+                >= chain.max_no_progress_turns)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn precheck_any_wakeup_enqueue_candidate(
     conn: &Connection,
     pending_messages: &[PendingMessageRow],
@@ -4758,26 +4835,10 @@ fn precheck_any_wakeup_enqueue_candidate(
         else {
             continue;
         };
-        if let Some(mid) = resolved_mission
-            && mission_has_forbidden_active_run_tx(conn, mid)?
-        {
+        if agent_has_non_terminal_invocation_tx(conn, recipient_id)? {
             continue;
         }
-        let (sk, sid, _) = resolve_message_chain_subject_conn(
-            conn,
-            resolved_mission,
-            Some(recipient_id),
-            msg.project_id,
-        )?
-        .unwrap_or_else(|| ("agent".to_owned(), recipient_id.to_string(), msg.project_id));
-        if is_subject_closed_or_terminal_tx(conn, &sk, &sid)? {
-            continue;
-        }
-        if let Some(chain) = read_decision_chain_conn(conn, &sk, &sid, MANAGER_DECISION_CATEGORY)?
-            && (chain.state == "stalled"
-                || chain.consecutive_turns.saturating_add(chain.reserved_turns)
-                    >= chain.max_no_progress_turns)
-        {
+        if subject_chain_blocks_wakeup_tx(conn, resolved_mission, recipient_id, msg.project_id)? {
             continue;
         }
         return Ok(true);
@@ -4793,11 +4854,29 @@ fn precheck_any_wakeup_enqueue_candidate(
         let Some(ag) = read_hierarchy_agent_optional_tx(conn, mb.recipient_agent_id)? else {
             continue;
         };
-        if matches!(ag.level.as_str(), "N+1" | "N+2")
-            && matches!(ag.state.as_str(), "dormant" | "eligible" | "active")
+        if !matches!(ag.level.as_str(), "N+1" | "N+2")
+            || !matches!(ag.state.as_str(), "dormant" | "eligible" | "active")
         {
-            return Ok(true);
+            continue;
         }
+        if agent_has_non_terminal_invocation_tx(conn, mb.recipient_agent_id)? {
+            continue;
+        }
+        let payload_val: Value = serde_json::from_str(&mb.payload_raw)?;
+        let parsed_mid = payload_val
+            .get("mission_id")
+            .and_then(Value::as_str)
+            .map(str::parse::<MissionId>)
+            .transpose()?;
+        if subject_chain_blocks_wakeup_tx(
+            conn,
+            parsed_mid,
+            mb.recipient_agent_id,
+            mb.project_id.or(ag.project_id),
+        )? {
+            continue;
+        }
+        return Ok(true);
     }
     Ok(false)
 }
@@ -5016,15 +5095,7 @@ fn tx_consume_pending_manager_wakeups(
             continue;
         }
 
-        let agent_active_inv: bool = tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM invocations
-                 WHERE agent_id = ?1 AND state NOT IN ('completed', 'failed', 'cancelled')
-             )",
-            [key.recipient_agent_id.to_string()],
-            |r| r.get(0),
-        )?;
-        if agent_active_inv {
+        if agent_has_non_terminal_invocation_tx(tx, key.recipient_agent_id)? {
             // Laisser en attente tant qu'une invocation de cet agent est encore active.
             continue;
         }
@@ -6135,6 +6206,7 @@ fn mission_owns_event_tx(
             params![agg_id, mission_id],
             |r| r.get(0),
         )?),
+        "domain_decision" => domain_decision_belongs_to_mission_tx(conn, mission_id, agg_id, payload),
         "agent" => Ok(conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM missions
@@ -6148,6 +6220,64 @@ fn mission_owns_event_tx(
         )?),
         _ => Ok(false),
     }
+}
+
+fn domain_decision_belongs_to_mission_tx(
+    conn: &Connection,
+    mission_id: &str,
+    agg_id: &str,
+    payload: &Value,
+) -> Result<bool, StoreError> {
+    if let Some(run_id) = payload.get("run_id").and_then(Value::as_str) {
+        let belongs: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id = ?1 AND mission_id = ?2)",
+            params![run_id, mission_id],
+            |r| r.get(0),
+        )?;
+        if belongs {
+            return Ok(true);
+        }
+    }
+    if let Some(step_id) = payload.get("step_id").and_then(Value::as_str) {
+        let belongs: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                  FROM step_instances s
+                  JOIN workflow_runs wr ON wr.run_id = s.run_id
+                 WHERE s.step_id = ?1 AND wr.mission_id = ?2
+             )",
+            params![step_id, mission_id],
+            |r| r.get(0),
+        )?;
+        if belongs {
+            return Ok(true);
+        }
+    }
+    let decision_id_opt = payload.get("decision_id").and_then(Value::as_str);
+    let candidate_id = decision_id_opt.unwrap_or(agg_id);
+    let belongs: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+              FROM domain_decisions dd
+             WHERE dd.decision_id IN (?1, ?2)
+               AND (
+                    (dd.subject_kind = 'mission' AND dd.subject_id = ?3)
+                 OR (dd.subject_kind = 'workflow_run' AND EXISTS(
+                        SELECT 1 FROM workflow_runs wr
+                         WHERE wr.run_id = dd.subject_id AND wr.mission_id = ?3
+                    ))
+                 OR (dd.subject_kind = 'step_instance' AND EXISTS(
+                        SELECT 1
+                          FROM step_instances s
+                          JOIN workflow_runs wr ON wr.run_id = s.run_id
+                         WHERE s.step_id = dd.subject_id AND wr.mission_id = ?3
+                    ))
+               )
+         )",
+        params![candidate_id, agg_id, mission_id],
+        |r| r.get(0),
+    )?;
+    Ok(belongs)
 }
 
 fn event_matches_progress_kind(event_type: &str, kind: DecisionChainProgressKind) -> bool {
@@ -6190,6 +6320,131 @@ fn event_matches_progress_kind(event_type: &str, kind: DecisionChainProgressKind
         ),
         DecisionChainProgressKind::NonAdmissible => true,
     }
+}
+
+fn control_worker_exit_requires_failure_tx(
+    conn: &Connection,
+    invocation_id: InvocationId,
+) -> Result<bool, StoreError> {
+    let inv_str = invocation_id.to_string();
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT payload_json
+               FROM events
+              WHERE aggregate_type = 'invocation'
+                AND aggregate_id = ?1
+                AND event_type = 'InvocationReconciling'
+              ORDER BY sequence DESC
+              LIMIT 1",
+            [inv_str.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(payload_raw) = row else {
+        return Ok(true);
+    };
+    let payload: Value = serde_json::from_str(&payload_raw)?;
+    if payload.get("process_exit_observed").and_then(Value::as_bool) != Some(true) {
+        return Ok(true);
+    }
+    if let Some(exit_code_val) = payload.get("exit_code")
+        && exit_code_val.as_i64() != Some(0)
+    {
+        return Ok(true);
+    }
+    if payload.get("exit_signal").is_some_and(|v| !v.is_null()) {
+        return Ok(true);
+    }
+    if payload.get("abnormal_exit").and_then(Value::as_bool) == Some(true) {
+        return Ok(true);
+    }
+    if payload
+        .get("termination_reason")
+        .and_then(Value::as_str)
+        .is_some_and(|reason| !matches!(reason, "exit_0" | "normal" | "clean_exit"))
+    {
+        return Ok(true);
+    }
+    let attempt_failed: bool = conn.query_row(
+        "SELECT COALESCE(
+            (SELECT state = 'failed' OR error_code IS NOT NULL
+               FROM invocation_attempts
+              WHERE invocation_id = ?1
+              ORDER BY ordinal DESC
+              LIMIT 1),
+            0
+         )",
+        [inv_str.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(attempt_failed)
+}
+
+fn tx_settle_control_wakeup_invocation(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    invocation_id: InvocationId,
+    failed: bool,
+    policy: &dyn DecisionProgressPolicyPort,
+) -> Result<Option<(EventCursor, usize)>, StoreError> {
+    let state_opt: Option<String> = tx
+        .query_row(
+            "SELECT state FROM invocations WHERE invocation_id = ?1",
+            [invocation_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(state) = state_opt else {
+        return Ok(None);
+    };
+    let eligible = if failed {
+        matches!(
+            state.as_str(),
+            "admitted" | "running" | "checkpointing" | "reconciling"
+        )
+    } else {
+        !matches!(state.as_str(), "completed" | "failed" | "cancelled")
+    };
+    if !eligible {
+        return Ok(None);
+    }
+    let Some(ctx) = load_manager_wakeup_chain_context_conn(tx, invocation_id)? else {
+        return Ok(None);
+    };
+    let terminal_state = if failed { "failed" } else { "completed" };
+    let existing =
+        read_decision_chain_conn(tx, &ctx.subject_kind, &ctx.subject_id, &ctx.category)?;
+    let subject_closed =
+        is_subject_closed_or_terminal_tx(tx, &ctx.subject_kind, &ctx.subject_id)?;
+    if existing.is_none() || subject_closed {
+        // La chaîne a pu être fermée avant la sortie du worker : libérer l'invocation sans rouvrir.
+        return finalize_control_invocation_tx(tx, config, now_ms, invocation_id, terminal_state)
+            .map(|cur_opt| cur_opt.map(|c| (c, 1)));
+    }
+    let req = DecisionChainTurnOutcomeRequest {
+        subject_kind: ctx.subject_kind,
+        subject_id: ctx.subject_id,
+        category: ctx.category,
+        project_id: ctx.project_id,
+        invocation_id,
+        cost_micros: ctx.cost_micros,
+        progress_event_id: None,
+        progress_kind: None,
+        finalize_invocation_as_completed: true,
+    };
+    let (_, finish_cur, extra_cursors) = tx_record_decision_chain_turn_outcome(
+        tx,
+        config,
+        now_ms,
+        &req,
+        terminal_state,
+        policy,
+    )?;
+    Ok(Some((
+        finish_cur,
+        1_usize.saturating_add(extra_cursors.len()),
+    )))
 }
 
 #[expect(
@@ -6689,4 +6944,336 @@ fn insert_outbox_entries_tx(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "Tests unitaires déterministes dans unleash-store::decisions"
+)]
+mod tests {
+    use unleash_domain::AgentState;
+    use unleash_testkit::local_test_dir;
+
+    use super::*;
+    use crate::{PrepareObjectRequest, PublishObjectReferenceRequest};
+
+    fn seed_wakeup_chain_fixture(
+        store: &UnleashStore,
+        agent_id: AgentId,
+        inv_id: InvocationId,
+        inv_state: &str,
+    ) -> ProjectId {
+        let project_id = ProjectId::from_u128(0x72b9_0001);
+        let session_id = Uuid::from_u128(0x72b9_0002);
+        let bytes = br#"{"fixture":"decisions-unit"}"#;
+        let hash = Sha256Digest::from_bytes(bytes);
+        let handle = store
+            .prepare_object(PrepareObjectRequest {
+                object_hash: hash,
+                byte_length: bytes.len() as u64,
+                media_type: "application/json".to_owned(),
+                owner_kind: "evidence".to_owned(),
+                owner_id: "decisions-unit".to_owned(),
+            })
+            .unwrap();
+        store.write_prepared_object_bytes(&handle, bytes).unwrap();
+        store
+            .publish_object_reference(PublishObjectReferenceRequest {
+                object_hash: hash,
+                pin_id: handle.pin_id,
+                object_generation: handle.object_generation,
+                owner_kind: "evidence".to_owned(),
+                owner_id: "decisions-unit".to_owned(),
+                source_field: "bundle".to_owned(),
+            })
+            .unwrap();
+
+        let state_owned = inv_state.to_owned();
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let ts = now.as_i64();
+                let pid = project_id.to_string();
+                let aid = agent_id.to_string();
+                let sid = session_id.to_string();
+                let iid = inv_id.to_string();
+                let trig_ev_id = Uuid::from_u128(0x72b9_0010).to_string();
+                let chain_id = Uuid::from_u128(0x72b9_0020).to_string();
+                let bundle_hash = Sha256Digest::from_bytes(b"unit-wakeup-bundle");
+
+                tx.execute(
+                    "INSERT INTO projects(project_id, name, weight, state, revision, created_at_ms, updated_at_ms)
+                     VALUES(?1, 'Decisions Unit', 1, 'active', 1, ?2, ?2)",
+                    params![pid, ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                     VALUES('user:unit', 'user', 'uid:1000', 'active', ?1),
+                           ('system:manager-wakeup', 'system', 'system:manager-wakeup', 'active', ?1)",
+                    [ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO agents(agent_id, level, project_id, state, revision)
+                     VALUES(?1, 'N+1', ?2, 'active', 1)",
+                    params![aid, pid],
+                )?;
+                tx.execute(
+                    "INSERT INTO sessions(session_id, agent_id, revision, state, created_at_ms)
+                     VALUES(?1, ?2, 1, 'open', ?3)",
+                    params![sid, aid, ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO context_manifests(manifest_id, session_id, base_session_revision, content_hash, schema_version, created_at_ms)
+                     VALUES(?1, ?2, 0, ?3, 1, ?4)",
+                    params![iid, sid, hash.as_prefixed_str(), ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO effective_bundles(bundle_hash, schema_version, role_version_id, requested_model_profile_version_id,
+                        allowed_model_policy_hash, initial_context_manifest_id, scope_id, scope_revision, content_object_hash)
+                     VALUES(?1, 1, 'role.manager@1', 'model.manager@1', ?2, ?3, ?4, 0, ?2)",
+                    params![bundle_hash.as_prefixed_str(), hash.as_prefixed_str(), iid, aid],
+                )?;
+                tx.execute(
+                    "INSERT INTO decision_chains(decision_chain_id, subject_kind, subject_id, category, policy_version,
+                        consecutive_turns, cumulative_turns, reserved_turns, state, revision)
+                     VALUES(?1, 'agent', ?2, ?3, ?4, 0, 0, 0, 'open', 1)",
+                    params![chain_id, aid, MANAGER_DECISION_CATEGORY, DEFAULT_POLICY_VERSION],
+                )?;
+                tx.execute(
+                    "INSERT INTO events(event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
+                        event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms, recorded_at_ms,
+                        payload_json, payload_state, payload_hash, sensitivity, causation_kind, causation_id, correlation_id)
+                     SELECT ?1, stream_id, 'invocation', ?2, 1, 0, 'ManagerWakeupQueued', 1, ?3,
+                        'system:manager-wakeup', 'system:manager-wakeup', ?4, ?4, ?5, 'full', ?6, 'project', 'external', ?2, ?1
+                     FROM daemon_state WHERE singleton = 1",
+                    params![
+                        trig_ev_id,
+                        iid,
+                        pid,
+                        ts,
+                        json!({ "decision_chain_id": chain_id, "recipient_agent_id": aid }).to_string(),
+                        hash.as_prefixed_str(),
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO invocations(invocation_id, agent_id, session_id, trigger_event_id, effective_bundle_hash,
+                        context_manifest_id, state, admission_class, revision, created_at_ms, queued_at_ms)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?1, ?6, 'control', 1, ?7, ?7)",
+                    params![iid, aid, sid, trig_ev_id, bundle_hash.as_prefixed_str(), state_owned, ts],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        project_id
+    }
+
+    #[test]
+    fn reserve_decision_chain_turn_tx_already_reserved_redelivery_is_idempotent() {
+        let dir = local_test_dir("w2b-reserve-idempotent").unwrap();
+        let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+        let agent_id = AgentId::from_u128(0x72b9_1001);
+        let inv_id = InvocationId::from_u128(0x72b9_1002);
+        let _proj = seed_wakeup_chain_fixture(&store, agent_id, inv_id, "queued");
+        let cfg = store.config().clone();
+
+        let (first, second) = store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let first = reserve_decision_chain_turn_tx(tx, &cfg, now, inv_id)?.unwrap();
+                let second = reserve_decision_chain_turn_tx(tx, &cfg, now, inv_id)?.unwrap();
+                Ok((first, second))
+            })
+            .unwrap();
+
+        match first {
+            DecisionChainReservationOutcome::Reserved(chain) => {
+                assert_eq!(chain.reserved_turns, 1);
+                assert_eq!(chain.revision, Revision::new(2));
+            }
+            other => panic!("expected Reserved on first admission attempt, got {other:?}"),
+        }
+        match second {
+            DecisionChainReservationOutcome::AlreadyReserved(chain) => {
+                assert_eq!(chain.reserved_turns, 1);
+                assert_eq!(chain.revision, Revision::new(2));
+            }
+            other => panic!("expected AlreadyReserved on redelivery, got {other:?}"),
+        }
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn precheck_wakeup_skips_cas_allocation_when_agent_has_non_terminal_invocation() {
+        let dir = local_test_dir("w2b-precheck-busy-agent").unwrap();
+        let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+        let agent_id = AgentId::from_u128(0x72b9_2001);
+        let busy_inv = InvocationId::from_u128(0x72b9_2002);
+        let project_id = seed_wakeup_chain_fixture(&store, agent_id, busy_inv, "running");
+
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let ts = now.as_i64();
+                let conv_id = Uuid::from_u128(0x72b9_2003).to_string();
+                let msg_id = Uuid::from_u128(0x72b9_2004).to_string();
+                let mb_id = Uuid::from_u128(0x72b9_2005).to_string();
+                let trig_ev_id = Uuid::from_u128(0x72b9_0010).to_string();
+                tx.execute(
+                    "INSERT INTO conversations(conversation_id, project_id, subject_kind, subject_id, state, revision, created_at_ms, updated_at_ms)
+                     VALUES(?1, ?2, 'agent', ?3, 'open', 1, ?4, ?4)",
+                    params![conv_id, project_id.to_string(), agent_id.to_string(), ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO conversation_messages(message_id, conversation_id, sender_principal_id, recipient_agent_id,
+                        audience, body_text, needs_processing, causation_event_id, created_at_ms)
+                     VALUES(?1, ?2, 'user:unit', ?3, 'direct', 'busy agent wakeup', 1, ?4, ?5)",
+                    params![msg_id, conv_id, agent_id.to_string(), trig_ev_id, ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO mailbox_items(mailbox_item_id, recipient_agent_id, event_id, visibility, wake_rule, state, revision)
+                     VALUES(?1, ?2, ?3, 'direct', 'wake_eligible', 'pending', 0)",
+                    params![mb_id, agent_id.to_string(), trig_ev_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let (needs_cas_before, pins_before, objects_before): (bool, i64, i64) = store
+            .read_snapshot(|conn, _| {
+                let msgs = load_pending_messages_tx(conn)?;
+                let mbs = load_pending_mailbox_tx(conn)?;
+                let needs = precheck_any_wakeup_enqueue_candidate(conn, &msgs, &mbs)?;
+                let pins: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM object_pins", [], |r| r.get(0))?;
+                let objs: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM object_records", [], |r| r.get(0))?;
+                Ok((needs, pins, objs))
+            })
+            .unwrap();
+        assert!(
+            !needs_cas_before,
+            "precheck must return false when all wakeup candidates target busy agent"
+        );
+
+        let batch = store.consume_pending_manager_wakeups().unwrap();
+        assert!(batch.queued_invocations.is_empty());
+
+        let (pins_after, objects_after): (i64, i64) = store
+            .read_snapshot(|conn, _| {
+                Ok((
+                    conn.query_row("SELECT COUNT(*) FROM object_pins", [], |r| r.get(0))?,
+                    conn.query_row("SELECT COUNT(*) FROM object_records", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(pins_after, pins_before);
+        assert_eq!(objects_after, objects_before);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn enforce_direct_delegation_baseline_matches_global_n2_cap_exemption() {
+        let project_id = ProjectId::from_u128(0x72b9_3001);
+        let mission_id = MissionId::from_u128(0x72b9_3002);
+        let n2_global = AgentId::from_u128(0x72b9_3010);
+        let n2_proj = AgentId::from_u128(0x72b9_3011);
+        let n1_proj = AgentId::from_u128(0x72b9_3012);
+        let n0_target = AgentId::from_u128(0x72b9_3013);
+        let hash = Sha256Digest::from_bytes(b"baseline-evidence");
+
+        let make_snap = |requested_level: &str,
+                         target_agent_id: AgentId,
+                         ancestor_chain: Vec<HierarchyAgentSnapshot>,
+                         owner: HierarchyAgentSnapshot| DirectDelegationSnapshot {
+            caller: CallerAuthority {
+                actor_id: ActorId::new("uid:1000").unwrap(),
+                role: CallerRole::HumanOperator,
+            },
+            caller_agent: None,
+            target_agent_id,
+            target_project_id: project_id,
+            requested_level: requested_level.to_owned(),
+            mission_id,
+            mission_state: "active".to_owned(),
+            mission_project_id: project_id,
+            mission_owner_kind: "user".to_owned(),
+            mission_owner_user_id: Some("uid:1000".to_owned()),
+            mission_owner_agent_id: None,
+            mission_leader_agent_id: None,
+            prior_delegated_owner_agent_id: None,
+            mission_owner_epoch: 0,
+            mission_revision: Revision::new(1),
+            requested_mission_revision: Revision::new(1),
+            role_binding_ref: "binding:leader".to_owned(),
+            scope_ref: "scope:default".to_owned(),
+            ancestor_chain,
+            proposed_owner: Some(owner),
+            evidence: DirectDelegationEvidenceSnapshot {
+                evidence_id: "ev-1".to_owned(),
+                kind: "observation".to_owned(),
+                available: true,
+                project_id: Some(project_id),
+                mission_id: Some(mission_id),
+                expected_digest: Some(hash),
+                observed_digest: Some(hash),
+            },
+            model_calls_forbidden: false,
+            chain_stalled: false,
+            chain_consecutive_turns: 0,
+            chain_max_no_progress_turns: 8,
+            objective: "Direct N+2 cap baseline".to_owned(),
+            envelope_expected_revision: Revision::INITIAL,
+        };
+
+        let n2_global_node = HierarchyAgentSnapshot {
+            agent_id: n2_global,
+            level: "N+2".to_owned(),
+            state: format!("{}", AgentState::Active),
+            revision: Revision::new(1),
+            project_id: None,
+            organization_parent_id: None,
+        };
+        let n2_proj_node = HierarchyAgentSnapshot {
+            agent_id: n2_proj,
+            level: "N+2".to_owned(),
+            state: format!("{}", AgentState::Active),
+            revision: Revision::new(1),
+            project_id: Some(project_id),
+            organization_parent_id: Some(n2_global),
+        };
+        let n1_proj_node = HierarchyAgentSnapshot {
+            agent_id: n1_proj,
+            level: "N+1".to_owned(),
+            state: format!("{}", AgentState::Active),
+            revision: Revision::new(1),
+            project_id: Some(project_id),
+            organization_parent_id: Some(n2_proj),
+        };
+
+        assert!(
+            enforce_direct_delegation_baseline(&make_snap(
+                "N+2",
+                n2_proj,
+                vec![n2_global_node.clone()],
+                n2_global_node.clone(),
+            ))
+            .is_ok()
+        );
+        assert!(
+            enforce_direct_delegation_baseline(&make_snap(
+                "N",
+                n0_target,
+                vec![n1_proj_node, n2_proj_node.clone(), n2_global_node],
+                n2_proj_node.clone(),
+            ))
+            .is_ok()
+        );
+        assert!(
+            enforce_direct_delegation_baseline(&make_snap(
+                "N+2",
+                AgentId::from_u128(0x72b9_3014),
+                vec![n2_proj_node.clone()],
+                n2_proj_node,
+            ))
+            .is_err()
+        );
+    }
 }

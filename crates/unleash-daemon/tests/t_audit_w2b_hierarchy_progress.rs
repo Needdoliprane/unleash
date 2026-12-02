@@ -25,7 +25,7 @@ use unleash_daemon::{
 };
 use unleash_domain::{
     ActorId, AgentId, AgentLevel, AgentState, AuthorityGeneration, CommandId, EvidenceId, GoalId,
-    InvocationId, MissionId, ProjectId, RequestId, Revision, Sha256Digest,
+    InvocationId, MissionId, ProjectId, RequestId, Revision, RunId, Sha256Digest, StepId,
 };
 use unleash_platform::inspect_process_identity;
 use unleash_protocol::dto::{
@@ -140,7 +140,20 @@ fn find_python3() -> PathBuf {
 }
 
 fn write_control_worker_script(path: &Path, started_log: &Path) {
+    write_python_control_worker(path, started_log, false);
+}
+
+fn write_eof_hanging_control_worker_script(path: &Path, started_log: &Path) {
+    write_python_control_worker(path, started_log, true);
+}
+
+fn write_python_control_worker(path: &Path, started_log: &Path, hang_after_eof: bool) {
     let py = find_python3();
+    let tail = if hang_after_eof {
+        "import time\ntime.sleep(10.0)\nsys.exit(1)\n"
+    } else {
+        "sys.exit(0)\n"
+    };
     let script = format!(
         r#"#!{py}
 import json, os, struct, sys
@@ -180,10 +193,10 @@ write_frame({{"wire_version": wv, "kind": "activated", "pid": pid, "binding": bi
 with open(LOG, "a") as f:
     f.write(f"{{pid}}\n")
 sys.stdout.buffer.close()
-sys.exit(0)
-"#,
+{tail}"#,
         py = py.display(),
         log = started_log.to_string_lossy().as_ref(),
+        tail = tail,
     );
     std::fs::write(path, script).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2685,8 +2698,657 @@ async fn fun_012_manager_wakeup_respects_global_five_slot_admission_cap_inv_012(
             .count(),
         1
     );
+        {
+            let conn = open_ro(daemon.data_root());
+            let held_slots: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(amount), 0) FROM capacity_reservations WHERE state IN ('held', 'reconciling')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(held_slots, 4);
+        }
+        drop(verifier);
+        daemon.shutdown().await;
+}
+
+fn seed_stalled_mission_and_goal_with_parked_wakeup(
+    store: &UnleashStore,
+    inv_u128: u128,
+    ev_u128: u128,
+    set_stalled_alert: bool,
+) -> InvocationId {
+    let bytes = format!(r#"{{"parked_fixture":"{inv_u128}"}}"#).into_bytes();
+    let hash = Sha256Digest::from_bytes(&bytes);
+    let handle = store
+        .prepare_object(PrepareObjectRequest {
+            object_hash: hash,
+            byte_length: bytes.len() as u64,
+            media_type: "application/json".to_owned(),
+            owner_kind: "evidence".to_owned(),
+            owner_id: format!("step-rearm-{inv_u128}"),
+        })
+        .unwrap();
+    store.write_prepared_object_bytes(&handle, &bytes).unwrap();
+    store
+        .publish_object_reference(PublishObjectReferenceRequest {
+            object_hash: hash,
+            pin_id: handle.pin_id,
+            object_generation: handle.object_generation,
+            owner_kind: "evidence".to_owned(),
+            owner_id: format!("step-rearm-{inv_u128}"),
+            source_field: "bundle".to_owned(),
+        })
+        .unwrap();
+
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let at = now.as_i64();
+            let inv_id = Uuid::from_u128(inv_u128).to_string();
+            let ev_id = Uuid::from_u128(ev_u128).to_string();
+            let mission_chain_id: String = tx
+                .query_row(
+                    "SELECT decision_chain_id FROM decision_chains WHERE subject_kind='mission' AND subject_id=?1",
+                    [MISSION_HUMAN_LEADER_N1.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| {
+                    let cid = Uuid::from_u128(0x72b0_9101).to_string();
+                    tx.execute(
+                        "INSERT INTO decision_chains(decision_chain_id, subject_kind, subject_id, category, policy_version,
+                            consecutive_turns, cumulative_turns, reserved_turns, state, revision)
+                         VALUES(?1, 'mission', ?2, ?3, 'unleash.decision_progress.v1', 8, 8, 0, 'stalled', 9)",
+                        params![cid, MISSION_HUMAN_LEADER_N1.to_string(), MANAGER_DECISION_CATEGORY],
+                    )
+                    .unwrap();
+                    cid
+                });
+            tx.execute(
+                "UPDATE decision_chains
+                    SET consecutive_turns = 8,
+                        state = 'stalled',
+                        revision = revision + 1
+                  WHERE decision_chain_id = ?1",
+                [&mission_chain_id],
+            )?;
+
+            let goal_chain_id: String = tx
+                .query_row(
+                    "SELECT decision_chain_id FROM decision_chains WHERE subject_kind='goal' AND subject_id=?1",
+                    [GOAL_1.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| {
+                    let cid = Uuid::from_u128(0x72b0_9102).to_string();
+                    tx.execute(
+                        "INSERT INTO decision_chains(decision_chain_id, subject_kind, subject_id, category, policy_version,
+                            consecutive_turns, cumulative_turns, reserved_turns, state, revision)
+                         VALUES(?1, 'goal', ?2, ?3, 'unleash.decision_progress.v1', 8, 8, 0, 'stalled', 9)",
+                        params![cid, GOAL_1.to_string(), MANAGER_DECISION_CATEGORY],
+                    )
+                    .unwrap();
+                    cid
+                });
+            tx.execute(
+                "UPDATE decision_chains
+                    SET consecutive_turns = 8,
+                        state = 'stalled',
+                        revision = revision + 1
+                  WHERE decision_chain_id = ?1",
+                [&goal_chain_id],
+            )?;
+
+            if set_stalled_alert {
+                for chain_id in [&mission_chain_id, &goal_chain_id] {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO alerts(alert_id, kind, severity, state, blocking, project_id,
+                            subject_kind, subject_id, title, summary, reason_code, evidence_ref,
+                            allowed_operations_json, revision, created_at_ms, updated_at_ms, resolved_at_ms)
+                         VALUES(?1, 'decision_stalled', 'blocking', 'active', 1, ?2,
+                            'decision_chain', ?3, 'Stalled chain', 'No admissible progress within 8 turns',
+                            'NO_PROGRESS_LIMIT', ?4, '[]', 1, ?5, ?5, NULL)",
+                        params![
+                            format!("decision-stalled:{chain_id}"),
+                            PROJECT_A.to_string(),
+                            chain_id,
+                            format!("decision_chain:{chain_id}"),
+                            at,
+                        ],
+                    )?;
+                }
+            }
+
+            let sess_id: String = tx.query_row(
+                "SELECT session_id FROM sessions WHERE agent_id = ?1 AND state = 'open' LIMIT 1",
+                [N1_AGENT.to_string()],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO context_manifests(manifest_id,session_id,base_session_revision,content_hash,schema_version,created_at_ms)
+                 VALUES(?1,?2,0,?3,1,?4)",
+                params![inv_id, sess_id, hash.as_prefixed_str(), at],
+            )?;
+            let bundle_hash = Sha256Digest::from_bytes(format!("parked-step-bundle-{inv_u128}").as_bytes());
+            tx.execute(
+                "INSERT INTO effective_bundles(bundle_hash,schema_version,role_version_id,requested_model_profile_version_id,
+                    allowed_model_policy_hash,initial_context_manifest_id,scope_id,scope_revision,content_object_hash)
+                 VALUES(?1,1,'role.manager@1','model.manager@1',?2,?3,?4,0,?2)",
+                params![
+                    bundle_hash.as_prefixed_str(),
+                    hash.as_prefixed_str(),
+                    inv_id,
+                    MISSION_HUMAN_LEADER_N1.to_string(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,event_ordinal,event_type,
+                    schema_version,project_id,actor_ref,actor_id,occurred_at_ms,recorded_at_ms,payload_json,payload_state,
+                    payload_hash,sensitivity,causation_kind,causation_id,correlation_id)
+                 SELECT ?1,stream_id,'invocation',?2,1,0,'ManagerWakeupQueued',1,?3,'system:manager-wakeup','system:manager-wakeup',
+                    ?4,?4,?5,'full',?6,'project','external',?2,?1 FROM daemon_state WHERE singleton=1",
+                params![
+                    ev_id,
+                    inv_id,
+                    PROJECT_A.to_string(),
+                    at,
+                    json!({
+                        "decision_chain_id": mission_chain_id,
+                        "subject_kind": "mission",
+                        "subject_id": MISSION_HUMAN_LEADER_N1,
+                        "recipient_agent_id": N1_AGENT,
+                    })
+                    .to_string(),
+                    hash.as_prefixed_str(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO invocations(invocation_id,agent_id,session_id,trigger_event_id,effective_bundle_hash,
+                    context_manifest_id,state,wait_reason,admission_class,revision,created_at_ms,queued_at_ms)
+                 VALUES(?1,?2,?3,?4,?5,?1,'queued','waiting_owner','control',1,?6,?6)",
+                params![
+                    inv_id,
+                    N1_AGENT.to_string(),
+                    sess_id,
+                    ev_id,
+                    bundle_hash.as_prefixed_str(),
+                    at,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let inv = InvocationId::from_u128(inv_u128);
+    let _ = store.observe_manager_wakeup_eligibility(inv).unwrap();
+    inv
+}
+
+// FUN-012 Single-TX Fix 1: RequestCorrection AND AcceptStep over real daemon IPC
+// atomically reset stalled mission+goal decision chains (consecutive_turns=0, state='open'),
+// resolve NO_PROGRESS_LIMIT alerts, and unpark `waiting_owner` invocations to run to completed.
+#[tokio::test]
+async fn fun_012_request_correction_and_accept_step_ipc_atomically_rearm_and_unpark_waiting_owner() {
+    let script_dir = local_test_dir("w2b-step-rearm-worker").unwrap();
+    let worker_script = script_dir.path().join("ctrl_worker.py");
+    let worker_log = script_dir.path().join("worker_starts.log");
+    write_control_worker_script(&worker_script, &worker_log);
+    let _pid_guard = PidCleanupGuard {
+        marker_file: worker_log.clone(),
+    };
+
+    let run_id = RunId::from_u128(0x72b0_a100);
+    let step_corr = StepId::from_u128(0x72b0_a101);
+    let step_accept = StepId::from_u128(0x72b0_a102);
+    let ev_run_step = EvidenceId::from_u128(0x72b0_a103);
+
+    let mut daemon = AuditDaemon::start().await;
+    daemon = daemon
+        .restart_with_store_mutation(move |store| {
+            let wf_bytes = br#"{"schema_version":1,"nodes":[]}"#;
+            let wf_hash = Sha256Digest::from_bytes(wf_bytes);
+            let h1 = store
+                .prepare_object(PrepareObjectRequest {
+                    object_hash: wf_hash,
+                    byte_length: wf_bytes.len() as u64,
+                    media_type: "application/json".to_owned(),
+                    owner_kind: "workflow".to_owned(),
+                    owner_id: "wf-audit-step".to_owned(),
+                })
+                .unwrap();
+            store.write_prepared_object_bytes(&h1, wf_bytes).unwrap();
+            store
+                .publish_object_reference(PublishObjectReferenceRequest {
+                    object_hash: wf_hash,
+                    pin_id: h1.pin_id,
+                    object_generation: h1.object_generation,
+                    owner_kind: "workflow".to_owned(),
+                    owner_id: "wf-audit-step".to_owned(),
+                    source_field: "bundle".to_owned(),
+                })
+                .unwrap();
+
+            let ev_bytes = br#"{"observation":"step_evidence","ok":true}"#;
+            let ev_hash = Sha256Digest::from_bytes(ev_bytes);
+            let h2 = store
+                .prepare_object(PrepareObjectRequest {
+                    object_hash: ev_hash,
+                    byte_length: ev_bytes.len() as u64,
+                    media_type: "application/json".to_owned(),
+                    owner_kind: "evidence".to_owned(),
+                    owner_id: ev_run_step.to_string(),
+                })
+                .unwrap();
+            store.write_prepared_object_bytes(&h2, ev_bytes).unwrap();
+            store
+                .publish_object_reference(PublishObjectReferenceRequest {
+                    object_hash: ev_hash,
+                    pin_id: h2.pin_id,
+                    object_generation: h2.object_generation,
+                    owner_kind: "evidence".to_owned(),
+                    owner_id: ev_run_step.to_string(),
+                    source_field: "bundle".to_owned(),
+                })
+                .unwrap();
+
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    let ts = now.as_i64();
+                    let sess_id: String = tx.query_row(
+                        "SELECT session_id FROM sessions WHERE agent_id = ?1 LIMIT 1",
+                        [N0_EXISTING.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    let manifest_id = Uuid::from_u128(0x72b0_a104).to_string();
+                    let bundle_hash = Sha256Digest::from_bytes(b"wf-audit-bundle-hash");
+                    tx.execute(
+                        "UPDATE object_records SET project_id = ?1 WHERE object_hash IN (?2, ?3)",
+                        params![
+                            PROJECT_A.to_string(),
+                            wf_hash.as_prefixed_str(),
+                            ev_hash.as_prefixed_str(),
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO context_manifests(manifest_id, session_id, base_session_revision, content_hash, schema_version, created_at_ms)
+                         VALUES(?1, ?2, 0, ?3, 1, ?4)",
+                        params![manifest_id, sess_id, wf_hash.as_prefixed_str(), ts],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO workflow_versions(workflow_version_id, schema_version, visibility, content_hash, created_at_ms, publication_project_id)
+                         VALUES('wf-audit-v1', 1, 'published', ?1, ?2, ?3)",
+                        params![wf_hash.as_prefixed_str(), ts, PROJECT_A.to_string()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO effective_bundles(bundle_hash, schema_version, role_version_id, workflow_version_id,
+                            requested_model_profile_version_id, allowed_model_policy_hash, initial_context_manifest_id,
+                            scope_id, scope_revision, content_object_hash)
+                         VALUES(?1, 1, 'role:v1', 'wf-audit-v1', 'profile:v1', ?2, ?3, 'scope:1', 1, ?2)",
+                        params![
+                            bundle_hash.as_prefixed_str(),
+                            wf_hash.as_prefixed_str(),
+                            manifest_id,
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO workflow_runs(run_id, mission_id, workflow_version_id, purpose, selection_reason,
+                            effective_bundle_hash, state, revision, started_at_ms)
+                         VALUES(?1, ?2, 'wf-audit-v1', 'operational', 'step rearm fixture', ?3, 'running', 1, ?4)",
+                        params![
+                            run_id.to_string(),
+                            MISSION_HUMAN_LEADER_N1.to_string(),
+                            bundle_hash.as_prefixed_str(),
+                            ts,
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO step_instances(step_id, run_id, definition_node_id, iteration_vector, step_attempt, state, revision)
+                         VALUES(?1, ?3, 'node-corr', '[]', 1, 'awaiting_decision', 1),
+                               (?2, ?3, 'node-accept', '[]', 1, 'awaiting_decision', 1)",
+                        params![step_corr.to_string(), step_accept.to_string(), run_id.to_string()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO evidence(evidence_id, kind, run_id, snapshot_ref, object_hash, producer_id, observed_at_ms, schema_version, availability)
+                         VALUES(?1, 'observation', ?2, 'snap:step', ?3, ?4, ?5, 1, 'available')",
+                        params![
+                            ev_run_step.to_string(),
+                            run_id.to_string(),
+                            ev_hash.as_prefixed_str(),
+                            format!("agent:{N2_AGENT}"),
+                            ts,
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let parked = seed_stalled_mission_and_goal_with_parked_wakeup(
+                store,
+                0x72b0_9911,
+                0x72b0_9912,
+                true,
+            );
+            let _ = parked;
+        })
+        .await;
+    let parked_corr = InvocationId::from_u128(0x72b0_9911);
+
+    assert!(
+        daemon
+            .daemon
+            .as_ref()
+            .unwrap()
+            .select_packaged_worker(worker_script.clone())
+    );
+    let mut admin = daemon.connect(ClientKind::Cli, "audit-cli").await;
+
+    // 1. IPC RequestCorrection MUST atomically re-arm BOTH mission & goal chains + unpark waiting_owner!
+    let corr_rec = admin
+        .send_command(&daemon.cmd(
+            "RequestCorrection",
+            Some(PROJECT_A),
+            step_corr.as_uuid(),
+            1,
+            json!({
+                "run_id": run_id,
+                "step_id": step_corr,
+                "instructions": "Fix step output per contract",
+                "evidence_ids": [ev_run_step],
+                "reason": "Contract mismatch observed"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(corr_rec.state, ReceiptState::Completed);
+
+    // Wait for parked_corr to complete live (it must unpark immediately and consume 1 worker run -> completed!).
+    let dl1 = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut corr_unparked_completed = false;
+    while tokio::time::Instant::now() < dl1 {
+        let proj = admin
+            .query(&daemon.query(
+                "GetInvocation",
+                Some(PROJECT_A),
+                json!({ "invocation_id": parked_corr }),
+            ))
+            .await
+            .unwrap()
+            .result;
+        if proj.get("state").and_then(Value::as_str) == Some("completed") {
+            corr_unparked_completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        corr_unparked_completed,
+        "RequestCorrection must atomically re-arm and unpark waiting_owner to completed"
+    );
+
     {
         let conn = open_ro(daemon.data_root());
+        for (sk, sid) in [
+            ("mission", MISSION_HUMAN_LEADER_N1.to_string()),
+            ("goal", GOAL_1.to_string()),
+        ] {
+            let (st, cum, last_prog): (String, i64, Option<String>) = conn
+                .query_row(
+                    "SELECT state, cumulative_turns, last_progress_event_id
+                       FROM decision_chains WHERE subject_kind = ?1 AND subject_id = ?2",
+                    params![sk, sid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "open", "{sk} chain must be re-armed by RequestCorrection");
+            assert!(cum >= 8, "{sk} cumulative_turns never resets");
+            assert!(last_prog.is_some(), "{sk} last_progress_event_id must be recorded");
+        }
+        let active_alerts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM alerts WHERE reason_code = 'NO_PROGRESS_LIMIT' AND state IN ('active', 'acknowledged')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_alerts, 0);
+    }
+
+    drop(admin);
+
+    // 2. Put both chains back into stalled with a fresh waiting_owner wakeup, then issue IPC AcceptStep!
+    daemon = daemon
+        .restart_with_store_mutation(|store| {
+            let _ = seed_stalled_mission_and_goal_with_parked_wakeup(
+                store,
+                0x72b0_9921,
+                0x72b0_9922,
+                true,
+            );
+        })
+        .await;
+    let parked_accept = InvocationId::from_u128(0x72b0_9921);
+
+    assert!(
+        daemon
+            .daemon
+            .as_ref()
+            .unwrap()
+            .select_packaged_worker(worker_script.clone())
+    );
+    let mut admin = daemon.connect(ClientKind::Cli, "audit-cli").await;
+    let accept_rec = admin
+        .send_command(&daemon.cmd(
+            "AcceptStep",
+            Some(PROJECT_A),
+            step_accept.as_uuid(),
+            1,
+            json!({
+                "run_id": run_id,
+                "step_id": step_accept,
+                "step_attempt": 1,
+                "evidence_ids": [ev_run_step],
+                "reason": "Verified passing contract output"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(accept_rec.state, ReceiptState::Completed);
+
+    // Check atomicity immediately after AcceptStep returns (BEFORE or right as unparked wakeup settles):
+    // StepAccepted MUST have cleared waiting_owner + rearmed both chains + resolved alerts in the single AcceptStep tx!
+    {
+        let conn = open_ro(daemon.data_root());
+        let step_accept_ev_id: String = conn
+            .query_row(
+                "SELECT event_id FROM events WHERE event_type = 'StepAccepted' ORDER BY sequence DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for (sk, sid) in [
+            ("mission", MISSION_HUMAN_LEADER_N1.to_string()),
+            ("goal", GOAL_1.to_string()),
+        ] {
+            let (st, last_prog): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT state, last_progress_event_id
+                       FROM decision_chains WHERE subject_kind = ?1 AND subject_id = ?2",
+                    params![sk, sid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "open", "{sk} chain must be re-armed by AcceptStep");
+            assert_eq!(
+                last_prog.as_deref(),
+                Some(step_accept_ev_id.as_str()),
+                "{sk} last_progress_event_id must point to StepAccepted event"
+            );
+        }
+        let active_alerts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM alerts WHERE reason_code = 'NO_PROGRESS_LIMIT' AND state IN ('active', 'acknowledged')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_alerts, 0);
+        let cleared_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE event_type = 'InvocationWaitCleared' AND aggregate_id = ?1",
+                [parked_accept.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(cleared_count >= 1, "AcceptStep tx must emit InvocationWaitCleared for parked wakeup");
+    }
+
+    let dl2 = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut accept_unparked_completed = false;
+    while tokio::time::Instant::now() < dl2 {
+        let proj = admin
+            .query(&daemon.query(
+                "GetInvocation",
+                Some(PROJECT_A),
+                json!({ "invocation_id": parked_accept }),
+            ))
+            .await
+            .unwrap()
+            .result;
+        if proj.get("state").and_then(Value::as_str) == Some("completed") {
+            accept_unparked_completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        accept_unparked_completed,
+        "AcceptStep must unpark waiting_owner and execute control wakeup live to completed"
+    );
+
+    drop(admin);
+    daemon.shutdown().await;
+}
+
+// FUN-012 Fix 2: A crashed / killed control worker (EOF-timeout kill OR non-zero exit_code)
+// MUST settle as `failed` (`InvocationFailed`), never `completed`, while still advancing
+// `consecutive_turns` and releasing capacity.
+#[tokio::test]
+async fn fun_012_eof_timeout_kill_and_nonzero_exit_code_settle_control_worker_as_failed() {
+    let script_dir = local_test_dir("w2b-eof-crash-worker").unwrap();
+    let hang_script = script_dir.path().join("ctrl_hang_eof.py");
+    let worker_log = script_dir.path().join("crash_starts.log");
+    write_eof_hanging_control_worker_script(&hang_script, &worker_log);
+    let _pid_guard = PidCleanupGuard {
+        marker_file: worker_log.clone(),
+    };
+
+    let daemon = AuditDaemon::start().await;
+    assert!(
+        daemon
+            .daemon
+            .as_ref()
+            .unwrap()
+            .select_packaged_worker(hang_script.clone())
+    );
+    let mut admin = daemon.connect(ClientKind::Cli, "audit-cli").await;
+    let conv_id = Uuid::from_u128(0x72b0_c501);
+
+    let msg_rec = admin
+        .send_command(&daemon.cmd(
+            "SendHumanMessage",
+            Some(PROJECT_A),
+            conv_id,
+            0,
+            json!({
+                "conversation_id": conv_id.to_string(),
+                "mission_id": MISSION_HUMAN_LEADER_N1,
+                "recipient_agent_id": N1_AGENT,
+                "audience": "direct",
+                "body": "Crash via EOF hang timeout"
+            }),
+        ))
+        .await
+        .unwrap();
+    let msg_id = msg_rec
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("message:")
+        .unwrap()
+        .to_owned();
+
+    let inv_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut crashed_inv: Option<InvocationId> = None;
+    let mut crashed_state = String::new();
+    while tokio::time::Instant::now() < inv_deadline {
+        if crashed_inv.is_none() {
+            let msg: ConversationMessageProjection = decode_query(
+                admin
+                    .query(&daemon.query(
+                        "GetMessage",
+                        Some(PROJECT_A),
+                        json!({ "message_id": msg_id }),
+                    ))
+                    .await
+                    .unwrap(),
+            );
+            crashed_inv = msg.scheduled_invocation_id;
+        }
+        if let Some(inv) = crashed_inv {
+            let proj = admin
+                .query(&daemon.query(
+                    "GetInvocation",
+                    Some(PROJECT_A),
+                    json!({ "invocation_id": inv }),
+                ))
+                .await
+                .unwrap()
+                .result;
+            let st = proj.get("state").and_then(Value::as_str).unwrap_or("");
+            if matches!(st, "completed" | "failed" | "cancelled") {
+                crashed_state = st.to_owned();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let crashed_inv = crashed_inv.expect("SendHumanMessage must schedule wakeup");
+    assert_eq!(
+        crashed_state, "failed",
+        "EOF-timeout-killed control worker MUST settle as 'failed', NEVER 'completed'"
+    );
+
+    {
+        let conn = open_ro(daemon.data_root());
+        let exit_observed: bool = conn
+            .query_row(
+                "SELECT json_extract(payload_json, '$.process_exit_observed') = 0
+                   FROM events
+                  WHERE aggregate_id = ?1 AND event_type = 'InvocationReconciling'
+                  ORDER BY sequence DESC LIMIT 1",
+                [crashed_inv.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exit_observed);
+        let failed_ev: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE aggregate_id = ?1 AND event_type = 'InvocationFailed'",
+                [crashed_inv.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed_ev, 1);
+        let attempt_state: String = conn
+            .query_row(
+                "SELECT state FROM invocation_attempts WHERE invocation_id = ?1 ORDER BY ordinal DESC LIMIT 1",
+                [crashed_inv.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempt_state, "failed");
         let held_slots: i64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(amount), 0) FROM capacity_reservations WHERE state IN ('held', 'reconciling')",
@@ -2694,8 +3356,348 @@ async fn fun_012_manager_wakeup_respects_global_five_slot_admission_cap_inv_012(
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(held_slots, 4);
+        assert_eq!(held_slots, 0);
+        let (consecutive, cumulative, reserved): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT consecutive_turns, cumulative_turns, reserved_turns
+                   FROM decision_chains WHERE subject_kind = 'mission' AND subject_id = ?1",
+                [MISSION_HUMAN_LEADER_N1.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((consecutive, cumulative, reserved), (1, 1, 0));
     }
-    drop(verifier);
+
+    drop(admin);
+
+    // Part 2: Prove `exit_code: 1` in `InvocationReconciling` settles as `failed`, while `exit_code: 0` settles as `completed`.
+    let daemon = daemon
+        .restart_with_store_mutation(|store| {
+            assert!(is_harness_progress_policy_registered());
+            let policy = unleash_store::decisions::active_progress_policy();
+            for (idx, code, expected_state, expected_event) in [
+                (0_usize, 1_i64, "failed", "InvocationFailed"),
+                (1_usize, 0_i64, "completed", "InvocationCompleted"),
+            ] {
+                let inv = InvocationId::from_u128(0x72b0_8700 + idx as u128);
+                let wake_ev = Uuid::from_u128(0x72b0_8800 + idx as u128);
+                let rec_ev = Uuid::from_u128(0x72b0_8900 + idx as u128);
+                let obj_bytes = format!(r#"{{"exit_fixture":{idx}}}"#).into_bytes();
+                let obj_hash = Sha256Digest::from_bytes(&obj_bytes);
+                let handle = store
+                    .prepare_object(PrepareObjectRequest {
+                        object_hash: obj_hash,
+                        byte_length: obj_bytes.len() as u64,
+                        media_type: "application/json".to_owned(),
+                        owner_kind: "evidence".to_owned(),
+                        owner_id: format!("exit-fixture-{idx}"),
+                    })
+                    .unwrap();
+                store.write_prepared_object_bytes(&handle, &obj_bytes).unwrap();
+                store
+                    .publish_object_reference(PublishObjectReferenceRequest {
+                        object_hash: obj_hash,
+                        pin_id: handle.pin_id,
+                        object_generation: handle.object_generation,
+                        owner_kind: "evidence".to_owned(),
+                        owner_id: format!("exit-fixture-{idx}"),
+                        source_field: "bundle".to_owned(),
+                    })
+                    .unwrap();
+
+                store
+                    .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                        let ts = now.as_i64();
+                        let chain_id: String = tx.query_row(
+                            "SELECT decision_chain_id FROM decision_chains WHERE subject_kind='mission' AND subject_id=?1",
+                            [MISSION_HUMAN_LEADER_N1.to_string()],
+                            |r| r.get(0),
+                        )?;
+                        let sess_id: String = tx.query_row(
+                            "SELECT session_id FROM sessions WHERE agent_id = ?1 LIMIT 1",
+                            [N1_AGENT.to_string()],
+                            |r| r.get(0),
+                        )?;
+                        let bundle_hash = Sha256Digest::from_bytes(format!("exit-bundle-{idx}").as_bytes());
+                        tx.execute(
+                            "INSERT INTO context_manifests(manifest_id,session_id,base_session_revision,content_hash,schema_version,created_at_ms)
+                             VALUES(?1,?2,0,?3,1,?4)",
+                            params![inv.to_string(), sess_id, obj_hash.as_prefixed_str(), ts],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO effective_bundles(bundle_hash,schema_version,role_version_id,requested_model_profile_version_id,
+                                allowed_model_policy_hash,initial_context_manifest_id,scope_id,scope_revision,content_object_hash)
+                             VALUES(?1,1,'role.manager@1','model.manager@1',?2,?3,?4,0,?2)",
+                            params![bundle_hash.as_prefixed_str(), obj_hash.as_prefixed_str(), inv.to_string(), MISSION_HUMAN_LEADER_N1.to_string()],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,event_ordinal,event_type,
+                                schema_version,project_id,actor_ref,actor_id,occurred_at_ms,recorded_at_ms,payload_json,payload_state,
+                                payload_hash,sensitivity,causation_kind,causation_id,correlation_id)
+                             SELECT ?1,stream_id,'invocation',?2,1,0,'ManagerWakeupQueued',1,?3,'system:manager-wakeup','system:manager-wakeup',
+                                ?4,?4,?5,'full',?6,'project','external',?2,?1 FROM daemon_state WHERE singleton=1",
+                            params![
+                                wake_ev.to_string(),
+                                inv.to_string(),
+                                PROJECT_A.to_string(),
+                                ts,
+                                json!({ "decision_chain_id": chain_id, "subject_kind": "mission", "subject_id": MISSION_HUMAN_LEADER_N1 }).to_string(),
+                                obj_hash.as_prefixed_str(),
+                            ],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO invocations(invocation_id,agent_id,session_id,trigger_event_id,effective_bundle_hash,
+                                context_manifest_id,state,wait_reason,admission_class,revision,created_at_ms,queued_at_ms)
+                             VALUES(?1,?2,?3,?4,?5,?1,'reconciling',NULL,'control',2,?6,?6)",
+                            params![inv.to_string(), N1_AGENT.to_string(), sess_id, wake_ev.to_string(), bundle_hash.as_prefixed_str(), ts],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,event_ordinal,event_type,
+                                schema_version,project_id,actor_ref,actor_id,occurred_at_ms,recorded_at_ms,payload_json,payload_state,
+                                payload_hash,sensitivity,causation_kind,causation_id,correlation_id)
+                             SELECT ?1,stream_id,'invocation',?2,2,0,'InvocationReconciling',1,?3,'system:worker','system:worker',
+                                ?4,?4,?5,'full',?6,'project','external',?2,?1 FROM daemon_state WHERE singleton=1",
+                            params![
+                                rec_ev.to_string(),
+                                inv.to_string(),
+                                PROJECT_A.to_string(),
+                                ts,
+                                json!({ "reason": "worker_control_channel_closed", "process_exit_observed": true, "exit_code": code }).to_string(),
+                                obj_hash.as_prefixed_str(),
+                            ],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+
+                let settled = store
+                    .settle_control_wakeup_on_channel_closed_with(inv, false, policy)
+                    .unwrap();
+                assert!(settled.is_some());
+
+                store
+                    .read_snapshot(move |conn, _| {
+                        let st: String = conn.query_row(
+                            "SELECT state FROM invocations WHERE invocation_id = ?1",
+                            [inv.to_string()],
+                            |r| r.get(0),
+                        )?;
+                        assert_eq!(st, expected_state);
+                        let ev_cnt: i64 = conn.query_row(
+                            "SELECT COUNT(*) FROM events WHERE aggregate_id = ?1 AND event_type = ?2",
+                            params![inv.to_string(), expected_event],
+                            |r| r.get(0),
+                        )?;
+                        assert_eq!(ev_cnt, 1);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        })
+        .await;
+
+    daemon.shutdown().await;
+}
+
+// FUN-011 Fix 3: Verify IPC RequestAgentReassignment enforces cycle, rank/depth,
+// and succeeds when project-scoped N+2 sits under projectless global N+2 root.
+#[tokio::test]
+async fn fun_011_reparent_ipc_hierarchy_cycle_depth_and_global_n2_cap() {
+    let mut daemon = AuditDaemon::start().await;
+    let n2_global = AgentId::from_u128(0x72b0_0199);
+    let m_leader_n0 = MissionId::from_u128(0x72b0_0391);
+    let m_leader_n1_other = MissionId::from_u128(0x72b0_0392);
+    let m_leader_n1_agent = MissionId::from_u128(0x72b0_0393);
+
+    daemon = daemon
+        .restart_with_store_mutation(move |store| {
+            let auth = store.active_authority_generation().unwrap();
+            let human_actor =
+                ActorId::new(format!("uid:{}", unleash_platform::effective_uid())).unwrap();
+            store
+                .commit_command(CommitCommandRequest {
+                    actor_id: human_actor.clone(),
+                    envelope: CommandEnvelope {
+                        protocol_version: ProtocolVersion,
+                        request_id: RequestId::from_u128(901),
+                        command_id: CommandId::from_u128(901),
+                        authority_generation: auth,
+                        actor_ref: None,
+                        project_id: None,
+                        aggregate_id: n2_global.as_uuid(),
+                        expected_revision: Revision::INITIAL,
+                        command_type: "CreateAgent".to_owned(),
+                        payload: serde_json::Map::new(),
+                    },
+                    target_aggregate: AggregateKind::Agent,
+                    operation_id: None,
+                    receipt_state: ReceiptState::Completed,
+                    result_ref: None,
+                    retention_days_override: None,
+                    fence_assertion: None,
+                    mutation: CommandMutation::CreateAgent {
+                        agent_id: n2_global,
+                        level: AgentLevel::NPlus2,
+                        organization_parent_id: None,
+                        created_by_agent_id: None,
+                        project_id: None,
+                        state: AgentState::Active,
+                    },
+                    events: Vec::new(),
+                    capacity_reservations: Vec::new(),
+                    budget_reservations: Vec::new(),
+                })
+                .unwrap();
+
+            for (idx, mid, leader) in [
+                (902_u128, m_leader_n0, N0_EXISTING),
+                (903_u128, m_leader_n1_other, N1_OTHER),
+                (904_u128, m_leader_n1_agent, N1_AGENT),
+            ] {
+                store
+                    .commit_command(CommitCommandRequest {
+                        actor_id: human_actor.clone(),
+                        envelope: CommandEnvelope {
+                            protocol_version: ProtocolVersion,
+                            request_id: RequestId::from_u128(idx),
+                            command_id: CommandId::from_u128(idx),
+                            authority_generation: auth,
+                            actor_ref: None,
+                            project_id: Some(PROJECT_A),
+                            aggregate_id: mid.as_uuid(),
+                            expected_revision: Revision::INITIAL,
+                            command_type: "AssignMission".to_owned(),
+                            payload: serde_json::Map::new(),
+                        },
+                        target_aggregate: AggregateKind::Mission,
+                        operation_id: None,
+                        receipt_state: ReceiptState::Accepted,
+                        result_ref: None,
+                        retention_days_override: None,
+                        fence_assertion: None,
+                        mutation: CommandMutation::CreateMission {
+                            mission_id: mid,
+                            goal_id: Some(GOAL_1),
+                            project_id: PROJECT_A,
+                            owner_principal_id: Some(human_actor.as_str().to_owned()),
+                            owner_agent_id: None,
+                            completion_policy: unleash_domain::CompletionPolicy::Human,
+                            state: unleash_domain::MissionState::Active,
+                        },
+                        events: Vec::new(),
+                        capacity_reservations: Vec::new(),
+                        budget_reservations: Vec::new(),
+                    })
+                    .unwrap();
+                store
+                    .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                        tx.execute(
+                            "UPDATE missions SET leader_agent_id = ?1 WHERE mission_id = ?2",
+                            params![leader.to_string(), mid.to_string()],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                    tx.execute(
+                        "UPDATE agents SET organization_parent_id = ?1 WHERE agent_id = ?2",
+                        params![n2_global.to_string(), N2_AGENT.to_string()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .await;
+
+    let mut admin = daemon.connect(ClientKind::Cli, "audit-cli").await;
+    let read_rev = |client: &mut UnleashClient, aid: AgentId| {
+        let q = daemon.query("GetAgent", Some(PROJECT_A), json!({ "agent_id": aid }));
+        async move {
+            client
+                .query(&q)
+                .await
+                .unwrap()
+                .result
+                .get("revision")
+                .and_then(Value::as_u64)
+                .unwrap()
+        }
+    };
+
+    // 1. Cycle via IPC: N2_AGENT -> m_leader_n0 (leader N0_EXISTING, whose parent is N1_AGENT -> N2_AGENT) => DependencyCycle
+    let n2_rev = read_rev(&mut admin, N2_AGENT).await;
+    let cycle_err = expect_remote_error(
+        admin
+            .send_command(&daemon.cmd(
+                "RequestAgentReassignment",
+                Some(PROJECT_A),
+                N2_AGENT.as_uuid(),
+                n2_rev,
+                json!({
+                    "destination_mission_id": m_leader_n0,
+                    "reason": "Cycle attempt via IPC"
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(cycle_err.code, ErrorCode::ContractViolation);
+    assert_eq!(cycle_err.reason_code, Some(ReasonCode::DependencyCycle));
+
+    // 2. Depth/leaf violation via IPC: N1_OTHER under leaf N0_EXISTING (N) => InvalidArgument (4th level / leaf parent forbidden)
+    let n1_other_rev = read_rev(&mut admin, N1_OTHER).await;
+    let depth_err = expect_remote_error(
+        admin
+            .send_command(&daemon.cmd(
+                "RequestAgentReassignment",
+                Some(PROJECT_A),
+                N1_OTHER.as_uuid(),
+                n1_other_rev,
+                json!({
+                    "destination_mission_id": m_leader_n0,
+                    "reason": "Reparent under leaf N forbidden"
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(depth_err.code, ErrorCode::InvalidArgument);
+
+    // 3. Invalid rank via IPC: N1_OTHER (N+1) under N1_AGENT (N+1) => InvalidArgument
+    let rank_err = expect_remote_error(
+        admin
+            .send_command(&daemon.cmd(
+                "RequestAgentReassignment",
+                Some(PROJECT_A),
+                N1_OTHER.as_uuid(),
+                n1_other_rev,
+                json!({
+                    "destination_mission_id": m_leader_n1_agent,
+                    "reason": "Equal rank parent forbidden"
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(rank_err.code, ErrorCode::InvalidArgument);
+
+    // 4. Valid reparent under global N+2 cap: move N0_EXISTING (N) from N1_AGENT to N1_OTHER (N+1 -> N2_AGENT -> N2_GLOBAL)
+    let n0_rev = read_rev(&mut admin, N0_EXISTING).await;
+    let valid_rec = admin
+        .send_command(&daemon.cmd(
+            "RequestAgentReassignment",
+            Some(PROJECT_A),
+            N0_EXISTING.as_uuid(),
+            n0_rev,
+            json!({
+                "destination_mission_id": m_leader_n1_other,
+                "reason": "Valid reparent under global N+2 cap"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(valid_rec.state, ReceiptState::Accepted);
+
+    drop(admin);
     daemon.shutdown().await;
 }
