@@ -7,6 +7,8 @@
 //!
 //! Préserve intégralement `spaces/overview.rs` pour `Projects`/`Missions` et le suivi de `PauseMission`.
 
+use std::collections::BTreeMap;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -32,7 +34,7 @@ use crate::spaces::{KeyFlow, Transport, fit, overview};
 use crate::state::{ConnectionBanner, TuiState};
 
 const APPLY_GUARD_MSG: &str =
-    "Valider puis prévisualiser avant d'appliquer (t: ValidateGuidedSetup · p: GetSetupPreview)";
+    "Valider puis prévisualiser avant d'appliquer (t: Valider · p: Aperçu)";
 
 /// Sous-vue active dans l'espace `Overview`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,6 +44,35 @@ pub enum OverviewSubView {
     Missions,
     /// Tableau de bord Daemon, capacité `5/50`, alertes et démarrage guidé `Q-20`.
     DashboardAndOnboarding,
+}
+
+/// Zone sélectionnable focalisée dans `DashboardAndOnboarding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GuidedDraftFocus {
+    /// Catalogue des 6 gabarits `Q-20`.
+    #[default]
+    Templates,
+    /// Liste des brouillons enregistrés retournés par `GetOverview`.
+    SavedDrafts,
+}
+
+/// Résumé d'un brouillon `Q-20` sauvegardé issu de `GetOverview.guided_setup_drafts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedGuidedDraftSummary {
+    /// Identifiant unique du brouillon.
+    pub draft_id: Uuid,
+    /// Nom lisible du brouillon.
+    pub name: String,
+    /// Projet cible éventuel.
+    pub project_id: Option<ProjectId>,
+    /// Gabarit versionné utilisé (`template.reconcile-csv@1`, etc.).
+    pub template_version_id: String,
+    /// État courant (`draft`, `applied`, etc.).
+    pub state: String,
+    /// Révision serveur du brouillon.
+    pub revision: Revision,
+    /// Horodatage de sauvegarde en millisecondes UTC.
+    pub saved_at_ms: i64,
 }
 
 /// Alerte active projetée par `ListAlerts`.
@@ -118,10 +149,18 @@ pub struct GuidedSetupDraftState {
     pub completion_criteria: Vec<String>,
     /// Sources sélectionnées.
     pub sources: Vec<String>,
+    /// Paramètres structurés éventuels du template.
+    pub parameters: Option<Map<String, Value>>,
     /// Mode d'exécution guidé (`forbidden`, `supervised`, `dev_workflow`).
     pub mode: String,
     /// Politique modèle (`forbidden` ou `allowed_bounded`).
     pub model_policy: String,
+    /// Profil fournisseur référencé lorsque le modèle est autorisé.
+    pub provider_profile_ref: Option<String>,
+    /// Plafond de budget éventuel en micro-dollars.
+    pub budget_micros: Option<u64>,
+    /// Références de politiques associées.
+    pub policy_refs: Vec<String>,
     /// Empreinte CAS courante lue via `GetGuidedSetupDraft`.
     pub content_hash: Option<String>,
     /// État serveur (`uncreated`, `draft`, `applied`).
@@ -138,6 +177,8 @@ pub struct GuidedSetupDraftState {
     pub missing_prerequisites: Vec<String>,
     /// Empreinte d'aperçu confirmée par un appel explicite à `GetSetupPreview`.
     pub preview_digest: Option<String>,
+    /// Empreinte d'aperçu signalée par `GetGuidedSetupDraft.preview_hash`.
+    pub server_preview_hash: Option<String>,
     /// Détail projeté de `GetSetupPreview`.
     pub preview: Option<GuidedPreviewSummary>,
     /// Dernière erreur structurée ou motif de recouvrement.
@@ -169,8 +210,12 @@ impl GuidedSetupDraftState {
             goal: default_goal,
             completion_criteria: vec![String::from("Livrables vérifiés et preuves enregistrées")],
             sources: default_sources,
+            parameters: None,
             mode: tpl.mode.clone(),
             model_policy: tpl.model_policy.clone(),
+            provider_profile_ref: None,
+            budget_micros: None,
+            policy_refs: Vec::new(),
             content_hash: None,
             draft_state: String::from("uncreated"),
             dirty: false,
@@ -179,6 +224,7 @@ impl GuidedSetupDraftState {
             validation_errors: Vec::new(),
             missing_prerequisites: tpl.missing_prerequisites.clone(),
             preview_digest: None,
+            server_preview_hash: None,
             preview: None,
             last_error: None,
         }
@@ -190,6 +236,7 @@ impl GuidedSetupDraftState {
         self.validation_status = None;
         self.validation_errors.clear();
         self.preview_digest = None;
+        self.server_preview_hash = None;
         self.preview = None;
     }
 
@@ -228,7 +275,7 @@ impl GuidedSetupDraftState {
     /// Retourne `(draft_id, validation_id, preview_digest)` si le brouillon est prêt pour Apply.
     #[must_use]
     pub fn ready_for_apply(&self) -> Option<(Uuid, String, String)> {
-        if self.dirty {
+        if self.dirty || self.draft_state == "applied" {
             return None;
         }
         let draft_id = self.draft_id?;
@@ -239,6 +286,59 @@ impl GuidedSetupDraftState {
         let preview_digest = self.preview_digest.clone()?;
         Some((draft_id, validation_id, preview_digest))
     }
+}
+
+/// Retourne l'étape Q-20 courante (`1..=5`), le libellé d'action utilisateur français et le sous-titre.
+pub(crate) fn guided_step_info(
+    draft: Option<&GuidedSetupDraftState>,
+) -> (u8, &'static str, &'static str) {
+    let Some(draft) = draft else {
+        return (
+            1,
+            "Préparer une automatisation ('n': Créer)",
+            "Rapprocher deux fichiers CSV · choisir un gabarit puis 'n'",
+        );
+    };
+    if draft.draft_id.is_none() || draft.draft_state == "uncreated" {
+        return (
+            1,
+            "Préparer une automatisation ('n': Créer)",
+            "Confirmer la création du brouillon ('n')",
+        );
+    }
+    if draft.draft_state == "applied" {
+        return (
+            5,
+            "Préparation appliquée · Le run restera à démarrer",
+            "Agrégats préparés sans StartRun ni probe",
+        );
+    }
+    if draft.dirty {
+        return (
+            2,
+            "Enregistrer les modifications ('w')",
+            "Des modifications locales attendent d'être enregistrées ('w')",
+        );
+    }
+    if draft.validation_status.as_deref() != Some("valid") {
+        return (
+            3,
+            "Valider le brouillon ('t')",
+            "Contrôler les prérequis et contrats ('t')",
+        );
+    }
+    if draft.preview_digest.is_none() || draft.preview.is_none() {
+        return (
+            4,
+            "Prévisualiser le plan ('p')",
+            "Calculer l'aperçu sans effet externe ni modèle ('p')",
+        );
+    }
+    (
+        5,
+        "Appliquer la préparation ('a') · Le run restera à démarrer",
+        "Validation et aperçu prêts · confirmer l'application ('a')",
+    )
 }
 
 /// Statut daemon, capacité globale `5/50`, `dead_letter_count`, alertes, goals et gabarits `Q-20`.
@@ -270,12 +370,24 @@ pub struct OverviewMetaState {
     pub alerts: Vec<AlertSummary>,
     /// Goals lus depuis `ListGoals`.
     pub goals: Vec<GoalSummary>,
+    /// Références de définition des goals lues depuis `ListGoals`, indexées par `goal_id`.
+    pub goal_definitions: BTreeMap<String, String>,
     /// Sélection dans `goals`.
     pub selected_goal: usize,
     /// Gabarits `Q-20` (`ListGuidedTemplates` ou socle partagé).
     pub templates: Vec<GuidedTemplateEntry>,
     /// Index du template `Q-20` sélectionné.
     pub selected_template: usize,
+    /// Zone sélectionnée dans `DashboardAndOnboarding` (gabarits vs brouillons sauvegardés).
+    pub draft_focus: GuidedDraftFocus,
+    /// Brouillons sauvegardés listés dans `GetOverview.guided_setup_drafts`.
+    pub saved_drafts: Vec<SavedGuidedDraftSummary>,
+    /// Index du brouillon sauvegardé sélectionné pour reprise.
+    pub selected_saved_draft: usize,
+    /// Cache de session des brouillons édités/validés indexés par `draft_id`.
+    pub draft_cache: BTreeMap<Uuid, GuidedSetupDraftState>,
+    /// Projection serveur plus récente reçue pendant une édition locale `dirty`.
+    pub server_draft_conflict: Option<GuidedSetupDraftState>,
     /// État complet du brouillon guidé courant (`Create -> Save -> Validate -> Preview -> Apply`).
     pub guided_draft: Option<GuidedSetupDraftState>,
     /// Demande de confirmation explicite (`CreateGuidedSetupDraft`, `ApplyGuidedSetup`, etc.).
@@ -300,9 +412,15 @@ impl Default for OverviewMetaState {
             capacity_loaded: false,
             alerts: Vec::new(),
             goals: Vec::new(),
+            goal_definitions: BTreeMap::new(),
             selected_goal: 0,
             templates: default_q20_templates(),
             selected_template: 0,
+            draft_focus: GuidedDraftFocus::Templates,
+            saved_drafts: Vec::new(),
+            selected_saved_draft: 0,
+            draft_cache: BTreeMap::new(),
+            server_draft_conflict: None,
             guided_draft: None,
             pending_confirm: None,
             tracked_command: None,
@@ -311,6 +429,14 @@ impl Default for OverviewMetaState {
 }
 
 impl OverviewMetaState {
+    /// Synchronise le brouillon courant dans le cache de session lorsqu'il possède un `draft_id`.
+    pub(crate) fn sync_guided_draft_cache(&mut self) {
+        if let Some(draft) = &self.guided_draft
+            && let Some(did) = draft.draft_id
+        {
+            self.draft_cache.insert(did, draft.clone());
+        }
+    }
     /// Résumé concis de la capacité globale (`défaut 5 / max 50`), sans jamais inventer `Pool 3/5`.
     #[must_use]
     pub fn capacity_summary(&self) -> String {
@@ -377,54 +503,8 @@ impl OverviewMetaState {
             (OverviewSubView::Missions, _) => {
                 overview::handle_navigation_key(state, key, transport)
             }
-            (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('g' | 'v') | KeyCode::Esc)
-                if plain =>
-            {
-                state.spaces.overview_meta.sub_view = OverviewSubView::Missions;
-                state.status_line = String::from("Overview : vue Projets & Missions");
-                KeyFlow::Handled
-            }
-            (OverviewSubView::DashboardAndOnboarding, KeyCode::Down | KeyCode::Char('j'))
-                if plain =>
-            {
-                let meta = &mut state.spaces.overview_meta;
-                move_index(&mut meta.selected_template, meta.templates.len(), true);
-                KeyFlow::Handled
-            }
-            (OverviewSubView::DashboardAndOnboarding, KeyCode::Up | KeyCode::Char('k'))
-                if plain =>
-            {
-                let meta = &mut state.spaces.overview_meta;
-                move_index(&mut meta.selected_template, meta.templates.len(), false);
-                KeyFlow::Handled
-            }
-            (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('r')) if plain => {
-                refresh_dashboard(state, transport);
-                KeyFlow::Handled
-            }
-            (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('n')) if plain => {
-                queue_create_guided_draft(state);
-                KeyFlow::Handled
-            }
-            (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('e')) if plain => {
-                open_guided_draft_editor(state);
-                KeyFlow::Handled
-            }
-            (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('w')) if plain => {
-                queue_save_guided_draft(state);
-                KeyFlow::Handled
-            }
-            (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('t')) if plain => {
-                queue_validate_guided_setup(state);
-                KeyFlow::Handled
-            }
-            (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('p')) if plain => {
-                request_guided_setup_preview(state, transport);
-                KeyFlow::Handled
-            }
-            (OverviewSubView::DashboardAndOnboarding, KeyCode::Char('a')) if plain => {
-                queue_apply_selected_template(state);
-                KeyFlow::Handled
+            (OverviewSubView::DashboardAndOnboarding, _) if plain => {
+                handle_dashboard_key(state, key.code, transport)
             }
             _ => KeyFlow::Unhandled,
         }
@@ -454,7 +534,7 @@ impl OverviewMetaState {
             }
             BackendUpdate::QueryAnswered {
                 operation, result, ..
-            } => self.project_query(*operation, result),
+            } => self.project_query(*operation, result, transport),
             BackendUpdate::QueryRefused { operation, error }
                 if matches!(
                     operation,
@@ -479,15 +559,26 @@ impl OverviewMetaState {
                     if let Some(draft) = self.guided_draft.as_mut() {
                         if let Some(rev) = error.current_revision {
                             draft.expected_revision = rev;
+                        } else if let Some(did) = draft.draft_id {
+                            request_guided_draft_read(transport, draft.project_id, did);
                         }
-                        if *operation == OperationName::GetGuidedSetupValidation {
+                        if *operation == OperationName::GetGuidedSetupValidation
+                            || matches!(
+                                error.code,
+                                ErrorCode::RevisionConflict | ErrorCode::StaleFence
+                            )
+                        {
                             draft.invalidate_verification();
                         } else if *operation == OperationName::GetSetupPreview {
                             draft.preview_digest = None;
+                            draft.server_preview_hash = None;
                             draft.preview = None;
                         }
-                        draft.last_error = Some(msg.clone());
+                        draft.last_error = Some(format!(
+                            "{msg} — Revalider ('t') / Recalculer l'aperçu ('p')"
+                        ));
                     }
+                    self.sync_guided_draft_cache();
                 } else {
                     self.load_state = SpaceLoadState::Error(msg.clone());
                 }
@@ -510,6 +601,7 @@ impl OverviewMetaState {
                 if let Some(draft) = self.guided_draft.as_mut() {
                     apply_completed_guided_receipt(draft, &op, receipt, transport);
                 }
+                self.sync_guided_draft_cache();
                 if matches!(
                     update,
                     BackendUpdate::Receipt { .. } | BackendUpdate::CommandRefused { .. }
@@ -523,35 +615,48 @@ impl OverviewMetaState {
                     ReceiptState::Blocked | ReceiptState::Rejected
                 ) =>
             {
-                return Some(apply_blocked_guided_receipt(
+                let out = apply_blocked_guided_receipt(
                     self.guided_draft.as_mut(),
                     &tracked.operation,
                     receipt,
                     &status_line,
-                ));
+                    transport,
+                );
+                self.sync_guided_draft_cache();
+                return Some(out);
             }
             CommandOutcome::OutcomeUnknown { reason } => {
-                return Some(apply_unknown_guided_outcome(
+                let out = apply_unknown_guided_outcome(
                     self.guided_draft.as_mut(),
                     &tracked.operation,
                     reason,
                     &status_line,
-                ));
+                );
+                self.sync_guided_draft_cache();
+                return Some(out);
             }
             CommandOutcome::Refused(error) => {
-                return Some(apply_refused_guided_command(
+                let out = apply_refused_guided_command(
                     self.guided_draft.as_mut(),
                     &tracked.operation,
                     error,
                     status_line,
-                ));
+                    transport,
+                );
+                self.sync_guided_draft_cache();
+                return Some(out);
             }
             _ => {}
         }
         Some(status_line)
     }
 
-    fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
+    fn project_query(
+        &mut self,
+        operation: OperationName,
+        result: &Value,
+        transport: Transport<'_>,
+    ) -> Option<String> {
         match operation {
             OperationName::GetDaemonStatus
             | OperationName::GetHealth
@@ -570,13 +675,21 @@ impl OverviewMetaState {
             OperationName::ListGoals => self.project_goals(result),
             OperationName::ListGuidedTemplates => {
                 if let Some(parsed) = parse_guided_templates(result) {
+                    let prev_id = self
+                        .templates
+                        .get(self.selected_template)
+                        .map(|t| t.id.clone());
                     self.templates = parsed;
-                    self.selected_template = 0;
+                    self.selected_template = prev_id
+                        .and_then(|id| self.templates.iter().position(|t| t.id == id))
+                        .unwrap_or(0);
                     self.load_state = SpaceLoadState::Ready;
                 }
             }
-            OperationName::GetGuidedSetupDraft => self.project_guided_draft(result),
-            OperationName::GetGuidedSetupValidation => self.project_guided_validation(result),
+            OperationName::GetGuidedSetupDraft => self.project_guided_draft(result, transport),
+            OperationName::GetGuidedSetupValidation => {
+                self.project_guided_validation(result, transport);
+            }
             OperationName::GetSetupPreview => self.project_setup_preview(result),
             _ => {}
         }
@@ -611,7 +724,7 @@ impl OverviewMetaState {
             }
             self.capacity_loaded = true;
         }
-        // Forme réelle de GetOverviewResponse : champs top-level active_slots, configured_limit, tasks, alerts.
+        // Forme réelle de GetOverviewResponse : champs top-level active_slots, configured_limit, tasks, alerts, guided_setup_drafts.
         if result.get("active_slots").is_some() || result.get("configured_limit").is_some() {
             if let Some(v) = result.get("active_slots").and_then(Value::as_u64) {
                 self.active_slots = u16::try_from(v).unwrap_or(u16::MAX);
@@ -631,10 +744,70 @@ impl OverviewMetaState {
             }
             self.capacity_loaded = true;
         }
+        if let Some(arr) = result.get("guided_setup_drafts").and_then(Value::as_array) {
+            self.project_guided_saved_drafts(arr);
+        }
         if let Some(approvals) = result.get("pending_approvals").and_then(Value::as_u64) {
             self.pending_approvals = usize::try_from(approvals).unwrap_or(usize::MAX);
         }
         self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_guided_saved_drafts(&mut self, arr: &[Value]) {
+        let active_id = self
+            .guided_draft
+            .as_ref()
+            .and_then(|d| d.draft_id)
+            .or_else(|| {
+                self.saved_drafts
+                    .get(self.selected_saved_draft)
+                    .map(|d| d.draft_id)
+            });
+        self.saved_drafts = arr
+            .iter()
+            .filter_map(|item| {
+                let draft_id = item
+                    .get("draft_id")
+                    .and_then(Value::as_str)?
+                    .parse::<Uuid>()
+                    .ok()?;
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("Brouillon guidé"), sanitize_single_line);
+                let project_id = item
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<Uuid>().ok())
+                    .map(ProjectId::from_uuid);
+                let template_version_id = item
+                    .get("template_version_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(
+                        || String::from("template.reconcile-csv@1"),
+                        sanitize_single_line,
+                    );
+                let state = item
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("draft"), sanitize_single_line);
+                let revision =
+                    Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(1));
+                let saved_at_ms = item.get("saved_at_ms").and_then(Value::as_i64).unwrap_or(0);
+                Some(SavedGuidedDraftSummary {
+                    draft_id,
+                    name,
+                    project_id,
+                    template_version_id,
+                    state,
+                    revision,
+                    saved_at_ms,
+                })
+            })
+            .collect();
+        self.selected_saved_draft = active_id
+            .and_then(|id| self.saved_drafts.iter().position(|d| d.draft_id == id))
+            .unwrap_or(0);
     }
 
     fn project_alerts(&mut self, result: &Value) {
@@ -678,40 +851,73 @@ impl OverviewMetaState {
         else {
             return;
         };
-        self.goals = arr
-            .iter()
-            .filter_map(|item| {
-                let goal_id = item.get("goal_id").and_then(Value::as_str)?;
-                let project_id = item
-                    .get("project_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<Uuid>().ok())
-                    .map(ProjectId::from_uuid);
-                let title = item.get("title").and_then(Value::as_str).unwrap_or(goal_id);
-                let state = item
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("active");
-                let policy = item
-                    .get("completion_policy")
-                    .and_then(Value::as_str)
-                    .unwrap_or("mechanical");
-                let rev = item.get("revision").and_then(Value::as_u64).unwrap_or(1);
-                Some(GoalSummary {
-                    goal_id: sanitize_single_line(goal_id),
-                    project_id,
-                    title: sanitize_single_line(title),
-                    state: sanitize_single_line(state),
-                    completion_policy: sanitize_single_line(policy),
-                    revision: Revision::new(rev),
-                })
-            })
-            .collect();
-        self.selected_goal = self.selected_goal.min(self.goals.len().saturating_sub(1));
+        let prev_goal_id = self
+            .goals
+            .get(self.selected_goal)
+            .map(|g| g.goal_id.clone());
+        let mut parsed_goals = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(goal_id) = item.get("goal_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let clean_id = sanitize_single_line(goal_id);
+            let project_id = item
+                .get("project_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Uuid>().ok())
+                .map(ProjectId::from_uuid);
+            let title = item.get("title").and_then(Value::as_str).unwrap_or(goal_id);
+            let state = item
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("active");
+            let policy = item
+                .get("completion_policy")
+                .and_then(Value::as_str)
+                .unwrap_or("mechanical");
+            let rev = item.get("revision").and_then(Value::as_u64).unwrap_or(1);
+            if let Some(dref) = item.get("definition_ref").and_then(Value::as_str) {
+                self.goal_definitions
+                    .insert(clean_id.clone(), sanitize_single_line(dref));
+            }
+            parsed_goals.push(GoalSummary {
+                goal_id: clean_id,
+                project_id,
+                title: sanitize_single_line(title),
+                state: sanitize_single_line(state),
+                completion_policy: sanitize_single_line(policy),
+                revision: Revision::new(rev),
+            });
+        }
+        self.goals = parsed_goals;
+        self.selected_goal = prev_goal_id
+            .and_then(|id| self.goals.iter().position(|g| g.goal_id == id))
+            .unwrap_or(0);
         self.load_state = SpaceLoadState::Ready;
     }
 
-    fn project_guided_draft(&mut self, result: &Value) {
+    fn build_template_fallback(&self, template_id: &str) -> GuidedSetupDraftState {
+        let tpl = self
+            .templates
+            .iter()
+            .find(|t| t.id == template_id)
+            .cloned()
+            .unwrap_or_else(|| GuidedTemplateEntry {
+                id: template_id.to_owned(),
+                version_id: format!("{template_id}@1"),
+                digest: None,
+                title: String::from("Brouillon guidé"),
+                model_policy: String::from("forbidden"),
+                mode: String::from("forbidden"),
+                recommended_default: false,
+                details: String::new(),
+                missing_prerequisites: Vec::new(),
+                required_sources: Vec::new(),
+            });
+        GuidedSetupDraftState::from_template(&tpl, None)
+    }
+
+    fn project_guided_draft(&mut self, result: &Value, transport: Transport<'_>) {
         let Some(did_str) = result.get("draft_id").and_then(Value::as_str) else {
             return;
         };
@@ -725,56 +931,79 @@ impl OverviewMetaState {
         let template_id = template_ver
             .as_deref()
             .and_then(|tv| tv.split('@').next())
+            .or_else(|| result.get("template_id").and_then(Value::as_str))
             .unwrap_or("template.reconcile-csv")
             .to_owned();
-        let draft = self.guided_draft.get_or_insert_with(|| {
-            let tpl = self
-                .templates
-                .iter()
-                .find(|t| t.id == template_id)
-                .cloned()
-                .unwrap_or_else(|| GuidedTemplateEntry {
-                    id: template_id.clone(),
-                    version_id: format!("{template_id}@1"),
-                    digest: None,
-                    title: String::from("Brouillon guidé"),
-                    model_policy: String::from("forbidden"),
-                    mode: String::from("forbidden"),
-                    recommended_default: false,
-                    details: String::new(),
-                    missing_prerequisites: Vec::new(),
-                    required_sources: Vec::new(),
-                });
-            GuidedSetupDraftState::from_template(&tpl, None)
-        });
-        draft.draft_id = Some(did);
-        if let Some(name) = result.get("name").and_then(Value::as_str) {
-            draft.name = sanitize_single_line(name);
-        }
-        if let Some(pid) = result
-            .get("project_id")
+
+        let mut server_draft = self
+            .guided_draft
+            .as_ref()
+            .filter(|d| d.draft_id == Some(did))
+            .cloned()
+            .or_else(|| self.draft_cache.get(&did).cloned())
+            .unwrap_or_else(|| self.build_template_fallback(&template_id));
+
+        let prev_content_hash = server_draft.content_hash.clone();
+        let prev_revision = server_draft.expected_revision;
+        server_draft.draft_id = Some(did);
+        server_draft.template_id = template_id;
+        merge_guided_draft_fields(&mut server_draft, result, template_ver);
+
+        let validation_receipt_id = result
+            .get("validation_receipt_id")
             .and_then(Value::as_str)
-            .and_then(|s| s.parse::<Uuid>().ok())
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty());
+        let server_preview_hash = result
+            .get("preview_hash")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty());
+        let content_changed = prev_content_hash
+            .as_deref()
+            .zip(server_draft.content_hash.as_deref())
+            .is_some_and(|(a, b)| a != b);
+        let explicitly_unvalidated = result
+            .get("validation_receipt_id")
+            .is_some_and(Value::is_null)
+            && prev_revision != server_draft.expected_revision;
+        if content_changed || explicitly_unvalidated {
+            server_draft.invalidate_verification();
+        }
+        server_draft
+            .server_preview_hash
+            .clone_from(&server_preview_hash);
+        if let Some(ref prev_dig) = server_draft.preview_digest
+            && server_preview_hash.as_deref() != Some(prev_dig.as_str())
+            && result.get("preview_hash").is_some()
         {
-            draft.project_id = Some(ProjectId::from_uuid(pid));
+            server_draft.preview_digest = None;
+            server_draft.preview = None;
         }
-        if let Some(tv) = template_ver {
-            draft.template_version_id = Some(tv);
+        server_draft.dirty = false;
+
+        let local_dirty = self
+            .guided_draft
+            .as_ref()
+            .is_some_and(|local| local.draft_id == Some(did) && local.dirty);
+        if local_dirty {
+            self.server_draft_conflict = Some(server_draft);
+        } else {
+            let needs_validation_read =
+                validation_receipt_id.is_some() && server_draft.validation_id.is_none();
+            let draft_proj = server_draft.project_id;
+            let draft_rev = server_draft.expected_revision;
+            self.server_draft_conflict = None;
+            self.draft_cache.insert(did, server_draft.clone());
+            self.guided_draft = Some(server_draft);
+            if needs_validation_read {
+                request_guided_validation_read(transport, draft_proj, did, draft_rev);
+            }
         }
-        if let Some(ch) = result.get("content_hash").and_then(Value::as_str) {
-            draft.content_hash = Some(sanitize_single_line(ch));
-        }
-        if let Some(st) = result.get("state").and_then(Value::as_str) {
-            draft.draft_state = sanitize_single_line(st);
-        }
-        if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
-            draft.expected_revision = Revision::new(rev);
-        }
-        draft.dirty = false;
         self.load_state = SpaceLoadState::Ready;
     }
 
-    fn project_guided_validation(&mut self, result: &Value) {
+    fn project_guided_validation(&mut self, result: &Value, transport: Transport<'_>) {
         let Some(draft) = self.guided_draft.as_mut() else {
             return;
         };
@@ -825,18 +1054,57 @@ impl OverviewMetaState {
             errors.push(format!("Prérequis manquants: {}", missing.join(", ")));
         }
         draft.validation_errors = errors;
-        // Important : `GetGuidedSetupValidation` ne remplit JAMAIS `preview_digest` ; l'utilisateur
-        // doit explicitement invoquer `GetSetupPreview` ('p') avant `ApplyGuidedSetup`.
-        draft.preview_digest = None;
-        draft.preview = None;
+        // Important : `GetGuidedSetupValidation` ne crée JAMAIS un `preview` à lui seul ;
+        // on ne conserve un aperçu existant que si son digest coïncide toujours, et on ne
+        // consomme `server_preview_hash` que lors d'une reprise froide (`GetGuidedSetupDraft`).
+        let resume_preview_hash = draft.server_preview_hash.take();
+        let resp_preview_dig = result
+            .get("preview_digest")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
+        let preview_matches = draft.preview.as_ref().is_some_and(|p| {
+            resp_preview_dig
+                .as_deref()
+                .or(resume_preview_hash.as_deref())
+                .is_some_and(|expected| expected == p.preview_digest)
+        });
+        if preview_matches {
+            draft.preview_digest = draft.preview.as_ref().map(|p| p.preview_digest.clone());
+            draft.server_preview_hash = draft.preview_digest.clone();
+        } else {
+            draft.preview_digest = None;
+            draft.preview = None;
+        }
         if status.as_deref() == Some("valid") {
             draft.last_error = None;
+            if draft.preview.is_none()
+                && resume_preview_hash.is_some()
+                && let Some(did) = draft.draft_id
+            {
+                let mut q = Map::new();
+                q.insert(String::from("draft_id"), Value::String(did.to_string()));
+                q.insert(
+                    String::from("template_id"),
+                    Value::String(draft.template_id.clone()),
+                );
+                q.insert(
+                    String::from("draft_revision"),
+                    Value::from(draft.expected_revision.as_u64()),
+                );
+                let _ = request_query(
+                    transport,
+                    OperationName::GetSetupPreview,
+                    draft.project_id,
+                    q,
+                );
+            }
         } else {
             draft.last_error = Some(format!(
-                "Validation {} — corriger puis re-valider et prévisualiser",
+                "Validation {} — corriger puis re-valider ('t') et prévisualiser ('p')",
                 status.as_deref().unwrap_or("incomplète")
             ));
         }
+        self.sync_guided_draft_cache();
         self.load_state = SpaceLoadState::Ready;
     }
 
@@ -856,6 +1124,7 @@ impl OverviewMetaState {
         };
         let clean_digest = sanitize_single_line(digest);
         draft.preview_digest = Some(clean_digest.clone());
+        draft.server_preview_hash = Some(clean_digest.clone());
         let str_vec = |key: &str| -> Vec<String> {
             result
                 .get(key)
@@ -888,6 +1157,7 @@ impl OverviewMetaState {
             unknown_or_stale_items: str_vec("unknown_or_stale_items"),
         });
         draft.last_error = None;
+        self.sync_guided_draft_cache();
         self.load_state = SpaceLoadState::Ready;
     }
 }
@@ -913,6 +1183,7 @@ fn apply_completed_guided_receipt(
         request_guided_draft_read(transport, proj, did);
     } else if op == OperationName::ValidateGuidedSetup.as_str() {
         draft.preview_digest = None;
+        draft.server_preview_hash = None;
         draft.preview = None;
         draft.validation_status = None;
         draft.validation_errors.clear();
@@ -947,6 +1218,7 @@ fn apply_blocked_guided_receipt(
     op: &str,
     receipt: &unleash_protocol::CommandReceipt,
     status_line: &str,
+    transport: Transport<'_>,
 ) -> String {
     let Some(draft) = draft else {
         return status_line.to_owned();
@@ -959,15 +1231,19 @@ fn apply_blocked_guided_receipt(
     }
     if receipt.new_revision > Revision::INITIAL {
         draft.expected_revision = receipt.new_revision;
+    } else if let Some(did) = draft.draft_id {
+        request_guided_draft_read(transport, draft.project_id, did);
     }
     if op == OperationName::ValidateGuidedSetup.as_str()
         || op == OperationName::ApplyGuidedSetup.as_str()
     {
         draft.invalidate_verification();
         draft.last_error = Some(format!(
-            "{status_line} — Valider puis prévisualiser avant d'appliquer"
+            "{status_line} — Revalider ('t') / Recalculer l'aperçu ('p') · Valider puis prévisualiser avant d'appliquer"
         ));
-        return format!("{op} : {status_line} — Valider puis prévisualiser avant d'appliquer");
+        return format!(
+            "{op} : {status_line} — Revalider ('t') / Recalculer l'aperçu ('p') · Valider puis prévisualiser avant d'appliquer"
+        );
     }
     draft.last_error = Some(status_line.to_owned());
     status_line.to_owned()
@@ -993,7 +1269,7 @@ fn apply_unknown_guided_outcome(
     {
         draft.invalidate_verification();
         draft.last_error = Some(format!(
-            "Issue inconnue ({reason}) — Valider puis prévisualiser avant d'appliquer"
+            "Issue inconnue ({reason}) — Revalider ('t') / Recalculer l'aperçu ('p') · Valider puis prévisualiser avant d'appliquer"
         ));
         return status_line.to_owned();
     }
@@ -1006,6 +1282,7 @@ fn apply_refused_guided_command(
     op: &str,
     error: &unleash_protocol::IpcError,
     status_line: String,
+    transport: Transport<'_>,
 ) -> String {
     let err_msg = format_ipc_error(error);
     let Some(draft) = draft else {
@@ -1013,24 +1290,33 @@ fn apply_refused_guided_command(
     };
     if let Some(rev) = error.current_revision {
         draft.expected_revision = rev;
+    } else if let Some(did) = draft.draft_id {
+        request_guided_draft_read(transport, draft.project_id, did);
     }
     let stale_validation = matches!(
         error.reason_code,
         Some(ReasonCode::ValidationMissing | ReasonCode::AppliedDraftConflict)
-    ) || error.code == ErrorCode::RevisionConflict
+    ) || matches!(
+        error.code,
+        ErrorCode::RevisionConflict | ErrorCode::StaleFence
+    ) || op == OperationName::ValidateGuidedSetup.as_str()
         || op == OperationName::ApplyGuidedSetup.as_str();
     if stale_validation {
         draft.invalidate_verification();
     }
-    draft.last_error = Some(err_msg.clone());
+    draft.last_error = Some(format!(
+        "{err_msg} — Revalider ('t') / Recalculer l'aperçu ('p')"
+    ));
     if stale_validation {
-        format!("{op} : {err_msg} — Valider puis prévisualiser avant d'appliquer")
+        format!(
+            "{op} : {err_msg} — Revalider ('t') / Recalculer l'aperçu ('p') · Valider puis prévisualiser avant d'appliquer"
+        )
     } else {
         status_line
     }
 }
 
-fn request_guided_draft_read(
+pub(crate) fn request_guided_draft_read(
     transport: Transport<'_>,
     project_id: Option<ProjectId>,
     draft_id: Uuid,
@@ -1046,6 +1332,248 @@ fn request_guided_draft_read(
         project_id,
         payload,
     );
+}
+
+fn request_guided_validation_read(
+    transport: Transport<'_>,
+    project_id: Option<ProjectId>,
+    draft_id: Uuid,
+    draft_revision: Revision,
+) {
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("draft_id"),
+        Value::String(draft_id.to_string()),
+    );
+    payload.insert(
+        String::from("draft_revision"),
+        Value::from(draft_revision.as_u64()),
+    );
+    let _ = request_query(
+        transport,
+        OperationName::GetGuidedSetupValidation,
+        project_id,
+        payload,
+    );
+}
+
+fn merge_guided_draft_fields(
+    server_draft: &mut GuidedSetupDraftState,
+    result: &Value,
+    template_ver: Option<String>,
+) {
+    if let Some(name) = result.get("name").and_then(Value::as_str) {
+        server_draft.name = sanitize_single_line(name);
+    }
+    if let Some(goal) = result.get("goal").and_then(Value::as_str) {
+        server_draft.goal = sanitize_single_line(goal);
+    }
+    if let Some(arr) = result.get("completion_criteria").and_then(Value::as_array) {
+        let parsed: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parsed.is_empty() {
+            server_draft.completion_criteria = parsed;
+        }
+    }
+    if let Some(arr) = result.get("sources").and_then(Value::as_array) {
+        server_draft.sources = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(obj) = result.get("parameters").and_then(Value::as_object) {
+        server_draft.parameters = Some(obj.clone());
+    }
+    if let Some(mp) = result.get("model_policy").and_then(Value::as_str) {
+        server_draft.model_policy = sanitize_single_line(mp);
+        if result.get("mode").is_none() {
+            server_draft.mode = if server_draft.model_policy == "forbidden" {
+                String::from("forbidden")
+            } else {
+                String::from("supervised")
+            };
+        }
+    }
+    if let Some(mode) = result.get("mode").and_then(Value::as_str) {
+        server_draft.mode = sanitize_single_line(mode);
+    }
+    if let Some(pref) = result.get("provider_profile_ref").and_then(Value::as_str) {
+        server_draft.provider_profile_ref = Some(sanitize_single_line(pref));
+    }
+    if let Some(budget) = result.get("budget_micros").and_then(Value::as_u64) {
+        server_draft.budget_micros = Some(budget);
+    }
+    if let Some(arr) = result.get("policy_refs").and_then(Value::as_array) {
+        server_draft.policy_refs = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(pid) = result
+        .get("project_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Uuid>().ok())
+    {
+        server_draft.project_id = Some(ProjectId::from_uuid(pid));
+    }
+    if let Some(tv) = template_ver {
+        server_draft.template_version_id = Some(tv);
+    }
+    if let Some(ch) = result.get("content_hash").and_then(Value::as_str) {
+        server_draft.content_hash = Some(sanitize_single_line(ch));
+    }
+    if let Some(st) = result.get("state").and_then(Value::as_str) {
+        server_draft.draft_state = sanitize_single_line(st);
+    }
+    if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
+        server_draft.expected_revision = Revision::new(rev);
+    }
+}
+
+fn handle_dashboard_key(state: &mut TuiState, code: KeyCode, transport: Transport<'_>) -> KeyFlow {
+    match code {
+        KeyCode::Char('g' | 'v') | KeyCode::Esc => {
+            state.spaces.overview_meta.sync_guided_draft_cache();
+            state.spaces.overview_meta.sub_view = OverviewSubView::Missions;
+            state.status_line = String::from("Overview : vue Projets & Missions");
+        }
+        KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+            let meta = &mut state.spaces.overview_meta;
+            meta.draft_focus = match meta.draft_focus {
+                GuidedDraftFocus::Templates => GuidedDraftFocus::SavedDrafts,
+                GuidedDraftFocus::SavedDrafts => GuidedDraftFocus::Templates,
+            };
+            state.status_line = match meta.draft_focus {
+                GuidedDraftFocus::Templates => String::from("Q-20 : focus catalogue de gabarits"),
+                GuidedDraftFocus::SavedDrafts => String::from(
+                    "Q-20 : focus brouillons sauvegardés (j/k: choisir · Entrée: Reprendre)",
+                ),
+            };
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            let meta = &mut state.spaces.overview_meta;
+            match meta.draft_focus {
+                GuidedDraftFocus::Templates => {
+                    move_index(&mut meta.selected_template, meta.templates.len(), true);
+                }
+                GuidedDraftFocus::SavedDrafts => {
+                    move_index(
+                        &mut meta.selected_saved_draft,
+                        meta.saved_drafts.len(),
+                        true,
+                    );
+                }
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            let meta = &mut state.spaces.overview_meta;
+            match meta.draft_focus {
+                GuidedDraftFocus::Templates => {
+                    move_index(&mut meta.selected_template, meta.templates.len(), false);
+                }
+                GuidedDraftFocus::SavedDrafts => {
+                    move_index(
+                        &mut meta.selected_saved_draft,
+                        meta.saved_drafts.len(),
+                        false,
+                    );
+                }
+            }
+        }
+        KeyCode::Enter
+            if state.spaces.overview_meta.draft_focus == GuidedDraftFocus::SavedDrafts =>
+        {
+            resume_selected_saved_draft(state, transport);
+        }
+        KeyCode::Char('u') => reload_guided_draft(state, transport),
+        KeyCode::Char('R') => {
+            if let Some(drawer) = CommandFormState::open_operation(state, OperationName::ReviseGoal)
+            {
+                state.status_line =
+                    String::from("Formulaire ReviseGoal (Ctrl+S: soumettre · Esc: fermer)");
+                state.command_drawer = Some(drawer);
+            }
+        }
+        KeyCode::Char('r') => refresh_dashboard(state, transport),
+        KeyCode::Char('n') => queue_create_guided_draft(state),
+        KeyCode::Char('e') => open_guided_draft_editor(state),
+        KeyCode::Char('w') => queue_save_guided_draft(state),
+        KeyCode::Char('t') => queue_validate_guided_setup(state),
+        KeyCode::Char('p') => request_guided_setup_preview(state, transport),
+        KeyCode::Char('a') => queue_apply_selected_template(state),
+        _ => return KeyFlow::Unhandled,
+    }
+    KeyFlow::Handled
+}
+
+fn resume_selected_saved_draft(state: &mut TuiState, transport: Transport<'_>) {
+    let meta = &mut state.spaces.overview_meta;
+    meta.sync_guided_draft_cache();
+    let Some(summary) = meta.saved_drafts.get(meta.selected_saved_draft).cloned() else {
+        state.status_line = String::from("Aucun brouillon sauvegardé à reprendre");
+        return;
+    };
+    let restored = if let Some(cached) = meta.draft_cache.get(&summary.draft_id).cloned() {
+        cached
+    } else {
+        let template_id = summary
+            .template_version_id
+            .split('@')
+            .next()
+            .unwrap_or("template.reconcile-csv");
+        let mut draft = meta.build_template_fallback(template_id);
+        draft.draft_id = Some(summary.draft_id);
+        draft.name.clone_from(&summary.name);
+        draft.project_id = summary.project_id;
+        draft.template_version_id = Some(summary.template_version_id.clone());
+        draft.draft_state.clone_from(&summary.state);
+        draft.expected_revision = summary.revision;
+        draft.dirty = false;
+        meta.draft_cache.insert(summary.draft_id, draft.clone());
+        draft
+    };
+    let proj = restored.project_id;
+    let label = restored.name.clone();
+    meta.server_draft_conflict = None;
+    meta.guided_draft = Some(restored);
+    request_guided_draft_read(transport, proj, summary.draft_id);
+    state.status_line = format!(
+        "Brouillon repris : {label} ({}, rev {})",
+        summary.draft_id,
+        summary.revision.as_u64()
+    );
+}
+
+fn reload_guided_draft(state: &mut TuiState, transport: Transport<'_>) {
+    let meta = &mut state.spaces.overview_meta;
+    if let Some(server) = meta.server_draft_conflict.take() {
+        let rev = server.expected_revision.as_u64();
+        let name = server.name.clone();
+        meta.guided_draft = Some(server);
+        meta.sync_guided_draft_cache();
+        state.status_line =
+            format!("Version serveur rechargée : {name} (rev {rev}, édition locale abandonnée)");
+        return;
+    }
+    if let Some(draft) = meta.guided_draft.as_mut()
+        && let Some(did) = draft.draft_id
+    {
+        draft.dirty = false;
+        let proj = draft.project_id;
+        meta.sync_guided_draft_cache();
+        request_guided_draft_read(transport, proj, did);
+        state.status_line = format!("Rechargement du brouillon {did} depuis le daemon...");
+    } else {
+        state.status_line = String::from("Aucun brouillon serveur à recharger");
+    }
 }
 
 fn refresh_dashboard(state: &mut TuiState, transport: Transport<'_>) {
@@ -1102,6 +1630,7 @@ fn handle_confirmed_guided_action(state: &mut TuiState, tag: &str, tracked: &Tra
     {
         draft.invalidate_verification();
     }
+    meta.sync_guided_draft_cache();
 }
 
 fn queue_create_guided_draft(state: &mut TuiState) {
@@ -1157,6 +1686,21 @@ fn queue_create_guided_draft(state: &mut TuiState) {
         String::from("model_policy"),
         Value::String(draft.model_policy),
     );
+    if let Some(params) = draft.parameters {
+        payload.insert(String::from("parameters"), Value::Object(params));
+    }
+    if let Some(pref) = draft.provider_profile_ref {
+        payload.insert(String::from("provider_profile_ref"), Value::String(pref));
+    }
+    if let Some(budget) = draft.budget_micros {
+        payload.insert(String::from("budget_micros"), Value::from(budget));
+    }
+    if !draft.policy_refs.is_empty() {
+        payload.insert(
+            String::from("policy_refs"),
+            Value::Array(draft.policy_refs.into_iter().map(Value::String).collect()),
+        );
+    }
 
     let confirm = PendingConfirmation::new(
         OperationName::CreateGuidedSetupDraft,
@@ -1232,6 +1776,21 @@ fn queue_save_guided_draft(state: &mut TuiState) {
         String::from("model_policy"),
         Value::String(draft.model_policy),
     );
+    if let Some(params) = draft.parameters {
+        payload.insert(String::from("parameters"), Value::Object(params));
+    }
+    if let Some(pref) = draft.provider_profile_ref {
+        payload.insert(String::from("provider_profile_ref"), Value::String(pref));
+    }
+    if let Some(budget) = draft.budget_micros {
+        payload.insert(String::from("budget_micros"), Value::from(budget));
+    }
+    if !draft.policy_refs.is_empty() {
+        payload.insert(
+            String::from("policy_refs"),
+            Value::Array(draft.policy_refs.into_iter().map(Value::String).collect()),
+        );
+    }
 
     let confirm = PendingConfirmation::new(
         OperationName::SaveGuidedSetupDraft,
@@ -1464,57 +2023,87 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         &meta.load_state,
         caps,
     );
+    let (_, step_action, _) = guided_step_info(meta.guided_draft.as_ref());
     draw_text_panel(
         frame,
         summary,
         " Synthèse Daemon, Goals & Alertes ",
-        dashboard_summary_lines(meta),
+        dashboard_summary_lines(meta, summary.width.saturating_sub(2), caps),
         false,
         caps,
     );
     draw_dashboard_templates(frame, body, state, meta);
-    draw_hints_bar(
-        frame,
-        hints,
-        "n: Créer · e: Éditer · w: Save · t: Valider · p: Aperçu · a: ApplyGuidedSetup · r: Maj · g/Esc: Missions",
-        caps,
-    );
+    let hints_txt = if meta.draft_focus == GuidedDraftFocus::SavedDrafts {
+        "Entrée: Reprendre · Tab: Gabarits · j/k: choisir · u: Recharger · g/Esc: Retour"
+    } else {
+        "n: Créer · e: Éditer · w: Save · t: Valider · p: Aperçu · a: Appliquer · Tab: Brouillons"
+    };
+    draw_hints_bar(frame, hints, &format!("{step_action} | {hints_txt}"), caps);
 }
 
-fn dashboard_summary_lines(meta: &OverviewMetaState) -> Vec<Line<'static>> {
+fn dashboard_summary_lines(
+    meta: &OverviewMetaState,
+    inner_width: u16,
+    caps: &crate::terminal::TerminalCapabilities,
+) -> Vec<Line<'static>> {
+    let (step, action, _) = guided_step_info(meta.guided_draft.as_ref());
     let daemon_label = meta.daemon_mode.as_deref().unwrap_or("non lu");
-    let mut lines = vec![
-        Line::from(format!(
-            "Daemon : {daemon_label} | {} | {} | Goals : {}",
-            meta.capacity_summary(),
-            meta.alerts_summary(),
-            meta.goals.len()
-        )),
-        Line::from(meta.tracked_command.as_ref().map_or_else(
-            || {
-                String::from(
-                    "Cycle guidé : n Créer -> e/w Éditer -> t Valider -> p Aperçu -> a Apply (sans StartRun)",
-                )
-            },
-            TrackedMutation::status_line,
-        )),
-    ];
-    if let Some(confirm) = &meta.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+    let blocking_cnt = meta.alerts.iter().filter(|a| a.blocking).count();
+    let slots_txt = if meta.capacity_loaded {
+        format!("{}/{}", meta.active_slots, meta.effective_limit)
+    } else {
+        String::from("n/c")
+    };
+    let line1 = fit(&format!("Étape {step}/5 : {action}"), inner_width, caps);
+    let line2 = if let Some(confirm) = &meta.pending_confirm {
+        fit(&confirm.banner_line(), inner_width, caps)
+    } else if meta.server_draft_conflict.is_some()
+        && meta.guided_draft.as_ref().is_some_and(|d| d.dirty)
+    {
+        fit(
+            "Version serveur plus récente · 'u' Recharger la version enregistrée",
+            inner_width,
+            caps,
+        )
     } else if let Some(err) = meta
         .guided_draft
         .as_ref()
         .and_then(|d| d.last_error.as_deref())
     {
-        lines.push(Line::from(format!("[BLOQUE] Brouillon guidé : {err}")));
-    }
-    if let Some(blocking) = meta.alerts.iter().find(|a| a.blocking) {
-        lines.push(Line::from(format!(
-            "[BLOQUE] Alerte hors filtre : {} — {}",
-            blocking.id, blocking.message
-        )));
-    }
-    lines
+        fit(&format!("[BLOQUE] {err}"), inner_width, caps)
+    } else if let Some(blocking) = meta.alerts.iter().find(|a| a.blocking) {
+        fit(
+            &format!("[BLOQUE] Alerte : {} - {}", blocking.id, blocking.message),
+            inner_width,
+            caps,
+        )
+    } else {
+        fit(
+            &format!(
+                "Daemon : {daemon_label} · {slots_txt} slots · Alrt {} ({blocking_cnt} blq) · DL {} · Goals {}",
+                meta.alerts.len(),
+                meta.dead_letter_count,
+                meta.goals.len()
+            ),
+            inner_width,
+            caps,
+        )
+    };
+    let line3 = meta.tracked_command.as_ref().map_or_else(
+        || {
+            fit(
+                &format!(
+                    "Gabarits {} · Brouillons {} · e: Éditer · w: Save · t: Valider · p: Aperçu · a: Appliquer",
+                    meta.templates.len(),
+                    meta.saved_drafts.len()
+                ),
+                inner_width,
+                caps,
+            )
+        },
+        |t| fit(&t.status_line(), inner_width, caps),
+    );
+    vec![Line::from(line1), Line::from(line2), Line::from(line3)]
 }
 
 fn draw_dashboard_templates(
@@ -1528,25 +2117,54 @@ fn draw_dashboard_templates(
         .templates
         .iter()
         .map(|t| {
-            let rec = if t.recommended_default {
-                "[RECOMMANDE] "
-            } else {
-                ""
-            };
+            let rec = if t.recommended_default { "[REC] " } else { "" };
             let prereqs = if t.missing_prerequisites.is_empty() {
                 String::from("prérequis OK")
             } else {
                 format!("manque: {}", t.missing_prerequisites.join(", "))
             };
-            format!("{rec}{} ({}) · {}", t.id, t.model_policy, prereqs)
+            format!(
+                "{rec}{} · {} ({}) · {}",
+                t.title, t.id, t.model_policy, prereqs
+            )
         })
         .collect();
+    let draft_rows: Vec<String> = meta
+        .saved_drafts
+        .iter()
+        .map(|d| {
+            let tpl_short = d.template_version_id.split('@').next().unwrap_or("-");
+            format!(
+                "{} · {} [{}] rev {}",
+                d.name,
+                tpl_short,
+                d.state,
+                d.revision.as_u64()
+            )
+        })
+        .collect();
+    let (list_title, list_rows, list_selected, list_empty) =
+        if meta.draft_focus == GuidedDraftFocus::SavedDrafts {
+            (
+                " Brouillons sauvegardés Q-20 (Entrée: Reprendre · Tab: Gabarits) ",
+                draft_rows.as_slice(),
+                meta.selected_saved_draft,
+                "Aucun brouillon sauvegardé (n: Préparer une automatisation)",
+            )
+        } else {
+            (
+                " Catalogue Q-20 (6 gabarits · Tab: Brouillons) ",
+                template_rows.as_slice(),
+                meta.selected_template,
+                "(aucun gabarit)",
+            )
+        };
     let list = SelectableList {
-        title: " Catalogue Q-20 (6 gabarits) ",
-        rows: &template_rows,
-        selected: meta.selected_template,
+        title: list_title,
+        rows: list_rows,
+        selected: list_selected,
         focused: true,
-        empty_label: "(aucun gabarit)",
+        empty_label: list_empty,
     };
 
     if area_wide_with_inspector(body.width, state.inspector_open) {
@@ -1600,46 +2218,73 @@ const fn area_wide_with_inspector(width: u16, inspector_open: bool) -> bool {
     width >= 100 && inspector_open
 }
 
-fn selected_template_lines(meta: &OverviewMetaState) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if let Some(draft) = &meta.guided_draft {
+fn append_guided_draft_detail_lines(
+    meta: &OverviewMetaState,
+    draft: &GuidedSetupDraftState,
+    lines: &mut Vec<Line<'static>>,
+) {
+    if draft.dirty
+        && let Some(server) = &meta.server_draft_conflict
+    {
+        lines.push(Line::from(format!(
+            "Conflit local : version serveur rev {} ('u': Recharger la version enregistrée)",
+            server.expected_revision.as_u64()
+        )));
+    } else {
         let draft_id_lbl = draft
             .draft_id
             .map_or_else(|| String::from("non créé"), |id| id.to_string());
         lines.push(Line::from(format!(
-            "Brouillon : {} (rev {}, état: {}{})",
+            "Brouillon : {} ({}, rev {}, {}{})",
+            draft.name,
             draft_id_lbl,
             draft.expected_revision.as_u64(),
             draft.draft_state,
             if draft.dirty { ", modifié" } else { "" }
         )));
+    }
+    lines.push(Line::from(format!(
+        "Validation : {} ({})",
+        draft.validation_status.as_deref().unwrap_or("absente"),
+        draft.validation_id.as_deref().unwrap_or("-")
+    )));
+    for err in &draft.validation_errors {
+        lines.push(Line::from(format!("  [BLOQUE] {err}")));
+    }
+    if let Some(prev) = &draft.preview {
         lines.push(Line::from(format!(
-            "Modèle : {} ({}) · Goal : {}",
-            draft.template_id, draft.model_policy, draft.goal
+            "Aperçu ({}, {}...) : {}",
+            prev.source_mode,
+            prev.preview_digest.chars().take(12).collect::<String>(),
+            prev.steps.join(" -> ")
         )));
-        lines.push(Line::from(format!(
-            "Validation : {} ({})",
-            draft.validation_status.as_deref().unwrap_or("absente"),
-            draft.validation_id.as_deref().unwrap_or("-")
-        )));
-        for err in &draft.validation_errors {
-            lines.push(Line::from(format!("  [BLOQUE] {err}")));
-        }
-        if let Some(prev) = &draft.preview {
-            lines.push(Line::from(format!(
-                "Aperçu ({}, digest {}...) : {}",
-                prev.source_mode,
-                prev.preview_digest.chars().take(18).collect::<String>(),
-                prev.steps.join(" -> ")
-            )));
+    } else {
+        lines.push(Line::from(
+            "Aperçu : absent ou invalidé ('p': Prévisualiser avant d'appliquer)",
+        ));
+    }
+    lines.push(Line::from(format!(
+        "Modèle : {} ({}) · Sources : {}",
+        draft.template_id,
+        draft.model_policy,
+        if draft.sources.is_empty() {
+            String::from("-")
         } else {
-            lines.push(Line::from(
-                "Aperçu : absent ou invalidé (presser 'p' pour GetSetupPreview)",
-            ));
+            draft.sources.join(", ")
         }
+    )));
+    lines.push(Line::from(format!("Objectif : {}", draft.goal)));
+}
+
+fn selected_template_lines(meta: &OverviewMetaState) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let (step, action, _) = guided_step_info(meta.guided_draft.as_ref());
+    if let Some(draft) = &meta.guided_draft {
+        lines.push(Line::from(format!("Étape {step}/5 : {action}")));
+        append_guided_draft_detail_lines(meta, draft, &mut lines);
     } else if let Some(tpl) = meta.templates.get(meta.selected_template) {
-        lines.push(Line::from(format!("ID : {}", tpl.id)));
-        lines.push(Line::from(format!("Titre : {}", tpl.title)));
+        lines.push(Line::from(format!("Étape {step}/5 : {action}")));
+        lines.push(Line::from(format!("Titre : {} ({})", tpl.title, tpl.id)));
         lines.push(Line::from(format!(
             "Politique modèle : {}",
             tpl.model_policy
@@ -1653,7 +2298,7 @@ fn selected_template_lines(meta: &OverviewMetaState) -> Vec<Line<'static>> {
             }
         )));
         lines.push(Line::from(
-            "Presser 'n' pour créer un brouillon guidé avant validation/aperçu/apply.",
+            "Presser 'n' pour Préparer une automatisation avant validation/aperçu/apply.",
         ));
         if tpl.missing_prerequisites.is_empty() {
             lines.push(Line::from("Prérequis : tous satisfaits"));
@@ -1666,11 +2311,28 @@ fn selected_template_lines(meta: &OverviewMetaState) -> Vec<Line<'static>> {
     } else {
         lines.push(Line::from("Aucun gabarit sélectionné"));
     }
+    if !meta.saved_drafts.is_empty() {
+        lines.push(Line::from(format!(
+            "Brouillons sauvegardés ({}, Tab pour sélectionner) :",
+            meta.saved_drafts.len()
+        )));
+        for d in meta.saved_drafts.iter().take(2) {
+            lines.push(Line::from(format!(
+                "  - {} [{}] rev {}",
+                d.name,
+                d.state,
+                d.revision.as_u64()
+            )));
+        }
+    }
     if !meta.goals.is_empty() {
-        lines.push(Line::from(format!("Goals actifs ({}) :", meta.goals.len())));
+        lines.push(Line::from(format!(
+            "Goals actifs ({}, 'R': Réviser goal) :",
+            meta.goals.len()
+        )));
         for g in meta.goals.iter().take(3) {
             lines.push(Line::from(format!(
-                "  • {} [{}] (rev {})",
+                "  - {} [{}] (rev {})",
                 g.title,
                 g.state,
                 g.revision.as_u64()
@@ -1684,6 +2346,8 @@ fn selected_template_lines(meta: &OverviewMetaState) -> Vec<Line<'static>> {
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let mut lines = overview::linear_lines(state);
     let meta = &state.spaces.overview_meta;
+    let (step, action, _) = guided_step_info(meta.guided_draft.as_ref());
+    lines.push(Line::from(format!("Q-20 Étape {step}/5 : {action}")));
     lines.push(Line::from(format!(
         "Daemon : {} | {} | Dead-letters : {}",
         meta.daemon_mode.as_deref().unwrap_or("non lu"),
@@ -1722,13 +2386,14 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             "  "
         };
         lines.push(Line::from(format!(
-            "{mark}{} ({}) — {}",
+            "{mark}{} ({}) - {}",
             tpl.id, tpl.model_policy, tpl.title
         )));
     }
     if let Some(draft) = &meta.guided_draft {
         lines.push(Line::from(format!(
-            "Brouillon guidé : {} (rev {}, état {}) — {}",
+            "Brouillon guidé : {} ({}, rev {}, état {}) - {}",
+            draft.name,
             draft
                 .draft_id
                 .map_or_else(|| String::from("non créé"), |id| id.to_string()),
@@ -1748,6 +2413,11 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
                 prev.source_mode,
                 prev.steps.join(" -> ")
             )));
+        }
+        if draft.dirty && meta.server_draft_conflict.is_some() {
+            lines.push(Line::from(
+                "Version serveur plus récente disponible ('u': Recharger la version enregistrée)",
+            ));
         }
     }
     if let Some(confirm) = &meta.pending_confirm {

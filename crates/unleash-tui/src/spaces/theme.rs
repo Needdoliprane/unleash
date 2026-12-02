@@ -107,7 +107,7 @@ pub fn ovpt_muted_style(no_color: bool) -> Style {
     if no_color {
         Style::default()
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(Color::Gray)
     }
 }
 
@@ -609,6 +609,22 @@ pub fn move_index(index: &mut usize, len: usize, down: bool) {
     }
 }
 
+/// Restaure `index` sur l'élément possédant le même identifiant après relecture d'une liste.
+pub(crate) fn restore_selection_by_id<T>(
+    items: &[T],
+    previous_id: Option<&str>,
+    index: &mut usize,
+    id_of: impl Fn(&T) -> &str,
+) {
+    if items.is_empty() {
+        *index = 0;
+        return;
+    }
+    *index = previous_id
+        .and_then(|prev| items.iter().position(|item| id_of(item) == prev))
+        .unwrap_or(0);
+}
+
 /// Calcule la fenêtre visible d'une liste virtualisée centrée sur `selection`.
 pub fn visible_slice<T>(
     items: &[T],
@@ -623,11 +639,15 @@ pub fn visible_slice<T>(
     items.iter().enumerate().skip(start).take(clamped)
 }
 
-/// Remplace les ponctuations typographiques de séparation (`·`, `…`) lorsque `--ascii` est actif.
+/// Remplace les ponctuations typographiques de séparation (`·`, `…`, `•`, `–`, `—`) lorsque `--ascii` est actif.
 pub(crate) fn format_ui_text(text: &str, ascii_only: bool) -> String {
     let clean = sanitize_single_line(text);
     if ascii_only {
-        clean.replace('·', "|").replace('…', "...")
+        clean
+            .replace('·', "|")
+            .replace('…', "...")
+            .replace('•', "-")
+            .replace(['–', '—'], "-")
     } else {
         clean
     }

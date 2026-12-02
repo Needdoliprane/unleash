@@ -17,7 +17,8 @@ use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
     draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, split_space_frame, split_wide_columns, step_confirmation,
+    move_index, request_query, restore_selection_by_id, split_space_frame, split_wide_columns,
+    step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -267,67 +268,7 @@ impl KnowledgeState {
             OperationName::SearchKnowledge
             | OperationName::BrowseResources
             | OperationName::SearchResources => {
-                if let Some(idx) = result.get("index") {
-                    self.index_status = KnowledgeIndexStatus {
-                        status: idx
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .map_or_else(|| String::from("unknown"), sanitize_single_line),
-                        coverage: idx
-                            .get("coverage")
-                            .and_then(Value::as_str)
-                            .map_or_else(|| String::from("inconnue"), sanitize_single_line),
-                        indexed_items: usize::try_from(
-                            idx.get("count").and_then(Value::as_u64).unwrap_or(0),
-                        )
-                        .unwrap_or(usize::MAX),
-                    };
-                }
-                if let Some(rev) = result.get("catalog_revision").and_then(Value::as_u64) {
-                    self.catalog_revision = rev;
-                }
-                if let Some(arr) = result
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array())
-                {
-                    self.items = arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| KnowledgeItem {
-                            id: item
-                                .get("resource_id")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("res-{i}"), sanitize_single_line),
-                            kind: item
-                                .get("kind")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("document"), sanitize_single_line),
-                            title: item
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("Ressource #{i}"), sanitize_single_line),
-                            provenance: item
-                                .get("provenance")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("inconnue"), sanitize_single_line),
-                            freshness: item
-                                .get("freshness")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("unknown"), sanitize_single_line),
-                            preview: item
-                                .get("preview")
-                                .and_then(Value::as_str)
-                                .map_or_else(String::new, sanitize_single_line),
-                        })
-                        .collect();
-                    self.selected = 0;
-                    self.load_state = if self.items.is_empty() {
-                        SpaceLoadState::Empty
-                    } else {
-                        SpaceLoadState::Ready
-                    };
-                }
+                self.project_search_knowledge(result);
                 None
             }
             OperationName::ListAssignments => {
@@ -357,6 +298,76 @@ impl KnowledgeState {
                 None
             }
             _ => None,
+        }
+    }
+
+    fn project_search_knowledge(&mut self, result: &Value) {
+        if let Some(idx) = result.get("index") {
+            self.index_status = KnowledgeIndexStatus {
+                status: idx
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("unknown"), sanitize_single_line),
+                coverage: idx
+                    .get("coverage")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("inconnue"), sanitize_single_line),
+                indexed_items: usize::try_from(
+                    idx.get("count").and_then(Value::as_u64).unwrap_or(0),
+                )
+                .unwrap_or(usize::MAX),
+            };
+        }
+        if let Some(rev) = result.get("catalog_revision").and_then(Value::as_u64) {
+            self.catalog_revision = rev;
+        }
+        if let Some(arr) = result
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        {
+            let previous_id = self.items.get(self.selected).map(|k| k.id.clone());
+            self.items = arr
+                .iter()
+                .enumerate()
+                .map(|(i, item)| KnowledgeItem {
+                    id: item
+                        .get("resource_id")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| format!("res-{i}"), sanitize_single_line),
+                    kind: item
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| String::from("document"), sanitize_single_line),
+                    title: item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| format!("Ressource #{i}"), sanitize_single_line),
+                    provenance: item
+                        .get("provenance")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| String::from("inconnue"), sanitize_single_line),
+                    freshness: item
+                        .get("freshness")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| String::from("unknown"), sanitize_single_line),
+                    preview: item
+                        .get("preview")
+                        .and_then(Value::as_str)
+                        .map_or_else(String::new, sanitize_single_line),
+                })
+                .collect();
+            restore_selection_by_id(
+                &self.items,
+                previous_id.as_deref(),
+                &mut self.selected,
+                |k| k.id.as_str(),
+            );
+            self.load_state = if self.items.is_empty() {
+                SpaceLoadState::Empty
+            } else {
+                SpaceLoadState::Ready
+            };
         }
     }
 }

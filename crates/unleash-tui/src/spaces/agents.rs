@@ -21,7 +21,8 @@ use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
     draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, split_space_frame, split_wide_columns, step_confirmation,
+    move_index, request_query, restore_selection_by_id, split_space_frame, split_wide_columns,
+    step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -381,12 +382,21 @@ impl AgentsState {
         else {
             return;
         };
+        let previous_id = self
+            .entries
+            .get(self.selected_agent)
+            .map(|a| a.agent_id.clone());
         self.entries = arr
             .iter()
             .enumerate()
             .map(|(i, item)| parse_agent_projection(i, item))
             .collect();
-        self.selected_agent = 0;
+        restore_selection_by_id(
+            &self.entries,
+            previous_id.as_deref(),
+            &mut self.selected_agent,
+            |a| a.agent_id.as_str(),
+        );
         self.load_state = if self.entries.is_empty() {
             SpaceLoadState::Empty
         } else {
@@ -419,6 +429,10 @@ impl AgentsState {
         else {
             return;
         };
+        let previous_id = self
+            .invocations
+            .get(self.selected_invocation)
+            .map(|i| i.invocation_id.clone());
         self.invocations = arr
             .iter()
             .enumerate()
@@ -448,7 +462,12 @@ impl AgentsState {
                     .map_or_else(String::new, sanitize_single_line),
             })
             .collect();
-        self.selected_invocation = 0;
+        restore_selection_by_id(
+            &self.invocations,
+            previous_id.as_deref(),
+            &mut self.selected_invocation,
+            |i| i.invocation_id.as_str(),
+        );
     }
 
     fn project_single_invocation(&mut self, result: &Value) {

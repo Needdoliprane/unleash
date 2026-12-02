@@ -18,6 +18,8 @@ use uuid::Uuid;
 use crate::backend::BackendUpdate;
 use crate::pty_view::PtyPanel;
 use crate::sanitize::sanitize_single_line;
+use crate::spaces::command_form::CommandFormState;
+use crate::spaces::overview::CommandOutcome;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
     draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
@@ -126,6 +128,65 @@ pub struct UncertainActionEntry {
     pub status: ReconciliationStatus,
 }
 
+/// Sauvegarde connue issue de `GetBackupManifest` ou `RequestBackup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupEntry {
+    /// Identifiant UUID de la sauvegarde.
+    pub backup_id: String,
+    /// Statut de validation lisible (`valide`, `non validée`, etc.).
+    pub validation_status: String,
+    /// Statut de lignée (`current`, `historical`, `unknown`).
+    pub lineage_status: String,
+    /// État de cycle de vie (`completed`, `pending`, etc.).
+    pub state: String,
+    /// Chemin du manifeste s'il est connu.
+    pub manifest_path: Option<String>,
+    /// Empreinte SHA-256 du manifeste si connue.
+    pub manifest_digest: Option<String>,
+}
+
+/// Approbation humaine `AI-Guard` (`approval_required`) issue d'`InspectRecovery`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalItem {
+    /// Identifiant de l'action externe en attente d'approbation.
+    pub action_id: String,
+    /// Identifiant de run associé si connu.
+    pub run_id: Option<String>,
+    /// Projet propriétaire si connu.
+    pub project_id: Option<ProjectId>,
+    /// Cible fonctionnelle (`github:push:main`, etc.).
+    pub scope_key: String,
+    /// Portée exacte d'approbation (`external_git_push`, etc.).
+    pub approval_scope: String,
+    /// Empreinte SHA-256 exacte de la charge utile.
+    pub payload_digest: String,
+    /// Dernière preuve ou empreinte de reçu connue.
+    pub last_receipt_hash: Option<String>,
+    /// Raison humaine expliquant la demande d'approbation.
+    pub reason: String,
+    /// Conséquence lisible en cas d'approbation ou de refus.
+    pub consequence: String,
+    /// Issue/état courant (`en attente`, `approved`, `denied`, `issue inconnue`).
+    pub outcome_label: String,
+    /// Révision attendue pour `ResolveActionApproval`.
+    pub revision: Revision,
+}
+
+/// Événement projeté depuis `SearchEvents` dans la timeline causale d'Activité.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityEventEntry {
+    /// Numéro de séquence monotone dans le journal.
+    pub sequence: u64,
+    /// Type d'événement durable.
+    pub event_type: String,
+    /// Identifiant d'agrégat associé.
+    pub aggregate_id: String,
+    /// Résumé assaini.
+    pub summary: String,
+    /// Horodatage d'occurrence assaini.
+    pub occurred_at: String,
+}
+
 /// État complet de l'espace `Activity` (Terminals, Logs paginés, Checkpoints, Réconciliation).
 #[derive(Debug, Default)]
 pub struct TerminalsState {
@@ -137,6 +198,12 @@ pub struct TerminalsState {
     pub processes: Vec<TerminalProcessEntry>,
     /// Sélection dans `processes`.
     pub selected_process: usize,
+    /// Saisie terminal conservée entre erreurs/refus/annulations.
+    pub terminal_input_draft: String,
+    /// Charge utile d'entrée actuellement en attente de confirmation ou en vol.
+    pub pending_sent_input: Option<Vec<u8>>,
+    /// Vrai lorsque l'opérateur édite la saisie rapide `terminal_input_draft`.
+    pub editing_input: bool,
     /// Lignes de journal paginées (toutes séquences ANSI/OSC neutralisées).
     pub log_lines: Vec<String>,
     /// Offset de pagination du journal.
@@ -145,10 +212,26 @@ pub struct TerminalsState {
     pub log_total: usize,
     /// Checkpoints de supervision (`leader_decision`, assertions).
     pub checkpoints: Vec<String>,
-    /// Sauvegardes / restaurations disponibles (`GetBackupManifest`).
+    /// Événements durables lus via `SearchEvents`.
+    pub timeline_events: Vec<ActivityEventEntry>,
+    /// Dernière observation factuelle connue dans Activité.
+    pub last_observation: Option<String>,
+    /// Projection autorisée de dépense si présente (`None` => `Coût inconnu`).
+    pub cost_summary: Option<String>,
+    /// Identifiants de sauvegardes connues (`GetBackupManifest`).
     pub backups: Vec<String>,
+    /// Métadonnées complètes des sauvegardes connues (`GetBackupManifest`).
+    pub backup_entries: Vec<BackupEntry>,
+    /// Index de la sauvegarde sélectionnée pour validation/restauration.
+    pub selected_backup: usize,
     /// Runs bloqués ou scopes gelés signalés par `InspectRecovery`.
     pub recovery_notes: Vec<String>,
+    /// Actions en attente d'approbation humaine (`approval_required`).
+    pub approvals: Vec<ApprovalItem>,
+    /// Sélection dans `approvals`.
+    pub selected_approval: usize,
+    /// Vrai lorsque la navigation verticale cible la liste des approbations plutôt que `uncertain_actions`.
+    pub approval_focus: bool,
     /// Actions en état `OutcomeUnknown` attendant réconciliation explicite.
     pub uncertain_actions: Vec<UncertainActionEntry>,
     /// Sélection dans `uncertain_actions`.
@@ -160,6 +243,46 @@ pub struct TerminalsState {
 }
 
 impl TerminalsState {
+    /// Retourne la sauvegarde actuellement sélectionnée si connue.
+    #[must_use]
+    pub fn selected_backup_entry(&self) -> Option<&BackupEntry> {
+        self.backup_entries.get(self.selected_backup)
+    }
+
+    /// Retourne l'approbation `AI-Guard` actuellement sélectionnée si connue.
+    #[must_use]
+    pub fn selected_approval_entry(&self) -> Option<&ApprovalItem> {
+        self.approvals.get(self.selected_approval)
+    }
+
+    /// Met à jour localement le statut d'une sauvegarde après `ValidateBackup` terminé.
+    pub(crate) fn mark_backup_validated(&mut self, backup_id: Uuid) {
+        let bid = backup_id.to_string();
+        if let Some(existing) = self.backup_entries.iter_mut().find(|b| b.backup_id == bid) {
+            existing.validation_status = String::from("valide");
+        } else {
+            self.backup_entries.push(BackupEntry {
+                backup_id: bid.clone(),
+                validation_status: String::from("valide"),
+                lineage_status: String::from("unknown"),
+                state: String::from("validated"),
+                manifest_path: None,
+                manifest_digest: None,
+            });
+            if !self.backups.contains(&bid) {
+                self.backups.push(bid);
+            }
+        }
+    }
+
+    /// Met à jour localement une approbation après `ResolveActionApproval`.
+    pub(crate) fn mark_approval_decided(&mut self, action_id: Uuid, decision: &str, rev: Revision) {
+        let aid = action_id.to_string();
+        if let Some(item) = self.approvals.iter_mut().find(|a| a.action_id == aid) {
+            item.outcome_label = sanitize_single_line(decision);
+            item.revision = rev;
+        }
+    }
     /// Enregistre une action `OutcomeUnknown` à réconcilier manuellement (jamais réessayée).
     pub fn record_outcome_unknown(
         &mut self,
@@ -285,6 +408,30 @@ impl TerminalsState {
                 refresh_terminals(state, transport);
                 KeyFlow::Handled
             }
+            KeyCode::Char('t') => {
+                refresh_timeline_events(state, transport);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('B') => {
+                cycle_selected_backup(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('A') => {
+                open_selected_approval_form(state);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('{') => {
+                cycle_selected_approval(state, false);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('}') => {
+                cycle_selected_approval(state, true);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('I') => {
+                open_terminal_input_form(state);
+                KeyFlow::Handled
+            }
             KeyCode::Char('c') => {
                 queue_reconcile_action(state);
                 KeyFlow::Handled
@@ -359,6 +506,7 @@ impl TerminalsState {
                         | OperationName::ReadTerminalLog
                         | OperationName::InspectRecovery
                         | OperationName::GetBackupManifest
+                        | OperationName::SearchEvents
                 ) =>
             {
                 let msg = format_ipc_error(error);
@@ -382,6 +530,15 @@ impl TerminalsState {
             return None;
         }
         let status_out = tracked.status_line();
+        let outcome = tracked.outcome.clone();
+        let sent_seq = tracked
+            .envelope
+            .payload
+            .get("input_seq")
+            .and_then(Value::as_u64);
+        if tracked_op == OperationName::SendTerminalInput.as_str() {
+            self.settle_pending_terminal_input(&outcome, sent_seq);
+        }
         let is_reconcile_op = matches!(
             tracked_op.as_str(),
             "ReconcileAction" | "ReconcileProcess" | "ResolveActionOutcome"
@@ -408,6 +565,39 @@ impl TerminalsState {
             );
         }
         Some(status_out)
+    }
+
+    fn settle_pending_terminal_input(&mut self, outcome: &CommandOutcome, sent_seq: Option<u64>) {
+        match outcome {
+            CommandOutcome::Receipted(receipt) if receipt.state == ReceiptState::Completed => {
+                self.pending_sent_input = None;
+                self.terminal_input_draft.clear();
+                let tid = receipt.aggregate_id.to_string();
+                let seq = sent_seq.unwrap_or(1);
+                if let Some(p) = self.processes.iter_mut().find(|p| p.terminal_id == tid) {
+                    p.input_seq = p.input_seq.max(seq).saturating_add(1);
+                    p.revision = receipt.new_revision;
+                }
+            }
+            CommandOutcome::Receipted(receipt)
+                if matches!(
+                    receipt.state,
+                    ReceiptState::Blocked | ReceiptState::Rejected
+                ) =>
+            {
+                if let Some(bytes) = self.pending_sent_input.take() {
+                    self.terminal_input_draft = String::from_utf8_lossy(&bytes).into_owned();
+                }
+            }
+            CommandOutcome::Refused(_)
+            | CommandOutcome::NotSent { .. }
+            | CommandOutcome::OutcomeUnknown { .. } => {
+                if let Some(bytes) = self.pending_sent_input.take() {
+                    self.terminal_input_draft = String::from_utf8_lossy(&bytes).into_owned();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn update_reconciling_items(
@@ -463,13 +653,136 @@ impl TerminalsState {
                 None
             }
             OperationName::GetBackupManifest => {
-                if let Some(id) = result.get("backup_id").and_then(Value::as_str) {
-                    self.backups.push(sanitize_single_line(id));
-                }
+                self.project_backup_manifest(result);
+                None
+            }
+            OperationName::SearchEvents => {
+                self.project_search_events(result);
                 None
             }
             _ => None,
         }
+    }
+
+    fn project_backup_manifest(&mut self, result: &Value) {
+        let Some(id_raw) = result.get("backup_id").and_then(Value::as_str) else {
+            return;
+        };
+        let backup_id = sanitize_single_line(id_raw);
+        let prev_selected_id = self.selected_backup_entry().map(|b| b.backup_id.clone());
+        let raw_val = result
+            .get("action_state")
+            .or_else(|| result.get("validation_status"))
+            .and_then(Value::as_str)
+            .unwrap_or("pending_validation");
+        let validation_status = match raw_val {
+            "validated" | "valid" | "valide" => String::from("valide"),
+            "pending_validation" | "pending" | "unvalidated" => String::from("non validée"),
+            other => sanitize_single_line(other),
+        };
+        let lineage_status = result
+            .get("lineage_status")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("unknown"), sanitize_single_line);
+        let state = result
+            .get("state")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("unknown"), sanitize_single_line);
+        let manifest_path = result
+            .get("manifest")
+            .and_then(|m| m.get("path").and_then(Value::as_str).or_else(|| m.as_str()))
+            .or_else(|| result.get("manifest_path").and_then(Value::as_str))
+            .map(sanitize_single_line);
+        let manifest_digest = result
+            .get("manifest_digest")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
+        let entry = BackupEntry {
+            backup_id: backup_id.clone(),
+            validation_status,
+            lineage_status,
+            state,
+            manifest_path,
+            manifest_digest,
+        };
+        if let Some(existing) = self
+            .backup_entries
+            .iter_mut()
+            .find(|b| b.backup_id == backup_id)
+        {
+            *existing = entry;
+        } else {
+            self.backup_entries.push(entry);
+        }
+        if !self.backups.contains(&backup_id) {
+            self.backups.push(backup_id);
+        }
+        self.selected_backup = prev_selected_id
+            .and_then(|id| self.backup_entries.iter().position(|b| b.backup_id == id))
+            .unwrap_or(0);
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_search_events(&mut self, result: &Value) {
+        let Some(arr) = result.get("items").and_then(Value::as_array) else {
+            return;
+        };
+        let mut latest_cost: Option<(u64, String)> = None;
+        self.timeline_events = arr
+            .iter()
+            .map(|ev| {
+                let seq = ev.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+                let event_type = ev
+                    .get("event_type")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("Event"), sanitize_single_line);
+                let aggregate_id = ev
+                    .get("aggregate_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("-"), sanitize_single_line);
+                let summary = ev
+                    .get("payload")
+                    .and_then(|p| {
+                        p.get("summary")
+                            .or_else(|| p.get("message"))
+                            .or_else(|| p.get("reason"))
+                            .and_then(Value::as_str)
+                    })
+                    .map_or_else(String::new, sanitize_single_line);
+                let occurred_at = ev
+                    .get("occurred_at")
+                    .and_then(Value::as_str)
+                    .map_or_else(String::new, sanitize_single_line);
+                if let Some(cost) = ev
+                    .get("payload")
+                    .and_then(|p| p.get("cost_summary"))
+                    .and_then(Value::as_str)
+                    && latest_cost.as_ref().is_none_or(|(s, _)| seq >= *s)
+                {
+                    latest_cost = Some((seq, sanitize_single_line(cost)));
+                }
+                ActivityEventEntry {
+                    sequence: seq,
+                    event_type,
+                    aggregate_id,
+                    summary,
+                    occurred_at,
+                }
+            })
+            .collect();
+        if let Some((_, cost)) = latest_cost {
+            self.cost_summary = Some(cost);
+        }
+        self.timeline_events
+            .sort_by_key(|ev| std::cmp::Reverse(ev.sequence));
+        if let Some(latest) = self.timeline_events.iter().max_by_key(|e| e.sequence) {
+            self.last_observation = Some(if latest.summary.is_empty() {
+                latest.event_type.clone()
+            } else {
+                format!("{} ({})", latest.event_type, latest.summary)
+            });
+        }
+        self.load_state = SpaceLoadState::Ready;
     }
 
     fn project_read_terminal_log(&mut self, result: &Value) {
@@ -507,11 +820,18 @@ impl TerminalsState {
         let Some(arr) = items else {
             return;
         };
+        let prev_approval_id = self.selected_approval_entry().map(|a| a.action_id.clone());
+        let prev_uncertain_id = self
+            .uncertain_actions
+            .get(self.selected_uncertain)
+            .map(|u| u.action_id.clone());
+        let mut seen_approval_ids = Vec::with_capacity(arr.len());
         for item in arr {
             let id = item
                 .get("action_id")
                 .and_then(Value::as_str)
                 .unwrap_or("act-unknown");
+            let state_str = item.get("state").and_then(Value::as_str).unwrap_or("");
             let strategy = item
                 .get("reconcile_strategy")
                 .and_then(Value::as_str)
@@ -520,10 +840,6 @@ impl TerminalsState {
                 .get("classification")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            let desc = item
-                .get("description")
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("{classification} ({strategy})"), str::to_owned);
             let reason = item
                 .get("reason")
                 .and_then(Value::as_str)
@@ -534,6 +850,34 @@ impl TerminalsState {
                 .get("project_id")
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<ProjectId>().ok());
+            let allowed_approval = item
+                .get("allowed_operations")
+                .and_then(Value::as_array)
+                .is_some_and(|ops| {
+                    ops.iter()
+                        .any(|o| o.as_str() == Some("ResolveActionApproval"))
+                });
+            if state_str == "approval_required"
+                || classification == "approval_pending"
+                || allowed_approval
+            {
+                let approval = parse_approval_item(item, id, proj, reason, rev);
+                seen_approval_ids.push(approval.action_id.clone());
+                if let Some(existing) = self
+                    .approvals
+                    .iter_mut()
+                    .find(|a| a.action_id == approval.action_id)
+                {
+                    *existing = approval;
+                } else {
+                    self.approvals.push(approval);
+                }
+                continue;
+            }
+            let desc = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("{classification} ({strategy})"), str::to_owned);
             let dispatch_id = item
                 .get("last_dispatch_id")
                 .and_then(Value::as_str)
@@ -550,6 +894,26 @@ impl TerminalsState {
                 dispatch_id,
             );
         }
+        self.approvals
+            .retain(|a| seen_approval_ids.contains(&a.action_id));
+        if self.approvals.is_empty() {
+            self.approval_focus = false;
+        }
+        self.selected_approval = prev_approval_id
+            .and_then(|id| self.approvals.iter().position(|a| a.action_id == id))
+            .unwrap_or(0);
+        self.selected_uncertain = prev_uncertain_id
+            .and_then(|id| {
+                self.uncertain_actions
+                    .iter()
+                    .position(|u| u.action_id == id)
+            })
+            .unwrap_or(0);
+        self.ingest_recovery_notes(result);
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn ingest_recovery_notes(&mut self, result: &Value) {
         self.recovery_notes.clear();
         if let Some(blocked) = result.get("blocked_runs").and_then(Value::as_array)
             && !blocked.is_empty()
@@ -563,7 +927,6 @@ impl TerminalsState {
             self.recovery_notes
                 .push(format!("Scopes gelés : {}", frozen.len()));
         }
-        self.load_state = SpaceLoadState::Ready;
     }
 
     fn project_terminal_metadata(&mut self, value: Option<&Value>) {
@@ -580,66 +943,101 @@ impl TerminalsState {
         if arr.is_empty() && self.processes.is_empty() {
             return;
         }
+        let prev_id = self
+            .processes
+            .get(self.selected_process)
+            .map(|p| p.terminal_id.clone());
+        let prev_seqs: std::collections::BTreeMap<String, u64> = self
+            .processes
+            .iter()
+            .map(|p| (p.terminal_id.clone(), p.input_seq))
+            .collect();
         self.processes = arr
             .iter()
             .enumerate()
-            .map(|(i, item)| {
-                let run_uuid = item
-                    .get("process_run_uuid")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| format!("proc-{i}"), sanitize_single_line);
-                let terminal_id = item
-                    .get("terminal_id")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| run_uuid.clone(), sanitize_single_line);
-                let state = match (
-                    item.get("process_state").and_then(Value::as_str),
-                    item.get("terminal_state").and_then(Value::as_str),
-                ) {
-                    (Some(p), Some(t)) => sanitize_single_line(&format!("{p}/{t}")),
-                    _ => item
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("unknown"), sanitize_single_line),
-                };
-                let rev = item
-                    .get("control_revision")
-                    .or_else(|| item.get("revision"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                TerminalProcessEntry {
-                    terminal_id,
-                    process_run_uuid: run_uuid,
-                    project_id: item
-                        .get("project_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| s.parse::<ProjectId>().ok()),
-                    generation: item.get("generation").and_then(Value::as_u64).unwrap_or(1),
-                    state,
-                    lease_state: item
-                        .get("lease_state")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("none"), sanitize_single_line),
-                    lease_id: item
-                        .get("lease_id")
-                        .and_then(Value::as_str)
-                        .map(sanitize_single_line),
-                    fence: item.get("fence").and_then(Value::as_u64).unwrap_or(0),
-                    worktree: item
-                        .get("worktree")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("."), sanitize_single_line),
-                    revision: Revision::new(rev),
-                    input_seq: 1,
-                }
-            })
+            .map(|(i, item)| parse_terminal_process_entry(i, item, &prev_seqs))
             .collect();
-        self.selected_process = 0;
-        self.load_state = if self.processes.is_empty() && self.uncertain_actions.is_empty() {
+        self.selected_process = prev_id
+            .and_then(|id| self.processes.iter().position(|p| p.terminal_id == id))
+            .unwrap_or(0);
+        self.load_state = if self.processes.is_empty()
+            && self.uncertain_actions.is_empty()
+            && self.approvals.is_empty()
+        {
             SpaceLoadState::Empty
         } else {
             SpaceLoadState::Ready
         };
+    }
+}
+
+fn parse_terminal_process_entry(
+    i: usize,
+    item: &Value,
+    prev_seqs: &std::collections::BTreeMap<String, u64>,
+) -> TerminalProcessEntry {
+    let run_uuid = item
+        .get("process_run_uuid")
+        .and_then(Value::as_str)
+        .map_or_else(|| format!("proc-{i}"), sanitize_single_line);
+    let terminal_id = item
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .map_or_else(|| run_uuid.clone(), sanitize_single_line);
+    let state = match (
+        item.get("process_state").and_then(Value::as_str),
+        item.get("terminal_state").and_then(Value::as_str),
+    ) {
+        (Some(p), Some(t)) => sanitize_single_line(&format!("{p}/{t}")),
+        _ => item
+            .get("state")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("unknown"), sanitize_single_line),
+    };
+    let rev = item
+        .get("control_revision")
+        .or_else(|| item.get("revision"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let input_seq = item
+        .get("next_input_seq")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            item.get("input_seq")
+                .and_then(Value::as_u64)
+                .map(|s| s.saturating_add(1))
+        })
+        .or_else(|| prev_seqs.get(&terminal_id).copied())
+        .unwrap_or(1);
+    let fence = item
+        .get("resource_fence")
+        .or_else(|| item.get("fence"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    TerminalProcessEntry {
+        terminal_id,
+        process_run_uuid: run_uuid,
+        project_id: item
+            .get("project_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<ProjectId>().ok()),
+        generation: item.get("generation").and_then(Value::as_u64).unwrap_or(1),
+        state,
+        lease_state: item
+            .get("lease_state")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("none"), sanitize_single_line),
+        lease_id: item
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line),
+        fence,
+        worktree: item
+            .get("worktree")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("."), sanitize_single_line),
+        revision: Revision::new(rev),
+        input_seq,
     }
 }
 
@@ -652,14 +1050,67 @@ fn apply_confirmation_side_effect(state: &mut TuiState, tag: &str) {
             .get_mut(state.spaces.terminals.selected_uncertain)
     {
         target.status = ReconciliationStatus::ReconcilingAwaitingReceipt;
-    } else if tag == "send_terminal_input"
-        && let Some(proc_entry) = state
-            .spaces
-            .terminals
-            .processes
-            .get_mut(state.spaces.terminals.selected_process)
-    {
-        proc_entry.input_seq = proc_entry.input_seq.saturating_add(1);
+    } else if tag == "send_terminal_input" {
+        let drained = state.pty.drain_pending_input();
+        if !drained.is_empty() {
+            state.spaces.terminals.pending_sent_input = Some(drained);
+        } else if state.spaces.terminals.pending_sent_input.is_none()
+            && !state.spaces.terminals.terminal_input_draft.is_empty()
+        {
+            state.spaces.terminals.pending_sent_input = Some(
+                state
+                    .spaces
+                    .terminals
+                    .terminal_input_draft
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+    }
+}
+
+fn parse_approval_item(
+    item: &Value,
+    id: &str,
+    proj: Option<ProjectId>,
+    reason: &str,
+    rev: Revision,
+) -> ApprovalItem {
+    ApprovalItem {
+        action_id: sanitize_single_line(id),
+        run_id: item
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line),
+        project_id: proj,
+        scope_key: item
+            .get("scope_key")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("action externe"), sanitize_single_line),
+        approval_scope: item
+            .get("approval_scope")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("external_dispatch"), sanitize_single_line),
+        payload_digest: item
+            .get("payload_digest")
+            .or_else(|| item.get("payload_hash"))
+            .and_then(Value::as_str)
+            .map_or_else(
+                || {
+                    String::from(
+                        "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    )
+                },
+                sanitize_single_line,
+            ),
+        last_receipt_hash: item
+            .get("last_receipt_hash")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line),
+        reason: sanitize_single_line(reason),
+        consequence: String::from("Décision humaine AI-Guard requise"),
+        outcome_label: String::from("en attente"),
+        revision: rev,
     }
 }
 
@@ -672,13 +1123,59 @@ fn move_terminals_selection(term: &mut TerminalsState, down: bool) {
             move_index(&mut term.log_offset, term.log_lines.len(), down);
         }
         TerminalsPane::ReconciliationAndBackups => {
-            move_index(
-                &mut term.selected_uncertain,
-                term.uncertain_actions.len(),
-                down,
-            );
+            if term.uncertain_actions.is_empty() {
+                term.approval_focus = !term.approvals.is_empty();
+                move_index(&mut term.selected_approval, term.approvals.len(), down);
+            } else if term.approvals.is_empty() {
+                term.approval_focus = false;
+                move_index(
+                    &mut term.selected_uncertain,
+                    term.uncertain_actions.len(),
+                    down,
+                );
+            } else if term.approval_focus {
+                if !down && term.selected_approval == 0 {
+                    term.approval_focus = false;
+                    term.selected_uncertain = term.uncertain_actions.len().saturating_sub(1);
+                } else {
+                    move_index(&mut term.selected_approval, term.approvals.len(), down);
+                }
+            } else if down && term.selected_uncertain + 1 >= term.uncertain_actions.len() {
+                term.approval_focus = true;
+                term.selected_approval = 0;
+            } else {
+                move_index(
+                    &mut term.selected_uncertain,
+                    term.uncertain_actions.len(),
+                    down,
+                );
+            }
         }
         TerminalsPane::TimelineAndCheckpoints => {}
+    }
+}
+
+pub(crate) fn cycle_selected_approval(state: &mut TuiState, forward: bool) {
+    let term = &mut state.spaces.terminals;
+    if term.approvals.is_empty() {
+        state.status_line = String::from("Aucune approbation AI-Guard en attente");
+        return;
+    }
+    term.approval_focus = true;
+    let count = term.approvals.len();
+    term.selected_approval = if forward {
+        (term.selected_approval + 1) % count
+    } else {
+        (term.selected_approval + count - 1) % count
+    };
+    if let Some(a) = term.selected_approval_entry() {
+        state.status_line = format!(
+            "Approbation sélectionnée ({}/{}): {} · {}",
+            term.selected_approval + 1,
+            count,
+            a.action_id,
+            a.scope_key
+        );
     }
 }
 
@@ -717,11 +1214,80 @@ fn refresh_terminals(state: &mut TuiState, transport: Transport<'_>) {
             log_payload,
         );
     }
+    refresh_timeline_events(state, transport);
     if sent {
         state.spaces.terminals.load_state = SpaceLoadState::Loading;
         state.status_line = String::from("Activity : lecture terminaux, logs et reprises...");
     } else {
         state.status_line = String::from("Transport indisponible : lecture Activity non émise");
+    }
+}
+
+fn refresh_timeline_events(state: &mut TuiState, transport: Transport<'_>) {
+    let project_id = state.spaces.overview.selected_project;
+    let mut payload = Map::new();
+    payload.insert(String::from("page_size"), Value::from(20u64));
+    if let Some(proc_entry) = state
+        .spaces
+        .terminals
+        .processes
+        .get(state.spaces.terminals.selected_process)
+        && let Ok(uuid) = proc_entry.process_run_uuid.parse::<Uuid>()
+    {
+        payload.insert(
+            String::from("aggregate_id"),
+            Value::String(uuid.to_string()),
+        );
+    } else if let Some((_, run_id, _)) = state.workflows.selected_run() {
+        payload.insert(
+            String::from("aggregate_id"),
+            Value::String(run_id.to_string()),
+        );
+    }
+    if request_query(transport, OperationName::SearchEvents, project_id, payload) {
+        state.status_line =
+            String::from("Activity : recherche événements causaux (SearchEvents)...");
+    }
+}
+
+pub(crate) fn cycle_selected_backup(state: &mut TuiState) {
+    let term = &mut state.spaces.terminals;
+    if term.backup_entries.is_empty() {
+        state.status_line =
+            String::from("Aucune sauvegarde connue (GetBackupManifest / RequestBackup)");
+        return;
+    }
+    term.selected_backup = (term.selected_backup + 1) % term.backup_entries.len();
+    if let Some(b) = term.selected_backup_entry() {
+        state.status_line = format!(
+            "Sauvegarde sélectionnée : {} (validation: {} · lignée: {})",
+            b.backup_id, b.validation_status, b.lineage_status
+        );
+    }
+}
+
+pub(crate) fn open_selected_approval_form(state: &mut TuiState) {
+    if state.spaces.terminals.approvals.is_empty() {
+        state.status_line = String::from("Aucune approbation AI-Guard en attente");
+        return;
+    }
+    if let Some(drawer) =
+        CommandFormState::open_operation(state, OperationName::ResolveActionApproval)
+    {
+        state.status_line = String::from(
+            "Examiner approbation AI-Guard (Tab: champ · Espace: approve/deny · Ctrl+S: décider)",
+        );
+        state.command_drawer = Some(drawer);
+    }
+}
+
+fn open_terminal_input_form(state: &mut TuiState) {
+    if let Some(drawer) = CommandFormState::open_operation(state, OperationName::SendTerminalInput)
+    {
+        state.status_line = String::from(
+            "Formulaire SendTerminalInput (Ctrl+S: envoyer · Esc: conserver brouillon)",
+        );
+        state.command_drawer = Some(drawer);
     }
 }
 
@@ -880,12 +1446,22 @@ fn queue_resize_terminal(state: &mut TuiState) {
 }
 
 fn queue_send_pty_input(state: &mut TuiState) {
-    let bytes = state.pty.drain_pending_input();
-    if bytes.is_empty() {
+    let pty_pending = state.pty.peek_pending_input();
+    let bytes = if !pty_pending.is_empty() {
+        pty_pending.to_vec()
+    } else if !state.spaces.terminals.terminal_input_draft.is_empty() {
+        state
+            .spaces
+            .terminals
+            .terminal_input_draft
+            .as_bytes()
+            .to_vec()
+    } else {
         state.status_line =
             String::from("Aucune frappe en attente pour SendTerminalInput ('a' puis saisie)");
         return;
-    }
+    };
+    state.spaces.terminals.terminal_input_draft = String::from_utf8_lossy(&bytes).into_owned();
     let Some(proc_entry) = state
         .spaces
         .terminals
@@ -893,11 +1469,14 @@ fn queue_send_pty_input(state: &mut TuiState) {
         .get(state.spaces.terminals.selected_process)
         .cloned()
     else {
-        state.status_line = String::from("Aucun terminal sélectionné pour SendTerminalInput");
+        state.status_line =
+            String::from("Aucun terminal sélectionné pour SendTerminalInput (saisie conservée)");
         return;
     };
     let Some(lease_id) = proc_entry.lease_id else {
-        state.status_line = String::from("SendTerminalInput exige un lease détenu ('b' d'abord)");
+        state.status_line = String::from(
+            "SendTerminalInput exige un lease détenu ('b' d'abord — saisie conservée)",
+        );
         return;
     };
     let project_id = proc_entry
@@ -905,6 +1484,7 @@ fn queue_send_pty_input(state: &mut TuiState) {
         .or(state.spaces.overview.selected_project);
     let aggregate_id = resolve_aggregate_id(Some(&proc_entry.terminal_id), project_id);
     let byte_len = bytes.len();
+    state.spaces.terminals.pending_sent_input = Some(bytes.clone());
     let mut payload = Map::new();
     payload.insert(
         String::from("terminal_id"),
@@ -1134,7 +1714,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     draw_hints_bar(
         frame,
         hints,
-        "h/l/Tab: panneau · b: Acquire/Release · a: PTY · c: ReconcileAction · o: ResolveOutcome · r: relire",
+        "h/l/Tab: panneau · b: Lease · a/w/I: PTY/Saisie · A: Approuver · B: Backup · c/o: Réconcilier · r/t: Maj",
         caps,
     );
 }
@@ -1305,15 +1885,79 @@ fn draw_narrow(
     }
 }
 
-fn checkpoint_lines(term: &TerminalsState) -> Vec<Line<'static>> {
-    if term.checkpoints.is_empty() && term.recovery_notes.is_empty() {
-        return vec![Line::from("Aucun checkpoint supervisé en attente")];
+/// Formate les approbations humaines en attente de façon lisible (`S-02`).
+pub(crate) fn approval_lines(approvals: &[ApprovalItem], selected: usize) -> Vec<Line<'static>> {
+    if approvals.is_empty() {
+        return Vec::new();
     }
-    let mut lines: Vec<Line<'static>> = term
-        .checkpoints
-        .iter()
-        .map(|c| Line::from(format!("Checkpoint : {}", sanitize_single_line(c))))
-        .collect();
+    let mut lines = vec![Line::from(format!(
+        "Approbations Guard ({}, 'A': voir) :",
+        approvals.len()
+    ))];
+    for (idx, item) in approvals.iter().enumerate() {
+        let mark = if idx == selected { "> " } else { "  " };
+        let proof_short: String = item
+            .last_receipt_hash
+            .as_deref()
+            .unwrap_or(&item.payload_digest)
+            .chars()
+            .take(18)
+            .collect();
+        lines.push(Line::from(format!(
+            "{mark}Action ({} · rev {}):",
+            item.outcome_label,
+            item.revision.as_u64()
+        )));
+        lines.push(Line::from(item.action_id.clone()));
+        lines.push(Line::from(format!("Cible : {}", item.scope_key)));
+        lines.push(Line::from(format!("Portée : {}", item.approval_scope)));
+        lines.push(Line::from(format!("Raison : {}", item.reason)));
+        lines.push(Line::from(format!("Conséquence : {}", item.consequence)));
+        lines.push(Line::from(format!("Preuve : {proof_short}...")));
+    }
+    lines
+}
+
+fn checkpoint_lines(term: &TerminalsState) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let obs = term
+        .last_observation
+        .as_deref()
+        .unwrap_or("aucune observation lue");
+    let cost = term.cost_summary.as_deref().unwrap_or("Coût inconnu");
+    lines.push(Line::from(format!("Dernière observation : {obs}")));
+    lines.push(Line::from(format!("Coût : {cost}")));
+    if !term.timeline_events.is_empty() {
+        lines.push(Line::from(format!(
+            "Événements SearchEvents ({}) :",
+            term.timeline_events.len()
+        )));
+        for ev in term.timeline_events.iter().take(6) {
+            let suffix = if ev.summary.is_empty() {
+                String::new()
+            } else {
+                format!(" - {}", ev.summary)
+            };
+            lines.push(Line::from(format!(
+                "  #{} {}{suffix}",
+                ev.sequence, ev.event_type
+            )));
+        }
+    }
+    if term.checkpoints.is_empty()
+        && term.recovery_notes.is_empty()
+        && term.timeline_events.is_empty()
+    {
+        lines.push(Line::from(
+            "Aucun checkpoint supervisé en attente ('t': SearchEvents)",
+        ));
+    }
+    for c in &term.checkpoints {
+        lines.push(Line::from(format!(
+            "Checkpoint : {}",
+            sanitize_single_line(c)
+        )));
+    }
     for note in &term.recovery_notes {
         lines.push(Line::from(format!(
             "Reprise : {}",
@@ -1347,16 +1991,32 @@ fn reconciliation_lines(term: &TerminalsState) -> Vec<Line<'static>> {
             item.reason
         )));
     }
+    if let Some(b) = term.selected_backup_entry() {
+        lines.push(Line::from("Sauvegarde sélectionnée ('B': changer) :"));
+        lines.push(Line::from(b.backup_id.clone()));
+        lines.push(Line::from(format!(
+            "validation: {} · lignée: {}",
+            b.validation_status, b.lineage_status
+        )));
+    } else {
+        lines.push(Line::from(format!(
+            "Sauvegardes disponibles : {}",
+            term.backups.len()
+        )));
+    }
+    lines.extend(approval_lines(&term.approvals, term.selected_approval));
+    if !term.terminal_input_draft.is_empty() {
+        lines.push(Line::from(format!(
+            "Saisie terminal conservée : {}",
+            sanitize_single_line(&term.terminal_input_draft)
+        )));
+    }
     if let Some(confirm) = &term.pending_confirm {
         lines.push(Line::from(confirm.banner_line()));
     }
     if let Some(tracked) = &term.tracked_command {
         lines.push(Line::from(tracked.status_line()));
     }
-    lines.push(Line::from(format!(
-        "Sauvegardes disponibles : {}",
-        term.backups.len()
-    )));
     lines
 }
 

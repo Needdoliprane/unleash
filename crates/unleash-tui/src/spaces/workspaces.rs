@@ -16,8 +16,8 @@ use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
     draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
-    step_confirmation, visible_slice,
+    move_index, request_query, resolve_aggregate_id, restore_selection_by_id, split_space_frame,
+    split_wide_columns, step_confirmation, visible_slice,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -314,30 +314,7 @@ impl WorkspacesState {
                 None
             }
             OperationName::ListWorktrees | OperationName::ListWorkspaces => {
-                if let Some(repo) = result.get("repo_id").and_then(Value::as_str) {
-                    self.repo_id = Some(sanitize_single_line(repo));
-                }
-                self.coverage_status = result
-                    .pointer("/coverage/status")
-                    .and_then(Value::as_str)
-                    .map(sanitize_single_line);
-                let items = result
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array());
-                if let Some(arr) = items {
-                    self.worktrees = arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| parse_worktree_item(i, item))
-                        .collect();
-                    self.selected_worktree = 0;
-                    self.load_state = if self.worktrees.is_empty() {
-                        SpaceLoadState::Empty
-                    } else {
-                        SpaceLoadState::Ready
-                    };
-                }
+                self.project_worktrees_list(result);
                 None
             }
             OperationName::GetWorkspaceDiff => {
@@ -395,6 +372,42 @@ impl WorkspacesState {
                 None
             }
             _ => None,
+        }
+    }
+
+    fn project_worktrees_list(&mut self, result: &Value) {
+        if let Some(repo) = result.get("repo_id").and_then(Value::as_str) {
+            self.repo_id = Some(sanitize_single_line(repo));
+        }
+        self.coverage_status = result
+            .pointer("/coverage/status")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
+        let items = result
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array());
+        if let Some(arr) = items {
+            let previous_id = self
+                .worktrees
+                .get(self.selected_worktree)
+                .map(|w| w.worktree_id.clone());
+            self.worktrees = arr
+                .iter()
+                .enumerate()
+                .map(|(i, item)| parse_worktree_item(i, item))
+                .collect();
+            restore_selection_by_id(
+                &self.worktrees,
+                previous_id.as_deref(),
+                &mut self.selected_worktree,
+                |w| w.worktree_id.as_str(),
+            );
+            self.load_state = if self.worktrees.is_empty() {
+                SpaceLoadState::Empty
+            } else {
+                SpaceLoadState::Ready
+            };
         }
     }
 

@@ -17,8 +17,8 @@ use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
     draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
-    step_confirmation,
+    move_index, request_query, resolve_aggregate_id, restore_selection_by_id, split_space_frame,
+    split_wide_columns, step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{InputMode, TuiState};
@@ -310,6 +310,10 @@ impl ConversationsState {
         else {
             return;
         };
+        let previous_id = self
+            .threads
+            .get(self.selected_thread)
+            .map(|t| t.thread_id.clone());
         self.threads = arr
             .iter()
             .enumerate()
@@ -333,7 +337,12 @@ impl ConversationsState {
                 revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
             })
             .collect();
-        self.selected_thread = 0;
+        restore_selection_by_id(
+            &self.threads,
+            previous_id.as_deref(),
+            &mut self.selected_thread,
+            |t| t.thread_id.as_str(),
+        );
         self.load_state = if self.threads.is_empty() && self.decisions.is_empty() {
             SpaceLoadState::Empty
         } else {
@@ -384,6 +393,10 @@ impl ConversationsState {
         else {
             return;
         };
+        let previous_id = self
+            .decisions
+            .get(self.selected_decision)
+            .map(|d| d.decision_id.clone());
         self.decisions = arr
             .iter()
             .enumerate()
@@ -407,7 +420,12 @@ impl ConversationsState {
                 revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
             })
             .collect();
-        self.selected_decision = 0;
+        restore_selection_by_id(
+            &self.decisions,
+            previous_id.as_deref(),
+            &mut self.selected_decision,
+            |d| d.decision_id.as_str(),
+        );
         self.load_state = SpaceLoadState::Ready;
     }
 }

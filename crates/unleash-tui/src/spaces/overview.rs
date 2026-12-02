@@ -6,6 +6,8 @@
 //! du daemon. Un reçu accepté n'est jamais présenté comme un état atteint ; seul un nouvel état lu
 //! l'établit. Les réponses sont projetées ici, quel que soit l'espace actif.
 
+use std::collections::BTreeMap;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -21,10 +23,44 @@ use uuid::Uuid;
 
 use crate::backend::{BackendCommand, BackendUpdate, mission_transition_envelope};
 use crate::sanitize::sanitize_single_line;
+use crate::spaces::theme::{format_ui_text, ovpt_accent_style, ovpt_muted_style, sanitize_lines};
 use crate::spaces::{Emission, KeyFlow, Transport, emit, fit};
 use crate::state::{ConnectionBanner, TuiState};
 use crate::terminal::TerminalCapabilities;
 use crate::ui::{border_set, focus_style};
+
+/// Métadonnées éditables d'un projet conservées lors des lectures `GetStateSnapshot`/`GetProject`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectDetailMeta {
+    /// Description métier du projet.
+    pub description: String,
+    /// Poids relatif d'ordonnancement (`1..=10`).
+    pub weight: i64,
+    /// Racine locale principale optionnelle.
+    pub primary_root_path: Option<String>,
+    /// Sources déclarées conservées depuis `GetProject`.
+    pub sources: Vec<Value>,
+    /// Dépôts Git associés conservés depuis `GetProject`.
+    pub repositories: Vec<Value>,
+    /// Paramètres JSON structurés conservés depuis `GetProject`.
+    pub settings_json: serde_json::Map<String, Value>,
+    /// Vrai lorsque ces métadonnées proviennent d'une lecture complète `GetProject`.
+    pub hydrated_from_get_project: bool,
+}
+
+impl Default for ProjectDetailMeta {
+    fn default() -> Self {
+        Self {
+            description: String::new(),
+            weight: 5,
+            primary_root_path: None,
+            sources: Vec::new(),
+            repositories: Vec::new(),
+            settings_json: serde_json::Map::new(),
+            hydrated_from_get_project: false,
+        }
+    }
+}
 
 /// Projet lu dans le daemon (projection de `ListProjects` et de `GetStateSnapshot`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +239,8 @@ impl FollowedCommand {
 pub struct OverviewState {
     /// Projets lus.
     pub projects: Vec<ProjectEntry>,
+    /// Métadonnées détaillées des projets (`description`, `weight`, `primary_root_path`).
+    pub project_details: BTreeMap<ProjectId, ProjectDetailMeta>,
     /// Missions lues.
     pub missions: Vec<MissionEntry>,
     /// Panneau focalisé.
@@ -288,20 +326,105 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// Instantané de l'état tel que `GetStateSnapshot` le rend.
-struct Snapshot {
-    projects: Vec<ProjectEntry>,
-    missions: Vec<MissionEntry>,
+fn normalize_project_sources(value: &Value) -> Vec<Value> {
+    value
+        .get("sources")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let kind = item.get("kind").and_then(Value::as_str)?;
+                    let path_or_uri = item.get("path_or_uri").and_then(Value::as_str)?;
+                    let label = item
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or(path_or_uri);
+                    let read_only = item
+                        .get("read_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Some(serde_json::json!({
+                        "kind": kind,
+                        "path_or_uri": path_or_uri,
+                        "label": label,
+                        "read_only": read_only,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-fn read_project(value: &Value) -> Result<ProjectEntry, UnreadableResponse> {
+fn normalize_project_repositories(value: &Value) -> Vec<Value> {
+    value
+        .get("repositories")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let repo_id = item.get("repo_id").and_then(Value::as_str)?;
+                    let root_path = item
+                        .get("root_path")
+                        .or_else(|| item.get("local_path"))
+                        .and_then(Value::as_str)?;
+                    let default_branch = item
+                        .get("default_branch")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    Some(serde_json::json!({
+                        "repo_id": repo_id,
+                        "root_path": root_path,
+                        "default_branch": default_branch,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn read_project_with_meta(
+    value: &Value,
+    from_get_project: bool,
+) -> Result<(ProjectEntry, Option<ProjectDetailMeta>), UnreadableResponse> {
     let fields = Fields::new("un projet", value)?;
-    Ok(ProjectEntry {
+    let entry = ProjectEntry {
         project_id: ProjectId::from_uuid(fields.uuid("project_id")?),
         name: sanitize_single_line(fields.text("name")?),
-        state: sanitize_single_line(fields.text("state")?),
+        state: sanitize_single_line(fields.optional_text("state").unwrap_or("active")),
         revision: Revision::new(fields.number("revision")?),
-    })
+    };
+    let has_meta = from_get_project
+        || value.get("description").is_some()
+        || value.get("weight").is_some()
+        || value.get("primary_root_path").is_some()
+        || value.get("sources").is_some()
+        || value.get("repositories").is_some()
+        || value.get("settings_json").is_some();
+    let meta = has_meta.then(|| ProjectDetailMeta {
+        description: value
+            .get("description")
+            .and_then(Value::as_str)
+            .map_or_else(String::new, sanitize_single_line),
+        weight: value
+            .get("weight")
+            .and_then(Value::as_i64)
+            .unwrap_or(5)
+            .clamp(1, 10),
+        primary_root_path: value
+            .get("primary_root_path")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty()),
+        sources: normalize_project_sources(value),
+        repositories: normalize_project_repositories(value),
+        settings_json: value
+            .get("settings_json")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+        hydrated_from_get_project: from_get_project,
+    });
+    Ok((entry, meta))
 }
 
 fn read_mission(value: &Value) -> Result<MissionEntry, UnreadableResponse> {
@@ -317,29 +440,49 @@ fn read_mission(value: &Value) -> Result<MissionEntry, UnreadableResponse> {
 
 fn read_snapshot(result: &Value) -> Result<Snapshot, UnreadableResponse> {
     let fields = Fields::new("l'instantané de l'état", result)?;
-    let projects = fields
-        .array("projects")?
-        .iter()
-        .map(read_project)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut projects = Vec::new();
+    let mut project_details = Vec::new();
+    for item in fields.array("projects")? {
+        let (entry, meta) = read_project_with_meta(item, false)?;
+        if let Some(m) = meta {
+            project_details.push((entry.project_id, m));
+        }
+        projects.push(entry);
+    }
     let missions = fields
         .array("missions")?
         .iter()
         .map(read_mission)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Snapshot { projects, missions })
+    Ok(Snapshot {
+        projects,
+        project_details,
+        missions,
+    })
 }
 
-fn read_projects(result: &Value) -> Result<Vec<ProjectEntry>, UnreadableResponse> {
-    result
-        .as_array()
-        .ok_or(UnreadableResponse {
-            kind: "la liste des projets",
-            field: "(liste)",
-        })?
-        .iter()
-        .map(read_project)
-        .collect()
+fn read_projects(
+    result: &Value,
+) -> Result<(Vec<ProjectEntry>, Vec<(ProjectId, ProjectDetailMeta)>), UnreadableResponse> {
+    let mut projects = Vec::new();
+    let mut details = Vec::new();
+    for item in result.as_array().ok_or(UnreadableResponse {
+        kind: "la liste des projets",
+        field: "(liste)",
+    })? {
+        let (entry, meta) = read_project_with_meta(item, false)?;
+        if let Some(m) = meta {
+            details.push((entry.project_id, m));
+        }
+        projects.push(entry);
+    }
+    Ok((projects, details))
+}
+
+struct Snapshot {
+    projects: Vec<ProjectEntry>,
+    project_details: Vec<(ProjectId, ProjectDetailMeta)>,
+    missions: Vec<MissionEntry>,
 }
 
 /// Indique si la mission est dans le périmètre affiché : celui du projet sélectionné, ou toutes.
@@ -376,9 +519,24 @@ fn reconcile_selections(ov: &mut OverviewState) {
     }
 }
 
+fn merge_project_meta(ov: &mut OverviewState, pid: ProjectId, incoming: ProjectDetailMeta) {
+    if !incoming.hydrated_from_get_project
+        && ov
+            .project_details
+            .get(&pid)
+            .is_some_and(|existing| existing.hydrated_from_get_project)
+    {
+        return;
+    }
+    ov.project_details.insert(pid, incoming);
+}
+
 /// Intègre un instantané lu : missions remplacées, projets mis à jour ou complétés.
 fn project_snapshot(ov: &mut OverviewState, snapshot: Snapshot, watermark: Option<EventCursor>) {
     ov.missions = snapshot.missions;
+    for (pid, meta) in snapshot.project_details {
+        merge_project_meta(ov, pid, meta);
+    }
     for read in snapshot.projects {
         match ov
             .projects
@@ -396,9 +554,13 @@ fn project_snapshot(ov: &mut OverviewState, snapshot: Snapshot, watermark: Optio
 fn project_projects(
     ov: &mut OverviewState,
     projects: Vec<ProjectEntry>,
+    details: Vec<(ProjectId, ProjectDetailMeta)>,
     watermark: Option<EventCursor>,
 ) {
     ov.projects = projects;
+    for (pid, meta) in details {
+        merge_project_meta(ov, pid, meta);
+    }
     ov.watermark = watermark;
     reconcile_selections(ov);
 }
@@ -407,7 +569,7 @@ fn project_projects(
 const fn is_overview_read(operation: OperationName) -> bool {
     matches!(
         operation,
-        OperationName::GetStateSnapshot | OperationName::ListProjects
+        OperationName::GetStateSnapshot | OperationName::ListProjects | OperationName::GetProject
     )
 }
 
@@ -427,8 +589,26 @@ fn answer(
     let ov = &mut state.spaces.overview;
     let projection = if operation == OperationName::GetStateSnapshot {
         read_snapshot(result).map(|snapshot| project_snapshot(ov, snapshot, watermark))
+    } else if operation == OperationName::GetProject {
+        read_project_with_meta(result, true).map(|(entry, meta)| {
+            if let Some(m) = meta {
+                merge_project_meta(ov, entry.project_id, m);
+            }
+            if let Some(known) = ov
+                .projects
+                .iter_mut()
+                .find(|p| p.project_id == entry.project_id)
+            {
+                *known = entry;
+            } else {
+                ov.projects.push(entry);
+            }
+            ov.watermark = watermark;
+            reconcile_selections(ov);
+        })
     } else {
-        read_projects(result).map(|projects| project_projects(ov, projects, watermark))
+        read_projects(result)
+            .map(|(projects, details)| project_projects(ov, projects, details, watermark))
     };
     ov.read = match &projection {
         Ok(()) => OverviewRead::Loaded,
@@ -581,16 +761,16 @@ fn command_line(followed: Option<&FollowedCommand>) -> String {
 fn read_line(state: &TuiState) -> String {
     let ov = &state.spaces.overview;
     let base = match &ov.read {
-        OverviewRead::Unread => String::from("Overview : aucune lecture du daemon"),
+        OverviewRead::Unread => String::from("[ATTENTE] Overview : aucune lecture du daemon"),
         OverviewRead::Loaded => format!(
-            "À jour : {} projets · {} missions · lecture {}",
+            "[OK] À jour : {} projets · {} missions · lecture {}",
             ov.projects.len(),
             ov.missions.len(),
             last_read(ov)
         ),
         OverviewRead::Failed { detail } => {
             format!(
-                "Lecture en échec : {detail} · affichage : {}",
+                "[BLOQUE] Lecture en échec : {detail} · affichage : {}",
                 last_read(ov)
             )
         }
@@ -618,7 +798,9 @@ fn read_style(state: &TuiState) -> Style {
 }
 
 fn hints_line() -> String {
-    String::from("c: créer projet · G: créer goal · p: pause · g: Q-20 · i: détail · ?: aide")
+    String::from(
+        "h/l/Tab: panneau · j/k: choisir · e: réviser · c: créer projet · G: créer goal · p: pause · g: Q-20 · i: détail",
+    )
 }
 
 fn detail_lines(state: &TuiState) -> Vec<Line<'static>> {
@@ -638,15 +820,28 @@ fn project_detail(state: &TuiState) -> Vec<Line<'static>> {
         .iter()
         .filter(|mission| mission.project_id == project.project_id)
         .count();
+    let meta = ov.project_details.get(&project.project_id);
+    let weight = meta.map_or(5, |m| m.weight);
+    let desc = meta
+        .map(|m| m.description.as_str())
+        .filter(|d| !d.is_empty())
+        .unwrap_or("non renseignée");
+    let root = meta
+        .and_then(|m| m.primary_root_path.as_deref())
+        .unwrap_or("aucune");
     vec![
         Line::from(format!("Projet {}", project.project_id.as_uuid())),
         Line::from(format!(
-            "Nom : {} · état lu : {} · révision {}",
+            "Nom : {} · état lu : {} · poids {} · révision {}",
             project.name,
             project.state,
+            weight,
             project.revision.as_u64()
         )),
-        Line::from(format!("Missions de ce projet : {count}")),
+        Line::from(format!("Description : {desc} · Racine : {root}")),
+        Line::from(format!(
+            "Missions de ce projet : {count} · [e] Réviser nom/mandat/poids"
+        )),
     ]
 }
 
@@ -659,14 +854,27 @@ fn mission_detail(state: &TuiState) -> Vec<Line<'static>> {
         .followed
         .as_ref()
         .filter(|followed| followed.mission_id == mission.mission_id);
+    let goal_hint = mission
+        .goal_id
+        .as_deref()
+        .and_then(|gid| {
+            state
+                .spaces
+                .overview_meta
+                .goals
+                .iter()
+                .find(|g| g.goal_id == gid)
+                .map(|g| format!("{} (rev {})", g.title, g.revision.as_u64()))
+        })
+        .unwrap_or_else(|| mission.goal_id.as_deref().unwrap_or("aucun").to_owned());
     let mut lines = vec![
         Line::from(format!("Mission {}", mission.mission_id.as_uuid())),
         Line::from(format!(
-            "État lu : {} · révision {} · projet {} · goal : {}",
+            "État lu : {} · révision {} · projet {} · goal : {} · [e] Réviser goal",
             mission.state,
             mission.revision.as_u64(),
             short_id(mission.project_id.as_uuid()),
-            mission.goal_id.as_deref().unwrap_or("aucun")
+            goal_hint
         )),
         Line::from(command_line(followed)),
     ];
@@ -806,16 +1014,135 @@ pub(super) fn handle_navigation_key(
     let plain = !key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if !plain {
+        return KeyFlow::Unhandled;
+    }
     match key.code {
-        KeyCode::Char('p') if plain => request(state, MissionAction::Pause, transport),
-        KeyCode::Char('c') if plain => {
-            open_overview_command_drawer(state, OperationName::CreateProject)
+        KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Char('h' | 'l')
+        | KeyCode::Tab
+        | KeyCode::BackTab => {
+            state.spaces.overview.pane = match state.spaces.overview.pane {
+                OverviewPane::Projects => OverviewPane::Missions,
+                OverviewPane::Missions => OverviewPane::Projects,
+            };
+            KeyFlow::Handled
         }
-        KeyCode::Char('G') if plain => {
-            open_overview_command_drawer(state, OperationName::CreateGoal)
+        KeyCode::Down | KeyCode::Char('j') => {
+            step_overview_selection(state, true, transport);
+            KeyFlow::Handled
         }
+        KeyCode::Up | KeyCode::Char('k') => {
+            step_overview_selection(state, false, transport);
+            KeyFlow::Handled
+        }
+        KeyCode::Char('p') => request(state, MissionAction::Pause, transport),
+        KeyCode::Char('c') => open_overview_command_drawer(state, OperationName::CreateProject),
+        KeyCode::Char('G') => open_overview_command_drawer(state, OperationName::CreateGoal),
+        KeyCode::Char('e' | 'E') => open_contextual_revise(state, transport),
         _ => KeyFlow::Unhandled,
     }
+}
+
+fn step_overview_selection(state: &mut TuiState, down: bool, transport: Transport<'_>) {
+    let filter = state.filter_query.as_str();
+    let ov = &mut state.spaces.overview;
+    match ov.pane {
+        OverviewPane::Projects => {
+            let ids: Vec<ProjectId> = visible_projects(ov, filter)
+                .into_iter()
+                .map(|p| p.project_id)
+                .collect();
+            if ids.is_empty() {
+                return;
+            }
+            let prev = ov.selected_project;
+            let cur = prev
+                .and_then(|id| ids.iter().position(|x| *x == id))
+                .unwrap_or(0);
+            let next = if down {
+                (cur + 1).min(ids.len().saturating_sub(1))
+            } else {
+                cur.saturating_sub(1)
+            };
+            ov.selected_project = ids.get(next).copied();
+            reconcile_selections(ov);
+            if let Some(pid) = ov.selected_project
+                && matches!(state.connection, ConnectionBanner::Connected { .. })
+                && (prev != Some(pid)
+                    || !ov
+                        .project_details
+                        .get(&pid)
+                        .is_some_and(|m| m.hydrated_from_get_project))
+            {
+                let _ = crate::spaces::theme::request_query(
+                    transport,
+                    OperationName::GetProject,
+                    Some(pid),
+                    serde_json::Map::new(),
+                );
+            }
+        }
+        OverviewPane::Missions => {
+            let ids: Vec<MissionId> = visible_missions(ov, filter)
+                .into_iter()
+                .map(|m| m.mission_id)
+                .collect();
+            if ids.is_empty() {
+                return;
+            }
+            let cur = ov
+                .selected_mission
+                .and_then(|id| ids.iter().position(|x| *x == id))
+                .unwrap_or(0);
+            let next = if down {
+                (cur + 1).min(ids.len().saturating_sub(1))
+            } else {
+                cur.saturating_sub(1)
+            };
+            ov.selected_mission = ids.get(next).copied();
+        }
+    }
+}
+
+fn open_contextual_revise(state: &mut TuiState, transport: Transport<'_>) -> KeyFlow {
+    let op = match state.spaces.overview.pane {
+        OverviewPane::Projects => OperationName::ReviseProject,
+        OverviewPane::Missions => {
+            let linked_goal_id =
+                selected_mission(&state.spaces.overview, state.filter_query.as_str())
+                    .and_then(|m| m.goal_id.as_deref())
+                    .map(str::to_owned);
+            if let Some(ref gid) = linked_goal_id
+                && let Some(pos) = state
+                    .spaces
+                    .overview_meta
+                    .goals
+                    .iter()
+                    .position(|g| g.goal_id == *gid)
+            {
+                state.spaces.overview_meta.selected_goal = pos;
+                OperationName::ReviseGoal
+            } else if !state.spaces.overview_meta.goals.is_empty() {
+                OperationName::ReviseGoal
+            } else {
+                OperationName::ReviseProject
+            }
+        }
+    };
+    if op == OperationName::ReviseProject
+        && let Some(pid) = state.spaces.overview.selected_project
+        && matches!(state.connection, ConnectionBanner::Connected { .. })
+    {
+        let _ = crate::spaces::theme::request_query(
+            transport,
+            OperationName::GetProject,
+            Some(pid),
+            serde_json::Map::new(),
+        );
+    }
+    open_overview_command_drawer(state, op)
 }
 
 fn open_overview_command_drawer(state: &mut TuiState, op: OperationName) -> KeyFlow {
@@ -860,11 +1187,18 @@ fn draw_rows(frame: &mut Frame<'_>, area: Rect, view: Rows<'_>, caps: &TerminalC
                 let selected = Some(index) == view.selected;
                 let prefix = if selected { "> " } else { "  " };
                 let style = if selected && view.focused {
-                    Style::default().add_modifier(Modifier::REVERSED)
+                    ovpt_accent_style(caps.no_color)
+                } else if selected {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
                 } else {
                     Style::default()
                 };
-                ListItem::new(fit(&format!("{prefix}{row}"), inner.width, caps)).style(style)
+                ListItem::new(fit(
+                    &format_ui_text(&format!("{prefix}{row}"), caps.ascii_only),
+                    inner.width,
+                    caps,
+                ))
+                .style(style)
             })
             .collect()
     };
@@ -959,11 +1293,15 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_set(border_set(state.capabilities.ascii_only))
+        .border_style(focus_style(false, state.capabilities.no_color))
         .title(format!(" {subject} (i: masquer) "));
     frame.render_widget(
-        Paragraph::new(detail_lines(state))
-            .block(block)
-            .wrap(Wrap { trim: true }),
+        Paragraph::new(sanitize_lines(
+            detail_lines(state),
+            state.capabilities.ascii_only,
+        ))
+        .block(block)
+        .wrap(Wrap { trim: true }),
         area,
     );
 }
@@ -998,15 +1336,31 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         return;
     };
 
+    let caps = &state.capabilities;
     frame.render_widget(
-        Paragraph::new(read_line(state)).style(read_style(state)),
+        Paragraph::new(fit(
+            &format_ui_text(&read_line(state), caps.ascii_only),
+            read_area.width,
+            caps,
+        ))
+        .style(read_style(state)),
         read_area,
     );
     draw_lists(frame, lists_area, state, compact);
     if state.inspector_open {
         draw_detail(frame, detail_area, state);
     }
-    frame.render_widget(Paragraph::new(hints_line()), hints_area);
+    frame.render_widget(
+        Paragraph::new(ratatui::text::Span::styled(
+            fit(
+                &format_ui_text(&hints_line(), caps.ascii_only),
+                hints_area.width,
+                caps,
+            ),
+            ovpt_muted_style(caps.no_color),
+        )),
+        hints_area,
+    );
 }
 
 /// Même contenu que les panneaux, en lecture linéaire.

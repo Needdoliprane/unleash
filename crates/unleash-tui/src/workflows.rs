@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Navigation et projection des lectures Workflows (REQ-WF-001, PAR-WORKFLOWS-05).
 
+use std::collections::BTreeMap;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::Line;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -59,11 +61,29 @@ struct Project {
     name: String,
 }
 
+#[derive(Clone, Debug)]
+struct RunDetailMeta {
+    state: String,
+    mission_id: String,
+    version: String,
+    cost_summary: Option<String>,
+    last_observation: Option<String>,
+    events: Vec<RunEventEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct RunEventEntry {
+    sequence: u64,
+    event_type: String,
+    summary: String,
+}
+
 #[derive(Debug)]
 struct Detail {
     id: RunId,
     ticket: u64,
     version: Read<String>,
+    meta: Option<RunDetailMeta>,
 }
 
 #[derive(Debug)]
@@ -79,7 +99,10 @@ struct Page {
 pub(crate) struct Workflows {
     projects: Option<Read<Vec<Project>>>,
     project_selection: usize,
+    remembered_project_id: Option<ProjectId>,
+    remembered_run_id: Option<RunId>,
     page: Option<Page>,
+    run_meta_cache: BTreeMap<RunId, RunDetailMeta>,
     ticket: u64,
 }
 
@@ -100,6 +123,7 @@ impl Workflows {
     }
 
     fn request_page(&mut self, project: Project, cursor: Option<String>, transport: Transport<'_>) {
+        self.remembered_project_id = Some(project.id);
         self.ticket = self.ticket.saturating_add(1);
         let runs = send(
             transport,
@@ -122,6 +146,23 @@ impl Workflows {
         let Some(page) = &mut self.page else {
             return;
         };
+        self.remembered_run_id = Some(id);
+        let list_seed = page
+            .runs
+            .ready()
+            .and_then(|r| r.items.iter().find(|i| i.run_id == id))
+            .map(|item| RunDetailMeta {
+                state: item.state.to_string(),
+                mission_id: item.mission_id.to_string(),
+                version: sanitize_single_line(&item.workflow_version_id),
+                cost_summary: None,
+                last_observation: None,
+                events: Vec::new(),
+            });
+        let cached = self.run_meta_cache.get(&id).cloned().or(list_seed);
+        if let Some(meta) = &cached {
+            self.run_meta_cache.insert(id, meta.clone());
+        }
         self.ticket = self.ticket.saturating_add(1);
         let version = send(
             transport,
@@ -135,6 +176,24 @@ impl Workflows {
             id,
             ticket: self.ticket,
             version,
+            meta: cached,
+        });
+    }
+
+    fn request_run_events(project_id: ProjectId, run_id: RunId, transport: Transport<'_>) {
+        let Some(tx) = transport else {
+            return;
+        };
+        let mut payload = Map::new();
+        payload.insert(
+            String::from("aggregate_id"),
+            Value::String(run_id.to_string()),
+        );
+        payload.insert(String::from("page_size"), Value::from(20u64));
+        let _ = tx.try_send(BackendCommand::Query {
+            operation: OperationName::SearchEvents,
+            project_id: Some(project_id),
+            payload,
         });
     }
 
@@ -155,7 +214,14 @@ impl Workflows {
                 project_choices(&value).map(|choices| (choices, cursor))
             }));
         if let Some(choices) = projects.ready() {
-            self.project_selection = self.project_selection.min(choices.len().saturating_sub(1));
+            if let Some(id) = self.remembered_project_id
+                && let Some(pos) = choices.iter().position(|p| p.id == id)
+            {
+                self.project_selection = pos;
+            } else {
+                self.project_selection =
+                    self.project_selection.min(choices.len().saturating_sub(1));
+            }
         }
         cursor
     }
@@ -165,25 +231,187 @@ impl Workflows {
         ticket: u64,
         result: Result<(RunPage, EventCursor), String>,
     ) -> Option<EventCursor> {
-        self.page
-            .as_mut()
-            .filter(|page| page.ticket == ticket)?
+        let page = self.page.as_mut().filter(|page| page.ticket == ticket)?;
+        let cursor = page
             .runs
-            .finish(result.map(|(page, cursor)| (page, Some(cursor))))
+            .finish(result.map(|(page, cursor)| (page, Some(cursor))));
+        if let Some(runs) = page.runs.ready()
+            && let Some(run_id) = self.remembered_run_id
+            && let Some(pos) = runs.items.iter().position(|r| r.run_id == run_id)
+        {
+            page.selection = pos;
+        }
+        cursor
     }
 
-    pub(crate) fn detail_read(
+    pub(crate) fn detail_read_with_transport(
         &mut self,
         ticket: u64,
         result: Result<(String, EventCursor), String>,
+        transport: Transport<'_>,
     ) -> Option<EventCursor> {
-        self.page
-            .as_mut()?
+        let page = self.page.as_mut()?;
+        let detail = page
             .detail
             .as_mut()
-            .filter(|detail| detail.ticket == ticket)?
+            .filter(|detail| detail.ticket == ticket)?;
+        let cursor = detail
             .version
-            .finish(result.map(|(version, cursor)| (version, Some(cursor))))
+            .finish(result.map(|(version, cursor)| (version, Some(cursor))));
+        if let Some(version) = detail.version.ready() {
+            let meta = detail.meta.get_or_insert_with(|| RunDetailMeta {
+                state: String::from("inconnu"),
+                mission_id: String::from("-"),
+                version: version.clone(),
+                cost_summary: None,
+                last_observation: None,
+                events: Vec::new(),
+            });
+            meta.version = sanitize_single_line(version);
+            self.run_meta_cache.insert(detail.id, meta.clone());
+            Self::request_run_events(page.project.id, detail.id, transport);
+        }
+        cursor
+    }
+
+    pub(crate) fn apply_query_answered(&mut self, operation: OperationName, result: &Value) {
+        match operation {
+            OperationName::GetRun => self.apply_run_detail_query(result),
+            OperationName::SearchEvents => self.apply_run_events_query(result),
+            _ => {}
+        }
+    }
+
+    fn apply_run_detail_query(&mut self, result: &Value) {
+        let Some(rid) = result
+            .get("run_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<RunId>().ok())
+        else {
+            return;
+        };
+        let existing = self.run_meta_cache.get(&rid).cloned();
+        let mut meta = existing.unwrap_or_else(|| RunDetailMeta {
+            state: String::from("inconnu"),
+            mission_id: String::from("-"),
+            version: String::from("-"),
+            cost_summary: None,
+            last_observation: None,
+            events: Vec::new(),
+        });
+        if let Some(st) = result.get("state").and_then(Value::as_str) {
+            meta.state = sanitize_single_line(st);
+        }
+        if let Some(mid) = result.get("mission_id").and_then(Value::as_str) {
+            meta.mission_id = sanitize_single_line(mid);
+        }
+        if let Some(ver) = result.get("workflow_version_id").and_then(Value::as_str) {
+            meta.version = sanitize_single_line(ver);
+        }
+        if let Some(cost) = result.get("cost_summary").and_then(Value::as_str) {
+            meta.cost_summary = Some(sanitize_single_line(cost));
+        }
+        self.run_meta_cache.insert(rid, meta.clone());
+        if let Some(page) = &mut self.page
+            && let Some(detail) = &mut page.detail
+            && detail.id == rid
+        {
+            detail.meta = Some(meta);
+        }
+    }
+
+    fn apply_run_events_query(&mut self, result: &Value) {
+        let Some(arr) = result.get("items").and_then(Value::as_array) else {
+            return;
+        };
+        let active_run = self
+            .page
+            .as_ref()
+            .and_then(|p| p.detail.as_ref().map(|d| d.id));
+        let mut grouped: BTreeMap<RunId, Vec<RunEventEntry>> = BTreeMap::new();
+        let mut latest_costs: BTreeMap<RunId, (u64, String)> = BTreeMap::new();
+        for ev in arr {
+            let target_rid = ev
+                .get("aggregate_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<RunId>().ok())
+                .or(active_run);
+            let Some(rid) = target_rid else {
+                continue;
+            };
+            let seq = ev.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+            let event_type = ev
+                .get("event_type")
+                .and_then(Value::as_str)
+                .map_or_else(|| String::from("Event"), sanitize_single_line);
+            let summary = ev
+                .get("payload")
+                .and_then(|p| {
+                    p.get("summary")
+                        .or_else(|| p.get("message"))
+                        .or_else(|| p.get("reason"))
+                        .and_then(Value::as_str)
+                })
+                .map_or_else(String::new, sanitize_single_line);
+            if let Some(cost) = ev
+                .get("payload")
+                .and_then(|p| p.get("cost_summary"))
+                .and_then(Value::as_str)
+                && latest_costs.get(&rid).is_none_or(|(s, _)| seq >= *s)
+            {
+                latest_costs.insert(rid, (seq, sanitize_single_line(cost)));
+            }
+            grouped.entry(rid).or_default().push(RunEventEntry {
+                sequence: seq,
+                event_type,
+                summary,
+            });
+        }
+        for (rid, (_, cost)) in latest_costs {
+            let entry = self
+                .run_meta_cache
+                .entry(rid)
+                .or_insert_with(|| RunDetailMeta {
+                    state: String::from("inconnu"),
+                    mission_id: String::from("-"),
+                    version: String::from("-"),
+                    cost_summary: None,
+                    last_observation: None,
+                    events: Vec::new(),
+                });
+            entry.cost_summary = Some(cost);
+        }
+        for (rid, mut evs) in grouped {
+            evs.sort_by_key(|e| std::cmp::Reverse(e.sequence));
+            let last_obs = evs.iter().max_by_key(|e| e.sequence).map(|e| {
+                if e.summary.is_empty() {
+                    e.event_type.clone()
+                } else {
+                    format!("{} ({})", e.event_type, e.summary)
+                }
+            });
+            let meta = self
+                .run_meta_cache
+                .entry(rid)
+                .or_insert_with(|| RunDetailMeta {
+                    state: String::from("inconnu"),
+                    mission_id: String::from("-"),
+                    version: String::from("-"),
+                    cost_summary: None,
+                    last_observation: None,
+                    events: Vec::new(),
+                });
+            meta.events = evs;
+            if let Some(obs) = last_obs {
+                meta.last_observation = Some(obs);
+            }
+            if let Some(page) = &mut self.page
+                && let Some(detail) = &mut page.detail
+                && detail.id == rid
+            {
+                detail.meta = Some(meta.clone());
+            }
+        }
     }
 
     pub(crate) fn disconnect(&mut self, reason: &str) {
@@ -203,6 +431,9 @@ impl Workflows {
             if page.detail.is_none() {
                 let length = page.runs.ready().map_or(0, |value| value.items.len());
                 move_index(&mut page.selection, length, down);
+                if let Some(item) = page.runs.ready().and_then(|r| r.items.get(page.selection)) {
+                    self.remembered_run_id = Some(item.run_id);
+                }
             }
         } else {
             let length = self
@@ -211,6 +442,14 @@ impl Workflows {
                 .and_then(Read::ready)
                 .map_or(0, Vec::len);
             move_index(&mut self.project_selection, length, down);
+            if let Some(project) = self
+                .projects
+                .as_ref()
+                .and_then(Read::ready)
+                .and_then(|p| p.get(self.project_selection))
+            {
+                self.remembered_project_id = Some(project.id);
+            }
         }
     }
 
@@ -273,6 +512,15 @@ impl Workflows {
             KeyCode::Enter => self.open_selection(transport),
             KeyCode::Char('n') => self.next_page(transport),
             KeyCode::Char('r') => self.reload(transport),
+            KeyCode::Char('e' | 't') => {
+                if let Some(page) = &self.page
+                    && let Some(detail) = &page.detail
+                {
+                    Self::request_run_events(page.project.id, detail.id, transport);
+                } else {
+                    return false;
+                }
+            }
             KeyCode::Esc => {
                 if let Some(page) = &mut self.page
                     && page.detail.take().is_none()
@@ -325,17 +573,45 @@ impl Page {
         ))];
         if let Some(detail) = &self.detail {
             lines.push(Line::from(format!("Run : {}", detail.id)));
-            lines.push(Line::from("Échap : retour aux runs"));
+            lines.push(Line::from("Échap : retour aux runs · e/t : SearchEvents"));
             match &detail.version {
                 Read::Pending => lines.push(Line::from("Lecture du run…")),
                 Read::Failed(reason) => {
                     lines.push(error_line("Lecture du run impossible", reason, width));
                     lines.push(Line::from("r : réessayer"));
                 }
-                Read::Ready(version) => lines.push(Line::from(format!(
-                    "Version engagée : {}",
-                    sanitize_single_line(version)
-                ))),
+                Read::Ready(version) => {
+                    lines.push(Line::from(format!(
+                        "Version engagée : {}",
+                        sanitize_single_line(version)
+                    )));
+                    if let Some(meta) = &detail.meta {
+                        let obs = meta
+                            .last_observation
+                            .as_deref()
+                            .unwrap_or("aucune observation lue");
+                        let cost = meta.cost_summary.as_deref().unwrap_or("Coût inconnu");
+                        lines.push(Line::from(format!(
+                            "{} · mission {} · version {}",
+                            meta.state, meta.mission_id, meta.version
+                        )));
+                        lines.push(Line::from(format!("Dernière observation : {obs}")));
+                        lines.push(Line::from(fit(&format!("Coût : {cost}"), width)));
+                        for ev in meta.events.iter().take(rows.saturating_sub(5).max(3)) {
+                            let suffix = if ev.summary.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {}", ev.summary)
+                            };
+                            lines.push(Line::from(fit(
+                                &format!("  #{} {}{suffix}", ev.sequence, ev.event_type),
+                                width,
+                            )));
+                        }
+                    } else {
+                        lines.push(Line::from("Coût : Coût inconnu"));
+                    }
+                }
             }
             return lines;
         }

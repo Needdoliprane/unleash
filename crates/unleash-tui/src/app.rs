@@ -241,6 +241,17 @@ fn handle_palette_key(
                     return;
                 }
                 if op.kind() == OperationKind::Command {
+                    if op == OperationName::ReviseProject
+                        && let Some(pid) = state.spaces.overview.selected_project
+                        && let Some(tx) = backend_tx
+                        && matches!(state.connection, ConnectionBanner::Connected { .. })
+                    {
+                        let _ = tx.try_send(BackendCommand::Query {
+                            operation: OperationName::GetProject,
+                            project_id: Some(pid),
+                            payload: serde_json::Map::new(),
+                        });
+                    }
                     if let Some(drawer) =
                         spaces::command_form::CommandFormState::open_operation(state, op)
                     {
@@ -283,7 +294,8 @@ fn dispatch_palette_query(
         OperationName::GetDaemonStatus
         | OperationName::GetHealth
         | OperationName::ReadGuardHealth
-        | OperationName::InspectRecovery => {
+        | OperationName::InspectRecovery
+        | OperationName::ListConnectorAccounts => {
             let _ = tx.try_send(BackendCommand::Query {
                 operation: op,
                 project_id: None,
@@ -308,7 +320,6 @@ fn dispatch_palette_query(
         | OperationName::ListGuidedTemplates
         | OperationName::ListDependencies
         | OperationName::ListReports
-        | OperationName::ListConnectorAccounts
         | OperationName::SearchAutomations
         | OperationName::SearchSkills
         | OperationName::SearchRoles
@@ -653,9 +664,9 @@ pub fn apply_backend_update_with_transport(
         }
         BackendUpdate::WorkflowProjects { result } => state.workflows.projects_read(result),
         BackendUpdate::WorkflowPage { ticket, result } => state.workflows.page_read(ticket, result),
-        BackendUpdate::WorkflowDetail { ticket, result } => {
-            state.workflows.detail_read(ticket, result)
-        }
+        BackendUpdate::WorkflowDetail { ticket, result } => state
+            .workflows
+            .detail_read_with_transport(ticket, result, backend_tx),
         BackendUpdate::Disconnected { reason } => {
             state.authority_generation = None;
             state.workflows.disconnect(&reason);
@@ -671,6 +682,14 @@ pub fn apply_backend_update_with_transport(
             None
         }
         other => {
+            if let BackendUpdate::QueryAnswered {
+                operation: operation @ (OperationName::GetRun | OperationName::SearchEvents),
+                ref result,
+                ..
+            } = other
+            {
+                state.workflows.apply_query_answered(operation, result);
+            }
             spaces::apply_update(state, other, backend_tx);
             None
         }
