@@ -3567,7 +3567,6 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
     let (project, contract_digest, exp_json, sealed_binding, bind_ev_id, inv_id, attempt_id) =
         tokio::task::spawn_blocking(move || {
             let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
-            let mut contract_digest = Sha256Digest::from_bytes(b"init");
             let (fixture, create_run_cmd, caller) =
                 workflow_run::prepare_with_role_and_entry_documents(
                     cfg,
@@ -3594,12 +3593,47 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
                             "la fixture doit déclarer worktree_required=false pour attestation locale"
                         );
                     },
-                    |skill, profile| {
-                        configure_truth_rules_with_policies(skill, profile, "block", "block");
-                        contract_digest = canonical_sha256(profile).unwrap();
-                    },
+                    |_, _| {},
                 );
             let project = create_run_cmd.project_id.unwrap();
+            let truth_contract = json!({
+                "contract_id": "contract.truth",
+                "version": 1,
+                "rules": [
+                    {
+                        "id": "tests-required",
+                        "validator": "test_execution_matches",
+                        "phase": "completion",
+                        "severity": "required",
+                        "on_unknown": "block",
+                        "parameters": {
+                            "observation_pointer": "/output/observation_id",
+                            "expectation_slot": "workspace-tests"
+                        }
+                    },
+                    {
+                        "id": "claim-truth",
+                        "validator": "claim_predicate_matches",
+                        "phase": "completion",
+                        "severity": "required",
+                        "on_unknown": "block",
+                        "parameters": {
+                            "claim_pointer": "/output/claim_id",
+                            "expectation_slot": "workspace-tests",
+                            "predicate_ref": {"id": "test.expectation_satisfied", "version": 1}
+                        }
+                    }
+                ]
+            });
+            let contract_digest = workflow_run::publish_scoped_fixture_version(
+                &fixture,
+                caller.actor_id.as_str(),
+                "contract",
+                ("project", &project.to_string()),
+                "contract.truth",
+                ("contract-truth-v1", 1),
+                &truth_contract,
+            );
             let prepared = fixture
                 .store
                 .create_prepared_workflow_run(create_run_cmd, caller.clone())
@@ -3825,7 +3859,7 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
                 "version": 1,
                 "authority_ref": {
                     "kind": "contract",
-                    "id": "contract.fixture",
+                    "id": "contract.truth",
                     "version": 1,
                     "sha256": contract_digest.hex(),
                 },
@@ -3856,7 +3890,7 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
                         "expectation": exp_val,
                         "rule_ids": ["tests-required", "claim-truth"],
                         "contract_ref": {
-                            "id": "contract.fixture",
+                            "id": "contract.truth",
                             "version": 1,
                             "sha256": contract_digest.hex(),
                         },
@@ -4211,7 +4245,7 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
         &mut harness,
         &seq,
         project,
-        json!({"kind": "contract", "id": "contract.fixture", "version": "1"}),
+        json!({"kind": "contract", "id": "contract.truth", "version": "1"}),
         "satisfied",
         vec![obs_ev_id],
         vec![claim_ev_id],

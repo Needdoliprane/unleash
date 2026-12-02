@@ -3336,6 +3336,7 @@ async fn cmd_record_observation(
                 payload.action_id,
                 cmd_clone.project_id,
                 allowed.as_ref(),
+                false,
             )?;
             let cas_live: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM object_records WHERE object_hash = ?1 AND state = 'live')",
@@ -3468,6 +3469,7 @@ async fn cmd_record_observation(
                 payload.action_id,
                 cmd_clone.project_id,
                 allowed.as_ref(),
+                false,
             )?;
             if let Some((ref doc_action_id, ref binding_id, kind_label)) = pre_dispatch_anchor {
                 verify_f008_obs_action_or_pre_dispatch_seal_conn(
@@ -3738,6 +3740,7 @@ async fn cmd_record_judgment(
                 payload.action_id,
                 cmd_clone.project_id,
                 allowed.as_ref(),
+                true,
             )?;
             let verified = verify_judgment_evidence_inputs_conn(
                 conn,
@@ -3745,6 +3748,7 @@ async fn cmd_record_judgment(
                 &actor_ref,
                 &payload,
                 anchor_proj,
+                cmd_clone.project_id,
                 run,
                 daemon.stream_id,
                 allowed.as_ref(),
@@ -3834,6 +3838,7 @@ async fn cmd_record_judgment(
                 payload.action_id,
                 cmd_clone.project_id,
                 allowed.as_ref(),
+                true,
             )?;
             let tx_verified = verify_judgment_evidence_inputs_conn(
                 tx,
@@ -3841,6 +3846,7 @@ async fn cmd_record_judgment(
                 &actor_ref,
                 &payload,
                 anchor_tx_proj,
+                cmd_clone.project_id,
                 tx_run,
                 daemon.stream_id,
                 allowed.as_ref(),
@@ -8153,6 +8159,7 @@ fn verify_observation_or_judgment_anchor_conn(
     action_id: Option<ActionId>,
     cmd_project: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
+    defer_unbound_visibility: bool,
 ) -> Result<(Option<ProjectId>, Option<RunId>), StoreError> {
     if let Some(ep) = cmd_project
         && allowed.is_some_and(|set| !set.contains(&ep))
@@ -8230,12 +8237,14 @@ fn verify_observation_or_judgment_anchor_conn(
         )));
     }
     let resolved_project = run_project.or(action_project);
-    enforce_target_project_visibility(
-        resolved_project,
-        cmd_project,
-        allowed,
-        "ancrage hors périmètre projet",
-    )?;
+    if !(defer_unbound_visibility && run_id.is_none() && action_id.is_none()) {
+        enforce_target_project_visibility(
+            resolved_project,
+            cmd_project,
+            allowed,
+            "ancrage hors périmètre projet",
+        )?;
+    }
     Ok((resolved_project, effective_run))
 }
 
@@ -8733,6 +8742,44 @@ fn verify_inferred_run_project_conn(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "Validation finale de cohérence run/projet/visibilité et scope_id sur jugement"
+)]
+fn finalize_inferred_judgment_scope_conn(
+    conn: &Connection,
+    resolved_project: Option<ProjectId>,
+    cmd_project: Option<ProjectId>,
+    effective_run: Option<RunId>,
+    inferred_run: Option<RunId>,
+    expected_proj: &mut JudgmentProjectScope,
+    payload: &RecordJudgmentPayload,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Option<ProjectId>, StoreError> {
+    verify_inferred_run_project_conn(conn, effective_run, inferred_run, expected_proj, allowed)?;
+    let inferred_project = match *expected_proj {
+        JudgmentProjectScope::Scoped(pid) => pid.or(resolved_project),
+        JudgmentProjectScope::Unbound => resolved_project,
+    };
+    enforce_target_project_visibility(
+        inferred_project,
+        cmd_project,
+        allowed,
+        "ancrage hors périmètre projet",
+    )?;
+    if let (Some(ip), Ok(scope_pid)) = (
+        inferred_project,
+        payload.subject.scope_id.parse::<ProjectId>(),
+    ) && scope_pid != ip
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+            message: String::from("subject.scope_id diverge du projet des preuves du jugement"),
+        });
+    }
+    Ok(inferred_project)
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "Validation structurale complète + vérification F008 de vérité sur une lecture/transaction"
 )]
 fn verify_judgment_evidence_inputs_conn(
@@ -8741,6 +8788,7 @@ fn verify_judgment_evidence_inputs_conn(
     judge_actor_ref: &str,
     payload: &RecordJudgmentPayload,
     resolved_project: Option<ProjectId>,
+    cmd_project: Option<ProjectId>,
     effective_run: Option<RunId>,
     daemon_stream_id: StreamId,
     allowed: Option<&HashSet<ProjectId>>,
@@ -8793,21 +8841,16 @@ fn verify_judgment_evidence_inputs_conn(
         JudgmentRunScope::Scoped(rid) => rid.or(effective_run),
         JudgmentRunScope::Unbound => effective_run,
     };
-    verify_inferred_run_project_conn(conn, effective_run, inferred_run, &mut expected_proj, allowed)?;
-    let inferred_project = match expected_proj {
-        JudgmentProjectScope::Scoped(pid) => pid.or(resolved_project),
-        JudgmentProjectScope::Unbound => resolved_project,
-    };
-    if let (Some(ip), Ok(scope_pid)) = (
-        inferred_project,
-        payload.subject.scope_id.parse::<ProjectId>(),
-    ) && scope_pid != ip
-    {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
-            message: String::from("subject.scope_id diverge du projet des preuves du jugement"),
-        });
-    }
+    let inferred_project = finalize_inferred_judgment_scope_conn(
+        conn,
+        resolved_project,
+        cmd_project,
+        effective_run,
+        inferred_run,
+        &mut expected_proj,
+        payload,
+        allowed,
+    )?;
     let contract_ref = verify_judgment_contract_ref_conn(
         conn,
         artifacts_dir,
