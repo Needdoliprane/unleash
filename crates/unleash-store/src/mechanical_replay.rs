@@ -255,7 +255,7 @@ impl UnleashStore {
     /// déclare `model_policy='forbidden'` et au moins un worker de replay non terminé.
     ///
     /// # Errors
-    /// Retourne [`StoreError`] en cas d'erreur de lecture SQLite ou CAS.
+    /// Retourne [`StoreError`] en cas d'erreur de lecture `SQLite` ou CAS.
     pub fn list_active_mechanical_replay_runs(&self) -> Result<Vec<RunId>, StoreError> {
         let cfg = self.config().clone();
         self.read_snapshot(|conn, _| {
@@ -664,10 +664,6 @@ impl UnleashStore {
     ///
     /// # Errors
     /// Retourne [`StoreError`] si la transition ou la mise à jour échoue.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Transition transactionnelle complète d'échec ou blocage mécanique"
-    )]
     pub fn fail_or_block_mechanical_replay_run(
         &self,
         run_id: RunId,
@@ -747,14 +743,15 @@ fn stage_replay_evidence_object(
     let Some((handle, staged_daemon)) = prepared else {
         return Ok(None);
     };
-    if !handle.already_live && handle.is_physical_writer {
-        if let Err(err) = (|| -> Result<(), StoreError> {
+    if !handle.already_live
+        && handle.is_physical_writer
+        && let Err(err) = (|| -> Result<(), StoreError> {
             write_prepared_object_bytes_to_disk(cfg, &handle, &payload_bytes)?;
             verify_object_file_before_publish(cfg, &handle.relative_path, handle.object_hash)
-        })() {
-            let _ = store.release_pin(&handle.pin_id);
-            return Err(err);
-        }
+        })()
+    {
+        let _ = store.release_pin(&handle.pin_id);
+        return Err(err);
     }
     let pub_req = PublishObjectReferenceRequest {
         pin_id: handle.pin_id.clone(),
@@ -1374,6 +1371,17 @@ fn tx_commit_replay_checkpoint(
     }
     crate::admission::record_checkpoint(tx, now, obs)?;
     let cursor = crate::admission::complete_checkpoint(tx, cfg, now, reservation_id, reason)?;
+    tx_transition_checkpoint_run_state(tx, cfg, now, run_id, pause_requested, cursor)
+}
+
+fn tx_transition_checkpoint_run_state(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    run_id: RunId,
+    pause_requested: bool,
+    fallback_cursor: EventCursor,
+) -> Result<EventCursor, StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
     let run_row: (String, i64, String) = tx.query_row(
         "SELECT r.state, r.revision, m.project_id
@@ -1444,7 +1452,7 @@ fn tx_commit_replay_checkpoint(
             &json!({ "run_id": run_id, "state": "cancelled", "ended_at_ms": now }),
         );
     }
-    Ok(cursor)
+    Ok(fallback_cursor)
 }
 
 fn tx_recover_or_requeue_worker(
@@ -1694,43 +1702,7 @@ fn tx_complete_replay_run(
             done: unleash_domain::GuardTruth::True,
         },
     )?;
-
-    if let Some((item_count, next_index, batch_start, phase)) = tx
-        .query_row(
-            "SELECT item_count, next_index, batch_start, phase
-             FROM for_each_cursors WHERE step_id = ?1",
-            [&row.step_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            },
-        )
-        .optional()?
-        && (next_index != item_count || batch_start != item_count || phase != "body")
-    {
-        return Err(invalid(
-            "clôture du run refusée : le curseur for_each n'est pas terminé",
-        ));
-    }
-    let bad_actions: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM actions
-            WHERE run_id = ?1
-              AND state IN ('dispatching', 'in_flight', 'cancel_requested', 'outcome_unknown', 'observed_failure')
-              AND disposition IS NULL
-        )",
-        [&run_str],
-        |r| r.get(0),
-    )?;
-    if bad_actions {
-        return Err(invalid(
-            "clôture du run refusée : actions non réussies ou non résolues",
-        ));
-    }
+    tx_verify_complete_replay_preconditions(tx, &run_str, &row.step_id)?;
 
     let next_worker_rev =
         Revision::new(u64::try_from(row.worker_rev).unwrap_or(0).saturating_add(1));
@@ -2409,9 +2381,52 @@ fn read_replay_actions_conn(
         .collect()
 }
 
+fn tx_verify_complete_replay_preconditions(
+    tx: &Transaction<'_>,
+    run_str: &str,
+    step_id: &str,
+) -> Result<(), StoreError> {
+    if let Some((item_count, next_index, batch_start, phase)) = tx
+        .query_row(
+            "SELECT item_count, next_index, batch_start, phase
+             FROM for_each_cursors WHERE step_id = ?1",
+            [step_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        && (next_index != item_count || batch_start != item_count || phase != "body")
+    {
+        return Err(invalid(
+            "clôture du run refusée : le curseur for_each n'est pas terminé",
+        ));
+    }
+    let bad_actions: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM actions
+            WHERE run_id = ?1
+              AND state IN ('dispatching', 'in_flight', 'cancel_requested', 'outcome_unknown', 'observed_failure')
+              AND disposition IS NULL
+        )",
+        [run_str],
+        |r| r.get(0),
+    )?;
+    if bad_actions {
+        return Err(invalid(
+            "clôture du run refusée : actions non réussies ou non résolues",
+        ));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "Avancement atomique du curseur for_each et émission de ForEachItemCompleted / ForEachBatchCompleted"
 )]
 fn advance_cursor_item_tx(

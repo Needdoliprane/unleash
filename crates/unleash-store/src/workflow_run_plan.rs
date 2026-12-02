@@ -666,7 +666,28 @@ pub(crate) fn resolve_automation_version(
     require_live_object_record(conn, driver_manifest_hash)?;
     require_live_object_record(conn, contract_manifest_hash)?;
     let wf_content_hash = workflow_hash(conn, &workflow_version_id, false)?;
+    let (data_content_hash, row_count) =
+        resolve_automation_data_revision(conn, project, data_revision_ref)?;
+    let workflow: Value = read_document(conn, config, wf_content_hash)?;
+    verify_automation_workflow_bounds(&workflow, mode_str, row_count)?;
 
+    Ok(ResolvedAutomationRun {
+        automation_version_id,
+        data_revision_id: data_revision_ref.to_owned(),
+        automation_mode: mode_str.to_owned(),
+        model_policy,
+        workflow_version_id,
+        driver_manifest_hash,
+        contract_manifest_hash,
+        data_content_hash,
+    })
+}
+
+fn resolve_automation_data_revision(
+    conn: &Connection,
+    project: ProjectId,
+    data_revision_ref: &str,
+) -> Result<(Sha256Digest, u64), StoreError> {
     let dr_row: Option<(String, String, i64, Option<String>)> = conn
         .query_row(
             "SELECT sb.project_id, adr.content_hash, adr.row_count, adr.validation_report_id
@@ -709,20 +730,7 @@ pub(crate) fn resolve_automation_version(
             });
         }
     }
-
-    let workflow: Value = read_document(conn, config, wf_content_hash)?;
-    verify_automation_workflow_bounds(&workflow, mode_str, row_count)?;
-
-    Ok(ResolvedAutomationRun {
-        automation_version_id,
-        data_revision_id: data_revision_ref.to_owned(),
-        automation_mode: mode_str.to_owned(),
-        model_policy,
-        workflow_version_id,
-        driver_manifest_hash,
-        contract_manifest_hash,
-        data_content_hash,
-    })
+    Ok((data_content_hash, row_count))
 }
 
 fn require_live_object_record(conn: &Connection, hash: Sha256Digest) -> Result<(), StoreError> {
@@ -2125,48 +2133,7 @@ fn compute_json_node_activations(node: &Value, row_count: Option<u64>) -> Result
                 .unwrap_or(0);
             1_u64.saturating_add(iters.saturating_mul(body_cost))
         }
-        "for_each" => {
-            let max_items = node
-                .get("max_items")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| invalid("for_each missing max_items"))?;
-            let batch_size = node
-                .get("batch_size")
-                .and_then(Value::as_u64)
-                .filter(|&b| b > 0)
-                .ok_or_else(|| invalid("for_each missing valid batch_size"))?;
-            let effective_n = match row_count {
-                Some(n) => {
-                    if n > max_items {
-                        return Err(StoreError::ContractViolation {
-                            reason: Some(ReasonCode::ContractRejected),
-                            message: format!(
-                                "data revision row count ({n}) exceeds for_each.max_items ({max_items})"
-                            ),
-                        });
-                    }
-                    n
-                }
-                None => max_items,
-            };
-            let body_cost = node
-                .get("body")
-                .map(|b| compute_json_node_activations(b, None))
-                .transpose()?
-                .unwrap_or(0);
-            let after_cost = match node.get("after_batch") {
-                Some(after) => compute_json_node_activations(after, None)?,
-                None => 0,
-            };
-            let batches = if effective_n == 0 {
-                0
-            } else {
-                effective_n.div_ceil(batch_size)
-            };
-            1_u64
-                .saturating_add(effective_n.saturating_mul(body_cost))
-                .saturating_add(batches.saturating_mul(after_cost))
-        }
+        "for_each" => compute_for_each_json_activations(node, row_count)?,
         _ => return Err(invalid("unsupported workflow node kind")),
     };
     if bound > 100_000 {
@@ -2176,6 +2143,52 @@ fn compute_json_node_activations(node: &Value, row_count: Option<u64>) -> Result
         });
     }
     Ok(bound)
+}
+
+fn compute_for_each_json_activations(
+    node: &Value,
+    row_count: Option<u64>,
+) -> Result<u64, StoreError> {
+    let max_items = node
+        .get("max_items")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("for_each missing max_items"))?;
+    let batch_size = node
+        .get("batch_size")
+        .and_then(Value::as_u64)
+        .filter(|&b| b > 0)
+        .ok_or_else(|| invalid("for_each missing valid batch_size"))?;
+    let effective_n = match row_count {
+        Some(n) => {
+            if n > max_items {
+                return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ContractRejected),
+                    message: format!(
+                        "data revision row count ({n}) exceeds for_each.max_items ({max_items})"
+                    ),
+                });
+            }
+            n
+        }
+        None => max_items,
+    };
+    let body_cost = node
+        .get("body")
+        .map(|b| compute_json_node_activations(b, None))
+        .transpose()?
+        .unwrap_or(0);
+    let after_cost = match node.get("after_batch") {
+        Some(after) => compute_json_node_activations(after, None)?,
+        None => 0,
+    };
+    let batches = if effective_n == 0 {
+        0
+    } else {
+        effective_n.div_ceil(batch_size)
+    };
+    Ok(1_u64
+        .saturating_add(effective_n.saturating_mul(body_cost))
+        .saturating_add(batches.saturating_mul(after_cost)))
 }
 
 fn evaluate_entry_contract(

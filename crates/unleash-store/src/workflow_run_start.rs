@@ -455,22 +455,13 @@ fn record_start(
             Some(now.as_i64()),
         ),
     };
-    tx.execute(
-        "UPDATE workflow_runs
-            SET state=?1,revision=?2,started_at_ms=?3,ended_at_ms=COALESCE(?4,ended_at_ms),
-                max_step_activations=?5,step_activations_used=?6
-          WHERE run_id=?7",
-        params![
-            next.to_string(),
-            revision_i64,
-            now.as_i64(),
-            ended_at,
-            entry.max_step_activations,
-            entry.activations,
-            id.to_string(),
-        ],
-    )?;
     let due = deadline(now, entry.max_duration_seconds)?;
+    persist_started_run_row(
+        tx,
+        now,
+        (id, next, revision, revision_i64, ended_at),
+        (entry.max_step_activations, entry.activations),
+    )?;
     events.push(run_event(
         "RunStarted",
         envelope,
@@ -521,6 +512,36 @@ fn record_start(
     };
     events.push(next_event);
     Ok(revision)
+}
+
+fn persist_started_run_row(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    (id, next, _revision, revision_i64, ended_at): (
+        RunId,
+        unleash_domain::RunState,
+        Revision,
+        i64,
+        Option<i64>,
+    ),
+    (max_step_activations, step_activations_used): (u64, u64),
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE workflow_runs
+            SET state=?1,revision=?2,started_at_ms=?3,ended_at_ms=COALESCE(?4,ended_at_ms),
+                max_step_activations=?5,step_activations_used=?6
+          WHERE run_id=?7",
+        params![
+            next.to_string(),
+            revision_i64,
+            now.as_i64(),
+            ended_at,
+            max_step_activations,
+            step_activations_used,
+            id.to_string(),
+        ],
+    )?;
+    Ok(())
 }
 
 fn record_mechanical_start(

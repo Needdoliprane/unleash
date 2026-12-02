@@ -1619,27 +1619,11 @@ fn summarize_currency_cost_rows(
     )
 }
 
-fn capture_report_snapshot_conn(
+fn collect_evidence_counts_and_missing(
     conn: &Connection,
-    report_id: Uuid,
+    proj: Option<&str>,
     req: &CreateReportSnapshotRequest,
-) -> Result<CapturedReportData, StoreError> {
-    let daemon = read_daemon_state_conn(conn)?;
-    let max_seq: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
-        [daemon.stream_id.to_string()],
-        |r| r.get(0),
-    )?;
-    let as_of_sequence = Sequence::new(u64::try_from(max_seq).unwrap_or(0));
-
-    let policy_rev: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(revision), 0) FROM security_policies",
-        [],
-        |r| r.get(0),
-    )?;
-    let access_policy_revision = Revision::new(u64::try_from(policy_rev).unwrap_or(0));
-
-    let proj = req.project_id.map(|id| id.to_string());
+) -> Result<(i64, i64, i64, Vec<MissingSourceEntry>), StoreError> {
     let count_sql = format!(
         "SELECT COUNT(*) {EVIDENCE_SCOPE_JOIN_AND_WHERE} AND e.kind = ?4 AND e.availability = 'available'"
     );
@@ -1676,6 +1660,32 @@ fn capture_report_snapshot_conn(
             reason: avail,
         });
     }
+    Ok((obs_count, claim_count, judgment_count, missing_sources))
+}
+
+fn capture_report_snapshot_conn(
+    conn: &Connection,
+    report_id: Uuid,
+    req: &CreateReportSnapshotRequest,
+) -> Result<CapturedReportData, StoreError> {
+    let daemon = read_daemon_state_conn(conn)?;
+    let max_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
+        [daemon.stream_id.to_string()],
+        |r| r.get(0),
+    )?;
+    let as_of_sequence = Sequence::new(u64::try_from(max_seq).unwrap_or(0));
+
+    let policy_rev: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(revision), 0) FROM security_policies",
+        [],
+        |r| r.get(0),
+    )?;
+    let access_policy_revision = Revision::new(u64::try_from(policy_rev).unwrap_or(0));
+
+    let proj = req.project_id.map(|id| id.to_string());
+    let (obs_count, claim_count, judgment_count, missing_sources) =
+        collect_evidence_counts_and_missing(conn, proj.as_deref(), req)?;
 
     let blocking_alerts: i64 = conn.query_row(
         "SELECT COUNT(*) FROM alerts

@@ -193,6 +193,38 @@ pub(crate) fn get_run_conn(
             bundle_hash: effective_bundle_hash,
         },
     )?;
+    let (automation, for_each_cursors, replay_workers, replay_actions) =
+        load_replay_run_projection_details(conn, run)?;
+    Ok(WorkflowRunProjection {
+        run_id: run,
+        project_id: project,
+        mission_id,
+        workflow_version_id,
+        definition_hash,
+        effective_bundle_hash,
+        state,
+        revision,
+        purpose,
+        plan,
+        automation,
+        for_each_cursors,
+        replay_workers,
+        replay_actions,
+    })
+}
+
+fn load_replay_run_projection_details(
+    conn: &Connection,
+    run: RunId,
+) -> Result<
+    (
+        Option<AutomationRunMetadataProjection>,
+        Vec<ForEachCursorProjection>,
+        Vec<ReplayWorkerProjection>,
+        Vec<ReplayActionProjection>,
+    ),
+    StoreError,
+> {
     let run_str = run.to_string();
     let automation = conn
         .query_row(
@@ -285,22 +317,7 @@ pub(crate) fn get_run_conn(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(WorkflowRunProjection {
-        run_id: run,
-        project_id: project,
-        mission_id,
-        workflow_version_id,
-        definition_hash,
-        effective_bundle_hash,
-        state,
-        revision,
-        purpose,
-        plan,
-        automation,
-        for_each_cursors,
-        replay_workers,
-        replay_actions,
-    })
+    Ok((automation, for_each_cursors, replay_workers, replay_actions))
 }
 
 /// Length, in bytes, of a run page cursor before its hexadecimal rendering.
