@@ -504,7 +504,7 @@ fn route_mock_provider(
             return (code, body);
         }
         let form = parse_query_params(&format!("?{}", req.body));
-        let grant_type = form.get("grant_type").map(String::as_str).unwrap_or("");
+        let grant_type = form.get("grant_type").map_or("", String::as_str);
         let is_google = path.starts_with("/google/");
         let expected_client = if is_google {
             &st.google_aud
@@ -1728,6 +1728,7 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     let m_acc = Uuid::from_u128(0xD100_0004);
     let m_mis = Uuid::from_u128(0xD100_0005);
 
+    let n_issuer = format!("{}/notion/v1", mock.base_url);
     let accounts = [
         (
             g_acc.to_string(),
@@ -1762,10 +1763,10 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
             "notion",
             "internal_token",
             None,
-            "https://api.notion.com",
+            n_issuer.as_str(),
             "integration",
             "bot-notion-alice-1",
-            Some("ws-notion-1"),
+            Some("Workspace E2E"),
             r#"["read_content"]"#,
             "access_unverified",
             "sec-d-n",
@@ -2099,7 +2100,12 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         .unwrap();
     let n_proj = get_account(&mut cli, &n_acc.to_string(), 0xD023).await;
     assert_eq!(n_proj.status, ConnectorAccountState::Active);
+    assert_eq!(n_proj.principal_issuer, n_issuer);
     assert_eq!(n_proj.principal_subject_id, "bot-notion-alice-1");
+    assert_eq!(
+        n_proj.tenant_or_workspace_id.as_deref(),
+        Some("Workspace E2E")
+    );
     assert_eq!(n_proj.provider, ConnectorProviderKind::Notion);
 
     let _ = cli
