@@ -36,10 +36,15 @@ describe("Contrat IPC généré et exclusion des opérations internes worker/han
     expect(operationToTauriCommand("SendTerminalInput")).toBe("op_send_terminal_input");
   });
 
-  it("expose subscribeEvents sur Channel Tauri ordonné sans dupliquer les DTOs", async () => {
+  it("refuse sans pont Tauri hors mode démo, puis expose subscribeEvents sur Channel Tauri ordonné sans dupliquer les DTOs", async () => {
     const adapter = createTauriTransportAdapter();
+    await expect(
+      adapter.subscribeEvents({ project_id: null, aggregate_id: null, batch_limit: 50 }, () => {}),
+    ).rejects.toThrow(/Service indisponible/i);
+
+    const demoAdapter = createTauriTransportAdapter({ demoMode: true });
     const fallbackEvents: GuiStreamNotification[] = [];
-    const fallbackSub = await adapter.subscribeEvents(
+    const fallbackSub = await demoAdapter.subscribeEvents(
       { project_id: null, aggregate_id: null, batch_limit: 50 },
       (n) => fallbackEvents.push(n),
     );

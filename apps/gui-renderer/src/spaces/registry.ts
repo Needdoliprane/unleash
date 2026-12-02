@@ -909,12 +909,29 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
     ],
   },
   {
+    id: "workspaces",
+    contractId: "UI-WORKSPACES",
+    label: "Workspaces",
+    groupCountLabel: "5 PAR",
+    description:
+      "Dépôts Git, worktrees, diffs, dépendances et intégrations (blocked_target_checkout)",
+    shortcut: "2",
+    primaryComponent: "WorkspacesSpace",
+    parityGroupIds: [
+      "PAR-WORKSPACES-01",
+      "PAR-WORKSPACES-02",
+      "PAR-WORKSPACES-03",
+      "PAR-WORKSPACES-04",
+      "PAR-WORKSPACES-05",
+    ],
+  },
+  {
     id: "agents",
     contractId: "UI-AGENTS",
     label: "Agents",
     groupCountLabel: "5 PAR",
     description: "Arbre hiérarchique N+2/N+1/N, file d'invocations, contexte transmis et contrôles",
-    shortcut: "2",
+    shortcut: "3",
     primaryComponent: "AgentsSpace",
     parityGroupIds: [
       "PAR-AGENTS-01",
@@ -931,7 +948,7 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
     groupCountLabel: "5 PAR",
     description:
       "Projets, missions, fils structurés N+2/N+1, citations de preuves et décisions approuvées",
-    shortcut: "3",
+    shortcut: "4",
     primaryComponent: "MissionsSpace",
     parityGroupIds: [
       "PAR-CONVERSATIONS-01",
@@ -939,23 +956,6 @@ export const SPACE_DEFINITIONS: readonly SpaceDefinition[] = [
       "PAR-CONVERSATIONS-03",
       "PAR-CONVERSATIONS-04",
       "PAR-CONVERSATIONS-05",
-    ],
-  },
-  {
-    id: "workspaces",
-    contractId: "UI-WORKSPACES",
-    label: "Workspaces",
-    groupCountLabel: "5 PAR",
-    description:
-      "Dépôts Git, worktrees, diffs, dépendances et intégrations (blocked_target_checkout)",
-    shortcut: "4",
-    primaryComponent: "WorkspacesSpace",
-    parityGroupIds: [
-      "PAR-WORKSPACES-01",
-      "PAR-WORKSPACES-02",
-      "PAR-WORKSPACES-03",
-      "PAR-WORKSPACES-04",
-      "PAR-WORKSPACES-05",
     ],
   },
   {

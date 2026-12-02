@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
-import { decodeDaemonOverview } from "../ipc/connectedProjections";
+import {
+  decodeConnectedGoals,
+  decodeDaemonOverview,
+  type ConnectedGoalSummary,
+} from "../ipc/connectedProjections";
 import type { GuiQueryInput, SpaceId, TransportAdapter } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
-import { AutomationsSpace } from "./AutomationsSpace";
+import { AutomationsSpace, type GuidedResumeTarget } from "./AutomationsSpace";
 import { SPACE_DEFINITIONS } from "./registry";
 import {
   CommandFeedbackBox,
@@ -66,26 +70,97 @@ function decodeAlerts(value: unknown) {
   }));
 }
 
+type OverviewApprovalRow = {
+  readonly actionId: string;
+  readonly projectId: string | null;
+  readonly scopeKey: string;
+  readonly classification: string;
+  readonly approvalScope: string | null;
+  readonly reason: string;
+  readonly state: string;
+};
+
+function decodeOverviewApprovals(value: unknown): OverviewApprovalRow[] {
+  return decodeRecordList(value, ["items", "pending_unknown_actions"]).flatMap((rec) => {
+    const actionId = readOptionalString(rec, "action_id");
+    const state = readString(rec, "state", "");
+    if (!actionId || state !== "approval_required") {
+      return [];
+    }
+    return [
+      {
+        actionId,
+        projectId: readOptionalString(rec, "project_id"),
+        scopeKey: readString(rec, "scope_key", "external_effect"),
+        classification: readString(rec, "classification", "external_effect"),
+        approvalScope: readOptionalString(rec, "approval_scope"),
+        reason: readString(rec, "reason", "Approbation humaine requise"),
+        state,
+      },
+    ];
+  });
+}
+
 export function OverviewSpace({
   transport,
   daemonStatus: externalDaemonStatus,
   onNavigateSpace,
+  onOpenApprovals,
   autoLoad = true,
+  focusRequest = null,
+  refreshSignal = 0,
+  onRefresh,
   onMutation,
 }: {
   transport: TransportAdapter;
   daemonStatus?: Reading<DaemonStatusSummary>;
   onNavigateSpace: (spaceId: SpaceId) => void;
+  onOpenApprovals?: () => void;
   autoLoad?: boolean;
+  focusRequest?: { readonly target: "create_project"; readonly nonce: number } | null;
+  refreshSignal?: number;
+  onRefresh?: () => void;
   onMutation?: () => void;
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
+  const effectiveAttempt = attempt + refreshSignal;
   const [loadedExplicitly, setLoadedExplicitly] = useState(autoLoad);
   const [showGuidedSetup, setShowGuidedSetup] = useState(false);
+  const [resumeDraftTarget, setResumeDraftTarget] = useState<GuidedResumeTarget | null>(null);
   const [projectName, setProjectName] = useState("");
   const [goalTitle, setGoalTitle] = useState("");
+  const [showInlineRevise, setShowInlineRevise] = useState(false);
+  const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
+  const [editProjectName, setEditProjectName] = useState("");
+  const [editProjectDesc, setEditProjectDesc] = useState("");
+  const [editProjectWeight, setEditProjectWeight] = useState(1);
+  const [editGoalDefRef, setEditGoalDefRef] = useState("");
+  const [editGoalPolicy, setEditGoalPolicy] = useState<"mechanical" | "human" | "owner_agent">(
+    "human",
+  );
+  const [editGoalReason, setEditGoalReason] = useState("Révision depuis Vue d'ensemble");
+  const [conflictTarget, setConflictTarget] = useState<"project" | "goal" | null>(null);
+
+  const guidedHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const createProjectInputRef = useRef<HTMLInputElement | null>(null);
+  const resumeNonceRef = useRef(0);
+  const syncedProjectIdRef = useRef<string | null>(null);
+  const syncedGoalIdRef = useRef<string | null>(null);
+
   const isLoaded = loadedExplicitly || autoLoad;
+
+  useEffect(() => {
+    if (focusRequest?.target === "create_project") {
+      const input = createProjectInputRef.current;
+      if (input) {
+        input.focus();
+        if (typeof input.scrollIntoView === "function") {
+          input.scrollIntoView({ block: "center" });
+        }
+      }
+    }
+  }, [focusRequest]);
 
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
   const internalDaemonRead = useIpcRead(
@@ -93,35 +168,126 @@ export function OverviewSpace({
     "GetDaemonStatus",
     externalDaemonStatus ? null : emptyReq,
     decodeDaemonStatusSummary,
-    attempt,
+    effectiveAttempt,
   );
   const daemonRead = externalDaemonStatus ?? internalDaemonRead;
 
-  const projectsDir = useProjectDirectory(transport, null, attempt, isLoaded);
+  const projectsDir = useProjectDirectory(transport, null, effectiveAttempt, isLoaded);
+  const selectedProject = projectsDir.selectedProject;
+  const goalsReq = useMemo<GuiQueryInput | null>(
+    () =>
+      isLoaded && projectsDir.selectedProjectId
+        ? { project_id: projectsDir.selectedProjectId, payload: {} }
+        : null,
+    [isLoaded, projectsDir.selectedProjectId],
+  );
   const overviewRead = useIpcRead(
     transport,
     "GetOverview",
     isLoaded ? emptyReq : null,
     decodeDaemonOverview,
-    attempt,
+    effectiveAttempt,
   );
   const alertsRead = useIpcRead(
     transport,
     "ListAlerts",
     isLoaded ? emptyReq : null,
     decodeAlerts,
-    attempt,
+    effectiveAttempt,
+  );
+  const goalsRead = useIpcRead(
+    transport,
+    "ListGoals",
+    goalsReq,
+    decodeConnectedGoals,
+    effectiveAttempt,
+  );
+  const approvalsRead = useIpcRead(
+    transport,
+    "InspectRecovery",
+    isLoaded ? emptyReq : null,
+    decodeOverviewApprovals,
+    effectiveAttempt,
+  );
+
+  const goals = useMemo<readonly ConnectedGoalSummary[]>(() => {
+    const raw = goalsRead.state === "ready" ? goalsRead.data : (goalsRead.previousData ?? []);
+    if (!projectsDir.selectedProjectId) {
+      return raw;
+    }
+    return raw.filter((g) => !g.projectId || g.projectId === projectsDir.selectedProjectId);
+  }, [goalsRead, projectsDir.selectedProjectId]);
+  const selectedGoal = useMemo(
+    () =>
+      (selectedGoalId ? goals.find((g) => g.goalId === selectedGoalId) : undefined) ??
+      goals[0] ??
+      null,
+    [goals, selectedGoalId],
   );
 
   const refresh = useCallback(() => {
     setLoadedExplicitly(true);
     setAttempt((n) => n + 1);
+    onRefresh?.();
+  }, [onRefresh]);
+
+  const cmd = useSpaceCommand(
+    transport,
+    (operation) => {
+      if (operation === "ReviseProject" || operation === "ReviseGoal") {
+        setConflictTarget(null);
+      }
+      refresh();
+      onMutation?.();
+    },
+    (operation) => {
+      if (operation === "ReviseProject") {
+        setConflictTarget("project");
+      } else if (operation === "ReviseGoal") {
+        setConflictTarget("goal");
+      }
+    },
+  );
+
+  const syncProjectFormFields = useCallback((proj: typeof selectedProject) => {
+    syncedProjectIdRef.current = proj?.id ?? null;
+    setEditProjectName(proj?.name ?? "");
+    setEditProjectDesc(proj?.description ?? "");
+    setEditProjectWeight(proj ? proj.weight || 1 : 1);
   }, []);
 
-  const cmd = useSpaceCommand(transport, () => {
-    refresh();
-    onMutation?.();
-  });
+  const syncGoalFormFields = useCallback((goal: ConnectedGoalSummary | null) => {
+    syncedGoalIdRef.current = goal?.goalId ?? null;
+    setEditGoalDefRef(goal?.definitionRef ?? "");
+    setEditGoalPolicy(
+      goal && (goal.completionPolicy === "mechanical" || goal.completionPolicy === "owner_agent")
+        ? goal.completionPolicy
+        : "human",
+    );
+  }, []);
+
+  const openInlineRevise = useCallback(() => {
+    syncProjectFormFields(selectedProject);
+    syncGoalFormFields(selectedGoal);
+    setConflictTarget(null);
+    setShowInlineRevise(true);
+  }, [selectedGoal, selectedProject, syncGoalFormFields, syncProjectFormFields]);
+
+  useEffect(() => {
+    if (!showInlineRevise) {
+      return;
+    }
+    const nextProjectId = selectedProject?.id ?? null;
+    if (nextProjectId !== syncedProjectIdRef.current) {
+      syncProjectFormFields(selectedProject);
+      setConflictTarget((prev) => (prev === "project" ? null : prev));
+    }
+    const nextGoalId = selectedGoal?.goalId ?? null;
+    if (nextGoalId !== syncedGoalIdRef.current) {
+      syncGoalFormFields(selectedGoal);
+      setConflictTarget((prev) => (prev === "goal" ? null : prev));
+    }
+  }, [selectedGoal, selectedProject, showInlineRevise, syncGoalFormFields, syncProjectFormFields]);
 
   const handleCreateProject = async (): Promise<void> => {
     const trimmed = projectName.trim();
@@ -161,6 +327,15 @@ export function OverviewSpace({
     }
   };
 
+  const displayedOverview =
+    overviewRead.state === "ready" ? overviewRead.data : (overviewRead.previousData ?? null);
+  const overviewCountersError =
+    overviewRead.state === "error" || projectsDir.projectsRead.state === "error";
+  const isOverviewStale =
+    (overviewRead.state !== "ready" || projectsDir.projectsRead.state === "error") &&
+    displayedOverview !== null;
+  const pendingApprovals = approvalsRead.state === "ready" ? approvalsRead.data : [];
+
   return (
     <section className="panel-card space-panel" aria-labelledby={headingId}>
       <div className="panel-header">
@@ -169,7 +344,7 @@ export function OverviewSpace({
             Vue d&apos;ensemble OVPT Unleash
           </h2>
           <p className="space-subtitle">
-            Santé du daemon, admission globale 5/50, approbations, alertes et démarrage guidé Q-20.
+            Santé du daemon, admission globale 5/50, approbations, alertes et préparation guidée.
           </p>
         </div>
         <div className="header-meta">
@@ -180,15 +355,196 @@ export function OverviewSpace({
             className="control-button control-button-primary"
             aria-expanded={showGuidedSetup}
             onPress={() => {
+              if (!showGuidedSetup) {
+                setResumeDraftTarget(null);
+              }
               setShowGuidedSetup((open) => !open);
             }}
           >
-            {showGuidedSetup ? "Fermer démarrage guidé" : "Démarrage guidé Q-20"}
+            {showGuidedSetup ? "Fermer la préparation" : "Préparer une automatisation"}
           </Button>
         </div>
       </div>
 
-      <div className="space-grid">
+      {showGuidedSetup ? (
+        <AutomationsSpace
+          transport={transport}
+          projectId={projectsDir.selectedProjectId}
+          showParityDrawer={false}
+          embeddedInOverview
+          autoFocusHeading
+          headingRef={guidedHeadingRef}
+          resumeDraft={resumeDraftTarget}
+          onDraftChanged={() => {
+            setAttempt((n) => n + 1);
+          }}
+          onApplied={() => {
+            refresh();
+            onMutation?.();
+          }}
+        />
+      ) : null}
+
+      {isLoaded ? (
+        <div className="space-grid space-mt-3">
+          <section className="space-subcard" aria-label="Tâches et approbations en attente">
+            <h3>Tâches, approbations &amp; Brouillons</h3>
+            {displayedOverview ? (
+              <p className="mono space-muted" data-testid="overview-daemon-counters">
+                Projets : {String(displayedOverview.projectsCount)} · Goals actifs :{" "}
+                {String(displayedOverview.activeGoalsCount)} · Missions actives :{" "}
+                {String(displayedOverview.activeMissionsCount)} · Runs actifs :{" "}
+                {String(displayedOverview.activeRunsCount)}
+                {isOverviewStale ? " (périmé)" : ""}
+              </p>
+            ) : null}
+
+            {overviewCountersError ? (
+              <div className="space-error-box space-mt-2" role="alert">
+                <span>Compteurs indisponibles · Réessayer</span>
+                <Button className="control-button" onPress={refresh}>
+                  Réessayer
+                </Button>
+              </div>
+            ) : null}
+
+            {displayedOverview ? (
+              <>
+                {displayedOverview.pendingTasks.length === 0 &&
+                displayedOverview.guidedSetupDrafts.length === 0 &&
+                pendingApprovals.length === 0 ? (
+                  <p className="space-empty-note">
+                    Aucune tâche, approbation ou brouillon guidé en attente.
+                  </p>
+                ) : null}
+                {pendingApprovals.length > 0 ? (
+                  <ul className="space-list space-mt-2">
+                    {pendingApprovals.map((app) => {
+                      const projMatch = app.projectId
+                        ? projectsDir.projects.find((p) => p.id === app.projectId)
+                        : undefined;
+                      return (
+                        <li key={app.actionId} className="space-list-row">
+                          <div>
+                            <strong>
+                              Action : {app.classification} · Cible :{" "}
+                              {projMatch
+                                ? `${projMatch.name} (${projMatch.id})`
+                                : (app.projectId ?? app.actionId)}
+                            </strong>
+                            <div className="space-muted">
+                              Raison : {app.reason} · Conséquence :{" "}
+                              {app.approvalScope ?? app.scopeKey} · Issue : {app.state}
+                            </div>
+                          </div>
+                          <Button
+                            className="control-button"
+                            onPress={() => {
+                              if (onOpenApprovals) {
+                                onOpenApprovals();
+                              } else {
+                                onNavigateSpace("settings");
+                              }
+                            }}
+                          >
+                            Examiner
+                          </Button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+                {displayedOverview.pendingTasks.length > 0 ? (
+                  <ul className="space-list space-mt-2">
+                    {displayedOverview.pendingTasks.map((task) => (
+                      <li key={task.id} className="space-list-row">
+                        <span>{task.title}</span>
+                        <span className="badge badge-attention">{task.state}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {displayedOverview.guidedSetupDrafts.length > 0 ? (
+                  <ul className="space-list space-mt-2" aria-label="Brouillons">
+                    {displayedOverview.guidedSetupDrafts.map((draft) => {
+                      const draftProj = draft.projectId
+                        ? projectsDir.projects.find((p) => p.id === draft.projectId)
+                        : undefined;
+                      return (
+                        <li key={draft.draftId} className="space-list-row">
+                          <div>
+                            <strong>{draft.name || draft.draftId}</strong>
+                            <div className="space-muted">
+                              {draftProj ? `${draftProj.name} · ` : ""}
+                              rév {String(draft.revision)} · {draft.templateVersionId || "gabarit"}
+                            </div>
+                          </div>
+                          <div className="header-meta">
+                            <span className="badge">{draft.state}</span>
+                            <Button
+                              className="control-button"
+                              onPress={() => {
+                                if (draft.projectId) {
+                                  projectsDir.setSelectedProjectId(draft.projectId);
+                                }
+                                resumeNonceRef.current += 1;
+                                setResumeDraftTarget({
+                                  draftId: draft.draftId,
+                                  name: draft.name,
+                                  templateVersionId: draft.templateVersionId,
+                                  revision: draft.revision,
+                                  state: draft.state,
+                                  nonce: resumeNonceRef.current,
+                                });
+                                setShowGuidedSetup(true);
+                              }}
+                            >
+                              Reprendre
+                            </Button>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+              </>
+            ) : overviewRead.state === "loading" ? (
+              <p role="status" className="badge">
+                Chargement des données IPC…
+              </p>
+            ) : null}
+          </section>
+
+          <section className="space-subcard" aria-label="Alertes système et métier">
+            <h3>Alertes</h3>
+            <QueryStateView
+              reading={alertsRead}
+              emptyCheck={(items) => items.length === 0}
+              emptyLabel="Aucune alerte active."
+              onRetry={refresh}
+            >
+              {(alerts) => (
+                <ul className="space-list">
+                  {alerts.map((alert) => (
+                    <li key={alert.id} className="space-list-row">
+                      <span>{alert.message}</span>
+                      <span
+                        className={`badge ${
+                          alert.severity === "danger" ? "badge-danger" : "badge-attention"
+                        }`}
+                      >
+                        {alert.severity}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </QueryStateView>
+          </section>
+        </div>
+      ) : null}
+
+      <div className="space-grid space-mt-3">
         <section className="space-subcard" aria-label="État daemon et capacité globale">
           <h3>Daemon &amp; capacité globale (5 / 50)</h3>
           <QueryStateView
@@ -259,82 +615,6 @@ export function OverviewSpace({
         </section>
       </div>
 
-      {isLoaded ? (
-        <div className="space-grid space-mt-3">
-          <section className="space-subcard" aria-label="Tâches et approbations en attente">
-            <h3>Tâches &amp; approbations en attente</h3>
-            {overviewRead.state === "ready" ? (
-              <p className="mono space-muted" data-testid="overview-daemon-counters">
-                Projets : {String(overviewRead.data.projectsCount)} · Goals actifs :{" "}
-                {String(overviewRead.data.activeGoalsCount)} · Missions actives :{" "}
-                {String(overviewRead.data.activeMissionsCount)} · Runs actifs :{" "}
-                {String(overviewRead.data.activeRunsCount)}
-              </p>
-            ) : null}
-            <QueryStateView
-              reading={overviewRead}
-              emptyCheck={(ov) => ov.pendingTasks.length === 0 && ov.guidedSetupDrafts.length === 0}
-              emptyLabel="Aucune tâche, approbation ou brouillon guidé en attente."
-              onRetry={refresh}
-            >
-              {(ov) => (
-                <>
-                  {ov.pendingTasks.length > 0 ? (
-                    <ul className="space-list space-mt-2">
-                      {ov.pendingTasks.map((task) => (
-                        <li key={task.id} className="space-list-row">
-                          <span>{task.title}</span>
-                          <span className="badge badge-attention">{task.state}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                  {ov.guidedSetupDrafts.length > 0 ? (
-                    <ul className="space-list space-mt-2">
-                      {ov.guidedSetupDrafts.map((draft) => (
-                        <li key={draft.draftId} className="space-list-row">
-                          <span>
-                            Setup guidé : {draft.name} ({draft.templateVersionId})
-                          </span>
-                          <span className="badge">{draft.state}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                </>
-              )}
-            </QueryStateView>
-          </section>
-
-          <section className="space-subcard" aria-label="Alertes système et métier">
-            <h3>Alertes</h3>
-            <QueryStateView
-              reading={alertsRead}
-              emptyCheck={(items) => items.length === 0}
-              emptyLabel="Aucune alerte active."
-              onRetry={refresh}
-            >
-              {(alerts) => (
-                <ul className="space-list">
-                  {alerts.map((alert) => (
-                    <li key={alert.id} className="space-list-row">
-                      <span>{alert.message}</span>
-                      <span
-                        className={`badge ${
-                          alert.severity === "danger" ? "badge-danger" : "badge-attention"
-                        }`}
-                      >
-                        {alert.severity}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </QueryStateView>
-          </section>
-        </div>
-      ) : null}
-
       <div className="space-grid space-mt-3">
         <form
           className="space-inline-form space-subcard"
@@ -347,6 +627,7 @@ export function OverviewSpace({
           <label className="space-field">
             <span>Nom du projet</span>
             <input
+              ref={createProjectInputRef}
               className="control-input"
               value={projectName}
               placeholder="Ex : Atlas"
@@ -410,6 +691,247 @@ export function OverviewSpace({
         </form>
       </div>
 
+      {selectedProject ? (
+        <section
+          className="space-subcard space-mt-3"
+          aria-label="Détail et révision projet ou goal"
+        >
+          <div className="panel-header">
+            <div>
+              <strong>
+                Projet sélectionné : {selectedProject.name} (rév {String(selectedProject.revision)})
+              </strong>
+              <div className="space-muted">
+                {selectedGoal
+                  ? `Goal actif : ${selectedGoal.title} (rév ${String(selectedGoal.revision)})`
+                  : "Aucun goal sur ce projet"}
+              </div>
+            </div>
+            <Button
+              className="control-button"
+              aria-expanded={showInlineRevise}
+              onPress={() => {
+                if (showInlineRevise) {
+                  setShowInlineRevise(false);
+                } else {
+                  openInlineRevise();
+                }
+              }}
+            >
+              {showInlineRevise ? "Fermer la modification" : "Modifier le nom ou le mandat"}
+            </Button>
+          </div>
+
+          {showInlineRevise ? (
+            <div className="space-mt-2" data-testid="inline-revise-panel">
+              <div className="space-form-grid">
+                <label className="space-field">
+                  <span>Nom mis à jour du projet (rév {String(selectedProject.revision)})</span>
+                  <input
+                    className="control-input"
+                    value={editProjectName}
+                    onChange={(e) => {
+                      setEditProjectName(e.currentTarget.value);
+                    }}
+                  />
+                </label>
+                <label className="space-field">
+                  <span>Description du projet</span>
+                  <input
+                    className="control-input"
+                    value={editProjectDesc}
+                    onChange={(e) => {
+                      setEditProjectDesc(e.currentTarget.value);
+                    }}
+                  />
+                </label>
+                <label className="space-field">
+                  <span>Poids (1..10)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    className="control-input mono"
+                    value={editProjectWeight}
+                    onChange={(e) => {
+                      setEditProjectWeight(
+                        Math.max(1, Math.min(10, Number(e.currentTarget.value) || 1)),
+                      );
+                    }}
+                  />
+                </label>
+              </div>
+              <div className="space-actions space-mt-2">
+                <Button
+                  className="control-button control-button-primary"
+                  isDisabled={!editProjectName.trim()}
+                  onPress={() => {
+                    void cmd.submit("ReviseProject", {
+                      projectId: selectedProject.id,
+                      aggregateId: selectedProject.id,
+                      expectedRevision: selectedProject.revision,
+                      payload: {
+                        name: editProjectName.trim(),
+                        description: editProjectDesc.trim(),
+                        weight: editProjectWeight,
+                        primary_root_path: selectedProject.primaryRootPath,
+                        sources: selectedProject.sources.map((s) => ({
+                          kind: s.kind,
+                          path_or_uri: s.pathOrUri,
+                          label: s.label,
+                          read_only: s.readOnly,
+                        })),
+                        repositories: selectedProject.repositories.map((r) => ({
+                          repo_id: r.repoId,
+                          root_path: r.rootPath,
+                          default_branch: r.defaultBranch,
+                        })),
+                        settings_json: {},
+                      },
+                    });
+                  }}
+                >
+                  Enregistrer projet
+                </Button>
+                {conflictTarget === "project" ? (
+                  <Button
+                    className="control-button"
+                    onPress={() => {
+                      refresh();
+                    }}
+                  >
+                    Comparer à la révision relue
+                  </Button>
+                ) : null}
+              </div>
+
+              {conflictTarget === "project" ? (
+                <div
+                  className="space-warning-box space-mt-2"
+                  role="status"
+                  data-testid="revise-conflict-compare"
+                >
+                  <span>
+                    Votre saisie projet : « {editProjectName} » · Valeur serveur actuelle (rév{" "}
+                    {String(selectedProject.revision)}) : « {selectedProject.name} »
+                  </span>
+                </div>
+              ) : null}
+
+              {goals.length > 0 && selectedGoal ? (
+                <div className="space-form-grid space-mt-3">
+                  <label className="space-field">
+                    <span>Goal sélectionné</span>
+                    <select
+                      className="control-input"
+                      value={selectedGoal.goalId}
+                      onChange={(e) => {
+                        const next = goals.find((g) => g.goalId === e.currentTarget.value) ?? null;
+                        setSelectedGoalId(e.currentTarget.value);
+                        syncGoalFormFields(next);
+                        setConflictTarget((prev) => (prev === "goal" ? null : prev));
+                      }}
+                    >
+                      {goals.map((g) => (
+                        <option key={g.goalId} value={g.goalId}>
+                          {g.title} (rév {String(g.revision)})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-field">
+                    <span>Référence définition / mandat</span>
+                    <input
+                      className="control-input mono"
+                      value={editGoalDefRef}
+                      onChange={(e) => {
+                        setEditGoalDefRef(e.currentTarget.value);
+                      }}
+                    />
+                  </label>
+                  <label className="space-field">
+                    <span>Politique de clôture</span>
+                    <select
+                      className="control-input"
+                      value={editGoalPolicy}
+                      onChange={(e) => {
+                        const val = e.currentTarget.value;
+                        if (val === "mechanical" || val === "human" || val === "owner_agent") {
+                          setEditGoalPolicy(val);
+                        }
+                      }}
+                    >
+                      <option value="human">human</option>
+                      <option value="mechanical">mechanical</option>
+                      <option value="owner_agent">owner_agent</option>
+                    </select>
+                  </label>
+                  <label className="space-field">
+                    <span>Motif révision goal</span>
+                    <input
+                      className="control-input"
+                      value={editGoalReason}
+                      onChange={(e) => {
+                        setEditGoalReason(e.currentTarget.value);
+                      }}
+                    />
+                  </label>
+                </div>
+              ) : null}
+
+              {selectedGoal ? (
+                <div className="space-actions space-mt-2">
+                  <Button
+                    className="control-button"
+                    isDisabled={!editGoalReason.trim() && !editGoalDefRef.trim()}
+                    onPress={() => {
+                      const defTrim = editGoalDefRef.trim();
+                      const reasonTrim = editGoalReason.trim() || "Révision du goal";
+                      void cmd.submit("ReviseGoal", {
+                        projectId: selectedGoal.projectId,
+                        aggregateId: selectedGoal.goalId,
+                        expectedRevision: selectedGoal.revision,
+                        payload: {
+                          ...(defTrim ? { definition_ref: defTrim } : {}),
+                          completion_policy: editGoalPolicy,
+                          reason: reasonTrim,
+                        },
+                      });
+                    }}
+                  >
+                    Enregistrer goal
+                  </Button>
+                  {conflictTarget === "goal" ? (
+                    <Button
+                      className="control-button"
+                      onPress={() => {
+                        refresh();
+                      }}
+                    >
+                      Comparer à la révision relue
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {conflictTarget === "goal" && selectedGoal ? (
+                <div
+                  className="space-warning-box space-mt-2"
+                  role="status"
+                  data-testid="revise-conflict-compare"
+                >
+                  <span>
+                    Votre saisie goal : « {editGoalDefRef} » ({editGoalPolicy}) · Valeur serveur
+                    actuelle (rév {String(selectedGoal.revision)}) : « {selectedGoal.definitionRef}{" "}
+                    » ({selectedGoal.completionPolicy})
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
       <CommandFeedbackBox
         state={cmd.state}
         testId="overview-command-feedback"
@@ -420,18 +942,6 @@ export function OverviewSpace({
           void cmd.inspectReceipt();
         }}
       />
-
-      {showGuidedSetup ? (
-        <AutomationsSpace
-          transport={transport}
-          projectId={projectsDir.selectedProjectId}
-          showParityDrawer={false}
-          onApplied={() => {
-            refresh();
-            onMutation?.();
-          }}
-        />
-      ) : null}
 
       <ParityOperationDrawer
         spaceId="overview"

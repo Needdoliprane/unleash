@@ -202,16 +202,41 @@ export function buildSafeFallbackMarkdownAst(markdown: string): MarkdownDocument
   };
 }
 
-export function createTauriTransportAdapter(): TransportAdapter {
+export function isDemoQueryParamEnabled(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get("demo");
+    return raw === "1" || raw === "true";
+  } catch {
+    return false;
+  }
+}
+
+function createServiceUnavailableError(): Error {
+  return Object.assign(new Error("Service indisponible"), {
+    code: "ServiceUnavailable",
+    retry_class: "after_backoff",
+  });
+}
+
+export function createTauriTransportAdapter(options?: { demoMode?: boolean }): TransportAdapter {
+  const resolveDemoAllowed = (): boolean => options?.demoMode ?? isDemoQueryParamEnabled();
+
   return {
     async executeQuery(operation: OperationName, request: GuiQueryInput): Promise<QueryResponse> {
       assertExposedGuiOperation(operation);
       const tauri = getTauriInternals();
       if (!tauri) {
+        if (!resolveDemoAllowed()) {
+          throw createServiceUnavailableError();
+        }
         return {
-          request_id: `req-${operation}`,
+          request_id: `demo-req-${operation}`,
           watermark: { stream_id: "00000000-0000-0000-0000-000000000001", sequence: 100000 },
-          result: { operation, fixture: true, payload: request.payload },
+          result: { operation, demo: true, fixture: true, payload: request.payload },
         };
       }
       return tauri.invoke<QueryResponse>(operationToTauriCommand(operation), { input: request });
@@ -224,8 +249,11 @@ export function createTauriTransportAdapter(): TransportAdapter {
       assertExposedGuiOperation(operation);
       const tauri = getTauriInternals();
       if (!tauri) {
+        if (!resolveDemoAllowed()) {
+          throw createServiceUnavailableError();
+        }
         return {
-          receipt_id: `rcpt-${request.command_id}`,
+          receipt_id: `demo-rcpt-${request.command_id}`,
           command_id: request.command_id,
           accepted_at: "2026-11-17T09:00:00Z",
           aggregate_id: request.aggregate_id,
@@ -236,6 +264,7 @@ export function createTauriTransportAdapter(): TransportAdapter {
             stream_id: "00000000-0000-0000-0000-000000000001",
             sequence: 100001,
           },
+          result_ref: `demo:${operation}`,
         };
       }
       return tauri.invoke<CommandReceipt>(operationToTauriCommand(operation), { input: request });
@@ -248,6 +277,9 @@ export function createTauriTransportAdapter(): TransportAdapter {
       assertExposedGuiOperation("SubscribeEvents");
       const tauri = getTauriInternals();
       if (!tauri || typeof tauri.transformCallback !== "function") {
+        if (!resolveDemoAllowed()) {
+          throw createServiceUnavailableError();
+        }
         const cursor: EventCursor = {
           stream_id: "00000000-0000-0000-0000-000000000001",
           sequence: 100000,
@@ -255,7 +287,7 @@ export function createTauriTransportAdapter(): TransportAdapter {
         onNotification({
           kind: "snapshot_loaded",
           watermark: cursor,
-          snapshot: { fixture: true, project_id: request.project_id },
+          snapshot: { demo: true, fixture: true, project_id: request.project_id },
           resync_reason: null,
         });
         return {

@@ -162,6 +162,8 @@ export type TerminalProjection = {
   worktree: string;
   leaseId: string | null;
   fence: number;
+  controlRevision?: number;
+  nextInputSeq?: number;
   attached: boolean;
   initialLines: string[];
 };

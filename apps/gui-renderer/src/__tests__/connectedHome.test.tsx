@@ -103,9 +103,7 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
     expect(screen.getByTestId("timeline-empty")).toHaveTextContent(
       /Aucun événement enregistré par le daemon/i,
     );
-    expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(
-      /Coût : inconnu \(aucune dépense enregistrée\)/i,
-    );
+    expect(screen.getByTestId("connected-home-summary")).toHaveTextContent(/Coût inconnu/i);
     expect(screen.getByTestId("diff-empty-state")).toBeInTheDocument();
     expect(screen.getByTestId("report-empty-state")).toBeInTheDocument();
     expect(screen.getByTestId("terminal-empty-state")).toBeInTheDocument();

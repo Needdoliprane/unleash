@@ -25,15 +25,17 @@ import {
 } from "./data/m0Fixtures";
 import {
   decodeAgentTreeNodes,
+  decodeConnectedGoals,
   decodeConnectedMissions,
   decodeDaemonOverview,
   decodeProcessTerminals,
   decodeReportSummaryList,
-  decodeWorkspaceDiffDocument,
+  decodeWorkspaceDiffOutcome,
   reportSnapshotToMarkdownAst,
   reportSummaryToMarkdownAst,
+  resolveMissionDisplayHeading,
 } from "./ipc/connectedProjections";
-import { createTauriTransportAdapter } from "./ipc/tauriBridge";
+import { createTauriTransportAdapter, isDemoQueryParamEnabled } from "./ipc/tauriBridge";
 import type {
   AgentNode,
   GuiQueryInput,
@@ -62,17 +64,28 @@ const DAEMON_STATUS_REQUEST: GuiQueryInput = { project_id: null, payload: {} };
 
 type HeaderConnectionState = "connected" | "daemon non prêt" | "disconnected" | "connecting";
 
-function isDemoQueryParamEnabled(): boolean {
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  if (target.isContentEditable) {
+    return true;
+  }
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  return Boolean(target.closest('[contenteditable="true"], .cm-editor, .xterm'));
+}
+
+function readNarrowNavMatches(): boolean {
   if (typeof window === "undefined") {
     return false;
   }
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const raw = params.get("demo");
-    return raw === "1" || raw === "true";
-  } catch {
-    return false;
+  if (typeof window.matchMedia === "function" && window.matchMedia("(max-width: 800px)").matches) {
+    return true;
   }
+  return window.innerWidth > 0 && window.innerWidth <= 800;
 }
 
 function connectionBadgeClass(state: HeaderConnectionState): string {
@@ -109,19 +122,46 @@ export function App({
 }: AppProps) {
   const effectiveDemoMode = demoMode ?? isDemoQueryParamEnabled();
   const transport = useMemo(
-    () => providedTransport ?? createTauriTransportAdapter(),
-    [providedTransport],
+    () => providedTransport ?? createTauriTransportAdapter({ demoMode: effectiveDemoMode }),
+    [effectiveDemoMode, providedTransport],
   );
   const [theme, setTheme] = useState<ThemeMode>(initialTheme);
   const [activeSpace, setActiveSpace] = useState<SpaceId>("overview");
   const [connectedAttempt, setConnectedAttempt] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
+  const [isNarrowNav, setIsNarrowNav] = useState<boolean>(() => readNarrowNavMatches());
+  const [settingsSubView, setSettingsSubView] = useState<
+    "profiles" | "guard_isolation" | "secrets" | "connectors" | "maintenance"
+  >("profiles");
+  const [overviewFocusReq, setOverviewFocusReq] = useState<{
+    readonly target: "create_project";
+    readonly nonce: number;
+  } | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const paletteInputRef = useRef<HTMLInputElement | null>(null);
   const paletteDialogRef = useRef<HTMLDivElement | null>(null);
   const paletteOpenerRef = useRef<HTMLElement | null>(null);
   const wasPaletteOpenRef = useRef(false);
+
+  useLayoutEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const updateOrientation = (): void => {
+      setIsNarrowNav(readNarrowNavMatches());
+    };
+    updateOrientation();
+    const media =
+      typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 800px)") : null;
+    media?.addEventListener("change", updateOrientation);
+    window.addEventListener("resize", updateOrientation);
+    return () => {
+      media?.removeEventListener("change", updateOrientation);
+      window.removeEventListener("resize", updateOrientation);
+    };
+  }, []);
 
   const hasInspector =
     activeSpace === "overview" ||
@@ -194,6 +234,13 @@ export function App({
     decodeDaemonOverview,
     connectedAttempt,
   );
+  const connectedGoalsRead = useIpcRead(
+    transport,
+    "ListGoals",
+    connectedScopedReq,
+    decodeConnectedGoals,
+    connectedAttempt,
+  );
   const connectedMissionsRead = useIpcRead(
     transport,
     "ListMissions",
@@ -264,11 +311,16 @@ export function App({
     selectedRepoId,
     shouldFetchConnectedHome,
   ]);
+  const selectedProjectName = connectedProjectsDir.selectedProject?.name ?? null;
+  const decodeConnectedDiff = useCallback(
+    (value: unknown) => decodeWorkspaceDiffOutcome(value, selectedProjectName),
+    [selectedProjectName],
+  );
   const connectedDiffRead = useIpcRead(
     transport,
     "GetWorkspaceDiff",
     connectedDiffReq,
-    decodeWorkspaceDiffDocument,
+    decodeConnectedDiff,
     connectedAttempt,
   );
 
@@ -278,9 +330,14 @@ export function App({
   );
   const effectiveAgents = effectiveDemoMode ? demoAgents : connectedAgents;
 
+  const connectedOverviewSummary =
+    connectedOverviewRead.state === "ready"
+      ? connectedOverviewRead.data
+      : (connectedOverviewRead.previousData ?? null);
+
   const connectedPool = useMemo<PoolStatus | null>(() => {
     const ds = daemonStatus.state === "ready" ? daemonStatus.data : null;
-    const ov = connectedOverviewRead.state === "ready" ? connectedOverviewRead.data : null;
+    const ov = connectedOverviewSummary;
     const activeSlots = ov?.activeSlots ?? ds?.activeSlots ?? null;
     const configuredLimit = ov?.configuredLimit ?? ds?.configuredLimit ?? null;
     const hardMaxLimit = ov?.hardMaxLimit ?? ds?.hardMaxLimit ?? null;
@@ -294,13 +351,17 @@ export function App({
       controlReserve: ds?.controlReserve ?? 1,
       queuedCount: 0,
     };
-  }, [connectedOverviewRead, daemonStatus]);
+  }, [connectedOverviewSummary, daemonStatus]);
   const effectivePool = effectiveDemoMode ? M0_MISSION_SUMMARY.pool : connectedPool;
 
+  const connectedDiffOutcome =
+    connectedDiffRead.state === "ready"
+      ? connectedDiffRead.data
+      : (connectedDiffRead.previousData ?? null);
   const effectiveDiff = effectiveDemoMode
     ? demoDiff
-    : connectedDiffRead.state === "ready"
-      ? connectedDiffRead.data
+    : connectedDiffOutcome?.kind === "diff"
+      ? connectedDiffOutcome.diff
       : null;
 
   const connectedReportAst = useMemo<MarkdownDocumentAst | null>(() => {
@@ -373,16 +434,32 @@ export function App({
         } else {
           openPalette();
         }
-      } else if (event.key === "Escape" && paletteOpen) {
+        return;
+      }
+      if (event.key === "Escape" && paletteOpen) {
         event.preventDefault();
         closePalette();
+        return;
+      }
+      if (
+        !paletteOpen &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !isEditableTarget(event.target)
+      ) {
+        const matchedSpace = SPACE_DEFINITIONS.find((space) => space.shortcut === event.key);
+        if (matchedSpace) {
+          event.preventDefault();
+          selectSpace(matchedSpace.id);
+        }
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => {
       window.removeEventListener("keydown", onGlobalKeyDown);
     };
-  }, [closePalette, openPalette, paletteOpen]);
+  }, [closePalette, openPalette, paletteOpen, selectSpace]);
 
   useLayoutEffect(() => {
     if (paletteOpen) {
@@ -459,23 +536,29 @@ export function App({
   };
 
   const filteredPaletteGroups = useMemo(() => {
-    const needle = paletteQuery.trim().toLowerCase();
+    const needle = paletteQuery.trim().toLowerCase().replace(/[éèê]/g, "e");
     if (!needle) {
       return PARITY_GROUPS.slice(0, 12);
     }
-    return PARITY_GROUPS.filter(
-      (group) =>
+    return PARITY_GROUPS.filter((group) => {
+      const normalizedTitle = group.title.toLowerCase().replace(/[éèê]/g, "e");
+      return (
         group.id.toLowerCase().includes(needle) ||
-        group.title.toLowerCase().includes(needle) ||
+        normalizedTitle.includes(needle) ||
         group.spaceId.toLowerCase().includes(needle) ||
-        group.operations.some((op) => op.operation.toLowerCase().includes(needle)),
-    ).slice(0, 15);
+        group.operations.some((op) => op.operation.toLowerCase().includes(needle)) ||
+        (group.id === "PAR-OVERVIEW-01" &&
+          (needle.includes("creer projet") || needle.includes("nouveau projet")))
+      );
+    }).slice(0, 15);
   }, [paletteQuery]);
 
   const activeSpaceDef = getSpaceDefinition(activeSpace);
 
-  const overviewSummary =
-    connectedOverviewRead.state === "ready" ? connectedOverviewRead.data : null;
+  const overviewSummary = connectedOverviewSummary;
+  const overviewError = connectedOverviewRead.state === "error";
+  const projectsError = connectedProjectsDir.projectsRead.state === "error";
+  const countersUnavailable = overviewError || projectsError;
   const connectedReportWithCost =
     connectedReportsRead.state === "ready"
       ? (connectedReportsRead.data.find((rep) => rep.costSummary !== null) ?? null)
@@ -492,8 +575,16 @@ export function App({
     if (connectedReportWithCost?.costSummary) {
       return `Coût : ${connectedReportWithCost.costSummary}`;
     }
-    return "Coût : inconnu (aucune dépense enregistrée)";
+    return "Coût inconnu";
   })();
+
+  const connectedMissionHeading = useMemo(() => {
+    if (!primaryConnectedMission) {
+      return null;
+    }
+    const goals = connectedGoalsRead.state === "ready" ? connectedGoalsRead.data : [];
+    return resolveMissionDisplayHeading(primaryConnectedMission, selectedProjectName, goals);
+  }, [connectedGoalsRead, primaryConnectedMission, selectedProjectName]);
 
   return (
     <div className="app-shell" data-theme={theme}>
@@ -560,6 +651,7 @@ export function App({
 
       <ModalOverlay
         className="palette-backdrop"
+        data-theme={theme}
         isOpen={paletteOpen}
         onOpenChange={(open) => {
           if (!open) {
@@ -568,9 +660,9 @@ export function App({
         }}
         isDismissable
       >
-        <Modal className="palette-modal">
+        <Modal className="palette-modal" data-theme={theme}>
           <Dialog aria-label="Palette de commandes OVPT Unleash">
-            <div ref={paletteDialogRef} className="palette-dialog panel-card">
+            <div ref={paletteDialogRef} data-theme={theme} className="palette-dialog panel-card">
               <div className="panel-header">
                 <h2 className="panel-title">Palette — 10 espaces &amp; 58 groupes PAR</h2>
                 <Button className="control-button" onPress={closePalette}>
@@ -627,6 +719,9 @@ export function App({
                         className="control-button"
                         onPress={() => {
                           selectSpace(group.spaceId);
+                          if (group.id === "PAR-OVERVIEW-01") {
+                            setOverviewFocusReq({ target: "create_project", nonce: Date.now() });
+                          }
                           closePalette();
                         }}
                       >
@@ -643,7 +738,11 @@ export function App({
 
       <div className="workspace-grid" data-space={activeSpace}>
         <nav className="sidebar-nav" aria-label="Espaces principaux OVPT Unleash">
-          <div className="nav-list" role="tablist" aria-orientation="vertical">
+          <div
+            className="nav-list"
+            role="tablist"
+            aria-orientation={isNarrowNav ? "horizontal" : "vertical"}
+          >
             {SPACE_DEFINITIONS.map((space, index) => {
               const isSelected = space.id === activeSpace;
               return (
@@ -668,6 +767,9 @@ export function App({
                   }}
                 >
                   <span>{space.label}</span>
+                  <kbd className="nav-shortcut" aria-hidden="true">
+                    {space.shortcut}
+                  </kbd>
                   {effectiveDemoMode && activeSpace === "overview" ? (
                     <span className="mono">{space.groupCountLabel}</span>
                   ) : null}
@@ -766,29 +868,53 @@ export function App({
                     ) : (
                       <>
                         <h2 id="mission-heading" className="mission-title">
-                          {primaryConnectedMission
-                            ? primaryConnectedMission.title
-                            : (overviewSummary?.projectsCount ??
-                                  connectedProjectsDir.projects.length) === 0
-                              ? "Aucun projet ni mission active"
-                              : `Accueil connecté — ${String(overviewSummary?.projectsCount ?? connectedProjectsDir.projects.length)} projet(s)`}
+                          {primaryConnectedMission && connectedMissionHeading
+                            ? connectedMissionHeading.displayTitle
+                            : countersUnavailable && !overviewSummary
+                              ? "État des projets indisponible"
+                              : (overviewSummary?.projectsCount ??
+                                    connectedProjectsDir.projects.length) === 0
+                                ? "Aucun projet ni mission active"
+                                : `Accueil connecté — ${String(overviewSummary?.projectsCount ?? connectedProjectsDir.projects.length)} projet(s)`}
                         </h2>
                         <p className="mission-objective">
                           {primaryConnectedMission
                             ? `Mission ${primaryConnectedMission.state} · propriétaire : ${primaryConnectedMission.ownerRef} (${primaryConnectedMission.ownerKind}) · complétion : ${primaryConnectedMission.completionPolicy}`
-                            : "Aucune mission active dans la projection daemon. Créez un projet ou appliquez un démarrage guidé Q-20 ci-dessous."}
+                            : countersUnavailable && !overviewSummary
+                              ? "Lecture des compteurs impossible depuis le daemon ; aucune valeur de remplacement n'est fabriquée."
+                              : "Aucune mission active dans la projection daemon. Créez un projet ou préparez une automatisation ci-dessous."}
                         </p>
+                        {primaryConnectedMission ? (
+                          <details className="space-muted" style={{ marginBottom: "8px" }}>
+                            <summary>Détails mission</summary>
+                            <span className="mono">
+                              mission_id={primaryConnectedMission.missionId} · rév{" "}
+                              {String(primaryConnectedMission.revision)}
+                            </span>
+                          </details>
+                        ) : null}
                         <div className="status-strip">
-                          <span className="badge">
-                            Projets :{" "}
-                            {String(
-                              overviewSummary?.projectsCount ??
-                                connectedProjectsDir.projects.length,
-                            )}{" "}
-                            · Goals : {String(overviewSummary?.activeGoalsCount ?? 0)} · Missions :{" "}
-                            {String(overviewSummary?.activeMissionsCount ?? 0)} · Runs :{" "}
-                            {String(overviewSummary?.activeRunsCount ?? 0)}
-                          </span>
+                          {overviewSummary ? (
+                            <span className="badge">
+                              Projets : {String(overviewSummary.projectsCount)} · Goals :{" "}
+                              {String(overviewSummary.activeGoalsCount)} · Missions :{" "}
+                              {String(overviewSummary.activeMissionsCount)} · Runs :{" "}
+                              {String(overviewSummary.activeRunsCount)}
+                              {countersUnavailable ? " (périmé)" : ""}
+                            </span>
+                          ) : !countersUnavailable ? (
+                            <span className="badge" role="status">
+                              Chargement des compteurs…
+                            </span>
+                          ) : null}
+                          {countersUnavailable ? (
+                            <span className="badge badge-danger" role="alert">
+                              <span>Compteurs indisponibles · </span>
+                              <Button className="control-button" onPress={refreshConnectedHome}>
+                                Réessayer
+                              </Button>
+                            </span>
+                          ) : null}
                           {effectivePool ? (
                             <span className="badge badge-attention">
                               Pool global : {effectivePool.activeSlots}/
@@ -797,13 +923,17 @@ export function App({
                           ) : (
                             <span className="badge">Pool global : indisponible</span>
                           )}
-                          <span
-                            className={`badge ${
-                              (overviewSummary?.alerts.length ?? 0) > 0 ? "badge-danger" : ""
-                            }`}
-                          >
-                            Alertes : {String(overviewSummary?.alerts.length ?? 0)}
-                          </span>
+                          {overviewSummary ? (
+                            <span
+                              className={`badge ${
+                                overviewSummary.alerts.length > 0 ? "badge-danger" : ""
+                              }`}
+                            >
+                              Alertes : {String(overviewSummary.alerts.length)}
+                            </span>
+                          ) : countersUnavailable ? (
+                            <span className="badge">Alertes : indisponibles</span>
+                          ) : null}
                           <span className="badge badge-unknown">{connectedCostLabel}</span>
                         </div>
                       </>
@@ -815,6 +945,13 @@ export function App({
                   transport={transport}
                   daemonStatus={daemonStatus}
                   onNavigateSpace={selectSpace}
+                  onOpenApprovals={() => {
+                    setSettingsSubView("guard_isolation");
+                    selectSpace("settings");
+                  }}
+                  focusRequest={overviewFocusReq}
+                  refreshSignal={connectedAttempt}
+                  onRefresh={refreshConnectedHome}
                   autoLoad={!effectiveDemoMode && daemonReady}
                   onMutation={refreshConnectedHome}
                 />
@@ -861,10 +998,20 @@ export function App({
                       ? `Diff indisponible${connectedDiffRead.code ? ` (${connectedDiffRead.code})` : ""}`
                       : null
                   }
+                  diffBadgeLabel={
+                    connectedDiffOutcome?.kind === "empty" ? "Aucun changement" : undefined
+                  }
+                  diffSubtitle={
+                    connectedDiffOutcome?.kind === "empty"
+                      ? "Comparaison Git / worktree à jour"
+                      : undefined
+                  }
                   diffEmptyLabel={
-                    !effectiveDemoMode && !daemonReady
-                      ? "Diff indisponible tant que le daemon n'est pas connecté."
-                      : "Aucun diff d'espace de travail disponible (aucun dépôt ou worktree ciblé)."
+                    connectedDiffOutcome?.kind === "empty"
+                      ? connectedDiffOutcome.emptyLabel
+                      : !effectiveDemoMode && !daemonReady
+                        ? "Diff indisponible tant que le daemon n'est pas connecté."
+                        : "Aucun diff d'espace de travail disponible (aucun dépôt ou worktree ciblé)."
                   }
                   reportEmptyLabel={
                     !effectiveDemoMode && !daemonReady
@@ -1001,7 +1148,9 @@ export function App({
               />
             ) : null}
 
-            {activeSpace === "settings" ? <SettingsSpace transport={transport} /> : null}
+            {activeSpace === "settings" ? (
+              <SettingsSpace transport={transport} initialSubView={settingsSubView} />
+            ) : null}
           </div>
         </main>
 

@@ -4,7 +4,7 @@ import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
-import { decodeWorkspaceDiffDocument } from "../ipc/connectedProjections";
+import { decodeWorkspaceDiffOutcome } from "../ipc/connectedProjections";
 import type {
   DiffDocument,
   GuiQueryInput,
@@ -144,19 +144,25 @@ export function KnowledgeSpace({
     decodeResources,
     attempt,
   );
+  const decodeDiffForProject = useCallback(
+    (value: unknown) =>
+      decodeWorkspaceDiffOutcome(value, projectsDir.selectedProject?.name ?? null),
+    [projectsDir.selectedProject?.name],
+  );
   const diffRead = useIpcRead(
     transport,
     "GetWorkspaceDiff",
     diffReq,
-    decodeWorkspaceDiffDocument,
+    decodeDiffForProject,
     attempt,
   );
+  const diffOutcome = diffRead.state === "ready" ? diffRead.data : null;
 
   const effectiveDiff =
     providedDiff !== undefined
       ? providedDiff
-      : diffRead.state === "ready"
-        ? diffRead.data
+      : diffOutcome?.kind === "diff"
+        ? diffOutcome.diff
         : demoDiff;
   const effectiveAst = providedAst !== undefined ? providedAst : demoAst;
 
@@ -455,7 +461,15 @@ export function KnowledgeSpace({
             ? `Diff indisponible${diffRead.code ? ` (${diffRead.code})` : ""}`
             : null
         }
-        diffEmptyLabel="Aucun diff Git disponible pour ce projet."
+        diffBadgeLabel={diffOutcome?.kind === "empty" ? "Aucun changement" : undefined}
+        diffSubtitle={
+          diffOutcome?.kind === "empty" ? "Comparaison Git / worktree à jour" : undefined
+        }
+        diffEmptyLabel={
+          diffOutcome?.kind === "empty"
+            ? diffOutcome.emptyLabel
+            : "Aucun diff Git disponible pour ce projet."
+        }
         reportEmptyLabel="Aucun rapport sélectionné dans l'espace Connaissance."
       />
     </section>
