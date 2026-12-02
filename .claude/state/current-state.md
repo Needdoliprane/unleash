@@ -74,13 +74,4 @@ Socle technique et packaging candidat verts `5/5` en CI [`46656756009`](https://
 | `EXT-OS` | Bloqué externe | Relais Linux `bwrap`/`seccomp` dans `unleash-process-host`, backend OS keyring/dialogue natif GUI, matrice `macOS 15–27` & `Ubuntu 24.04/26.04` (`launchd`/`systemd --user`, `VoiceOver`/`Orca`, `ext4`, `A–O/W–Z`). |
 | `EXT-GUARD` / `EXT-DOC` / `EXT-BROWSER` / `EXT-MODEL*` / `Q-20` | Bloqué externe | Endpoint AI-Guard réel, clients/comptes OAuth, `chromedriver` appairé, clés `gpt-6.1-sol`/`claude-fable-5-2`, poids locaux `H1`/`H2`, sessions UX humaines `Q-20`. |
 
-### g0010-aifm-worker-pull — Tranche 1 : Bootstrap opt-in worker AIFM C12 (ADR-24) — En cours
-
-[Fiche](goals/g0010-aifm-worker-pull/goal.md) · [Journal](goals/g0010-aifm-worker-pull/journal.md)
-
-| Périmètre | Prochain résultat observable | Dépendance immédiate et responsable |
-| --- | --- | --- |
-| Qualification banc Docker `shared` (`aifm1`) | Exécution complète `fmt`, `clippy --workspace`, `doc`, `test`, `t_g0010_01..09`, `t_f001_008`, `SBOM`, `validate.py` verts sur le commit final | Sous-agent Tranche 1 |
-| Clôture AIFM/AI-Guard (`claim-start`, contrat v2) | Endpoint `/internal/v1/worker-missions/claim-start`, mandat métier fermé v2, vérificateur Pod UID réel | Équipes AIFM & AI-Guard (`qualification/aifm/slice1-handoff.md`) |
-
 ## Travaux à venir
