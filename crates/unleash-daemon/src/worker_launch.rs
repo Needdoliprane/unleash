@@ -5,10 +5,9 @@ use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -18,17 +17,16 @@ use unleash_agent_worker::{
     WorkerPermit, WorkerReply, WorkerReplyKind, WorkerSkillDigests, WorkerSkillEntryKey,
     WorkerSkillPermit, WorkerSkillVersionKey, WorkerTask, WorkerTaskPermit, WorkerWireVersion,
 };
-use unleash_domain::{
-    AuthorityGeneration, ProjectId, Revision, RunId, Sequence, Sha256Digest, StreamId, TimestampMs,
-};
+use unleash_domain::{Sha256Digest, StreamId};
 use unleash_harness::contract::{
-    ActivationRef, CommandSpec, CompletionDecision, ContractClaim, ExactRef, ExpectedTestExecution,
-    ObservationMetadata, ObservedExecutionResult, OnUnknown, ParseState, ParsedTestReport,
-    PredicateRef, ProcessState, RuleParameters, RulePhase, RuleResult, RuleSeverity, SchemaCheck,
-    SchemaRuleError, SchemaVerdict, SealedCursor, SealedExecutionBinding, SubjectRef,
-    TestExecutionObservation, ValidatedContractRule, ValidatorCatalogVersion, VerdictStatus,
-    VersionedId, evaluate_claim_evidence_links, evaluate_claim_predicate, evaluate_completion,
-    evaluate_schema_rule, evaluate_test_execution_matches, parse_claim_value, parse_test_report,
+    ActivationRef, AuthorityKind, CommandSpec, CompletionDecision, ContractClaim, ExactRef,
+    ExpectedTestExecution, ObservationMetadata, ObservedExecutionResult, OnUnknown, ParseState,
+    ParsedTestReport, PredicateRef, ProcessState, RuleParameters, RulePhase, RuleResult,
+    RuleSeverity, SchemaCheck, SchemaRuleError, SchemaVerdict, SealedCursor,
+    SealedExecutionBinding, SubjectRef, TestExecutionObservation, ValidatedContractRule,
+    ValidatorCatalogVersion, VerdictStatus, VersionedId, evaluate_claim_evidence_links,
+    evaluate_claim_predicate, evaluate_completion, evaluate_schema_rule,
+    evaluate_test_execution_matches, parse_claim_value, parse_test_report,
     validate_contract_definition_value,
 };
 use unleash_platform::{
@@ -36,16 +34,12 @@ use unleash_platform::{
     verify_process_identity,
 };
 use unleash_protocol::{
-    EventCursor, MAX_FRAME_BYTES, ReasonCode, canonical_sha256, canonicalize_to_vec,
-    parse_json_value_strict, write_frame,
+    EventCursor, MAX_FRAME_BYTES, ReasonCode, parse_json_value_strict, write_frame,
 };
 use unleash_store::{
-    AdmissionCommit, PrepareObjectRequest, PreparedObjectHandle, StoreError, UnleashStore,
-    WorkerLaunchPreparation, WorkerProcessObservation, WorkflowOutputContractVerdict,
+    AdmissionCommit, StoreError, UnleashStore, WorkerLaunchPreparation, WorkerProcessObservation,
     WorkflowOutputVerdict, WorkflowValidationRegistryEntry, WorkflowValidationRegistryScope,
-    WriteCriticality,
 };
-use uuid::Uuid;
 
 use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 
@@ -198,14 +192,14 @@ impl PendingInvocationWorker {
             ) {
                 return Err(WorkerLaunchError::Identity);
             }
-            let prepared_bindings = prepare_pre_dispatch_expectations(&start_store, &preparation)
+            let prepared_seals = prepare_pre_dispatch_expectations(&start_store, &preparation)
                 .map_err(WorkerLaunchError::OutputContractEvidence)?;
-            let cursor = start_store
-                .commit_invocation_worker_running(preparation.clone(), start_observation)?;
-            if !prepared_bindings.is_empty() {
-                seal_pre_dispatch_bindings(&start_store, &preparation, cursor, &prepared_bindings)
-                    .map_err(WorkerLaunchError::OutputContractEvidence)?;
-            }
+            let cursor = start_store.commit_invocation_worker_running_and_seal(
+                preparation,
+                start_observation,
+                prepared_seals,
+                build_pre_dispatch_sealed_binding,
+            )?;
             Ok((cursor, permit, expected))
         })
         .await
@@ -571,9 +565,11 @@ impl RunningInvocationWorker {
             ..
         } = self;
         let identity = pending.process_observation();
-        let store = store
-            .upgrade()
-            .ok_or(WorkerLaunchError::ContinuationNotRecorded { start_cursor })?;
+        let Some(store) = store.upgrade() else {
+            let _ = pending.reap().await;
+            drop(pending.child);
+            return Err(WorkerLaunchError::ContinuationNotRecorded { start_cursor });
+        };
 
         match outcome {
             OutputCollection::CompletedSequence(completion) => {
@@ -806,12 +802,9 @@ async fn record_output_contract_verdict(
             .is_some_and(|task| task.native_sequence_definition().is_some());
     let verdict_store = Arc::clone(store);
     let eval_store = Arc::clone(store);
-    let truth_slot: Arc<Mutex<Option<WorkerOutputTruthReport>>> = Arc::new(Mutex::new(None));
-    let truth_capture = Arc::clone(&truth_slot);
-    let (verdict, judgment_cursor) = tokio::task::spawn_blocking(move || {
+    let recorded = tokio::task::spawn_blocking(move || {
         let prep_for_closure = preparation.clone();
-        let identity_for_eval = identity.clone();
-        let verdict = verdict_store.record_invocation_output_contract_verdict(
+        verdict_store.record_invocation_completion_evaluation(
             &preparation,
             (start, identity),
             digest,
@@ -830,52 +823,25 @@ async fn record_output_contract_verdict(
                         tracing::warn!(%attempt_id, %error, "Worker output shape unavailable");
                     }
                 }
-                if let Some(report) = evaluated.truth_report
-                    && let Ok(mut guard) = truth_capture.lock()
-                {
-                    *guard = Some(report);
-                }
-                Ok(evaluated.completion)
+                Ok(evaluated.completion_payload)
             },
-        )?;
-        let report_opt = truth_slot.lock().ok().and_then(|mut g| g.take());
-        let Some(report) = report_opt else {
-            return Ok::<_, StoreError>((verdict, None));
-        };
-        if !report.has_truth_rules {
-            return Ok((verdict, None));
-        }
-        let effective_verdict = match verdict {
-            Some(c) => Some(c),
-            None => Some(persist_non_schema_contract_evaluated(
-                &verdict_store,
-                &preparation,
-                (start, &identity_for_eval),
-                digest,
-                &report,
-            )?),
-        };
-        let judgment_cursor = persist_worker_truth_judgment(
-            &verdict_store,
-            &preparation,
-            &report,
-            effective_verdict,
-        )?;
-        Ok((effective_verdict, judgment_cursor))
+        )
     })
     .await
     .map_err(|_| WorkerLaunchError::OutputPersistence)?
     .map_err(WorkerLaunchError::OutputContractEvidence)?;
+
+    let Some((verdict_cursor, judgment_cursor)) = recorded else {
+        return Ok(None);
+    };
     if let Some(sink) = event_sink {
-        if let Some(cursor) = verdict {
-            sink.publish_cursor(store, cursor, 1).await;
-        }
+        sink.publish_cursor(store, verdict_cursor, 1).await;
         if let Some(j_cursor) = judgment_cursor {
             sink.publish_cursor(store, j_cursor, 1).await;
         }
     }
     if sequence {
-        Ok(verdict.map(|cursor| (cursor, digest)))
+        Ok(Some((verdict_cursor, digest)))
     } else {
         Ok(None)
     }
@@ -1265,24 +1231,9 @@ fn evaluate_owned_invocation_output(
         .map_err(WorkerLaunchError::OutputSchema)
 }
 
-#[derive(Clone, Debug)]
-struct WorkerOutputTruthReport {
-    has_truth_rules: bool,
-    overall_status: VerdictStatus,
-    completion_decision: CompletionDecision,
-    verdict: WorkflowOutputVerdict,
-    rule_results: Vec<Value>,
-    sealed_binding_ids: Vec<String>,
-    claim_ids: Vec<String>,
-    observation_ids: Vec<String>,
-    project_id: Option<ProjectId>,
-    contract_ref: Value,
-}
-
 struct WorkerOutputEvaluation {
     shape: Result<SchemaVerdict, SchemaRuleError>,
-    completion: Option<WorkflowOutputContractVerdict>,
-    truth_report: Option<WorkerOutputTruthReport>,
+    completion_payload: Option<(WorkflowOutputVerdict, Vec<Value>, Option<Value>)>,
 }
 
 #[cfg(test)]
@@ -1346,102 +1297,96 @@ fn evaluate_worker_output_with_store(
         .ok_or_else(output_contract_unavailable)?;
     let validated = validate_contract_definition_value(contract_val, ValidatorCatalogVersion::V2)
         .map_err(|_| output_contract_unavailable())?;
-    let has_non_schema_completion = validated.rules.iter().any(|r| {
-        r.phase == RulePhase::Completion
-            && !matches!(
-                r.parameters,
-                RuleParameters::JsonSchema {
-                    target: unleash_harness::contract::SchemaTarget::Output
-                }
-            )
-    });
-
-    if !has_non_schema_completion {
-        let completion = evaluate_output_completion_rules(rules, schema_status)?;
+    let completion_rules: Vec<&ValidatedContractRule> = validated
+        .rules
+        .iter()
+        .filter(|r| r.phase == RulePhase::Completion)
+        .collect();
+    if completion_rules.is_empty() {
         return Ok(WorkerOutputEvaluation {
             shape,
-            completion,
-            truth_report: None,
+            completion_payload: None,
+        });
+    }
+
+    let pure_schema = completion_rules
+        .iter()
+        .all(|r| matches!(r.parameters, RuleParameters::JsonSchema { .. }));
+    if pure_schema {
+        let payload = evaluate_pure_schema_completion_rules(
+            &completion_rules,
+            task.inputs(),
+            input_schema,
+            schema_status,
+        );
+        return Ok(WorkerOutputEvaluation {
+            shape,
+            completion_payload: Some(payload),
         });
     }
 
     let store = store.ok_or_else(output_contract_unavailable)?;
-    let truth = evaluate_truth_completion_rules(
+    let truth_payload = evaluate_truth_completion_rules(
         store,
         preparation,
         task,
         pin,
-        &validated.rules,
+        &completion_rules,
         (&instance, input_schema, schema_status),
     )?;
-    let qualified_schema_rules = pinned_schema_output_rules(rules)?;
-    let completion = if qualified_schema_rules.is_empty() {
-        None
-    } else {
-        Some(WorkflowOutputContractVerdict {
-            verdict: truth.verdict,
-            rules: qualified_schema_rules,
-        })
-    };
     Ok(WorkerOutputEvaluation {
         shape,
-        completion,
-        truth_report: Some(truth),
+        completion_payload: Some(truth_payload),
     })
 }
 
-fn pinned_schema_output_rules(rules: &[Value]) -> Result<Vec<(String, Sha256Digest)>, StoreError> {
-    rules
-        .iter()
-        .filter(|rule| {
-            rule.get("phase").and_then(Value::as_str) == Some("completion")
-                && rule.pointer("/parameters/target").and_then(Value::as_str) == Some("output")
-        })
-        .map(|rule| {
-            let id = rule
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(output_contract_unavailable)?;
-            Ok((id.to_owned(), canonical_sha256(rule)?))
-        })
-        .collect()
-}
-
-fn evaluate_output_completion_rules(
-    rules: &[Value],
-    status: VerdictStatus,
-) -> Result<Option<WorkflowOutputContractVerdict>, StoreError> {
-    let mut qualified_rules = Vec::new();
-    let mut results = Vec::new();
-    for rule in rules
-        .iter()
-        .filter(|rule| rule.get("phase").and_then(Value::as_str) == Some("completion"))
-    {
-        let id = rule
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(output_contract_unavailable)?;
-        let on_unknown = match rule.get("on_unknown").and_then(Value::as_str) {
-            Some("block") => OnUnknown::Block,
-            Some("fail") => OnUnknown::Fail,
-            _ => return Err(output_contract_unavailable()),
+fn evaluate_pure_schema_completion_rules(
+    completion_rules: &[&ValidatedContractRule],
+    inputs: &Value,
+    input_schema: &Value,
+    output_status: VerdictStatus,
+) -> (WorkflowOutputVerdict, Vec<Value>, Option<Value>) {
+    let mut rule_results = Vec::with_capacity(completion_rules.len());
+    let mut agg_inputs = Vec::with_capacity(completion_rules.len());
+    for rule in completion_rules {
+        let status = match &rule.parameters {
+            RuleParameters::JsonSchema {
+                target: unleash_harness::contract::SchemaTarget::Output,
+            } => output_status,
+            RuleParameters::JsonSchema {
+                target: unleash_harness::contract::SchemaTarget::Input,
+            } => eval_completion_input_schema(input_schema, inputs),
+            _ => VerdictStatus::Unknown,
         };
-        qualified_rules.push((id.to_owned(), canonical_sha256(rule)?));
-        results.push(RuleResult {
-            severity: RuleSeverity::Required,
-            on_unknown,
+        rule_results.push(json!({
+            "rule_id": rule.id,
+            "rule_sha256": rule.digest,
+            "validator": rule.validator.as_str(),
+            "status": verdict_status_str(status),
+        }));
+        agg_inputs.push(RuleResult {
+            severity: to_eval_severity(rule.severity),
+            on_unknown: to_eval_on_unknown(rule.on_unknown),
             status,
         });
     }
-    if results.is_empty() {
-        return Ok(None);
+    let agg = evaluate_completion(&agg_inputs);
+    let verdict = map_completion_to_workflow_verdict(agg.status(), agg.completion());
+    (verdict, rule_results, None)
+}
+
+const fn to_eval_severity(severity: unleash_harness::contract::RuleSeverity) -> RuleSeverity {
+    match severity {
+        unleash_harness::contract::RuleSeverity::Required => RuleSeverity::Required,
+        unleash_harness::contract::RuleSeverity::Informational => RuleSeverity::Informational,
     }
-    let evaluated = evaluate_completion(&results);
-    let verdict = map_completion_to_workflow_verdict(evaluated.status(), evaluated.completion());
-    Ok(Some(WorkflowOutputContractVerdict {
-        verdict,
-        rules: qualified_rules,
-    }))
+}
+
+const fn to_eval_on_unknown(on_unknown: unleash_harness::contract::OnUnknown) -> OnUnknown {
+    match on_unknown {
+        unleash_harness::contract::OnUnknown::Block => OnUnknown::Block,
+        unleash_harness::contract::OnUnknown::Fail => OnUnknown::Fail,
+    }
 }
 
 const fn map_completion_to_workflow_verdict(
@@ -1534,6 +1479,11 @@ pub(crate) fn parse_raw_test_observation_doc(
             "schema_version attendu : unleash.raw-test-observation.v1",
         ));
     }
+    if raw.parser_ref != raw.observed_command.parser_ref {
+        return Err(String::from(
+            "parser_ref diverge de observed_command.parser_ref dans raw-test-observation",
+        ));
+    }
     let parsed = parse_test_report(
         &raw.parser_ref.id,
         raw.parser_ref.version,
@@ -1572,167 +1522,22 @@ pub(crate) fn parse_raw_test_observation_doc(
     Ok((obs, meta, parsed))
 }
 
-/// Prépare un objet CAS et écrit son contenu de manière idempotente sous pin.
-pub(crate) fn stage_cas_bytes(
-    store: &UnleashStore,
-    bytes: &[u8],
-    media_type: &str,
-    owner_kind: &str,
-    owner_id: &str,
-) -> Result<PreparedObjectHandle, StoreError> {
-    let digest = Sha256Digest::from_bytes(bytes);
-    let byte_length = u64::try_from(bytes.len()).map_err(|_| StoreError::InvalidArgument {
-        reason: None,
-        message: String::from("taille d'objet CAS hors bornes"),
-    })?;
-    let handle = store.prepare_object(PrepareObjectRequest {
-        object_hash: digest,
-        byte_length,
-        media_type: media_type.to_owned(),
-        owner_kind: owner_kind.to_owned(),
-        owner_id: owner_id.to_owned(),
-    })?;
-    if !handle.already_live
-        && handle.is_physical_writer
-        && let Err(err) = store.write_prepared_object_bytes(&handle, bytes)
-    {
-        let _ = store.release_pin(&handle.pin_id);
-        return Err(err);
-    }
-    Ok(handle)
-}
-
-/// Publie un objet CAS préparé et enregistre sa référence durable dans la transaction writer.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Publication CAS atomique dans la même transaction writer que la mutation"
-)]
-pub(crate) fn tx_publish_cas_bytes(
-    tx: &Transaction<'_>,
-    id_gen: &dyn unleash_domain::IdGeneratorPort,
-    now: TimestampMs,
-    authority: AuthorityGeneration,
-    handle: &PreparedObjectHandle,
-    owner_kind: &str,
-    owner_id: &str,
-    source_field: &str,
-) -> Result<Sha256Digest, StoreError> {
-    let hash_str = handle.object_hash.as_prefixed_str();
-    let pin_valid: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM object_pins
-             WHERE pin_id = ?1 AND authority_generation = ?2
-               AND object_hash = ?3 AND object_generation = ?4
-               AND state IN ('held', 'reconciling')
-         )",
-        params![
-            handle.pin_id,
-            authority.to_string(),
-            hash_str,
-            handle.object_generation
-        ],
-        |r| r.get(0),
-    )?;
-    if !pin_valid {
-        return Err(StoreError::InvariantViolation(String::from(
-            "pin de préparation absent de la lignée active",
-        )));
-    }
-    promote_cas_object_live_tx(tx, handle, &hash_str)?;
-    tx.execute(
-        "INSERT INTO object_references(
-            reference_id, object_hash, owner_kind, owner_id, source_field, state, tombstone_reason
-         ) VALUES(?1, ?2, ?3, ?4, ?5, 'live', NULL)
-         ON CONFLICT(owner_kind, owner_id, source_field, object_hash) DO UPDATE SET
-            state = 'live',
-            tombstone_reason = NULL",
-        params![
-            id_gen.new_uuid().to_string(),
-            hash_str,
-            owner_kind,
-            owner_id,
-            source_field
-        ],
-    )?;
-    tx.execute(
-        "UPDATE object_pins SET state = 'released', released_at_ms = ?1
-          WHERE pin_id = ?2 AND object_hash = ?3 AND object_generation = ?4
-            AND state IN ('held', 'reconciling')",
-        params![
-            now.as_i64(),
-            handle.pin_id,
-            hash_str,
-            handle.object_generation
-        ],
-    )?;
-    Ok(handle.object_hash)
-}
-
-fn promote_cas_object_live_tx(
-    tx: &Transaction<'_>,
-    handle: &PreparedObjectHandle,
-    hash_str: &str,
-) -> Result<(), StoreError> {
-    let rec: Option<(i64, String)> = tx
-        .query_row(
-            "SELECT object_generation, state FROM object_records WHERE object_hash = ?1",
-            [hash_str],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((cur_gen, state_str)) = rec else {
-        return Err(StoreError::NotFound(String::from("objet CAS introuvable")));
-    };
-    match state_str.as_str() {
-        "prepared" => {
-            if cur_gen != handle.object_generation {
-                return Err(StoreError::InvariantViolation(String::from(
-                    "génération d'objet CAS divergente",
-                )));
-            }
-            tx.execute(
-                "UPDATE object_records SET state = 'live'
-                  WHERE object_hash = ?1 AND object_generation = ?2 AND state = 'prepared'",
-                params![hash_str, handle.object_generation],
-            )?;
-        }
-        "live" if cur_gen != handle.object_generation => {
-            return Err(StoreError::InvariantViolation(String::from(
-                "génération d'objet CAS divergente",
-            )));
-        }
-        "live" => {}
-        "deleting" => {
-            return Err(StoreError::ObjectDeleting {
-                object_hash: handle.object_hash,
-            });
-        }
-        "quarantined" => {
-            return Err(StoreError::StorageCorrupt(String::from(
-                "objet CAS en quarantaine",
-            )));
-        }
-        other => {
-            return Err(StoreError::InvariantViolation(format!(
-                "état CAS non publiable : {other}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Debug)]
-struct PreparedExpectedExecution {
-    slot: String,
-    expectation: ExpectedTestExecution,
-    rule_ids: Vec<String>,
-    contract_ref: ExactRef,
+struct SealAuthorityContext<'a> {
+    contract_id: &'a str,
+    contract_version: u64,
+    contract_digest: Sha256Digest,
+    profile_hash: Sha256Digest,
+    bundle_hash: Sha256Digest,
+    mission_id: &'a str,
+    mission_manifest_hash: Option<Sha256Digest>,
+    scope_id: &'a str,
+    scope_revision: u64,
 }
 
 fn prepare_pre_dispatch_expectations(
     store: &UnleashStore,
     preparation: &WorkerLaunchPreparation,
-) -> Result<Vec<PreparedExpectedExecution>, StoreError> {
+) -> Result<Vec<Value>, StoreError> {
     let Some(task) = preparation.workflow_task() else {
         return Ok(Vec::new());
     };
@@ -1743,107 +1548,180 @@ fn prepare_pre_dispatch_expectations(
     let Some(contract_val) = skill_val.get("contract") else {
         return Ok(Vec::new());
     };
-    let Ok(validated) =
-        validate_contract_definition_value(contract_val, ValidatorCatalogVersion::V2)
-    else {
-        return Ok(Vec::new());
-    };
+    let validated = validate_contract_definition_value(contract_val, ValidatorCatalogVersion::V2)
+        .map_err(|err| StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!("contrat d'entrée invalide avant dispatch : {err}"),
+        })?;
     if validated.required_expectation_slots.is_empty() {
         return Ok(Vec::new());
     }
-
-    let profile_hash = verify_pinned_contract_profile(store, task, &skill_val, &validated)?;
-    let _ = profile_hash;
-    let context_val = read_optional_json_object(store, Some(preparation.context_manifest_digest));
-    let bundle_val = load_effective_bundle_json(store, preparation.invocation_id)?;
-    let db_expectations = load_run_expected_executions(store, task.run_id())?;
-
-    let mut prepared = Vec::with_capacity(validated.required_expectation_slots.len());
-    for slot in &validated.required_expectation_slots {
-        let expectation = resolve_expectation_for_slot(
-            slot,
-            task.inputs(),
-            context_val.as_ref(),
-            bundle_val.as_ref(),
-            &db_expectations,
-        )?;
-        let rule_ids = validated
-            .rules
-            .iter()
-            .filter_map(|r| match &r.parameters {
-                RuleParameters::TestExecutionMatches {
-                    expectation_slot, ..
-                }
-                | RuleParameters::ClaimPredicateMatches {
-                    expectation_slot, ..
-                } if expectation_slot == slot => Some(r.id.clone()),
-                _ => None,
-            })
-            .collect();
-        prepared.push(PreparedExpectedExecution {
-            slot: slot.clone(),
-            expectation,
-            rule_ids,
-            contract_ref: ExactRef {
-                id: validated.contract_id.clone(),
-                version: validated.version,
-                sha256: validated.digest,
-            },
-        });
-    }
-    Ok(prepared)
-}
-
-fn verify_pinned_contract_profile(
-    store: &UnleashStore,
-    task: &unleash_store::WorkerWorkflowTask,
-    skill_val: &Value,
-    validated: &unleash_harness::contract::ValidatedContractDefinition,
-) -> Result<Sha256Digest, StoreError> {
-    let hash_opt: Option<(String, String)> = store.read_snapshot(|conn, _| {
-        Ok(conn
-            .query_row(
-                "SELECT content_hash, publication_state FROM registry_versions
-                  WHERE registry_version_id = ?1
-                    AND entry_kind IN ('contract', 'contract_profile')",
-                [task.contract_version_id()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
-    })?;
-    let Some((hash_str, pub_state)) = hash_opt else {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: String::from("profil de contrat introuvable avant dispatch"),
-        });
-    };
-    if pub_state == "revoked" {
-        return Err(StoreError::CapabilityDenied {
-            reason: ReasonCode::DefinitionRevoked,
-            message: String::from("profil de contrat révoqué avant dispatch"),
-        });
-    }
-    let profile_hash: Sha256Digest = hash_str.parse()?;
-    let profile_bytes = store.read_verified_object_bytes(profile_hash)?;
-    let profile_val = parse_worker_output_document(&profile_bytes)?;
-    let rules = local_contract_rules(skill_val, &validated.contract_id, validated.version)
+    let rules = local_contract_rules(&skill_val, &validated.contract_id, validated.version)
         .ok_or_else(|| StoreError::ContractViolation {
             reason: Some(ReasonCode::ContractRejected),
-            message: String::from("règles contractuelles locales invalides"),
+            message: String::from("règles contractuelles locales invalides avant dispatch"),
         })?;
-    if !matches_local_contract_profile(
-        &profile_val,
-        &validated.contract_id,
-        validated.version,
-        skill_val,
-        rules,
-    )? {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: String::from("contrat de skill incompatible avec le profil épinglé"),
-        });
-    }
-    Ok(profile_hash)
+    let context_val = read_optional_json_object(store, Some(preparation.context_manifest_digest));
+    let inputs = task.inputs().clone();
+    let scope_id = preparation.scope_id.clone();
+    let scope_revision = preparation.scope_revision.as_u64();
+
+    store.prepare_worker_pre_dispatch_seal(
+        preparation,
+        |profile_val, bundle_val, db_raw_expectations, seal_meta| {
+            if !matches_local_contract_profile(
+                profile_val,
+                &validated.contract_id,
+                validated.version,
+                &skill_val,
+                rules,
+            )? {
+                return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ContractRejected),
+                    message: String::from(
+                        "contrat de skill incompatible avec le profil épinglé avant dispatch",
+                    ),
+                });
+            }
+            let profile_hash: Sha256Digest = seal_meta
+                .get("profile_hash")
+                .and_then(Value::as_str)
+                .ok_or_else(output_contract_unavailable)?
+                .parse()?;
+            let bundle_hash: Sha256Digest = seal_meta
+                .get("bundle_hash")
+                .and_then(Value::as_str)
+                .ok_or_else(output_contract_unavailable)?
+                .parse()?;
+            let mission_id = seal_meta
+                .get("mission_id")
+                .and_then(Value::as_str)
+                .ok_or_else(output_contract_unavailable)?;
+            let mission_manifest_hash = seal_meta
+                .get("mission_manifest_hash")
+                .and_then(Value::as_str)
+                .map(str::parse::<Sha256Digest>)
+                .transpose()?;
+            let mut db_expectations = Vec::with_capacity(db_raw_expectations.len());
+            for raw in db_raw_expectations {
+                if let Ok(exp) = serde_json::from_value::<ExpectedTestExecution>(raw.clone())
+                    && exp.validate().is_ok()
+                {
+                    db_expectations.push(exp);
+                }
+            }
+            let auth_ctx = SealAuthorityContext {
+                contract_id: &validated.contract_id,
+                contract_version: validated.version,
+                contract_digest: validated.digest,
+                profile_hash,
+                bundle_hash,
+                mission_id,
+                mission_manifest_hash,
+                scope_id: &scope_id,
+                scope_revision,
+            };
+            let mut prepared = Vec::with_capacity(validated.required_expectation_slots.len());
+            for slot in &validated.required_expectation_slots {
+                let expectation = resolve_expectation_for_slot(
+                    slot,
+                    &auth_ctx,
+                    &inputs,
+                    context_val.as_ref(),
+                    bundle_val,
+                    &db_expectations,
+                )?;
+                let rule_ids: Vec<String> = validated
+                    .rules
+                    .iter()
+                    .filter_map(|r| match &r.parameters {
+                        RuleParameters::TestExecutionMatches {
+                            expectation_slot, ..
+                        }
+                        | RuleParameters::ClaimPredicateMatches {
+                            expectation_slot, ..
+                        } if expectation_slot == slot => Some(r.id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                prepared.push(json!({
+                    "slot": slot,
+                    "expectation": expectation,
+                    "rule_ids": rule_ids,
+                    "contract_ref": {
+                        "id": validated.contract_id,
+                        "version": validated.version,
+                        "sha256": validated.digest,
+                    },
+                }));
+            }
+            Ok(prepared)
+        },
+    )
+}
+
+fn build_pre_dispatch_sealed_binding(
+    item: &Value,
+    action_id: &str,
+    stream_id: &str,
+    sequence: u64,
+) -> Result<Value, StoreError> {
+    let slot = item
+        .get("slot")
+        .and_then(Value::as_str)
+        .ok_or_else(output_contract_unavailable)?
+        .to_owned();
+    let contract_ref: ExactRef = item
+        .get("contract_ref")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(output_contract_unavailable)?;
+    let rule_ids: Vec<String> = item
+        .get("rule_ids")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(output_contract_unavailable)?;
+    let expectation: ExpectedTestExecution = item
+        .get("expectation")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(output_contract_unavailable)?;
+    let inv_id = item
+        .get("invocation_id")
+        .and_then(Value::as_str)
+        .ok_or_else(output_contract_unavailable)?;
+    let attempt_id = item
+        .get("attempt_id")
+        .and_then(Value::as_str)
+        .ok_or_else(output_contract_unavailable)?;
+    let prepared_rev = item
+        .get("prepared_revision")
+        .and_then(Value::as_u64)
+        .ok_or_else(output_contract_unavailable)?;
+    let binding_id = format!("bind-{attempt_id}-{slot}");
+    let activation = ActivationRef {
+        id: inv_id.to_owned(),
+        revision: prepared_rev.saturating_add(1),
+    };
+    let sealed_cursor = SealedCursor {
+        stream_id: stream_id.to_owned(),
+        sequence,
+    };
+    let binding = SealedExecutionBinding::seal(
+        binding_id,
+        contract_ref,
+        rule_ids,
+        slot,
+        &expectation,
+        activation,
+        action_id.to_owned(),
+        sealed_cursor,
+    )
+    .map_err(|err| StoreError::ContractViolation {
+        reason: Some(ReasonCode::EvidenceProjectionInvalid),
+        message: err.to_string(),
+    })?;
+    Ok(serde_json::to_value(binding)?)
 }
 
 fn read_optional_json_object(store: &UnleashStore, digest: Option<Sha256Digest>) -> Option<Value> {
@@ -1853,69 +1731,64 @@ fn read_optional_json_object(store: &UnleashStore, digest: Option<Sha256Digest>)
     parse_json_value_strict(text).ok()
 }
 
-fn load_effective_bundle_json(
-    store: &UnleashStore,
-    invocation_id: unleash_domain::InvocationId,
-) -> Result<Option<Value>, StoreError> {
-    let hash_raw: Option<String> = store.read_snapshot(|conn, _| {
-        Ok(conn
-            .query_row(
-                "SELECT b.content_object_hash
-                   FROM invocations i
-                   JOIN effective_bundles b ON b.bundle_hash = i.effective_bundle_hash
-                  WHERE i.invocation_id = ?1",
-                [invocation_id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?)
-    })?;
-    let Some(raw) = hash_raw else {
-        return Ok(None);
+fn verify_expectation_authority_and_scope(
+    slot: &str,
+    ctx: &SealAuthorityContext<'_>,
+    exp: &ExpectedTestExecution,
+) -> Result<(), StoreError> {
+    let reject = |reason: ReasonCode, message: String| StoreError::ContractViolation {
+        reason: Some(reason),
+        message,
     };
-    let digest: Sha256Digest = raw.parse()?;
-    Ok(read_optional_json_object(store, Some(digest)))
-}
-
-fn load_run_expected_executions(
-    store: &UnleashStore,
-    run_id: RunId,
-) -> Result<Vec<ExpectedTestExecution>, StoreError> {
-    let hashes: Vec<String> = store.read_snapshot(|conn, _| {
-        let mut stmt = conn.prepare(
-            "SELECT e.object_hash
-               FROM evidence e
-               LEFT JOIN principals p ON p.principal_id = e.producer_id
-               LEFT JOIN object_records o ON o.object_hash = e.object_hash
-              WHERE e.kind = 'observation'
-                AND e.run_id = ?1
-                AND e.availability = 'available'
-                AND o.state = 'live'
-                AND COALESCE(p.principal_kind, CASE WHEN e.producer_id = 'system:harness' THEN 'system' ELSE '' END) IN ('service', 'system')
-                AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
-              ORDER BY e.observed_at_ms ASC",
-        )?;
-        let rows = stmt
-            .query_map([run_id.to_string()], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    })?;
-    let mut out = Vec::new();
-    for h in hashes {
-        if let Ok(d) = h.parse::<Sha256Digest>()
-            && let Some(val) = read_optional_json_object(store, Some(d))
-            && val.get("schema_version").and_then(Value::as_str)
-                == Some("unleash.expected-test-execution.v1")
-            && let Ok(exp) = serde_json::from_value::<ExpectedTestExecution>(val)
-            && exp.validate().is_ok()
-        {
-            out.push(exp);
-        }
+    exp.validate()
+        .map_err(|e| reject(ReasonCode::EvidenceProjectionInvalid, e.to_string()))?;
+    if exp.expectation_id != slot {
+        return Err(reject(
+            ReasonCode::ExpectedExecutionMissing,
+            format!(
+                "expectation_id '{}' ne correspond pas au slot '{slot}'",
+                exp.expectation_id
+            ),
+        ));
     }
-    Ok(out)
+    if exp.subject.scope_id != ctx.scope_id || exp.subject.scope_revision != ctx.scope_revision {
+        return Err(reject(
+            ReasonCode::EvidenceExecutionMismatch,
+            format!(
+                "sujet d'attente hors périmètre pour '{slot}' : scope {}@{} != {}@{}",
+                exp.subject.scope_id, exp.subject.scope_revision, ctx.scope_id, ctx.scope_revision
+            ),
+        ));
+    }
+    let auth_ok = match exp.authority_ref.kind {
+        AuthorityKind::Contract => {
+            exp.authority_ref.id == ctx.contract_id
+                && exp.authority_ref.version == ctx.contract_version
+                && (exp.authority_ref.sha256 == ctx.contract_digest
+                    || exp.authority_ref.sha256 == ctx.profile_hash)
+        }
+        AuthorityKind::ExecutionPlan => {
+            !exp.authority_ref.id.trim().is_empty() && exp.authority_ref.sha256 == ctx.bundle_hash
+        }
+        AuthorityKind::MissionMandate => {
+            exp.authority_ref.id == ctx.mission_id
+                && ctx
+                    .mission_manifest_hash
+                    .is_some_and(|mh| exp.authority_ref.sha256 == mh)
+        }
+    };
+    if !auth_ok {
+        return Err(reject(
+            ReasonCode::ContractRejected,
+            format!("authority_ref invalide ou non autorisée pour le slot '{slot}'"),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_expectation_for_slot(
     slot: &str,
+    ctx: &SealAuthorityContext<'_>,
     inputs: &Value,
     context: Option<&Value>,
     bundle: Option<&Value>,
@@ -1927,265 +1800,38 @@ fn resolve_expectation_for_slot(
     };
     let pointer_a = format!("/expected_executions/{slot}");
     let pointer_b = format!("/expectations/{slot}");
-    for source in [Some(inputs), context, bundle].into_iter().flatten() {
+    let mut candidates: Vec<ExpectedTestExecution> = Vec::new();
+    for source in [bundle, context, Some(inputs)].into_iter().flatten() {
         for ptr in [&pointer_a, &pointer_b] {
             if let Some(val) = source.pointer(ptr) {
                 let exp: ExpectedTestExecution =
                     serde_json::from_value(val.clone()).map_err(|_| missing_err())?;
-                exp.validate().map_err(|_| missing_err())?;
-                if exp.expectation_id != slot {
-                    return Err(missing_err());
-                }
-                return Ok(exp);
+                verify_expectation_authority_and_scope(slot, ctx, &exp)?;
+                candidates.push(exp);
             }
         }
     }
-    db_expectations
-        .iter()
-        .find(|exp| exp.expectation_id == slot)
-        .cloned()
-        .ok_or_else(missing_err)
-}
-
-struct StagedSealEntry {
-    slot: String,
-    bind_ev_id: Uuid,
-    expectation: ExpectedTestExecution,
-    binding: SealedExecutionBinding,
-    exp_handle: PreparedObjectHandle,
-    bind_handle: PreparedObjectHandle,
-}
-
-fn stage_sealed_bindings(
-    store: &UnleashStore,
-    preparation: &WorkerLaunchPreparation,
-    start_cursor: EventCursor,
-    items: &[PreparedExpectedExecution],
-) -> Result<Vec<StagedSealEntry>, StoreError> {
-    let attempt_str = preparation.attempt_id.to_string();
-    let activation = ActivationRef {
-        id: preparation.invocation_id.to_string(),
-        revision: preparation.prepared_revision.as_u64().saturating_add(1),
-    };
-    let sealed_cursor = SealedCursor {
-        stream_id: start_cursor.stream_id.to_string(),
-        sequence: start_cursor.sequence.as_u64(),
-    };
-    let id_gen = Arc::clone(&store.config().id_generator);
-    let mut staged: Vec<StagedSealEntry> = Vec::with_capacity(items.len());
-    for item in items {
-        let binding_id = format!("bind-{attempt_str}-{}", item.slot);
-        let action_id = format!("attempt:{attempt_str}:{}", item.slot);
-        let binding = SealedExecutionBinding::seal(
-            binding_id,
-            item.contract_ref.clone(),
-            item.rule_ids.clone(),
-            item.slot.clone(),
-            &item.expectation,
-            activation.clone(),
-            action_id,
-            sealed_cursor.clone(),
-        )
-        .map_err(|err| StoreError::ContractViolation {
-            reason: Some(ReasonCode::EvidenceProjectionInvalid),
-            message: err.to_string(),
-        })?;
-        let exp_bytes = canonicalize_to_vec(&item.expectation)?;
-        let bind_bytes = canonicalize_to_vec(&binding)?;
-        let exp_handle = stage_cas_bytes(
-            store,
-            &exp_bytes,
-            "application/json",
-            "invocation_attempt",
-            &attempt_str,
-        )?;
-        let bind_handle = match stage_cas_bytes(
-            store,
-            &bind_bytes,
-            "application/json",
-            "invocation_attempt",
-            &attempt_str,
-        ) {
-            Ok(h) => h,
-            Err(err) => {
-                let _ = store.release_pin(&exp_handle.pin_id);
-                for prev in &staged {
-                    let _ = store.release_pin(&prev.exp_handle.pin_id);
-                    let _ = store.release_pin(&prev.bind_handle.pin_id);
-                }
-                return Err(err);
-            }
-        };
-        staged.push(StagedSealEntry {
-            slot: item.slot.clone(),
-            bind_ev_id: id_gen.new_uuid(),
-            expectation: item.expectation.clone(),
-            binding,
-            exp_handle,
-            bind_handle,
-        });
-    }
-    Ok(staged)
-}
-
-fn seal_pre_dispatch_bindings(
-    store: &UnleashStore,
-    preparation: &WorkerLaunchPreparation,
-    start_cursor: EventCursor,
-    items: &[PreparedExpectedExecution],
-) -> Result<(), StoreError> {
-    let task = preparation
-        .workflow_task()
-        .ok_or_else(output_contract_unavailable)?;
-    let attempt_str = preparation.attempt_id.to_string();
-    let staged = stage_sealed_bindings(store, preparation, start_cursor, items)?;
-    let pin_pairs: Vec<(String, String)> = staged
-        .iter()
-        .map(|e| (e.exp_handle.pin_id.clone(), e.bind_handle.pin_id.clone()))
-        .collect();
-    let config = store.config().clone();
-    let run_id = task.run_id();
-    let inv_id = preparation.invocation_id;
-    let attempt_id = preparation.attempt_id;
-    let tx_res = store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-        ensure_harness_system_principal_tx(tx, now)?;
-        let (auth_raw, stream_raw): (String, String) = tx.query_row(
-            "SELECT authority_generation, stream_id FROM daemon_state WHERE singleton = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let authority: AuthorityGeneration = auth_raw.parse()?;
-        let stream_id: StreamId = stream_raw.parse()?;
-        if stream_id != start_cursor.stream_id {
-            return Err(output_contract_unavailable());
-        }
-        let seq_i64 = i64::try_from(start_cursor.sequence.as_u64())
-            .map_err(|_| output_contract_unavailable())?;
-        let (start_ev_id, correlation_id, project_raw): (String, String, Option<String>) = tx
-            .query_row(
-                "SELECT event_id, correlation_id, project_id FROM events
-                  WHERE stream_id = ?1 AND sequence = ?2",
-                params![stream_raw, seq_i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-        let project_id = project_raw
-            .as_deref()
-            .map(str::parse::<ProjectId>)
-            .transpose()?;
-        for entry in &staged {
-            commit_one_sealed_binding_tx(
-                tx,
-                &config,
-                authority,
-                stream_id,
-                now,
-                (run_id, inv_id, attempt_id, project_id),
-                (&attempt_str, &start_ev_id, &correlation_id),
-                entry,
-            )?;
-        }
-        Ok(())
-    });
-    if tx_res.is_err() {
-        for (exp_pin, bind_pin) in &pin_pairs {
-            let _ = store.release_pin(exp_pin);
-            let _ = store.release_pin(bind_pin);
+    for exp in db_expectations {
+        if exp.expectation_id == slot {
+            verify_expectation_authority_and_scope(slot, ctx, exp)?;
+            candidates.push(exp.clone());
         }
     }
-    tx_res
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Écriture atomique d'une entrée binding scellé + CAS + evidence + événement"
-)]
-fn commit_one_sealed_binding_tx(
-    tx: &Transaction<'_>,
-    config: &unleash_store::StoreConfig,
-    authority: AuthorityGeneration,
-    stream_id: StreamId,
-    now: TimestampMs,
-    ids: (
-        RunId,
-        unleash_domain::InvocationId,
-        unleash_domain::AttemptId,
-        Option<ProjectId>,
-    ),
-    meta: (&str, &str, &str),
-    entry: &StagedSealEntry,
-) -> Result<(), StoreError> {
-    let (run_id, inv_id, attempt_id, project_id) = ids;
-    let (attempt_str, start_ev_id, correlation_id) = meta;
-    let _ = tx_publish_cas_bytes(
-        tx,
-        config.id_generator.as_ref(),
-        now,
-        authority,
-        &entry.exp_handle,
-        "invocation_attempt",
-        attempt_str,
-        &format!("expected_execution.{}", entry.slot),
-    )?;
-    let bind_hash = tx_publish_cas_bytes(
-        tx,
-        config.id_generator.as_ref(),
-        now,
-        authority,
-        &entry.bind_handle,
-        "invocation_attempt",
-        attempt_str,
-        &format!("sealed_execution_binding.{}", entry.slot),
-    )?;
-    tx.execute(
-        "INSERT INTO evidence(
-            evidence_id, kind, action_id, run_id, snapshot_ref, object_hash,
-            producer_id, observed_at_ms, schema_version, supersedes_id, availability
-         ) VALUES(?1, 'observation', NULL, ?2, ?3, ?4, 'system:harness', ?5, 1, NULL, 'available')",
-        params![
-            entry.bind_ev_id.to_string(),
-            run_id.to_string(),
-            entry.binding.subject.snapshot_ref.id,
-            bind_hash.as_prefixed_str(),
-            now.as_i64(),
-        ],
-    )?;
-    let ev_payload = json!({
-        "evidence_id": entry.bind_ev_id,
-        "binding_id": entry.binding.binding_id,
-        "expectation_slot": entry.slot,
-        "expectation_ref": entry.binding.expectation_ref,
-        "contract_ref": entry.binding.contract_ref,
-        "rule_ids": entry.binding.rule_ids,
-        "subject": entry.binding.subject,
-        "command": entry.expectation.command,
-        "result_policy": entry.expectation.result_policy,
-        "sealed_cursor": entry.binding.sealed_cursor,
-        "run_id": run_id,
-        "invocation_id": inv_id,
-        "attempt_id": attempt_id,
-        "action_id": entry.binding.action_id,
-        "binding_sha256": bind_hash.as_prefixed_str(),
-        "binding": entry.binding,
-    });
-    let _ = insert_harness_event_and_outbox_tx(
-        tx,
-        config,
-        authority,
-        stream_id,
-        now,
-        HarnessEventSpec {
-            aggregate_type: "evidence",
-            aggregate_id: &entry.bind_ev_id.to_string(),
-            aggregate_revision: Revision::new(1),
-            event_type: "ExecutionBindingSealed",
-            project_id,
-            sensitivity: "project",
-            causation_event_id: start_ev_id,
-            correlation_id,
-            payload: &ev_payload,
-        },
-    )?;
-    Ok(())
+    let Some(first) = candidates.first().cloned() else {
+        return Err(missing_err());
+    };
+    let Ok(first_ref) = first.exact_ref() else {
+        return Err(missing_err());
+    };
+    for other in candidates.iter().skip(1) {
+        if other.exact_ref().ok().as_ref() != Some(&first_ref) {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::EvidenceAmbiguous),
+                message: format!("attendus d'exécution divergents pour le slot '{slot}'"),
+            });
+        }
+    }
+    Ok(first)
 }
 
 struct LoadedTestObservation {
@@ -2198,6 +1844,7 @@ struct LoadedClaimItem {
     evidence_id: String,
     doc: Value,
     claim: Option<ContractClaim>,
+    parse_error: Option<String>,
     subject_snap_sha256: Option<String>,
 }
 
@@ -2207,6 +1854,7 @@ struct LoadedRunTruthEvidence {
     observations: Vec<LoadedTestObservation>,
     claims: Vec<LoadedClaimItem>,
     context_doc: Value,
+    projection_errors: Vec<String>,
 }
 
 fn evaluate_truth_completion_rules(
@@ -2214,22 +1862,22 @@ fn evaluate_truth_completion_rules(
     preparation: &WorkerLaunchPreparation,
     task: &unleash_store::WorkerWorkflowTask,
     pin: &WorkflowValidationRegistryEntry,
-    rules: &[ValidatedContractRule],
+    completion_rules: &[&ValidatedContractRule],
     (output_val, input_schema, schema_status): (&Value, &Value, VerdictStatus),
-) -> Result<WorkerOutputTruthReport, StoreError> {
+) -> Result<(WorkflowOutputVerdict, Vec<Value>, Option<Value>), StoreError> {
     let loaded = load_run_truth_evidence(store, preparation, task)?;
     let root_doc = json!({
         "input": task.inputs(),
         "output": output_val,
         "context": loaded.context_doc,
     });
-    let mut rule_results = Vec::new();
-    let mut aggregate_inputs = Vec::new();
+    let mut rule_results = Vec::with_capacity(completion_rules.len());
+    let mut aggregate_inputs = Vec::with_capacity(completion_rules.len());
     let mut used_bindings = BTreeSet::new();
     let mut used_claims = BTreeSet::new();
     let mut used_observations = BTreeSet::new();
 
-    for rule in rules.iter().filter(|r| r.phase == RulePhase::Completion) {
+    for rule in completion_rules {
         let status = evaluate_single_completion_rule(
             rule,
             &loaded,
@@ -2243,16 +1891,8 @@ fn evaluate_truth_completion_rules(
             ),
         );
         aggregate_inputs.push(RuleResult {
-            severity: match rule.severity {
-                unleash_harness::contract::RuleSeverity::Required => RuleSeverity::Required,
-                unleash_harness::contract::RuleSeverity::Informational => {
-                    RuleSeverity::Informational
-                }
-            },
-            on_unknown: match rule.on_unknown {
-                unleash_harness::contract::OnUnknown::Block => OnUnknown::Block,
-                unleash_harness::contract::OnUnknown::Fail => OnUnknown::Fail,
-            },
+            severity: to_eval_severity(rule.severity),
+            on_unknown: to_eval_on_unknown(rule.on_unknown),
             status,
         });
     }
@@ -2261,32 +1901,95 @@ fn evaluate_truth_completion_rules(
     let overall_status = agg.status();
     let completion_decision = agg.completion();
     let verdict = map_completion_to_workflow_verdict(overall_status, completion_decision);
-    let project_id = match pin.scope {
-        WorkflowValidationRegistryScope::Global => None,
-        WorkflowValidationRegistryScope::Project(p) => Some(p),
-    };
     let scope = match pin.scope {
         WorkflowValidationRegistryScope::Global => json!({"kind": "global"}),
         WorkflowValidationRegistryScope::Project(project) => {
             json!({"kind": "project", "owner_id": project})
         }
     };
-    Ok(WorkerOutputTruthReport {
-        has_truth_rules: true,
-        overall_status,
-        completion_decision,
-        verdict,
-        rule_results,
-        sealed_binding_ids: used_bindings.into_iter().collect(),
-        claim_ids: used_claims.into_iter().collect(),
-        observation_ids: used_observations.into_iter().collect(),
-        project_id,
-        contract_ref: json!({
-            "registry_version_id": pin.registry_version_id.as_str(),
-            "content_hash": pin.content_hash,
-            "scope": scope,
-        }),
-    })
+    let contract_ref = json!({
+        "registry_version_id": pin.registry_version_id.as_str(),
+        "content_hash": pin.content_hash,
+        "scope": scope,
+    });
+    let judgment_verdict_str = match overall_status {
+        VerdictStatus::Pass => "satisfied",
+        VerdictStatus::Fail => "violated",
+        VerdictStatus::Unknown => "unknown",
+    };
+    let claim_ids: Vec<String> = used_claims.into_iter().collect();
+    let observation_ids: Vec<String> = used_observations.into_iter().collect();
+    let sealed_binding_ids: Vec<String> = used_bindings.into_iter().collect();
+    let snapshot_ref =
+        resolve_truth_snapshot_ref(&loaded, &sealed_binding_ids, &observation_ids, &claim_ids);
+    let judgment_spec = json!({
+        "snapshot_ref": snapshot_ref,
+        "doc": {
+            "contract_ref": contract_ref,
+            "verdict": judgment_verdict_str,
+            "claim_ids": claim_ids,
+            "observation_ids": observation_ids,
+            "sealed_binding_ids": sealed_binding_ids,
+            "truth_evaluation": {
+                "overall_status": verdict_status_str(overall_status),
+                "completion_decision": completion_decision_str(completion_decision),
+                "rules": rule_results,
+            },
+        },
+    });
+    Ok((verdict, rule_results, Some(judgment_spec)))
+}
+
+fn resolve_truth_snapshot_ref(
+    loaded: &LoadedRunTruthEvidence,
+    sealed_binding_ids: &[String],
+    observation_ids: &[String],
+    claim_ids: &[String],
+) -> Option<String> {
+    let mut snapshots: BTreeSet<(String, String)> = BTreeSet::new();
+    for bindings in loaded.bindings_by_slot.values() {
+        for (binding, exp_opt) in bindings {
+            if sealed_binding_ids.is_empty() || sealed_binding_ids.contains(&binding.binding_id) {
+                let _ = snapshots.insert((
+                    binding.subject.snapshot_ref.id.clone(),
+                    binding.subject.snapshot_ref.sha256.hex(),
+                ));
+                if let Some(exp) = exp_opt {
+                    let _ = snapshots.insert((
+                        exp.subject.snapshot_ref.id.clone(),
+                        exp.subject.snapshot_ref.sha256.hex(),
+                    ));
+                }
+            }
+        }
+    }
+    for obs in &loaded.observations {
+        if observation_ids.contains(&obs.evidence_id) {
+            let _ = snapshots.insert((
+                obs.obs.subject.snapshot_ref.id.clone(),
+                obs.obs.subject.snapshot_ref.sha256.hex(),
+            ));
+        }
+    }
+    for claim_item in &loaded.claims {
+        if claim_ids.contains(&claim_item.evidence_id)
+            && let Some(claim) = &claim_item.claim
+        {
+            let _ = snapshots.insert((
+                claim.subject.snapshot_ref.id.clone(),
+                claim.subject.snapshot_ref.sha256.hex(),
+            ));
+        }
+    }
+    if snapshots.len() == 1 {
+        snapshots
+            .into_iter()
+            .next()
+            .map(|(id, _)| id)
+            .filter(|id| !id.trim().is_empty())
+    } else {
+        None
+    }
 }
 
 fn eval_completion_input_schema(input_schema: &Value, inputs: &Value) -> VerdictStatus {
@@ -2367,7 +2070,7 @@ fn evaluate_single_completion_rule(
         RuleParameters::ObservedProcessExit {
             expected_exit_code, ..
         } => {
-            let st = eval_legacy_process_exit(&loaded.observations, *expected_exit_code);
+            let st = eval_legacy_process_exit(loaded, *expected_exit_code);
             detail = format!("observed_process_exit={}", verdict_status_str(st));
             st
         }
@@ -2379,7 +2082,7 @@ fn evaluate_single_completion_rule(
             ..
         } => {
             let st = eval_legacy_test_observation(
-                &loaded.observations,
+                loaded,
                 parser_id,
                 *parser_version,
                 *min_cases,
@@ -2407,7 +2110,7 @@ fn evaluate_single_completion_rule(
     };
     rule_results.push(json!({
         "rule_id": rule.id,
-        "rule_sha256": rule.digest.as_prefixed_str(),
+        "rule_sha256": rule.digest,
         "validator": rule.validator.as_str(),
         "status": verdict_status_str(status),
         "detail": detail,
@@ -2415,95 +2118,56 @@ fn evaluate_single_completion_rule(
     status
 }
 
-type RunEvidenceQueryResult = (
-    Vec<(String, String, Option<String>, Option<i64>)>,
-    Vec<String>,
-    Vec<(String, String)>,
-);
-
-fn query_run_evidence_rows_conn(
-    conn: &Connection,
-    run_id: RunId,
-) -> Result<RunEvidenceQueryResult, StoreError> {
-    let mut obs_stmt = conn.prepare(
-        "SELECT e.evidence_id, e.object_hash, ev.stream_id, ev.sequence
-           FROM evidence e
-           LEFT JOIN principals p ON p.principal_id = e.producer_id
-           LEFT JOIN object_records o ON o.object_hash = e.object_hash
-           LEFT JOIN events ev ON ev.aggregate_type = 'evidence'
-                AND ev.aggregate_id = e.evidence_id
-                AND ev.event_type = 'ObservationRecorded'
-          WHERE e.kind = 'observation'
-            AND e.run_id = ?1
-            AND e.availability = 'available'
-            AND o.state = 'live'
-            AND COALESCE(p.principal_kind, CASE WHEN e.producer_id = 'system:harness' THEN 'system' ELSE '' END) IN ('service', 'system')
-            AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
-          ORDER BY COALESCE(ev.sequence, 0) ASC, e.observed_at_ms ASC",
-    )?;
-    let obs_rows = obs_stmt
-        .query_map([run_id.to_string()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut bind_stmt = conn.prepare(
-        "SELECT payload_json FROM events
-          WHERE event_type = 'ExecutionBindingSealed'
-            AND json_extract(payload_json, '$.run_id') = ?1
-          ORDER BY sequence ASC",
-    )?;
-    let binding_events = bind_stmt
-        .query_map([run_id.to_string()], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut claim_stmt = conn.prepare(
-        "SELECT e.evidence_id, e.object_hash
-           FROM evidence e
-           LEFT JOIN object_records o ON o.object_hash = e.object_hash
-          WHERE e.kind = 'claim'
-            AND e.run_id = ?1
-            AND e.availability = 'available'
-            AND o.state = 'live'
-            AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
-          ORDER BY e.observed_at_ms ASC",
-    )?;
-    let claim_rows = claim_stmt
-        .query_map([run_id.to_string()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((obs_rows, binding_events, claim_rows))
-}
-
 fn load_run_truth_evidence(
     store: &UnleashStore,
     preparation: &WorkerLaunchPreparation,
     task: &unleash_store::WorkerWorkflowTask,
 ) -> Result<LoadedRunTruthEvidence, StoreError> {
-    let context_doc = read_optional_json_object(store, Some(preparation.context_manifest_digest))
-        .unwrap_or(Value::Null);
-    let expected_list = load_run_expected_executions(store, task.run_id())?;
+    let raw_pool = store.read_worker_truth_evidence(preparation)?;
+    let context_doc = raw_pool.get("context").cloned().unwrap_or(Value::Null);
+    let mut projection_errors = Vec::new();
+
+    let mut expected_list = Vec::new();
+    if let Some(raw_exps) = raw_pool.get("expectations").and_then(Value::as_array) {
+        for raw_exp in raw_exps {
+            match serde_json::from_value::<ExpectedTestExecution>(raw_exp.clone()) {
+                Ok(exp) => match exp.validate() {
+                    Ok(()) => expected_list.push(exp),
+                    Err(e) => projection_errors
+                        .push(format!("expected-test-execution invalide en base : {e}")),
+                },
+                Err(e) => {
+                    projection_errors.push(format!("expected-test-execution malformé en base : {e}"))
+                }
+            }
+        }
+    }
+
     let mut bindings_by_slot: BTreeMap<
         String,
         Vec<(SealedExecutionBinding, Option<ExpectedTestExecution>)>,
     > = BTreeMap::new();
-    let mut observations = Vec::new();
-    let mut claims = Vec::new();
-
-    let (obs_rows, binding_events, claim_rows) =
-        store.read_snapshot(|conn, _| query_run_evidence_rows_conn(conn, task.run_id()))?;
-
-    for ev_json in binding_events {
-        if let Ok(val) = parse_json_value_strict(&ev_json)
-            && let Some(b_val) = val.get("binding")
-            && let Ok(binding) = serde_json::from_value::<SealedExecutionBinding>(b_val.clone())
-        {
+    if let Some(raw_bindings) = raw_pool.get("bindings").and_then(Value::as_array) {
+        for item in raw_bindings {
+            if let Some(err) = item.get("corrupt_error").and_then(Value::as_str) {
+                projection_errors.push(err.to_owned());
+                continue;
+            }
+            let Some(b_val) = item.get("binding") else {
+                projection_errors.push(String::from("binding manquant dans l'instantané F008"));
+                continue;
+            };
+            let binding = match serde_json::from_value::<SealedExecutionBinding>(b_val.clone()) {
+                Ok(b) => b,
+                Err(e) => {
+                    projection_errors.push(format!("binding scellé malformé : {e}"));
+                    continue;
+                }
+            };
+            if let Err(e) = binding.validate() {
+                projection_errors.push(format!("invariants de binding scellé violés : {e}"));
+                continue;
+            }
             let exp =
                 find_matching_expectation(&binding, &expected_list, &context_doc, task.inputs());
             bindings_by_slot
@@ -2513,47 +2177,69 @@ fn load_run_truth_evidence(
         }
     }
 
-    for (ev_id, hash_str, stream_opt, seq_opt) in obs_rows {
-        let Ok(digest) = hash_str.parse::<Sha256Digest>() else {
-            continue;
-        };
-        let Some(doc) = read_optional_json_object(store, Some(digest)) else {
-            continue;
-        };
-        let schema_ver = doc.get("schema_version").and_then(Value::as_str);
-        if schema_ver == Some("unleash.expected-execution-binding.v1")
-            && let Ok(binding) = serde_json::from_value::<SealedExecutionBinding>(doc.clone())
-        {
-            let list = bindings_by_slot
-                .entry(binding.expectation_slot.clone())
-                .or_default();
-            if !list.iter().any(|(b, _)| b.binding_id == binding.binding_id) {
-                let exp = find_matching_expectation(
-                    &binding,
-                    &expected_list,
-                    &context_doc,
-                    task.inputs(),
-                );
-                list.push((binding, exp));
+    let mut observations = Vec::new();
+    if let Some(raw_obs) = raw_pool.get("observations").and_then(Value::as_array) {
+        for item in raw_obs {
+            if let Some(err) = item.get("corrupt_error").and_then(Value::as_str) {
+                projection_errors.push(err.to_owned());
+                continue;
             }
-            continue;
+            let Some(ev_id) = item.get("evidence_id").and_then(Value::as_str) else {
+                projection_errors.push(String::from("observation sans evidence_id"));
+                continue;
+            };
+            let Some(doc) = item.get("doc") else {
+                projection_errors.push(format!("observation {ev_id} sans document CAS"));
+                continue;
+            };
+            let obs_cursor = match (
+                item.get("stream_id").and_then(Value::as_str),
+                item.get("sequence").and_then(Value::as_u64),
+            ) {
+                (Some(s), Some(seq)) => Some(SealedCursor {
+                    stream_id: s.to_owned(),
+                    sequence: seq,
+                }),
+                _ => None,
+            };
+            decode_run_observation_item(
+                ev_id,
+                doc,
+                obs_cursor,
+                &mut observations,
+                &mut projection_errors,
+            );
         }
-        decode_run_observation_item(&ev_id, &doc, stream_opt, seq_opt, &mut observations);
     }
 
-    for (ev_id, hash_str) in claim_rows {
-        if let Ok(digest) = hash_str.parse::<Sha256Digest>()
-            && let Some(doc) = read_optional_json_object(store, Some(digest))
-        {
+    let mut claims = Vec::new();
+    if let Some(raw_claims) = raw_pool.get("claims").and_then(Value::as_array) {
+        for item in raw_claims {
+            if let Some(err) = item.get("corrupt_error").and_then(Value::as_str) {
+                projection_errors.push(err.to_owned());
+                continue;
+            }
+            let Some(ev_id) = item.get("evidence_id").and_then(Value::as_str) else {
+                projection_errors.push(String::from("claim sans evidence_id"));
+                continue;
+            };
+            let Some(doc) = item.get("doc").cloned() else {
+                projection_errors.push(format!("claim {ev_id} sans document CAS"));
+                continue;
+            };
             let snap_sha = doc
                 .pointer("/subject/snapshot_ref/sha256")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let claim = parse_claim_value(&doc).ok();
+            let (claim, parse_error) = match parse_claim_value(&doc) {
+                Ok(c) => (Some(c), None),
+                Err(e) => (None, Some(e.to_string())),
+            };
             claims.push(LoadedClaimItem {
-                evidence_id: ev_id,
+                evidence_id: ev_id.to_owned(),
                 doc,
                 claim,
+                parse_error,
                 subject_snap_sha256: snap_sha,
             });
         }
@@ -2564,44 +2250,58 @@ fn load_run_truth_evidence(
         observations,
         claims,
         context_doc,
+        projection_errors,
     })
 }
 
 fn decode_run_observation_item(
     ev_id: &str,
     doc: &Value,
-    stream_opt: Option<String>,
-    seq_opt: Option<i64>,
+    obs_cursor: Option<SealedCursor>,
     observations: &mut Vec<LoadedTestObservation>,
+    projection_errors: &mut Vec<String>,
 ) {
-    let obs_cursor = match (stream_opt, seq_opt.and_then(|v| u64::try_from(v).ok())) {
-        (Some(s), Some(seq)) => Some(SealedCursor {
-            stream_id: s,
-            sequence: seq,
-        }),
-        _ => None,
-    };
-    let schema_ver = doc.get("schema_version").and_then(Value::as_str);
-    if schema_ver == Some("unleash.test-execution-observation.v1")
-        && let Ok(obs) = serde_json::from_value::<TestExecutionObservation>(doc.clone())
-    {
-        observations.push(LoadedTestObservation {
-            evidence_id: ev_id.to_owned(),
-            obs,
-            meta: ObservationMetadata {
-                observation_cursor: obs_cursor,
-                ..ObservationMetadata::default()
-            },
-        });
-    } else if schema_ver == Some("unleash.raw-test-observation.v1")
-        && let Ok((obs, mut meta, _)) = parse_raw_test_observation_doc(doc)
-    {
-        meta.observation_cursor = obs_cursor;
-        observations.push(LoadedTestObservation {
-            evidence_id: ev_id.to_owned(),
-            obs,
-            meta,
-        });
+    match doc.get("schema_version").and_then(Value::as_str) {
+        Some("unleash.test-execution-observation.v1") => {
+            match serde_json::from_value::<TestExecutionObservation>(doc.clone()) {
+                Ok(obs) => match obs.validate() {
+                    Ok(()) => observations.push(LoadedTestObservation {
+                        evidence_id: ev_id.to_owned(),
+                        obs,
+                        meta: ObservationMetadata {
+                            observation_cursor: obs_cursor,
+                            available: true,
+                            snapshot_coherent: true,
+                            require_observation_cursor: true,
+                            ..ObservationMetadata::default()
+                        },
+                    }),
+                    Err(reason) => projection_errors.push(format!(
+                        "observation {ev_id} viole test-execution-observation : {reason:?}"
+                    )),
+                },
+                Err(err) => projection_errors.push(format!(
+                    "observation {ev_id} JSON test-execution-observation malformé : {err}"
+                )),
+            }
+        }
+        Some("unleash.raw-test-observation.v1") => match parse_raw_test_observation_doc(doc) {
+            Ok((obs, mut meta, _)) => {
+                meta.observation_cursor = obs_cursor;
+                meta.available = true;
+                meta.snapshot_coherent = true;
+                meta.require_observation_cursor = true;
+                observations.push(LoadedTestObservation {
+                    evidence_id: ev_id.to_owned(),
+                    obs,
+                    meta,
+                });
+            }
+            Err(err) => {
+                projection_errors.push(format!("observation brute {ev_id} invalide : {err}"))
+            }
+        },
+        _ => {}
     }
 }
 
@@ -2654,44 +2354,82 @@ fn collect_slot_observations<'a>(
     (ids, pairs)
 }
 
+enum SlotBindingPick<'a> {
+    Single(&'a SealedExecutionBinding, Option<&'a ExpectedTestExecution>),
+    Missing(String),
+    Ambiguous(String),
+}
+
+fn select_unique_slot_binding<'a>(
+    loaded: &'a LoadedRunTruthEvidence,
+    expectation_slot: &str,
+) -> SlotBindingPick<'a> {
+    let Some(slot_bindings) = loaded.bindings_by_slot.get(expectation_slot) else {
+        return SlotBindingPick::Missing(format!(
+            "binding scellé absent pour le slot '{expectation_slot}'"
+        ));
+    };
+    let Some((first_b, first_exp)) = slot_bindings.first() else {
+        return SlotBindingPick::Missing(format!(
+            "binding scellé absent pour le slot '{expectation_slot}'"
+        ));
+    };
+    let first_digest = first_b.digest().ok();
+    for (other_b, _) in slot_bindings.iter().skip(1) {
+        if first_digest.is_none() || other_b.digest().ok() != first_digest {
+            return SlotBindingPick::Ambiguous(format!(
+                "bindings scellés multiples ambigus pour le slot '{expectation_slot}'"
+            ));
+        }
+    }
+    SlotBindingPick::Single(first_b, first_exp.as_ref())
+}
+
 fn eval_test_execution_rule(
     loaded: &LoadedRunTruthEvidence,
     root_doc: &Value,
     observation_pointer: &str,
     expectation_slot: &str,
 ) -> (VerdictStatus, String, Option<String>, Vec<String>) {
-    let Some(slot_bindings) = loaded.bindings_by_slot.get(expectation_slot) else {
+    if let Some(err) = loaded.projection_errors.first() {
         return (
-            VerdictStatus::Unknown,
-            format!("binding scellé absent pour le slot '{expectation_slot}'"),
+            VerdictStatus::Fail,
+            format!("EvidenceProjectionInvalid: {err}"),
             None,
             Vec::new(),
         );
-    };
-    let Some((binding, exp_opt)) = slot_bindings.last() else {
-        return (
-            VerdictStatus::Unknown,
-            format!("binding scellé absent pour le slot '{expectation_slot}'"),
-            None,
-            Vec::new(),
-        );
+    }
+    let (binding, exp_opt) = match select_unique_slot_binding(loaded, expectation_slot) {
+        SlotBindingPick::Single(b, e) => (b, e),
+        SlotBindingPick::Missing(msg) | SlotBindingPick::Ambiguous(msg) => {
+            return (VerdictStatus::Unknown, msg, None, Vec::new());
+        }
     };
     let (obs_ids, matching) = collect_slot_observations(loaded, binding);
-    let eval = evaluate_test_execution_matches(Some(binding), exp_opt.as_ref(), &matching);
+    let eval = evaluate_test_execution_matches(Some(binding), exp_opt, &matching);
     let mut status = eval.status;
     let mut detail = eval.detail;
-    if let Some(pointed_id) = root_doc
-        .pointer(observation_pointer)
-        .and_then(Value::as_str)
-    {
-        let pointed_known = loaded.observations.iter().any(|o| {
-            (o.evidence_id == pointed_id || o.obs.observation_id == pointed_id)
-                && (o.obs.execution_binding_id == binding.binding_id
-                    || o.obs.action_id == binding.action_id)
-        });
-        if !pointed_known && status == VerdictStatus::Pass {
-            status = VerdictStatus::Fail;
-            detail = format!("observation pointée '{pointed_id}' non liée au binding scellé");
+    if let Some(pointed_val) = root_doc.pointer(observation_pointer) {
+        match pointed_val {
+            Value::String(pointed_id) => {
+                let pointed_known = loaded.observations.iter().any(|o| {
+                    (o.evidence_id == *pointed_id || o.obs.observation_id == *pointed_id)
+                        && (o.obs.execution_binding_id == binding.binding_id
+                            || o.obs.action_id == binding.action_id)
+                });
+                if !pointed_known && status == VerdictStatus::Pass {
+                    status = VerdictStatus::Fail;
+                    detail =
+                        format!("observation pointée '{pointed_id}' non liée au binding scellé");
+                }
+            }
+            Value::Null => {}
+            _ => {
+                status = VerdictStatus::Fail;
+                detail = format!(
+                    "référence d'observation invalide (objet/type non autorisé) au pointeur '{observation_pointer}'"
+                );
+            }
         }
     }
     (status, detail, Some(binding.binding_id.clone()), obs_ids)
@@ -2710,100 +2448,154 @@ fn eval_claim_truth_rule(
     Option<String>,
     Vec<String>,
 ) {
-    let Some((binding, exp_opt)) = loaded
-        .bindings_by_slot
-        .get(expectation_slot)
-        .and_then(|v| v.last())
-    else {
+    if let Some(err) = loaded.projection_errors.first() {
         return (
-            VerdictStatus::Unknown,
-            format!("binding scellé absent pour le slot '{expectation_slot}'"),
+            VerdictStatus::Fail,
+            format!("EvidenceProjectionInvalid: {err}"),
             None,
             None,
             Vec::new(),
         );
+    }
+    let (binding, exp_opt) = match select_unique_slot_binding(loaded, expectation_slot) {
+        SlotBindingPick::Single(b, e) => (b, e),
+        SlotBindingPick::Missing(msg) | SlotBindingPick::Ambiguous(msg) => {
+            return (VerdictStatus::Unknown, msg, None, None, Vec::new());
+        }
     };
-    let (claim_ev_id, claim_opt) = match root_doc.pointer(claim_pointer) {
-        Some(Value::String(id)) => loaded
-            .claims
-            .iter()
-            .find(|c| {
+    let pointed = root_doc.pointer(claim_pointer);
+    let matched_item = match pointed {
+        Some(Value::Object(_)) => {
+            return (
+                VerdictStatus::Fail,
+                format!(
+                    "EvidenceProjectionInvalid: claim inline refusé au pointeur '{claim_pointer}'"
+                ),
+                Some(binding.binding_id.clone()),
+                None,
+                Vec::new(),
+            );
+        }
+        Some(Value::String(id)) => {
+            if id.trim().is_empty() {
+                return (
+                    VerdictStatus::Fail,
+                    format!("identifiant claim vide au pointeur '{claim_pointer}'"),
+                    Some(binding.binding_id.clone()),
+                    None,
+                    Vec::new(),
+                );
+            }
+            loaded.claims.iter().find(|c| {
                 c.evidence_id == *id
                     || c.doc.get("claim_id").and_then(Value::as_str) == Some(id.as_str())
             })
-            .map_or((None, None), |c| {
-                (Some(c.evidence_id.clone()), c.claim.clone())
-            }),
-        Some(obj @ Value::Object(_)) => (None, parse_claim_value(obj).ok()),
-        _ => (None, None),
+        }
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            return (
+                VerdictStatus::Fail,
+                format!("type de référence claim invalide au pointeur '{claim_pointer}'"),
+                Some(binding.binding_id.clone()),
+                None,
+                Vec::new(),
+            );
+        }
     };
-    let Some(claim) = claim_opt else {
+    let Some(item) = matched_item else {
         return (
             VerdictStatus::Unknown,
-            format!("claim absent ou invalide au pointeur '{claim_pointer}'"),
+            format!("claim absent ou introuvable au pointeur '{claim_pointer}'"),
             Some(binding.binding_id.clone()),
-            claim_ev_id,
+            None,
+            Vec::new(),
+        );
+    };
+    let Some(ref claim) = item.claim else {
+        return (
+            VerdictStatus::Fail,
+            format!(
+                "EvidenceProjectionInvalid: claim {} malformé ({})",
+                item.evidence_id,
+                item.parse_error.as_deref().unwrap_or("invalide")
+            ),
+            Some(binding.binding_id.clone()),
+            Some(item.evidence_id.clone()),
             Vec::new(),
         );
     };
     let (obs_ids, matching) = collect_slot_observations(loaded, binding);
-    let eval = evaluate_claim_predicate(
-        predicate_ref,
-        Some(binding),
-        exp_opt.as_ref(),
-        &claim,
-        &matching,
-    );
+    let eval = evaluate_claim_predicate(predicate_ref, Some(binding), exp_opt, claim, &matching);
     (
         eval.status,
         eval.detail,
         Some(binding.binding_id.clone()),
-        claim_ev_id,
+        Some(item.evidence_id.clone()),
         obs_ids,
     )
 }
 
-fn eval_legacy_process_exit(
-    observations: &[LoadedTestObservation],
-    expected: i32,
-) -> VerdictStatus {
-    let Some(first) = observations.last() else {
+fn eval_legacy_process_exit(loaded: &LoadedRunTruthEvidence, expected: i32) -> VerdictStatus {
+    if !loaded.projection_errors.is_empty() {
+        return VerdictStatus::Fail;
+    }
+    if loaded.observations.is_empty() {
         return VerdictStatus::Unknown;
-    };
-    match (first.obs.result.process_state, first.obs.result.exit_code) {
-        (ProcessState::Exited, Some(code)) if code == expected => VerdictStatus::Pass,
-        (ProcessState::Exited | ProcessState::Terminated, _) => VerdictStatus::Fail,
-        (ProcessState::Unknown, _) => VerdictStatus::Unknown,
+    }
+    let mut saw_unknown = false;
+    for item in &loaded.observations {
+        match (item.obs.result.process_state, item.obs.result.exit_code) {
+            (ProcessState::Exited, Some(code)) if code == expected => {}
+            (ProcessState::Exited | ProcessState::Terminated, _) => return VerdictStatus::Fail,
+            (ProcessState::Unknown, _) => saw_unknown = true,
+        }
+    }
+    if saw_unknown {
+        VerdictStatus::Unknown
+    } else {
+        VerdictStatus::Pass
     }
 }
 
 fn eval_legacy_test_observation(
-    observations: &[LoadedTestObservation],
+    loaded: &LoadedRunTruthEvidence,
     parser_id: &str,
     parser_version: u64,
     min_cases: u32,
     require_all_passed: bool,
 ) -> VerdictStatus {
-    let Some(first) = observations.last() else {
-        return VerdictStatus::Unknown;
-    };
-    if first.obs.observed_command.parser_ref.id != parser_id
-        || first.obs.observed_command.parser_ref.version != parser_version
-    {
+    if !loaded.projection_errors.is_empty() {
         return VerdictStatus::Fail;
     }
-    match (first.obs.result.parse_state, first.obs.result.cases) {
-        (ParseState::Complete, Some(c)) => {
-            if first.meta.has_package_failure
-                || c.total < min_cases
-                || (require_all_passed && (c.passed != c.total || c.failed != 0 || c.skipped != 0))
-            {
-                VerdictStatus::Fail
-            } else {
-                VerdictStatus::Pass
-            }
+    if loaded.observations.is_empty() {
+        return VerdictStatus::Unknown;
+    }
+    let mut saw_unknown = false;
+    let mut summary_counts = BTreeSet::new();
+    for item in &loaded.observations {
+        if item.obs.observed_command.parser_ref.id != parser_id
+            || item.obs.observed_command.parser_ref.version != parser_version
+        {
+            return VerdictStatus::Fail;
         }
-        _ => VerdictStatus::Unknown,
+        match (item.obs.result.parse_state, item.obs.result.cases) {
+            (ParseState::Complete, Some(c)) => {
+                if item.meta.has_package_failure
+                    || c.total < min_cases
+                    || (require_all_passed
+                        && (c.passed != c.total || c.failed != 0 || c.skipped != 0))
+                {
+                    return VerdictStatus::Fail;
+                }
+                let _ = summary_counts.insert((c.total, c.passed, c.failed, c.skipped));
+            }
+            _ => saw_unknown = true,
+        }
+    }
+    if saw_unknown || summary_counts.len() > 1 {
+        VerdictStatus::Unknown
+    } else {
+        VerdictStatus::Pass
     }
 }
 
@@ -2813,11 +2605,16 @@ fn eval_legacy_claim_links(
     claim_pointer: &str,
     require_snapshot_match: bool,
 ) -> VerdictStatus {
-    let claim_item = match root_doc.pointer(claim_pointer).and_then(Value::as_str) {
-        Some(id) => loaded.claims.iter().find(|c| {
-            c.evidence_id == id || c.doc.get("claim_id").and_then(Value::as_str) == Some(id)
+    if !loaded.projection_errors.is_empty() {
+        return VerdictStatus::Fail;
+    }
+    let claim_item = match root_doc.pointer(claim_pointer) {
+        Some(Value::Object(_)) => return VerdictStatus::Fail,
+        Some(Value::String(id)) => loaded.claims.iter().find(|c| {
+            c.evidence_id == *id
+                || c.doc.get("claim_id").and_then(Value::as_str) == Some(id.as_str())
         }),
-        None => None,
+        _ => None,
     };
     let Some(item) = claim_item else {
         return VerdictStatus::Unknown;
@@ -2825,7 +2622,18 @@ fn eval_legacy_claim_links(
     let Some(claim) = item.claim.as_ref() else {
         return VerdictStatus::Fail;
     };
-    let _ = &item.subject_snap_sha256;
+    if require_snapshot_match {
+        let Some(ref claim_snap) = item.subject_snap_sha256 else {
+            return VerdictStatus::Fail;
+        };
+        if loaded
+            .observations
+            .iter()
+            .any(|o| o.obs.subject.snapshot_ref.sha256.hex() != *claim_snap)
+        {
+            return VerdictStatus::Fail;
+        }
+    }
     let obs_refs: Vec<(&TestExecutionObservation, ObservationMetadata)> = loaded
         .observations
         .iter()
@@ -2838,351 +2646,6 @@ fn eval_legacy_claim_links(
     } else {
         VerdictStatus::Fail
     }
-}
-
-fn persist_non_schema_contract_evaluated(
-    store: &UnleashStore,
-    preparation: &WorkerLaunchPreparation,
-    (start, _identity): (EventCursor, &WorkerProcessObservation),
-    digest: Sha256Digest,
-    report: &WorkerOutputTruthReport,
-) -> Result<EventCursor, StoreError> {
-    let task = preparation
-        .workflow_task()
-        .ok_or_else(output_contract_unavailable)?;
-    let run_id = task.run_id();
-    let workflow_version_id = task.workflow_version_id().to_owned();
-    let definition_hash = task.definition_hash();
-    let task_id = task.task_id();
-    let def_node_id = task
-        .native_sequence_definition()
-        .and_then(|d| d.pointer("/body/steps/0/id").and_then(Value::as_str))
-        .unwrap_or("task")
-        .to_owned();
-    let prep = preparation.clone();
-    let report = report.clone();
-    let config = store.config().clone();
-    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-        let daemon = tx.query_row(
-            "SELECT authority_generation, stream_id FROM daemon_state WHERE singleton = 1",
-            [],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )?;
-        let authority: AuthorityGeneration = daemon.0.parse()?;
-        let stream_id: StreamId = daemon.1.parse()?;
-        if stream_id != start.stream_id {
-            return Err(output_contract_unavailable());
-        }
-        let seq_i64 =
-            i64::try_from(start.sequence.as_u64()).map_err(|_| output_contract_unavailable())?;
-        let (start_ev_id, correlation_id): (String, String) = tx.query_row(
-            "SELECT event_id, correlation_id FROM events WHERE stream_id = ?1 AND sequence = ?2",
-            params![daemon.1, seq_i64],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let run_rev_raw: Option<i64> = tx
-            .query_row(
-                "SELECT revision FROM workflow_runs WHERE run_id = ?1 AND state = 'running'",
-                [run_id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let run_revision = run_rev_raw
-            .and_then(|v| u64::try_from(v).ok())
-            .map(Revision::new)
-            .ok_or_else(output_contract_unavailable)?;
-        let plan_hash: String = tx.query_row(
-            "SELECT effective_bundle_hash FROM invocations WHERE invocation_id = ?1",
-            [prep.invocation_id.to_string()],
-            |r| r.get(0),
-        )?;
-        let source_rev = prep.prepared_revision.next();
-        let verdict_str = verdict_status_str(report.overall_status);
-        let decision_str = completion_decision_str(report.completion_decision);
-        let payload = json!({
-            "run_id": run_id,
-            "workflow_version_id": workflow_version_id,
-            "definition_hash": definition_hash,
-            "effective_bundle_hash": plan_hash,
-            "definition_node_id": def_node_id,
-            "task_id": task_id,
-            "invocation_id": prep.invocation_id,
-            "attempt_id": prep.attempt_id,
-            "evaluated_subject_revision": source_rev,
-            "phase": "completion",
-            "contract_ref": report.contract_ref,
-            "output_sha256": digest,
-            "rule_results": report.rule_results,
-            "verdict": verdict_str,
-            "completion_decision": decision_str,
-        });
-        insert_harness_event_and_outbox_tx(
-            tx,
-            &config,
-            authority,
-            stream_id,
-            now,
-            HarnessEventSpec {
-                aggregate_type: "workflow_run",
-                aggregate_id: &run_id.to_string(),
-                aggregate_revision: run_revision,
-                event_type: "ContractEvaluated",
-                project_id: report.project_id,
-                sensitivity: "project",
-                causation_event_id: &start_ev_id,
-                correlation_id: &correlation_id,
-                payload: &payload,
-            },
-        )
-    })
-}
-
-fn persist_worker_truth_judgment(
-    store: &UnleashStore,
-    preparation: &WorkerLaunchPreparation,
-    report: &WorkerOutputTruthReport,
-    cause_cursor: Option<EventCursor>,
-) -> Result<Option<EventCursor>, StoreError> {
-    let Some(task) = preparation.workflow_task() else {
-        return Ok(None);
-    };
-    let Some(cause) = cause_cursor else {
-        return Ok(None);
-    };
-    let judgment_uuid = store.config().id_generator.new_uuid();
-    let verdict_str = match report.overall_status {
-        VerdictStatus::Pass => "satisfied",
-        VerdictStatus::Fail => "violated",
-        VerdictStatus::Unknown => "unknown",
-    };
-    let doc = json!({
-        "judgment_id": judgment_uuid.to_string(),
-        "run_id": task.run_id(),
-        "invocation_id": preparation.invocation_id,
-        "attempt_id": preparation.attempt_id,
-        "contract_ref": report.contract_ref,
-        "verdict": verdict_str,
-        "claim_ids": report.claim_ids,
-        "observation_ids": report.observation_ids,
-        "sealed_binding_ids": report.sealed_binding_ids,
-        "truth_evaluation": {
-            "overall_status": verdict_status_str(report.overall_status),
-            "completion_decision": completion_decision_str(report.completion_decision),
-            "rules": report.rule_results,
-        },
-        "authority_ref": "system:harness",
-    });
-    let bytes = canonicalize_to_vec(&doc)?;
-    let handle = stage_cas_bytes(
-        store,
-        &bytes,
-        "application/json",
-        "evidence",
-        &judgment_uuid.to_string(),
-    )?;
-    let res = commit_worker_truth_judgment_tx(
-        store,
-        run_id_str_args(task.run_id(), judgment_uuid, cause),
-        report,
-        verdict_str,
-        &handle,
-    );
-    if res.is_err() {
-        let _ = store.release_pin(&handle.pin_id);
-    }
-    res
-}
-
-fn run_id_str_args(
-    run_id: RunId,
-    judgment_uuid: Uuid,
-    cause: EventCursor,
-) -> (RunId, Uuid, EventCursor) {
-    (run_id, judgment_uuid, cause)
-}
-
-fn commit_worker_truth_judgment_tx(
-    store: &UnleashStore,
-    (run_id, judgment_uuid, cause): (RunId, Uuid, EventCursor),
-    report: &WorkerOutputTruthReport,
-    verdict_str: &'static str,
-    handle: &PreparedObjectHandle,
-) -> Result<Option<EventCursor>, StoreError> {
-    let config = store.config().clone();
-    let report = report.clone();
-    let handle_tx = handle.clone();
-    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-        ensure_harness_system_principal_tx(tx, now)?;
-        let (auth_raw, stream_raw): (String, String) = tx.query_row(
-            "SELECT authority_generation, stream_id FROM daemon_state WHERE singleton = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let authority: AuthorityGeneration = auth_raw.parse()?;
-        let stream_id: StreamId = stream_raw.parse()?;
-        if stream_id != cause.stream_id {
-            return Err(output_contract_unavailable());
-        }
-        let seq_i64 =
-            i64::try_from(cause.sequence.as_u64()).map_err(|_| output_contract_unavailable())?;
-        let (cause_ev_id, corr_id): (String, String) = tx.query_row(
-            "SELECT event_id, correlation_id FROM events WHERE stream_id = ?1 AND sequence = ?2",
-            params![stream_raw, seq_i64],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let obj_hash = tx_publish_cas_bytes(
-            tx,
-            config.id_generator.as_ref(),
-            now,
-            authority,
-            &handle_tx,
-            "evidence",
-            &judgment_uuid.to_string(),
-            "object_hash",
-        )?;
-        tx.execute(
-            "INSERT INTO evidence(
-                evidence_id, kind, action_id, run_id, snapshot_ref, object_hash,
-                producer_id, observed_at_ms, schema_version, supersedes_id, availability
-             ) VALUES(?1, 'judgment', NULL, ?2, ?3, ?4, 'system:harness', ?5, 1, NULL, 'available')",
-            params![
-                judgment_uuid.to_string(),
-                run_id.to_string(),
-                format!("hash:{}", obj_hash.hex()),
-                obj_hash.as_prefixed_str(),
-                now.as_i64(),
-            ],
-        )?;
-        let ev_payload = json!({
-            "judgment_evidence_id": judgment_uuid,
-            "verdict": verdict_str,
-            "claim_ids": report.claim_ids,
-            "observation_ids": report.observation_ids,
-            "sealed_binding_ids": report.sealed_binding_ids,
-            "overall_status": verdict_status_str(report.overall_status),
-            "completion_decision": completion_decision_str(report.completion_decision),
-        });
-        let cursor = insert_harness_event_and_outbox_tx(
-            tx,
-            &config,
-            authority,
-            stream_id,
-            now,
-            HarnessEventSpec {
-                aggregate_type: "evidence",
-                aggregate_id: &judgment_uuid.to_string(),
-                aggregate_revision: Revision::new(1),
-                event_type: "ContractualJudgmentRecorded",
-                project_id: report.project_id,
-                sensitivity: "restricted",
-                causation_event_id: &cause_ev_id,
-                correlation_id: &corr_id,
-                payload: &ev_payload,
-            },
-        )?;
-        Ok(Some(cursor))
-    })
-}
-
-fn ensure_harness_system_principal_tx(
-    tx: &Transaction<'_>,
-    now: TimestampMs,
-) -> Result<(), StoreError> {
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM principals WHERE principal_id = 'system:harness')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !exists {
-        tx.execute(
-            "INSERT INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
-             VALUES('system:harness', 'system', 'system:harness', 'active', ?1)",
-            [now.as_i64()],
-        )?;
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-struct HarnessEventSpec<'a> {
-    aggregate_type: &'a str,
-    aggregate_id: &'a str,
-    aggregate_revision: Revision,
-    event_type: &'a str,
-    project_id: Option<ProjectId>,
-    sensitivity: &'a str,
-    causation_event_id: &'a str,
-    correlation_id: &'a str,
-    payload: &'a Value,
-}
-
-fn insert_harness_event_and_outbox_tx(
-    tx: &Transaction<'_>,
-    config: &unleash_store::StoreConfig,
-    authority: AuthorityGeneration,
-    stream_id: StreamId,
-    now: TimestampMs,
-    spec: HarnessEventSpec<'_>,
-) -> Result<EventCursor, StoreError> {
-    let event_uuid = config.id_generator.new_uuid();
-    let event_str = event_uuid.to_string();
-    let stream_str = stream_id.to_string();
-    let rev_i64 = i64::try_from(spec.aggregate_revision.as_u64()).map_err(|_| {
-        StoreError::InvariantViolation(String::from("aggregate_revision hors bornes i64"))
-    })?;
-    let payload_json = serde_json::to_string(spec.payload)?;
-    let payload_hash = canonical_sha256(spec.payload)?.as_prefixed_str();
-    tx.execute(
-        "INSERT INTO events(
-            event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
-            event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms,
-            recorded_at_ms, payload_json, payload_state, payload_hash, sensitivity,
-            causation_kind, causation_id, correlation_id
-         ) VALUES(
-            ?1, ?2, ?3, ?4, ?5,
-            (SELECT COALESCE(MAX(event_ordinal) + 1, 0) FROM events
-              WHERE aggregate_type = ?3 AND aggregate_id = ?4 AND aggregate_revision = ?5),
-            ?6, 1, ?7, 'system:harness', 'system:harness', ?8, ?8,
-            ?9, 'full', ?10, ?11, 'event', ?12, ?13
-         )",
-        params![
-            event_str,
-            stream_str,
-            spec.aggregate_type,
-            spec.aggregate_id,
-            rev_i64,
-            spec.event_type,
-            spec.project_id.map(|p| p.to_string()),
-            now.as_i64(),
-            payload_json,
-            payload_hash,
-            spec.sensitivity,
-            spec.causation_event_id,
-            spec.correlation_id,
-        ],
-    )?;
-    let inserted_rowid = tx.last_insert_rowid();
-    let event_seq = u64::try_from(inserted_rowid).map_err(|_| {
-        StoreError::StorageCorrupt(String::from("events.sequence négative après insertion"))
-    })?;
-    let auth_str = authority.to_string();
-    for destination in ["clients", "harness"] {
-        tx.execute(
-            "INSERT INTO outbox(
-                event_id, destination, state, delivery_attempt, next_attempt_at_ms,
-                authority_generation, consumer_version, delivery_key, rearm_count
-             ) VALUES(?1, ?2, 'pending', 0, ?3, ?4, ?5, ?6, 0)",
-            params![
-                event_str,
-                destination,
-                now.as_i64(),
-                auth_str,
-                config.consumer_version,
-                format!("{event_str}:{destination}"),
-            ],
-        )?;
-    }
-    Ok(EventCursor::new(stream_id, Sequence::new(event_seq)))
 }
 
 fn parse_worker_output_document(bytes: &[u8]) -> Result<Value, StoreError> {
@@ -3255,12 +2718,141 @@ mod tests;
 #[cfg(test)]
 mod w2c_contract_unit_tests {
     use serde_json::{Value, json};
-    use unleash_domain::Sha256Digest;
-    use unleash_protocol::ReasonCode;
-    use unleash_store::StoreError;
+    use std::sync::Arc;
+    use unleash_domain::{
+        ActorId, AgentLevel, InvocationId, Revision, RunState, Sha256Digest,
+    };
+    use unleash_harness::contract::{AuthorityKind, ParseState, VerdictStatus};
+    use unleash_platform::effective_uid;
+    use unleash_protocol::{ReasonCode, canonical_sha256, canonicalize_to_vec};
+    use unleash_store::{
+        AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
+        CommitOutcome, ConfiguredProviderProfile, PreparedTaskAssignment, ProviderProfileConfiguration,
+        ProviderProfilePreparation, ReadEventsOutcome, StoreConfig, StoreError, UnleashStore,
+        WriteCriticality,
+    };
+    use unleash_testkit::local_test_dir;
+    use uuid::Uuid;
 
-    use super::{parse_raw_test_observation_doc, resolve_expectation_for_slot};
-    use unleash_harness::contract::ParseState;
+    use super::{
+        LoadedClaimItem, LoadedRunTruthEvidence, OutputCollection, SealAuthorityContext,
+        WorkerLaunchError, build_pre_dispatch_sealed_binding, eval_claim_truth_rule,
+        load_run_truth_evidence, parse_raw_test_observation_doc, prepare_frame,
+        prepare_pre_dispatch_expectations, record_output_contract_verdict,
+        resolve_expectation_for_slot, running_worker_from_pending,
+        spawn_paused_shell_pending_worker,
+    };
+    use crate::worker_launch::w2c_contract_unit_tests::helpers::sample_binding;
+    use crate::workflow_run::{
+        self,
+        workflow_task::{Fixture, initial_context_fixture, zero_call_limits},
+    };
+
+    mod helpers {
+        use super::*;
+        use unleash_harness::contract::{
+            ActivationRef, CommandSpec, ExactRef, SealedCursor, SealedExecutionBinding,
+            SnapshotKind, SnapshotRef, SubjectRef, VersionedId,
+        };
+
+        pub(super) fn sample_binding() -> SealedExecutionBinding {
+            let h = Sha256Digest::from_bytes(b"sample");
+            SealedExecutionBinding {
+                schema_version: String::from("unleash.expected-execution-binding.v1"),
+                binding_id: String::from("bind-unit-1"),
+                contract_ref: ExactRef {
+                    id: String::from("contract.fixture"),
+                    version: 1,
+                    sha256: h,
+                },
+                rule_ids: vec![String::from("claim-truth")],
+                expectation_slot: String::from("workspace-tests"),
+                expectation_ref: ExactRef {
+                    id: String::from("workspace-tests"),
+                    version: 1,
+                    sha256: h,
+                },
+                subject: SubjectRef {
+                    subject_id: String::from("cand-1"),
+                    subject_revision: 1,
+                    scope_id: String::from("proj-1"),
+                    scope_revision: 1,
+                    snapshot_ref: SnapshotRef {
+                        kind: SnapshotKind::GitTree,
+                        id: String::from("snap-1"),
+                        sha256: h,
+                    },
+                },
+                activation_ref: ActivationRef {
+                    id: String::from("00000000-0000-0000-0000-000000000001"),
+                    revision: 1,
+                },
+                action_id: String::from("00000000-0000-0000-0000-000000000002"),
+                sealed_cursor: SealedCursor {
+                    stream_id: String::from("00000000-0000-0000-0000-000000000003"),
+                    sequence: 1,
+                },
+            }
+        }
+
+        pub(super) fn sample_expectation(
+            slot: &str,
+            scope_id: &str,
+            scope_revision: u64,
+            auth_kind: AuthorityKind,
+            auth_id: &str,
+            auth_sha: Sha256Digest,
+        ) -> Value {
+            let h = Sha256Digest::from_bytes(b"sample");
+            let spec = CommandSpec {
+                tool_ref: VersionedId {
+                    id: String::from("tool.cargo"),
+                    version: 1,
+                },
+                argv_sha256: h,
+                cwd_resource_id: String::from("workspace.root"),
+                environment_profile_ref: ExactRef {
+                    id: String::from("env.ci"),
+                    version: 1,
+                    sha256: h,
+                },
+                environment_sha256: h,
+                suite_ref: ExactRef {
+                    id: String::from("suite.unit"),
+                    version: 1,
+                    sha256: h,
+                },
+                parser_ref: VersionedId {
+                    id: String::from("parser.junit-xml"),
+                    version: 1,
+                },
+            };
+            json!({
+                "schema_version": "unleash.expected-test-execution.v1",
+                "expectation_id": slot,
+                "version": 1,
+                "authority_ref": {
+                    "kind": auth_kind,
+                    "id": auth_id,
+                    "version": 1,
+                    "sha256": auth_sha.hex()
+                },
+                "subject": {
+                    "subject_id": "cand-1",
+                    "subject_revision": 1,
+                    "scope_id": scope_id,
+                    "scope_revision": scope_revision,
+                    "snapshot_ref": {"kind": "git_tree", "id": "snap-1", "sha256": h.hex()}
+                },
+                "command": spec,
+                "result_policy": {
+                    "expected_exit_code": 0,
+                    "min_cases": 1,
+                    "require_all_passed": true
+                }
+            })
+        }
+    }
 
     fn sample_raw_obs(parser_id: &str, raw_output: &str) -> Value {
         let h = Sha256Digest::from_bytes(b"sample").hex();
@@ -3311,12 +2903,35 @@ mod w2c_contract_unit_tests {
 
         let xxe = r#"<!DOCTYPE a [<!ENTITY x SYSTEM "file:///etc/passwd">]><testsuite/>"#;
         assert!(parse_raw_test_observation_doc(&sample_raw_obs("parser.junit-xml", xxe)).is_err());
+
+        let mut mismatch = sample_raw_obs("parser.junit-xml", junit_ok);
+        *mismatch.pointer_mut("/observed_command/parser_ref").unwrap() =
+            json!({"id": "parser.go-test-json", "version": 1});
+        assert!(
+            parse_raw_test_observation_doc(&mismatch).is_err(),
+            "raw.parser_ref != observed_command.parser_ref doit être refusé"
+        );
     }
 
     #[test]
-    fn t_worker_launch_missing_expectation_returns_expected_execution_missing() {
-        let err = resolve_expectation_for_slot("workspace-tests", &json!({}), None, None, &[])
-            .unwrap_err();
+    fn t_worker_launch_missing_or_unauthorized_expectation_rejected() {
+        let h = Sha256Digest::from_bytes(b"contract-def");
+        let prof_h = Sha256Digest::from_bytes(b"profile-def");
+        let bnd_h = Sha256Digest::from_bytes(b"bundle-def");
+        let ctx = SealAuthorityContext {
+            contract_id: "contract.fixture",
+            contract_version: 1,
+            contract_digest: h,
+            profile_hash: prof_h,
+            bundle_hash: bnd_h,
+            mission_id: "mission-1",
+            mission_manifest_hash: None,
+            scope_id: "proj-1",
+            scope_revision: 1,
+        };
+        let err =
+            resolve_expectation_for_slot("workspace-tests", &ctx, &json!({}), None, None, &[])
+                .unwrap_err();
         assert!(matches!(
             err,
             StoreError::ContractViolation {
@@ -3324,5 +2939,941 @@ mod w2c_contract_unit_tests {
                 ..
             }
         ));
+
+        let wrong_scope = helpers::sample_expectation(
+            "workspace-tests",
+            "other-project",
+            1,
+            AuthorityKind::Contract,
+            "contract.fixture",
+            h,
+        );
+        let scope_err = resolve_expectation_for_slot(
+            "workspace-tests",
+            &ctx,
+            &json!({"expected_executions": {"workspace-tests": wrong_scope}}),
+            None,
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            scope_err,
+            StoreError::ContractViolation {
+                reason: Some(ReasonCode::EvidenceExecutionMismatch),
+                ..
+            }
+        ));
+
+        let wrong_auth = helpers::sample_expectation(
+            "workspace-tests",
+            "proj-1",
+            1,
+            AuthorityKind::Contract,
+            "rogue.contract",
+            h,
+        );
+        let auth_err = resolve_expectation_for_slot(
+            "workspace-tests",
+            &ctx,
+            &json!({"expected_executions": {"workspace-tests": wrong_auth}}),
+            None,
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            auth_err,
+            StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                ..
+            }
+        ));
+
+        let valid_exp = helpers::sample_expectation(
+            "workspace-tests",
+            "proj-1",
+            1,
+            AuthorityKind::Contract,
+            "contract.fixture",
+            prof_h,
+        );
+        assert!(
+            resolve_expectation_for_slot(
+                "workspace-tests",
+                &ctx,
+                &json!({"expected_executions": {"workspace-tests": valid_exp}}),
+                None,
+                None,
+                &[],
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn t_worker_launch_rejects_inline_claim_and_corrupt_projection() {
+        let mut loaded = LoadedRunTruthEvidence {
+            bindings_by_slot: Default::default(),
+            observations: Vec::new(),
+            claims: vec![LoadedClaimItem {
+                evidence_id: String::from("ev-bad"),
+                doc: json!({"broken": true}),
+                claim: None,
+                parse_error: Some(String::from("schema invalide")),
+                subject_snap_sha256: None,
+            }],
+            context_doc: Value::Null,
+            projection_errors: Vec::new(),
+        };
+        loaded
+            .bindings_by_slot
+            .insert(String::from("workspace-tests"), vec![(sample_binding(), None)]);
+        let pred = unleash_harness::contract::PredicateRef {
+            id: unleash_harness::contract::ClosedPredicateId::TestExpectationSatisfied,
+            version: 1,
+        };
+        let inline_root =
+            json!({"output": {"claim_id": {"schema_version": "unleash.contract-claim.v1"}}});
+        let (st_inline, msg_inline, _, _, _) = eval_claim_truth_rule(
+            &loaded,
+            &inline_root,
+            "/output/claim_id",
+            "workspace-tests",
+            pred,
+        );
+        assert_eq!(st_inline, VerdictStatus::Fail, "{msg_inline}");
+
+        loaded.projection_errors.push(String::from("CAS corrompu"));
+        let ref_root = json!({"output": {"claim_id": "ev-bad"}});
+        let (st_corrupt, _, _, _, _) = eval_claim_truth_rule(
+            &loaded,
+            &ref_root,
+            "/output/claim_id",
+            "workspace-tests",
+            pred,
+        );
+        assert_eq!(st_corrupt, VerdictStatus::Fail);
+        let _ = load_run_truth_evidence as fn(&_, &_, &_) -> _;
+    }
+
+    mod w2c_seq_helpers {
+        use super::*;
+        use unleash_harness::contract::{
+            ExactRef, ObservedExecutionResult, ProcessState, SealedExecutionBinding,
+            SnapshotKind, SnapshotRef, SubjectRef, TestExecutionObservation, VersionedId,
+        };
+        use unleash_store::WorkflowEntryRulePass;
+
+        pub(super) fn configure_truth_native_skill(
+            skill: &mut Value,
+            profile: &mut Value,
+            project: unleash_domain::ProjectId,
+            on_unknown: &str,
+        ) -> Sha256Digest {
+            let mut native: Value = serde_json::from_str(include_str!(
+                "../../../.claude/examples/native-json-sha256-skill.json"
+            ))
+            .unwrap();
+            *native.get_mut("skill_id").unwrap() = json!("skill.fixture");
+            *native.get_mut("version").unwrap() = json!(1);
+            *native.get_mut("scope").unwrap() = json!({"kind": "project", "owner_id": project});
+            *native.get_mut("output_schema").unwrap() = json!({
+                "type": "object",
+                "required": ["sha256"],
+                "properties": {
+                    "sha256": {"type": "string"},
+                    "observation_id": {"type": "string"},
+                    "claim_id": {"type": "string"}
+                }
+            });
+            let input_rule = json!({
+                "id": "input-shape",
+                "validator": "json_schema",
+                "phase": "input",
+                "severity": "required",
+                "on_unknown": "fail",
+                "parameters": {"target": "input"}
+            });
+            let output_rule = json!({
+                "id": "output-shape",
+                "validator": "json_schema",
+                "phase": "completion",
+                "severity": "required",
+                "on_unknown": "block",
+                "parameters": {"target": "output"}
+            });
+            let tests_rule = json!({
+                "id": "tests-required",
+                "validator": "test_execution_matches",
+                "phase": "completion",
+                "severity": "required",
+                "on_unknown": on_unknown,
+                "parameters": {
+                    "observation_pointer": "/output/observation_id",
+                    "expectation_slot": "workspace-tests"
+                }
+            });
+            let truth_rule = json!({
+                "id": "claim-truth",
+                "validator": "claim_predicate_matches",
+                "phase": "completion",
+                "severity": "required",
+                "on_unknown": on_unknown,
+                "parameters": {
+                    "claim_pointer": "/output/claim_id",
+                    "expectation_slot": "workspace-tests",
+                    "predicate_ref": {
+                        "id": "test.expectation_satisfied",
+                        "version": 1
+                    }
+                }
+            });
+            let contract_val = json!({
+                "contract_id": "contract.fixture",
+                "version": 1,
+                "rules": [
+                    input_rule.clone(),
+                    output_rule.clone(),
+                    tests_rule.clone(),
+                    truth_rule.clone()
+                ]
+            });
+            let contract_digest = canonical_sha256(&contract_val).unwrap();
+            *native.get_mut("contract").unwrap() = contract_val;
+            let input_schema = native.get("input_schema").unwrap().clone();
+            let output_schema = native.get("output_schema").unwrap().clone();
+            *profile = json!({
+                "schema_version": "unleash.contract-profile.v1",
+                "profile_id": "contract.fixture",
+                "version": 1,
+                "canonicalization": "RFC8785",
+                "input_schema_sha256": canonical_sha256(&input_schema).unwrap().hex(),
+                "output_schema_sha256": canonical_sha256(&output_schema).unwrap().hex(),
+                "required_rules": [
+                    {"id": "input-shape", "sha256": canonical_sha256(&input_rule).unwrap().hex()},
+                    {"id": "output-shape", "sha256": canonical_sha256(&output_rule).unwrap().hex()},
+                    {"id": "tests-required", "sha256": canonical_sha256(&tests_rule).unwrap().hex()},
+                    {"id": "claim-truth", "sha256": canonical_sha256(&truth_rule).unwrap().hex()}
+                ],
+                "allowed_extension_validators": [
+                    "test_execution_matches",
+                    "claim_predicate_matches"
+                ],
+                "execution_versions": {
+                    "compiler": {"id": "workflow-compiler", "version": 2},
+                    "evaluator": {"id": "contract-evaluator", "version": 2},
+                    "validator_catalog": {"id": "validator-catalog", "version": 2}
+                }
+            });
+            *skill = native;
+            contract_digest
+        }
+
+        pub(super) fn expected_exec_value(
+            project: unleash_domain::ProjectId,
+            contract_digest: Sha256Digest,
+            snap_sha: Sha256Digest,
+        ) -> Value {
+            let h = Sha256Digest::from_bytes(b"cmd-part");
+            json!({
+                "schema_version": "unleash.expected-test-execution.v1",
+                "expectation_id": "workspace-tests",
+                "version": 1,
+                "authority_ref": {
+                    "kind": "contract",
+                    "id": "contract.fixture",
+                    "version": 1,
+                    "sha256": contract_digest.hex()
+                },
+                "subject": {
+                    "subject_id": "cand-seq-1",
+                    "subject_revision": 1,
+                    "scope_id": project.to_string(),
+                    "scope_revision": 1,
+                    "snapshot_ref": {
+                        "kind": "git_tree",
+                        "id": "snap-w2c-real-1",
+                        "sha256": snap_sha.hex()
+                    }
+                },
+                "command": {
+                    "tool_ref": {"id": "tool.cargo-nextest", "version": 1},
+                    "argv_sha256": h.hex(),
+                    "cwd_resource_id": "workspace.repo-root",
+                    "environment_profile_ref": {"id": "env.ci", "version": 1, "sha256": h.hex()},
+                    "environment_sha256": h.hex(),
+                    "suite_ref": {"id": "suite.unit", "version": 1, "sha256": h.hex()},
+                    "parser_ref": {"id": "parser.junit-xml", "version": 1}
+                },
+                "result_policy": {
+                    "expected_exit_code": 0,
+                    "min_cases": 1,
+                    "require_all_passed": true
+                }
+            })
+        }
+
+        pub(super) fn setup_truth_native_admission(
+            label: &str,
+            include_expectation: bool,
+            on_unknown: &str,
+        ) -> (
+            tempfile::TempDir,
+            Arc<UnleashStore>,
+            unleash_store::AdmissionCommit,
+            Sha256Digest,
+        ) {
+            let dir = local_test_dir(label).unwrap();
+            let mut config = StoreConfig::new(dir.path());
+            config.owner_uid = effective_uid();
+            config.min_free_space_bytes = 64 * 1024 * 1024;
+            let snap_sha = Sha256Digest::from_bytes(b"snap-w2c-real-1");
+            let mut contract_digest = Sha256Digest::from_bytes(b"init");
+            let mut project_out = unleash_domain::ProjectId::from_u128(1);
+
+            let (fixture, mut create, caller) =
+                workflow_run::prepare_with_role_and_entry_documents(
+                    config,
+                    ActorId::new("user:w2c-seq-fixture").unwrap(),
+                    AgentLevel::N,
+                    |wf, scopes, project| {
+                        project_out = project;
+                        *scopes.pointer_mut("/scopes/implementation").unwrap() =
+                            json!({"scope_id": project, "scope_revision": 1});
+                        let task = wf.get_mut("body").unwrap().take();
+                        let developer = wf.pointer("/bindings/developer").unwrap().clone();
+                        *wf.get_mut("bindings").unwrap() = json!({"developer": developer});
+                        *wf.get_mut("body").unwrap() = json!({
+                            "id": "delivery",
+                            "kind": "sequence",
+                            "steps": [task]
+                        });
+                        *wf.pointer_mut("/body/steps/0/max_attempts").unwrap() = json!(1);
+                        *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(2);
+                    },
+                    |role| {
+                        assert!(workflow_run::without_worktree(role));
+                    },
+                    |skill, profile| {
+                        contract_digest =
+                            configure_truth_native_skill(skill, profile, project_out, on_unknown);
+                    },
+                );
+
+            if include_expectation {
+                let wf_obj_hash: Sha256Digest = fixture
+                    .store
+                    .read_snapshot(|conn, _| {
+                        let s: String = conn.query_row(
+                            "SELECT content_hash FROM workflow_versions WHERE workflow_version_id = ?1",
+                            [workflow_run::PUBLISHED],
+                            |r| r.get(0),
+                        )?;
+                        Ok(s.parse::<Sha256Digest>()?)
+                    })
+                    .unwrap();
+                let mut wf: Value = serde_json::from_slice(
+                    &fixture.store.read_verified_object_bytes(wf_obj_hash).unwrap(),
+                )
+                .unwrap();
+                let exp_val = expected_exec_value(project_out, contract_digest, snap_sha);
+                wf.pointer_mut("/body/steps/0/inputs")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(
+                        String::from("expected_executions"),
+                        json!({"workspace-tests": exp_val}),
+                    );
+                let expected_sha =
+                    canonical_sha256(wf.pointer("/body/steps/0/inputs").unwrap()).unwrap();
+                *wf.pointer_mut("/completion/success_when").unwrap() = json!({
+                    "op": "eq",
+                    "path": "/results/delivery/outputs/sha256",
+                    "value": expected_sha
+                });
+                let new_bytes = canonicalize_to_vec(&wf).unwrap();
+                let new_hash = Sha256Digest::from_bytes(&new_bytes);
+                fixture.retain_object(
+                    &new_bytes,
+                    "workflow_version",
+                    workflow_run::PUBLISHED,
+                    "content_hash",
+                );
+                fixture
+                    .store
+                    .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                        tx.execute(
+                            "UPDATE workflow_versions SET content_hash = ?1 WHERE workflow_version_id = ?2",
+                            rusqlite::params![new_hash.as_prefixed_str(), workflow_run::PUBLISHED],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+            } else {
+                create.expected_revision = Revision::INITIAL;
+            }
+
+            fixture
+                .store
+                .create_prepared_workflow_run(create, caller.clone())
+                .unwrap();
+            let _ = fixture
+                .store
+                .start_prepared_workflow_run_with_contract(
+                    fixture.envelope(23, workflow_run::RUN.as_uuid(), Revision::new(1), "StartRun"),
+                    caller.clone(),
+                    |ev| {
+                        let rules = ev
+                            .skill
+                            .pointer("/contract/rules")
+                            .and_then(Value::as_array)
+                            .unwrap();
+                        let input_rule = rules
+                            .iter()
+                            .find(|r| r.get("phase").and_then(Value::as_str) == Some("input"))
+                            .unwrap();
+                        Ok(vec![WorkflowEntryRulePass {
+                            rule_id: String::from("input-shape"),
+                            rule_sha256: canonical_sha256(input_rule)?,
+                            validator: String::from("json_schema"),
+                        }])
+                    },
+                )
+                .unwrap();
+
+            let assign = assign_truth_task(&fixture, &caller, project_out);
+            let assigned = fixture
+                .store
+                .assign_published_task(assign, caller)
+                .unwrap();
+            let CommitOutcome::Committed(_) = assigned else {
+                panic!("assign expected");
+            };
+            let inv: InvocationId = assigned
+                .receipt()
+                .result_ref
+                .as_deref()
+                .unwrap()
+                .strip_prefix("invocation:")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let admission = fixture.admit_attested_task(inv);
+            (dir, Arc::new(fixture.store), admission, contract_digest)
+        }
+
+        fn assign_truth_task(
+            fixture: &Fixture,
+            caller: &CallerAuthority,
+            project: unleash_domain::ProjectId,
+        ) -> unleash_protocol::CommandEnvelope {
+            let store = &fixture.store;
+            let run = workflow_run::RUN;
+            let (task, step, scope, trigger): (String, String, String, String) = store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT t.task_id,t.step_id,t.scope_id,e.event_id
+                           FROM tasks t JOIN events e ON e.aggregate_id=t.run_id
+                            AND e.event_type='NodeActivated'
+                            AND json_extract(e.payload_json,'$.task_id')=t.task_id
+                          WHERE t.run_id=?1",
+                        [run.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )?)
+                })
+                .unwrap();
+            let agent = Uuid::from_u128(0x5202);
+            let task_id = task.parse().unwrap();
+            let mut create = fixture.envelope(24, agent, Revision::INITIAL, "CreateAgent");
+            create.payload = serde_json::from_value(json!({
+                "mission_id": fixture.mission,
+                "mission_revision": 1,
+                "task_id": task_id,
+                "task_revision": 1,
+            }))
+            .unwrap();
+            store.create_agent_from_task(create, caller.clone()).unwrap();
+            let (assignment, session): (String, String) = store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT a.assignment_id,s.session_id
+                           FROM mission_assignments a JOIN sessions s ON s.agent_id=a.agent_id
+                          WHERE a.mission_id=?1 AND a.agent_id=?2 AND a.role_version_id='role-v1'",
+                        rusqlite::params![fixture.mission.to_string(), agent.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                })
+                .unwrap();
+            let prof_id = Uuid::from_u128(0x5204);
+            let mut p_env = fixture.envelope(25, prof_id, Revision::INITIAL, "SetProviderProfile");
+            p_env.actor_ref = Some(caller.actor_id.to_string());
+            p_env.payload = serde_json::from_value(json!({
+                "provider_kind": "lmstudio",
+                "dialect": {"kind": "openai_chat_completions", "version": 1},
+                "endpoint": "http://127.0.0.1:9/v1", "model": "entry-task-fixture",
+                "locality": "local_only", "server_management": "user_managed", "auth": {"kind": "none"},
+                "pricing": {"kind": "none_local"}, "declared_capabilities": ["text"],
+                "limits": {"max_inflight": 1, "connect_timeout_ms": 2000, "queue_timeout_ms": 1000,
+                           "load_timeout_ms": 180_000, "first_token_timeout_ms": 60_000,
+                           "generation_timeout_ms": 300_000}
+            })).unwrap();
+            let cfg = ProviderProfileConfiguration {
+                schema_version: 1,
+                profile_id: prof_id,
+                profile_version: 1,
+                project_id: p_env.project_id,
+                payload: serde_json::from_value(Value::Object(p_env.payload.clone())).unwrap(),
+                secret_binding: None,
+                catalog_binding: None,
+            };
+            let bytes = canonicalize_to_vec(&cfg).unwrap();
+            let hash = Sha256Digest::from_bytes(&bytes);
+            fixture.retain_object(&bytes, "entry_task_fixture", &prof_id.to_string(), "configuration");
+            store.commit_command(CommitCommandRequest {
+                actor_id: caller.actor_id.clone(),
+                envelope: p_env,
+                target_aggregate: AggregateKind::ProviderProfile,
+                operation_id: None,
+                receipt_state: ReceiptState::Completed,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::SetProviderProfile {
+                    caller: caller.clone(),
+                    preparation: Box::new(ProviderProfilePreparation {
+                        configuration: cfg,
+                        content_object_hash: hash,
+                    }),
+                },
+                events: vec![],
+                capacity_reservations: vec![],
+                budget_reservations: vec![],
+            }).unwrap();
+            let prof: ConfiguredProviderProfile =
+                store.resolve_provider_profile_snapshot(prof_id, 1).unwrap().value.unwrap();
+            let policy = fixture.publish_role_policy(caller, &prof, &zero_call_limits(), 0x5230);
+            let (ctx_plan, ctx) = initial_context_fixture(store, &session, &[]);
+            store.publish_initial_context(ctx_plan, &ctx, vec![]).unwrap();
+            let mut assign = fixture.envelope(26, task_id, Revision::new(1), "AssignTask");
+            let bundle = json!({
+                "schema_version": 1, "agent_id": agent, "session_id": session, "trigger_event_id": trigger,
+                "mission_id": fixture.mission, "run_id": run, "step_id": step, "task_id": task_id,
+                "role_version_id": "role-v1", "workflow_version_id": workflow_run::PUBLISHED,
+                "contract_version_ids": ["contract-v1"],
+                "requested_model_profile_version_id": prof.profile_version_ref,
+                "requested_model_profile_digest": prof.configuration_digest,
+                "allowed_model_policy_hash": canonical_sha256(&policy).unwrap(),
+                "limits": policy.get("limits").unwrap(),
+                "role_model_policy": policy.get("role_model_policy").unwrap(),
+                "effective_model_policy": policy,
+                "model_selection_binding": {
+                    "skill_ref": {"skill_id": "skill.fixture", "skill_version": 1,
+                        "skill_scope": {"kind": "project", "owner_id": project}}
+                },
+                "scope_id": scope, "scope_revision": 1, "initial_context_manifest_id": ctx_plan.manifest_id,
+            });
+            let prep = PreparedTaskAssignment {
+                daemon_epoch: ctx_plan.daemon_epoch,
+                assignment_id: assignment.parse().unwrap(),
+                assignment_epoch: 1,
+                assignment_revision: Revision::new(1),
+                trigger_event_id: trigger.parse().unwrap(),
+                effective_bundle_hash: canonical_sha256(&bundle).unwrap(),
+                invocation_id: InvocationId::from_u128(0x5203),
+            };
+            assign.payload.insert("agent_id".to_owned(), json!(agent));
+            store.publish_effective_task_bundle(assign.clone(), caller.clone(), prep, &bundle).unwrap();
+            assign
+        }
+
+        pub(super) fn seed_truth_evidence_for_run(
+            store: &UnleashStore,
+            binding: &SealedExecutionBinding,
+            passed: bool,
+            include_obs: bool,
+            asserted_value: bool,
+        ) -> (Option<String>, String) {
+            let obs_ev = Uuid::from_u128(0x9901_0001 + u128::from(passed)).to_string();
+            let claim_ev = Uuid::from_u128(0x9902_0001 + u128::from(asserted_value)).to_string();
+            let obs_doc = if passed {
+                let raw = r#"<testsuite tests="1" failures="0"><testcase name="ok"/></testsuite>"#;
+                let h = Sha256Digest::from_bytes(b"cmd-part").hex();
+                let exp_ref = &binding.expectation_ref;
+                json!({
+                    "schema_version": "unleash.raw-test-observation.v1",
+                    "observation_id": "obs-real-1",
+                    "producer_ref": {"id": "harness.runner", "version": 1},
+                    "action_id": binding.action_id,
+                    "execution_binding_id": binding.binding_id,
+                    "expectation_ref": exp_ref,
+                    "subject": binding.subject,
+                    "observed_command": {
+                        "tool_ref": {"id": "tool.cargo-nextest", "version": 1},
+                        "argv_sha256": h,
+                        "cwd_resource_id": "workspace.repo-root",
+                        "environment_profile_ref": {"id": "env.ci", "version": 1, "sha256": h},
+                        "environment_sha256": h,
+                        "suite_ref": {"id": "suite.unit", "version": 1, "sha256": h},
+                        "parser_ref": {"id": "parser.junit-xml", "version": 1}
+                    },
+                    "process_state": "exited",
+                    "exit_code": 0,
+                    "parser_ref": {"id": "parser.junit-xml", "version": 1},
+                    "raw_output": raw
+                })
+            } else {
+                let obs = TestExecutionObservation {
+                    schema_version: String::from("unleash.test-execution-observation.v1"),
+                    observation_id: String::from("obs-real-fail"),
+                    producer_ref: VersionedId {
+                        id: String::from("harness.runner"),
+                        version: 1,
+                    },
+                    action_id: binding.action_id.clone(),
+                    execution_binding_id: binding.binding_id.clone(),
+                    expectation_ref: binding.expectation_ref.clone(),
+                    subject: binding.subject.clone(),
+                    observed_command: unleash_harness::contract::CommandSpec {
+                        tool_ref: VersionedId {
+                            id: String::from("tool.cargo-nextest"),
+                            version: 1,
+                        },
+                        argv_sha256: Sha256Digest::from_bytes(b"cmd-part"),
+                        cwd_resource_id: String::from("workspace.repo-root"),
+                        environment_profile_ref: ExactRef {
+                            id: String::from("env.ci"),
+                            version: 1,
+                            sha256: Sha256Digest::from_bytes(b"cmd-part"),
+                        },
+                        environment_sha256: Sha256Digest::from_bytes(b"cmd-part"),
+                        suite_ref: ExactRef {
+                            id: String::from("suite.unit"),
+                            version: 1,
+                            sha256: Sha256Digest::from_bytes(b"cmd-part"),
+                        },
+                        parser_ref: VersionedId {
+                            id: String::from("parser.junit-xml"),
+                            version: 1,
+                        },
+                    },
+                    result: ObservedExecutionResult {
+                        process_state: ProcessState::Exited,
+                        exit_code: Some(1),
+                        parse_state: ParseState::Complete,
+                        cases: Some(unleash_harness::contract::CaseCounts {
+                            total: 1,
+                            passed: 0,
+                            failed: 1,
+                            skipped: 0,
+                        }),
+                    },
+                };
+                serde_json::to_value(obs).unwrap()
+            };
+            let obs_bytes = canonicalize_to_vec(&obs_doc).unwrap();
+            let obs_hash = Sha256Digest::from_bytes(&obs_bytes);
+            if include_obs {
+                let prep = store
+                    .prepare_object(unleash_store::PrepareObjectRequest {
+                        object_hash: obs_hash,
+                        byte_length: u64::try_from(obs_bytes.len()).unwrap(),
+                        media_type: String::from("application/json"),
+                        owner_kind: String::from("evidence"),
+                        owner_id: obs_ev.clone(),
+                    })
+                    .unwrap();
+                if !prep.already_live && prep.is_physical_writer {
+                    store.write_prepared_object_bytes(&prep, &obs_bytes).unwrap();
+                }
+                store
+                    .publish_object_reference(unleash_store::PublishObjectReferenceRequest {
+                        pin_id: prep.pin_id,
+                        object_hash: obs_hash,
+                        object_generation: prep.object_generation,
+                        owner_kind: String::from("evidence"),
+                        owner_id: obs_ev.clone(),
+                        source_field: String::from("object_hash"),
+                    })
+                    .unwrap();
+            }
+
+            let claim_doc = json!({
+                "claim_id": claim_ev,
+                "author_ref": "worker:agent:w2c",
+                "schema_version": "unleash.contract-claim.v1",
+                "subject": binding.subject,
+                "statement": "worker assertion",
+                "proposition": {
+                    "kind": "observable",
+                    "predicate_ref": {"id": "test.expectation_satisfied", "version": 1},
+                    "expectation_ref": binding.expectation_ref,
+                    "execution_binding_id": binding.binding_id,
+                    "asserted_value": asserted_value
+                },
+                "observation_ids": if include_obs { vec![obs_doc.get("observation_id").unwrap().as_str().unwrap()] } else { vec![] }
+            });
+            let claim_bytes = canonicalize_to_vec(&claim_doc).unwrap();
+            let claim_hash = Sha256Digest::from_bytes(&claim_bytes);
+            let c_prep = store
+                .prepare_object(unleash_store::PrepareObjectRequest {
+                    object_hash: claim_hash,
+                    byte_length: u64::try_from(claim_bytes.len()).unwrap(),
+                    media_type: String::from("application/json"),
+                    owner_kind: String::from("evidence"),
+                    owner_id: claim_ev.clone(),
+                })
+                .unwrap();
+            if !c_prep.already_live && c_prep.is_physical_writer {
+                store.write_prepared_object_bytes(&c_prep, &claim_bytes).unwrap();
+            }
+            store
+                .publish_object_reference(unleash_store::PublishObjectReferenceRequest {
+                    pin_id: c_prep.pin_id,
+                    object_hash: claim_hash,
+                    object_generation: c_prep.object_generation,
+                    owner_kind: String::from("evidence"),
+                    owner_id: claim_ev.clone(),
+                    source_field: String::from("object_hash"),
+                })
+                .unwrap();
+
+            let daemon = store.daemon_state().unwrap();
+            let obs_ev_c = obs_ev.clone();
+            let claim_ev_c = claim_ev.clone();
+            let snap_id = binding.subject.snapshot_ref.id.clone();
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    let (run_str, proj_str, cause_id, corr_id): (String, String, String, String) =
+                        tx.query_row(
+                            "SELECT wr.run_id, m.project_id, e.event_id, e.correlation_id
+                               FROM workflow_runs wr
+                               JOIN missions m ON m.mission_id = wr.mission_id
+                               JOIN events e ON e.stream_id = ?2
+                              WHERE wr.run_id = ?1
+                              ORDER BY e.sequence DESC LIMIT 1",
+                            rusqlite::params![workflow_run::RUN.to_string(), daemon.stream_id.to_string()],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )?;
+                    if include_obs {
+                        tx.execute(
+                            "INSERT INTO evidence(evidence_id, kind, action_id, run_id, snapshot_ref, object_hash, producer_id, observed_at_ms, schema_version, supersedes_id, availability)
+                             VALUES(?1, 'observation', NULL, ?2, ?3, ?4, 'system:harness', ?5, 1, NULL, 'available')",
+                            rusqlite::params![obs_ev_c, run_str, snap_id, obs_hash.as_prefixed_str(), now.as_i64()],
+                        )?;
+                        let ev_uuid = Uuid::from_u128(0x9911_0001 + u128::from(passed)).to_string();
+                        tx.execute(
+                            "INSERT INTO events(event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
+                                event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms, recorded_at_ms,
+                                payload_json, payload_state, payload_hash, sensitivity, causation_kind, causation_id, correlation_id)
+                             VALUES(?1, ?2, 'evidence', ?3, 1, 0, 'ObservationRecorded', 1, ?4, 'system:harness', 'system:harness',
+                                ?5, ?5, '{}', 'full', ?6, 'project', 'event', ?7, ?8)",
+                            rusqlite::params![
+                                ev_uuid,
+                                daemon.stream_id.to_string(),
+                                obs_ev_c,
+                                proj_str,
+                                now.as_i64(),
+                                Sha256Digest::from_bytes(b"{}").as_prefixed_str(),
+                                cause_id,
+                                corr_id,
+                            ],
+                        )?;
+                    }
+                    tx.execute(
+                        "INSERT INTO evidence(evidence_id, kind, action_id, run_id, snapshot_ref, object_hash, producer_id, observed_at_ms, schema_version, supersedes_id, availability)
+                         VALUES(?1, 'claim', NULL, ?2, ?3, ?4, 'worker:agent:w2c', ?5, 1, NULL, 'available')",
+                        rusqlite::params![claim_ev_c, run_str, snap_id, claim_hash.as_prefixed_str(), now.as_i64()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            (if include_obs { Some(obs_ev) } else { None }, claim_ev)
+        }
+    }
+
+    #[test]
+    fn t_w2c_real_worker_pre_dispatch_seal_and_completion_truth() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1) Sans expectation avant dispatch, `PendingInvocationWorker::activate` échoue fail-closed
+        //    et l'invocation reste `admitted` (aucun `InvocationStarted` ni `ExecutionBindingSealed`).
+        let (_dir_m, store_missing, adm_missing, _) =
+            w2c_seq_helpers::setup_truth_native_admission("w2c-real-missing", false, "block");
+        let (prep_m, hdr_m, _) = prepare_frame(&store_missing, adm_missing).unwrap();
+        let pending_m = spawn_paused_shell_pending_worker(prep_m, hdr_m).unwrap();
+        let inv_m = pending_m.preparation().invocation_id;
+        let act_err = rt
+            .block_on(pending_m.activate(Arc::clone(&store_missing)))
+            .err()
+            .expect("activate sans expectation doit refuser");
+        assert!(
+            matches!(
+                act_err,
+                WorkerLaunchError::OutputContractEvidence(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ExpectedExecutionMissing),
+                    ..
+                })
+            ),
+            "attendu ExpectedExecutionMissing, reçu {act_err:?}"
+        );
+        let state_after: String = store_missing
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT state FROM invocations WHERE invocation_id = ?1",
+                    [inv_m.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(state_after, "admitted");
+        Arc::into_inner(store_missing).unwrap().shutdown().unwrap();
+
+        // 2) Avec expectation valide, scellement pré-effet puis séquence complète PASS, FAIL et BLOCKED
+        for (idx, passed, include_obs, asserted_val, expected_run_state) in [
+            (0_u8, true, true, true, RunState::Succeeded),
+            (1_u8, false, true, true, RunState::Failed),
+            (2_u8, true, false, true, RunState::Blocked),
+        ] {
+            let label = format!("w2c-real-truth-{idx}");
+            let (_dir, store, adm, _) =
+                w2c_seq_helpers::setup_truth_native_admission(&label, true, "block");
+            let (prep, hdr, _) = prepare_frame(&store, adm).unwrap();
+            let pending = spawn_paused_shell_pending_worker(prep, hdr).unwrap();
+            let preparation = pending.preparation().clone();
+            let wire_ver = pending.ready().wire_version;
+            let obs_id = pending.process_observation();
+            let project = workflow_run::RUN;
+            let proj_id: unleash_domain::ProjectId = store
+                .read_snapshot(|conn, _| {
+                    let s: String = conn.query_row(
+                        "SELECT m.project_id FROM workflow_runs wr JOIN missions m ON m.mission_id = wr.mission_id WHERE wr.run_id = ?1",
+                        [project.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    Ok(s.parse::<unleash_domain::ProjectId>()?)
+                })
+                .unwrap();
+
+            let seals = prepare_pre_dispatch_expectations(&store, &preparation).unwrap();
+            assert_eq!(seals.len(), 1);
+            let start = store
+                .commit_invocation_worker_running_and_seal(
+                    preparation.clone(),
+                    obs_id.clone(),
+                    seals,
+                    build_pre_dispatch_sealed_binding,
+                )
+                .unwrap();
+
+            let ReadEventsOutcome::Events { events, .. } = store
+                .read_events(start.stream_id, start.sequence, 16, None)
+                .unwrap()
+            else {
+                panic!("events attendus");
+            };
+            let seal_ev = events
+                .iter()
+                .find(|ev| ev.event_type == "ExecutionBindingSealed")
+                .expect("ExecutionBindingSealed atomique attendu");
+            let binding: unleash_harness::contract::SealedExecutionBinding =
+                serde_json::from_value(seal_ev.payload.get("binding").unwrap().clone()).unwrap();
+            assert_eq!(binding.sealed_cursor.sequence, seal_ev.sequence.as_u64());
+            assert_eq!(binding.sealed_cursor.stream_id, seal_ev.stream_id.to_string());
+            let action_uuid = Uuid::parse_str(&binding.action_id).expect("action_id UUID valide");
+            let in_actions: bool = store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM actions WHERE action_id = ?1)",
+                        [action_uuid.to_string()],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert!(!in_actions, "aucune ligne factice dans actions pour require_quiescent_sequence");
+
+            let (obs_opt, claim_ev_id) = w2c_seq_helpers::seed_truth_evidence_for_run(
+                &store,
+                &binding,
+                passed,
+                include_obs,
+                asserted_val,
+            );
+            let expected_sha =
+                canonical_sha256(preparation.workflow_task().unwrap().inputs()).unwrap();
+            let mut out_obj = json!({
+                "sha256": expected_sha,
+                "claim_id": claim_ev_id,
+            });
+            if let Some(oid) = obs_opt {
+                out_obj
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(String::from("observation_id"), json!(oid));
+            }
+            let out_bytes = canonicalize_to_vec(&out_obj).unwrap();
+            let out_digest = store
+                .record_invocation_output_candidate(
+                    preparation.clone(),
+                    start,
+                    obs_id.clone(),
+                    &out_bytes,
+                )
+                .unwrap();
+            let completion = rt
+                .block_on(record_output_contract_verdict(
+                    &store,
+                    &preparation,
+                    (start, obs_id),
+                    wire_ver,
+                    out_digest,
+                    None,
+                ))
+                .unwrap()
+                .expect("verdict de séquence attendu");
+
+            let worker = running_worker_from_pending(pending, start, &store, None);
+            rt.block_on(worker.close_with_outcome(OutputCollection::CompletedSequence(completion)))
+                .unwrap();
+
+            let snap = store.get_run_snapshot(project, proj_id, None).unwrap();
+            assert_eq!(snap.value.state, expected_run_state.to_string());
+
+            let ReadEventsOutcome::Events { events: all_evs, .. } = store
+                .read_events(start.stream_id, start.sequence, 32, None)
+                .unwrap()
+            else {
+                panic!("events finaux attendus");
+            };
+            assert!(all_evs.iter().any(|e| e.event_type == "ContractEvaluated"));
+            let judg_ev = all_evs
+                .iter()
+                .find(|e| e.event_type == "ContractualJudgmentRecorded")
+                .expect("ContractualJudgmentRecorded attendu");
+            let j_id = judg_ev.aggregate_id.to_string();
+            let stored_snap: Option<String> = store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT snapshot_ref FROM evidence WHERE evidence_id = ?1",
+                        [&j_id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert!(
+                stored_snap
+                    .as_deref()
+                    .is_none_or(|s| !s.starts_with("hash:")),
+                "evidence.snapshot_ref ne doit jamais contenir un pseudo hash:..."
+            );
+            if expected_run_state == RunState::Succeeded {
+                assert_eq!(stored_snap.as_deref(), Some("snap-w2c-real-1"));
+            }
+
+            Arc::into_inner(store).unwrap().shutdown().unwrap();
+        }
     }
 }

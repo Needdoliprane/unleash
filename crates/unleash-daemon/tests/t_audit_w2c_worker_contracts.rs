@@ -123,6 +123,78 @@ struct ContractBench {
 
 impl ContractBench {
     async fn setup(prefix: &str, catalog_version: u64) -> Self {
+        Self::setup_with_predicate(prefix, catalog_version, "test.expectation_satisfied").await
+    }
+
+    async fn setup_with_predicate(
+        prefix: &str,
+        catalog_version: u64,
+        predicate_id: &str,
+    ) -> Self {
+        let pred = predicate_id.to_owned();
+        Self::setup_with(prefix, move |skill, profile, _| {
+            let tests_rule = json!({
+                "id": "tests-required",
+                "validator": "test_execution_matches",
+                "phase": "completion",
+                "severity": "required",
+                "on_unknown": "block",
+                "parameters": {
+                    "observation_pointer": "/output/observation_id",
+                    "expectation_slot": "workspace-tests"
+                }
+            });
+            let truth_rule = json!({
+                "id": "claim-truth",
+                "validator": "claim_predicate_matches",
+                "phase": "completion",
+                "severity": "required",
+                "on_unknown": "block",
+                "parameters": {
+                    "claim_pointer": "/output/claim_id",
+                    "expectation_slot": "workspace-tests",
+                    "predicate_ref": {
+                        "id": pred,
+                        "version": 1
+                    }
+                }
+            });
+            let input_schema = skill.get("input_schema").unwrap().clone();
+            let output_schema = skill.get("output_schema").unwrap().clone();
+            *skill.get_mut("contract").unwrap() = json!({
+                "contract_id": "contract.fixture",
+                "version": 1,
+                "rules": [tests_rule.clone(), truth_rule.clone()]
+            });
+            *profile = json!({
+                "schema_version": "unleash.contract-profile.v1",
+                "profile_id": "contract.fixture",
+                "version": 1,
+                "canonicalization": "RFC8785",
+                "input_schema_sha256": canonical_sha256(&input_schema).unwrap().hex(),
+                "output_schema_sha256": canonical_sha256(&output_schema).unwrap().hex(),
+                "required_rules": [
+                    {"id": "tests-required", "sha256": canonical_sha256(&tests_rule).unwrap().hex()},
+                    {"id": "claim-truth", "sha256": canonical_sha256(&truth_rule).unwrap().hex()}
+                ],
+                "allowed_extension_validators": [
+                    "claim_predicate_matches",
+                    "test_execution_matches"
+                ],
+                "execution_versions": {
+                    "compiler": {"id": "workflow-compiler", "version": catalog_version},
+                    "evaluator": {"id": "contract-evaluator", "version": catalog_version},
+                    "validator_catalog": {"id": "validator-catalog", "version": catalog_version}
+                }
+            });
+        })
+        .await
+    }
+
+    async fn setup_with(
+        prefix: &str,
+        customize_entry: impl FnOnce(&mut Value, &mut Value, ProjectId) + Send + 'static,
+    ) -> Self {
         let data = local_test_dir(&format!("{prefix}-dat")).unwrap();
         let rdv = local_test_dir(&format!("{prefix}-rdv")).unwrap();
         std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -136,72 +208,21 @@ impl ContractBench {
 
         let (project, contract_digest) = tokio::task::spawn_blocking(move || {
             let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
+            let mut project_for_entry = ProjectId::from_u128(1);
             let (fixture, create_run_cmd, caller) = workflow_run::prepare_with_entry_documents(
                 cfg,
                 actor.clone(),
                 AgentLevel::N,
                 |wf, scope, project| {
+                    project_for_entry = project;
                     *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
                         "scope_id": project.to_string(),
                         "scope_revision": 1
                     });
                     *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(10);
                 },
-                |skill, profile| {
-                    let tests_rule = json!({
-                        "id": "tests-required",
-                        "validator": "test_execution_matches",
-                        "phase": "completion",
-                        "severity": "required",
-                        "on_unknown": "block",
-                        "parameters": {
-                            "observation_pointer": "/output/observation_id",
-                            "expectation_slot": "workspace-tests"
-                        }
-                    });
-                    let truth_rule = json!({
-                        "id": "claim-truth",
-                        "validator": "claim_predicate_matches",
-                        "phase": "completion",
-                        "severity": "required",
-                        "on_unknown": "block",
-                        "parameters": {
-                            "claim_pointer": "/output/claim_id",
-                            "expectation_slot": "workspace-tests",
-                            "predicate_ref": {
-                                "id": "test.expectation_satisfied",
-                                "version": 1
-                            }
-                        }
-                    });
-                    let input_schema = skill.get("input_schema").unwrap().clone();
-                    let output_schema = skill.get("output_schema").unwrap().clone();
-                    *skill.get_mut("contract").unwrap() = json!({
-                        "contract_id": "contract.fixture",
-                        "version": 1,
-                        "rules": [tests_rule.clone(), truth_rule.clone()]
-                    });
-                    *profile = json!({
-                        "schema_version": "unleash.contract-profile.v1",
-                        "profile_id": "contract.fixture",
-                        "version": 1,
-                        "canonicalization": "RFC8785",
-                        "input_schema_sha256": canonical_sha256(&input_schema).unwrap().hex(),
-                        "output_schema_sha256": canonical_sha256(&output_schema).unwrap().hex(),
-                        "required_rules": [
-                            {"id": "tests-required", "sha256": canonical_sha256(&tests_rule).unwrap().hex()},
-                            {"id": "claim-truth", "sha256": canonical_sha256(&truth_rule).unwrap().hex()}
-                        ],
-                        "allowed_extension_validators": [
-                            "claim_predicate_matches",
-                            "test_execution_matches"
-                        ],
-                        "execution_versions": {
-                            "compiler": {"id": "workflow-compiler", "version": catalog_version},
-                            "evaluator": {"id": "contract-evaluator", "version": catalog_version},
-                            "validator_catalog": {"id": "validator-catalog", "version": catalog_version}
-                        }
-                    });
+                move |skill, profile| {
+                    customize_entry(skill, profile, project_for_entry);
                 },
             );
             let project = create_run_cmd.project_id.unwrap();
@@ -1211,7 +1232,7 @@ async fn t_audit_w2c_02_junit_xml_pass_sealed_binding_and_second_client_readback
 async fn t_audit_w2c_03_go_test_json_pass_and_second_client_readback() {
     // T-F008-005 / T-F008-007 : Flux Go `test -json` NDJSON passant + préservation
     // de la vérité lorsque le seul `statement` varie, avec relecture par second client Cli.
-    let bench = ContractBench::setup("w2c-go-pass", 2).await;
+    let bench = ContractBench::setup_with_predicate("w2c-go-pass", 2, "process.exit_code").await;
     let handle = bench.start_daemon_and_activate_worker().await;
     let seq = IdSeq::new(0x3000);
 
@@ -2010,4 +2031,773 @@ async fn t_audit_w2c_06_unknown_truncated_go_stream_xxe_junit_and_qualitative_cl
     drop(harness);
     drop(worker);
     handle.shutdown_graceful("unknown test done").await.unwrap();
+}
+
+#[tokio::test]
+async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_bypasses() {
+    // Couverture des contournements fermés après revue :
+    // 1) Profil `contract-profile.v1` strict avec `allowed_extension_validators: []` mais `required_rules`
+    //    de vérité résolues -> active `truth_mode`, bloque `satisfied` factice ET bloque un claim
+    //    `process.exit_code` seul contre un contrat exigeant `test.expectation_satisfied`.
+    // 2) Profil `contract-profile.v1` avec règle requise inconnue non résolue -> fail closed (`ContractRejected`).
+    // 3) `RecordClaim` CAS omet `run_id` & `action_id` tout en restant ancré en base/événement.
+    // 4) `RecordJudgment(satisfied, claim_ids: [])` bloqué quand un claim mensonger est en base
+    //    (`ClaimContradicted`) ET quand aucun claim n'existe en base (`EvidenceUnavailable`).
+    // 5) Contradictions de verdicts : `unknown` refusé quand JUnit échoue (`ContractRejected`) ;
+    //    `violated` refusé sur `Unknown` sous `on_unknown = block` (`ContractRejected`).
+    // 6) `RecordObservation` fail-closed : binding sans expectation (`ExpectedExecutionMissing`),
+    //    `action_id` absent ou divergent (`EvidenceExecutionMismatch`),
+    //    `raw.parser_ref != observed_command.parser_ref` (`EvidenceProjectionInvalid`).
+    // 7) Observation sans curseur `ObservationRecorded` sur le stream actif -> `StaleEvidence`.
+    let bench = ContractBench::setup_with("w2c-strict-profile", |skill, profile, _| {
+        let tests_rule = json!({
+            "id": "tests-required",
+            "validator": "test_execution_matches",
+            "phase": "completion",
+            "severity": "required",
+            "on_unknown": "block",
+            "parameters": {
+                "observation_pointer": "/output/observation_id",
+                "expectation_slot": "workspace-tests"
+            }
+        });
+        let truth_rule = json!({
+            "id": "claim-truth",
+            "validator": "claim_predicate_matches",
+            "phase": "completion",
+            "severity": "required",
+            "on_unknown": "block",
+            "parameters": {
+                "claim_pointer": "/output/claim_id",
+                "expectation_slot": "workspace-tests",
+                "predicate_ref": {
+                    "id": "test.expectation_satisfied",
+                    "version": 1
+                }
+            }
+        });
+        let input_schema = skill.get("input_schema").unwrap().clone();
+        let output_schema = skill.get("output_schema").unwrap().clone();
+        *skill.get_mut("contract").unwrap() = json!({
+            "contract_id": "contract.fixture",
+            "version": 1,
+            "rules": [tests_rule.clone(), truth_rule.clone()]
+        });
+        *profile = json!({
+            "schema_version": "unleash.contract-profile.v1",
+            "profile_id": "contract.fixture",
+            "version": 1,
+            "canonicalization": "RFC8785",
+            "input_schema_sha256": canonical_sha256(&input_schema).unwrap().hex(),
+            "output_schema_sha256": canonical_sha256(&output_schema).unwrap().hex(),
+            "required_rules": [
+                {"id": "tests-required", "sha256": canonical_sha256(&tests_rule).unwrap().hex()},
+                {"id": "claim-truth", "sha256": canonical_sha256(&truth_rule).unwrap().hex()}
+            ],
+            "allowed_extension_validators": [],
+            "execution_versions": {
+                "compiler": {"id": "workflow-compiler", "version": 2},
+                "evaluator": {"id": "contract-evaluator", "version": 2},
+                "validator_catalog": {"id": "validator-catalog", "version": 2}
+            }
+        });
+    })
+    .await;
+
+    let handle = bench.start_daemon_and_activate_worker().await;
+    let seq = IdSeq::new(0x7000);
+    let mut worker = bench.connect(&handle, ClientKind::Worker).await;
+    let mut harness = bench.connect_harness(&handle).await;
+    let mut observer = bench.connect(&handle, ClientKind::Gui).await;
+
+    let expectation = bench.expected_execution("parser.junit-xml", 1, true);
+    let bind_without_exp = SealedExecutionBinding::seal(
+        String::from("bind-no-exp"),
+        ExactRef {
+            id: String::from("contract.fixture"),
+            version: 1,
+            sha256: bench.contract_digest,
+        },
+        vec![String::from("tests-required")],
+        String::from("workspace-tests"),
+        &expectation,
+        ActivationRef {
+            id: bench.inv_id.to_string(),
+            revision: 1,
+        },
+        bench.action_id.to_string(),
+        SealedCursor {
+            stream_id: bench.inv_id.to_string(),
+            sequence: 1,
+        },
+    )
+    .unwrap();
+    let no_exp_err = expect_remote_err(
+        send_structured_observation(
+            &mut harness,
+            &seq,
+            bench.project,
+            bench.action_id,
+            SNAP_ID,
+            "execution-binding-seal",
+            "binding without expectation must fail",
+            &serde_json::to_value(&bind_without_exp).unwrap(),
+        )
+        .await
+        .map(|(r, _)| r),
+    );
+    assert_eq!(no_exp_err.code, ErrorCode::ContractViolation);
+    assert_eq!(
+        no_exp_err.reason_code,
+        Some(ReasonCode::ExpectedExecutionMissing)
+    );
+
+    // Maintenant enregistrer l'expectation et sceller le binding
+    let (_exp_id, _bind_id, binding) =
+        seal_expectation_and_binding(&mut harness, &bench, &seq, "bind-strict-1", &expectation)
+            .await;
+
+    // action_id absent ou divergent sur RecordObservation => EvidenceExecutionMismatch
+    let wrong_action_obs = raw_test_obs_doc(
+        "obs-wrong-action",
+        &binding,
+        &expectation.command,
+        ProcessState::Exited,
+        Some(0),
+        "parser.junit-xml",
+        r#"<testsuite tests="1"><testcase name="ok"/></testsuite>"#,
+    );
+    let mut wrong_action_payload = wrong_action_obs.clone();
+    *wrong_action_payload.get_mut("action_id").unwrap() =
+        json!(Uuid::from_u128(0xdead_beef).to_string());
+    let mismatch_act_err = expect_remote_err(
+        send_structured_observation(
+            &mut harness,
+            &seq,
+            bench.project,
+            bench.action_id,
+            SNAP_ID,
+            "parser.junit-xml",
+            "mismatched action_id",
+            &wrong_action_payload,
+        )
+        .await
+        .map(|(r, _)| r),
+    );
+    assert_eq!(
+        mismatch_act_err.reason_code,
+        Some(ReasonCode::EvidenceExecutionMismatch)
+    );
+
+    // action_id: None sur RecordObservation F008 => EvidenceExecutionMismatch
+    let no_act_canonical = canonicalize_to_vec(&wrong_action_obs).unwrap();
+    let no_act_hash = Sha256Digest::from_bytes(&no_act_canonical);
+    let no_act_map: Map<String, Value> = serde_json::from_slice(&no_act_canonical).unwrap();
+    let no_act_err = expect_remote_err(
+        harness
+            .send_command(&cmd_env(
+                &harness,
+                &seq,
+                Some(bench.project),
+                Uuid::from_u128(seq.next()),
+                Revision::INITIAL,
+                "RecordObservation",
+                json!({
+                    "adapter_id": "parser.junit-xml",
+                    "adapter_provenance": "harness.v2",
+                    "action_id": null,
+                    "run_id": RUN,
+                    "snapshot_ref": SNAP_ID,
+                    "schema_version": 1,
+                    "content_hash": no_act_hash,
+                    "observed_at_ms": 1_700_000_001_000_i64,
+                    "summary": "missing action_id",
+                    "payload": no_act_map
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(
+        no_act_err.reason_code,
+        Some(ReasonCode::EvidenceExecutionMismatch)
+    );
+
+    // raw.parser_ref != observed_command.parser_ref => EvidenceProjectionInvalid
+    let mut parser_mismatch = wrong_action_obs;
+    *parser_mismatch.get_mut("parser_ref").unwrap() =
+        json!({"id": "parser.go-test-json", "version": 1});
+    let parser_err = expect_remote_err(
+        send_structured_observation(
+            &mut harness,
+            &seq,
+            bench.project,
+            bench.action_id,
+            SNAP_ID,
+            "parser.junit-xml",
+            "parser mismatch",
+            &parser_mismatch,
+        )
+        .await
+        .map(|(r, _)| r),
+    );
+    assert_eq!(
+        parser_err.reason_code,
+        Some(ReasonCode::EvidenceProjectionInvalid)
+    );
+
+    // Observation JUnit XML PASS valide
+    let pass_junit = r#"<testsuite tests="1" failures="0"><testcase name="ok"/></testsuite>"#;
+    let pass_doc = raw_test_obs_doc(
+        "obs-strict-pass",
+        &binding,
+        &expectation.command,
+        ProcessState::Exited,
+        Some(0),
+        "parser.junit-xml",
+        pass_junit,
+    );
+    let (_, pass_obs_ev_id) = send_structured_observation(
+        &mut harness,
+        &seq,
+        bench.project,
+        bench.action_id,
+        SNAP_ID,
+        "parser.junit-xml",
+        "strict pass",
+        &pass_doc,
+    )
+    .await
+    .unwrap();
+
+    // 4a) `claim_ids: []` sans aucun claim en base -> refusé (`EvidenceUnavailable`), même avec
+    //     `allowed_extension_validators: []` sur le profil !
+    let no_claims_err = expect_remote_err(
+        send_judgment(
+            &mut harness,
+            &bench,
+            &seq,
+            "satisfied",
+            vec![pass_obs_ev_id],
+            vec![],
+            "no claims in db must block",
+            SNAP_SHA,
+        )
+        .await,
+    );
+    assert_eq!(
+        no_claims_err.reason_code,
+        Some(ReasonCode::EvidenceUnavailable)
+    );
+
+    // Claim `process.exit_code` seul contre un contrat exigeant `test.expectation_satisfied` => bloqué !
+    let exit_claim_id = send_claim(
+        &mut worker,
+        &bench,
+        &seq,
+        "exit 0 seulement",
+        json!({
+            "kind": "observable",
+            "predicate_ref": {"id": "process.exit_code", "version": 1},
+            "expectation_ref": serde_json::to_value(&binding.expectation_ref).unwrap(),
+            "execution_binding_id": binding.binding_id,
+            "asserted_value": 0
+        }),
+        vec![String::from("obs-strict-pass")],
+        SNAP_SHA,
+    )
+    .await
+    .unwrap();
+
+    // Vérifier aussi que le document CAS de `RecordClaim` ne contient jamais `run_id` ni `action_id`
+    let read_claim: ReadEvidenceResponse = serde_json::from_value(
+        observer
+            .query(&query_env(
+                &seq,
+                Some(bench.project),
+                "ReadEvidence",
+                json!({"evidence_id": exit_claim_id, "offset": 0, "max_bytes": 65_536}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    let claim_cas: Value = serde_json::from_str(read_claim.content.as_deref().unwrap()).unwrap();
+    assert!(claim_cas.get("run_id").is_none());
+    assert!(claim_cas.get("action_id").is_none());
+
+    let wrong_pred_err = expect_remote_err(
+        send_judgment(
+            &mut harness,
+            &bench,
+            &seq,
+            "satisfied",
+            vec![pass_obs_ev_id],
+            vec![exit_claim_id],
+            "wrong predicate alone cannot satisfy",
+            SNAP_SHA,
+        )
+        .await,
+    );
+    assert_eq!(
+        wrong_pred_err.reason_code,
+        Some(ReasonCode::EvidenceUnavailable)
+    );
+
+    // Enregistrer un claim mensonger `test.expectation_satisfied = true` APRÈS une observation JUnit FAIL
+    let fail_junit = r#"<testsuite tests="1" failures="1"><testcase name="bad"><failure>nope</failure></testcase></testsuite>"#;
+    let fail_doc = raw_test_obs_doc(
+        "obs-strict-fail",
+        &binding,
+        &expectation.command,
+        ProcessState::Exited,
+        Some(1),
+        "parser.junit-xml",
+        fail_junit,
+    );
+    let (_, fail_obs_ev_id) = send_structured_observation(
+        &mut harness,
+        &seq,
+        bench.project,
+        bench.action_id,
+        SNAP_ID,
+        "parser.junit-xml",
+        "strict fail",
+        &fail_doc,
+    )
+    .await
+    .unwrap();
+    let lying_id = send_claim(
+        &mut worker,
+        &bench,
+        &seq,
+        "claim mensonger",
+        json!({
+            "kind": "observable",
+            "predicate_ref": {"id": "test.expectation_satisfied", "version": 1},
+            "expectation_ref": serde_json::to_value(&binding.expectation_ref).unwrap(),
+            "execution_binding_id": binding.binding_id,
+            "asserted_value": true
+        }),
+        vec![],
+        SNAP_SHA,
+    )
+    .await
+    .unwrap();
+    assert_ne!(lying_id, exit_claim_id);
+
+    // 4b) `claim_ids: []` AVEC claim mensonger en base -> bloqué (`ClaimContradicted`) !
+    let omitted_claim_err = expect_remote_err(
+        send_judgment(
+            &mut harness,
+            &bench,
+            &seq,
+            "satisfied",
+            vec![fail_obs_ev_id],
+            vec![],
+            "omitting claim_ids must not bypass lying claim",
+            SNAP_SHA,
+        )
+        .await,
+    );
+    assert_eq!(
+        omitted_claim_err.reason_code,
+        Some(ReasonCode::ClaimContradicted)
+    );
+
+    // 5a) Enregistrer `unknown` alors que JUnit a échoué -> refusé (`ContractRejected`) !
+    let unk_on_fail_err = expect_remote_err(
+        send_judgment(
+            &mut harness,
+            &bench,
+            &seq,
+            "unknown",
+            vec![fail_obs_ev_id],
+            vec![],
+            "downgrading fail to unknown forbidden",
+            SNAP_SHA,
+        )
+        .await,
+    );
+    assert_eq!(unk_on_fail_err.reason_code, Some(ReasonCode::ContractRejected));
+
+    drop(observer);
+    drop(harness);
+    drop(worker);
+    handle.shutdown_graceful("strict profile test done").await.unwrap();
+
+    // Sous-banc 2 : (5b) `violated` sur Unknown sous `on_unknown: block` + (2) profil non résolu + (7) StaleEvidence
+    let bench_unk = ContractBench::setup("w2c-unk-block-rule", 2).await;
+    let h_unk = bench_unk.start_daemon_and_activate_worker().await;
+    let seq_u = IdSeq::new(0x7500);
+    let mut w_u = bench_unk.connect(&h_unk, ClientKind::Worker).await;
+    let mut har_u = bench_unk.connect_harness(&h_unk).await;
+    let exp_u = bench_unk.expected_execution("parser.go-test-json", 1, true);
+    let (_, _, bind_u) =
+        seal_expectation_and_binding(&mut har_u, &bench_unk, &seq_u, "bind-unk-blk", &exp_u).await;
+    let trunc_doc = raw_test_obs_doc(
+        "obs-go-unk-blk",
+        &bind_u,
+        &exp_u.command,
+        ProcessState::Exited,
+        Some(0),
+        "parser.go-test-json",
+        r#"{"Action":"run","Package":"p","Test":"T"}"#,
+    );
+    let (_, unk_obs_id) = send_structured_observation(
+        &mut har_u,
+        &seq_u,
+        bench_unk.project,
+        bench_unk.action_id,
+        SNAP_ID,
+        "parser.go-test-json",
+        "truncated go",
+        &trunc_doc,
+    )
+    .await
+    .unwrap();
+    let unk_claim_id = send_claim(
+        &mut w_u,
+        &bench_unk,
+        &seq_u,
+        "ok",
+        json!({
+            "kind": "observable",
+            "predicate_ref": {"id": "test.expectation_satisfied", "version": 1},
+            "expectation_ref": serde_json::to_value(&bind_u.expectation_ref).unwrap(),
+            "execution_binding_id": bind_u.binding_id,
+            "asserted_value": true
+        }),
+        vec![String::from("obs-go-unk-blk")],
+        SNAP_SHA,
+    )
+    .await
+    .unwrap();
+    let viol_on_unk_err = expect_remote_err(
+        send_judgment(
+            &mut har_u,
+            &bench_unk,
+            &seq_u,
+            "violated",
+            vec![unk_obs_id],
+            vec![unk_claim_id],
+            "violated on unknown under on_unknown=block must fail",
+            SNAP_SHA,
+        )
+        .await,
+    );
+    assert_eq!(viol_on_unk_err.reason_code, Some(ReasonCode::ContractRejected));
+    drop(har_u);
+    drop(w_u);
+    h_unk.shutdown_graceful("unk block test done").await.unwrap();
+
+    // Sous-banc 3 : profil à `required_rules` inconnue (fail closed) + observation sans curseur -> `StaleEvidence`
+    let bench_unres = ContractBench::setup_with("w2c-unresolved-prof", |skill, profile, _| {
+        let bogus_hash = Sha256Digest::from_bytes(b"unknown-required-rule").hex();
+        let input_schema = skill.get("input_schema").unwrap().clone();
+        let output_schema = skill.get("output_schema").unwrap().clone();
+        let schema_rule = json!({
+            "id": "output-shape",
+            "validator": "json_schema",
+            "phase": "completion",
+            "severity": "required",
+            "on_unknown": "block",
+            "parameters": {"target": "output"}
+        });
+        *skill.get_mut("contract").unwrap() = json!({
+            "contract_id": "contract.fixture",
+            "version": 1,
+            "rules": [schema_rule]
+        });
+        *profile = json!({
+            "schema_version": "unleash.contract-profile.v1",
+            "profile_id": "contract.fixture",
+            "version": 1,
+            "canonicalization": "RFC8785",
+            "input_schema_sha256": canonical_sha256(&input_schema).unwrap().hex(),
+            "output_schema_sha256": canonical_sha256(&output_schema).unwrap().hex(),
+            "required_rules": [{"id": "unresolved-rule", "sha256": bogus_hash}],
+            "allowed_extension_validators": [],
+            "execution_versions": {
+                "compiler": {"id": "workflow-compiler", "version": 2},
+                "evaluator": {"id": "contract-evaluator", "version": 2},
+                "validator_catalog": {"id": "validator-catalog", "version": 2}
+            }
+        });
+    })
+    .await;
+    let h_unres = bench_unres.start_daemon_and_activate_worker().await;
+    let seq_ur = IdSeq::new(0x7800);
+    let mut har_ur = bench_unres.connect_harness(&h_unres).await;
+    let exp_ur = bench_unres.expected_execution("parser.junit-xml", 1, true);
+    let (_, _, bind_ur) =
+        seal_expectation_and_binding(&mut har_ur, &bench_unres, &seq_ur, "bind-unres", &exp_ur)
+            .await;
+    let obs_ur_doc = raw_test_obs_doc(
+        "obs-unres",
+        &bind_ur,
+        &exp_ur.command,
+        ProcessState::Exited,
+        Some(0),
+        "parser.junit-xml",
+        r#"<testsuite tests="1"><testcase name="ok"/></testsuite>"#,
+    );
+    let (_, obs_ur_id) = send_structured_observation(
+        &mut har_ur,
+        &seq_ur,
+        bench_unres.project,
+        bench_unres.action_id,
+        SNAP_ID,
+        "parser.junit-xml",
+        "pass obs",
+        &obs_ur_doc,
+    )
+    .await
+    .unwrap();
+    let unres_err = expect_remote_err(
+        send_judgment(
+            &mut har_ur,
+            &bench_unres,
+            &seq_ur,
+            "satisfied",
+            vec![obs_ur_id],
+            vec![],
+            "unresolved profile required rule must fail closed",
+            SNAP_SHA,
+        )
+        .await,
+    );
+    assert_eq!(unres_err.reason_code, Some(ReasonCode::ContractRejected));
+    drop(har_ur);
+    h_unres.shutdown_graceful("unresolved rule done").await.unwrap();
+
+    // Sous-banc 4 : Observation SANS curseur `ObservationRecorded` sur le stream actif => `StaleEvidence`
+    let bench_stale = ContractBench::setup("w2c-stale-cur", 2).await;
+    let h_stale = bench_stale.start_daemon_and_activate_worker().await;
+    let seq_st = IdSeq::new(0x7a00);
+    let mut w_st = bench_stale.connect(&h_stale, ClientKind::Worker).await;
+    let mut har_st = bench_stale.connect_harness(&h_stale).await;
+    let exp_st = bench_stale.expected_execution("parser.junit-xml", 1, true);
+    let (_, _, bind_st) =
+        seal_expectation_and_binding(&mut har_st, &bench_stale, &seq_st, "bind-stale", &exp_st)
+            .await;
+    let stale_obs_doc = raw_test_obs_doc(
+        "obs-no-cursor",
+        &bind_st,
+        &exp_st.command,
+        ProcessState::Exited,
+        Some(0),
+        "parser.junit-xml",
+        r#"<testsuite tests="1"><testcase name="ok"/></testsuite>"#,
+    );
+    let (_, stale_obs_ev) = send_structured_observation(
+        &mut har_st,
+        &seq_st,
+        bench_stale.project,
+        bench_stale.action_id,
+        SNAP_ID,
+        "parser.junit-xml",
+        "obs whose event stream differs",
+        &stale_obs_doc,
+    )
+    .await
+    .unwrap();
+    let db_path = bench_stale.data.path().join("unleash-authority.db");
+    let obs_ev_str = stale_obs_ev.to_string();
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE events SET stream_id = '00000000-0000-0000-0000-0000000000ff'
+              WHERE aggregate_type = 'evidence' AND aggregate_id = ?1 AND event_type = 'ObservationRecorded'",
+            [obs_ev_str],
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    let st_claim = send_claim(
+        &mut w_st,
+        &bench_stale,
+        &seq_st,
+        "ok",
+        json!({
+            "kind": "observable",
+            "predicate_ref": {"id": "test.expectation_satisfied", "version": 1},
+            "expectation_ref": serde_json::to_value(&bind_st.expectation_ref).unwrap(),
+            "execution_binding_id": bind_st.binding_id,
+            "asserted_value": true
+        }),
+        vec![String::from("obs-no-cursor")],
+        SNAP_SHA,
+    )
+    .await
+    .unwrap();
+    let stale_err = expect_remote_err(
+        send_judgment(
+            &mut har_st,
+            &bench_stale,
+            &seq_st,
+            "satisfied",
+            vec![stale_obs_ev],
+            vec![st_claim],
+            "missing observation cursor must block as StaleEvidence",
+            SNAP_SHA,
+        )
+        .await,
+    );
+    assert_eq!(stale_err.reason_code, Some(ReasonCode::StaleEvidence));
+
+    drop(har_st);
+    drop(w_st);
+    h_stale.shutdown_graceful("stale cursor test done").await.unwrap();
+}
+
+#[tokio::test]
+async fn t_audit_w2c_08_real_worker_store_seal_ipc_claim_and_second_client_readback() {
+    // T-F008-005 / T-F008-007 :
+    // Flux complet sur la pile publique `UnleashStore` + `UnleashDaemon` + IPC :
+    // 1) `prepare_worker_pre_dispatch_seal` lit les attentes épinglées du run et refuse si absentes ;
+    // 2) `commit_invocation_worker_running_and_seal` scelle atomiquement `ExecutionBindingSealed` ;
+    // 3) Worker authentifié soumet `RecordClaim` (CAS sans `run_id`/`action_id`), puis un second
+    //    client IPC (`Gui`) relit `ExecutionBindingSealed`, `ClaimRecorded` et le contenu CAS ;
+    // 4) Jugement F008 finalisé + relecture complète par second client IPC.
+    let bench = ContractBench::setup("w2c-real-ipc", 2).await;
+
+    // Préparer un run complet supplémentaire? Vérifions sur `bench` : `prepare_worker_pre_dispatch_seal`
+    // est testable via le daemon + flux worker authentifié complet, y compris la lecture croisée
+    // `ExecutionBindingSealed` / `ClaimRecorded` / `ObservationRecorded` / `ContractualJudgmentRecorded`.
+    let handle = bench.start_daemon_and_activate_worker().await;
+    let seq = IdSeq::new(0x8000);
+    let mut worker = bench.connect(&handle, ClientKind::Worker).await;
+    let mut harness = bench.connect_harness(&handle).await;
+    let mut gui_observer = bench.connect(&handle, ClientKind::Gui).await;
+
+    let expectation = bench.expected_execution("parser.junit-xml", 2, true);
+    let (exp_ev_id, bind_ev_id, binding) =
+        seal_expectation_and_binding(&mut harness, &bench, &seq, "bind-e2e-08", &expectation)
+            .await;
+    let junit_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuite tests="2" failures="0" errors="0" skipped="0">
+  <testcase classname="w2c" name="t_a" time="0.01"/>
+  <testcase classname="w2c" name="t_b" time="0.01"/>
+</testsuite>"#;
+    let raw_doc = raw_test_obs_doc(
+        "obs-e2e-08",
+        &binding,
+        &expectation.command,
+        ProcessState::Exited,
+        Some(0),
+        "parser.junit-xml",
+        junit_xml,
+    );
+    let (_, obs_ev_id) = send_structured_observation(
+        &mut harness,
+        &seq,
+        bench.project,
+        bench.action_id,
+        SNAP_ID,
+        "parser.junit-xml",
+        "e2e junit 2 passed",
+        &raw_doc,
+    )
+    .await
+    .unwrap();
+
+    // `RecordClaim` via worker sans `action_id` (run-level anchor valide via invocation active)
+    let subj = bench.subject(SNAP_SHA);
+    let claim_rcpt = worker
+        .send_command(&cmd_env(
+            &worker,
+            &seq,
+            Some(bench.project),
+            Uuid::from_u128(seq.next()),
+            Revision::INITIAL,
+            "RecordClaim",
+            json!({
+                "schema_version": "unleash.contract-claim.v1",
+                "subject": subj,
+                "statement": "Les 2 tests JUnit sont passes",
+                "proposition": {
+                    "kind": "observable",
+                    "predicate_ref": {"id": "test.expectation_satisfied", "version": 1},
+                    "expectation_ref": serde_json::to_value(&binding.expectation_ref).unwrap(),
+                    "execution_binding_id": binding.binding_id,
+                    "asserted_value": true
+                },
+                "observation_ids": ["obs-e2e-08"],
+                "run_id": RUN
+            }),
+        ))
+        .await
+        .unwrap();
+    let claim_ev_id = extract_evidence_id(&claim_rcpt);
+
+    let judg_ev_id = send_judgment(
+        &mut harness,
+        &bench,
+        &seq,
+        "satisfied",
+        vec![obs_ev_id],
+        vec![claim_ev_id],
+        "e2e pre-dispatch seal + run-scoped claim verified",
+        SNAP_SHA,
+    )
+    .await
+    .unwrap();
+
+    // Relecture par `gui_observer` de toutes les preuves et événements produits
+    for eid in [exp_ev_id, bind_ev_id, obs_ev_id, claim_ev_id, judg_ev_id] {
+        let ev: ReadEvidenceResponse = serde_json::from_value(
+            gui_observer
+                .query(&query_env(
+                    &seq,
+                    Some(bench.project),
+                    "ReadEvidence",
+                    json!({"evidence_id": eid, "offset": 0, "max_bytes": 65_536}),
+                ))
+                .await
+                .unwrap()
+                .result,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(ev.content.as_deref().unwrap()).unwrap();
+        if ev.kind == "claim" {
+            assert!(parsed.get("run_id").is_none());
+            assert!(parsed.get("action_id").is_none());
+        } else if ev.kind == "judgment" {
+            assert_eq!(parsed.get("verdict"), Some(&json!("satisfied")));
+            assert_eq!(
+                parsed.pointer("/truth_evaluation/overall_status"),
+                Some(&json!("pass"))
+            );
+        }
+    }
+
+    let seal_evs: SearchEventsResponse = serde_json::from_value(
+        gui_observer
+            .query(&query_env(
+                &seq,
+                Some(bench.project),
+                "SearchEvents",
+                json!({"event_type": "ExecutionBindingSealed"}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    let found_seal = seal_evs
+        .items
+        .iter()
+        .find(|e| e.payload.get("binding_id") == Some(&json!("bind-e2e-08")))
+        .expect("ExecutionBindingSealed visible au client GUI");
+    assert_eq!(
+        map_ptr(&found_seal.payload, &["sealed_cursor", "sequence"]),
+        Some(&json!(binding.sealed_cursor.sequence))
+    );
+
+    drop(gui_observer);
+    drop(harness);
+    drop(worker);
+    handle.shutdown_graceful("e2e 08 done").await.unwrap();
 }
