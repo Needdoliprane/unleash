@@ -15,8 +15,7 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use unleash_domain::{
-    ActionState, DaemonMode, Fence, LeaseId, ReplayWorkerId, ReservationId, RunId, Sha256Digest,
-    StepId, StreamId, WaitReason,
+    DaemonMode, Fence, LeaseId, ReplayWorkerId, RunId, Sha256Digest, StepId, StreamId, WaitReason,
 };
 use unleash_harness::ast::{self, Definition, NodeKind};
 use unleash_harness::engine::automation::csv::import_csv_revision;

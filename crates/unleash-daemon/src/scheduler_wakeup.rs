@@ -593,7 +593,7 @@ impl DaemonRuntimeState {
         if self.current_mode() != DaemonMode::Ready || *self.drain_started_tx.borrow() {
             return;
         }
-        crate::ipc::workflows_auto::wake_mechanical_replays(self);
+        crate::ipc::wake_mechanical_replays(self);
         let wakeup = self.invocation_workers.wakeup();
         wakeup.wake_or_restart(|wakes, loop_id| {
             let runtime = tokio::runtime::Handle::try_current().ok()?;

@@ -12610,14 +12610,14 @@ async fn collect_git_inventory_ipc(
 }
 
 async fn reobserve_post_cas_real(
-    repo: &Path,
-    target_ref: &str,
+    repo: std::path::PathBuf,
+    target_ref: String,
     format: GitObjectFormat,
 ) -> Result<(GitObjectId, git_inspector::WorktreeInventory), String> {
-    let oid = read_direct_ref_oid(repo, target_ref, format)
+    let oid = read_direct_ref_oid(&repo, &target_ref, format)
         .await
         .map_err(|err| format!("relecture cible post-CAS échouée : {}", err.message))?;
-    let inv = git_inspector::collect(repo, None)
+    let inv = git_inspector::collect(&repo, None)
         .await
         .map_err(|err| format!("réobservation inventaire post-CAS échouée : {err}"))?;
     Ok((oid, inv))
@@ -12631,7 +12631,7 @@ async fn execute_ref_cas_with_observer<F, Fut>(
     reobserve: F,
 ) -> GitCasPublishOutcome
 where
-    F: FnOnce(&Path, &str, GitObjectFormat) -> Fut,
+    F: FnOnce(std::path::PathBuf, String, GitObjectFormat) -> Fut,
     Fut: std::future::Future<
             Output = Result<(GitObjectId, git_inspector::WorktreeInventory), String>,
         >,
@@ -12797,27 +12797,28 @@ where
     };
 
     if outcome.status.success() {
-        let (post_oid, post_inv) = match reobserve(repo, target_ref, format).await {
-            Ok(obs) => obs,
-            Err(detail) => {
-                let fallback_oid = read_direct_ref_oid(repo, target_ref, format).await.ok();
-                return GitCasPublishOutcome::FailedOrUnknown {
-                    error: IpcError::from_reason(
-                        ReasonCode::GitOutcomeUnknown,
-                        "Réobservation post-CAS impossible ; réconciliation requise",
-                    ),
-                    reconciliation_status: "observation_unavailable",
-                    observed_old_oid: pre_old,
-                    post: GitCasPostObservation {
-                        observed_new_oid: fallback_oid,
-                        inventory_coverage: None,
-                        target_checked_out: None,
-                        git_profile_digest: None,
-                        detail: Some(detail),
-                    },
-                };
-            }
-        };
+        let (post_oid, post_inv) =
+            match reobserve(repo.to_path_buf(), target_ref.to_owned(), format).await {
+                Ok(obs) => obs,
+                Err(detail) => {
+                    let fallback_oid = read_direct_ref_oid(repo, target_ref, format).await.ok();
+                    return GitCasPublishOutcome::FailedOrUnknown {
+                        error: IpcError::from_reason(
+                            ReasonCode::GitOutcomeUnknown,
+                            "Réobservation post-CAS impossible ; réconciliation requise",
+                        ),
+                        reconciliation_status: "observation_unavailable",
+                        observed_old_oid: pre_old,
+                        post: GitCasPostObservation {
+                            observed_new_oid: fallback_oid,
+                            inventory_coverage: None,
+                            target_checked_out: None,
+                            git_profile_digest: None,
+                            detail: Some(detail),
+                        },
+                    };
+                }
+            };
         let checked_out_now = target_is_checked_out_or_reserved(&post_inv, target_ref);
         if post_inv.coverage.status != InventoryCoverageStatus::Complete {
             return GitCasPublishOutcome::FailedOrUnknown {
@@ -16500,7 +16501,7 @@ mod delta_tests {
             |r, _tref, _fmt| {
                 let d = diverged_oid.clone();
                 async move {
-                    let inv = git_inspector::collect(r, None)
+                    let inv = git_inspector::collect(&r, None)
                         .await
                         .map_err(|e| e.to_string())?;
                     Ok((d, inv))
@@ -16569,13 +16570,12 @@ mod delta_tests {
             &new_oid,
             |r, tref, _fmt| {
                 let n = new_oid.clone();
-                let t = tref.to_owned();
                 async move {
-                    let mut inv = git_inspector::collect(r, None)
+                    let mut inv = git_inspector::collect(&r, None)
                         .await
                         .map_err(|e| e.to_string())?;
                     if let Some(first) = inv.items.first_mut() {
-                        first.branch_ref = Some(t);
+                        first.branch_ref = Some(tref);
                     }
                     Ok((n, inv))
                 }

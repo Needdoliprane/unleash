@@ -926,7 +926,7 @@ fn issue_scoped_mandate_for_r01(
     project: ProjectId,
     limits: ProviderTestLimits,
     seq: u128,
-) -> unleash_domain::ActionId {
+) -> unleash_domain::ReceiptId {
     generation_fixture::scoped_generation_policy(
         store,
         caller,
@@ -950,7 +950,7 @@ fn prepare_probe_with_limits(
     store: &UnleashStore,
     caller: &CallerAuthority,
     project: ProjectId,
-    mandate: unleash_domain::ActionId,
+    mandate: unleash_domain::ReceiptId,
     id: u128,
     limits: ProviderTestLimits,
 ) -> ProviderProbeId {

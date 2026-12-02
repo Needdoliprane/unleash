@@ -8,6 +8,7 @@ mod missions_conv;
 mod security_recovery;
 mod skills_reports;
 mod workflows_auto;
+pub(crate) use workflows_auto::wake_mechanical_replays;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

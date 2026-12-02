@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Tests Store de replay mécanique sans modèle (`AUTO-01`) sur SQLite WAL réel.
+//! Tests Store de replay mécanique sans modèle (`AUTO-01`) sur `SQLite` WAL réel.
 
 #![expect(
     clippy::unwrap_used,
@@ -27,17 +27,16 @@ use unleash_store::{
 use unleash_testkit::local_test_dir;
 
 fn admit_replay(store: &UnleashStore, pool: PoolId, worker_id: ReplayWorkerId) -> AdmissionCommit {
-    store
-        .observe_replay_worker_eligibility(worker_id)
-        .unwrap()
-        .expect("eligibility observation recorded");
+    assert!(
+        store
+            .observe_replay_worker_eligibility(worker_id)
+            .unwrap()
+            .is_some(),
+        "eligibility observation recorded"
+    );
     let snap = store.execution_admission_snapshot(pool).unwrap();
     let unit = AdmissionUnit::Replay(worker_id);
-    let cand = snap
-        .queued
-        .iter()
-        .find(|c| c.unit == unit)
-        .expect("replay worker in queued snapshot");
+    let cand = snap.queued.iter().find(|c| c.unit == unit).unwrap();
     let mut deltas = BTreeMap::new();
     for other in snap
         .queued
