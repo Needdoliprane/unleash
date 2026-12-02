@@ -26,7 +26,7 @@ use unleash_testkit::{ManualClock, ManualClockTimer};
 
 use crate::connect_transport::OwnedLoopbackPeer;
 use crate::inventory_transport_tests::{Harness, authority_for, inventory_profile};
-use crate::ollama::OllamaOutcome;
+use crate::ollama::{OllamaDurationUnit, OllamaNativeDurations, OllamaOutcome};
 use crate::ollama_transport::{
     FrozenOllamaChatRequest, OLLAMA_CHAT_VERB, OllamaChatError, OllamaChatExecution,
     OllamaChatLimits, OllamaChatObservation, OllamaChatObservationPort, execute_fixture,
@@ -686,5 +686,51 @@ async fn t_f012_016_ollama_chat_authority_expiring_during_generation_stays_unkno
     assert_eq!(run.state, ActionState::OutcomeUnknown);
     assert!(run.execution.result.is_none());
     assert_eq!(run.observed.len()?, 0);
+    Ok(())
+}
+
+// F012-R05 : l'observation transport et l'issue décodée conservent les 4 durées natives et
+// laissent `None` quand aucune durée n'est présente sur le fil.
+#[tokio::test]
+async fn t_f012_r05_ollama_transport_preserves_durations_and_absence() -> TestResult {
+    let end_with_durations = concat!(
+        r#"{"model":"synthetic-model","created_at":"2026-11-20T00:00:01Z","message":{"role":"assistant","content":"!"},"done":true,"done_reason":"stop","eval_count":2,"total_duration":900000,"load_duration":100000,"prompt_eval_duration":200000,"eval_duration":600000}"#,
+        "\n",
+    );
+    let with_durations = exchange(
+        Freshness(CONNECT_MS),
+        LIMITS,
+        Reply::after(10, ok(&format!("{PROGRESS}{end_with_durations}"))),
+        Observed::new(true),
+    )
+    .await?;
+    assert_eq!(with_durations.state, ActionState::ObservedSuccess);
+    let result = with_durations
+        .execution
+        .result
+        .ok_or("observed result unavailable")?;
+    let expected = Some(OllamaNativeDurations {
+        unit: OllamaDurationUnit::Nanoseconds,
+        total_duration: Some(900_000),
+        load_duration: Some(100_000),
+        prompt_eval_duration: Some(200_000),
+        eval_duration: Some(600_000),
+    });
+    assert_eq!(result.observation.durations, expected);
+    assert_eq!(result.outcome.durations(), expected);
+
+    let without_durations = exchange(
+        Freshness(CONNECT_MS),
+        LIMITS,
+        Reply::after(10, ok(&format!("{PROGRESS}{END}"))),
+        Observed::new(true),
+    )
+    .await?;
+    let result_none = without_durations
+        .execution
+        .result
+        .ok_or("observed result unavailable")?;
+    assert_eq!(result_none.observation.durations, None);
+    assert_eq!(result_none.outcome.durations(), None);
     Ok(())
 }

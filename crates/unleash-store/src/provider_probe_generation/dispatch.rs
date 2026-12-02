@@ -17,7 +17,8 @@ use unleash_domain::{
 use unleash_protocol::ProviderPricing;
 use unleash_protocol::provider_probe::{
     OllamaChatPlacement, OllamaChatRequestBinding, ProbeUsage, REMOTE_PROBE_PERMIT_UNAVAILABLE,
-    RemoteProbeDialect, admitted_ollama_chat_digest, owned_loopback_request_digest,
+    RemoteProbeDialect, admitted_ollama_chat_digest, is_remote_probe_refusal_reason,
+    owned_loopback_request_digest,
 };
 
 use super::placement::admitted_generation_at_state;
@@ -497,6 +498,17 @@ fn classify_generation_observation<'a>(
             && receipt.output_digest.is_none()
             && receipt.remote_audit_ref.is_none()
             && !receipt.remote_audit_unavailable =>
+        {
+            Ok((ExpiredBeforeExchange, Some(BudgetOutcome::Release)))
+        }
+        (ActionState::ObservedFailure, Some(reason), None, DispatchClaim::Claimed)
+            if remote_adapters().contains(&check.adapter)
+                && is_remote_probe_refusal_reason(reason)
+                && check.expected_revision == check.dispatch_revision
+                && receipt.observed_at_ms.as_i64() >= check.started_at
+                && receipt.output_digest.is_none()
+                && receipt.remote_audit_ref.is_none()
+                && !receipt.remote_audit_unavailable =>
         {
             Ok((ExpiredBeforeExchange, Some(BudgetOutcome::Release)))
         }

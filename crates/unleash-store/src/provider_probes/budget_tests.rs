@@ -153,6 +153,13 @@ fn t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts() {
             MicrosAmount::ZERO,
         )
         .unwrap();
+    let expected_proposal = store
+        .provider_probe_budget_proposal(probe)
+        .unwrap()
+        .unwrap();
+    let worst_case = expected_proposal.charges[0].max_micros;
+    assert_eq!(worst_case, MicrosAmount::new(1));
+    assert!(worst_case < allowance);
     let budget = BudgetReservationRequest {
         action_id: record.context.action_id,
         model_id: record.context.preparation.resolved_model_id.clone(),
@@ -163,7 +170,7 @@ fn t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts() {
             .into_iter()
             .map(|account_id| BudgetAccountCharge {
                 account_id,
-                max_micros: allowance,
+                max_micros: worst_case,
             })
             .collect(),
     };
@@ -205,7 +212,7 @@ fn t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts() {
     for account in [global, scoped] {
         assert_eq!(
             store.budget_account(account).unwrap().reserved_micros,
-            allowance
+            worst_case
         );
     }
     store
@@ -500,7 +507,13 @@ fn t_f012_006_generation_budget_refuses_every_divergence_from_the_frozen_price()
         &project.to_string(),
         allowance,
     );
-    let exact = frozen(&record, [(global, allowance), (scoped, allowance)]);
+    let worst_case = store
+        .provider_probe_budget_proposal(probe)
+        .unwrap()
+        .unwrap()
+        .charges[0]
+        .max_micros;
+    let exact = frozen(&record, [(global, worst_case), (scoped, worst_case)]);
     check(&store, probe, std::slice::from_ref(&exact)).unwrap();
     let mut proposals = Vec::new();
     let mut other = exact.clone();
@@ -530,12 +543,17 @@ fn t_f012_006_generation_budget_refuses_every_divergence_from_the_frozen_price()
     proposals.push(other);
     proposals.push(frozen(
         &record,
-        [(global, MicrosAmount::new(99_999)), (scoped, allowance)],
+        [(global, MicrosAmount::ZERO), (scoped, worst_case)],
     ));
     proposals.push(frozen(
         &record,
-        [(global, allowance), (scoped, MicrosAmount::new(100_001))],
+        [
+            (global, worst_case),
+            (scoped, MicrosAmount::new(worst_case.as_u64() + 1)),
+        ],
     ));
+    // L'ancienne copie brute de l'enveloppe demandée (100 000) diverge de la borne calculée.
+    proposals.push(frozen(&record, [(global, allowance), (scoped, allowance)]));
     for proposal in &proposals {
         let outcome = check(&store, probe, std::slice::from_ref(proposal));
         assert!(
@@ -597,10 +615,16 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
         "00000000-0000-0000-0000-00000000ff01",
         allowance,
     );
+    let worst_case = store
+        .provider_probe_budget_proposal(probe)
+        .unwrap()
+        .unwrap()
+        .charges[0]
+        .max_micros;
     let applicable = [
-        (global, allowance),
-        (scoped, allowance),
-        (per_provider, allowance),
+        (global, worst_case),
+        (scoped, worst_case),
+        (per_provider, worst_case),
     ];
     // L'ensemble exact, dans n'importe quel ordre.
     check(&store, probe, &[frozen(&record, applicable)]).unwrap();
@@ -610,15 +634,15 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
         &[frozen(
             &record,
             [
-                (per_provider, allowance),
-                (scoped, allowance),
-                (global, allowance),
+                (per_provider, worst_case),
+                (scoped, worst_case),
+                (global, worst_case),
             ],
         )],
     )
     .unwrap();
     let refused =
-        divergent_account_sets(&record, [global, scoped, per_provider, foreign], allowance);
+        divergent_account_sets(&record, [global, scoped, per_provider, foreign], worst_case);
     for proposal in &refused {
         let outcome = check(&store, probe, std::slice::from_ref(proposal));
         assert!(
@@ -629,6 +653,12 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
     assert_eq!(financial_effects(&store), (0, 0, 0));
     // Sans les comptes obligatoires configurés, aucune proposition n'est admissible.
     let (bare, bare_record, _bare_directory) = priced_bench(allowance);
+    let bare_worst_case = bare
+        .provider_probe_budget_proposal(bare_record.context.probe_id)
+        .unwrap()
+        .unwrap()
+        .charges[0]
+        .max_micros;
     let bare_global = account(
         &bare,
         0xf012_00d5,
@@ -639,7 +669,7 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
     let outcome = check(
         &bare,
         bare_record.context.probe_id,
-        &[frozen(&bare_record, [(bare_global, allowance)])],
+        &[frozen(&bare_record, [(bare_global, bare_worst_case)])],
     );
     assert!(
         matches!(&outcome, Err(StoreError::InvalidArgument { message, .. }) if message.contains("non configurés")),
@@ -654,6 +684,12 @@ fn t_f012_006_generation_budget_failure_reserves_nothing_on_any_account() {
     let (store, record, _directory) = priced_bench(allowance);
     let probe = record.context.probe_id;
     let project = record.context.project_id.unwrap();
+    let worst_case = store
+        .provider_probe_budget_proposal(probe)
+        .unwrap()
+        .unwrap()
+        .charges[0]
+        .max_micros;
     let global = account(
         &store,
         0xf012_00e1,
@@ -666,13 +702,13 @@ fn t_f012_006_generation_budget_failure_reserves_nothing_on_any_account() {
         0xf012_00e2,
         BudgetScopeType::Project,
         &project.to_string(),
-        MicrosAmount::new(allowance.as_u64() - 1),
+        MicrosAmount::new(worst_case.as_u64() - 1),
     );
     let before = (
         store.budget_account(global).unwrap(),
         store.budget_account(short).unwrap(),
     );
-    let budget = frozen(&record, [(global, allowance), (short, allowance)]);
+    let budget = frozen(&record, [(global, worst_case), (short, worst_case)]);
     check(&store, probe, std::slice::from_ref(&budget)).unwrap();
     assert!(matches!(
         reserve_on_writer(&store, probe, &budget),
@@ -687,13 +723,13 @@ fn t_f012_006_generation_budget_failure_reserves_nothing_on_any_account() {
         before
     );
     assert_eq!(financial_effects(&store), (0, 0, 0));
-    let reversed = frozen(&record, [(short, allowance), (global, allowance)]);
+    let reversed = frozen(&record, [(short, worst_case), (global, worst_case)]);
     assert!(matches!(
         reserve_on_writer(&store, probe, &reversed),
         Err(StoreError::BudgetExhausted { .. })
     ));
     assert_eq!(financial_effects(&store), (0, 0, 0));
-    // Compte financé : chaque compte applicable est réservé une seule fois, du montant figé.
+    // Compte financé : chaque compte applicable est réservé une seule fois, de la borne calculée.
     store
         .upsert_budget_account(
             short,
@@ -706,7 +742,7 @@ fn t_f012_006_generation_budget_failure_reserves_nothing_on_any_account() {
     reserve_on_writer(&store, probe, &budget).unwrap();
     for id in [global, short] {
         let snapshot = store.budget_account(id).unwrap();
-        assert_eq!(snapshot.reserved_micros, allowance);
+        assert_eq!(snapshot.reserved_micros, worst_case);
         assert_eq!(snapshot.spent_micros, MicrosAmount::ZERO);
     }
     assert_eq!(financial_effects(&store), (2, 0, 0));
@@ -820,4 +856,251 @@ fn t_f012_006_local_configured_probe_refuses_an_account_already_beyond_its_limit
     set_reserved(&store, scoped, MicrosAmount::ZERO);
     check(&store, probe, &[]).unwrap();
     assert_eq!(financial_effects(&store), (0, 0, 0));
+}
+
+// F012-R01 : une enveloppe insuffisante (ex. 50 µUSD pour ceil(32 * 2_000_000 / 1e6) = 64 µUSD)
+// est refusée avant toute admission ou réservation ; la borne exacte (64 µUSD) est admise une
+// seule fois et réserve la borne calculée, y compris avec coût d'entrée et appels multiples.
+#[test]
+fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurrency() {
+    let configure_profile =
+        |store: &UnleashStore, caller: &CallerAuthority, project: ProjectId, input_rate: u64| {
+            let mut preparation =
+                generation_fixture::prepare(store, 1, Some(project), "exact-model");
+            let mut payload = serde_json::to_value(&preparation.configuration.payload).unwrap();
+            for (field, value) in [
+                ("provider_kind", json!("openai_compatible")),
+                ("endpoint", json!("https://fixture.invalid/v1")),
+                ("locality", json!("approved_remote")),
+                (
+                    "pricing",
+                    json!({
+                        "kind":"user_declared",
+                        "entry":{
+                            "currency":"USD",
+                            "input_micros_per_million":input_rate,
+                            "cached_input_micros_per_million":null,
+                            "cache_write_micros_per_million":null,
+                            "output_micros_per_million":2_000_000,
+                            "observed_at_ms":0,
+                            "valid_until_ms":120_000,
+                            "source_url":null
+                        },
+                        "stale_policy":"block"
+                    }),
+                ),
+            ] {
+                *payload.get_mut(field).unwrap() = value;
+            }
+            preparation.configuration.payload = serde_json::from_value(payload).unwrap();
+            preparation.content_object_hash =
+                generation_fixture::publish(store, &preparation.configuration);
+            store
+                .commit_command(generation_fixture::profile_request(
+                    store,
+                    preparation,
+                    caller.clone(),
+                    0xf012_8801,
+                ))
+                .unwrap();
+        };
+
+    // 1. Cas critique : 32 * 2_000_000 = 64 µUSD > enveloppe 50 µUSD -> refus total avant effets.
+    {
+        let (store, caller, _pool, _dir) = open_bench("f012-r01-too-small");
+        let project = ProjectId::from_u128(0xf012_8810);
+        insert_project(&store, project);
+        configure_profile(&store, &caller, project, 0);
+        let global = account(
+            &store,
+            0xf012_8811,
+            BudgetScopeType::Global,
+            "global",
+            MicrosAmount::new(50),
+        );
+        account(
+            &store,
+            0xf012_8812,
+            BudgetScopeType::Project,
+            &project.to_string(),
+            MicrosAmount::new(50),
+        );
+        let too_low = ProviderTestLimits::new(1_000, 1, 32, MicrosAmount::new(50));
+        let mandate = generation_fixture::scoped_generation_policy(
+            &store,
+            &caller,
+            Some(project),
+            ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
+                principal_id: ActorId::new("profile-user").unwrap(),
+                profile_id: generation_fixture::PROFILE,
+                profile_version: 1,
+                phase: ProviderTestPhase::GenerationProbe,
+                locality: DataLocality::ApprovedRemote,
+                capability_set: vec!["text".to_owned()],
+                limits: too_low.clone(),
+                expires_at_ms: TimestampMs::new(30_000),
+            }),
+            0xf012_8813,
+            Revision::INITIAL,
+        );
+        let request = TestProviderProfilePayload::try_new(
+            generation_fixture::PROFILE.to_string(),
+            1,
+            ProviderTestPhase::GenerationProbe,
+            vec!["text".to_owned()],
+            too_low,
+            DataLocality::ApprovedRemote,
+            mandate.to_string(),
+        )
+        .unwrap();
+        let probe = ProviderProbeId::from_u128(0xf012_8814);
+        let cmd = generation_fixture::generation_envelope(
+            &store,
+            &caller,
+            probe,
+            Some(project),
+            &request,
+        );
+        let refused = store.commit_provider_generation_preparation(&cmd, &caller);
+        assert!(matches!(
+            refused,
+            Err(StoreError::InvalidArgument {
+                reason: Some(unleash_protocol::ReasonCode::BudgetExhausted),
+                ..
+            })
+        ));
+        assert_eq!(financial_effects(&store), (0, 0, 0));
+        assert_eq!(
+            store.budget_account(global).unwrap().reserved_micros,
+            MicrosAmount::ZERO
+        );
+    }
+
+    // 2. Frontière exacte (64 == 64), coût d'entrée non nul, multi-appel et concurrence.
+    let (store, caller, _pool, _dir) = open_bench("f012-r01-exact-boundary");
+    let project = ProjectId::from_u128(0xf012_8820);
+    insert_project(&store, project);
+    configure_profile(&store, &caller, project, 0);
+    let exact_64 = ProviderTestLimits::new(1_000, 1, 32, MicrosAmount::new(64));
+    let wide_limits = ProviderTestLimits::new(1_000, 3, 32, MicrosAmount::new(200));
+    let mandate = generation_fixture::scoped_generation_policy(
+        &store,
+        &caller,
+        Some(project),
+        ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
+            principal_id: ActorId::new("profile-user").unwrap(),
+            profile_id: generation_fixture::PROFILE,
+            profile_version: 1,
+            phase: ProviderTestPhase::GenerationProbe,
+            locality: DataLocality::ApprovedRemote,
+            capability_set: vec!["text".to_owned()],
+            limits: wide_limits,
+            expires_at_ms: TimestampMs::new(30_000),
+        }),
+        0xf012_8821,
+        Revision::INITIAL,
+    );
+    let global = account(
+        &store,
+        0xf012_8822,
+        BudgetScopeType::Global,
+        "global",
+        MicrosAmount::new(100),
+    );
+    let scoped = account(
+        &store,
+        0xf012_8823,
+        BudgetScopeType::Project,
+        &project.to_string(),
+        MicrosAmount::new(100),
+    );
+    let mk_probe = |id: u128, limits: ProviderTestLimits| {
+        let req = TestProviderProfilePayload::try_new(
+            generation_fixture::PROFILE.to_string(),
+            1,
+            ProviderTestPhase::GenerationProbe,
+            vec!["text".to_owned()],
+            limits,
+            DataLocality::ApprovedRemote,
+            mandate.to_string(),
+        )
+        .unwrap();
+        let probe = ProviderProbeId::from_u128(id);
+        let cmd =
+            generation_fixture::generation_envelope(&store, &caller, probe, Some(project), &req);
+        store
+            .commit_provider_generation_preparation(&cmd, &caller)
+            .unwrap();
+        store
+            .commit_provider_generation_authorizing(&cmd, &caller, generation_fixture::first_phase)
+            .unwrap()
+            .unwrap();
+        probe
+    };
+    let probe1 = mk_probe(0xf012_8824, exact_64.clone());
+    let probe2 = mk_probe(0xf012_8825, exact_64);
+    let prop1 = store
+        .provider_probe_budget_proposal(probe1)
+        .unwrap()
+        .unwrap();
+    let prop2 = store
+        .provider_probe_budget_proposal(probe2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prop1.charges[0].max_micros, MicrosAmount::new(64));
+    assert_eq!(prop2.charges[0].max_micros, MicrosAmount::new(64));
+
+    // Deux threads tentent concurremment de réserver 64 + 64 sur des comptes de 100 µUSD :
+    // un seul réussit, l'autre est refusé BudgetExhausted, total réservé = 64 <= 100.
+    let store_ref = &store;
+    let outcomes = std::thread::scope(|scope| {
+        let h1 = scope.spawn(move || reserve_on_writer(store_ref, probe1, &prop1));
+        let h2 = scope.spawn(move || reserve_on_writer(store_ref, probe2, &prop2));
+        vec![h1.join().unwrap(), h2.join().unwrap()]
+    });
+    let successes = outcomes.iter().filter(|res| res.is_ok()).count();
+    let exhausted = outcomes
+        .iter()
+        .filter(|res| matches!(res, Err(StoreError::BudgetExhausted { .. })))
+        .count();
+    assert_eq!((successes, exhausted), (1, 1));
+    assert_eq!(
+        store.budget_account(global).unwrap().reserved_micros,
+        MicrosAmount::new(64)
+    );
+    assert_eq!(
+        store.budget_account(scoped).unwrap().reserved_micros,
+        MicrosAmount::new(64)
+    );
+
+    // 3. Multi-appel : `max_calls = 2` double le plafond par appel -> 128 µUSD > enveloppe 100 refusée.
+    let two_calls_low = ProviderTestLimits::new(1_000, 2, 32, MicrosAmount::new(100));
+    let req_2 = TestProviderProfilePayload::try_new(
+        generation_fixture::PROFILE.to_string(),
+        1,
+        ProviderTestPhase::GenerationProbe,
+        vec!["text".to_owned()],
+        two_calls_low,
+        DataLocality::ApprovedRemote,
+        mandate.to_string(),
+    )
+    .unwrap();
+    let probe3 = ProviderProbeId::from_u128(0xf012_8826);
+    let cmd_3 =
+        generation_fixture::generation_envelope(&store, &caller, probe3, Some(project), &req_2);
+    assert!(matches!(
+        store.commit_provider_generation_preparation(&cmd_3, &caller),
+        Err(StoreError::InvalidArgument {
+            reason: Some(unleash_protocol::ReasonCode::BudgetExhausted),
+            ..
+        })
+    ));
+
+    let two_calls_ok = ProviderTestLimits::new(1_000, 2, 32, MicrosAmount::new(128));
+    let probe4 = mk_probe(0xf012_8827, two_calls_ok);
+    let prop4 = store
+        .provider_probe_budget_proposal(probe4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prop4.charges[0].max_micros, MicrosAmount::new(128));
 }

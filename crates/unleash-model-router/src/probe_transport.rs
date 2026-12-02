@@ -20,14 +20,16 @@ use unleash_action_broker::{
 };
 use unleash_domain::{ActionId, ClockPort, DataLocality, DispatchId, SecretRef, Sha256Digest};
 use unleash_protocol::provider_probe::{
-    ProbeUsage, REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE, RemoteProbeDialect,
-    RemoteProbePlacement, RemoteProbeRequestBinding, admitted_remote_probe_digest,
+    ProbeTerminalKind, ProbeUsage, REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE,
+    REMOTE_PROBE_RATE_LIMITED_UNMAPPED, RemoteProbeDialect, RemoteProbePlacement,
+    RemoteProbeRequestBinding, admitted_remote_probe_digest,
 };
 use zeroize::Zeroizing;
 
-use crate::transport::{BrokerDispatch, ProfileRef, TransportError};
+use crate::provider_answer::{ModelDivergence, RefusedByProvider};
+use crate::transport::{BrokerDispatch, ProfileRef, RateLimited, TransportError};
 
-use exchange::{Exchanged, FrozenExchange, exchange};
+use exchange::{ExchangeFailure, Exchanged, FrozenExchange, exchange};
 
 const MAX_BODY: usize = 65_536;
 const MAX_MODEL: usize = 256;
@@ -186,8 +188,14 @@ pub struct ProbeObservation {
     pub response_digest: Sha256Digest,
     /// Canonical digest of the observed outcome.
     pub outcome_digest: Sha256Digest,
-    /// Usage reported by the provider, when reported.
+    /// Closed semantic terminal variant preserved from the stream.
+    pub terminal_kind: ProbeTerminalKind,
+    /// Model identifier reported by the provider when present.
+    pub reported_model: Option<String>,
+    /// Usage reported by the provider, when reported and arithmetically coherent.
     pub usage: Option<ProbeUsage>,
+    /// True when the provider reported arithmetically incoherent usage counters.
+    pub usage_incoherent: bool,
     /// Local time at which the response was observed.
     pub observed_at_ms: unleash_domain::TimestampMs,
 }
@@ -284,6 +292,13 @@ impl ProbeTlsRoots {
 pub struct ProbeExecution {
     /// Actual broker response; an error may indicate an uncertain durable observation.
     pub receipt: Result<ActionReceipt, ActionBrokerError>,
+    /// Refusal the provider stated before generating (`400`/`401`/`403`/`404`/`413`/`415`/`422`),
+    /// if observed; a local observation, never raw provider body.
+    pub refusal: Result<Option<RefusedByProvider>, ProbeTransportError>,
+    /// Attributed local 429 rate-limit observation; it is not a durable retry grant.
+    pub rate_limited: Result<Option<RateLimited>, ProbeTransportError>,
+    /// Another model than the requested one, when the provider named one; a signal, not a failure.
+    pub divergence: Result<Option<ModelDivergence>, ProbeTransportError>,
 }
 
 impl fmt::Debug for ProbeExecution {
@@ -320,6 +335,9 @@ pub async fn execute_remote_probe(
         take_permit: Mutex::new(Some(Box::new(take_permit) as TakePermit)),
         roots: roots.clone(),
         consumed: AtomicBool::new(false),
+        refusal: Mutex::new(None),
+        rate_limit: Mutex::new(None),
+        divergence: Mutex::new(None),
     };
     let receipt = dispatch
         .broker
@@ -332,7 +350,27 @@ pub async fn execute_remote_probe(
             dispatch.secrets,
         )
         .await;
-    Ok(ProbeExecution { receipt })
+    let refusal = executor
+        .refusal
+        .lock()
+        .map(|slot| *slot)
+        .map_err(|_| ProbeTransportError::StagingUnavailable);
+    let rate_limited = executor
+        .rate_limit
+        .lock()
+        .map(|slot| *slot)
+        .map_err(|_| ProbeTransportError::StagingUnavailable);
+    let divergence = executor
+        .divergence
+        .lock()
+        .map(|slot| slot.clone())
+        .map_err(|_| ProbeTransportError::StagingUnavailable);
+    Ok(ProbeExecution {
+        receipt,
+        refusal,
+        rate_limited,
+        divergence,
+    })
 }
 
 struct ProbeExecutor<'a> {
@@ -345,6 +383,9 @@ struct ProbeExecutor<'a> {
     take_permit: Mutex<Option<TakePermit>>,
     roots: ProbeTlsRoots,
     consumed: AtomicBool,
+    refusal: Mutex<Option<RefusedByProvider>>,
+    rate_limit: Mutex<Option<RateLimited>>,
+    divergence: Mutex<Option<ModelDivergence>>,
 }
 
 impl ProbeExecutor<'_> {
@@ -483,7 +524,7 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
             }
             let credential = self.credential(secret).ok_or_else(denied)?;
             let remaining_ms = self.remaining_ms(intent, decision).ok_or_else(unknown)?;
-            let exchanged = exchange(
+            let exchanged = match exchange(
                 FrozenExchange {
                     url: &self.request.url,
                     dialect: self.request.dialect,
@@ -496,19 +537,53 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
                 &self.roots,
             )
             .await
-            .map_err(|_| unknown())?;
+            {
+                Ok(exchanged) => exchanged,
+                Err(ExchangeFailure::Refused { status, refusal }) => {
+                    *self.refusal.lock().map_err(|_| unknown())? = Some(RefusedByProvider {
+                        action_id: self.action,
+                        dispatch_id,
+                        status,
+                        refusal,
+                    });
+                    return Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
+                        dispatch_id,
+                        reason: refusal.reason().into(),
+                    });
+                }
+                Err(ExchangeFailure::RateLimited { retry_after }) => {
+                    *self.rate_limit.lock().map_err(|_| unknown())? = Some(RateLimited {
+                        action_id: self.action,
+                        dispatch_id,
+                        retry_after,
+                    });
+                    return Err(ActionExecutionFailure::OutcomeUnknown {
+                        dispatch_id,
+                        reason: REMOTE_PROBE_RATE_LIMITED_UNMAPPED.into(),
+                    });
+                }
+                Err(ExchangeFailure::Unknown) => return Err(unknown()),
+            };
             let Exchanged {
                 body_digest,
                 outcome_digest,
+                terminal_kind,
+                reported_model,
                 usage,
+                usage_incoherent,
             } = exchanged;
+            *self.divergence.lock().map_err(|_| unknown())? =
+                ModelDivergence::between(&self.request.model, reported_model.as_deref());
             let observation = ProbeObservation {
                 action_id: self.action,
                 dispatch_id,
                 request_digest: self.digest,
                 response_digest: body_digest,
                 outcome_digest,
+                terminal_kind,
+                reported_model,
                 usage,
+                usage_incoherent,
                 observed_at_ms: self.clock.now_ms(),
             };
             // L'observation est adoptée par le propriétaire du marqueur avant le succès publié.

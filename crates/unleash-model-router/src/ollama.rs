@@ -26,6 +26,30 @@ pub struct OllamaToolProposal {
     pub arguments: Value,
 }
 
+/// Duration unit explicitly reported by native Ollama endpoints (`ns`, F012-R05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OllamaDurationUnit {
+    /// Nanoseconds as reported by Ollama `/api/chat`.
+    Nanoseconds,
+}
+
+/// Optional native timing counters reported on the terminal Ollama frame (F012-R05).
+/// Missing counters stay `None`; an explicit `0` stays `Some(0)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OllamaNativeDurations {
+    /// Unit provenance for all non-empty timing counters.
+    pub unit: OllamaDurationUnit,
+    /// Total duration spent generating the response (`total_duration`).
+    pub total_duration: Option<u64>,
+    /// Time spent loading the model (`load_duration`).
+    pub load_duration: Option<u64>,
+    /// Time spent evaluating the prompt (`prompt_eval_duration`).
+    pub prompt_eval_duration: Option<u64>,
+    /// Time spent generating tokens (`eval_duration`).
+    pub eval_duration: Option<u64>,
+}
+
 /// Terminal observation for one native Chat response.
 #[derive(Debug, PartialEq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -38,22 +62,44 @@ pub enum OllamaOutcome {
         tools: Vec<OllamaToolProposal>,
         /// Counters reported by the terminal event.
         usage: Usage,
+        /// Optional native durations reported by Ollama, preserving absence vs zero.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        durations: Option<OllamaNativeDurations>,
     },
     /// The provider reports output truncated by a limit.
     Truncated {
         /// Counters reported by the terminal event.
         usage: Usage,
+        /// Optional native durations reported by Ollama, preserving absence vs zero.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        durations: Option<OllamaNativeDurations>,
     },
     /// A proposal has no matching schema or fails it.
     InvalidSchema {
         /// Counters reported by the terminal event.
         usage: Usage,
+        /// Optional native durations reported by Ollama, preserving absence vs zero.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        durations: Option<OllamaNativeDurations>,
     },
     /// The provider sent a terminal error record.
     Failed {
         /// Provider status when present. The raw message is discarded.
         status: Option<u16>,
     },
+}
+
+impl OllamaOutcome {
+    /// Native durations captured on the terminal frame, if any were reported.
+    #[must_use]
+    pub const fn durations(&self) -> Option<OllamaNativeDurations> {
+        match self {
+            Self::Completed { durations, .. }
+            | Self::Truncated { durations, .. }
+            | Self::InvalidSchema { durations, .. } => *durations,
+            Self::Failed { .. } => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -75,14 +121,10 @@ struct ChatFrame {
     prompt_eval_count: Option<u64>,
     eval_count: Option<u64>,
     prompt_eval_cached_count: Option<u64>,
-    #[serde(rename = "total_duration")]
-    _total_duration: Option<u64>,
-    #[serde(rename = "load_duration")]
-    _load_duration: Option<u64>,
-    #[serde(rename = "prompt_eval_duration")]
-    _prompt_eval_duration: Option<u64>,
-    #[serde(rename = "eval_duration")]
-    _eval_duration: Option<u64>,
+    total_duration: Option<u64>,
+    load_duration: Option<u64>,
+    prompt_eval_duration: Option<u64>,
+    eval_duration: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -134,7 +176,7 @@ struct ToolFunction {
 }
 
 enum Terminal {
-    End(StopReason, Usage),
+    End(StopReason, Usage, Option<OllamaNativeDurations>),
     Error(Option<u16>),
 }
 
@@ -278,6 +320,21 @@ impl OllamaStream {
         }
         self.text.push_str(&frame.message.content);
         if let Some(reason) = frame.done_reason {
+            let durations = if frame.total_duration.is_some()
+                || frame.load_duration.is_some()
+                || frame.prompt_eval_duration.is_some()
+                || frame.eval_duration.is_some()
+            {
+                Some(OllamaNativeDurations {
+                    unit: OllamaDurationUnit::Nanoseconds,
+                    total_duration: frame.total_duration,
+                    load_duration: frame.load_duration,
+                    prompt_eval_duration: frame.prompt_eval_duration,
+                    eval_duration: frame.eval_duration,
+                })
+            } else {
+                None
+            };
             self.terminal = Some(Terminal::End(
                 reason,
                 Usage {
@@ -286,6 +343,7 @@ impl OllamaStream {
                     cache: frame.prompt_eval_cached_count,
                     reasoning: None,
                 },
+                durations,
             ));
         }
         Ok(())
@@ -303,22 +361,25 @@ impl OllamaStream {
             return Err(StreamError::Interrupted);
         }
         match self.terminal.ok_or(StreamError::Interrupted)? {
-            Terminal::End(StopReason::Stop, usage) => {
+            Terminal::End(StopReason::Stop, usage, durations) => {
                 if self.tools.iter().any(|proposal| {
                     !self
                         .schemas
                         .get(&proposal.name)
                         .is_some_and(|schema| schema.is_valid(&proposal.arguments))
                 }) {
-                    return Ok(OllamaOutcome::InvalidSchema { usage });
+                    return Ok(OllamaOutcome::InvalidSchema { usage, durations });
                 }
                 Ok(OllamaOutcome::Completed {
                     text: self.text,
                     tools: self.tools,
                     usage,
+                    durations,
                 })
             }
-            Terminal::End(StopReason::Length, usage) => Ok(OllamaOutcome::Truncated { usage }),
+            Terminal::End(StopReason::Length, usage, durations) => {
+                Ok(OllamaOutcome::Truncated { usage, durations })
+            }
             Terminal::Error(status) => Ok(OllamaOutcome::Failed { status }),
         }
     }

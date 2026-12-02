@@ -24,7 +24,7 @@ use unleash_domain::{
     ProjectId, ProviderProbeId, ReceiptId, Revision, RunId, SecretRef, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    EventCausationKind, ProviderDialectKind, ProviderPricing, ProviderServerManagement,
+    EventCausationKind, ProviderDialectKind, ProviderPricing, ProviderServerManagement, ReasonCode,
     Sensitivity, canonical_sha256,
 };
 
@@ -474,6 +474,81 @@ pub(crate) fn remote_pricing_status(
     Ok(crate::PricingCheckStatus::Valid)
 }
 
+/// Calcule avant dispatch la borne supérieure exacte de coût d'une sonde distante en micro-USD
+/// à partir du tarif figé, de la taille exacte du payload sérialisé (borne conservatrice 1 octet >= 1
+/// jeton), des taux de cache éventuels, de `max_output_tokens` et de `max_calls` (F012-R01).
+pub(crate) fn remote_probe_worst_case_micros(
+    conn: &Connection,
+    preparation: &ProviderProbePreparation,
+) -> Result<MicrosAmount, StoreError> {
+    let identity = preparation
+        .requested_profile_id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| invalid("UUID du profil non canonique"))?;
+    let configured =
+        crate::provider_profiles::resolve(conn, identity, preparation.requested_profile_version)?
+            .ok_or_else(|| invalid("version exacte du profil absente"))?;
+    let (ProviderPricing::UserImport { entry, .. } | ProviderPricing::UserDeclared { entry, .. }) =
+        configured.configuration.payload.pricing()
+    else {
+        return Err(StoreError::PricingUnknown {
+            model_id: preparation.resolved_model_id.clone(),
+        });
+    };
+    let (Some(input_rate), Some(output_rate)) = (
+        entry.input_micros_per_million,
+        entry.output_micros_per_million,
+    ) else {
+        return Err(StoreError::PricingUnknown {
+            model_id: preparation.resolved_model_id.clone(),
+        });
+    };
+    if entry.currency != "USD" {
+        return Err(StoreError::PricingUnknown {
+            model_id: preparation.resolved_model_id.clone(),
+        });
+    }
+    let body_bytes: i64 = conn
+        .query_row(
+            "SELECT byte_length FROM object_records WHERE object_hash=?1 AND state='live'",
+            [preparation.payload_manifest_hash.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| invalid("corps figé du probe absent pour le calcul budgétaire"))?;
+    let conservative_input_tokens =
+        u64::try_from(body_bytes).map_err(|_| invalid("taille de corps probe invalide"))?;
+    let worst_input_rate = [
+        Some(input_rate),
+        entry.cached_input_micros_per_million,
+        entry.cache_write_micros_per_million,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(input_rate);
+    let budget_overflow = || StoreError::InvalidArgument {
+        reason: Some(ReasonCode::BudgetExhausted),
+        message: "borne maximale du coût probe hors plage représentable".to_owned(),
+    };
+    let input_num = u128::from(conservative_input_tokens)
+        .checked_mul(u128::from(worst_input_rate))
+        .ok_or_else(budget_overflow)?;
+    let output_num = u128::from(preparation.limits.max_output_tokens)
+        .checked_mul(u128::from(output_rate))
+        .ok_or_else(budget_overflow)?;
+    let per_call = input_num
+        .checked_add(output_num)
+        .ok_or_else(budget_overflow)?
+        .div_ceil(1_000_000);
+    let total = per_call
+        .checked_mul(u128::from(preparation.limits.max_calls))
+        .ok_or_else(budget_overflow)?;
+    let total_u64 = u64::try_from(total).map_err(|_| budget_overflow())?;
+    let _ = i64::try_from(total_u64).map_err(|_| budget_overflow())?;
+    Ok(MicrosAmount::new(total_u64))
+}
+
 fn ensure_remote_pricing_valid(
     tx: &Transaction<'_>,
     preparation: &ProviderProbePreparation,
@@ -705,6 +780,19 @@ pub(crate) fn prepare_tx(
         .ok_or_else(|| invalid("deadline probe hors plage"))?;
     let deadline = deadline.min(grant.expires_at_ms.as_i64());
     ensure_remote_pricing_valid(tx, preparation, &profile, deadline)?;
+    if profile.declared_locality == DataLocality::ApprovedRemote {
+        let worst_case = remote_probe_worst_case_micros(tx, preparation)?;
+        if worst_case > preparation.limits.max_cost_usd_micros {
+            return Err(StoreError::InvalidArgument {
+                reason: Some(ReasonCode::BudgetExhausted),
+                message: format!(
+                    "borne maximale calculée ({} micro-USD) supérieure à l'enveloppe demandée ({} micro-USD)",
+                    worst_case.as_u64(),
+                    preparation.limits.max_cost_usd_micros.as_u64()
+                ),
+            });
+        }
+    }
     let scope: i64 = if let Some(project) = project {
         tx.query_row(
             "SELECT revision FROM projects WHERE project_id=?1 AND state='active'",
@@ -1061,7 +1149,7 @@ pub(crate) fn validate_admission_budgets(
         }
         return Ok(());
     }
-    if context.profile.declared_locality == DataLocality::ApprovedRemote {
+    let expected_max_micros = if context.profile.declared_locality == DataLocality::ApprovedRemote {
         match remote_pricing_status(tx, &context.preparation, context.deadline.as_i64())? {
             crate::PricingCheckStatus::Valid => {}
             crate::PricingCheckStatus::Missing => {
@@ -1075,7 +1163,21 @@ pub(crate) fn validate_admission_budgets(
                 });
             }
         }
-    }
+        let worst_case = remote_probe_worst_case_micros(tx, &context.preparation)?;
+        if worst_case > context.preparation.limits.max_cost_usd_micros {
+            return Err(StoreError::InvalidArgument {
+                reason: Some(ReasonCode::BudgetExhausted),
+                message: format!(
+                    "borne maximale calculée ({} micro-USD) supérieure à l'enveloppe ({} micro-USD)",
+                    worst_case.as_u64(),
+                    context.preparation.limits.max_cost_usd_micros.as_u64()
+                ),
+            });
+        }
+        worst_case
+    } else {
+        context.preparation.limits.max_cost_usd_micros
+    };
     let [budget] = budgets else {
         return Err(invalid("budget du probe absent ou multiple"));
     };
@@ -1088,7 +1190,7 @@ pub(crate) fn validate_admission_budgets(
         || budget
             .charges
             .iter()
-            .any(|charge| charge.max_micros != context.preparation.limits.max_cost_usd_micros)
+            .any(|charge| charge.max_micros != expected_max_micros)
     {
         return Err(invalid("budget du probe divergent de sa préparation"));
     }

@@ -28,13 +28,13 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     },
 };
-use unleash_client::{ClientConfig, UnleashClient};
+use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{AccountId, ActorId, CommandId, MicrosAmount, RequestId, Revision, SecretRef};
 use unleash_platform::KeyringPort;
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, CommandReceipt, ProtocolVersion, ReceiptState,
-    canonicalize_to_vec,
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, ReasonCode,
+    ReceiptState, canonicalize_to_vec,
     provider_probe::{RemoteProbeDialect, remote_probe_body},
 };
 use unleash_testkit::local_test_dir;
@@ -54,6 +54,8 @@ const RESPONSE: &str =
     include_str!("../../unleash-model-router/fixtures/openai-responses-2026-11-18-text.sse");
 /// Usage de la fixture (entrée 0, sortie 2) au tarif déclaré (1000, 2000) : 0,004 → 1 micro-USD.
 const EXPECTED_COST_MICROS: i64 = 1;
+/// Borne pire cas pré-dispatch calculée depuis la taille du corps et le tarif (1000, 2000).
+const WORST_CASE_RESERVED_MICROS: i64 = 1;
 const OBSERVER: &str = "system:provider-generation-placement";
 
 fn limits() -> Value {
@@ -653,9 +655,9 @@ fn held() -> Observation {
         action: Some("dispatching".to_owned()),
         capacity: vec!["held".to_owned()],
         leases: vec!["held".to_owned()],
-        budgets: vec![("held".to_owned(), ALLOWANCE, None)],
+        budgets: vec![("held".to_owned(), WORST_CASE_RESERVED_MICROS, None)],
         dispatches: 1,
-        reserved: ALLOWANCE,
+        reserved: WORST_CASE_RESERVED_MICROS,
         spent: 0,
     }
 }
@@ -668,7 +670,11 @@ fn finished() -> Observation {
         action: Some("observed_success".to_owned()),
         capacity: vec!["released".to_owned()],
         leases: vec!["released".to_owned()],
-        budgets: vec![("settled".to_owned(), ALLOWANCE, Some(EXPECTED_COST_MICROS))],
+        budgets: vec![(
+            "settled".to_owned(),
+            WORST_CASE_RESERVED_MICROS,
+            Some(EXPECTED_COST_MICROS),
+        )],
         dispatches: 1,
         reserved: 0,
         spent: EXPECTED_COST_MICROS,
@@ -793,6 +799,89 @@ async fn t_f012_006_remote_probe_is_placed_admitted_dispatched_observed_then_rep
     assert_eq!(answer.state, ReceiptState::Accepted);
     assert_eq!(bench.observation()?, done);
     assert_eq!(bench.requests()?, 1);
+    bench.stop().await?;
+    bench.server.abort();
+    Ok(())
+}
+
+// F012-R01 IPC : une enveloppe de 50 µUSD ne borne pas une sonde de 32 tokens à 2_000_000 µUSD/M
+// (borne 64 µUSD) : le daemon la refuse avant admission, réservation ou requête HTTP.
+#[tokio::test]
+async fn t_f012_r01_remote_probe_ipc_refuses_envelope_below_worst_case_cost_before_dispatch()
+-> TestResult {
+    let mut bench = Bench::open().await?;
+    let mut client = bench.start().await?;
+    let profile_payload = json!({
+        "provider_kind":"openai","dialect":{"kind":"openai_responses","version":1},
+        "endpoint":format!("https://localhost:{}/v1", bench.port),
+        "model":"synthetic-remote-probe","locality":"approved_remote","server_management":"user_managed",
+        "auth":{"kind":"secret_ref","secret_ref":SECRET_REF},
+        "limits":{"max_inflight":1,"connect_timeout_ms":2_000,"queue_timeout_ms":1_000,
+                  "load_timeout_ms":180_000,"first_token_timeout_ms":60_000,"generation_timeout_ms":60_000},
+        "declared_capabilities":["text"],
+        "pricing":{"kind":"user_declared","entry":{"currency":"USD","input_micros_per_million":0,
+                  "cached_input_micros_per_million":null,"cache_write_micros_per_million":null,
+                  "output_micros_per_million":2_000_000,"observed_at_ms":0,
+                  "valid_until_ms":now_ms()? + 3_600_000,"source_url":null},"stale_policy":"block"}
+    });
+    let configured = client
+        .send_command(&envelope(
+            &client,
+            0xf012_3020,
+            "SetProviderProfile",
+            PROFILE,
+            profile_payload,
+        ))
+        .await?;
+    let principal: String = bench.db()?.query_row(
+        "SELECT p.principal_id FROM principals p JOIN command_receipts c ON c.actor_id=p.actor_id
+         WHERE c.receipt_id=?1 AND p.state='active'",
+        [configured.receipt_id.to_string()],
+        |row| row.get(0),
+    )?;
+    let insufficient_limits = json!({"timeout_ms": 5_000, "max_calls": 1, "max_output_tokens": 32,
+           "max_cost_usd_micros": 50});
+    let mut policy_req = envelope(
+        &client,
+        0xf012_3021,
+        "SetPolicy",
+        client.hello().authority_generation.as_uuid(),
+        json!({"scope_kind":"global","scope_id":"global","isolation_mode":"standard",
+               "policy_version":"remote-probe-witness","reason":"enveloppe sous la borne"}),
+    );
+    policy_req.payload.insert(
+        "provider_probe_mandate".into(),
+        json!({"kind":"issue","principal_id":principal,"profile_id":PROFILE,"profile_version":1,
+               "phase":"generation_probe","locality":"approved_remote","capability_set":["text"],
+               "limits":insufficient_limits,"expires_at_ms":now_ms()? + 60_000}),
+    );
+    let grant = client.send_command(&policy_req).await?;
+    let probe_cmd = envelope(
+        &client,
+        0xf012_3022,
+        "TestProviderProfile",
+        PROBE,
+        json!({"profile_id":PROFILE,"profile_version":1,"phase":"generation_probe",
+               "capability_set":["text"],"limits":insufficient_limits,"locality":"approved_remote",
+               "mandate_ref":grant.receipt_id}),
+    );
+    let err = client.send_command(&probe_cmd).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ClientError::Remote(remote)
+                if remote.code == ErrorCode::BudgetExceeded
+                    && remote.reason_code == Some(ReasonCode::BudgetExhausted)
+        ),
+        "{err:?}"
+    );
+    let observed = bench.observation()?;
+    assert!(observed.probe.is_none());
+    assert!(observed.budgets.is_empty());
+    assert!(observed.capacity.is_empty());
+    assert_eq!(observed.dispatches, 0);
+    assert_eq!(observed.reserved, 0);
+    assert_eq!(bench.requests()?, 0);
     bench.stop().await?;
     bench.server.abort();
     Ok(())

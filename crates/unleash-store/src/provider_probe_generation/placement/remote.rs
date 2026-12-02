@@ -839,7 +839,20 @@ impl UnleashStore {
             {
                 return Ok(None);
             }
-            let max_micros = context.preparation.limits.max_cost_usd_micros;
+            let max_micros = crate::provider_probes::remote_probe_worst_case_micros(
+                conn,
+                &context.preparation,
+            )?;
+            if max_micros > context.preparation.limits.max_cost_usd_micros {
+                return Err(StoreError::InvalidArgument {
+                    reason: Some(unleash_protocol::ReasonCode::BudgetExhausted),
+                    message: format!(
+                        "borne maximale calculée ({} micro-USD) supérieure à l'enveloppe ({} micro-USD)",
+                        max_micros.as_u64(),
+                        context.preparation.limits.max_cost_usd_micros.as_u64()
+                    ),
+                });
+            }
             let charges = rows
                 .into_iter()
                 .map(|(account_id, _)| {

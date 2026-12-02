@@ -208,8 +208,8 @@ pub use provider_probes::{
     ProbeGenerationLimits, ProbeProfileSnapshot, ProviderProbeContext, ProviderProbePreparation,
 };
 pub use provider_profile_validation::{
-    LocalProviderValidation, LocalValidationStatus, ProviderProfileView,
-    ProviderValidationPreparation, ProviderValidationSummary,
+    LocalProviderValidation, LocalValidationStatus, ProviderGenerationOutcomeView,
+    ProviderProfileView, ProviderValidationPreparation, ProviderValidationSummary,
 };
 pub use provider_profiles::{
     ConfiguredProviderProfile, ProviderCatalogBinding, ProviderCatalogSource,
