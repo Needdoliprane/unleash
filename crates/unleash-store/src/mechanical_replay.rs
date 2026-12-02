@@ -335,7 +335,6 @@ impl UnleashStore {
             "worker_revision": snap.worker_revision,
             "authority_generation": snap.authority_generation,
             "daemon_epoch": snap.daemon_epoch,
-            "source_revision": snap.source_revision,
         });
         let Some(staged) = stage_replay_evidence_object(self, &cfg, evidence_id, &payload, true)?
         else {
@@ -863,6 +862,12 @@ fn tx_record_replay_eligibility(
             daemon.authority_generation,
         )?;
     }
+    let source_rev_i64: i64 = tx.query_row(
+        "SELECT revision FROM admission_source_clock WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let source_revision = Revision::new(u64::try_from(source_rev_i64).unwrap_or(0));
     let evidence_id: Uuid = staged
         .pub_req
         .owner_id
@@ -874,7 +879,7 @@ fn tx_record_replay_eligibility(
         object_hash: staged.hash,
         unit: AdmissionUnit::Replay(replay_worker_id),
         unit_revision: current.worker_revision,
-        source_revision: current.source_revision,
+        source_revision,
         authority_generation: daemon.authority_generation,
         daemon_epoch: daemon.daemon_epoch,
         valid_until: TimestampMs::new(now.as_i64().saturating_add(MAX_ELIGIBILITY_TTL_MS)),
@@ -1930,7 +1935,6 @@ struct EligibleWorkerSnapshot {
     worker_revision: Revision,
     authority_generation: AuthorityGeneration,
     daemon_epoch: DaemonEpoch,
-    source_revision: Revision,
 }
 
 fn read_eligible_worker_snapshot(
@@ -1938,12 +1942,6 @@ fn read_eligible_worker_snapshot(
     daemon: &DaemonStateRow,
     replay_worker_id: ReplayWorkerId,
 ) -> Result<Option<EligibleWorkerSnapshot>, StoreError> {
-    let source_rev_i64: i64 = conn.query_row(
-        "SELECT revision FROM admission_source_clock WHERE singleton = 1",
-        [],
-        |r| r.get(0),
-    )?;
-    let source_revision = Revision::new(u64::try_from(source_rev_i64).unwrap_or(0));
     let epoch_i64 = i64::try_from(daemon.daemon_epoch.as_u64()).unwrap_or(i64::MAX);
     let row: Option<(String, String, i64, String)> = conn
         .query_row(
@@ -2000,7 +1998,6 @@ fn read_eligible_worker_snapshot(
         worker_revision: Revision::new(u64::try_from(w_rev).unwrap_or(0)),
         authority_generation: daemon.authority_generation,
         daemon_epoch: daemon.daemon_epoch,
-        source_revision,
     }))
 }
 
