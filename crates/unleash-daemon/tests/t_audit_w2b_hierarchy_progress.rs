@@ -1532,7 +1532,10 @@ async fn send_wakeup_turn_and_wait_live_settlement(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let count = std::fs::read_to_string(spec.worker_log).unwrap().lines().count();
+    let count = std::fs::read_to_string(spec.worker_log)
+        .unwrap()
+        .lines()
+        .count();
     let expected = spec.expected_worker_count;
     assert!(count >= expected, "worker_starts must reach {expected}");
     inv
