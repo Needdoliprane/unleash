@@ -674,6 +674,46 @@ async fn t_f012_015_probe_intent_diverging_from_the_frozen_body_is_rejected() ->
     Ok(())
 }
 
+async fn assert_http_refusal_case(
+    tls: &TlsFixture,
+    roots: &ProbeTlsRoots,
+    status: u16,
+    expected: ProviderRefusal,
+) -> TestResult {
+    let body = r#"{"error":{"message":"sensitive-backend-detail"}}"#;
+    let reply = format!(
+        "HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (seen, ex) = exchange(
+        tls,
+        RemoteProbeDialect::OpenaiResponses,
+        |_| reply,
+        roots,
+        None,
+        false,
+    )
+    .await?;
+    assert!(!seen.second, "aucune seconde tentative sur refus {status}");
+    assert!(matches!(
+        &ex.execution.receipt,
+        Err(ActionBrokerError::ContractViolation { reason, .. })
+            if reason == expected.reason()
+    ));
+    let refusal = ex.execution.refusal?.ok_or("refus fournisseur attendu")?;
+    assert_eq!(
+        refusal,
+        RefusedByProvider {
+            action_id: ACTION,
+            dispatch_id: refusal.dispatch_id,
+            status,
+            refusal: expected,
+        }
+    );
+    assert!(persisted(&ex.port).is_empty());
+    Ok(())
+}
+
 // F012-R02 : les refus avant génération (401/403/404/400) rendent un échec certain sans effet
 // ni corps brut ; 429 conserve `Retry-After` sans second POST et garde l'issue inconnue ;
 // 5xx et coupure après envoi restent inconnus.
@@ -688,37 +728,7 @@ async fn t_f012_r02_probe_classifies_http_refusals_and_rate_limits_without_retry
         (400, ProviderRefusal::RequestRejected),
     ];
     for (status, expected) in cases {
-        let body = r#"{"error":{"message":"sensitive-backend-detail"}}"#;
-        let reply = format!(
-            "HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let (seen, ex) = exchange(
-            &tls,
-            RemoteProbeDialect::OpenaiResponses,
-            |_| reply,
-            &roots,
-            None,
-            false,
-        )
-        .await?;
-        assert!(!seen.second, "aucune seconde tentative sur refus {status}");
-        assert!(matches!(
-            &ex.execution.receipt,
-            Err(ActionBrokerError::ContractViolation { reason, .. })
-                if reason == expected.reason()
-        ));
-        let refusal = ex.execution.refusal?.ok_or("refus fournisseur attendu")?;
-        assert_eq!(
-            refusal,
-            RefusedByProvider {
-                action_id: ACTION,
-                dispatch_id: refusal.dispatch_id,
-                status,
-                refusal: expected,
-            }
-        );
-        assert!(persisted(&ex.port).is_empty());
+        assert_http_refusal_case(&tls, &roots, status, expected).await?;
     }
 
     // 429 : conserve `Retry-After` borné sans deuxième POST ; l'issue reste inconnue.
