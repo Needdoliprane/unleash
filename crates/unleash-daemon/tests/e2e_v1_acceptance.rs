@@ -34,9 +34,11 @@ use unleash_client::{
     ClientConfig, ClientError, CommandCorrelationQueue, EventStreamReader, RunPageRequest,
     UnleashClient,
 };
+use unleash_connectors::{EndpointSecurityPolicy, HttpTimeouts};
 use unleash_daemon::{
-    AuthVerifierPort, AuthenticatedSession, Capability, DaemonConfig, DaemonHandle,
-    DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
+    AuthVerifierPort, AuthenticatedSession, Capability, ConnectorOAuthClientConfig,
+    ConnectorRuntimeConfig, DaemonConfig, DaemonHandle, DaemonStartOutcome, PeerUidAuthVerifier,
+    UnleashDaemon,
 };
 use unleash_domain::{
     ActionId, ActorId, AgentId, AgentLevel, AgentState, AuthorityGeneration, BackupId, CommandId,
@@ -2037,7 +2039,34 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
         .unwrap();
     }
 
-    let handle = start_daemon(data.path(), rdv.path(), proj_a).await;
+    let connector_runtime = ConnectorRuntimeConfig {
+        official_google: Some(ConnectorOAuthClientConfig {
+            client_id: "ovpt-e2e-google-client".to_owned(),
+            public_client_credential: None,
+            authorization_endpoint: "http://127.0.0.1:9/google/oauth2/v2/auth".to_owned(),
+            token_endpoint: "http://127.0.0.1:9/google/token".to_owned(),
+            jwks_endpoint: Some("http://127.0.0.1:9/jwks".to_owned()),
+            static_jwks: None,
+            userinfo_endpoint: Some("http://127.0.0.1:9/google/userinfo".to_owned()),
+            api_base_url: "http://127.0.0.1:9/drive/v3".to_owned(),
+            expected_issuer: None,
+            security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
+            timeouts: HttpTimeouts::default(),
+        }),
+        ..ConnectorRuntimeConfig::default()
+    };
+    let cfg = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        auth_verifier: Arc::new(AcceptanceAuthVerifier {
+            scoped_project: proj_a,
+        }),
+        connector_runtime,
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
+        panic!("Le daemon doit démarrer en mode Started");
+    };
     let mut cli = connect_client(&handle, ClientKind::Cli, vec![]).await;
     let auth = cli.hello().authority_generation;
 
@@ -2072,6 +2101,9 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
     );
     assert_eq!(pkce_proj.state, AccountConnectionState::UserActionRequired);
     let consent_url = pkce_proj.consent_url.as_deref().unwrap();
+    assert!(consent_url.contains("client_id=ovpt-e2e-google-client"));
+    assert!(consent_url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A"));
+    assert!(!consent_url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A0%2F"));
     assert!(consent_url.contains("code_challenge_method=S256"));
     assert!(!consent_url.contains("code_verifier"));
 

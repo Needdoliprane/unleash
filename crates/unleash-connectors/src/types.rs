@@ -89,10 +89,11 @@ impl ConnectorSecret {
         self.0.expose_secret()
     }
 
-    /// Indique si le secret est vide ou uniquement composé d'espaces blancs.
+    /// Indique si le secret est vide, uniquement composé d'espaces blancs ou déjà zéroïsé.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.expose_secret().trim().is_empty()
+        let raw = self.0.expose_secret();
+        raw.trim().is_empty() || raw.bytes().all(|b| b == 0)
     }
 
     /// Compare deux secrets en temps constant lorsque leurs longueurs coïncident.

@@ -1817,3 +1817,173 @@ fn validate_oidc_audience(
         }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "Tests unitaires OAuth PKCE / JWKS / scope verification"
+    )]
+
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn send_raw_get(port: u16, target: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn loopback_verified_callback_survives_noise_and_bad_state() {
+        let listener = LoopbackCallbackListener::bind(LoopbackHost::Ipv4Localhost, "/callback")
+            .await
+            .unwrap();
+        let port = listener.port();
+        assert!(port > 0);
+        let session = generate_pkce_session_with_ttl(
+            ConnectorProvider::GoogleDrive,
+            listener.redirect_uri(),
+            TimestampMs::new(1_760_000_000_000),
+            60_000,
+        )
+        .unwrap();
+        let expected_state = session.state().to_owned();
+
+        let wait_task = tokio::spawn(async move {
+            listener
+                .await_verified_callback(&expected_state, Duration::from_secs(5))
+                .await
+        });
+
+        let r_favicon = send_raw_get(port, "/favicon.ico").await;
+        assert!(r_favicon.starts_with("HTTP/1.1 404 "));
+        let r_wrong_state = send_raw_get(port, "/callback?code=evil&state=wrong-csrf").await;
+        assert!(r_wrong_state.starts_with("HTTP/1.1 400 "));
+        let r_ok = send_raw_get(
+            port,
+            &format!("/callback?code=good-code&state={}", session.state()),
+        )
+        .await;
+        assert!(r_ok.starts_with("HTTP/1.1 200 "));
+        assert!(!r_ok.contains("<script"));
+
+        let callback_url = wait_task.await.unwrap().unwrap();
+        let mut session = session;
+        let code =
+            verify_oauth_callback(&mut session, &callback_url, TimestampMs::new(1_760_000_001_000))
+                .unwrap();
+        assert_eq!(code.expose_secret(), "good-code");
+    }
+
+    #[test]
+    fn scope_check_canonicalizes_aliases_and_rejects_downgrade() {
+        let google_ok = check_required_scopes(
+            ConnectorProvider::GoogleDrive,
+            &["drive.readonly".to_owned()],
+            &[
+                "openid".to_owned(),
+                "https://www.googleapis.com/auth/drive.readonly".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(google_ok.len(), 2);
+
+        let google_err = check_required_scopes(
+            ConnectorProvider::GoogleDrive,
+            &["drive.readonly".to_owned()],
+            &["https://www.googleapis.com/auth/drive.metadata.readonly".to_owned()],
+        )
+        .unwrap_err();
+        assert!(matches!(google_err, ConnectorError::ScopeDenied { .. }));
+
+        let ms_ok = check_required_scopes(
+            ConnectorProvider::OneDrive,
+            &["Files.Read".to_owned()],
+            &["https://graph.microsoft.com/Files.Read.All".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(ms_ok, vec!["https://graph.microsoft.com/Files.Read.All"]);
+
+        let notion_err = check_required_scopes(
+            ConnectorProvider::Notion,
+            &["write_content".to_owned()],
+            &["read_content".to_owned()],
+        )
+        .unwrap_err();
+        assert!(matches!(notion_err, ConnectorError::ScopeDenied { .. }));
+    }
+
+    #[test]
+    fn refresh_id_token_validation_and_session_bounds() {
+        assert!(matches!(
+            generate_pkce_session_with_ttl(
+                ConnectorProvider::GoogleDrive,
+                "http://127.0.0.1:43210/callback",
+                TimestampMs::new(1_760_000_000_000),
+                0
+            ),
+            Err(ConnectorError::InvalidConfiguration { .. })
+        ));
+        assert!(matches!(
+            generate_pkce_session_with_ttl(
+                ConnectorProvider::GoogleDrive,
+                "http://127.0.0.1:43210/callback",
+                TimestampMs::new(1_760_000_000_000),
+                DEFAULT_AUTH_SESSION_TTL_MS + 1
+            ),
+            Err(ConnectorError::InvalidConfiguration { .. })
+        ));
+
+        let mut session = generate_pkce_session(
+            ConnectorProvider::GoogleDrive,
+            "http://127.0.0.1:43210/callback",
+            TimestampMs::new(1_760_000_000_000),
+        )
+        .unwrap();
+        session.zeroize_secrets();
+        assert!(session.code_verifier().expose_secret().bytes().all(|b| b == 0));
+        assert!(session.code_verifier().is_empty());
+        assert!(session.state().is_empty());
+        assert!(session.nonce().is_empty());
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let jwks = OidcJwkSet::from_keys(vec![OidcPublicKey::Ed25519 {
+            kid: "k1".to_owned(),
+            x: kp.public_key().as_ref().to_vec(),
+        }]);
+        let h = URL_SAFE_NO_PAD.encode(json!({"alg": "EdDSA", "kid": "k1"}).to_string());
+        let p = URL_SAFE_NO_PAD.encode(
+            json!({
+                "iss": "https://accounts.google.com",
+                "sub": "sub-refresh-1",
+                "aud": "client-1",
+                "exp": 1_760_003_600_u64
+            })
+            .to_string(),
+        );
+        let signing_input = format!("{h}.{p}");
+        let sig = URL_SAFE_NO_PAD.encode(kp.sign(signing_input.as_bytes()).as_ref());
+        let token = ConnectorSecret::new(format!("{signing_input}.{sig}"));
+        let validated = validate_oidc_refresh_id_token(
+            &token,
+            &jwks,
+            ConnectorProvider::GoogleDrive,
+            "client-1",
+            None,
+            60,
+            TimestampMs::new(1_760_000_000_000),
+        )
+        .unwrap();
+        assert_eq!(validated.subject, "sub-refresh-1");
+    }
+}

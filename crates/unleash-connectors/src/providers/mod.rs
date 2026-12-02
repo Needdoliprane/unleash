@@ -835,7 +835,6 @@ pub(crate) fn resolve_explicit_or_fallback_scopes(
 
 /// Préfère les scopes explicitement déclarés par un point d'accès primaire (p. ex. `/userinfo`),
 /// sinon ceux du point d'accès API (`/about` ou `/me`), sinon les scopes observés sur `/token`.
-#[derive(Default)]
 pub(crate) struct ScopedEvidenceInputs<'a> {
     pub(crate) primary_vec: Option<Vec<String>>,
     pub(crate) primary_str: Option<String>,
@@ -979,4 +978,125 @@ pub async fn verify_mcp_account_probe(
         observed_scopes,
         proof_summary: format!("mcp_probe:{account_id}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "Tests unitaires sonde d'attribution MCP (SEC-004)"
+    )]
+
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_one_shot_http(status: &'static str, body: serde_json::Value) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/probe");
+        let payload = serde_json::to_vec(&body).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&payload).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn mcp_probe_attributes_identity_and_enforces_scopes_and_errors() {
+        let ok_url = spawn_one_shot_http(
+            "200 OK",
+            json!({
+                "issuer": "https://mcp.example.internal",
+                "subject_type": "service",
+                "subject_id": "svc-docs-1",
+                "tenant_or_workspace_id": "ws-alpha",
+                "scopes": ["read:metadata", "read:content"]
+            }),
+        )
+        .await;
+        let cfg = McpAccountProbeConfig {
+            probe_url: ok_url,
+            security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
+            timeouts: HttpTimeouts::default(),
+        };
+        let obs = verify_mcp_account_probe(
+            &cfg,
+            "acc-mcp-1",
+            &ConnectorSecret::new("tok-mcp-1"),
+            &["read:metadata".to_owned(), "read:content".to_owned()],
+            TimestampMs::new(1_760_000_000_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(obs.issuer, "https://mcp.example.internal");
+        assert_eq!(obs.subject_id, "svc-docs-1");
+        assert_eq!(obs.observed_scopes, vec!["read:metadata", "read:content"]);
+
+        let insuff_url = spawn_one_shot_http(
+            "200 OK",
+            json!({
+                "subject_type": "service",
+                "subject_id": "svc-docs-1",
+                "scopes": ["read:metadata"]
+            }),
+        )
+        .await;
+        let err = verify_mcp_account_probe(
+            &McpAccountProbeConfig {
+                probe_url: insuff_url,
+                ..cfg.clone()
+            },
+            "acc-mcp-1",
+            &ConnectorSecret::new("tok-mcp-1"),
+            &["read:metadata".to_owned(), "read:content".to_owned()],
+            TimestampMs::new(1_760_000_000_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ConnectorError::ScopeDenied { .. }));
+
+        let unauth_url = spawn_one_shot_http("401 Unauthorized", json!({"error": "invalid"})).await;
+        let err_401 = verify_mcp_account_probe(
+            &McpAccountProbeConfig {
+                probe_url: unauth_url,
+                ..cfg.clone()
+            },
+            "acc-mcp-1",
+            &ConnectorSecret::new("tok-mcp-1"),
+            &["read:metadata".to_owned()],
+            TimestampMs::new(1_760_000_000_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_401, ConnectorError::Unauthorized { .. }));
+
+        let revoked_url =
+            spawn_one_shot_http("403 Forbidden", json!({"code": "access_revoked"}))
+                .await;
+        let err_403 = verify_mcp_account_probe(
+            &McpAccountProbeConfig {
+                probe_url: revoked_url,
+                ..cfg
+            },
+            "acc-mcp-1",
+            &ConnectorSecret::new("tok-mcp-1"),
+            &["read:metadata".to_owned()],
+            TimestampMs::new(1_760_000_000_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_403, ConnectorError::AccessRevoked { .. }));
+    }
 }

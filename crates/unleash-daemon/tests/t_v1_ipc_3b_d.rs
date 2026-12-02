@@ -23,19 +23,24 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
+use secrecy::SecretString;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::process::Command;
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_connectors::{EndpointSecurityPolicy, HttpTimeouts, McpAccountProbeConfig};
 use unleash_daemon::{
-    AuthVerifierPort, AuthenticatedSession, Capability, DaemonConfig, DaemonHandle,
-    DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
+    AuthVerifierPort, AuthenticatedSession, Capability, ConnectorOAuthClientConfig,
+    ConnectorRuntimeConfig, DaemonConfig, DaemonHandle, DaemonStartOutcome,
+    NotionConnectorEndpointConfig, PeerUidAuthVerifier, UnleashDaemon,
 };
 use unleash_domain::{
     ActionId, ActorId, AgentLevel, CommandId, DiscoveryReceiptId, EvidenceId, ProjectId,
-    RegistryVersionId, RequestId, Revision, RunId, Sha256Digest,
+    RegistryVersionId, RequestId, Revision, RunId, SecretRef, Sha256Digest,
 };
-use unleash_platform::{PeerCredentials, effective_uid};
+use unleash_platform::{KeyringPort, LocalSecureKeyring, PeerCredentials, effective_uid};
 use unleash_protocol::dto::{
     AccountConnectionProjection, AccountConnectionState, BrowseResourcesResponse,
     CompareReportsResponse, ConnectorAccountProjection, ConnectorAccountState,
@@ -139,6 +144,96 @@ impl AuthVerifierPort for TestAuthVerifier {
             });
         }
         PeerUidAuthVerifier.authenticate_peer(peer, hello)
+    }
+}
+
+struct TestConnectorHttpDouble {
+    base_url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TestConnectorHttpDouble {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path = target.split('?').next().unwrap_or(target);
+                    let (status, body) = match path {
+                        "/notion/v1/users/me" => (
+                            "200 OK",
+                            json!({
+                                "object": "user",
+                                "id": "bot-3bd-notion",
+                                "type": "bot",
+                                "bot": { "workspace_id": "ws-1", "workspace_name": "WS 3BD" },
+                                "scopes": ["read_content"]
+                            }),
+                        ),
+                        "/mcp/probe" => (
+                            "200 OK",
+                            json!({
+                                "issuer": "https://mcp.example.local",
+                                "subject_type": "service",
+                                "subject_id": "mcp-d7-svc",
+                                "tenant_or_workspace_id": "ws-d7",
+                                "scopes": ["read:metadata", "read:content"]
+                            }),
+                        ),
+                        _ => ("404 Not Found", json!({"error": "not_found"})),
+                    };
+                    let payload = serde_json::to_vec(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        Self { base_url, task }
+    }
+
+    fn google_test_client(&self) -> ConnectorOAuthClientConfig {
+        ConnectorOAuthClientConfig {
+            client_id: "test-3bd-google-client".to_owned(),
+            public_client_credential: None,
+            authorization_endpoint: format!("{}/google/oauth2/v2/auth", self.base_url),
+            token_endpoint: format!("{}/google/token", self.base_url),
+            jwks_endpoint: Some(format!("{}/jwks", self.base_url)),
+            static_jwks: None,
+            userinfo_endpoint: Some(format!("{}/google/userinfo", self.base_url)),
+            api_base_url: format!("{}/drive/v3", self.base_url),
+            expected_issuer: None,
+            security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
+            timeouts: HttpTimeouts::default(),
+        }
+    }
+}
+
+impl Drop for TestConnectorHttpDouble {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -2784,7 +2879,27 @@ async fn t_3b_d_03_knowledge_reports_redaction_and_git_integration() {
 async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
     let proj_a = ProjectId::from_u128(0xFA01);
     let proj_b = ProjectId::from_u128(0xFB02);
-    let bench = TestBench::new("w3bd-conn", proj_a);
+    let double = TestConnectorHttpDouble::start().await;
+    let keyring = Arc::new(LocalSecureKeyring::new());
+    let sec_ref_id = String::from("sec-notion-01");
+    keyring
+        .store(
+            &SecretRef::new(&sec_ref_id).unwrap(),
+            SecretString::new("secret_3bd_notion_token".into()),
+        )
+        .unwrap();
+    let mut bench = TestBench::new("w3bd-conn", proj_a);
+    bench.config.provider_keyring = keyring;
+    bench.config.connector_runtime = ConnectorRuntimeConfig {
+        official_google: Some(double.google_test_client()),
+        notion: NotionConnectorEndpointConfig {
+            api_base_url: format!("{}/notion/v1", double.base_url),
+            notion_version: "2022-06-28".to_owned(),
+            security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
+            timeouts: HttpTimeouts::default(),
+        },
+        ..ConnectorRuntimeConfig::default()
+    };
     let handle = bench.start().await;
     let mut cli = bench.connect(&handle, ClientKind::Cli).await;
     let scoped_a = bench
@@ -2808,7 +2923,6 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
     }
 
     // Seed secret actif & ressource locale capturée dans le store
-    let sec_ref_id = String::from("sec-notion-01");
     let res_a_id = String::from("res-doc-a");
     let res_b_id = String::from("res-doc-b");
     let snap_a_id = String::from("snap-doc-a-0");
@@ -2902,10 +3016,23 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
         serde_json::to_value(AccountConnectionState::UserActionRequired).unwrap()
     );
     let consent_url = conn_proj.consent_url.as_deref().unwrap();
-    assert!(consent_url.starts_with("https://accounts.google.com/"));
+    assert!(consent_url.starts_with(&format!("{}/google/oauth2/v2/auth", double.base_url)));
+    assert!(consent_url.contains("client_id=test-3bd-google-client"));
     assert!(consent_url.contains("code_challenge="));
     assert!(consent_url.contains("code_challenge_method=S256"));
-    assert!(consent_url.contains("redirect_uri=http%3A%2F%2F127.0.0.1"));
+    assert!(consent_url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A"));
+    assert!(!consent_url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A0%2F"));
+    let redirect_encoded = consent_url
+        .split("redirect_uri=http%3A%2F%2F127.0.0.1%3A")
+        .nth(1)
+        .unwrap();
+    let bound_port: u16 = redirect_encoded
+        .split("%2F")
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(bound_port > 0);
     assert!(consent_url.contains("state="));
     assert!(!consent_url.contains("code_verifier"));
 
@@ -2934,6 +3061,12 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
     assert_eq!(
         cli.send_command(&cancel_pkce).await.unwrap().state,
         ReceiptState::Completed
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", bound_port))
+            .await
+            .is_err(),
+        "CancelAccountConnection doit fermer le port loopback"
     );
 
     // 2. ConnectAccount via secret_ref actif -> compte immédiatement `active` + replay idempotent
@@ -5668,12 +5801,29 @@ async fn t_3b_d_07_delta_fixes_regression_coverage() {
         .unwrap();
     }
 
+    let mcp_double = TestConnectorHttpDouble::start().await;
+    let d7_keyring = Arc::new(LocalSecureKeyring::new());
+    d7_keyring
+        .store(
+            &SecretRef::new(&sec_id).unwrap(),
+            SecretString::new("secret_delta7_mcp_token".into()),
+        )
+        .unwrap();
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
         rendezvous_dir: Some(rdv.path().to_path_buf()),
         auth_verifier: Arc::new(TestAuthVerifier {
             allowed_project: proj_a,
         }),
+        provider_keyring: d7_keyring,
+        connector_runtime: ConnectorRuntimeConfig {
+            mcp_probe: Some(McpAccountProbeConfig {
+                probe_url: format!("{}/mcp/probe", mcp_double.base_url),
+                security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
+                timeouts: HttpTimeouts::default(),
+            }),
+            ..ConnectorRuntimeConfig::default()
+        },
         ..DaemonConfig::default()
     })
     .await

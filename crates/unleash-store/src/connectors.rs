@@ -992,6 +992,8 @@ pub struct TestConnectorAccountAttributedRequest {
     pub outcome: ConnectorAccountTestOutcome,
     /// Preuve distante attribuée (obligatoire si `outcome == Active`).
     pub verification: Option<AttributedAccountVerification>,
+    /// Mode d'authentification demandé par l'appelant (conservé dans l'empreinte d'idempotence).
+    pub auth_mode: Option<String>,
     /// Détail diagnostique non sensible éventuel.
     pub detail: Option<String>,
 }
@@ -2957,6 +2959,7 @@ fn tx_test_connector_account_attributed(
         "connector_account_id": req.connector_account_id,
         "state": next_state.as_str(),
         "verification": req.verification,
+        "auth_mode": req.auth_mode,
         "detail": req.detail,
     });
     let tested_seq = append_event_tx(
@@ -5323,5 +5326,251 @@ fn invalid_arg(message: impl Into<String>) -> StoreError {
     StoreError::InvalidArgument {
         reason: None,
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        clippy::too_many_lines,
+        reason = "Tests unitaires transactionnels store F013 (FUN-006, SEC-004)"
+    )]
+
+    use super::*;
+    use unleash_testkit::local_test_dir;
+
+    fn open_unit_store(label: &str) -> (tempfile::TempDir, UnleashStore, AuthorityGeneration) {
+        let dir = local_test_dir(label).unwrap();
+        let store = UnleashStore::open(StoreConfig::new(dir.path().join("store"))).unwrap();
+        let auth = store.daemon_state().unwrap().authority_generation;
+        (dir, store, auth)
+    }
+
+    fn cmd(auth: AuthorityGeneration, seq: u128) -> ConnectorCommandContext {
+        ConnectorCommandContext {
+            actor_id: ActorId::new("uid:1000").unwrap(),
+            command_id: CommandId::from_u128(90_000 + seq),
+            request_id: RequestId::from_u128(91_000 + seq),
+            authority_generation: auth,
+        }
+    }
+
+    #[test]
+    fn oauth_complete_terminate_mismatch_and_attributed_test_invariants() {
+        let (_dir, store, auth) = open_unit_store("conn-store-sec004");
+        let future = TimestampMs::new(i64::MAX / 2);
+
+        // 1. CompleteOAuthConnection atomic binding + secret_references creation
+        store
+            .connect_account(ConnectAccountRequest {
+                command: cmd(auth, 1),
+                connection_id: "conn-oauth-1".to_owned(),
+                connector_account_id: None,
+                provider_kind: ConnectorProviderKind::GoogleDrive,
+                client_profile: ConnectorClientProfile::OvptOfficial,
+                profile_ref: None,
+                requested_scopes: vec!["drive.readonly".to_owned()],
+                initial_state: ConnectorConnectionInitialState::UserActionRequired,
+                consent_url: Some("https://accounts.google.com/o/oauth2/v2/auth?x=1".to_owned()),
+                remediation: None,
+                expires_at_ms: future,
+                expected_revision: Revision::INITIAL,
+            })
+            .unwrap();
+
+        let google_binding = ProviderPrincipalBinding {
+            principal_issuer: "https://accounts.google.com".to_owned(),
+            principal_subject_type: PrincipalSubjectType::User,
+            principal_subject_id: "sub-alice-1".to_owned(),
+            tenant_or_workspace_id: None,
+        };
+        let completed = store
+            .complete_oauth_connection(CompleteOAuthConnectionRequest {
+                command: cmd(auth, 2),
+                connection_id: "conn-oauth-1".to_owned(),
+                connector_account_id: "acc-g-1".to_owned(),
+                expected_connection_revision: Revision::new(1),
+                expected_account_revision: None,
+                principal_binding: google_binding.clone(),
+                consented_scopes: vec!["drive.readonly".to_owned()],
+                secret_ref_id: "sec-g-1".to_owned(),
+                opaque_secret_ref: "keychain://ovpt/connectors/acc-g-1/g1".to_owned(),
+                backend_kind: "local_keyring".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(completed.account.state, ConnectorAccountState::Active);
+        assert_eq!(completed.account.auth_generation, 1);
+
+        // Configure an active watch on acc-g-1
+        let watch = store
+            .configure_watch(ConfigureWatchRequest {
+                command: cmd(auth, 3),
+                watch_id: "watch-g-1".to_owned(),
+                connector_account_id: "acc-g-1".to_owned(),
+                scope: json!({"root": "/"}),
+                provider_cursor: None,
+                poll_interval_s: 60,
+                state: ConnectorWatchState::Active,
+                last_poll_at_ms: None,
+                last_error_code: None,
+                expected_revision: Revision::INITIAL,
+            })
+            .unwrap();
+        assert_eq!(watch.watch.state, ConnectorWatchState::Active);
+
+        // 2. TestConnectorAccount without verification on Active must fail closed
+        let err_missing_proof = store
+            .test_connector_account_attributed(TestConnectorAccountAttributedRequest {
+                command: cmd(auth, 4),
+                connector_account_id: "acc-g-1".to_owned(),
+                expected_revision: Revision::new(1),
+                outcome: ConnectorAccountTestOutcome::Active,
+                verification: None,
+                auth_mode: None,
+                detail: None,
+            })
+            .unwrap_err();
+        assert_eq!(err_missing_proof.reason_code(), Some(ReasonCode::ContractRejected));
+
+        // 3. Degrade to AccessUnverified (rev -> 2), then block legacy Active without scopes
+        let degraded = store
+            .test_connector_account_attributed(TestConnectorAccountAttributedRequest {
+                command: cmd(auth, 5),
+                connector_account_id: "acc-g-1".to_owned(),
+                expected_revision: Revision::new(1),
+                outcome: ConnectorAccountTestOutcome::AccessUnverified,
+                verification: None,
+                auth_mode: None,
+                detail: Some("provider 503".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(degraded.account.state, ConnectorAccountState::AccessUnverified);
+        assert!(matches!(
+            store.test_connector_account(TestConnectorAccountRequest {
+                command: cmd(auth, 6),
+                connector_account_id: "acc-g-1".to_owned(),
+                expected_revision: Revision::new(2),
+                outcome: ConnectorAccountTestOutcome::Active,
+                observed_scopes: None,
+                detail: None,
+            }),
+            Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                ..
+            })
+        ));
+
+        // 4. IdentityMismatch pauses active watch, keeps ConnectorAccountTested as last_event_seq,
+        // and cannot be masked to AccessUnverified.
+        let mismatched = store
+            .test_connector_account_attributed(TestConnectorAccountAttributedRequest {
+                command: cmd(auth, 7),
+                connector_account_id: "acc-g-1".to_owned(),
+                expected_revision: Revision::new(2),
+                outcome: ConnectorAccountTestOutcome::IdentityMismatch,
+                verification: None,
+                auth_mode: Some("oauth_pkce".to_owned()),
+                detail: Some("sub mismatch".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(mismatched.account.state, ConnectorAccountState::IdentityMismatch);
+
+        let (watch_state, last_ev_type): (String, String) = store
+            .read_snapshot(|conn, _| {
+                let ws: String = conn.query_row(
+                    "SELECT state FROM connector_watches WHERE watch_id = 'watch-g-1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let ev_ty: String = conn.query_row(
+                    "SELECT e.event_type FROM command_receipts r
+                       JOIN events e ON e.sequence = r.last_event_seq
+                      WHERE r.receipt_id = ?1",
+                    [mismatched.receipt_id.to_string()],
+                    |r| r.get(0),
+                )?;
+                Ok((ws, ev_ty))
+            })
+            .unwrap();
+        assert_eq!(watch_state, "paused");
+        assert_eq!(last_ev_type, "ConnectorAccountTested");
+
+        let mask_err = store
+            .test_connector_account_attributed(TestConnectorAccountAttributedRequest {
+                command: cmd(auth, 8),
+                connector_account_id: "acc-g-1".to_owned(),
+                expected_revision: Revision::new(3),
+                outcome: ConnectorAccountTestOutcome::AccessUnverified,
+                verification: None,
+                auth_mode: None,
+                detail: None,
+            })
+            .unwrap_err();
+        assert_eq!(mask_err.reason_code(), Some(ReasonCode::ContractRejected));
+
+        // 5. Reconnect connection -> record_connection_identity_mismatch & terminate_account_connection
+        store
+            .connect_account(ConnectAccountRequest {
+                command: cmd(auth, 9),
+                connection_id: "conn-oauth-2".to_owned(),
+                connector_account_id: Some("acc-g-1".to_owned()),
+                provider_kind: ConnectorProviderKind::GoogleDrive,
+                client_profile: ConnectorClientProfile::OvptOfficial,
+                profile_ref: None,
+                requested_scopes: vec!["drive.readonly".to_owned()],
+                initial_state: ConnectorConnectionInitialState::UserActionRequired,
+                consent_url: Some("https://accounts.google.com/o/oauth2/v2/auth?x=2".to_owned()),
+                remediation: None,
+                expires_at_ms: future,
+                expected_revision: Revision::INITIAL,
+            })
+            .unwrap();
+        let mismatch_res = store
+            .record_connection_identity_mismatch(RecordConnectionIdentityMismatchRequest {
+                command: cmd(auth, 10),
+                connection_id: "conn-oauth-2".to_owned(),
+                connector_account_id: "acc-g-1".to_owned(),
+                expected_connection_revision: Revision::new(1),
+                expected_principal_summary: "expected:alice".to_owned(),
+                observed_principal_summary: "observed:bob".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(mismatch_res.connection.state, ConnectorConnectionState::Failed);
+        assert_eq!(
+            store
+                .get_connector_account("acc-g-1")
+                .unwrap()
+                .principal_binding,
+            google_binding
+        );
+
+        store
+            .connect_account(ConnectAccountRequest {
+                command: cmd(auth, 11),
+                connection_id: "conn-oauth-3".to_owned(),
+                connector_account_id: None,
+                provider_kind: ConnectorProviderKind::GoogleDrive,
+                client_profile: ConnectorClientProfile::OvptOfficial,
+                profile_ref: None,
+                requested_scopes: vec!["drive.readonly".to_owned()],
+                initial_state: ConnectorConnectionInitialState::UserActionRequired,
+                consent_url: Some("https://accounts.google.com/o/oauth2/v2/auth?x=3".to_owned()),
+                remediation: None,
+                expires_at_ms: future,
+                expected_revision: Revision::INITIAL,
+            })
+            .unwrap();
+        let expired = store
+            .terminate_account_connection(TerminateAccountConnectionRequest {
+                command: cmd(auth, 12),
+                connection_id: "conn-oauth-3".to_owned(),
+                expected_revision: Revision::new(1),
+                outcome: ConnectionTerminationOutcome::Expired,
+                failure_reason_code: Some("oauth_session_expired".to_owned()),
+                remediation: None,
+            })
+            .unwrap();
+        assert_eq!(expired.connection.state, ConnectorConnectionState::Expired);
     }
 }
