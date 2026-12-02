@@ -110,7 +110,10 @@ use unleash_protocol::dto::{
     WorkflowSimulationStatus, WorkflowVersionProjection, WorkspaceDiffEntry, WorkspaceKind,
     WorkspaceProjection, WorkspaceState,
 };
-use unleash_protocol::{GitObjectFormat, GitObjectId, OperationName, from_json_str_strict};
+use unleash_protocol::{
+    CreateRunPayload, CreateRunPurpose, CreateRunSource, GitObjectFormat, GitObjectId,
+    OperationName, from_json_str_strict,
+};
 
 fn sample_digest() -> Sha256Digest {
     Sha256Digest::from_bytes(b"unleash-v1-dto-contract-fixture")
@@ -2625,7 +2628,7 @@ fn normative_dossier_examples_and_gui_tui_payloads_deserialize_strictly() {
 
     // 11. CreateRunSource::AutomationVersion (AUTO-01)
     let auto_run = CreateRunPayload {
-        mission_id: mid,
+        mission_id: MissionId::from_u128(102),
         source: CreateRunSource::AutomationVersion {
             id: String::from("av-demo-1"),
             version: 1,

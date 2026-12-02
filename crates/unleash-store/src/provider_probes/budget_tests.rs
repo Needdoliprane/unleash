@@ -157,7 +157,7 @@ fn t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts() {
         .provider_probe_budget_proposal(probe)
         .unwrap()
         .unwrap();
-    let worst_case = expected_proposal.charges[0].max_micros;
+    let worst_case = expected_proposal.charges.first().unwrap().max_micros;
     assert_eq!(worst_case, MicrosAmount::new(1));
     assert!(worst_case < allowance);
     let budget = BudgetReservationRequest {
@@ -511,7 +511,9 @@ fn t_f012_006_generation_budget_refuses_every_divergence_from_the_frozen_price()
         .provider_probe_budget_proposal(probe)
         .unwrap()
         .unwrap()
-        .charges[0]
+        .charges
+        .first()
+        .unwrap()
         .max_micros;
     let exact = frozen(&record, [(global, worst_case), (scoped, worst_case)]);
     check(&store, probe, std::slice::from_ref(&exact)).unwrap();
@@ -619,7 +621,9 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
         .provider_probe_budget_proposal(probe)
         .unwrap()
         .unwrap()
-        .charges[0]
+        .charges
+        .first()
+        .unwrap()
         .max_micros;
     let applicable = [
         (global, worst_case),
@@ -702,7 +706,9 @@ fn t_f012_006_generation_budget_failure_reserves_nothing_on_any_account() {
         .provider_probe_budget_proposal(probe)
         .unwrap()
         .unwrap()
-        .charges[0]
+        .charges
+        .first()
+        .unwrap()
         .max_micros;
     let short = account(
         &store,
@@ -869,131 +875,61 @@ fn t_f012_006_local_configured_probe_refuses_an_account_already_beyond_its_limit
 // F012-R01 : une enveloppe insuffisante (ex. 50 µUSD pour ceil(32 * 2_000_000 / 1e6) = 64 µUSD)
 // est refusée avant toute admission ou réservation ; la borne exacte (64 µUSD) est admise une
 // seule fois et réserve la borne calculée, y compris avec coût d'entrée et appels multiples.
-#[test]
-fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurrency() {
-    let configure_profile =
-        |store: &UnleashStore, caller: &CallerAuthority, project: ProjectId, input_rate: u64| {
-            let mut preparation =
-                generation_fixture::prepare(store, 1, Some(project), "exact-model");
-            let mut payload = serde_json::to_value(&preparation.configuration.payload).unwrap();
-            for (field, value) in [
-                ("provider_kind", json!("openai_compatible")),
-                ("endpoint", json!("https://fixture.invalid/v1")),
-                ("locality", json!("approved_remote")),
-                (
-                    "pricing",
-                    json!({
-                        "kind":"user_declared",
-                        "entry":{
-                            "currency":"USD",
-                            "input_micros_per_million":input_rate,
-                            "cached_input_micros_per_million":null,
-                            "cache_write_micros_per_million":null,
-                            "output_micros_per_million":2_000_000,
-                            "observed_at_ms":0,
-                            "valid_until_ms":120_000,
-                            "source_url":null
-                        },
-                        "stale_policy":"block"
-                    }),
-                ),
-            ] {
-                *payload.get_mut(field).unwrap() = value;
-            }
-            preparation.configuration.payload = serde_json::from_value(payload).unwrap();
-            preparation.content_object_hash =
-                generation_fixture::publish(store, &preparation.configuration);
-            store
-                .commit_command(generation_fixture::profile_request(
-                    store,
-                    preparation,
-                    caller.clone(),
-                    0xf012_8801,
-                ))
-                .unwrap();
-        };
-
-    // 1. Cas critique : 32 * 2_000_000 = 64 µUSD > enveloppe 50 µUSD -> refus total avant effets.
-    {
-        let (store, caller, _pool, _dir) = open_bench("f012-r01-too-small");
-        let project = ProjectId::from_u128(0xf012_8810);
-        insert_project(&store, project);
-        configure_profile(&store, &caller, project, 0);
-        let global = account(
-            &store,
-            0xf012_8811,
-            BudgetScopeType::Global,
-            "global",
-            MicrosAmount::new(50),
-        );
-        account(
-            &store,
-            0xf012_8812,
-            BudgetScopeType::Project,
-            &project.to_string(),
-            MicrosAmount::new(50),
-        );
-        let too_low = ProviderTestLimits::new(1_000, 1, 32, MicrosAmount::new(50));
-        let mandate = generation_fixture::scoped_generation_policy(
-            &store,
-            &caller,
-            Some(project),
-            ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
-                principal_id: ActorId::new("profile-user").unwrap(),
-                profile_id: generation_fixture::PROFILE,
-                profile_version: 1,
-                phase: ProviderTestPhase::GenerationProbe,
-                locality: DataLocality::ApprovedRemote,
-                capability_set: vec!["text".to_owned()],
-                limits: too_low.clone(),
-                expires_at_ms: TimestampMs::new(30_000),
+fn configure_priced_profile_with_input_rate(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    project: ProjectId,
+    input_rate: u64,
+) {
+    let mut preparation = generation_fixture::prepare(store, 1, Some(project), "exact-model");
+    let mut payload = serde_json::to_value(&preparation.configuration.payload).unwrap();
+    for (field, value) in [
+        ("provider_kind", json!("openai_compatible")),
+        ("endpoint", json!("https://fixture.invalid/v1")),
+        ("locality", json!("approved_remote")),
+        (
+            "pricing",
+            json!({
+                "kind":"user_declared",
+                "entry":{
+                    "currency":"USD",
+                    "input_micros_per_million":input_rate,
+                    "cached_input_micros_per_million":null,
+                    "cache_write_micros_per_million":null,
+                    "output_micros_per_million":2_000_000,
+                    "observed_at_ms":0,
+                    "valid_until_ms":120_000,
+                    "source_url":null
+                },
+                "stale_policy":"block"
             }),
-            0xf012_8813,
-            Revision::INITIAL,
-        );
-        let request = TestProviderProfilePayload::try_new(
-            generation_fixture::PROFILE.to_string(),
-            1,
-            ProviderTestPhase::GenerationProbe,
-            vec!["text".to_owned()],
-            too_low,
-            DataLocality::ApprovedRemote,
-            mandate.to_string(),
-        )
-        .unwrap();
-        let probe = ProviderProbeId::from_u128(0xf012_8814);
-        let cmd = generation_fixture::generation_envelope(
-            &store,
-            &caller,
-            probe,
-            Some(project),
-            &request,
-        );
-        let refused = store.commit_provider_generation_preparation(&cmd, &caller);
-        assert!(matches!(
-            refused,
-            Err(StoreError::InvalidArgument {
-                reason: Some(unleash_protocol::ReasonCode::BudgetExhausted),
-                ..
-            })
-        ));
-        assert_eq!(financial_effects(&store), (0, 0, 0));
-        assert_eq!(
-            store.budget_account(global).unwrap().reserved_micros,
-            MicrosAmount::ZERO
-        );
+        ),
+    ] {
+        *payload.get_mut(field).unwrap() = value;
     }
+    preparation.configuration.payload = serde_json::from_value(payload).unwrap();
+    preparation.content_object_hash =
+        generation_fixture::publish(store, &preparation.configuration);
+    store
+        .commit_command(generation_fixture::profile_request(
+            store,
+            preparation,
+            caller.clone(),
+            0xf012_8801,
+        ))
+        .unwrap();
+}
 
-    // 2. Frontière exacte (64 == 64), coût d'entrée non nul, multi-appel et concurrence.
-    let (store, caller, _pool, _dir) = open_bench("f012-r01-exact-boundary");
-    let project = ProjectId::from_u128(0xf012_8820);
-    insert_project(&store, project);
-    configure_profile(&store, &caller, project, 0);
-    let exact_64 = ProviderTestLimits::new(1_000, 1, 32, MicrosAmount::new(64));
-    let wide_limits = ProviderTestLimits::new(1_000, 3, 32, MicrosAmount::new(200));
-    let mandate = generation_fixture::scoped_generation_policy(
-        &store,
-        &caller,
+fn issue_scoped_mandate_for_r01(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    project: ProjectId,
+    limits: ProviderTestLimits,
+    seq: u128,
+) -> unleash_domain::ActionId {
+    generation_fixture::scoped_generation_policy(
+        store,
+        caller,
         Some(project),
         ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
             principal_id: ActorId::new("profile-user").unwrap(),
@@ -1002,12 +938,107 @@ fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurren
             phase: ProviderTestPhase::GenerationProbe,
             locality: DataLocality::ApprovedRemote,
             capability_set: vec!["text".to_owned()],
-            limits: wide_limits,
+            limits,
             expires_at_ms: TimestampMs::new(30_000),
         }),
-        0xf012_8821,
+        seq,
         Revision::INITIAL,
+    )
+}
+
+fn prepare_probe_with_limits(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    project: ProjectId,
+    mandate: unleash_domain::ActionId,
+    id: u128,
+    limits: ProviderTestLimits,
+) -> ProviderProbeId {
+    let req = TestProviderProfilePayload::try_new(
+        generation_fixture::PROFILE.to_string(),
+        1,
+        ProviderTestPhase::GenerationProbe,
+        vec!["text".to_owned()],
+        limits,
+        DataLocality::ApprovedRemote,
+        mandate.to_string(),
+    )
+    .unwrap();
+    let probe = ProviderProbeId::from_u128(id);
+    let cmd = generation_fixture::generation_envelope(store, caller, probe, Some(project), &req);
+    store
+        .commit_provider_generation_preparation(&cmd, caller)
+        .unwrap();
+    store
+        .commit_provider_generation_authorizing(&cmd, caller, generation_fixture::first_phase)
+        .unwrap()
+        .unwrap();
+    probe
+}
+
+fn assert_worst_case_exceeding_envelope_is_refused() {
+    let (store, caller, _pool, _dir) = open_bench("f012-r01-too-small");
+    let project = ProjectId::from_u128(0xf012_8810);
+    insert_project(&store, project);
+    configure_priced_profile_with_input_rate(&store, &caller, project, 0);
+    let global = account(
+        &store,
+        0xf012_8811,
+        BudgetScopeType::Global,
+        "global",
+        MicrosAmount::new(50),
     );
+    account(
+        &store,
+        0xf012_8812,
+        BudgetScopeType::Project,
+        &project.to_string(),
+        MicrosAmount::new(50),
+    );
+    let too_low = ProviderTestLimits::new(1_000, 1, 32, MicrosAmount::new(50));
+    let mandate =
+        issue_scoped_mandate_for_r01(&store, &caller, project, too_low.clone(), 0xf012_8813);
+    let request = TestProviderProfilePayload::try_new(
+        generation_fixture::PROFILE.to_string(),
+        1,
+        ProviderTestPhase::GenerationProbe,
+        vec!["text".to_owned()],
+        too_low,
+        DataLocality::ApprovedRemote,
+        mandate.to_string(),
+    )
+    .unwrap();
+    let probe = ProviderProbeId::from_u128(0xf012_8814);
+    let cmd =
+        generation_fixture::generation_envelope(&store, &caller, probe, Some(project), &request);
+    let refused = store.commit_provider_generation_preparation(&cmd, &caller);
+    assert!(matches!(
+        refused,
+        Err(StoreError::InvalidArgument {
+            reason: Some(unleash_protocol::ReasonCode::BudgetExhausted),
+            ..
+        })
+    ));
+    assert_eq!(financial_effects(&store), (0, 0, 0));
+    assert_eq!(
+        store.budget_account(global).unwrap().reserved_micros,
+        MicrosAmount::ZERO
+    );
+}
+
+#[test]
+fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurrency() {
+    // 1. Cas critique : 32 * 2_000_000 = 64 µUSD > enveloppe 50 µUSD -> refus total avant effets.
+    assert_worst_case_exceeding_envelope_is_refused();
+
+    // 2. Frontière exacte (64 == 64), coût d'entrée non nul, multi-appel et concurrence.
+    let (store, caller, _pool, _dir) = open_bench("f012-r01-exact-boundary");
+    let project = ProjectId::from_u128(0xf012_8820);
+    insert_project(&store, project);
+    configure_priced_profile_with_input_rate(&store, &caller, project, 0);
+    let exact_64 = ProviderTestLimits::new(1_000, 1, 32, MicrosAmount::new(64));
+    let wide_limits = ProviderTestLimits::new(1_000, 3, 32, MicrosAmount::new(200));
+    let mandate = issue_scoped_mandate_for_r01(&store, &caller, project, wide_limits, 0xf012_8821);
     let global = account(
         &store,
         0xf012_8822,
@@ -1022,31 +1053,16 @@ fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurren
         &project.to_string(),
         MicrosAmount::new(100),
     );
-    let mk_probe = |id: u128, limits: ProviderTestLimits| {
-        let req = TestProviderProfilePayload::try_new(
-            generation_fixture::PROFILE.to_string(),
-            1,
-            ProviderTestPhase::GenerationProbe,
-            vec!["text".to_owned()],
-            limits,
-            DataLocality::ApprovedRemote,
-            mandate.to_string(),
-        )
-        .unwrap();
-        let probe = ProviderProbeId::from_u128(id);
-        let cmd =
-            generation_fixture::generation_envelope(&store, &caller, probe, Some(project), &req);
-        store
-            .commit_provider_generation_preparation(&cmd, &caller)
-            .unwrap();
-        store
-            .commit_provider_generation_authorizing(&cmd, &caller, generation_fixture::first_phase)
-            .unwrap()
-            .unwrap();
-        probe
-    };
-    let probe1 = mk_probe(0xf012_8824, exact_64.clone());
-    let probe2 = mk_probe(0xf012_8825, exact_64);
+    let probe1 = prepare_probe_with_limits(
+        &store,
+        &caller,
+        project,
+        mandate,
+        0xf012_8824,
+        exact_64.clone(),
+    );
+    let probe2 =
+        prepare_probe_with_limits(&store, &caller, project, mandate, 0xf012_8825, exact_64);
     let prop1 = store
         .provider_probe_budget_proposal(probe1)
         .unwrap()
@@ -1055,11 +1071,15 @@ fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurren
         .provider_probe_budget_proposal(probe2)
         .unwrap()
         .unwrap();
-    assert_eq!(prop1.charges[0].max_micros, MicrosAmount::new(64));
-    assert_eq!(prop2.charges[0].max_micros, MicrosAmount::new(64));
+    assert_eq!(
+        prop1.charges.first().unwrap().max_micros,
+        MicrosAmount::new(64)
+    );
+    assert_eq!(
+        prop2.charges.first().unwrap().max_micros,
+        MicrosAmount::new(64)
+    );
 
-    // Deux threads tentent concurremment de réserver 64 + 64 sur des comptes de 100 µUSD :
-    // un seul réussit, l'autre est refusé BudgetExhausted, total réservé = 64 <= 100.
     let store_ref = &store;
     let outcomes = std::thread::scope(|scope| {
         let h1 = scope.spawn(move || reserve_on_writer(store_ref, probe1, &prop1));
@@ -1093,9 +1113,13 @@ fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurren
         mandate.to_string(),
     )
     .unwrap();
-    let probe3 = ProviderProbeId::from_u128(0xf012_8826);
-    let cmd_3 =
-        generation_fixture::generation_envelope(&store, &caller, probe3, Some(project), &req_2);
+    let cmd_3 = generation_fixture::generation_envelope(
+        &store,
+        &caller,
+        ProviderProbeId::from_u128(0xf012_8826),
+        Some(project),
+        &req_2,
+    );
     assert!(matches!(
         store.commit_provider_generation_preparation(&cmd_3, &caller),
         Err(StoreError::InvalidArgument {
@@ -1105,10 +1129,14 @@ fn t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurren
     ));
 
     let two_calls_ok = ProviderTestLimits::new(1_000, 2, 32, MicrosAmount::new(128));
-    let probe4 = mk_probe(0xf012_8827, two_calls_ok);
+    let probe4 =
+        prepare_probe_with_limits(&store, &caller, project, mandate, 0xf012_8827, two_calls_ok);
     let prop4 = store
         .provider_probe_budget_proposal(probe4)
         .unwrap()
         .unwrap();
-    assert_eq!(prop4.charges[0].max_micros, MicrosAmount::new(128));
+    assert_eq!(
+        prop4.charges.first().unwrap().max_micros,
+        MicrosAmount::new(128)
+    );
 }

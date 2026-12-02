@@ -164,15 +164,8 @@ mod tests {
         Revision, TimestampMs,
     };
 
-    #[test]
-    fn t_f012_r04_generation_projection_distinguishes_terminal_kinds_and_model_divergence() {
-        let probe_id = ProviderProbeId::from_u128(0xf012_4001);
-        let action_id = ActionId::from_u128(0xf012_4002);
-        let dispatch_id = DispatchId::from_u128(0xf012_4003);
-        let request_digest = Sha256Digest::from_bytes(b"request");
-        let response_digest = Sha256Digest::from_bytes(b"response");
-        let outcome_digest = Sha256Digest::from_bytes(b"outcome");
-        let context_json = serde_json::to_string(&json!({
+    fn sample_generation_context_json(probe_id: ProviderProbeId, action_id: ActionId) -> String {
+        serde_json::to_string(&json!({
             "schema_version": 1,
             "probe_id": probe_id,
             "command_receipt_id": ReceiptId::from_u128(0xf012_4004),
@@ -221,7 +214,18 @@ mod tests {
             "deadline": TimestampMs::new(10_000),
             "context_mode": "explicit_unleash_history",
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn t_f012_r04_generation_projection_distinguishes_terminal_kinds_and_model_divergence() {
+        let probe_id = ProviderProbeId::from_u128(0xf012_4001);
+        let action_id = ActionId::from_u128(0xf012_4002);
+        let dispatch_id = DispatchId::from_u128(0xf012_4003);
+        let request_digest = Sha256Digest::from_bytes(b"request");
+        let response_digest = Sha256Digest::from_bytes(b"response");
+        let outcome_digest = Sha256Digest::from_bytes(b"outcome");
+        let context_json = sample_generation_context_json(probe_id, action_id);
 
         for (kind, reported, expected_divergence) in [
             (
