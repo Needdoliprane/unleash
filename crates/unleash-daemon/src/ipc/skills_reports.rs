@@ -1235,12 +1235,12 @@ async fn query_read_export_artifact(
             let obj_meta: Option<(i64, String)> = conn
                 .query_row(
                     "SELECT o.byte_length, o.media_type
-                       FROM object_pins p
-                       JOIN object_records o ON o.object_hash = p.object_hash
-                      WHERE p.owner_kind = 'artifact_export'
-                        AND p.owner_id = ?1
-                        AND p.object_hash = ?2
-                        AND p.state = 'live'
+                       FROM object_references r
+                       JOIN object_records o ON o.object_hash = r.object_hash
+                      WHERE r.owner_kind = 'artifact_export'
+                        AND r.owner_id = ?1
+                        AND r.object_hash = ?2
+                        AND r.state = 'live'
                         AND o.state = 'live'
                       LIMIT 1",
                     params![export_id_str, parsed.digest.as_prefixed_str()],
@@ -16412,7 +16412,8 @@ mod delta_tests {
         }
     }
 
-    async fn setup_git02_bench(
+    fn setup_git02_bench(
+        rt: &tokio::runtime::Runtime,
         repo: &Path,
         old_oid: &GitObjectId,
         new_oid: &GitObjectId,
@@ -16452,7 +16453,7 @@ mod delta_tests {
                 Ok(())
             })
             .unwrap();
-        let base_inv = git_inspector::collect(repo, None).await.unwrap();
+        let base_inv = rt.block_on(git_inspector::collect(repo, None)).unwrap();
         let mut cids = Vec::new();
         for tref in [
             "refs/heads/integration_ok",
@@ -16462,7 +16463,7 @@ mod delta_tests {
             let rec = store
                 .record_prepared_integration_candidate(PreparedIntegrationCandidateInput {
                     project_id,
-                    expected_project_revision: Revision::INITIAL,
+                    expected_project_revision: Revision::new(1),
                     repo_id: "repo-1".to_owned(),
                     target: DirectIntegrationTarget {
                         ref_name: tref.to_owned(),
@@ -16479,13 +16480,19 @@ mod delta_tests {
         (data_dir, store, auth, project_id, trio)
     }
 
-    async fn run_git02_case<F, Fut>(
-        store: &Arc<UnleashStore>,
-        repo: &Path,
+    struct Git02Run<'a> {
+        rt: &'a tokio::runtime::Runtime,
+        store: &'a Arc<UnleashStore>,
+        repo: &'a Path,
         auth: unleash_domain::AuthorityGeneration,
         project_id: ProjectId,
-        (cid, target_ref): (unleash_store::IntegrationCandidateId, &str),
-        (old_oid, new_oid, salt): (&GitObjectId, &GitObjectId, u128),
+        old_oid: &'a GitObjectId,
+        new_oid: &'a GitObjectId,
+    }
+
+    fn run_git02_case<F, Fut>(
+        ctx: &Git02Run<'_>,
+        (cid, target_ref, salt): (unleash_store::IntegrationCandidateId, &str, u128),
         reobserve: F,
     ) -> (
         String,
@@ -16502,25 +16509,30 @@ mod delta_tests {
     {
         let actor_str = "user:git02-test";
         let actor_id = ActorId::new(actor_str).unwrap();
-        let cmd = make_publish_cmd(auth, actor_str, project_id, cid, target_ref, salt);
+        let cmd = make_publish_cmd(ctx.auth, actor_str, ctx.project_id, cid, target_ref, salt);
         let payload: PublishIntegrationPayload =
             serde_json::from_value(Value::Object(cmd.payload.clone())).unwrap();
         let digest = compute_wire_digest(&cmd).unwrap();
         let prep = prepare_and_record_integration_intent_tx(
-            store, &cmd, &actor_id, actor_str, digest, &payload, cid, None,
+            ctx.store, &cmd, &actor_id, actor_str, digest, &payload, cid, None,
         )
         .unwrap()
         .unwrap();
-        let outcome =
-            execute_ref_cas_with_observer(repo, target_ref, Some(old_oid), new_oid, reobserve)
-                .await;
-        let err =
-            finalize_integration_publish(store, &cmd, &actor_id, actor_str, digest, &prep, outcome)
-                .unwrap_err()
-                .0;
+        let outcome = ctx.rt.block_on(execute_ref_cas_with_observer(
+            ctx.repo,
+            target_ref,
+            Some(ctx.old_oid),
+            ctx.new_oid,
+            reobserve,
+        ));
+        let err = finalize_integration_publish(
+            ctx.store, &cmd, &actor_id, actor_str, digest, &prep, outcome,
+        )
+        .unwrap_err()
+        .0;
         assert_eq!(err.code, ErrorCode::OutcomeUnknown);
         assert_eq!(err.reason_code, Some(ReasonCode::GitOutcomeUnknown));
-        store
+        ctx.store
             .read_snapshot(|conn, _| {
                 conn.query_row(
                     "SELECT p.state, p.reconciliation_status, p.observed_new_oid_json, p.evidence_id, l.state
@@ -16535,39 +16547,49 @@ mod delta_tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn t_git02_post_cas_divergence_or_checkout_keeps_outcome_unknown_and_lease() {
+    #[test]
+    fn t_git02_post_cas_divergence_or_checkout_keeps_outcome_unknown_and_lease() {
         use crate::git_ref_adoption::tests::GitFixture;
 
-        let fixture = GitFixture::initialize("main").await.unwrap();
-        let repo = fixture.path().canonicalize().unwrap();
-        let old_oid = fixture.oid("HEAD").await.unwrap();
-        let new_oid = fixture
-            .commit_after(&old_oid, "candidate commit")
-            .await
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
             .unwrap();
-        let diverged_oid = fixture
-            .commit_after(&new_oid, "concurrent post-cas push")
-            .await
-            .unwrap();
-        for branch in ["integration_ok", "integration_chk", "integration_unavail"] {
-            fixture
-                .git(&["branch", branch, &old_oid.hex])
+        let (fixture, repo, old_oid, new_oid, diverged_oid) = rt.block_on(async {
+            let fixture = GitFixture::initialize("main").await.unwrap();
+            let repo = fixture.path().canonicalize().unwrap();
+            let old_oid = fixture.oid("HEAD").await.unwrap();
+            let new_oid = fixture
+                .commit_after(&old_oid, "candidate commit")
                 .await
                 .unwrap();
-        }
+            let diverged_oid = fixture
+                .commit_after(&new_oid, "concurrent post-cas push")
+                .await
+                .unwrap();
+            for branch in ["integration_ok", "integration_chk", "integration_unavail"] {
+                fixture
+                    .git(&["branch", branch, &old_oid.hex])
+                    .await
+                    .unwrap();
+            }
+            (fixture, repo, old_oid, new_oid, diverged_oid)
+        });
         let (_data_dir, store, auth, project_id, [cand_div, cand_chk, cand_unavail]) =
-            setup_git02_bench(&repo, &old_oid, &new_oid).await;
-
-        // 1. Divergence post-CAS : update-ref réussit, mais la réobservation lit `diverged_oid` != `new_oid`
-        let (state1, rec1, obs_new1, ev1, lease1) = run_git02_case(
-            &store,
-            &repo,
+            setup_git02_bench(&rt, &repo, &old_oid, &new_oid);
+        let ctx = Git02Run {
+            rt: &rt,
+            store: &store,
+            repo: &repo,
             auth,
             project_id,
-            (cand_div, "refs/heads/integration_ok"),
-            (&old_oid, &new_oid, 1),
-            {
+            old_oid: &old_oid,
+            new_oid: &new_oid,
+        };
+
+        // 1. Divergence post-CAS : update-ref réussit, mais la réobservation lit `diverged_oid` != `new_oid`
+        let (state1, rec1, obs_new1, ev1, lease1) =
+            run_git02_case(&ctx, (cand_div, "refs/heads/integration_ok", 1), {
                 let d = diverged_oid.clone();
                 |r, _tref, _fmt| async move {
                     let inv = git_inspector::collect(&r, None)
@@ -16575,9 +16597,7 @@ mod delta_tests {
                         .map_err(|e| e.to_string())?;
                     Ok((d, inv))
                 }
-            },
-        )
-        .await;
+            });
         assert_eq!(state1, "outcome_unknown");
         assert_eq!(rec1.as_deref(), Some("target_diverged"));
         let parsed_new1: GitObjectId = serde_json::from_str(obs_new1.as_deref().unwrap()).unwrap();
@@ -16586,14 +16606,8 @@ mod delta_tests {
         assert_eq!(lease1, "held");
 
         // 2. Apparition checkout post-CAS -> outcome_unknown + target_diverged + bail non libéré
-        let (state2, rec2, _, _, lease2) = run_git02_case(
-            &store,
-            &repo,
-            auth,
-            project_id,
-            (cand_chk, "refs/heads/integration_chk"),
-            (&old_oid, &new_oid, 2),
-            {
+        let (state2, rec2, _, _, lease2) =
+            run_git02_case(&ctx, (cand_chk, "refs/heads/integration_chk", 2), {
                 let n = new_oid.clone();
                 |r, tref, _fmt| async move {
                     let mut inv = git_inspector::collect(&r, None)
@@ -16604,29 +16618,22 @@ mod delta_tests {
                     }
                     Ok((n, inv))
                 }
-            },
-        )
-        .await;
+            });
         assert_eq!(state2, "outcome_unknown");
         assert_eq!(rec2.as_deref(), Some("target_diverged"));
         assert_eq!(lease2, "held");
 
         // 3. Observation post-CAS indisponible -> outcome_unknown + observation_unavailable
         let (state3, rec3, _, _, lease3) = run_git02_case(
-            &store,
-            &repo,
-            auth,
-            project_id,
-            (cand_unavail, "refs/heads/integration_unavail"),
-            (&old_oid, &new_oid, 3),
+            &ctx,
+            (cand_unavail, "refs/heads/integration_unavail", 3),
             |_r, _tref, _fmt| async { Err(String::from("inventaire post-CAS indisponible")) },
-        )
-        .await;
+        );
         assert_eq!(state3, "outcome_unknown");
         assert_eq!(rec3.as_deref(), Some("observation_unavailable"));
         assert_eq!(lease3, "held");
-        tokio::task::spawn_blocking(move || drop(store))
-            .await
-            .unwrap();
+
+        drop(fixture);
+        Arc::try_unwrap(store).ok().unwrap().shutdown().unwrap();
     }
 }

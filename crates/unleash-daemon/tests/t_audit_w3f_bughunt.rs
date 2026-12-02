@@ -28,9 +28,9 @@ use unleash_daemon::{
     DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
 };
 use unleash_domain::{
-    ActionId, ActorId, AgentId, AgentLevel, CommandId, DaemonMode, DiscoveryReceiptId, DraftId,
-    EvidenceId, GoalId, InvocationId, MissionId, ProjectId, RequestId, Revision, RunId,
-    Sha256Digest, WorktreeId,
+    ActionId, ActorId, AgentId, AgentLevel, CommandId, DaemonInstanceId, DaemonMode,
+    DiscoveryReceiptId, DraftId, EvidenceId, GoalId, InvocationId, MissionId, ProjectId, RequestId,
+    Revision, RunId, Sha256Digest, WorktreeId,
 };
 use unleash_harness::engine::automation::canonical_jcs_digest;
 use unleash_harness::engine::automation::csv::{CsvParseProfile, import_csv_revision};
@@ -498,8 +498,111 @@ async fn t_d009_01_02_search_knowledge_coverage_limitations_and_individual_proof
         .iter()
         .find(|i| i.kind == "snapshot")
         .expect("snapshot indexé attendu");
-    assert_eq!(snap_item.confidence, "verified");
-    let snap_prov = snap_item.provenance.as_ref().expect("provenance snapshot");
+    assert_eq!(
+        snap_item.confidence, "unverified",
+        "snapshot synthétique sans capture vérifiée ne doit pas fabriquer 'verified'"
+    );
+
+    // D009-02 suite : avec un snapshot vérifié (`git_tree_coherent`) référencé à RebuildIndex,
+    // le snapshot indexé devient `verified` tandis que le symbole `registry_entries` dépourvu de
+    // preuve individuelle reste `unverified`.
+    drop(all_fresh);
+    drop(scoped_a);
+    drop(cli);
+    handle
+        .shutdown_graceful("seed verified snapshot d009")
+        .await
+        .unwrap();
+    {
+        let store_cfg = bench.store_config();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(store_cfg).unwrap();
+            let manifest_bytes =
+                canonicalize_to_vec(&json!({"kind": "git_snapshot", "ref": "refs/heads/main"}))
+                    .unwrap();
+            let manifest_hash = stage_cas_object(
+                &store,
+                &manifest_bytes,
+                "application/json",
+                "project",
+                &proj_a.to_string(),
+            );
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    tx.execute(
+                        "INSERT INTO source_snapshots(snapshot_id, project_id, source_kind, source_ref, content_digest, generation, consistency, manifest_object_hash, policy_revision, revision, observed_at_ms, state)
+                         VALUES('snap-d009-verified', ?1, 'git_snapshot', 'refs/heads/main', ?2, 1, 'git_tree_coherent', ?3, 1, 1, ?4, 'live')",
+                        params![
+                            proj_a.to_string(),
+                            manifest_hash.as_prefixed_str(),
+                            manifest_hash.as_prefixed_str(),
+                            now.as_i64()
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, vec![]).await;
+    let mut scoped_a = bench.connect(&handle, vec!["scope:a"]).await;
+    let r_reb2 = cli
+        .send_command(&cmd_env(
+            &cli,
+            7,
+            Some(proj_a),
+            Uuid::from_u128(0xD009_0011),
+            Revision::INITIAL,
+            "RebuildIndex",
+            json!({
+                "scope": "snapshot",
+                "snapshot_id": "snap-d009-verified",
+                "reason": "index sur snapshot vérifié"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_reb2.state, ReceiptState::Completed);
+
+    let verified_fresh: SearchKnowledgeResponse = serde_json::from_value(
+        scoped_a
+            .query(&query_env(
+                8,
+                Some(proj_a),
+                "SearchKnowledge",
+                json!({"freshness": "fresh"}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    let reg_after = verified_fresh
+        .items
+        .iter()
+        .find(|i| i.title == "skill.audit_unverified_symbol")
+        .expect("symbole registry_entries attendu après rebuild");
+    assert_eq!(reg_after.confidence, "unverified");
+    let snap_verified = verified_fresh
+        .items
+        .iter()
+        .find(|i| {
+            i.kind == "snapshot"
+                && i.provenance
+                    .as_ref()
+                    .is_some_and(|p| p.source_ref == "refs/heads/main")
+        })
+        .expect("snapshot vérifié indexé attendu");
+    assert_eq!(snap_verified.confidence, "verified");
+    let snap_prov = snap_verified
+        .provenance
+        .as_ref()
+        .expect("provenance snapshot");
     assert_eq!(snap_prov.source_kind, "source_snapshot");
     assert!(snap_prov.digest.is_some());
     assert!(snap_prov.observed_at_ms.is_some());
@@ -604,6 +707,7 @@ async fn t_d016_01_02_03_report_sections_export_read_artifact_and_mission_isolat
                         |r| r.get(0),
                     )?;
                     let goal_id = GoalId::from_u128(0xD016_1000).to_string();
+                    let agent_id = AgentId::from_u128(0xD016_7000).to_string();
                     let sess_id = Uuid::from_u128(0xD016_7001).to_string();
                     let man_id = Uuid::from_u128(0xD016_7002).to_string();
 
@@ -611,6 +715,21 @@ async fn t_d016_01_02_03_report_sections_export_read_artifact_and_mission_isolat
                         "INSERT INTO workflow_versions(workflow_version_id, schema_version, visibility, content_hash, created_at_ms, publication_project_id)
                          VALUES('wfv-d016', 1, 'published', ?1, ?2, ?3)",
                         params![wf_hash.as_prefixed_str(), ts, proj_a.to_string()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO agents(agent_id, level, project_id, state, revision)
+                         VALUES(?1, 'N', ?2, 'active', 1)",
+                        params![agent_id, proj_a.to_string()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO sessions(session_id, agent_id, head_manifest_id, revision, state, created_at_ms)
+                         VALUES(?1, ?2, ?3, 1, 'open', ?4)",
+                        params![sess_id, agent_id, man_id, ts],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO context_manifests(manifest_id, session_id, parent_manifest_id, base_session_revision, content_hash, schema_version, created_at_ms)
+                         VALUES(?1, ?2, NULL, 0, ?3, 1, ?4)",
+                        params![man_id, sess_id, wf_hash.as_prefixed_str(), ts],
                     )?;
                     tx.execute(
                         "INSERT INTO effective_bundles(bundle_hash, schema_version, role_version_id, workflow_version_id, requested_model_profile_version_id, allowed_model_policy_hash, initial_context_manifest_id, scope_id, scope_revision, content_object_hash)
@@ -1394,12 +1513,47 @@ async fn publish_replay_rows_automation(
         ))
         .await
         .unwrap();
-    let disc_id = disc
-        .result_ref
-        .unwrap()
-        .strip_prefix("discovery-receipt:")
-        .unwrap()
-        .to_owned();
+    let page_resp = cli
+        .query(&query_env(
+            seed + 50,
+            Some(project_id),
+            "GetCommandReceipt",
+            json!({
+                "command_id": disc.command_id,
+                "result_ref": disc.result_ref.as_deref().unwrap()
+            }),
+        ))
+        .await
+        .unwrap();
+    let query_id: Uuid = serde_json::from_value(page_resp.result["query_id"].clone()).unwrap();
+    let catalog_revision = page_resp.result["catalog_revision"].as_u64().unwrap();
+    let dec_rcpt = cli
+        .send_command(&cmd_env(
+            cli,
+            seed + 51,
+            Some(project_id),
+            Uuid::from_u128(seed + 10_003),
+            Revision::INITIAL,
+            "RecordDiscoveryDecision",
+            json!({
+                "intent_id": intent.aggregate_id,
+                "intent_revision": intent.new_revision,
+                "query_ids": [query_id],
+                "purpose": "pre_creation",
+                "decision": "create",
+                "strategy": "new",
+                "candidate_ids": [],
+                "justification": "AUTO-01 replay draft discovery clearance",
+                "target_resource_id": null,
+                "target_version_ref": null,
+                "supersedes_receipt_id": null,
+                "creation_use_id": null,
+                "expected_catalog_revision": catalog_revision
+            }),
+        ))
+        .await
+        .unwrap();
+    let disc_id = dec_rcpt.result_ref.unwrap();
 
     let draft_uuid = Uuid::from_u128(seed + 20_001);
     let draft_id = draft_uuid.to_string();
@@ -1846,11 +2000,15 @@ async fn t_auto01_interrupt_after_row_zero_and_resume_across_restart_renewed_fen
     let cfg_store = bench.store_config();
     let fence_1 = tokio::task::spawn_blocking(move || {
         let mut cfg = cfg_store;
-        current_boot_identity()
-            .unwrap()
-            .as_str()
-            .clone_into(&mut cfg.boot_identity);
+        let boot_id = current_boot_identity().unwrap().as_str().to_owned();
+        cfg.boot_identity.clone_from(&boot_id);
         let store = UnleashStore::open(cfg).unwrap();
+        let (_, prev_mode, started_ev) = store
+            .enter_daemon_recovery(&boot_id, DaemonInstanceId::from_u128(0xA102_D001))
+            .unwrap();
+        store
+            .finish_daemon_recovery(prev_mode, started_ev.event_id, Vec::new())
+            .unwrap();
         let caller = CallerAuthority {
             actor_id: ActorId::new(format!("uid:{}", effective_uid())).unwrap(),
             role: CallerRole::HumanOperator,
@@ -2284,12 +2442,47 @@ async fn t_auto03_semicolon_vs_comma_dry_run_ipc_parity() {
         ))
         .await
         .unwrap();
-    let disc_id = disc
-        .result_ref
-        .unwrap()
-        .strip_prefix("discovery-receipt:")
-        .unwrap()
-        .to_owned();
+    let page_resp = cli
+        .query(&query_env(
+            200,
+            Some(proj),
+            "GetCommandReceipt",
+            json!({
+                "command_id": disc.command_id,
+                "result_ref": disc.result_ref.as_deref().unwrap()
+            }),
+        ))
+        .await
+        .unwrap();
+    let query_id: Uuid = serde_json::from_value(page_resp.result["query_id"].clone()).unwrap();
+    let catalog_revision = page_resp.result["catalog_revision"].as_u64().unwrap();
+    let dec_rcpt = cli
+        .send_command(&cmd_env(
+            &cli,
+            201,
+            Some(proj),
+            Uuid::from_u128(0xA104_1003),
+            Revision::INITIAL,
+            "RecordDiscoveryDecision",
+            json!({
+                "intent_id": intent.aggregate_id,
+                "intent_revision": intent.new_revision,
+                "query_ids": [query_id],
+                "purpose": "pre_creation",
+                "decision": "create",
+                "strategy": "new",
+                "candidate_ids": [],
+                "justification": "AUTO-03 semicolon parity discovery clearance",
+                "target_resource_id": null,
+                "target_version_ref": null,
+                "supersedes_receipt_id": null,
+                "creation_use_id": null,
+                "expected_catalog_revision": catalog_revision
+            }),
+        ))
+        .await
+        .unwrap();
+    let disc_id = dec_rcpt.result_ref.unwrap();
 
     let draft_uuid = Uuid::from_u128(0xA104_2001);
     let draft_id = draft_uuid.to_string();

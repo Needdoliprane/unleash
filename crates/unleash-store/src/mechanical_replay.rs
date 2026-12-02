@@ -1978,11 +1978,20 @@ fn read_eligible_worker_snapshot(
     };
     let project: ProjectId = proj_str.parse()?;
     let run_id: RunId = run_id_str.parse()?;
-    if ensure_scope_not_frozen_conn(conn, Some(project), Some(run_id)).is_err()
-        || ensure_subject_not_blocked_conn(conn, SubjectKind::Workflow, &run_id_str, Some(project))
-            .is_err()
-    {
-        return Ok(None);
+    match crate::commands::ensure_scope_not_frozen_tx(conn, Some(project), None, Some(run_id)) {
+        Ok(()) => {}
+        Err(StoreError::RecoveryInProgress(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    match crate::policies_secrets::ensure_subject_not_blocked_tx(
+        conn,
+        SubjectKind::Workflow,
+        &run_id_str,
+        Some(project),
+    ) {
+        Ok(()) => {}
+        Err(StoreError::CapabilityDenied { .. }) => return Ok(None),
+        Err(err) => return Err(err),
     }
     let has_blocking_action: bool = conn.query_row(
         "SELECT EXISTS(
@@ -2004,56 +2013,6 @@ fn read_eligible_worker_snapshot(
         authority_generation: daemon.authority_generation,
         daemon_epoch: daemon.daemon_epoch,
     }))
-}
-
-fn ensure_scope_not_frozen_conn(
-    conn: &Connection,
-    project: Option<ProjectId>,
-    run: Option<RunId>,
-) -> Result<(), StoreError> {
-    let proj_s = project.map(|p| p.to_string());
-    let run_s = run.map(|r| r.to_string());
-    let frozen: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM frozen_scopes
-            WHERE state = 'frozen'
-              AND (scope_kind = 'global'
-                   OR (?1 IS NOT NULL AND scope_kind = 'project' AND scope_id = ?1)
-                   OR (?2 IS NOT NULL AND scope_kind = 'workflow_run' AND scope_id = ?2))
-        )",
-        params![proj_s, run_s],
-        |r| r.get(0),
-    )?;
-    if frozen {
-        return Err(StoreError::RecoveryInProgress("portée gelée".to_owned()));
-    }
-    Ok(())
-}
-
-fn ensure_subject_not_blocked_conn(
-    conn: &Connection,
-    kind: SubjectKind,
-    subject_id: &str,
-    project_id: Option<ProjectId>,
-) -> Result<(), StoreError> {
-    let scope_id = project_id.map_or_else(|| "global".to_owned(), |p| p.to_string());
-    let blocked: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM subject_suspensions
-            WHERE subject_kind = ?1 AND subject_id = ?2
-              AND status IN ('suspended', 'revoked')
-              AND (scope_kind = 'global' OR (scope_kind = 'project' AND scope_id = ?3))
-        )",
-        params![kind.as_str(), subject_id, scope_id],
-        |r| r.get(0),
-    )?;
-    if blocked {
-        return Err(StoreError::CapabilityDenied {
-            reason: unleash_protocol::ReasonCode::SubjectSuspended,
-            message: format!("sujet '{subject_id}' suspendu"),
-        });
-    }
-    Ok(())
 }
 
 fn read_mechanical_replay_state_conn(

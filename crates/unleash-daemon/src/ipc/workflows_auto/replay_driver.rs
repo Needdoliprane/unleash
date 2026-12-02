@@ -67,7 +67,7 @@ struct MechanicalReplayRuntime {
     subscriptions: Arc<SubscriptionHub>,
     last_published_seq: Arc<AsyncMutex<Option<(StreamId, u64)>>>,
     activity: Arc<BrokerActivity>,
-    draining: watch::Receiver<bool>,
+    drain_started_tx: watch::Sender<bool>,
     mode: Arc<RwLock<DaemonMode>>,
     stream_id: StreamId,
 }
@@ -79,14 +79,14 @@ impl MechanicalReplayRuntime {
             subscriptions: Arc::clone(&state.subscriptions),
             last_published_seq: Arc::clone(&state.last_published_seq),
             activity: Arc::clone(&state.broker_activity),
-            draining: state.drain_started_tx.subscribe(),
+            drain_started_tx: state.drain_started_tx.clone(),
             mode: Arc::clone(&state.mode),
             stream_id: state.stream_id,
         }
     }
 
     fn accepting(&self) -> bool {
-        !*self.draining.borrow()
+        !*self.drain_started_tx.borrow()
             && *self.mode.read().unwrap_or_else(PoisonError::into_inner) == DaemonMode::Ready
     }
 
@@ -154,9 +154,13 @@ pub(crate) fn wake_mechanical_replays(state: &DaemonRuntimeState) {
     let Ok(runtime_handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
+    let Some(activity) = state.broker_activity.admit() else {
+        return;
+    };
     let runtime = MechanicalReplayRuntime::from_daemon(state);
     stream_notify(runtime.stream_id).notify_waiters();
     drop(runtime_handle.spawn(async move {
+        let _activity = activity;
         let store = Arc::clone(&runtime.store);
         let runs = tokio::task::spawn_blocking(move || store.list_active_mechanical_replay_runs())
             .await
@@ -313,7 +317,7 @@ async fn admit_and_start_worker(
     let worker_id = state.worker.replay_worker_id;
     let run_id = state.run_id;
     let notify = stream_notify(runtime.stream_id);
-    let mut drain_rx = runtime.draining.clone();
+    let mut drain_rx = runtime.drain_started_tx.subscribe();
 
     while runtime.accepting() {
         let store = Arc::clone(&runtime.store);

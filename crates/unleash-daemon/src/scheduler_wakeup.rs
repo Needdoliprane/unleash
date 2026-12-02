@@ -702,20 +702,11 @@ async fn run_scheduler(
     }
 }
 
-/// Conduit les tours jusqu'à ce que le pool ne donne plus d'unité à ce contrôleur.
-async fn run_turn(task: &mut SchedulerTask, workers: &ManagedWorkers) -> TurnOutcome {
-    if !task.accepting() {
-        return TurnOutcome {
-            keep_running: true,
-            retry_needed: false,
-        };
-    }
-    let Some(executable) = workers.wakeup().packaged_worker() else {
-        return TurnOutcome {
-            keep_running: true,
-            retry_needed: false,
-        };
-    };
+fn current_launchable_worker(
+    task: &mut SchedulerTask,
+    workers: &ManagedWorkers,
+) -> Option<PathBuf> {
+    let executable = workers.wakeup().packaged_worker()?;
     // REQ-AGENT-005 : sans worker lançable, aucune admission n'est engagée — l'affectation
     // attendrait une place qu'elle tiendrait sans pouvoir démarrer. Journalisé une fois par chemin.
     if !launchable(&executable) {
@@ -726,19 +717,27 @@ async fn run_turn(task: &mut SchedulerTask, workers: &ManagedWorkers) -> TurnOut
             );
             task.unusable_reported = Some(executable);
         }
+        return None;
+    }
+    task.unusable_reported = None;
+    Some(executable)
+}
+
+/// Conduit les tours jusqu'à ce que le pool ne donne plus d'unité à ce contrôleur.
+async fn run_turn(task: &mut SchedulerTask, workers: &ManagedWorkers) -> TurnOutcome {
+    if !task.accepting() || current_launchable_worker(task, workers).is_none() {
         return TurnOutcome {
             keep_running: true,
             retry_needed: false,
         };
     }
-    task.unusable_reported = None;
     let Some(activity) = task.activity.admit() else {
         return TurnOutcome {
             keep_running: false,
             retry_needed: false,
         };
     };
-    let retry_needed = execute_turn_loop(task, workers, &executable, Arc::new(activity)).await;
+    let retry_needed = execute_turn_loop(task, workers, Arc::new(activity)).await;
     TurnOutcome {
         keep_running: true,
         retry_needed,
@@ -822,9 +821,8 @@ async fn publish_latest_store_cursors(task: &SchedulerTask, cursors: &[EventCurs
 }
 
 async fn execute_turn_loop(
-    task: &SchedulerTask,
+    task: &mut SchedulerTask,
     workers: &ManagedWorkers,
-    executable: &Path,
     activity: Arc<BrokerActivityGuard>,
 ) -> bool {
     let mut admissions = 0_usize;
@@ -840,6 +838,9 @@ async fn execute_turn_loop(
         let Some(prepared) = prepared_opt else {
             break;
         };
+        let Some(executable) = current_launchable_worker(task, workers) else {
+            break;
+        };
         let candidats: Vec<_> = prepared
             .inputs
             .budgets
@@ -851,7 +852,7 @@ async fn execute_turn_loop(
             .schedule_with(
                 prepared,
                 Arc::clone(&task.store),
-                executable,
+                &executable,
                 task.draining.clone(),
             )
             .await;
@@ -1976,6 +1977,18 @@ sys.exit(0)
 
             // While inv1 is reconciling in the 1-seat pool, switching script and waking scheduler MUST NOT admit inv2!
             assert!(handle.select_packaged_worker(script2));
+            let (sent_after_switch, mut done_rx) = runtime.scheduler_progress();
+            tokio::time::timeout(
+                OP_TIMEOUT,
+                done_rx.wait_for(|done| *done >= sent_after_switch),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                !started2.exists(),
+                "inv2 must stay queued while inv1 holds the seat reconciling"
+            );
             let inv2_queued = wait_inv_state(&mut cli, project_id, inv2, "queued", &mut seq).await;
             assert!(inv2_queued.attempts.is_empty());
 
