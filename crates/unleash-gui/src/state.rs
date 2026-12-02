@@ -19,7 +19,8 @@ use unleash_client::{
     EventSynchronizer, IpcConnection, UnleashClient,
 };
 use unleash_domain::{RequestId, Revision};
-use unleash_platform::{KeyringPort, UnavailableOsKeyring};
+use unleash_platform::KeyringPort;
+use unleash_platform::keyring::OsNativeKeyring;
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, EventEnvelope, OperationKind,
     OperationName, ProtocolVersion, QueryEnvelope, QueryResponse,
@@ -30,7 +31,9 @@ use crate::commands::{
 };
 use crate::errors::GuiError;
 use crate::registry::{ensure_operation_kind, validate_exposed_operation};
-use crate::secret_bridge::{NativeSecretReader, PlatformSecretPromptReader};
+use crate::secret_bridge::{
+    NativeSecretReader, PlatformSecretPromptReader, SecretImportSessionRegistry,
+};
 use crate::update_bridge::GuiUpdaterPolicy;
 
 /// Lot borné poussé vers la `WebView` via [`tauri::ipc::Channel`].
@@ -96,6 +99,7 @@ pub struct GuiAppState {
     secret_reader: Arc<dyn NativeSecretReader>,
     secret_keyring: Arc<dyn KeyringPort>,
     secret_prompt_lock: Arc<std::sync::Mutex<()>>,
+    secret_import_sessions: Arc<std::sync::Mutex<SecretImportSessionRegistry>>,
     updater_policy: Option<GuiUpdaterPolicy>,
 }
 
@@ -142,10 +146,11 @@ impl GuiAppState {
             stream_task: std::sync::Mutex::new(None),
             next_seq: Arc::new(AtomicU64::new(seed.saturating_mul(1024).saturating_add(1))),
             secret_reader: Arc::new(PlatformSecretPromptReader::default()),
-            secret_keyring: Arc::new(UnavailableOsKeyring::new(
-                "Aucun backend de trousseau OS signé configuré sur cet hôte (EXT-DIST)",
-            )),
+            secret_keyring: OsNativeKeyring::detect_default(),
             secret_prompt_lock: Arc::new(std::sync::Mutex::new(())),
+            secret_import_sessions: Arc::new(std::sync::Mutex::new(
+                SecretImportSessionRegistry::default(),
+            )),
             updater_policy: None,
         }
     }
@@ -187,6 +192,51 @@ impl GuiAppState {
     #[must_use]
     pub fn secret_prompt_lock(&self) -> Arc<std::sync::Mutex<()>> {
         Arc::clone(&self.secret_prompt_lock)
+    }
+
+    pub(crate) fn secret_import_sessions(
+        &self,
+    ) -> Arc<std::sync::Mutex<SecretImportSessionRegistry>> {
+        Arc::clone(&self.secret_import_sessions)
+    }
+
+    /// Lie explicitement un `import_session_id` (issu de `BeginSecretImport`) à son `secret_ref_id`
+    /// et à un `purpose` attendu afin d'empêcher tout détournement ou réattribution côté `WebView`.
+    ///
+    /// # Errors
+    /// Retourne [`GuiError::InvalidInput`] si un identifiant est invalide, si la capacité est atteinte
+    /// ou si l'appel contredit une liaison existante.
+    pub fn register_secret_import_binding(
+        &self,
+        import_session_id: impl AsRef<str>,
+        secret_ref_id: impl AsRef<str>,
+    ) -> Result<(), GuiError> {
+        let mut guard = self
+            .secret_import_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.register_binding(import_session_id.as_ref(), secret_ref_id.as_ref())
+    }
+
+    /// Lie explicitement un `import_session_id` à `secret_ref_id` et `expected_purpose`.
+    ///
+    /// # Errors
+    /// Retourne [`GuiError::InvalidInput`] si un champ est invalide ou contredit une liaison existante.
+    pub fn register_secret_import_session(
+        &self,
+        import_session_id: impl AsRef<str>,
+        secret_ref_id: impl AsRef<str>,
+        expected_purpose: impl AsRef<str>,
+    ) -> Result<(), GuiError> {
+        let mut guard = self
+            .secret_import_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.register_begin_session(
+            import_session_id.as_ref(),
+            secret_ref_id.as_ref(),
+            expected_purpose.as_ref(),
+        )
     }
 
     /// Retourne la politique hôte de mise à jour épinglée si configurée (`None` = *fail-closed*).
@@ -291,6 +341,27 @@ impl GuiAppState {
         ensure_operation_kind(verified, OperationKind::Command)?;
         validate_webview_payload(&input.payload)?;
 
+        let begin_import_meta = if verified == OperationName::BeginSecretImport {
+            let session_id = input.aggregate_id.to_string();
+            let purpose = input
+                .payload
+                .get("purpose")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let target_ref = input
+                .payload
+                .get("target_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| session_id.clone(), str::to_owned);
+            Some((session_id, target_ref, purpose))
+        } else {
+            None
+        };
+
         let now_ms = i64::try_from(current_unix_ms_nonneg()).unwrap_or(i64::MAX);
         let fresh_request_id = self.next_request_id();
 
@@ -332,7 +403,20 @@ impl GuiAppState {
                 "Commande GUI transmise via file de corrélation"
             );
         }
-        res.map_err(GuiError::from)
+        let receipt = res.map_err(GuiError::from)?;
+        if let Some((session_id, target_ref, purpose_opt)) = begin_import_meta {
+            let purpose = purpose_opt.ok_or_else(|| GuiError::InvalidInput {
+                detail: String::from("BeginSecretImport : purpose manquant dans la charge utile"),
+            })?;
+            let mut reg =
+                self.secret_import_sessions
+                    .lock()
+                    .map_err(|_| GuiError::SecretImport {
+                        detail: String::from("Registre des sessions d'import secrètes corrompu"),
+                    })?;
+            reg.register_begin_session(&session_id, &target_ref, &purpose)?;
+        }
+        Ok(receipt)
     }
 
     /// Synchronise un snapshot initial + watermark puis lance une tâche continue consommant

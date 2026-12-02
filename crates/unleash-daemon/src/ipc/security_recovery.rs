@@ -233,34 +233,6 @@ async fn query_backup_manifest(
     })
 }
 
-fn retain_unverified_guard_health(guard: &mut unleash_store::GuardConfigRecord) {
-    guard.health_status = unleash_store::GuardHealthStatus::Unknown;
-    guard.negotiated_version = None;
-    guard.capabilities.clear();
-    guard.last_health_check_ms = None;
-    if guard.guard_mapping_profile != "none_accepted" {
-        guard.guard_mapping_profile = String::from("unverified");
-    }
-}
-
-fn read_guard_health(store: &UnleashStore) -> Result<(Value, EventCursor), IpcError> {
-    let snapshot = store
-        .read_policy_summary_snapshot(None)
-        .map_err(|e| store_error_to_ipc_error(&e, None))?;
-    let value = snapshot.value.guard_config.map(|mut guard| {
-        retain_unverified_guard_health(&mut guard);
-        json!({
-            "guard_mode": guard.guard_mode, "guard_mapping_profile": guard.guard_mapping_profile,
-            "health_status": "unknown", "negotiated_version": null,
-            "capabilities": [], "last_health_check_ms": null,
-        })
-    });
-    projection_response(SnapshotProjection {
-        value,
-        cursor: snapshot.cursor,
-    })
-}
-
 async fn query_security_or_recovery_projection(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -279,28 +251,58 @@ async fn query_security_or_recovery_projection(
         return Err(access_denied_projection());
     }
     let store = Arc::clone(&state.store);
-    let (value, cursor) =
-        tokio::task::spawn_blocking(move || -> Result<(Value, EventCursor), IpcError> {
-            let map_error = |e: StoreError| store_error_to_ipc_error(&e, None);
-            match name.as_str() {
-                "ReadPolicySummary" => {
-                    let mut snapshot = store
-                        .read_policy_summary_snapshot(project_id)
-                        .map_err(map_error)?;
-                    if let Some(guard) = &mut snapshot.value.guard_config {
-                        retain_unverified_guard_health(guard);
-                    }
-                    projection_response(snapshot)
-                }
-                "ReadGuardHealth" => read_guard_health(&store),
-                "InspectRecovery" => {
-                    projection_response(store.inspect_recovery_snapshot().map_err(map_error)?)
-                }
-                _ => Err(invalid_projection()),
+    let (value, cursor) = match name.as_str() {
+        "ReadPolicySummary" => {
+            let mut snapshot = tokio::task::spawn_blocking(move || {
+                store
+                    .read_policy_summary_snapshot(project_id)
+                    .map_err(|e| store_error_to_ipc_error(&e, None))
+            })
+            .await
+            .map_err(|_| internal_ipc_error("Lecture de projection interrompue", None))??;
+            if let Some(guard) = &mut snapshot.value.guard_config {
+                crate::guard_runtime::inspect_live_guard_health(state, guard).await;
             }
-        })
-        .await
-        .map_err(|_| internal_ipc_error("Lecture de projection interrompue", None))??;
+            projection_response(snapshot)?
+        }
+        "ReadGuardHealth" => {
+            let mut snapshot = tokio::task::spawn_blocking(move || {
+                store
+                    .read_policy_summary_snapshot(None)
+                    .map_err(|e| store_error_to_ipc_error(&e, None))
+            })
+            .await
+            .map_err(|_| internal_ipc_error("Lecture de projection interrompue", None))??;
+            let guard_value = if let Some(mut guard) = snapshot.value.guard_config.take() {
+                crate::guard_runtime::inspect_live_guard_health(state, &mut guard).await;
+                Some(json!({
+                    "guard_mode": guard.guard_mode,
+                    "guard_mapping_profile": guard.guard_mapping_profile,
+                    "health_status": guard.health_status,
+                    "negotiated_version": guard.negotiated_version,
+                    "capabilities": guard.capabilities,
+                    "last_health_check_ms": guard.last_health_check_ms,
+                }))
+            } else {
+                None
+            };
+            projection_response(SnapshotProjection {
+                value: guard_value,
+                cursor: snapshot.cursor,
+            })?
+        }
+        "InspectRecovery" => {
+            tokio::task::spawn_blocking(move || -> Result<(Value, EventCursor), IpcError> {
+                let snapshot = store
+                    .inspect_recovery_snapshot()
+                    .map_err(|e| store_error_to_ipc_error(&e, None))?;
+                projection_response(snapshot)
+            })
+            .await
+            .map_err(|_| internal_ipc_error("Lecture de projection interrompue", None))??
+        }
+        _ => return Err(invalid_projection()),
+    };
     Ok(QueryResponse {
         request_id: query.request_id,
         watermark: Some(cursor),
@@ -522,6 +524,106 @@ fn prepare_guard_command(
     ))
 }
 
+fn is_valid_secret_ref_handle(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed != raw {
+        return false;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !(lower.contains("://")
+        || trimmed.contains('@')
+        || trimmed.starts_with("sk-")
+        || trimmed.starts_with("sk_live_")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("xoxb-")
+        || trimmed.starts_with("AKIA"))
+}
+
+fn normalize_guard_transport_alias(
+    config_json: &mut Value,
+    allow_loopback: bool,
+    command_id: CommandId,
+) -> Result<bool, IpcError> {
+    let mut http_transport_alias = false;
+    if let Some(transport_val) = config_json.get_mut("transport")
+        && let Some(transport_str) = transport_val.as_str()
+    {
+        match transport_str {
+            "http" => {
+                if !allow_loopback {
+                    return Err(invalid_security_admin_command(command_id));
+                }
+                http_transport_alias = true;
+                *transport_val = Value::String(String::from("https_tls"));
+            }
+            "https" => {
+                *transport_val = Value::String(String::from("https_tls"));
+            }
+            "unix_socket" => return Err(invalid_security_admin_command(command_id)),
+            _ => {}
+        }
+    }
+    Ok(http_transport_alias)
+}
+
+fn validate_external_guard_config(
+    config: &mut unleash_store::GuardConfigInput,
+    http_transport_alias: bool,
+    allow_loopback: bool,
+    command_id: CommandId,
+) -> Result<(), IpcError> {
+    let invalid = || invalid_security_admin_command(command_id);
+    if !matches!(
+        config.transport,
+        unleash_store::GuardTransport::HttpsTls | unleash_store::GuardTransport::HttpsMtls
+    ) {
+        return Err(invalid());
+    }
+    let Some(raw_ep) = config.endpoint.take() else {
+        return Err(invalid());
+    };
+    let trimmed_ep = raw_ep.trim().to_owned();
+    if trimmed_ep.is_empty()
+        || trimmed_ep.len() > 1024
+        || (config.transport == unleash_store::GuardTransport::HttpsMtls
+            && !trimmed_ep.starts_with("https://"))
+        || (http_transport_alias && !trimmed_ep.starts_with("http://"))
+    {
+        return Err(invalid());
+    }
+    unleash_guard_adapter::GuardAdapterConfig::builder(&trimmed_ep)
+        .allow_loopback_http(allow_loopback)
+        .build()
+        .map_err(|_| invalid())?;
+    config.endpoint = Some(trimmed_ep);
+
+    crate::guard_runtime::parse_mapping_profile(&config.guard_mapping_profile)
+        .map_err(|_| invalid())?;
+
+    if config.guard_mode == unleash_store::GuardPolicyMode::GuardRequired {
+        if config.fallback_policy_ref.is_some() {
+            return Err(invalid());
+        }
+    } else {
+        let fb = config
+            .fallback_policy_ref
+            .as_deref()
+            .map(str::trim)
+            .ok_or_else(invalid)?;
+        if fb != crate::guard_runtime::PREAUTHORIZED_FALLBACK_POLICY_REF {
+            return Err(invalid());
+        }
+        config.fallback_policy_ref = Some(fb.to_owned());
+    }
+    Ok(())
+}
+
 fn prepare_guard_mutation(
     state: &DaemonRuntimeState,
     cmd: &CommandEnvelope,
@@ -529,7 +631,7 @@ fn prepare_guard_mutation(
     caller: CallerAuthority,
 ) -> Result<(AggregateKind, CommandMutation), IpcError> {
     let invalid = || invalid_security_admin_command(cmd.command_id);
-    let payload: ConfigureGuardPayload = serde_json::from_value(raw).map_err(|_| invalid())?;
+    let mut payload: ConfigureGuardPayload = serde_json::from_value(raw).map_err(|_| invalid())?;
     if cmd.project_id.is_some()
         || cmd.aggregate_id != state.authority_generation.as_uuid()
         || !has_only_keys(
@@ -551,18 +653,46 @@ fn prepare_guard_mutation(
     {
         return Err(invalid());
     }
-    let config: unleash_store::GuardConfigInput =
+    let allow_loopback = crate::guard_runtime::allow_loopback_http_guard(state);
+    let http_transport_alias =
+        normalize_guard_transport_alias(&mut payload.config, allow_loopback, cmd.command_id)?;
+    let mut config: unleash_store::GuardConfigInput =
         serde_json::from_value(payload.config).map_err(|_| invalid())?;
     if config.config_id != "default"
-        || config.guard_mode != unleash_store::GuardPolicyMode::BrokerOnly
-        || config.endpoint.is_some()
-        || config.transport != unleash_store::GuardTransport::None
-        || config.secret_ref_id.is_some()
-        || config.fallback_policy_ref.is_some()
-        || config.guard_mapping_profile != "none_accepted"
+        || config.reason.trim().is_empty()
         || config.reason.len() > 1024
+        || !(100..=60_000).contains(&config.evaluate_timeout_ms)
+        || !(5..=3_600).contains(&config.health_check_interval_s)
+        || config.decision_cache_max_age_s > 3_600
     {
         return Err(invalid());
+    }
+    if let Some(ref sref_id) = config.secret_ref_id
+        && !is_valid_secret_ref_handle(sref_id)
+    {
+        return Err(invalid());
+    }
+    match config.guard_mode {
+        unleash_store::GuardPolicyMode::BrokerOnly => {
+            if config.endpoint.is_some()
+                || config.transport != unleash_store::GuardTransport::None
+                || config.secret_ref_id.is_some()
+                || config.fallback_policy_ref.is_some()
+                || config.guard_mapping_profile != "none_accepted"
+                || http_transport_alias
+            {
+                return Err(invalid());
+            }
+        }
+        unleash_store::GuardPolicyMode::GuardRequired
+        | unleash_store::GuardPolicyMode::GuardOptional => {
+            validate_external_guard_config(
+                &mut config,
+                http_transport_alias,
+                allow_loopback,
+                cmd.command_id,
+            )?;
+        }
     }
     Ok((
         AggregateKind::GuardConfig,
@@ -3770,7 +3900,19 @@ async fn handle_resolve_action_approval(
         },
         Vec::new(),
     );
-    run_prepared_command(state, session, prepared).await
+    let receipt = run_prepared_command(state, session, prepared).await?;
+    if receipt.state == ReceiptState::Completed {
+        match decision {
+            ApprovalDecision::Approve => {
+                crate::guard_runtime::spawn_resume_approved_action(state, payload.action_id);
+            }
+            ApprovalDecision::Deny => {
+                crate::guard_runtime::cleanup_denied_action_secrets(state, payload.action_id).await;
+                crate::guard_runtime::dispose_denied_action_intent(state, payload.action_id).await;
+            }
+        }
+    }
+    Ok(receipt)
 }
 
 fn check_evidence_project_ownership(

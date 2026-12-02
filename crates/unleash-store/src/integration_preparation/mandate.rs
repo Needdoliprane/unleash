@@ -9,7 +9,7 @@ use unleash_protocol::{ReasonCode, canonical_sha256, git_integration::PrepareInt
 use uuid::Uuid;
 
 use crate::{
-    DaemonStateRow, GuardPolicyMode, PolicyIsolationMode, StoreConfig, StoreError, SubjectKind,
+    DaemonStateRow, PolicyIsolationMode, StoreConfig, StoreError, SubjectKind,
     commands::ensure_scope_not_frozen_tx,
     policies_secrets::{ensure_subject_not_blocked_tx, read_policy_summary_conn},
     projects_settings::get_project_conn,
@@ -127,10 +127,9 @@ impl Mandate {
             .or(policy.global_policy.as_ref());
         if current_policy.is_none_or(|current| current.policy_version != payload.policy_version)
             || policy.effective_isolation_mode != PolicyIsolationMode::Standard
-            || policy
-                .guard_config
-                .as_ref()
-                .is_some_and(|guard| guard.guard_mode != GuardPolicyMode::BrokerOnly)
+            || policy.guard_config.as_ref().is_some_and(|guard| {
+                crate::broker_writer::validate_external_guard_config_qualified(guard).is_err()
+            })
         {
             return Err(refused("politique locale incompatible ou périmée"));
         }

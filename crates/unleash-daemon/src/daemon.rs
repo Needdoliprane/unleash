@@ -966,6 +966,12 @@ impl UnleashDaemon {
                 &config.provider_fixture_tls_roots,
                 Arc::clone(&config.provider_keyring),
             )?;
+        crate::guard_runtime::register_daemon_options(
+            recovery_row.daemon_instance_id,
+            config.allow_loopback_http_guard,
+            config.terminal_canary_secrets.clone(),
+            Arc::clone(&config.provider_keyring),
+        );
 
         let state = Arc::new(DaemonRuntimeState {
             rendezvous_dir: rdv_dir.clone(),
@@ -1140,6 +1146,7 @@ impl UnleashDaemon {
                 }
                 Err(err) => {
                     let _ = handle.shutdown_graceful("recovery_failed").await;
+                    crate::guard_runtime::cleanup_daemon_state(recovery_row.daemon_instance_id);
                     Err(err)
                 }
             }
@@ -1577,12 +1584,22 @@ fn remove_socket_and_proof(
     Ok(())
 }
 
+struct DaemonGuardCleanupGuard(DaemonInstanceId);
+
+impl Drop for DaemonGuardCleanupGuard {
+    fn drop(&mut self) {
+        crate::guard_runtime::cleanup_daemon_state(self.0);
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Drain, retries et libération ordonnée de l'autorité"
 )]
 fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
     tokio::spawn(async move {
+        let daemon_instance_id = params.state.daemon_instance_id;
+        let _guard_cleanup = DaemonGuardCleanupGuard(daemon_instance_id);
         let mut stop_rx = params.stop_rx;
         let mut resources = ShutdownResources {
             state: Some(params.state),
@@ -1744,6 +1761,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                 .await
             {
                 Ok(()) => {
+                    crate::guard_runtime::cleanup_daemon_state(daemon_instance_id);
                     let Some(report) = stopped_report.clone() else {
                         break;
                     };
@@ -1765,6 +1783,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                     }
                 }
                 Err(ShutdownCleanupError::Failed(error)) => {
+                    crate::guard_runtime::cleanup_daemon_state(daemon_instance_id);
                     cleanup_failure = Some(error.to_string());
                     tracing::error!(error = %error, "Arrêt incomplet ; autorité non acquittée");
                     if let Some(ack) = req.ack {

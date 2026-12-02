@@ -40,6 +40,7 @@ async fn main() -> ExitCode {
         data_root: args.data_root,
         rendezvous_dir: args.rendezvous_dir,
         attach_if_running: args.attach,
+        provider_keyring: unleash_platform::keyring::OsNativeKeyring::detect_default(),
         ..DaemonConfig::default()
     };
 

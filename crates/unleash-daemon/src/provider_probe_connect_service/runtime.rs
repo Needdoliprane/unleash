@@ -5,13 +5,10 @@ use crate::broker_activity::BrokerActivityGuard;
 use crate::ipc::DaemonRuntimeState;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
 use unleash_action_broker::{
-    ActionBroker, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
-    AuthorizationOutcome, BrokerConfig, EffectiveAuthority, EffectsClass, GuardMode,
-    HostIsolationProbe, InitialEffectivePolicy, IsolationMode, IsolationRequirements,
-    LocalAuthorityFallbackPolicy, NormalizedResourceRef, PlatformKeyringSecretStore, ScopeKind,
-    StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
+    ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer, AuthorizationOutcome,
+    EffectiveAuthority, EffectsClass, HostIsolationProbe, IsolationMode, IsolationRequirements,
+    NormalizedResourceRef, PlatformKeyringSecretStore, ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{Fence, LineageFence, ModelPolicy, ReceiptId, ReconcileStrategy};
 use unleash_model_router::{
@@ -63,7 +60,7 @@ async fn run(
         .await
         .map_err(|_| failed("policy_reader_task"))?
         .map_err(|error| {tracing::warn!(stage="policy_reader",code=%error.error_code(),reason=?error.reason_code(),"Connect preparation refused");})?;
-    let initial_policy = initial_policy(c, policy)?;
+    validate_connect_policy_snapshot(c, &policy)?;
     let authority = claim_authority(&claim);
     let control_fence = LineageFence::new(c.authority_generation, c.daemon_epoch, Fence::ZERO);
     let intent = claim_intent(&claim, &authority, control_fence)?;
@@ -73,36 +70,31 @@ async fn run(
         Arc::clone(&activity),
     ));
     let outcome = async {
-    let timer = Arc::new(SystemClockAndTimer::new());
-    let broker = ActionBroker::new_with_policy_snapshot(
-        state.store.config().clock.clone(),
-        timer.clone(),
-        timer,
-        state.store.config().id_generator.clone(),
-        Arc::new(HostIsolationProbe),
-        Arc::new(StrictNoneAcceptedObligationChecker),
-        Arc::new(LocalAuthorityFallbackPolicy::default()),
-        BrokerConfig {
-            current_fence: control_fence,
-            evaluate_timeout: Duration::from_secs(2),
-            health_check_interval: Duration::from_secs(30),
-            cache_max_entries: 1,
-            cache_ttl: Duration::ZERO,
-            canaries_to_redact: vec![],
+    let broker = crate::guard_runtime::build_action_broker_for_executor(
+        crate::guard_runtime::ExecutorBrokerSpec {
+            state,
+            project_id: policy.project_id,
+            policy_revision: policy.policy_revision,
+            scope_revision: policy.scope_revision,
+            policy_digest: policy.policy_digest,
+            isolation_mode: IsolationMode::Standard,
+            fence: control_fence,
+            guard_config: policy.guard_config.as_ref(),
+            isolation_probe: Arc::new(HostIsolationProbe),
+            journal: journal.clone(),
+            canaries_to_redact: Vec::new(),
+            allow_async_approval: false,
         },
-        journal.clone(),
-        initial_policy,
-    ).map_err(|error| {tracing::warn!(stage="policy_initialization",code=%error.error_code(),reason=?error.reason_code(),"Connect preparation refused");})?;
-    let decision = match broker
+    )
+    .await
+    .map_err(|error| {tracing::warn!(stage="policy_initialization",code=%error.error_code(),reason=?error.reason_code(),"Connect preparation refused");})?;
+    let AuthorizationOutcome::Authorized(decision) = broker
         .authorize_action(intent, &authority)
         .await
         .map_err(|error| {tracing::warn!(stage="authorization",code=%error.error_code(),reason=?error.reason_code(),"Connect authorization refused");})?
-    {
-        AuthorizationOutcome::Authorized(decision) => decision,
-        AuthorizationOutcome::ApprovalRequired { .. } => {
-            failed("human_approval_required");
-            return Err(());
-        },
+    else {
+        failed("human_approval_unsupported");
+        return Err(());
     };
     let observation = Arc::new(super::observation::ObservationAdapter {
         store: Arc::clone(&state.store),
@@ -262,10 +254,10 @@ fn failed(stage: &'static str) {
     tracing::warn!(stage, "Connect preparation refused");
 }
 
-fn initial_policy(
+fn validate_connect_policy_snapshot(
     context: &unleash_store::ProviderProbeConnectContext,
-    policy: unleash_store::ProviderConnectPolicySnapshot,
-) -> Result<InitialEffectivePolicy, ()> {
+    policy: &unleash_store::ProviderConnectPolicySnapshot,
+) -> Result<(), ()> {
     let control_fence = LineageFence::new(
         context.authority_generation,
         context.daemon_epoch,
@@ -284,26 +276,5 @@ fn initial_policy(
         failed("policy_executor_profile");
         return Err(());
     }
-    if let Some(guard) = policy.guard_config
-        && (guard.guard_mode != unleash_store::GuardPolicyMode::BrokerOnly
-            || guard.endpoint.is_some()
-            || guard.transport != unleash_store::GuardTransport::None
-            || guard.secret_ref_id.is_some()
-            || guard.fallback_policy_ref.is_some()
-            || guard.guard_mapping_profile != unleash_action_broker::NONE_ACCEPTED_PROFILE_ID)
-    {
-        failed("guard_profile_unqualified");
-        return Err(());
-    }
-    // Absence is the canonical BrokerOnly default. NetworkEgress still requires
-    // Evaluate whenever Guard is configured; no such port is qualified here.
-    Ok(InitialEffectivePolicy {
-        project_id: policy.project_id,
-        policy_revision: policy.policy_revision,
-        scope_revision: policy.scope_revision,
-        policy_digest: policy.policy_digest,
-        isolation_mode: IsolationMode::Standard,
-        guard_mode: GuardMode::BrokerOnly,
-        lineage_fence: policy.control_fence,
-    })
+    Ok(())
 }

@@ -1,5 +1,7 @@
 //! Broker evaluation for a prepared managed provider service.
 
+#[cfg(all(test, target_os = "macos"))]
+use std::time::Duration;
 use std::{
     collections::BTreeSet,
     fs::OpenOptions,
@@ -7,29 +9,27 @@ use std::{
     path::Path,
     process::{Child, ExitStatus},
     sync::{Arc, atomic::Ordering},
-    time::Duration,
 };
 
 use unleash_action_broker::{
-    ActionBroker, ActionBrokerError, ActionIntent, AuthorityLayer, AuthorizationDecision,
-    AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry, BrokerJournalError,
-    BrokerJournalPort, EffectsClass, GuardMode, InitialEffectivePolicy, IsolationBackendStatus,
-    IsolationMode, IsolationProbePort, IsolationRequirements, LocalAuthorityFallbackPolicy,
-    NONE_ACCEPTED_PROFILE_ID, ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
+    ActionBrokerError, ActionIntent, AuthorityLayer, AuthorizationDecision, AuthorizationOutcome,
+    BoxFuture, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort, EffectsClass,
+    IsolationBackendStatus, IsolationMode, IsolationProbePort, IsolationRequirements, ScopeKind,
     compute_effective_authority,
 };
 use unleash_domain::{CommandId, DataLocality, DispatchId, Fence, ModelPolicy, Revision};
 use unleash_platform::{OsProcessIdentity, PlatformError, validate_rendezvous_dir};
 use unleash_process_host::{
-    HostBootstrapSpec, HostControlSecret, ProcessHostError, StrictServiceLaunchObservation,
-    attest_strict_service_launch, inspect_strict_service_launch_plan,
-    probe_strict_service_confinement, store_control_secret,
+    CANARY_SECRETS_FILENAME, HostBootstrapSpec, HostControlSecret, ProcessHostError,
+    StrictServiceLaunchObservation, attest_strict_service_launch,
+    inspect_strict_service_launch_plan, load_canary_secrets, probe_strict_service_confinement,
+    store_control_secret,
 };
 use unleash_protocol::{CommandEnvelope, canonical_sha256};
 use unleash_store::{
-    BrokerEvaluation, BrokerPhase, BrokerPhaseRequest, CallerAuthority, GuardPolicyMode,
-    GuardTransport, PolicyIsolationMode, PolicySummary, ProviderServiceLaunchContext,
-    ProviderServiceLaunchFingerprint, ProviderServiceLaunchPermit, StoreError, UnleashStore,
+    BrokerEvaluation, BrokerPhase, BrokerPhaseRequest, CallerAuthority, PolicyIsolationMode,
+    ProviderServiceLaunchContext, ProviderServiceLaunchFingerprint, ProviderServiceLaunchPermit,
+    StoreError, UnleashStore,
 };
 
 use crate::terminal_host_launcher::{PackagedTerminalHostLauncher, TerminalHostLauncher as _};
@@ -163,6 +163,14 @@ struct OwnedProviderServiceHost {
     dispatch_id: DispatchId,
 }
 
+impl Drop for OwnedProviderServiceHost {
+    fn drop(&mut self) {
+        if let Some(ref canary_path) = self.bootstrap.canaries_secret_path {
+            crate::guard_runtime::secure_remove_canary_file(canary_path);
+        }
+    }
+}
+
 impl OwnedProviderServiceHost {
     /// The durable dispatch for this owned host.
     #[must_use]
@@ -218,7 +226,7 @@ fn spawn_provider_service_host(
     };
     check_clock()?;
     verify_bootstrap(permit.context(), &bootstrap)?;
-    if bootstrap.resource_fence != Fence::new(1) || bootstrap.canaries_secret_path.is_some() {
+    if bootstrap.resource_fence != Fence::new(1) {
         return Err(
             ProviderServiceEvaluationError::Bootstrap(ProcessHostError::InvalidArgument {
                 reason: "service launch requires a fresh control fence and private runtime".into(),
@@ -227,7 +235,30 @@ fn spawn_provider_service_host(
         );
     }
     validate_rendezvous_dir(&bootstrap.runtime_dir)?;
-    if std::fs::read_dir(&bootstrap.runtime_dir)?.next().is_some() {
+    let expected_canary_path = bootstrap.runtime_dir.join(CANARY_SECRETS_FILENAME);
+    let canonical_canary_path = bootstrap
+        .runtime_dir
+        .canonicalize()?
+        .join(CANARY_SECRETS_FILENAME);
+    if let Some(ref canary_path) = bootstrap.canaries_secret_path {
+        if canary_path != &expected_canary_path && canary_path != &canonical_canary_path {
+            return Err(ProviderServiceEvaluationError::Bootstrap(
+                ProcessHostError::InvalidArgument {
+                    reason: "canaries_secret_path must reside inside the private runtime_dir"
+                        .into(),
+                },
+            )
+            .into());
+        }
+        for entry in std::fs::read_dir(&bootstrap.runtime_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path != *canary_path && path != expected_canary_path {
+                return Err(ProviderServiceLaunchError::RuntimeInUse);
+            }
+        }
+        let _ = load_canary_secrets(canary_path)?;
+    } else if std::fs::read_dir(&bootstrap.runtime_dir)?.next().is_some() {
         return Err(ProviderServiceLaunchError::RuntimeInUse);
     }
     let bootstrap_path = bootstrap.runtime_dir.join("bootstrap.json");
@@ -273,19 +304,36 @@ async fn evaluate_with_probe(
     let reader = Arc::clone(&store);
     let original = envelope.clone();
     let actor = caller.clone();
-    let (context, snapshot, probe) =
+    let (context, policy, probe, canaries_to_redact) =
         tokio::task::spawn_blocking(move || -> Result<_, ProviderServiceEvaluationError> {
             let (context, policy) =
                 reader.read_provider_service_launch_evaluation(&original, &actor)?;
-            let snapshot = initial_policy(&context, policy)?;
             verify_bootstrap(&context, &bootstrap)?;
+            let canaries = if let Some(ref path) = bootstrap.canaries_secret_path {
+                let expected = bootstrap.runtime_dir.join(CANARY_SECRETS_FILENAME);
+                let canon = bootstrap
+                    .runtime_dir
+                    .canonicalize()
+                    .ok()
+                    .map(|r| r.join(CANARY_SECRETS_FILENAME));
+                if path != &expected && canon.as_ref() != Some(path) {
+                    return Err(ProviderServiceEvaluationError::Bootstrap(
+                        ProcessHostError::InvalidArgument {
+                            reason: "canaries_secret_path must reside inside runtime_dir".into(),
+                        },
+                    ));
+                }
+                load_canary_secrets(path)?
+            } else {
+                Vec::new()
+            };
             let probe: Arc<dyn IsolationProbePort> = if let Some(probe) = probe_override {
                 probe
             } else {
                 probe_strict_service_confinement(&bootstrap, context.plan.confinement_digest)?;
                 Arc::new(PreparedServiceSeatbeltProbe)
             };
-            Ok((context, snapshot, probe))
+            Ok((context, policy, probe, canaries))
         })
         .await??;
     let intent: ActionIntent =
@@ -316,30 +364,31 @@ async fn evaluate_with_probe(
             allow_cross_repository: false,
         }],
     );
-    let timer = Arc::new(SystemClockAndTimer::new());
-    let broker = ActionBroker::new_with_policy_snapshot(
-        store.config().clock.clone(),
-        timer.clone(),
-        timer,
-        store.config().id_generator.clone(),
+    let isolation_mode = match policy.effective_isolation_mode {
+        PolicyIsolationMode::Standard => IsolationMode::Standard,
+        PolicyIsolationMode::Strict => IsolationMode::Strict,
+    };
+    let broker = crate::guard_runtime::build_action_broker_without_daemon_state(
+        &store,
+        None,
+        None,
+        context.project_id,
+        context.policy_revision,
+        context.scope_revision,
+        context.policy_digest,
+        isolation_mode,
+        context.lineage_fence,
+        policy.guard_config.as_ref(),
         probe,
-        Arc::new(StrictNoneAcceptedObligationChecker),
-        Arc::new(LocalAuthorityFallbackPolicy::default()),
-        BrokerConfig {
-            current_fence: context.lineage_fence,
-            evaluate_timeout: Duration::from_secs(2),
-            health_check_interval: Duration::from_secs(30),
-            cache_max_entries: 1,
-            cache_ttl: Duration::ZERO,
-            canaries_to_redact: vec![],
-        },
         Arc::new(ServiceEvaluationJournal {
-            store,
+            store: Arc::clone(&store),
             envelope,
             caller,
         }),
-        snapshot,
-    )?;
+        canaries_to_redact,
+        false,
+    )
+    .await?;
     Ok(broker.authorize_action(intent, &authority).await?)
 }
 
@@ -401,36 +450,6 @@ fn verify_bootstrap(
         command_digest: observed.command_digest,
         environment_digest: observed.environment_digest,
         confinement_digest: observed.confinement_digest,
-    })
-}
-
-fn initial_policy(
-    context: &ProviderServiceLaunchContext,
-    policy: PolicySummary,
-) -> Result<InitialEffectivePolicy, ActionBrokerError> {
-    if let Some(guard) = policy.guard_config
-        && (guard.guard_mode != GuardPolicyMode::BrokerOnly
-            || guard.endpoint.is_some()
-            || guard.transport != GuardTransport::None
-            || guard.secret_ref_id.is_some()
-            || guard.fallback_policy_ref.is_some()
-            || guard.guard_mapping_profile != NONE_ACCEPTED_PROFILE_ID)
-    {
-        return Err(ActionBrokerError::GuardUnavailable {
-            reason: "Provider service evaluation requires a qualified Guard port".into(),
-        });
-    }
-    Ok(InitialEffectivePolicy {
-        project_id: context.project_id,
-        policy_revision: context.policy_revision,
-        scope_revision: context.scope_revision,
-        policy_digest: context.policy_digest,
-        isolation_mode: match policy.effective_isolation_mode {
-            PolicyIsolationMode::Standard => IsolationMode::Standard,
-            PolicyIsolationMode::Strict => IsolationMode::Strict,
-        },
-        guard_mode: GuardMode::BrokerOnly,
-        lineage_fence: context.lineage_fence,
     })
 }
 

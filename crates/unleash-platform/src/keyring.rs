@@ -4,12 +4,14 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
-use secrecy::SecretString;
+pub use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use unleash_domain::SecretRef;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Nature du backend de coffre de secrets actif.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -361,5 +363,739 @@ impl KeyringPort for UnavailableOsKeyring {
         Err(KeyringError::Unavailable {
             reason: self.reason.clone(),
         })
+    }
+}
+
+const DEFAULT_OS_KEYRING_SERVICE: &str = "ovpt.unleash";
+const MACOS_SECURITY_BIN: &str = "/usr/bin/security";
+const MACOS_KEYCHAIN_B64_PREFIX: &str = "ovpt-b64v1:";
+const LINUX_SECRET_TOOL_BIN: &str = "secret-tool";
+
+/// Sortie capturée d'un outil natif de trousseau OS, avec tampon `stdout` zéroïsé à la destruction.
+///
+/// N'expose jamais le contenu de `stdout` dans `Debug`.
+pub struct KeyringCommandOutput {
+    /// Code de sortie OS du processus.
+    pub exit_code: Option<i32>,
+    /// Flux `stdout` protégé dans `Zeroizing`.
+    pub stdout: Zeroizing<Vec<u8>>,
+    /// Flux `stderr` diagnostique (sans secret attendu).
+    pub stderr: Vec<u8>,
+}
+
+impl fmt::Debug for KeyringCommandOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyringCommandOutput")
+            .field("exit_code", &self.exit_code)
+            .field("stdout", &"[REDACTED]")
+            .field("stderr_len", &self.stderr.len())
+            .finish()
+    }
+}
+
+/// Couture d'exécution d'un utilitaire système de coffre OS, injectable pour tests cross-OS.
+pub trait KeyringCommandRunner: Send + Sync {
+    /// Exécute `program` avec `args` et optionnellement `stdin_bytes` (aucun secret en `argv`).
+    ///
+    /// # Errors
+    /// Retourne `std::io::Error` si le binaire est absent ou si l'E/S de sous-processus échoue.
+    fn run_command(
+        &self,
+        program: &str,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+        required_env: &[(&str, &str)],
+    ) -> Result<KeyringCommandOutput, std::io::Error>;
+}
+
+struct SystemKeyringCommandRunner;
+
+impl KeyringCommandRunner for SystemKeyringCommandRunner {
+    fn run_command(
+        &self,
+        program: &str,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+        required_env: &[(&str, &str)],
+    ) -> Result<KeyringCommandOutput, std::io::Error> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in required_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn()?;
+        if let Some(payload) = stdin_bytes
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let write_res = stdin.write_all(payload).and_then(|()| stdin.flush());
+            drop(stdin);
+            if let Err(err) = write_res
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+        let output = child.wait_with_output()?;
+        Ok(KeyringCommandOutput {
+            exit_code: output.status.code(),
+            stdout: Zeroizing::new(output.stdout),
+            stderr: output.stderr,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OsKeyringDriver {
+    MacosSecurity,
+    LinuxSecretTool { dbus_session_bus_address: String },
+}
+
+/// Adaptateur natif de coffre de secrets OS sans dépendance externe (`REQ-SEC-003`, `INV-029`).
+///
+/// - Sous **macOS** : utilise `/usr/bin/security -i` via `stdin` (encodage hexadécimal `-X`) ;
+///   aucun secret n'apparaît jamais en `argv`.
+/// - Sous **Linux** : utilise `secret-tool` via `stdin` avec contrôle strict de
+///   `DBUS_SESSION_BUS_ADDRESS`.
+pub struct OsNativeKeyring {
+    driver: OsKeyringDriver,
+    service: String,
+    runner: Arc<dyn KeyringCommandRunner>,
+}
+
+impl fmt::Debug for OsNativeKeyring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OsNativeKeyring")
+            .field("backend_kind", &self.backend_kind())
+            .field("service", &self.service)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OsNativeKeyring {
+    /// Détecte le backend trousseau OS réel de la plateforme active ; échoue *fail-closed* via
+    /// [`UnavailableOsKeyring`] si le service OS est absent, non configuré ou verrouillé (`EXT-DIST`).
+    #[must_use]
+    pub fn detect_default() -> Arc<dyn KeyringPort> {
+        #[cfg(target_os = "macos")]
+        {
+            if !std::path::Path::new(MACOS_SECURITY_BIN).is_file() {
+                return Arc::new(UnavailableOsKeyring::new(
+                    "Trousseau OS macOS indisponible (/usr/bin/security absent, EXT-DIST)",
+                ));
+            }
+            let runner = SystemKeyringCommandRunner;
+            match runner.run_command(MACOS_SECURITY_BIN, &["show-keychain-info"], None, &[]) {
+                Ok(out) if out.exit_code == Some(0) => Arc::new(Self::macos_default()),
+                Ok(out) => {
+                    let stderr_lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                    if stderr_lower.contains("locked")
+                        || stderr_lower.contains("interaction is not allowed")
+                    {
+                        Arc::new(UnavailableOsKeyring::new(
+                            "Trousseau OS macOS indisponible ou verrouillé en session courante (EXT-DIST)",
+                        ))
+                    } else {
+                        Arc::new(UnavailableOsKeyring::new(
+                            "Trousseau OS macOS par défaut indisponible (EXT-DIST)",
+                        ))
+                    }
+                }
+                Err(_) => Arc::new(UnavailableOsKeyring::new(
+                    "Trousseau OS macOS indisponible (EXT-DIST)",
+                )),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(dbus) = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+            else {
+                return Arc::new(UnavailableOsKeyring::new(
+                    "Trousseau OS Linux Secret Service indisponible (DBUS_SESSION_BUS_ADDRESS absent, EXT-DIST)",
+                ));
+            };
+            if !binary_on_path(LINUX_SECRET_TOOL_BIN) {
+                return Arc::new(UnavailableOsKeyring::new(
+                    "Trousseau OS Linux Secret Service indisponible (secret-tool absent, EXT-DIST)",
+                ));
+            }
+            Arc::new(Self::linux_default(dbus))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Arc::new(UnavailableOsKeyring::new(
+                "Trousseau OS indisponible sur cette plateforme (EXT-DIST)",
+            ))
+        }
+    }
+
+    /// Construit l'adaptateur macOS système (`/usr/bin/security -i`).
+    #[must_use]
+    pub fn macos_default() -> Self {
+        Self::for_macos_with_runner(Arc::new(SystemKeyringCommandRunner))
+    }
+
+    /// Construit l'adaptateur macOS avec exécuteur injectable pour les tests.
+    #[must_use]
+    pub fn for_macos_with_runner(runner: Arc<dyn KeyringCommandRunner>) -> Self {
+        Self {
+            driver: OsKeyringDriver::MacosSecurity,
+            service: String::from(DEFAULT_OS_KEYRING_SERVICE),
+            runner,
+        }
+    }
+
+    /// Construit l'adaptateur Linux système (`secret-tool`).
+    #[must_use]
+    pub fn linux_default(dbus_session_bus_address: impl Into<String>) -> Self {
+        Self::for_linux_with_runner(
+            dbus_session_bus_address,
+            Arc::new(SystemKeyringCommandRunner),
+        )
+    }
+
+    /// Construit l'adaptateur Linux `secret-tool` avec exécuteur injectable pour les tests.
+    #[must_use]
+    pub fn for_linux_with_runner(
+        dbus_session_bus_address: impl Into<String>,
+        runner: Arc<dyn KeyringCommandRunner>,
+    ) -> Self {
+        Self {
+            driver: OsKeyringDriver::LinuxSecretTool {
+                dbus_session_bus_address: dbus_session_bus_address.into(),
+            },
+            service: String::from(DEFAULT_OS_KEYRING_SERVICE),
+            runner,
+        }
+    }
+
+    fn validate_account(reference: &SecretRef) -> Result<&str, KeyringError> {
+        let key = check_ref_syntax(reference)?;
+        let is_safe_ascii = !key.is_empty()
+            && key.len() <= 256
+            && !key.starts_with('-')
+            && key.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'.' | b'_' | b':' | b'/' | b'-' | b'@' | b'+' | b'=')
+            });
+        if !is_safe_ascii {
+            return Err(KeyringError::InvalidReference(String::from(
+                "Référence de secret contient des caractères interdits pour le trousseau OS",
+            )));
+        }
+        Ok(key)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn binary_on_path(bin_name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin_name).is_file())
+}
+
+fn strip_single_trailing_newline(raw: &mut Zeroizing<Vec<u8>>) {
+    if raw.ends_with(b"\r\n") {
+        let new_len = raw.len().saturating_sub(2);
+        raw.truncate(new_len);
+    } else if raw.ends_with(b"\n") {
+        let new_len = raw.len().saturating_sub(1);
+        raw.truncate(new_len);
+    }
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> Zeroizing<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Zeroizing::new(String::with_capacity(bytes.len().saturating_mul(2)));
+    for &b in bytes {
+        if let Some(&hi) = HEX.get(usize::from(b >> 4)) {
+            out.push(char::from(hi));
+        }
+        if let Some(&lo) = HEX.get(usize::from(b & 0x0f)) {
+            out.push(char::from(lo));
+        }
+    }
+    out
+}
+
+fn base64_encode_zeroizing(bytes: &[u8]) -> Zeroizing<String> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let cap = bytes.len().div_ceil(3).saturating_mul(4);
+    let mut out = Zeroizing::new(String::with_capacity(cap));
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk.first().copied().unwrap_or(0));
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        if let Some(&c0) = ALPHABET.get(((triple >> 18) & 0x3f) as usize) {
+            out.push(char::from(c0));
+        }
+        if let Some(&c1) = ALPHABET.get(((triple >> 12) & 0x3f) as usize) {
+            out.push(char::from(c1));
+        }
+        if chunk.len() > 1 {
+            if let Some(&c2) = ALPHABET.get(((triple >> 6) & 0x3f) as usize) {
+                out.push(char::from(c2));
+            }
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            if let Some(&c3) = ALPHABET.get((triple & 0x3f) as usize) {
+                out.push(char::from(c3));
+            }
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_b64_byte(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode_zeroizing(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyringError> {
+    if input.is_empty() || !input.len().is_multiple_of(4) {
+        return Err(KeyringError::Unavailable {
+            reason: String::from("Encodage base64 macOS invalide retourné par le trousseau"),
+        });
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity((input.len() / 4).saturating_mul(3)));
+    let total_chunks = input.len() / 4;
+    for (idx, chunk) in input.chunks_exact(4).enumerate() {
+        let is_last = idx.saturating_add(1) == total_chunks;
+        let Some(&c0) = chunk.first() else {
+            break;
+        };
+        let Some(&c1) = chunk.get(1) else {
+            break;
+        };
+        let Some(&c2) = chunk.get(2) else {
+            break;
+        };
+        let Some(&c3) = chunk.get(3) else {
+            break;
+        };
+        let v0 = u32::from(
+            decode_b64_byte(c0).ok_or_else(|| KeyringError::Unavailable {
+                reason: String::from("Caractère base64 invalide retourné par le trousseau macOS"),
+            })?,
+        );
+        let v1 = u32::from(
+            decode_b64_byte(c1).ok_or_else(|| KeyringError::Unavailable {
+                reason: String::from("Caractère base64 invalide retourné par le trousseau macOS"),
+            })?,
+        );
+        if c2 == b'=' {
+            if !is_last || c3 != b'=' || (v1 & 0x0f) != 0 {
+                return Err(KeyringError::Unavailable {
+                    reason: String::from("Remplissage base64 macOS invalide"),
+                });
+            }
+            let triple = (v0 << 6) | v1;
+            out.push(u8::try_from((triple >> 4) & 0xff).unwrap_or(0));
+        } else if c3 == b'=' {
+            if !is_last {
+                return Err(KeyringError::Unavailable {
+                    reason: String::from("Remplissage base64 macOS invalide"),
+                });
+            }
+            let v2 = u32::from(
+                decode_b64_byte(c2).ok_or_else(|| KeyringError::Unavailable {
+                    reason: String::from(
+                        "Caractère base64 invalide retourné par le trousseau macOS",
+                    ),
+                })?,
+            );
+            if (v2 & 0x03) != 0 {
+                return Err(KeyringError::Unavailable {
+                    reason: String::from("Remplissage base64 macOS invalide"),
+                });
+            }
+            let triple = (v0 << 12) | (v1 << 6) | v2;
+            out.push(u8::try_from((triple >> 10) & 0xff).unwrap_or(0));
+            out.push(u8::try_from((triple >> 2) & 0xff).unwrap_or(0));
+        } else {
+            let v2 = u32::from(
+                decode_b64_byte(c2).ok_or_else(|| KeyringError::Unavailable {
+                    reason: String::from(
+                        "Caractère base64 invalide retourné par le trousseau macOS",
+                    ),
+                })?,
+            );
+            let v3 = u32::from(
+                decode_b64_byte(c3).ok_or_else(|| KeyringError::Unavailable {
+                    reason: String::from(
+                        "Caractère base64 invalide retourné par le trousseau macOS",
+                    ),
+                })?,
+            );
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+            out.push(u8::try_from((triple >> 16) & 0xff).unwrap_or(0));
+            out.push(u8::try_from((triple >> 8) & 0xff).unwrap_or(0));
+            out.push(u8::try_from(triple & 0xff).unwrap_or(0));
+        }
+    }
+    Ok(out)
+}
+
+fn map_macos_failure(code: Option<i32>, stderr: &[u8]) -> KeyringError {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if code == Some(44)
+        || text.contains("could not be found")
+        || text.contains("errsecitemnotfound")
+    {
+        return KeyringError::NotFound;
+    }
+    if code == Some(36)
+        || code == Some(51)
+        || text.contains("locked")
+        || text.contains("interaction is not allowed")
+        || text.contains("passphrase")
+    {
+        return KeyringError::Locked;
+    }
+    if text.contains("denied")
+        || text.contains("permission")
+        || text.contains("not permitted")
+        || text.contains("errsecauthfailed")
+    {
+        return KeyringError::AccessDenied {
+            reason: String::from("Accès refusé par le trousseau macOS"),
+        };
+    }
+    KeyringError::Unavailable {
+        reason: String::from("Échec d'accès au trousseau OS macOS"),
+    }
+}
+
+fn map_linux_failure(code: Option<i32>, stderr: &[u8], lookup_semantics: bool) -> KeyringError {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if text.contains("locked")
+        || text.contains("unlock")
+        || text.contains("interaction is not allowed")
+    {
+        return KeyringError::Locked;
+    }
+    if text.contains("denied") || text.contains("permission") || text.contains("refused") {
+        return KeyringError::AccessDenied {
+            reason: String::from("Accès refusé par Secret Service Linux"),
+        };
+    }
+    if text.contains("dbus")
+        || text.contains("d-bus")
+        || text.contains("autolaunch")
+        || text.contains("cannot connect")
+        || text.contains("no such interface")
+    {
+        return KeyringError::Unavailable {
+            reason: String::from("Bus D-Bus / Secret Service Linux indisponible"),
+        };
+    }
+    if lookup_semantics && code == Some(1) && text.trim().is_empty() {
+        return KeyringError::NotFound;
+    }
+    if text.contains("not found") || text.contains("no such") {
+        return KeyringError::NotFound;
+    }
+    KeyringError::Unavailable {
+        reason: String::from("Échec d'accès au Secret Service Linux"),
+    }
+}
+
+fn encode_secret_from_zeroizing(mut raw: Zeroizing<Vec<u8>>) -> Result<SecretString, KeyringError> {
+    let s = std::str::from_utf8(raw.as_slice()).map_err(|_| KeyringError::Unavailable {
+        reason: String::from("Secret retourné par le trousseau OS non UTF-8"),
+    })?;
+    let mut owned = Zeroizing::new(String::with_capacity(s.len()));
+    owned.push_str(s);
+    raw.zeroize();
+    Ok(SecretString::from(std::mem::take(&mut *owned)))
+}
+
+fn require_dbus_address(raw: &str) -> Result<&str, KeyringError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(KeyringError::Unavailable {
+            reason: String::from("DBUS_SESSION_BUS_ADDRESS absent ou vide (EXT-DIST)"),
+        });
+    }
+    Ok(trimmed)
+}
+
+impl KeyringPort for OsNativeKeyring {
+    fn backend_kind(&self) -> KeyringBackendKind {
+        match self.driver {
+            OsKeyringDriver::MacosSecurity => KeyringBackendKind::MacosKeychain,
+            OsKeyringDriver::LinuxSecretTool { .. } => KeyringBackendKind::LinuxSecretService,
+        }
+    }
+
+    fn store(&self, reference: &SecretRef, mut secret: SecretString) -> Result<(), KeyringError> {
+        let account = match Self::validate_account(reference) {
+            Ok(a) => a,
+            Err(err) => {
+                secret.zeroize();
+                return Err(err);
+            }
+        };
+        if secret.expose_secret().is_empty() || secret.expose_secret().contains('\0') {
+            secret.zeroize();
+            return Err(KeyringError::InvalidReference(String::from(
+                "Valeur secrète vide ou contenant un octet nul interdite",
+            )));
+        }
+
+        let res = match &self.driver {
+            OsKeyringDriver::MacosSecurity => {
+                // Encodage ASCII strict mono-ligne (`ovpt-b64v1:<base64>`) afin que `/usr/bin/security -w`
+                // ne bascule jamais en sortie hexadécimale ambiguë sur multi-ligne / non-ASCII / clé hex.
+                let b64_secret = base64_encode_zeroizing(secret.expose_secret().as_bytes());
+                let wrapped = Zeroizing::new(format!(
+                    "{MACOS_KEYCHAIN_B64_PREFIX}{}",
+                    b64_secret.as_str()
+                ));
+                let hex_secret = hex_encode_lower(wrapped.as_bytes());
+                let script = Zeroizing::new(format!(
+                    "add-generic-password -U -a {account} -s {} -X {}\n",
+                    self.service,
+                    hex_secret.as_str(),
+                ));
+                let out = self
+                    .runner
+                    .run_command(MACOS_SECURITY_BIN, &["-i"], Some(script.as_bytes()), &[])
+                    .map_err(|err| KeyringError::Unavailable {
+                        reason: format!("Trousseau OS macOS indisponible : {}", err.kind()),
+                    })?;
+                if out.exit_code == Some(0) {
+                    Ok(())
+                } else {
+                    Err(map_macos_failure(out.exit_code, &out.stderr))
+                }
+            }
+            OsKeyringDriver::LinuxSecretTool {
+                dbus_session_bus_address,
+            } => {
+                let dbus = require_dbus_address(dbus_session_bus_address)?;
+                let label = format!("OVPT Unleash ({account})");
+                let out = self
+                    .runner
+                    .run_command(
+                        LINUX_SECRET_TOOL_BIN,
+                        &[
+                            "store",
+                            "--label",
+                            &label,
+                            "service",
+                            &self.service,
+                            "account",
+                            account,
+                        ],
+                        Some(secret.expose_secret().as_bytes()),
+                        &[("DBUS_SESSION_BUS_ADDRESS", dbus)],
+                    )
+                    .map_err(|err| KeyringError::Unavailable {
+                        reason: format!("Secret Service Linux indisponible : {}", err.kind()),
+                    })?;
+                if out.exit_code == Some(0) {
+                    Ok(())
+                } else {
+                    Err(map_linux_failure(out.exit_code, &out.stderr, false))
+                }
+            }
+        };
+        secret.zeroize();
+        res
+    }
+
+    fn load(&self, reference: &SecretRef) -> Result<SecretString, KeyringError> {
+        let account = Self::validate_account(reference)?;
+        match &self.driver {
+            OsKeyringDriver::MacosSecurity => {
+                let script = Zeroizing::new(format!(
+                    "find-generic-password -a {account} -s {} -w\n",
+                    self.service,
+                ));
+                let mut out = self
+                    .runner
+                    .run_command(MACOS_SECURITY_BIN, &["-i"], Some(script.as_bytes()), &[])
+                    .map_err(|err| KeyringError::Unavailable {
+                        reason: format!("Trousseau OS macOS indisponible : {}", err.kind()),
+                    })?;
+                if out.exit_code != Some(0) {
+                    return Err(map_macos_failure(out.exit_code, &out.stderr));
+                }
+                strip_single_trailing_newline(&mut out.stdout);
+                if let Some(b64_payload) = out
+                    .stdout
+                    .as_slice()
+                    .strip_prefix(MACOS_KEYCHAIN_B64_PREFIX.as_bytes())
+                {
+                    let decoded = base64_decode_zeroizing(b64_payload)?;
+                    out.stdout.zeroize();
+                    encode_secret_from_zeroizing(decoded)
+                } else {
+                    encode_secret_from_zeroizing(out.stdout)
+                }
+            }
+            OsKeyringDriver::LinuxSecretTool {
+                dbus_session_bus_address,
+            } => {
+                let dbus = require_dbus_address(dbus_session_bus_address)?;
+                let mut out = self
+                    .runner
+                    .run_command(
+                        LINUX_SECRET_TOOL_BIN,
+                        &["lookup", "service", &self.service, "account", account],
+                        None,
+                        &[("DBUS_SESSION_BUS_ADDRESS", dbus)],
+                    )
+                    .map_err(|err| KeyringError::Unavailable {
+                        reason: format!("Secret Service Linux indisponible : {}", err.kind()),
+                    })?;
+                if out.exit_code != Some(0) {
+                    return Err(map_linux_failure(out.exit_code, &out.stderr, true));
+                }
+                strip_single_trailing_newline(&mut out.stdout);
+                if let Some(b64_payload) = out
+                    .stdout
+                    .as_slice()
+                    .strip_prefix(MACOS_KEYCHAIN_B64_PREFIX.as_bytes())
+                {
+                    let decoded = base64_decode_zeroizing(b64_payload)?;
+                    out.stdout.zeroize();
+                    encode_secret_from_zeroizing(decoded)
+                } else {
+                    encode_secret_from_zeroizing(out.stdout)
+                }
+            }
+        }
+    }
+
+    fn delete(&self, reference: &SecretRef) -> Result<(), KeyringError> {
+        let account = Self::validate_account(reference)?;
+        match &self.driver {
+            OsKeyringDriver::MacosSecurity => {
+                let script = Zeroizing::new(format!(
+                    "delete-generic-password -a {account} -s {}\n",
+                    self.service,
+                ));
+                let out = self
+                    .runner
+                    .run_command(MACOS_SECURITY_BIN, &["-i"], Some(script.as_bytes()), &[])
+                    .map_err(|err| KeyringError::Unavailable {
+                        reason: format!("Trousseau OS macOS indisponible : {}", err.kind()),
+                    })?;
+                if out.exit_code == Some(0) {
+                    Ok(())
+                } else {
+                    Err(map_macos_failure(out.exit_code, &out.stderr))
+                }
+            }
+            OsKeyringDriver::LinuxSecretTool {
+                dbus_session_bus_address,
+            } => {
+                let dbus = require_dbus_address(dbus_session_bus_address)?;
+                match self.status(reference)? {
+                    SecretStatus::Missing => return Err(KeyringError::NotFound),
+                    SecretStatus::Locked => return Err(KeyringError::Locked),
+                    SecretStatus::Present => {}
+                }
+                let out = self
+                    .runner
+                    .run_command(
+                        LINUX_SECRET_TOOL_BIN,
+                        &["clear", "service", &self.service, "account", account],
+                        None,
+                        &[("DBUS_SESSION_BUS_ADDRESS", dbus)],
+                    )
+                    .map_err(|err| KeyringError::Unavailable {
+                        reason: format!("Secret Service Linux indisponible : {}", err.kind()),
+                    })?;
+                if out.exit_code == Some(0) {
+                    Ok(())
+                } else {
+                    Err(map_linux_failure(out.exit_code, &out.stderr, false))
+                }
+            }
+        }
+    }
+
+    fn status(&self, reference: &SecretRef) -> Result<SecretStatus, KeyringError> {
+        let account = Self::validate_account(reference)?;
+        match &self.driver {
+            OsKeyringDriver::MacosSecurity => {
+                // Intentionnellement SANS `-w` ni `-g` : vérifie la présence sans lire le secret.
+                let script = Zeroizing::new(format!(
+                    "find-generic-password -a {account} -s {}\n",
+                    self.service,
+                ));
+                let out = self
+                    .runner
+                    .run_command(MACOS_SECURITY_BIN, &["-i"], Some(script.as_bytes()), &[])
+                    .map_err(|err| KeyringError::Unavailable {
+                        reason: format!("Trousseau OS macOS indisponible : {}", err.kind()),
+                    })?;
+                if out.exit_code == Some(0) {
+                    return Ok(SecretStatus::Present);
+                }
+                match map_macos_failure(out.exit_code, &out.stderr) {
+                    KeyringError::NotFound => Ok(SecretStatus::Missing),
+                    KeyringError::Locked => Ok(SecretStatus::Locked),
+                    other => Err(other),
+                }
+            }
+            OsKeyringDriver::LinuxSecretTool {
+                dbus_session_bus_address,
+            } => {
+                let dbus = require_dbus_address(dbus_session_bus_address)?;
+                let out = self
+                    .runner
+                    .run_command(
+                        LINUX_SECRET_TOOL_BIN,
+                        &[
+                            "search",
+                            "--all",
+                            "service",
+                            &self.service,
+                            "account",
+                            account,
+                        ],
+                        None,
+                        &[("DBUS_SESSION_BUS_ADDRESS", dbus)],
+                    )
+                    .map_err(|err| KeyringError::Unavailable {
+                        reason: format!("Secret Service Linux indisponible : {}", err.kind()),
+                    })?;
+                if out.exit_code == Some(0) {
+                    return Ok(SecretStatus::Present);
+                }
+                match map_linux_failure(out.exit_code, &out.stderr, true) {
+                    KeyringError::NotFound => Ok(SecretStatus::Missing),
+                    KeyringError::Locked => Ok(SecretStatus::Locked),
+                    other => Err(other),
+                }
+            }
+        }
     }
 }

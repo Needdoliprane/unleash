@@ -119,6 +119,7 @@ jobs:
             --skip ::daemon_before_renewal_handshake \
             --skip ::daemon_after_renewal_handshake \
             --skip ::resize_worker \
+            --skip ::w3b_process_host_driver \
             --skip c5_eof_tracker_fixture \
             --skip listener_fixture_child \
             --skip connection_fixture_child | tee "$RUNNER_TEMP/fixture-tests.log"

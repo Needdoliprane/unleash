@@ -3,17 +3,14 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::json;
 use unleash_action_broker::{
     ActionBroker, ActionBrokerError, ActionExecutionFailure, ActionExecutionResult,
     ActionExecutorPort, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
-    AuthorizationDecision, AuthorizationOutcome, BoxFuture, BrokerConfig, EffectiveAuthority,
-    EffectsClass, GuardMode, HostIsolationProbe, InitialEffectivePolicy, IsolationMode,
-    IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
-    PlatformKeyringSecretStore, ResolvedSecret, ScopeKind, StrictNoneAcceptedObligationChecker,
-    SystemClockAndTimer, compute_effective_authority,
+    AuthorizationDecision, AuthorizationOutcome, BoxFuture, EffectiveAuthority, EffectsClass,
+    HostIsolationProbe, IsolationMode, IsolationRequirements, NormalizedResourceRef,
+    PlatformKeyringSecretStore, ResolvedSecret, ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{ActionState, DataLocality, DispatchId, ModelPolicy, ReconcileStrategy};
 use unleash_harness::contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule};
@@ -197,16 +194,17 @@ async fn dispatch(
         secret_refs: Vec::new(),
         provenance: ActionProvenance::EngineInternal,
     };
-    let broker = action_broker(state, reservation)?;
+    let broker = action_broker(state, reservation).await?;
     let AuthorizationOutcome::Authorized(decision) = broker
         .authorize_action(intent, &authority)
         .await
         .map_err(|error| error.to_ipc_error(None))?
     else {
-        return Err(IpcError::from_reason(
-            ReasonCode::GuardApprovalRequired,
-            "La préparation requiert une approbation",
-        ));
+        return Err(ActionBrokerError::GuardApprovalUnsupported {
+            reason: "La préparation d'intégration ne prend pas en charge l'approbation asynchrone"
+                .into(),
+        }
+        .to_ipc_error(None));
     };
     let executor = WorktreeExecutor {
         store: Arc::clone(&state.store),
@@ -234,40 +232,36 @@ async fn dispatch(
     Ok(receipt.dispatch_id)
 }
 
-fn action_broker(
+async fn action_broker(
     state: &Arc<DaemonRuntimeState>,
     reservation: &IntegrationWorktreeReservation,
 ) -> Result<ActionBroker, IpcError> {
     let (project, scope_revision, policy_revision) = reservation.authority();
     let fence = reservation.fence();
-    let timer = Arc::new(SystemClockAndTimer::new());
-    ActionBroker::new_with_policy_snapshot(
-        Arc::clone(&state.store.config().clock),
-        timer.clone(),
-        timer,
-        Arc::clone(&state.store.config().id_generator),
-        Arc::new(HostIsolationProbe),
-        Arc::new(StrictNoneAcceptedObligationChecker),
-        Arc::new(LocalAuthorityFallbackPolicy::default()),
-        BrokerConfig {
-            current_fence: fence,
-            evaluate_timeout: Duration::from_secs(2),
-            health_check_interval: Duration::from_secs(30),
-            cache_max_entries: 1,
-            cache_ttl: Duration::ZERO,
-            canaries_to_redact: Vec::new(),
-        },
-        Arc::new(SqliteBrokerJournal::new(state)),
-        InitialEffectivePolicy {
+    let store = Arc::clone(&state.store);
+    let policy =
+        tokio::task::spawn_blocking(move || store.read_policy_summary_snapshot(Some(project)))
+            .await
+            .map_err(|_| interrupted())?
+            .map_err(|error| map_preparation_error(&error))?
+            .value;
+    crate::guard_runtime::build_action_broker_for_executor(
+        crate::guard_runtime::ExecutorBrokerSpec {
+            state,
             project_id: Some(project),
             policy_revision,
             scope_revision,
             policy_digest: reservation.policy_digest(),
             isolation_mode: IsolationMode::Standard,
-            guard_mode: GuardMode::BrokerOnly,
-            lineage_fence: fence,
+            fence,
+            guard_config: policy.guard_config.as_ref(),
+            isolation_probe: Arc::new(HostIsolationProbe),
+            journal: Arc::new(SqliteBrokerJournal::new(state)),
+            canaries_to_redact: Vec::new(),
+            allow_async_approval: false,
         },
     )
+    .await
     .map_err(|error| error.to_ipc_error(None))
 }
 

@@ -1,0 +1,1074 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Runtime AI-Guard wiring, policy-bound [`ActionBroker`] construction,
+//! human-approval resumption, and session canary lifecycle helpers (`SEC-003`, `SEC-001`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use rusqlite::OptionalExtension as _;
+use serde::Deserialize;
+use unleash_action_broker::guard_port::DEFAULT_EVALUATE_TIMEOUT_MS;
+use unleash_action_broker::{
+    ActionBroker, ActionBrokerError, BrokerConfig, BrokerJournalPort, ExecutorKind,
+    GUARD_PORT_PROTOCOL_VERSION, GuardHealthStatus as BrokerGuardHealthStatus, GuardMappingProfile,
+    GuardMode, GuardPort, InitialEffectivePolicy, IsolationMode, IsolationProbePort,
+    LocalAuthorityFallbackPolicy, NONE_ACCEPTED_PROFILE_ID, NegotiateCapabilitiesRequest,
+    StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
+};
+use unleash_domain::{
+    ActionId, DaemonInstanceId, LineageFence, ProjectId, Revision, SecretRef, Sha256Digest,
+    TerminalId,
+};
+use unleash_guard_adapter::{GuardAdapterConfig, HttpGuardAdapter};
+use unleash_platform::KeyringPort;
+use unleash_platform::keyring::{ExposeSecret as _, SecretString};
+use unleash_store::{
+    GuardConfigRecord, GuardHealthStatus as StoreGuardHealthStatus, GuardPolicyMode,
+    GuardTransport, UnleashStore,
+};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::ipc::DaemonRuntimeState;
+
+/// Canonical preauthorized local fallback policy reference allowed under `GuardOptional`.
+pub(crate) const PREAUTHORIZED_FALLBACK_POLICY_REF: &str = "policy.local.fallback.v1";
+
+/// Versioned Guard mapping profile that accepts human-approval deferrals (`RequireApproval`).
+pub(crate) const APPROVAL_V1_PROFILE_ID: &str = "unleash.guard_mapping.approval_v1";
+
+const MAX_RETAINED_RAW_TERMINAL_ARGS: usize = 512;
+
+#[derive(Default)]
+struct DaemonGuardState {
+    allow_loopback_http_guard: bool,
+    terminal_canary_secrets: Vec<SecretString>,
+    keyring: Option<Arc<dyn KeyringPort>>,
+    raw_terminal_args: BTreeMap<TerminalId, Zeroizing<Vec<String>>>,
+    raw_terminal_args_order: VecDeque<TerminalId>,
+    terminal_canary_files: BTreeMap<TerminalId, PathBuf>,
+}
+
+static DAEMON_STATES: OnceLock<Mutex<BTreeMap<DaemonInstanceId, DaemonGuardState>>> =
+    OnceLock::new();
+
+fn states_lock() -> std::sync::MutexGuard<'static, BTreeMap<DaemonInstanceId, DaemonGuardState>> {
+    DAEMON_STATES
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Registers per-daemon runtime options derived strictly from trusted startup [`crate::DaemonConfig`].
+pub(crate) fn register_daemon_options(
+    daemon_id: DaemonInstanceId,
+    allow_loopback_http_guard: bool,
+    terminal_canary_secrets: Vec<SecretString>,
+    keyring: Arc<dyn KeyringPort>,
+) {
+    let mut map = states_lock();
+    let entry = map.entry(daemon_id).or_default();
+    entry.allow_loopback_http_guard = allow_loopback_http_guard;
+    entry.terminal_canary_secrets = terminal_canary_secrets;
+    entry.keyring = Some(keyring);
+}
+
+/// Resolves trusted daemon runtime Guard options (`allow_loopback_http_guard`, active [`KeyringPort`])
+/// associated with `store`'s active `daemon_state` when started via `UnleashDaemon::start`.
+pub(crate) fn lookup_daemon_options_for_store(
+    store: &UnleashStore,
+) -> (bool, Option<Arc<dyn KeyringPort>>) {
+    let Ok(Some(raw_id)) = store.read_snapshot(|conn, _| {
+        conn.query_row(
+            "SELECT daemon_instance_id FROM daemon_state WHERE singleton = 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(unleash_store::StoreError::from_rusqlite)
+    }) else {
+        return (false, None);
+    };
+    let Ok(daemon_id) = raw_id.parse::<DaemonInstanceId>() else {
+        return (false, None);
+    };
+    let map = states_lock();
+    if let Some(entry) = map.get(&daemon_id) {
+        (entry.allow_loopback_http_guard, entry.keyring.clone())
+    } else {
+        (false, None)
+    }
+}
+
+/// Returns whether explicit loopback `http://` Guard endpoints are enabled for this daemon.
+#[must_use]
+pub(crate) fn allow_loopback_http_guard(state: &DaemonRuntimeState) -> bool {
+    states_lock()
+        .get(&state.daemon_instance_id)
+        .is_some_and(|s| s.allow_loopback_http_guard)
+}
+
+/// Returns the configured terminal canary secrets for this daemon.
+#[must_use]
+pub(crate) fn terminal_canary_secrets(state: &DaemonRuntimeState) -> Vec<SecretString> {
+    states_lock()
+        .get(&state.daemon_instance_id)
+        .map(|s| s.terminal_canary_secrets.clone())
+        .unwrap_or_default()
+}
+
+/// Returns raw canary secret values for `canaries.secret` generation and `SQLite` arg redaction.
+#[must_use]
+pub(crate) fn active_terminal_canary_strings(state: &DaemonRuntimeState) -> Vec<String> {
+    terminal_canary_secrets(state)
+        .into_iter()
+        .map(|s| s.expose_secret().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Retains raw terminal CLI arguments in volatile daemon memory only for one-shot process launch.
+pub(crate) fn store_raw_terminal_arguments(
+    state: &DaemonRuntimeState,
+    terminal_id: TerminalId,
+    args: Vec<String>,
+) {
+    let mut map = states_lock();
+    let entry = map.entry(state.daemon_instance_id).or_default();
+    if entry.raw_terminal_args.contains_key(&terminal_id) {
+        entry
+            .raw_terminal_args_order
+            .retain(|id| *id != terminal_id);
+        let _ = entry.raw_terminal_args.remove(&terminal_id);
+    }
+    while entry.raw_terminal_args_order.len() >= MAX_RETAINED_RAW_TERMINAL_ARGS {
+        let Some(oldest) = entry.raw_terminal_args_order.pop_front() else {
+            break;
+        };
+        let _ = entry.raw_terminal_args.remove(&oldest);
+    }
+    entry.raw_terminal_args_order.push_back(terminal_id);
+    entry
+        .raw_terminal_args
+        .insert(terminal_id, Zeroizing::new(args));
+}
+
+/// Takes and clears the raw CLI arguments retained for `terminal_id`.
+#[must_use]
+pub(crate) fn take_raw_terminal_arguments(
+    state: &DaemonRuntimeState,
+    terminal_id: TerminalId,
+) -> Option<Vec<String>> {
+    let mut map = states_lock();
+    let entry = map.get_mut(&state.daemon_instance_id)?;
+    entry
+        .raw_terminal_args_order
+        .retain(|id| *id != terminal_id);
+    entry
+        .raw_terminal_args
+        .remove(&terminal_id)
+        .map(|mut zeroized| std::mem::take(&mut *zeroized))
+}
+
+/// Registers an active `canaries.secret` file for deterministic cleanup on session teardown or shutdown.
+pub(crate) fn register_canary_file(
+    state: &DaemonRuntimeState,
+    terminal_id: TerminalId,
+    path: PathBuf,
+) {
+    let mut map = states_lock();
+    let entry = map.entry(state.daemon_instance_id).or_default();
+    if let Some(prev) = entry.terminal_canary_files.insert(terminal_id, path)
+        && Some(&prev) != entry.terminal_canary_files.get(&terminal_id)
+    {
+        secure_remove_canary_file(&prev);
+    }
+}
+
+/// Removes and scrubs any volatile raw arguments or `canaries.secret` file bound to `terminal_id`.
+pub(crate) fn cleanup_terminal_session_secrets(
+    state: &DaemonRuntimeState,
+    terminal_id: TerminalId,
+) {
+    cleanup_terminal_session_secrets_for_daemon(state.daemon_instance_id, terminal_id);
+}
+
+fn cleanup_terminal_session_secrets_for_daemon(
+    daemon_id: DaemonInstanceId,
+    terminal_id: TerminalId,
+) {
+    let path = {
+        let mut map = states_lock();
+        if let Some(entry) = map.get_mut(&daemon_id) {
+            entry
+                .raw_terminal_args_order
+                .retain(|id| *id != terminal_id);
+            let _ = entry.raw_terminal_args.remove(&terminal_id);
+            entry.terminal_canary_files.remove(&terminal_id)
+        } else {
+            None
+        }
+    };
+    if let Some(path) = path {
+        secure_remove_canary_file(&path);
+    }
+}
+
+/// Cleans up volatile raw terminal arguments and any canary file bound to a denied `action_id`.
+pub(crate) async fn cleanup_denied_action_secrets(
+    state: &Arc<DaemonRuntimeState>,
+    action_id: ActionId,
+) {
+    let store = Arc::clone(&state.store);
+    let found = tokio::task::spawn_blocking(move || {
+        store.read_snapshot(move |conn, _| {
+            conn.query_row(
+                "SELECT terminal_id FROM terminal_allocations WHERE action_id = ?1",
+                [action_id.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(unleash_store::StoreError::from_rusqlite)
+        })
+    })
+    .await;
+    if let Ok(Ok(Some(raw_tid))) = found
+        && let Ok(tid) = raw_tid.parse::<TerminalId>()
+    {
+        cleanup_terminal_session_secrets(state, tid);
+    }
+}
+
+/// Disposes any pending pre-dispatch intent bound to a human-denied `action_id`
+/// so subsequent control, input, renewal, or release operations are never wedged.
+pub(crate) async fn dispose_denied_action_intent(
+    state: &Arc<DaemonRuntimeState>,
+    action_id: ActionId,
+) {
+    let store = Arc::clone(&state.store);
+    let cursor = tokio::task::spawn_blocking(move || {
+        if let Ok(Some(record)) = store.inspect_terminal_renewal_action(action_id)
+            && record.state
+                == unleash_store::terminal_allocations::terminal_renewal_types::TerminalRenewalState::Prepared
+            && record.dispatch_id.is_none()
+        {
+            return store.dispose_undispatched_terminal_renewal(action_id, record.context_digest);
+        }
+        Ok(None)
+    })
+    .await;
+    if let Ok(Ok(Some(cursor))) = cursor {
+        crate::ipc::publish_committed_events_ordered(
+            state,
+            cursor.stream_id,
+            cursor.sequence.as_u64(),
+            1,
+            &[],
+        )
+        .await;
+    }
+}
+
+/// Cleans up all retained volatile secrets and `canaries.secret` files when a daemon shuts down.
+pub(crate) fn cleanup_daemon_state(daemon_id: DaemonInstanceId) {
+    let paths = {
+        let mut map = states_lock();
+        if let Some(mut entry) = map.remove(&daemon_id) {
+            entry.terminal_canary_secrets.clear();
+            entry.keyring = None;
+            entry.raw_terminal_args_order.clear();
+            entry.raw_terminal_args.clear();
+            entry
+                .terminal_canary_files
+                .into_values()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+    };
+    for path in paths {
+        secure_remove_canary_file(&path);
+    }
+}
+
+/// Best-effort scrubbing and unlink of a private regular `canaries.secret` file.
+pub(crate) fn secure_remove_canary_file(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    let len = usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024);
+    if len > 0
+        && let Ok(mut file) = OpenOptions::new().write(true).open(path)
+    {
+        let zeros = vec![0_u8; len];
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.write_all(&zeros);
+        let _ = file.sync_data();
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Parses and strictly closes supported `guard_mapping_profile` identifiers (`Q-04`, `SEC-003`).
+///
+/// # Errors
+/// Returns a static diagnostic string (without echoing user input) for unknown profiles.
+pub(crate) fn parse_mapping_profile(raw: &str) -> Result<GuardMappingProfile, &'static str> {
+    match raw {
+        "none_accepted" | NONE_ACCEPTED_PROFILE_ID => Ok(GuardMappingProfile::NoneAccepted),
+        APPROVAL_V1_PROFILE_ID => Ok(GuardMappingProfile::Qualified {
+            profile_id: APPROVAL_V1_PROFILE_ID.to_owned(),
+            version: 1,
+            supported_obligations: BTreeSet::new(),
+            supports_remote_approval: true,
+        }),
+        _ => Err("profil de mapping AI-Guard inconnu ou non qualifié"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuardHttpCredentialBundle {
+    bearer_token: Option<String>,
+    hmac_key: Option<String>,
+}
+
+impl Drop for GuardHttpCredentialBundle {
+    fn drop(&mut self) {
+        if let Some(ref mut bearer) = self.bearer_token {
+            bearer.zeroize();
+        }
+        if let Some(ref mut key) = self.hmac_key {
+            key.zeroize();
+        }
+    }
+}
+
+async fn resolve_guard_secret(
+    store: &Arc<UnleashStore>,
+    keyring: &Arc<dyn KeyringPort>,
+    secret_ref_id: &str,
+) -> Result<(Option<SecretString>, Option<SecretString>), ActionBrokerError> {
+    let store_ref = Arc::clone(store);
+    let ref_id = secret_ref_id.to_owned();
+    let row: Option<(String, String)> = tokio::task::spawn_blocking(move || {
+        store_ref.read_snapshot(move |conn, _| {
+            conn.query_row(
+                "SELECT opaque_secret_ref, status FROM secret_references WHERE secret_ref_id = ?1",
+                [ref_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(unleash_store::StoreError::from_rusqlite)
+        })
+    })
+    .await
+    .map_err(|_| ActionBrokerError::GuardUnavailable {
+        reason: "Lecture de référence secrète AI-Guard interrompue".into(),
+    })?
+    .map_err(|_| ActionBrokerError::GuardUnavailable {
+        reason: "Lecture de référence secrète AI-Guard indisponible".into(),
+    })?;
+
+    let Some((opaque_ref, status)) = row else {
+        return Err(ActionBrokerError::GuardUnavailable {
+            reason: "Référence secrète AI-Guard introuvable".into(),
+        });
+    };
+    if status != "active" {
+        return Err(ActionBrokerError::GuardUnavailable {
+            reason: "Référence secrète AI-Guard inactive ou révoquée".into(),
+        });
+    }
+    let secret_ref =
+        SecretRef::new(&opaque_ref).map_err(|_| ActionBrokerError::GuardUnavailable {
+            reason: "Référence secrète AI-Guard invalide".into(),
+        })?;
+    let mut loaded =
+        keyring
+            .load(&secret_ref)
+            .map_err(|_| ActionBrokerError::GuardUnavailable {
+                reason: "Secret d'authentification AI-Guard indisponible dans le coffre".into(),
+            })?;
+
+    let trimmed_len = loaded.expose_secret().trim().len();
+    if trimmed_len == 0 {
+        loaded.zeroize();
+        return Err(ActionBrokerError::GuardUnavailable {
+            reason: "Secret d'authentification AI-Guard vide".into(),
+        });
+    }
+    if loaded.expose_secret().trim_start().starts_with('{') {
+        let mut parsed: GuardHttpCredentialBundle =
+            serde_json::from_str(loaded.expose_secret().trim()).map_err(|_| {
+                loaded.zeroize();
+                ActionBrokerError::GuardUnavailable {
+                    reason: "Format du trousseau d'authentification AI-Guard invalide".into(),
+                }
+            })?;
+        loaded.zeroize();
+        let bearer = parsed
+            .bearer_token
+            .take()
+            .filter(|s| !s.trim().is_empty())
+            .map(SecretString::from);
+        let hmac = parsed
+            .hmac_key
+            .take()
+            .filter(|s| !s.trim().is_empty())
+            .map(SecretString::from);
+        if bearer.is_none() && hmac.is_none() {
+            return Err(ActionBrokerError::GuardUnavailable {
+                reason: "Trousseau d'authentification AI-Guard dépourvu de jeton/clé".into(),
+            });
+        }
+        return Ok((bearer, hmac));
+    }
+    let mut owned = Zeroizing::new(loaded.expose_secret().to_owned());
+    loaded.zeroize();
+    let bearer = SecretString::from(std::mem::take(&mut *owned));
+    Ok((Some(bearer), None))
+}
+
+async fn build_guard_port(
+    store: &Arc<UnleashStore>,
+    keyring: Option<&Arc<dyn KeyringPort>>,
+    allow_loopback_http: bool,
+    cfg: &GuardConfigRecord,
+    mapping_profile: &GuardMappingProfile,
+) -> Result<Arc<dyn GuardPort>, ActionBrokerError> {
+    let endpoint = cfg
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ActionBrokerError::GuardUnavailable {
+            reason: "Endpoint AI-Guard absent".into(),
+        })?;
+
+    match cfg.transport {
+        GuardTransport::HttpsTls => {}
+        GuardTransport::HttpsMtls => {
+            if !endpoint.starts_with("https://") {
+                return Err(ActionBrokerError::GuardUnavailable {
+                    reason: "mTLS AI-Guard exige un endpoint https://".into(),
+                });
+            }
+        }
+        GuardTransport::None | GuardTransport::UnixSocket => {
+            return Err(ActionBrokerError::GuardUnavailable {
+                reason: "Transport AI-Guard non supporté pour cet exécuteur".into(),
+            });
+        }
+    }
+
+    let timeout_ms = u64::from(cfg.evaluate_timeout_ms).clamp(100, 60_000);
+    let mut builder = GuardAdapterConfig::builder(endpoint)
+        .allow_loopback_http(allow_loopback_http)
+        .mapping_profile(mapping_profile.clone())
+        .timeout(Duration::from_millis(timeout_ms));
+
+    if let Some(ref sref_id) = cfg.secret_ref_id {
+        let kr = keyring.ok_or_else(|| ActionBrokerError::GuardUnavailable {
+            reason: "Aucun coffre de secrets actif pour authentifier AI-Guard".into(),
+        })?;
+        let (bearer, hmac) = resolve_guard_secret(store, kr, sref_id).await?;
+        if let Some(tok) = bearer {
+            builder = builder.bearer_token(tok);
+        }
+        if let Some(key) = hmac {
+            builder = builder.hmac_key(key);
+        }
+    }
+
+    let adapter_cfg = builder
+        .build()
+        .map_err(|err| ActionBrokerError::GuardUnavailable {
+            reason: err.to_string(),
+        })?;
+    let adapter = HttpGuardAdapter::new(adapter_cfg)
+        .map_err(|err| ActionBrokerError::GuardUnavailable {
+            reason: err.to_string(),
+        })?
+        .with_clock(Arc::clone(&store.config().clock))
+        .with_id_generator(Arc::clone(&store.config().id_generator));
+    Ok(Arc::new(adapter) as Arc<dyn GuardPort>)
+}
+
+/// Inputs required to construct a policy-bound and Guard-wired [`ActionBroker`] for an executor.
+pub(crate) struct ExecutorBrokerSpec<'a> {
+    pub(crate) state: &'a DaemonRuntimeState,
+    pub(crate) project_id: Option<ProjectId>,
+    pub(crate) policy_revision: Revision,
+    pub(crate) scope_revision: Revision,
+    pub(crate) policy_digest: Sha256Digest,
+    pub(crate) isolation_mode: IsolationMode,
+    pub(crate) fence: LineageFence,
+    pub(crate) guard_config: Option<&'a GuardConfigRecord>,
+    pub(crate) isolation_probe: Arc<dyn IsolationProbePort>,
+    pub(crate) journal: Arc<dyn BrokerJournalPort>,
+    pub(crate) canaries_to_redact: Vec<SecretString>,
+    pub(crate) allow_async_approval: bool,
+}
+
+/// Builds a policy-bound [`ActionBroker`] wired with [`HttpGuardAdapter`] whenever AI-Guard is configured.
+///
+/// # Errors
+/// Fails closed if `guard_config` cannot construct a valid Guard adapter under `GuardRequired` or
+/// references an unknown mapping profile or revoked/unavailable credentials.
+pub(crate) async fn build_action_broker_for_executor(
+    spec: ExecutorBrokerSpec<'_>,
+) -> Result<ActionBroker, ActionBrokerError> {
+    build_action_broker_from_parts(
+        &spec.state.store,
+        allow_loopback_http_guard(spec.state),
+        Some(&spec.state.provider_transport.keyring),
+        spec.project_id,
+        spec.policy_revision,
+        spec.scope_revision,
+        spec.policy_digest,
+        spec.isolation_mode,
+        spec.fence,
+        spec.guard_config,
+        spec.isolation_probe,
+        spec.journal,
+        spec.canaries_to_redact,
+        spec.allow_async_approval,
+    )
+    .await
+}
+
+/// Variant for [`crate::provider_service_evaluation`] that automatically resolves the active
+/// daemon's `allow_loopback_http_guard` and [`KeyringPort`] when `store` belongs to a started daemon.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit dependency injection mirroring ExecutorBrokerSpec without requiring caller to hold DaemonRuntimeState"
+)]
+pub(crate) async fn build_action_broker_without_daemon_state(
+    store: &Arc<UnleashStore>,
+    allow_loopback_http_override: Option<bool>,
+    keyring_override: Option<&Arc<dyn KeyringPort>>,
+    project_id: Option<ProjectId>,
+    policy_revision: Revision,
+    scope_revision: Revision,
+    policy_digest: Sha256Digest,
+    isolation_mode: IsolationMode,
+    fence: LineageFence,
+    guard_config: Option<&GuardConfigRecord>,
+    isolation_probe: Arc<dyn IsolationProbePort>,
+    journal: Arc<dyn BrokerJournalPort>,
+    canaries_to_redact: Vec<SecretString>,
+    allow_async_approval: bool,
+) -> Result<ActionBroker, ActionBrokerError> {
+    let (daemon_loopback, daemon_keyring) = lookup_daemon_options_for_store(store);
+    let allow_loopback = allow_loopback_http_override.unwrap_or(daemon_loopback);
+    let resolved_keyring = keyring_override.cloned().or(daemon_keyring);
+    build_action_broker_from_parts(
+        store,
+        allow_loopback,
+        resolved_keyring.as_ref(),
+        project_id,
+        policy_revision,
+        scope_revision,
+        policy_digest,
+        isolation_mode,
+        fence,
+        guard_config,
+        isolation_probe,
+        journal,
+        canaries_to_redact,
+        allow_async_approval,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared fail-closed GuardPort + InitialEffectivePolicy broker constructor"
+)]
+async fn build_action_broker_from_parts(
+    store: &Arc<UnleashStore>,
+    allow_loopback_http: bool,
+    keyring: Option<&Arc<dyn KeyringPort>>,
+    project_id: Option<ProjectId>,
+    policy_revision: Revision,
+    scope_revision: Revision,
+    policy_digest: Sha256Digest,
+    isolation_mode: IsolationMode,
+    fence: LineageFence,
+    guard_config: Option<&GuardConfigRecord>,
+    isolation_probe: Arc<dyn IsolationProbePort>,
+    journal: Arc<dyn BrokerJournalPort>,
+    canaries_to_redact: Vec<SecretString>,
+    allow_async_approval: bool,
+) -> Result<ActionBroker, ActionBrokerError> {
+    let (guard_mode, guard_port, mapping_profile, evaluate_timeout) = match guard_config {
+        None => (
+            GuardMode::BrokerOnly,
+            None,
+            GuardMappingProfile::NoneAccepted,
+            Duration::from_millis(DEFAULT_EVALUATE_TIMEOUT_MS),
+        ),
+        Some(cfg) if cfg.guard_mode == GuardPolicyMode::BrokerOnly => (
+            GuardMode::BrokerOnly,
+            None,
+            GuardMappingProfile::NoneAccepted,
+            Duration::from_millis(DEFAULT_EVALUATE_TIMEOUT_MS),
+        ),
+        Some(cfg) => {
+            let mapping_profile = match parse_mapping_profile(&cfg.guard_mapping_profile) {
+                Ok(GuardMappingProfile::Qualified {
+                    profile_id,
+                    version,
+                    supported_obligations,
+                    supports_remote_approval,
+                }) => GuardMappingProfile::Qualified {
+                    profile_id,
+                    version,
+                    supported_obligations,
+                    supports_remote_approval: supports_remote_approval && allow_async_approval,
+                },
+                Ok(other) => other,
+                Err(reason) => {
+                    return Err(ActionBrokerError::GuardProtocolUnsupported {
+                        reason: reason.to_owned(),
+                    });
+                }
+            };
+            let guard_mode = match cfg.guard_mode {
+                GuardPolicyMode::BrokerOnly => GuardMode::BrokerOnly,
+                GuardPolicyMode::GuardRequired => GuardMode::GuardRequired,
+                GuardPolicyMode::GuardOptional => {
+                    let fb = cfg.fallback_policy_ref.clone().ok_or_else(|| {
+                        ActionBrokerError::InvalidArgument {
+                            reason: "guard_optional exige fallback_policy_ref préautorisée".into(),
+                        }
+                    })?;
+                    GuardMode::GuardOptional {
+                        fallback_policy_ref: fb,
+                    }
+                }
+            };
+            let timeout = Duration::from_millis(u64::from(cfg.evaluate_timeout_ms));
+            let port = build_guard_port(store, keyring, allow_loopback_http, cfg, &mapping_profile)
+                .await?;
+            (guard_mode, Some(port), mapping_profile, timeout)
+        }
+    };
+
+    let timer = Arc::new(SystemClockAndTimer::new());
+    ActionBroker::new_with_policy_snapshot_and_guard(
+        Arc::clone(&store.config().clock),
+        Arc::clone(&timer) as Arc<_>,
+        timer,
+        Arc::clone(&store.config().id_generator),
+        isolation_probe,
+        Arc::new(StrictNoneAcceptedObligationChecker),
+        Arc::new(LocalAuthorityFallbackPolicy::with_authorized_refs([
+            PREAUTHORIZED_FALLBACK_POLICY_REF,
+        ])),
+        BrokerConfig {
+            current_fence: fence,
+            evaluate_timeout,
+            health_check_interval: Duration::from_secs(30),
+            cache_max_entries: 1,
+            // Durable store journal rejects cached decisions without persisted TTL provenance.
+            cache_ttl: Duration::ZERO,
+            canaries_to_redact,
+        },
+        journal,
+        InitialEffectivePolicy {
+            project_id,
+            policy_revision,
+            scope_revision,
+            policy_digest,
+            isolation_mode,
+            guard_mode,
+            lineage_fence: fence,
+        },
+        guard_port,
+        mapping_profile,
+    )
+}
+
+/// Probes live AI-Guard health and capability negotiation for `ReadGuardHealth` and `ReadPolicySummary`
+/// when `guard.guard_mode != BrokerOnly`, never exposing endpoints or secrets and never fabricating health.
+pub(crate) async fn inspect_live_guard_health(
+    state: &DaemonRuntimeState,
+    guard: &mut GuardConfigRecord,
+) {
+    if guard.guard_mode == GuardPolicyMode::BrokerOnly {
+        guard.health_status = StoreGuardHealthStatus::Unknown;
+        guard.negotiated_version = None;
+        guard.capabilities.clear();
+        guard.last_health_check_ms = None;
+        if guard.guard_mapping_profile != "none_accepted" {
+            guard.guard_mapping_profile = String::from("unverified");
+        }
+        return;
+    }
+
+    let Ok(mapping_profile) = parse_mapping_profile(&guard.guard_mapping_profile) else {
+        guard.health_status = StoreGuardHealthStatus::Unavailable;
+        guard.negotiated_version = None;
+        guard.capabilities.clear();
+        guard.last_health_check_ms = None;
+        return;
+    };
+
+    let allow_loopback = allow_loopback_http_guard(state);
+    let Ok(port) = build_guard_port(
+        &state.store,
+        Some(&state.provider_transport.keyring),
+        allow_loopback,
+        guard,
+        &mapping_profile,
+    )
+    .await
+    else {
+        guard.health_status = StoreGuardHealthStatus::Unavailable;
+        guard.negotiated_version = None;
+        guard.capabilities.clear();
+        guard.last_health_check_ms = None;
+        return;
+    };
+
+    let probe_timeout =
+        Duration::from_millis(u64::from(guard.evaluate_timeout_ms).clamp(100, 60_000));
+    let Ok(Ok(health_report)) = tokio::time::timeout(probe_timeout, port.check_health()).await
+    else {
+        guard.health_status = StoreGuardHealthStatus::Unavailable;
+        guard.negotiated_version = None;
+        guard.capabilities.clear();
+        guard.last_health_check_ms = Some(state.store.config().clock.now_ms());
+        return;
+    };
+
+    guard.last_health_check_ms = Some(health_report.checked_at_ms);
+    let mapped_status = match health_report.status {
+        BrokerGuardHealthStatus::Healthy => StoreGuardHealthStatus::Healthy,
+        BrokerGuardHealthStatus::Degraded => StoreGuardHealthStatus::Degraded,
+        BrokerGuardHealthStatus::Unavailable => StoreGuardHealthStatus::Unavailable,
+        BrokerGuardHealthStatus::Disconnected => StoreGuardHealthStatus::Unknown,
+    };
+
+    if matches!(
+        mapped_status,
+        StoreGuardHealthStatus::Unavailable | StoreGuardHealthStatus::Unknown
+    ) {
+        guard.health_status = mapped_status;
+        guard.negotiated_version = None;
+        guard.capabilities.clear();
+        return;
+    }
+
+    let neg_req = NegotiateCapabilitiesRequest {
+        supported_protocol_versions: vec![String::from(GUARD_PORT_PROTOCOL_VERSION)],
+        requested_mapping_profile: mapping_profile,
+        requested_executor: ExecutorKind::Unleash,
+    };
+    if let Ok(Ok(caps)) =
+        tokio::time::timeout(probe_timeout, port.negotiate_capabilities(neg_req)).await
+    {
+        guard.health_status = mapped_status;
+        guard.negotiated_version = Some(caps.protocol_version);
+        let mut cap_list = vec![
+            String::from("evaluate_action"),
+            format!("mapping_profile:{}", caps.mapping_profile.profile_id()),
+        ];
+        if caps.supports_remote_approval {
+            cap_list.push(String::from("require_approval"));
+        }
+        guard.capabilities = cap_list;
+    } else {
+        guard.health_status = StoreGuardHealthStatus::Unavailable;
+        guard.negotiated_version = None;
+        guard.capabilities.clear();
+    }
+}
+
+/// Persisted human approval correlation data loaded from `SQLite` when resuming after `ResolveActionApproval`.
+pub(crate) struct ApprovedActionCorrelation {
+    pub(crate) evaluation: unleash_domain::AuthorizationEvaluationId,
+    pub(crate) previous_evaluation: Option<unleash_domain::AuthorizationEvaluationId>,
+    pub(crate) resolution_id: String,
+}
+
+pub(crate) enum ApprovedActionTarget {
+    Terminal {
+        terminal_id: TerminalId,
+        correlation: ApprovedActionCorrelation,
+    },
+    TerminalRenewal {
+        action_id: ActionId,
+        correlation: ApprovedActionCorrelation,
+    },
+    Backup {
+        backup_id: unleash_domain::BackupId,
+        correlation: ApprovedActionCorrelation,
+    },
+}
+
+/// Wakes any pending executor (`terminal_allocations`, `terminal_renewal_intents`, or `backup_requests`)
+/// bound to an approved `action_id`.
+pub(crate) fn spawn_resume_approved_action(state: &Arc<DaemonRuntimeState>, action_id: ActionId) {
+    let Some(activity) = state.broker_activity.admit() else {
+        return;
+    };
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let activity = Arc::new(activity);
+        let store = Arc::clone(&state.store);
+        let target = tokio::task::spawn_blocking(move || {
+            store.read_snapshot(move |conn, _| lookup_approved_target_conn(conn, action_id))
+        })
+        .await;
+        let Ok(Ok(Some(found))) = target else {
+            return;
+        };
+        match found {
+            ApprovedActionTarget::Terminal {
+                terminal_id,
+                correlation,
+            } => {
+                crate::terminal_service::resume_approved(state, terminal_id, correlation, activity)
+                    .await;
+            }
+            ApprovedActionTarget::TerminalRenewal {
+                action_id,
+                correlation,
+            } => {
+                crate::terminal_service::resume_approved_renewal(
+                    state,
+                    action_id,
+                    correlation,
+                    activity,
+                )
+                .await;
+            }
+            ApprovedActionTarget::Backup {
+                backup_id,
+                correlation,
+            } => {
+                crate::backup_service::resume_approved(state, backup_id, correlation, activity)
+                    .await;
+            }
+        }
+    });
+}
+
+fn lookup_approved_target_conn(
+    conn: &rusqlite::Connection,
+    action_id: ActionId,
+) -> Result<Option<ApprovedActionTarget>, unleash_store::StoreError> {
+    let row: Option<(String, String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT r.resolution_id, e.evaluation_id, e.previous_evaluation_id, a.authorization_ref
+             FROM actions a
+             JOIN approval_resolutions r ON r.action_id = a.action_id AND r.decision = 'approve'
+             JOIN command_receipts c ON c.receipt_id = r.command_receipt_id
+             JOIN broker_evaluations e ON e.action_id = a.action_id
+             WHERE a.action_id = ?1
+               AND a.state = 'authorized'
+               AND a.authorization_ref = r.resolution_id
+               AND c.command_type = 'ResolveActionApproval'
+               AND c.state = 'completed'
+             ORDER BY e.ordinal DESC, r.action_revision_after DESC LIMIT 1",
+            [action_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(unleash_store::StoreError::from_rusqlite)?;
+    let Some((resolution_id, evaluation_id_s, prev_eval_s, auth_ref)) = row else {
+        return Ok(None);
+    };
+    if auth_ref.as_deref() != Some(resolution_id.as_str()) {
+        return Ok(None);
+    }
+    let correlation = ApprovedActionCorrelation {
+        evaluation: evaluation_id_s.parse()?,
+        previous_evaluation: prev_eval_s.map(|v| v.parse()).transpose()?,
+        resolution_id,
+    };
+    if let Some(terminal_id_s) = conn
+        .query_row(
+            "SELECT terminal_id FROM terminal_allocations
+             WHERE action_id = ?1 AND state = 'allocated' AND dispatch_id IS NULL",
+            [action_id.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(unleash_store::StoreError::from_rusqlite)?
+    {
+        return Ok(Some(ApprovedActionTarget::Terminal {
+            terminal_id: terminal_id_s.parse()?,
+            correlation,
+        }));
+    }
+    if let Some(renewal_action_s) = conn
+        .query_row(
+            "SELECT action_id FROM terminal_renewal_intents
+             WHERE action_id = ?1 AND state = 'prepared'
+               AND dispatch_id IS NULL AND refusal_event_id IS NULL",
+            [action_id.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(unleash_store::StoreError::from_rusqlite)?
+    {
+        return Ok(Some(ApprovedActionTarget::TerminalRenewal {
+            action_id: renewal_action_s.parse()?,
+            correlation,
+        }));
+    }
+    if let Some(backup_id_s) = conn
+        .query_row(
+            "SELECT backup_id FROM backup_requests
+             WHERE action_id = ?1 AND state = 'claimed' AND dispatch_id IS NULL",
+            [action_id.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(unleash_store::StoreError::from_rusqlite)?
+    {
+        return Ok(Some(ApprovedActionTarget::Backup {
+            backup_id: backup_id_s.parse()?,
+            correlation,
+        }));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_runtime_fifo_eviction_and_credential_zeroize_behave_deterministically() {
+        let daemon_id = DaemonInstanceId::from_u128(0xF0F0_0001);
+        register_daemon_options(
+            daemon_id,
+            true,
+            vec![SecretString::from("canary-1".to_owned())],
+            Arc::new(unleash_platform::UnavailableOsKeyring::new("test")),
+        );
+
+        let first = TerminalId::from_u128(0xFFFF_FFFF);
+        {
+            let mut map = states_lock();
+            let entry = map.get_mut(&daemon_id).expect("registered");
+            entry.raw_terminal_args_order.push_back(first);
+            entry
+                .raw_terminal_args
+                .insert(first, Zeroizing::new(vec!["--token=old".to_owned()]));
+            for idx in 1..MAX_RETAINED_RAW_TERMINAL_ARGS {
+                // Intentionally smaller UUIDs than `first` (`0xFFFF_FFFF`) to verify FIFO eviction
+                // evicts `first` (oldest insertion) rather than UUID-minimum!
+                let tid = TerminalId::from_u128(idx as u128 + 1);
+                entry.raw_terminal_args_order.push_back(tid);
+                entry
+                    .raw_terminal_args
+                    .insert(tid, Zeroizing::new(vec![format!("arg-{idx}")]));
+            }
+            // Now insert one more beyond capacity: `first` MUST be evicted despite larger UUID.
+            while entry.raw_terminal_args_order.len() >= MAX_RETAINED_RAW_TERMINAL_ARGS {
+                if let Some(oldest) = entry.raw_terminal_args_order.pop_front() {
+                    let _ = entry.raw_terminal_args.remove(&oldest);
+                }
+            }
+            let newest = TerminalId::from_u128(0xAAAA_AAAA);
+            entry.raw_terminal_args_order.push_back(newest);
+            entry
+                .raw_terminal_args
+                .insert(newest, Zeroizing::new(vec!["newest".to_owned()]));
+
+            assert!(!entry.raw_terminal_args.contains_key(&first));
+            assert!(entry.raw_terminal_args.contains_key(&newest));
+            assert_eq!(
+                entry.raw_terminal_args.len(),
+                MAX_RETAINED_RAW_TERMINAL_ARGS
+            );
+        }
+        cleanup_daemon_state(daemon_id);
+        assert!(!states_lock().contains_key(&daemon_id));
+    }
+
+    #[test]
+    fn guard_runtime_lookup_by_store_resolves_daemon_keyring_and_loopback_flag() {
+        let dir = unleash_testkit::local_test_dir("w3b-guard-ctx-lookup").unwrap();
+        let mut cfg = unleash_store::StoreConfig::new(dir.path());
+        cfg.boot_identity = unleash_platform::current_boot_identity()
+            .unwrap()
+            .as_str()
+            .into();
+        cfg.owner_uid = unleash_platform::effective_uid();
+        let store = Arc::new(UnleashStore::open(cfg).unwrap());
+        let daemon_id = DaemonInstanceId::from_u128(0xF0F0_0002);
+        let (_, prev, ev) = crate::recovery::enter_recovering_and_emit_event(
+            &store,
+            &store.config().boot_identity,
+            daemon_id,
+        )
+        .unwrap();
+        crate::recovery::classify_and_finish_recovery(&store, prev, ev.event_id).unwrap();
+
+        // Before registration, store lookup fails closed to (false, None)
+        let (loopback_before, keyring_before) = lookup_daemon_options_for_store(&store);
+        assert!(!loopback_before);
+        assert!(keyring_before.is_none());
+
+        // After daemon option registration, store lookup resolves daemon's keyring & loopback flag
+        let kr: Arc<dyn KeyringPort> = Arc::new(unleash_platform::LocalSecureKeyring::new());
+        register_daemon_options(daemon_id, true, Vec::new(), Arc::clone(&kr));
+        let (loopback_after, keyring_after) = lookup_daemon_options_for_store(&store);
+        assert!(loopback_after);
+        assert_eq!(
+            keyring_after.as_ref().map(|k| k.backend_kind()),
+            Some(unleash_platform::KeyringBackendKind::LocalSecureTest)
+        );
+
+        cleanup_daemon_state(daemon_id);
+    }
+
+    #[test]
+    fn guard_runtime_cleanup_session_secrets_clears_volatile_args_and_canary_file() {
+        let dir = unleash_testkit::local_test_dir("w3b-cleanup-session").unwrap();
+        let canary_path = dir.path().join("canaries.secret");
+        std::fs::write(&canary_path, b"SECRET_1\n").unwrap();
+
+        let daemon_id = DaemonInstanceId::from_u128(0xF0F0_0003);
+        let tid = TerminalId::from_u128(0xD00D_0001);
+        register_daemon_options(
+            daemon_id,
+            false,
+            vec![SecretString::from("SECRET_1".to_owned())],
+            Arc::new(unleash_platform::UnavailableOsKeyring::new("test")),
+        );
+        {
+            let mut map = states_lock();
+            let entry = map.entry(daemon_id).or_default();
+            entry.raw_terminal_args_order.push_back(tid);
+            entry
+                .raw_terminal_args
+                .insert(tid, Zeroizing::new(vec!["--token=secret".to_owned()]));
+            entry.terminal_canary_files.insert(tid, canary_path.clone());
+        }
+
+        cleanup_terminal_session_secrets_for_daemon(daemon_id, tid);
+        assert!(!canary_path.exists());
+        {
+            let map = states_lock();
+            let entry = map.get(&daemon_id).expect("daemon entry present");
+            assert!(!entry.raw_terminal_args.contains_key(&tid));
+            assert!(!entry.raw_terminal_args_order.contains(&tid));
+            assert!(!entry.terminal_canary_files.contains_key(&tid));
+        }
+
+        cleanup_daemon_state(daemon_id);
+    }
+}
