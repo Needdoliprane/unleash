@@ -37,7 +37,7 @@ use unleash_daemon::{
 };
 use unleash_domain::{
     ActionId, ActorId, AgentLevel, CommandId, EvidenceId, InvocationId, ProjectId, RequestId,
-    Revision, RunId, Sequence, Sha256Digest, TaskId,
+    Revision, RunId, Sha256Digest, TaskId,
 };
 use unleash_harness::contract::{
     ActivationRef, AuthorityKind, AuthorityRef, CommandSpec, ExactRef, ExpectedTestExecution,
@@ -3998,7 +3998,7 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
                 aux_action,
                 RUN.to_string(),
                 inv_id.to_string(),
-                attempt_id.to_string(),
+                &attempt_id,
                 empty_hash,
                 auth_now,
                 epoch_now,
@@ -4034,7 +4034,7 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
             "UPDATE invocation_attempts
                 SET state = 'running', authority_generation = ?1, daemon_epoch = ?2, process_id = 'proc-b3-seal'
               WHERE attempt_id = ?3",
-            rusqlite::params![auth_now, epoch_now, attempt_id.to_string()],
+            rusqlite::params![auth_now, epoch_now, &attempt_id],
         )
         .unwrap();
         tx.commit().unwrap();
