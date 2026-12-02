@@ -10,7 +10,7 @@ use unleash_domain::{
     RunEvent, RunId, RunState, Sha256Digest, StepId, StepState, TimestampMs, transition_run,
     transition_step,
 };
-use unleash_protocol::{CommandReceipt, ReasonCode, canonicalize_to_string};
+use unleash_protocol::{CommandReceipt, EventCursor, ReasonCode, canonicalize_to_string};
 
 use crate::automations::{
     ReceiptCommandMeta, check_lineage_and_idempotency_tx, compute_idempotent_command_digest,
@@ -356,6 +356,9 @@ pub struct StepDecisionCommit {
     pub receipt: CommandReceipt,
     /// Vrai si rejeu idempotent.
     pub replayed: bool,
+    /// Curseurs supplémentaires émis atomiquement dans la même transaction (chaînes de décision, déparking).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_event_cursors: Vec<EventCursor>,
 }
 
 /// Résultat de `PauseRun`, `ResumeRun` ou `CancelRun`.
@@ -548,6 +551,19 @@ impl UnleashStore {
     /// étape terminale, une cible `advance_to` contradictoire (`Failed`/`Cancelled`/`Blocked`)
     /// ou un effet externe `outcome_unknown` sur l'étape (quel que soit `advance_to`).
     pub fn accept_step(&self, req: AcceptStepRequest) -> Result<StepDecisionCommit, StoreError> {
+        self.accept_step_with(req, crate::decisions::active_progress_policy())
+    }
+
+    /// Variante de [`Self::accept_step`] appliquant atomiquement dans la même transaction la
+    /// progression admissible aux chaînes de décision liées (mission et goal parent).
+    ///
+    /// # Errors
+    /// Retourne les mêmes erreurs que [`Self::accept_step`].
+    pub fn accept_step_with(
+        &self,
+        req: AcceptStepRequest,
+        progress_policy: &'static dyn crate::decisions::DecisionProgressPolicyPort,
+    ) -> Result<StepDecisionCommit, StoreError> {
         require_non_empty(&req.decision_id, "decision_id")?;
         require_non_empty(&req.decided_by_principal_id, "decided_by_principal_id")?;
         require_non_empty(&req.reason, "reason")?;
@@ -573,6 +589,7 @@ impl UnleashStore {
                     step_revision: rev,
                     receipt,
                     replayed: true,
+                    extra_event_cursors: Vec::new(),
                 });
             }
             ensure_command_write_mode(&daemon)?;
@@ -614,6 +631,7 @@ impl UnleashStore {
                     payload: &req.payload,
                     command_digest: digest,
                 },
+                progress_policy,
             )
         })
     }
@@ -628,6 +646,19 @@ impl UnleashStore {
     pub fn request_correction(
         &self,
         req: RequestCorrectionRequest,
+    ) -> Result<StepDecisionCommit, StoreError> {
+        self.request_correction_with(req, crate::decisions::active_progress_policy())
+    }
+
+    /// Variante de [`Self::request_correction`] appliquant atomiquement dans la même transaction la
+    /// progression admissible aux chaînes de décision liées (mission et goal parent).
+    ///
+    /// # Errors
+    /// Retourne les mêmes erreurs que [`Self::request_correction`].
+    pub fn request_correction_with(
+        &self,
+        req: RequestCorrectionRequest,
+        progress_policy: &'static dyn crate::decisions::DecisionProgressPolicyPort,
     ) -> Result<StepDecisionCommit, StoreError> {
         require_non_empty(&req.decision_id, "decision_id")?;
         require_non_empty(&req.decided_by_principal_id, "decided_by_principal_id")?;
@@ -654,6 +685,7 @@ impl UnleashStore {
                     step_revision: rev,
                     receipt,
                     replayed: true,
+                    extra_event_cursors: Vec::new(),
                 });
             }
             ensure_command_write_mode(&daemon)?;
@@ -699,6 +731,7 @@ impl UnleashStore {
                     payload: &req.payload,
                     command_digest: digest,
                 },
+                progress_policy,
             )
         })
     }
@@ -1375,6 +1408,7 @@ fn persist_step_decision_tx(
     daemon: &crate::commands::DaemonStateRow,
     now: TimestampMs,
     write: &StepDecisionWrite<'_>,
+    progress_policy: &dyn crate::decisions::DecisionProgressPolicyPort,
 ) -> Result<StepDecisionCommit, StoreError> {
     let new_step_rev = write.step_ctx.revision.next();
     let step_id_str = write.step_id.to_string();
@@ -1438,6 +1472,16 @@ fn persist_step_decision_tx(
             step_id_str,
         ],
     )?;
+    let extra_event_cursors = crate::decisions::record_step_decision_progress_in_tx(
+        tx,
+        cfg,
+        now,
+        write.step_ctx.run_id,
+        write.step_ctx.project_id,
+        receipt.event_cursor,
+        write.reason,
+        progress_policy,
+    )?;
     let decision = read_domain_decision_conn(tx, write.decision_id)?;
     Ok(StepDecisionCommit {
         decision,
@@ -1446,6 +1490,7 @@ fn persist_step_decision_tx(
         step_revision: new_step_rev,
         receipt,
         replayed: false,
+        extra_event_cursors,
     })
 }
 

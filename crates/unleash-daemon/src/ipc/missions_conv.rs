@@ -10,9 +10,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use unleash_domain::{
-    AgentId, AgentLevel, AgentState, CommandId, CompletionPolicy, DaemonMode, DraftId, GoalId,
-    GoalState, InvocationId, InvocationState, MissionId, MissionState, ModelPolicy, ProjectId,
-    ReceiptId, Revision, RunId, Sequence, Sha256Digest, StepId, StreamId, TaskId, WaitReason,
+    ActionId, AgentId, AgentLevel, AgentState, CommandId, CompletionPolicy, DaemonMode, DraftId,
+    GoalId, GoalState, InvocationId, InvocationState, MissionId, MissionState, ModelPolicy,
+    ProjectId, ReceiptId, Revision, RunId, Sequence, Sha256Digest, StepId, StreamId, TaskId,
+    WaitReason,
+};
+use unleash_harness::orchestration::{
+    closure as orch_closure, decision as orch_decision, hierarchy as orch_hierarchy,
 };
 use unleash_protocol::dto::{
     AgentSummaryItem, ApplyGuidedSetupPayload, ConnectorAccessMode, ConnectorAssignmentProjection,
@@ -56,14 +60,16 @@ use unleash_store::conversations::{
     GetConversationQuery as StoreGetConversationQuery, GoalRecord, InterruptionTarget,
     ListAgentsQuery as StoreListAgentsQuery, ListConversationsQuery as StoreListConversationsQuery,
     MessageAttachment, MessageAudience as StoreMessageAudience, MissionRecord,
-    ReassignmentDrainPolicy as StoreReassignmentDrainPolicy, RequestAgentReassignmentRequest,
-    RequestInterruptionRequest, ReviseGoalRequest, ReviseMissionRequest,
-    SearchConversationsQuery as StoreSearchConversationsQuery, SendHumanMessageRequest,
+    ReassignmentDrainPolicy as StoreReassignmentDrainPolicy, ReparentCheckSnapshot,
+    RequestAgentReassignmentRequest, RequestInterruptionRequest, ReviseGoalRequest,
+    ReviseMissionRequest, SearchConversationsQuery as StoreSearchConversationsQuery,
+    SendHumanMessageRequest,
 };
 use unleash_store::decisions::{
-    ClosureVerdict, DomainDecisionKind, DomainDecisionRecord,
-    ListDecisionsQuery as StoreListDecisionsQuery, RecordGoalDecisionRequest,
-    RecordMissionDecisionRequest,
+    ClosureCheckSnapshot, ClosureVerdict, DirectDelegationSnapshot, DomainDecisionKind,
+    DomainDecisionRecord, HierarchyAgentSnapshot, ListDecisionsQuery as StoreListDecisionsQuery,
+    RecordGoalDecisionRequest, RecordMissionDecisionRequest, looks_like_direct_delegation_payload,
+    parse_direct_delegation_payload,
 };
 use unleash_store::guided_setup::{
     ApplyGuidedSetupRequest, CreateGuidedSetupDraftRequest, GuidedModelPolicy, GuidedSetupDocument,
@@ -78,7 +84,7 @@ use unleash_store::knowledge_index::{
 };
 use unleash_store::workflow_simulations::RequestCorrectionRequest;
 use unleash_store::{
-    AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitOutcome, EventAppendSpec,
+    AggregateKind, CallerRole, CommandMutation, CommitOutcome, EventAppendSpec,
     PrepareObjectRequest, PublishObjectReferenceRequest, ReceiptInspectionOutcome,
     SnapshotProjection, StoreError, UnleashStore,
 };
@@ -90,8 +96,8 @@ use crate::error::{domain_error_to_ipc_error, store_error_to_ipc_error};
 use super::{
     DaemonRuntimeState, DispatchRequest, DispatchResponse, PreparedCommand, decode_command_payload,
     decode_payload, decode_query_payload, internal_ipc_error, invalid_projection,
-    publish_command_events, query_projection_response, run_prepared_command,
-    simple_prepared_command, split_commit_outcome,
+    publish_command_events, publish_committed_events_ordered, query_projection_response,
+    run_prepared_command, simple_prepared_command, split_commit_outcome,
 };
 
 const DEFAULT_PAGE_SIZE: u32 = 50;
@@ -102,6 +108,7 @@ pub(super) async fn try_dispatch(
     session: &AuthenticatedSession,
     req: DispatchRequest<'_>,
 ) -> Option<Result<DispatchResponse, IpcError>> {
+    crate::scheduler_wakeup::ensure_harness_progress_policy_registered();
     match req {
         DispatchRequest::Query(query) => try_dispatch_query(state, session, query)
             .await
@@ -293,22 +300,482 @@ async fn commit_agent_task_command(
     command: CommandEnvelope,
 ) -> Result<CommitOutcome, IpcError> {
     let id = command.command_id;
-    let authority = CallerAuthority {
-        actor_id: session.actor_id.clone(),
-        role: CallerRole::HumanOperator,
-    };
+    if !matches!(
+        session.client_kind,
+        unleash_protocol::ClientKind::Cli
+            | unleash_protocol::ClientKind::Tui
+            | unleash_protocol::ClientKind::Gui
+    ) {
+        return Err(store_error_to_ipc_error(
+            &StoreError::CapabilityDenied {
+                reason: ReasonCode::OperationNotAuthorized,
+                message:
+                    "CreateAgent/AssignTask réservé aux sessions opérateurs ou agents habilités"
+                        .to_owned(),
+            },
+            Some(id),
+        ));
+    }
+    let actor_id = session.actor_id.clone();
+    let actor_ref = session.actor_ref.clone();
+    let allowed = session.allowed_projects.clone();
     tokio::task::spawn_blocking(move || {
-        if command.command_type == "CreateAgent" {
+        let authority = store
+            .resolve_create_agent_caller(&actor_id, &actor_ref)
+            .map_err(|e| store_error_to_ipc_error(&e, Some(id)))?;
+        if command.command_type == "CreateAgent"
+            && looks_like_direct_delegation_payload(&command.payload)
+        {
+            if let Some(allowed_set) = allowed.as_ref()
+                && !command.project_id.is_some_and(|p| allowed_set.contains(&p))
+            {
+                return Err(hidden_or_not_found(Some(id)));
+            }
+            let coords = parse_direct_delegation_payload(&command.payload)
+                .map_err(|e| store_error_to_ipc_error(&e, Some(id)))?;
+            return store
+                .create_agent_direct_delegation(
+                    command,
+                    authority,
+                    coords,
+                    validate_direct_delegation_with_harness,
+                )
+                .map_err(|error| map_store_or_hidden(&error, Some(id)));
+        }
+        let res = if command.command_type == "CreateAgent" {
             store.create_agent_from_task(command, authority)
         } else {
             store.assign_published_task(command, authority)
-        }
+        };
+        res.map_err(|error| store_error_to_ipc_error(&error, Some(id)))
     })
     .await
     .map_err(|error| {
         internal_ipc_error(&format!("Join error agent task command: {error}"), Some(id))
     })?
-    .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
+}
+
+fn validate_direct_delegation_with_harness(
+    snap: &DirectDelegationSnapshot,
+) -> Result<(), StoreError> {
+    let new_level = orch_hierarchy::parse_level(&snap.requested_level)
+        .map_err(|e| hierarchy_error_to_store(&e))?;
+
+    let creator = if snap.caller.role == CallerRole::Agent {
+        let caller_ag = snap
+            .caller_agent
+            .as_ref()
+            .ok_or_else(|| StoreError::CapabilityDenied {
+                reason: ReasonCode::OperationNotAuthorized,
+                message: "agent appelant introuvable pour CreateAgent".to_owned(),
+            })?;
+        orch_hierarchy::CreatorAuthority::Agent {
+            agent_id: caller_ag.agent_id,
+            level: orch_hierarchy::parse_level(&caller_ag.level)
+                .map_err(|e| hierarchy_error_to_store(&e))?,
+            state: parse_agent_state_for_hierarchy(&caller_ag.state)?,
+            project_id: caller_ag.project_id,
+        }
+    } else {
+        orch_hierarchy::CreatorAuthority::HumanOperator
+    };
+
+    let ancestor_nodes: Vec<orch_hierarchy::AgentNode> = snap
+        .ancestor_chain
+        .iter()
+        .map(snapshot_to_hierarchy_node)
+        .collect::<Result<_, _>>()?;
+    let proposed_owner_node = snap
+        .proposed_owner
+        .as_ref()
+        .map(snapshot_to_hierarchy_node)
+        .transpose()?;
+
+    let current_effective_owner = if let Some(ag) = snap
+        .mission_owner_agent_id
+        .or(snap.mission_leader_agent_id)
+        .or(snap.prior_delegated_owner_agent_id)
+    {
+        orch_hierarchy::EffectiveMissionOwner::Agent(ag)
+    } else if let Some(user_id) = &snap.mission_owner_user_id {
+        orch_hierarchy::EffectiveMissionOwner::HumanPrincipal(user_id.clone())
+    } else {
+        orch_hierarchy::EffectiveMissionOwner::Unassigned
+    };
+
+    let mission_spec = orch_hierarchy::MissionOwnershipSpec {
+        mission_id: snap.mission_id,
+        project_id: snap.mission_project_id,
+        current_effective_owner,
+        current_leader_agent_id: snap.mission_leader_agent_id,
+    };
+
+    let _checked = orch_hierarchy::check(&orch_hierarchy::HierarchyMutation::CreateAgent {
+        new_agent_id: snap.target_agent_id,
+        new_level,
+        target_project_id: Some(snap.target_project_id),
+        organization_parent_id: snap.ancestor_chain.first().map(|parent| parent.agent_id),
+        owner_agent_id: proposed_owner_node.as_ref().map(|n| n.agent_id),
+        creator: &creator,
+        mission: Some(&mission_spec),
+        ancestor_chain: &ancestor_nodes,
+        proposed_owner_node: proposed_owner_node.as_ref(),
+    })
+    .map_err(|e| hierarchy_error_to_store(&e))?;
+
+    validate_delegation_decision_with_harness(snap)
+}
+
+fn validate_delegation_decision_with_harness(
+    snap: &DirectDelegationSnapshot,
+) -> Result<(), StoreError> {
+    let authority = if snap.caller.role == CallerRole::Agent {
+        let caller_ag = snap
+            .caller_agent
+            .as_ref()
+            .ok_or_else(|| StoreError::CapabilityDenied {
+                reason: ReasonCode::OperationNotAuthorized,
+                message: "agent appelant introuvable pour CreateAgent".to_owned(),
+            })?;
+        orch_decision::DecisionAuthority::Agent {
+            agent_id: caller_ag.agent_id,
+            level: orch_hierarchy::parse_level(&caller_ag.level)
+                .map_err(|e| hierarchy_error_to_store(&e))?,
+            owner_epoch: snap.mission_owner_epoch,
+            active: parse_agent_state_for_hierarchy(&caller_ag.state)? != AgentState::Retired,
+        }
+    } else {
+        orch_decision::DecisionAuthority::HumanOperator {
+            principal_id: snap.caller.actor_id.as_str(),
+        }
+    };
+
+    let subject_state = match snap.mission_state.as_str() {
+        "succeeded" | "failed" | "cancelled" => orch_decision::SubjectLifecycle::Terminal,
+        "blocked" => orch_decision::SubjectLifecycle::Blocked,
+        "paused" => orch_decision::SubjectLifecycle::Paused,
+        _ => orch_decision::SubjectLifecycle::Active,
+    };
+
+    let proposal = orch_decision::DecisionProposal {
+        command_type: "CreateAgent",
+        reason: &snap.objective,
+        authority,
+        required_min_level: Some(AgentLevel::NPlus2),
+        expected_agent_owner: snap
+            .mission_owner_agent_id
+            .or(snap.prior_delegated_owner_agent_id),
+        human_override: false,
+        subject_state,
+        expected_revision: snap.requested_mission_revision,
+        current_revision: snap.mission_revision,
+        reviewed_revision: Some(snap.requested_mission_revision),
+        expected_owner_epoch: Some(snap.mission_owner_epoch),
+        current_owner_epoch: Some(snap.mission_owner_epoch),
+        model_calls_forbidden: snap.model_calls_forbidden,
+        requires_agent_decision: snap.caller.role == CallerRole::Agent,
+        evidence: orch_decision::EvidenceBundleCheck {
+            bundle_id: Some(&snap.evidence.evidence_id),
+            required: true,
+            expected_digest: snap.evidence.expected_digest,
+            observed_digest: snap.evidence.observed_digest,
+            available: snap.evidence.available,
+            matches_subject_scope: snap.evidence.project_id == Some(snap.target_project_id)
+                && snap
+                    .evidence
+                    .mission_id
+                    .is_none_or(|m| m == snap.mission_id),
+        },
+        budget: orch_decision::BudgetConstraintCheck {
+            chain_stalled: snap.chain_stalled,
+            consecutive_turns: snap.chain_consecutive_turns,
+            max_no_progress_turns: Some(snap.chain_max_no_progress_turns),
+            commands_used_in_invocation: 0,
+            max_commands_per_invocation: None,
+            remaining_budget_micros: None,
+        },
+    };
+    let _reduced = orch_decision::reduce(&proposal).map_err(|e| decision_error_to_store(&e))?;
+    Ok(())
+}
+
+fn validate_reparent_with_harness(snap: &ReparentCheckSnapshot) -> Result<(), StoreError> {
+    let agent_node = snapshot_to_hierarchy_node(&snap.agent)?;
+    let ancestor_nodes: Vec<orch_hierarchy::AgentNode> = snap
+        .ancestor_chain
+        .iter()
+        .map(snapshot_to_hierarchy_node)
+        .collect::<Result<_, _>>()?;
+    let child_levels: Vec<AgentLevel> = snap
+        .child_levels
+        .iter()
+        .map(|lvl| orch_hierarchy::parse_level(lvl).map_err(|e| hierarchy_error_to_store(&e)))
+        .collect::<Result<_, _>>()?;
+    let _checked = orch_hierarchy::check(&orch_hierarchy::HierarchyMutation::ReparentAgent {
+        agent: &agent_node,
+        new_parent_id: snap.new_parent_id,
+        ancestor_chain: &ancestor_nodes,
+        descendant_max_depth: snap.descendant_max_depth,
+        child_levels: &child_levels,
+    })
+    .map_err(|e| hierarchy_error_to_store(&e))?;
+    Ok(())
+}
+
+fn validate_closure_with_harness(snap: &ClosureCheckSnapshot) -> Result<(), StoreError> {
+    let subject_kind = match snap.subject_kind.as_str() {
+        "goal" => orch_closure::ClosureSubjectKind::Goal,
+        "mission" => orch_closure::ClosureSubjectKind::Mission,
+        other => {
+            return Err(StoreError::InvariantViolation(format!(
+                "sujet de clôture inconnu : '{other}'"
+            )));
+        }
+    };
+    let policy = match snap.policy {
+        StoreCompletionPolicy::Mechanical => CompletionPolicy::Mechanical,
+        StoreCompletionPolicy::Human => CompletionPolicy::Human,
+        StoreCompletionPolicy::OwnerAgent => CompletionPolicy::OwnerAgent,
+    };
+    let subject_state = match snap.subject_state.as_str() {
+        "achieved" | "succeeded" | "failed" | "cancelled" => {
+            orch_decision::SubjectLifecycle::Terminal
+        }
+        "blocked" => orch_decision::SubjectLifecycle::Blocked,
+        "paused" => orch_decision::SubjectLifecycle::Paused,
+        _ => orch_decision::SubjectLifecycle::Active,
+    };
+    let verdict = match snap.verdict {
+        ClosureVerdict::Accept => orch_closure::ClosureVerdictKind::Accept,
+        ClosureVerdict::Rework => orch_closure::ClosureVerdictKind::Rework,
+        ClosureVerdict::Escalate => orch_closure::ClosureVerdictKind::Escalate,
+        ClosureVerdict::Fail => orch_closure::ClosureVerdictKind::Fail,
+    };
+    let decider = match snap.decider_principal_kind.as_str() {
+        "user" => orch_closure::ClosureDecider::Human {
+            principal_id: &snap.decider_principal_id,
+            is_subject_owner: snap
+                .subject_owner_user_id
+                .as_deref()
+                .is_none_or(|owner| owner == snap.decider_principal_id),
+            explicit_override: snap.human_override,
+        },
+        "system" | "service" => orch_closure::ClosureDecider::HarnessSystem {
+            principal_id: &snap.decider_principal_id,
+        },
+        "agent" => {
+            let agent_raw = snap
+                .decider_principal_id
+                .strip_prefix("agent:")
+                .unwrap_or(&snap.decider_principal_id);
+            let agent_id =
+                agent_raw
+                    .parse::<AgentId>()
+                    .map_err(|_| StoreError::CapabilityDenied {
+                        reason: ReasonCode::DecisionAuthorityRequired,
+                        message: "identifiant d'agent décideur invalide".to_owned(),
+                    })?;
+            orch_closure::ClosureDecider::Agent {
+                principal_id: &snap.decider_principal_id,
+                agent_id,
+                assignment_epoch: snap.expected_owner_epoch,
+            }
+        }
+        other => {
+            return Err(StoreError::CapabilityDenied {
+                reason: ReasonCode::DecisionAuthorityRequired,
+                message: format!("type de principal '{other}' non autorisé pour cette clôture"),
+            });
+        }
+    };
+    let input = orch_closure::ClosureCheckInput {
+        subject_kind,
+        policy,
+        subject_state,
+        expected_revision: snap.expected_revision,
+        reviewed_revision: snap.reviewed_revision,
+        current_revision: snap.current_revision,
+        expected_owner_epoch: snap.expected_owner_epoch,
+        current_owner_epoch: snap.current_owner_epoch,
+        subject_owner_agent_id: snap.subject_owner_agent_id,
+        model_policy: snap.model_policy,
+        verdict,
+        criteria_satisfied: snap.criteria_satisfied,
+        has_unresolved_effects: snap.unresolved_action_id.is_some(),
+        is_quiescent: snap.is_quiescent,
+        decider,
+        reason: &snap.reason,
+    };
+    let _checked = orch_closure::check(&input).map_err(|e| closure_error_to_store(&e, snap))?;
+    Ok(())
+}
+
+fn closure_error_to_store(
+    err: &orch_closure::ClosureError,
+    snap: &ClosureCheckSnapshot,
+) -> StoreError {
+    let msg = err.to_string();
+    match err {
+        orch_closure::ClosureError::EmptyReason => StoreError::InvalidArgument {
+            reason: None,
+            message: msg,
+        },
+        orch_closure::ClosureError::TerminalSubject => StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: msg,
+        },
+        orch_closure::ClosureError::RevisionConflict {
+            expected, current, ..
+        } => StoreError::RevisionConflict {
+            current_revision: *current,
+            expected_revision: *expected,
+            command_id: None,
+        },
+        orch_closure::ClosureError::OwnerEpochChanged { .. } => StoreError::ContractViolation {
+            reason: Some(ReasonCode::OwnerEpochChanged),
+            message: msg,
+        },
+        orch_closure::ClosureError::ForbiddenModelPolicyRequiresNonAgentClosure => {
+            StoreError::ContractViolation {
+                reason: Some(ReasonCode::AutomationModePolicyMismatch),
+                message: msg,
+            }
+        }
+        orch_closure::ClosureError::AuthorityDenied { .. } => StoreError::CapabilityDenied {
+            reason: ReasonCode::DecisionAuthorityRequired,
+            message: msg,
+        },
+        orch_closure::ClosureError::UnresolvedEffect => StoreError::ActionOutcomeUnknown {
+            action_id: snap
+                .unresolved_action_id
+                .unwrap_or_else(|| ActionId::from_uuid(Uuid::nil())),
+            detail: msg,
+        },
+        orch_closure::ClosureError::NotQuiescent | orch_closure::ClosureError::DoneNotMet => {
+            StoreError::ContractViolation {
+                reason: Some(ReasonCode::DoneNotMet),
+                message: msg,
+            }
+        }
+    }
+}
+
+fn snapshot_to_hierarchy_node(
+    snap: &HierarchyAgentSnapshot,
+) -> Result<orch_hierarchy::AgentNode, StoreError> {
+    Ok(orch_hierarchy::AgentNode {
+        agent_id: snap.agent_id,
+        level: orch_hierarchy::parse_level(&snap.level)
+            .map_err(|e| hierarchy_error_to_store(&e))?,
+        state: parse_agent_state_for_hierarchy(&snap.state)?,
+        project_id: snap.project_id,
+        organization_parent_id: snap.organization_parent_id,
+    })
+}
+
+fn parse_agent_state_for_hierarchy(raw: &str) -> Result<AgentState, StoreError> {
+    match raw {
+        "dormant" => Ok(AgentState::Dormant),
+        "eligible" => Ok(AgentState::Eligible),
+        "active" => Ok(AgentState::Active),
+        "blocked" => Ok(AgentState::Blocked),
+        "paused" => Ok(AgentState::Paused),
+        "retired" => Ok(AgentState::Retired),
+        other => Err(StoreError::InvariantViolation(format!(
+            "état agent inconnu : '{other}'"
+        ))),
+    }
+}
+
+fn hierarchy_error_to_store(err: &orch_hierarchy::HierarchyError) -> StoreError {
+    let msg = err.to_string();
+    match err {
+        orch_hierarchy::HierarchyError::CycleDetected { .. } => StoreError::ContractViolation {
+            reason: Some(ReasonCode::DependencyCycle),
+            message: msg,
+        },
+        orch_hierarchy::HierarchyError::MultipleEffectiveOwners { .. }
+        | orch_hierarchy::HierarchyError::OwnerCannotBeLevelN { .. }
+        | orch_hierarchy::HierarchyError::RetiredOwner { .. }
+        | orch_hierarchy::HierarchyError::MissingOwner => StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: msg,
+        },
+        orch_hierarchy::HierarchyError::CreatorNotAuthorized { .. } => {
+            StoreError::CapabilityDenied {
+                reason: ReasonCode::OperationNotAuthorized,
+                message: msg,
+            }
+        }
+        orch_hierarchy::HierarchyError::RetiredTargetAgent { .. } => {
+            StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: msg,
+            }
+        }
+        orch_hierarchy::HierarchyError::UnknownLevel { .. }
+        | orch_hierarchy::HierarchyError::FourthLevelForbidden { .. }
+        | orch_hierarchy::HierarchyError::InvalidParentRank { .. }
+        | orch_hierarchy::HierarchyError::MissingParent { .. }
+        | orch_hierarchy::HierarchyError::RetiredParent { .. }
+        | orch_hierarchy::HierarchyError::MissingMissionForLevelN
+        | orch_hierarchy::HierarchyError::ProjectScopeMismatch { .. } => {
+            StoreError::InvalidArgument {
+                reason: None,
+                message: msg,
+            }
+        }
+    }
+}
+
+fn decision_error_to_store(err: &orch_decision::DecisionError) -> StoreError {
+    let msg = err.to_string();
+    match err {
+        orch_decision::DecisionError::EmptyReason { .. }
+        | orch_decision::DecisionError::MissingEvidenceBundle { .. } => {
+            StoreError::InvalidArgument {
+                reason: None,
+                message: msg,
+            }
+        }
+        orch_decision::DecisionError::ModelCallsForbidden => StoreError::CapabilityDenied {
+            reason: ReasonCode::ModelCallsForbidden,
+            message: msg,
+        },
+        orch_decision::DecisionError::TerminalSubject => StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: msg,
+        },
+        orch_decision::DecisionError::RevisionConflict { expected, current }
+        | orch_decision::DecisionError::StaleReviewedRevision {
+            reviewed: expected,
+            current,
+        } => StoreError::RevisionConflict {
+            current_revision: *current,
+            expected_revision: *expected,
+            command_id: None,
+        },
+        orch_decision::DecisionError::StaleOwnerEpoch { .. } => StoreError::ContractViolation {
+            reason: Some(ReasonCode::OwnerEpochChanged),
+            message: msg,
+        },
+        orch_decision::DecisionError::AuthorityDenied { .. } => StoreError::CapabilityDenied {
+            reason: ReasonCode::OperationNotAuthorized,
+            message: msg,
+        },
+        orch_decision::DecisionError::EvidenceBundleUnavailable { .. }
+        | orch_decision::DecisionError::EvidenceDigestMismatch { .. } => {
+            StoreError::EvidenceUnavailable(msg)
+        }
+        orch_decision::DecisionError::EvidenceScopeMismatch { .. } => StoreError::NotFound(msg),
+        orch_decision::DecisionError::ChainStalled { .. } => StoreError::ContractViolation {
+            reason: Some(ReasonCode::LoopExhausted),
+            message: msg,
+        },
+        orch_decision::DecisionError::BudgetExceeded { .. } => StoreError::BudgetExhausted {
+            account_id: "decision_chain".to_owned(),
+        },
+    }
 }
 
 #[derive(Deserialize)]
@@ -679,6 +1146,44 @@ fn map_store_or_hidden(err: &StoreError, command_id: Option<CommandId>) -> IpcEr
         hidden_or_not_found(command_id)
     } else {
         store_error_to_ipc_error(err, command_id)
+    }
+}
+
+async fn publish_command_and_extra_events(
+    state: &Arc<DaemonRuntimeState>,
+    receipt: &CommandReceipt,
+    extra_cursors: &[EventCursor],
+    newly_committed: bool,
+) {
+    if !newly_committed {
+        return;
+    }
+    let mut max_main = receipt.event_cursor;
+    for cursor in extra_cursors {
+        if cursor.stream_id == max_main.stream_id && cursor.sequence > max_main.sequence {
+            max_main = *cursor;
+        }
+    }
+    let hint = 1_usize.saturating_add(extra_cursors.len());
+    publish_committed_events_ordered(
+        state,
+        max_main.stream_id,
+        max_main.sequence.as_u64(),
+        hint,
+        &[],
+    )
+    .await;
+    for cursor in extra_cursors {
+        if cursor.stream_id != max_main.stream_id {
+            publish_committed_events_ordered(
+                state,
+                cursor.stream_id,
+                cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+        }
     }
 }
 
@@ -3427,18 +3932,19 @@ async fn handle_revise_goal(
     let allowed = session.allowed_projects.clone();
     let session_clone = session.clone();
     let cmd_clone = cmd.clone();
-    let (receipt, newly_committed) = run_blocking_cmd(cid, "ReviseGoal", move || {
-        execute_revise_goal(
-            &store,
-            &session_clone,
-            &cmd_clone,
-            allowed.as_ref(),
-            payload,
-        )
-    })
-    .await?;
+    let (receipt, newly_committed, extra_cursors) =
+        run_blocking_cmd(cid, "ReviseGoal", move || {
+            execute_revise_goal(
+                &store,
+                &session_clone,
+                &cmd_clone,
+                allowed.as_ref(),
+                payload,
+            )
+        })
+        .await?;
 
-    publish_command_events(state, &receipt, 1, newly_committed, false).await;
+    publish_command_and_extra_events(state, &receipt, &extra_cursors, newly_committed).await;
     Ok(receipt)
 }
 
@@ -3448,11 +3954,11 @@ fn execute_revise_goal(
     cmd: &CommandEnvelope,
     allowed: Option<&HashSet<ProjectId>>,
     payload: ReviseGoalPayload,
-) -> Result<(CommandReceipt, bool), IpcError> {
+) -> Result<(CommandReceipt, bool, Vec<EventCursor>), IpcError> {
     let cid = cmd.command_id;
     let gate = begin_command_execution(store, session, cmd)?;
     if let CommandExecutionGate::Replay(receipt) = gate {
-        return Ok((receipt, false));
+        return Ok((receipt, false, Vec::new()));
     }
     if cmd.aggregate_id.is_nil() {
         return Err(invalid_cmd_arg(
@@ -3500,22 +4006,28 @@ fn execute_revise_goal(
         Some(cid),
     )?;
     let res = store
-        .revise_goal(ReviseGoalRequest {
-            actor_id: session.actor_id.clone(),
-            command_id: cid,
-            request_id: cmd.request_id,
-            authority_generation: cmd.authority_generation,
-            goal_id,
-            expected_revision: cmd.expected_revision,
-            definition_ref: payload.definition_ref,
-            completion_policy: payload
-                .completion_policy
-                .map(map_completion_policy_to_store),
-            state: None,
-            reason,
-        })
+        .revise_goal_with(
+            ReviseGoalRequest {
+                actor_id: session.actor_id.clone(),
+                command_id: cid,
+                request_id: cmd.request_id,
+                authority_generation: cmd.authority_generation,
+                goal_id,
+                expected_revision: cmd.expected_revision,
+                definition_ref: payload.definition_ref,
+                completion_policy: payload
+                    .completion_policy
+                    .map(map_completion_policy_to_store),
+                state: None,
+                reason,
+            },
+            &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+        )
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
-    finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)
+    let extra_cursors = res.extra_event_cursors;
+    let (receipt, newly_committed) =
+        finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)?;
+    Ok((receipt, newly_committed, extra_cursors))
 }
 
 async fn handle_revise_mission(
@@ -3530,18 +4042,19 @@ async fn handle_revise_mission(
     let allowed = session.allowed_projects.clone();
     let session_clone = session.clone();
     let cmd_clone = cmd.clone();
-    let (receipt, newly_committed) = run_blocking_cmd(cid, "ReviseMission", move || {
-        execute_revise_mission(
-            &store,
-            &session_clone,
-            &cmd_clone,
-            allowed.as_ref(),
-            payload,
-        )
-    })
-    .await?;
+    let (receipt, newly_committed, extra_cursors) =
+        run_blocking_cmd(cid, "ReviseMission", move || {
+            execute_revise_mission(
+                &store,
+                &session_clone,
+                &cmd_clone,
+                allowed.as_ref(),
+                payload,
+            )
+        })
+        .await?;
 
-    publish_command_events(state, &receipt, 1, newly_committed, false).await;
+    publish_command_and_extra_events(state, &receipt, &extra_cursors, newly_committed).await;
     Ok(receipt)
 }
 
@@ -3551,11 +4064,11 @@ fn execute_revise_mission(
     cmd: &CommandEnvelope,
     allowed: Option<&HashSet<ProjectId>>,
     mut payload: ReviseMissionPayload,
-) -> Result<(CommandReceipt, bool), IpcError> {
+) -> Result<(CommandReceipt, bool, Vec<EventCursor>), IpcError> {
     let cid = cmd.command_id;
     let gate = begin_command_execution(store, session, cmd)?;
     if let CommandExecutionGate::Replay(receipt) = gate {
-        return Ok((receipt, false));
+        return Ok((receipt, false, Vec::new()));
     }
     if cmd.aggregate_id.is_nil() {
         return Err(invalid_cmd_arg(
@@ -3595,23 +4108,29 @@ fn execute_revise_mission(
         verify_mission_leader_scope(store, allowed, mission.value.project_id, leader_id, cid)?;
     }
     let res = store
-        .revise_mission(ReviseMissionRequest {
-            actor_id: session.actor_id.clone(),
-            command_id: cid,
-            request_id: cmd.request_id,
-            authority_generation: cmd.authority_generation,
-            mission_id,
-            expected_revision: cmd.expected_revision,
-            goal_id: None,
-            completion_policy: payload
-                .completion_policy
-                .map(map_completion_policy_to_store),
-            leader_agent_id: payload.leader_agent_id,
-            worktree_id: None,
-            reason,
-        })
+        .revise_mission_with(
+            ReviseMissionRequest {
+                actor_id: session.actor_id.clone(),
+                command_id: cid,
+                request_id: cmd.request_id,
+                authority_generation: cmd.authority_generation,
+                mission_id,
+                expected_revision: cmd.expected_revision,
+                goal_id: None,
+                completion_policy: payload
+                    .completion_policy
+                    .map(map_completion_policy_to_store),
+                leader_agent_id: payload.leader_agent_id,
+                worktree_id: None,
+                reason,
+            },
+            &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+        )
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
-    finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)
+    let extra_cursors = res.extra_event_cursors;
+    let (receipt, newly_committed) =
+        finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)?;
+    Ok((receipt, newly_committed, extra_cursors))
 }
 
 fn verify_mission_leader_scope(
@@ -3728,22 +4247,25 @@ fn execute_agent_reassignment(
     };
 
     let res = store
-        .request_agent_reassignment(RequestAgentReassignmentRequest {
-            actor_id: session.actor_id.clone(),
-            command_id: cid,
-            request_id: cmd.request_id,
-            authority_generation: cmd.authority_generation,
-            agent_id,
-            expected_revision: cmd.expected_revision,
-            new_organization_parent_id: new_org_parent,
-            new_project_id: cmd.project_id,
-            target_mission_id: payload.destination_mission_id,
-            role_version_id: None,
-            scope_id: payload.destination_scope_id,
-            scope_revision: None,
-            drain_policy,
-            reason,
-        })
+        .request_agent_reassignment_with(
+            RequestAgentReassignmentRequest {
+                actor_id: session.actor_id.clone(),
+                command_id: cid,
+                request_id: cmd.request_id,
+                authority_generation: cmd.authority_generation,
+                agent_id,
+                expected_revision: cmd.expected_revision,
+                new_organization_parent_id: new_org_parent,
+                new_project_id: cmd.project_id,
+                target_mission_id: payload.destination_mission_id,
+                role_version_id: None,
+                scope_id: payload.destination_scope_id,
+                scope_revision: None,
+                drain_policy,
+                reason,
+            },
+            validate_reparent_with_harness,
+        )
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
     finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)
 }
@@ -3924,18 +4446,19 @@ async fn handle_send_human_message(
     let session_clone = session.clone();
     let cmd_clone = cmd.clone();
 
-    let (receipt, newly_committed) = run_blocking_cmd(cid, "SendHumanMessage", move || {
-        execute_send_human_message(
-            &store,
-            &session_clone,
-            &cmd_clone,
-            allowed.as_ref(),
-            payload,
-        )
-    })
-    .await?;
+    let (receipt, newly_committed, extra_cursors) =
+        run_blocking_cmd(cid, "SendHumanMessage", move || {
+            execute_send_human_message(
+                &store,
+                &session_clone,
+                &cmd_clone,
+                allowed.as_ref(),
+                payload,
+            )
+        })
+        .await?;
 
-    publish_command_events(state, &receipt, 1, newly_committed, false).await;
+    publish_command_and_extra_events(state, &receipt, &extra_cursors, newly_committed).await;
     Ok(receipt)
 }
 
@@ -3988,11 +4511,11 @@ fn execute_send_human_message(
     cmd: &CommandEnvelope,
     allowed: Option<&HashSet<ProjectId>>,
     payload: SendHumanMessagePayload,
-) -> Result<(CommandReceipt, bool), IpcError> {
+) -> Result<(CommandReceipt, bool, Vec<EventCursor>), IpcError> {
     let cid = cmd.command_id;
     let gate = begin_command_execution(store, session, cmd)?;
     if let CommandExecutionGate::Replay(receipt) = gate {
-        return Ok((receipt, false));
+        return Ok((receipt, false, Vec::new()));
     }
 
     let conv_id = match payload.conversation_id.as_deref() {
@@ -4065,28 +4588,34 @@ fn execute_send_human_message(
         ensure_principal_registered_sync(store, session, cid)?;
     }
     let res = store
-        .send_human_message(SendHumanMessageRequest {
-            actor_id: session.actor_id.clone(),
-            command_id: cid,
-            request_id: cmd.request_id,
-            authority_generation: cmd.authority_generation,
-            conversation_id: conv_id,
-            project_id: effective_proj,
-            mission_id: effective_mission,
-            subject_kind,
-            subject_id,
-            title: None,
-            sender_principal_id: session.actor_ref.clone(),
-            recipient_agent_id: payload.recipient_agent_id,
-            audience: store_audience,
-            body_text: payload.body,
-            attachments,
-            visible_to_n2,
-            needs_processing,
-            scheduled_invocation_id: None,
-        })
+        .send_human_message_with(
+            SendHumanMessageRequest {
+                actor_id: session.actor_id.clone(),
+                command_id: cid,
+                request_id: cmd.request_id,
+                authority_generation: cmd.authority_generation,
+                conversation_id: conv_id,
+                project_id: effective_proj,
+                mission_id: effective_mission,
+                subject_kind,
+                subject_id,
+                title: None,
+                sender_principal_id: session.actor_ref.clone(),
+                recipient_agent_id: payload.recipient_agent_id,
+                audience: store_audience,
+                body_text: payload.body,
+                attachments,
+                visible_to_n2,
+                needs_processing,
+                scheduled_invocation_id: None,
+            },
+            &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+        )
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
-    finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)
+    let extra_cursors = res.extra_event_cursors;
+    let (receipt, newly_committed) =
+        finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)?;
+    Ok((receipt, newly_committed, extra_cursors))
 }
 
 fn resolve_message_conversation_subject(
@@ -4516,18 +5045,19 @@ async fn handle_request_correction(
     let session_clone = session.clone();
     let cmd_clone = cmd.clone();
 
-    let (receipt, newly_committed) = run_blocking_cmd(cid, "RequestCorrection", move || {
-        execute_request_correction(
-            &store,
-            &session_clone,
-            &cmd_clone,
-            allowed.as_ref(),
-            payload,
-        )
-    })
-    .await?;
+    let (receipt, newly_committed, extra_cursors) =
+        run_blocking_cmd(cid, "RequestCorrection", move || {
+            execute_request_correction(
+                &store,
+                &session_clone,
+                &cmd_clone,
+                allowed.as_ref(),
+                payload,
+            )
+        })
+        .await?;
 
-    publish_command_events(state, &receipt, 1, newly_committed, false).await;
+    publish_command_and_extra_events(state, &receipt, &extra_cursors, newly_committed).await;
     Ok(receipt)
 }
 
@@ -4537,11 +5067,11 @@ fn execute_request_correction(
     cmd: &CommandEnvelope,
     allowed: Option<&HashSet<ProjectId>>,
     payload: RequestCorrectionPayload,
-) -> Result<(CommandReceipt, bool), IpcError> {
+) -> Result<(CommandReceipt, bool, Vec<EventCursor>), IpcError> {
     let cid = cmd.command_id;
     let gate = begin_command_execution(store, session, cmd)?;
     if let CommandExecutionGate::Replay(receipt) = gate {
-        return Ok((receipt, false));
+        return Ok((receipt, false, Vec::new()));
     }
     if payload.instructions.trim().is_empty() {
         return Err(invalid_cmd_arg(
@@ -4562,7 +5092,7 @@ fn execute_request_correction(
         ));
     }
 
-    let (actual_run_id, step_proj) = load_step_run_and_project(store, step_id, cid)?;
+    let (actual_run_id, step_proj, _, _) = load_step_run_and_project(store, step_id, cid)?;
     ensure_entity_scope(allowed, cmd.project_id, Some(step_proj), Some(cid))?;
     if let Some(req_run_id) = payload.run_id
         && req_run_id != actual_run_id
@@ -4605,47 +5135,62 @@ fn execute_request_correction(
     });
 
     let commit = store
-        .request_correction(RequestCorrectionRequest {
-            command_id: cid,
-            request_id: cmd.request_id,
-            actor_id: session.actor_id.clone(),
-            authority_generation: cmd.authority_generation,
-            decision_id,
-            step_id,
-            expected_step_revision: cmd.expected_revision,
-            decided_by_principal_id: session.actor_ref.clone(),
-            owner_epoch: None,
-            evidence_bundle_id,
-            reason,
-            payload: extra_payload,
-        })
+        .request_correction_with(
+            RequestCorrectionRequest {
+                command_id: cid,
+                request_id: cmd.request_id,
+                actor_id: session.actor_id.clone(),
+                authority_generation: cmd.authority_generation,
+                decision_id,
+                step_id,
+                expected_step_revision: cmd.expected_revision,
+                decided_by_principal_id: session.actor_ref.clone(),
+                owner_epoch: None,
+                evidence_bundle_id,
+                reason,
+                payload: extra_payload,
+            },
+            &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+        )
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
-    finish_cmd_with_marker(store, &gate, commit.receipt, commit.replayed)
+    let (receipt, newly_committed) =
+        finish_cmd_with_marker(store, &gate, commit.receipt, commit.replayed)?;
+    let extra_cursors = if newly_committed && !gate.is_legacy_replay() {
+        commit.extra_event_cursors
+    } else {
+        Vec::new()
+    };
+    Ok((receipt, newly_committed, extra_cursors))
 }
 
 fn load_step_run_and_project(
     store: &UnleashStore,
     step_id: StepId,
     cid: CommandId,
-) -> Result<(RunId, ProjectId), IpcError> {
+) -> Result<(RunId, ProjectId, MissionId, Option<GoalId>), IpcError> {
     store
         .read_snapshot(|conn, _| {
-            let row: Option<(String, String)> = conn
+            let row: Option<(String, String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT s.run_id, m.project_id
+                    "SELECT s.run_id, m.project_id, m.mission_id, m.goal_id
                        FROM step_instances s
                        JOIN workflow_runs wr ON wr.run_id = s.run_id
                        JOIN missions m ON m.mission_id = wr.mission_id
                       WHERE s.step_id = ?1",
                     [step_id.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(StoreError::from_rusqlite)?;
-            let Some((r_str, p_str)) = row else {
+            let Some((r_str, p_str, m_str, g_opt)) = row else {
                 return Err(StoreError::NotFound("step".to_owned()));
             };
-            Ok((r_str.parse()?, p_str.parse()?))
+            Ok((
+                r_str.parse()?,
+                p_str.parse()?,
+                m_str.parse()?,
+                g_opt.map(|g| g.parse()).transpose()?,
+            ))
         })
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))
 }
@@ -4987,18 +5532,19 @@ async fn handle_record_goal_decision(
     let session_clone = session.clone();
     let cmd_clone = cmd.clone();
 
-    let (receipt, newly_committed) = run_blocking_cmd(cid, "RecordGoalDecision", move || {
-        execute_record_goal_decision(
-            &store,
-            &session_clone,
-            &cmd_clone,
-            allowed.as_ref(),
-            payload,
-        )
-    })
-    .await?;
+    let (receipt, newly_committed, extra_cursors) =
+        run_blocking_cmd(cid, "RecordGoalDecision", move || {
+            execute_record_goal_decision(
+                &store,
+                &session_clone,
+                &cmd_clone,
+                allowed.as_ref(),
+                payload,
+            )
+        })
+        .await?;
 
-    publish_command_events(state, &receipt, 1, newly_committed, false).await;
+    publish_command_and_extra_events(state, &receipt, &extra_cursors, newly_committed).await;
     Ok(receipt)
 }
 
@@ -5008,11 +5554,11 @@ fn execute_record_goal_decision(
     cmd: &CommandEnvelope,
     allowed: Option<&HashSet<ProjectId>>,
     payload: RecordGoalDecisionPayload,
-) -> Result<(CommandReceipt, bool), IpcError> {
+) -> Result<(CommandReceipt, bool, Vec<EventCursor>), IpcError> {
     let cid = cmd.command_id;
     let gate = begin_command_execution(store, session, cmd)?;
     if let CommandExecutionGate::Replay(receipt) = gate {
-        return Ok((receipt, false));
+        return Ok((receipt, false, Vec::new()));
     }
     let verdict = parse_closure_verdict(&payload.verdict, cid)?;
     let goal_uuid =
@@ -5054,25 +5600,31 @@ fn execute_record_goal_decision(
         ensure_principal_registered_sync(store, session, cid)?;
     }
     let res = store
-        .record_goal_decision(RecordGoalDecisionRequest {
-            actor_id: session.actor_id.clone(),
-            command_id: cid,
-            request_id: cmd.request_id,
-            authority_generation: cmd.authority_generation,
-            goal_id,
-            expected_revision: cmd.expected_revision,
-            criteria_revision: resolved.criteria_revision,
-            reviewed_revision: resolved.reviewed_revision,
-            owner_epoch: resolved.owner_epoch,
-            verdict,
-            criteria_satisfied: resolved.criteria_satisfied,
-            evidence_bundle_id: payload.evidence_bundle_id,
-            decided_by_principal_id: session.actor_ref.clone(),
-            human_override: resolved.human_override,
-            reason: resolved.reason,
-        })
+        .record_goal_decision_with(
+            RecordGoalDecisionRequest {
+                actor_id: session.actor_id.clone(),
+                command_id: cid,
+                request_id: cmd.request_id,
+                authority_generation: cmd.authority_generation,
+                goal_id,
+                expected_revision: cmd.expected_revision,
+                criteria_revision: resolved.criteria_revision,
+                reviewed_revision: resolved.reviewed_revision,
+                owner_epoch: resolved.owner_epoch,
+                verdict,
+                criteria_satisfied: resolved.criteria_satisfied,
+                evidence_bundle_id: payload.evidence_bundle_id,
+                decided_by_principal_id: session.actor_ref.clone(),
+                human_override: resolved.human_override,
+                reason: resolved.reason,
+            },
+            validate_closure_with_harness,
+        )
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
-    finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)
+    let extra_cursors = res.extra_event_cursors;
+    let (receipt, newly_committed) =
+        finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)?;
+    Ok((receipt, newly_committed, extra_cursors))
 }
 
 async fn handle_record_mission_decision(
@@ -5088,18 +5640,19 @@ async fn handle_record_mission_decision(
     let session_clone = session.clone();
     let cmd_clone = cmd.clone();
 
-    let (receipt, newly_committed) = run_blocking_cmd(cid, "RecordMissionDecision", move || {
-        execute_record_mission_decision(
-            &store,
-            &session_clone,
-            &cmd_clone,
-            allowed.as_ref(),
-            payload,
-        )
-    })
-    .await?;
+    let (receipt, newly_committed, extra_cursors) =
+        run_blocking_cmd(cid, "RecordMissionDecision", move || {
+            execute_record_mission_decision(
+                &store,
+                &session_clone,
+                &cmd_clone,
+                allowed.as_ref(),
+                payload,
+            )
+        })
+        .await?;
 
-    publish_command_events(state, &receipt, 1, newly_committed, false).await;
+    publish_command_and_extra_events(state, &receipt, &extra_cursors, newly_committed).await;
     Ok(receipt)
 }
 
@@ -5109,11 +5662,11 @@ fn execute_record_mission_decision(
     cmd: &CommandEnvelope,
     allowed: Option<&HashSet<ProjectId>>,
     payload: RecordMissionDecisionPayload,
-) -> Result<(CommandReceipt, bool), IpcError> {
+) -> Result<(CommandReceipt, bool, Vec<EventCursor>), IpcError> {
     let cid = cmd.command_id;
     let gate = begin_command_execution(store, session, cmd)?;
     if let CommandExecutionGate::Replay(receipt) = gate {
-        return Ok((receipt, false));
+        return Ok((receipt, false, Vec::new()));
     }
     let verdict = parse_closure_verdict(&payload.verdict, cid)?;
     let mission_uuid = parse_decision_subject_uuid(
@@ -5159,25 +5712,31 @@ fn execute_record_mission_decision(
         ensure_principal_registered_sync(store, session, cid)?;
     }
     let res = store
-        .record_mission_decision(RecordMissionDecisionRequest {
-            actor_id: session.actor_id.clone(),
-            command_id: cid,
-            request_id: cmd.request_id,
-            authority_generation: cmd.authority_generation,
-            mission_id,
-            expected_revision: cmd.expected_revision,
-            criteria_revision: resolved.criteria_revision,
-            reviewed_revision: resolved.reviewed_revision,
-            owner_epoch: resolved.owner_epoch,
-            verdict,
-            criteria_satisfied: resolved.criteria_satisfied,
-            evidence_bundle_id: payload.evidence_bundle_id,
-            decided_by_principal_id: session.actor_ref.clone(),
-            human_override: resolved.human_override,
-            reason: resolved.reason,
-        })
+        .record_mission_decision_with(
+            RecordMissionDecisionRequest {
+                actor_id: session.actor_id.clone(),
+                command_id: cid,
+                request_id: cmd.request_id,
+                authority_generation: cmd.authority_generation,
+                mission_id,
+                expected_revision: cmd.expected_revision,
+                criteria_revision: resolved.criteria_revision,
+                reviewed_revision: resolved.reviewed_revision,
+                owner_epoch: resolved.owner_epoch,
+                verdict,
+                criteria_satisfied: resolved.criteria_satisfied,
+                evidence_bundle_id: payload.evidence_bundle_id,
+                decided_by_principal_id: session.actor_ref.clone(),
+                human_override: resolved.human_override,
+                reason: resolved.reason,
+            },
+            validate_closure_with_harness,
+        )
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
-    finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)
+    let extra_cursors = res.extra_event_cursors;
+    let (receipt, newly_committed) =
+        finish_cmd_with_marker(store, &gate, res.receipt, res.replayed)?;
+    Ok((receipt, newly_committed, extra_cursors))
 }
 
 fn has_failed_runs_for_subject(

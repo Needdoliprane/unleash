@@ -69,6 +69,11 @@ impl UnleashStore {
         mut envelope: CommandEnvelope,
         caller: CallerAuthority,
     ) -> Result<CommitOutcome, StoreError> {
+        if crate::decisions::looks_like_direct_delegation_payload(&envelope.payload) {
+            return Err(invalid(
+                "direct N+2 delegation CreateAgent requires harness validation via create_agent_direct_delegation",
+            ));
+        }
         envelope
             .actor_ref
             .get_or_insert_with(|| caller.actor_id.to_string());
@@ -399,4 +404,48 @@ pub(crate) fn commit_tx(
         true,
         events,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use unleash_domain::{ActorId, CommandId, RequestId};
+    use unleash_protocol::ProtocolVersion;
+    use unleash_testkit::local_test_dir;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::CallerRole;
+
+    #[test]
+    fn create_agent_from_task_refuses_direct_delegation_without_harness() {
+        let dir = local_test_dir("agent-from-task-no-bypass").unwrap();
+        let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+        let auth = store.active_authority_generation().unwrap();
+        let actor = ActorId::new("uid:1000").unwrap();
+        let mut payload = serde_json::Map::new();
+        payload.insert("level".to_owned(), Value::String("N".to_owned()));
+        let env = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(1),
+            command_id: CommandId::from_u128(1),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(ProjectId::from_u128(1)),
+            aggregate_id: Uuid::from_u128(2),
+            expected_revision: Revision::INITIAL,
+            command_type: "CreateAgent".to_owned(),
+            payload,
+        };
+        let err = store
+            .create_agent_from_task(
+                env,
+                CallerAuthority {
+                    actor_id: actor,
+                    role: CallerRole::HumanOperator,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidArgument { .. }));
+        store.shutdown().unwrap();
+    }
 }

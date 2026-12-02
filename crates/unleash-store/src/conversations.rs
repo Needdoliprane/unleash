@@ -288,6 +288,24 @@ pub struct SendHumanMessageResult {
     pub message: ConversationMessageRecord,
     /// Vrai si ce résultat provient d'un rejeu idempotent.
     pub replayed: bool,
+    /// Curseurs d'événements annexes atomiquement engagés (ex: `DecisionStalled`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_event_cursors: Vec<EventCursor>,
+}
+
+/// Instantané hiérarchique transmis à `unleash-harness` pour valider `ReparentAgent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReparentCheckSnapshot {
+    /// Agent ciblé (avec projet cible résolu).
+    pub agent: crate::decisions::HierarchyAgentSnapshot,
+    /// Nouveau parent organisationnel demandé.
+    pub new_parent_id: AgentId,
+    /// Chaîne des ancêtres ordonnée de bas en haut à partir de `new_parent_id`.
+    pub ancestor_chain: Vec<crate::decisions::HierarchyAgentSnapshot>,
+    /// Profondeur maximale des descendants actuels de l'agent (`0` s'il n'a aucun enfant).
+    pub descendant_max_depth: usize,
+    /// Niveaux hiérarchiques des enfants directs de l'agent.
+    pub child_levels: Vec<String>,
 }
 
 /// Requête de commande `ReviseGoal`.
@@ -326,6 +344,9 @@ pub struct ReviseGoalResult {
     pub goal: GoalRecord,
     /// Vrai si rejeu idempotent.
     pub replayed: bool,
+    /// Curseurs de réarmement et levée `waiting_owner` engagés dans la même transaction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_event_cursors: Vec<EventCursor>,
 }
 
 /// Requête de commande `ReviseMission`.
@@ -366,6 +387,9 @@ pub struct ReviseMissionResult {
     pub mission: MissionRecord,
     /// Vrai si rejeu idempotent.
     pub replayed: bool,
+    /// Curseurs de réarmement et levée `waiting_owner` engagés dans la même transaction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_event_cursors: Vec<EventCursor>,
 }
 
 /// Requête de commande `RequestAgentReassignment`.
@@ -780,6 +804,19 @@ impl UnleashStore {
         &self,
         req: SendHumanMessageRequest,
     ) -> Result<SendHumanMessageResult, StoreError> {
+        self.send_human_message_with(req, crate::decisions::active_progress_policy())
+    }
+
+    /// Variante de [`Self::send_human_message`] injectant explicitement la politique de chaîne
+    /// de décision (`unleash-harness::orchestration::progress::Policy`) dans la même transaction.
+    ///
+    /// # Errors
+    /// Retourne les mêmes erreurs que [`Self::send_human_message`].
+    pub fn send_human_message_with(
+        &self,
+        req: SendHumanMessageRequest,
+        policy: &'static dyn crate::decisions::DecisionProgressPolicyPort,
+    ) -> Result<SendHumanMessageResult, StoreError> {
         if req.body_text.trim().is_empty() || req.subject_id.trim().is_empty() {
             return Err(StoreError::InvalidArgument {
                 reason: None,
@@ -789,7 +826,7 @@ impl UnleashStore {
         let command_digest = compute_request_command_digest("SendHumanMessage", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_send_human_message(tx, &config, now_ms, &req, command_digest)
+            tx_send_human_message(tx, &config, now_ms, &req, command_digest, policy)
         })
     }
 
@@ -799,6 +836,19 @@ impl UnleashStore {
     /// Refuse un motif vide, un goal introuvable ou terminal (`TERMINAL_IMMUTABLE`),
     /// une révision obsolète (`RevisionConflict`) ou une lignée/idempotence invalide.
     pub fn revise_goal(&self, req: ReviseGoalRequest) -> Result<ReviseGoalResult, StoreError> {
+        self.revise_goal_with(req, crate::decisions::active_progress_policy())
+    }
+
+    /// Variante de [`Self::revise_goal`] réarmant atomiquement les chaînes de décision liées
+    /// (`goal` et missions non terminales) via la politique injectée dans la même transaction.
+    ///
+    /// # Errors
+    /// Retourne les mêmes erreurs que [`Self::revise_goal`].
+    pub fn revise_goal_with(
+        &self,
+        req: ReviseGoalRequest,
+        policy: &'static dyn crate::decisions::DecisionProgressPolicyPort,
+    ) -> Result<ReviseGoalResult, StoreError> {
         if req.reason.trim().is_empty() {
             return Err(StoreError::InvalidArgument {
                 reason: None,
@@ -808,7 +858,7 @@ impl UnleashStore {
         let command_digest = compute_request_command_digest("ReviseGoal", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_revise_goal(tx, &config, now_ms, req, command_digest)
+            tx_revise_goal(tx, &config, now_ms, &req, command_digest, policy)
         })
     }
 
@@ -821,6 +871,19 @@ impl UnleashStore {
         &self,
         req: ReviseMissionRequest,
     ) -> Result<ReviseMissionResult, StoreError> {
+        self.revise_mission_with(req, crate::decisions::active_progress_policy())
+    }
+
+    /// Variante de [`Self::revise_mission`] réarmant atomiquement la chaîne de décision associée
+    /// via la politique injectée dans la même transaction.
+    ///
+    /// # Errors
+    /// Retourne les mêmes erreurs que [`Self::revise_mission`].
+    pub fn revise_mission_with(
+        &self,
+        req: ReviseMissionRequest,
+        policy: &'static dyn crate::decisions::DecisionProgressPolicyPort,
+    ) -> Result<ReviseMissionResult, StoreError> {
         if req.reason.trim().is_empty() {
             return Err(StoreError::InvalidArgument {
                 reason: None,
@@ -830,7 +893,7 @@ impl UnleashStore {
         let command_digest = compute_request_command_digest("ReviseMission", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_revise_mission(tx, &config, now_ms, &req, command_digest)
+            tx_revise_mission(tx, &config, now_ms, &req, command_digest, policy)
         })
     }
 
@@ -843,6 +906,23 @@ impl UnleashStore {
         &self,
         req: RequestAgentReassignmentRequest,
     ) -> Result<RequestAgentReassignmentResult, StoreError> {
+        self.request_agent_reassignment_with(req, baseline_reparent_check)
+    }
+
+    /// Variante de [`Self::request_agent_reassignment`] injectant la validation hiérarchique
+    /// `unleash-harness::orchestration::hierarchy::check(ReparentAgent)` dans la transaction.
+    ///
+    /// # Errors
+    /// Retourne les mêmes erreurs que [`Self::request_agent_reassignment`] ainsi que tout
+    /// refus hiérarchique émis par `validate`.
+    pub fn request_agent_reassignment_with<F>(
+        &self,
+        req: RequestAgentReassignmentRequest,
+        validate: F,
+    ) -> Result<RequestAgentReassignmentResult, StoreError>
+    where
+        F: FnOnce(&ReparentCheckSnapshot) -> Result<(), StoreError> + Send + 'static,
+    {
         if req.reason.trim().is_empty() {
             return Err(StoreError::InvalidArgument {
                 reason: None,
@@ -852,7 +932,7 @@ impl UnleashStore {
         let command_digest = compute_request_command_digest("RequestAgentReassignment", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_request_agent_reassignment(tx, &config, now_ms, &req, command_digest)
+            tx_request_agent_reassignment(tx, &config, now_ms, &req, command_digest, validate)
         })
     }
 
@@ -983,7 +1063,7 @@ impl UnleashStore {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique SendHumanMessage reliant conversation, visibilité N+2, événement et reçu"
+    reason = "Transaction atomique SendHumanMessage reliant conversation, chaîne de décision, visibilité N+2, événement et reçu"
 )]
 fn tx_send_human_message(
     tx: &Transaction<'_>,
@@ -991,6 +1071,7 @@ fn tx_send_human_message(
     now_ms: TimestampMs,
     req: &SendHumanMessageRequest,
     command_digest: Sha256Digest,
+    policy: &dyn crate::decisions::DecisionProgressPolicyPort,
 ) -> Result<SendHumanMessageResult, StoreError> {
     if let Some(receipt) = check_command_replay_tx(
         tx,
@@ -1007,6 +1088,7 @@ fn tx_send_human_message(
             conversation,
             message,
             replayed: true,
+            extra_event_cursors: Vec::new(),
         });
     }
 
@@ -1071,7 +1153,7 @@ fn tx_send_human_message(
     let visible_to_n2 = req.visible_to_n2
         || req.audience == MessageAudience::N2Visible
         || recipient_level.as_deref() == Some("N+1");
-    let needs_processing = req.needs_processing && !has_forbidden_run;
+    let mut needs_processing = req.needs_processing && !has_forbidden_run;
     let scheduled_invocation_id = if has_forbidden_run {
         None
     } else {
@@ -1080,6 +1162,31 @@ fn tx_send_human_message(
 
     let (conversation_id, new_revision, persistent_project_id) =
         upsert_conversation_tx(tx, config, now_ms, req, effective_project_id)?;
+
+    let candidate_processing = req.recipient_agent_id.is_some()
+        || matches!(
+            req.audience,
+            MessageAudience::Direct | MessageAudience::N2Visible | MessageAudience::Mission
+        );
+    let mut extra_event_cursors = Vec::new();
+    if needs_processing && candidate_processing {
+        let gate_res = crate::decisions::prepare_human_message_decision_chain_tx(
+            tx,
+            config,
+            now_ms,
+            req.mission_id,
+            req.recipient_agent_id,
+            persistent_project_id,
+            policy,
+        )?;
+        if gate_res.stalled {
+            needs_processing = false;
+            if let Some(stall_cursor) = gate_res.stalled_event_cursor {
+                extra_event_cursors.push(stall_cursor);
+            }
+        }
+    }
+
     let message_id = config.id_generator.new_uuid();
     let attachments_json = serde_json::to_string(&req.attachments)?;
 
@@ -1154,6 +1261,7 @@ fn tx_send_human_message(
         conversation,
         message,
         replayed: false,
+        extra_event_cursors,
     })
 }
 
@@ -1255,17 +1363,25 @@ fn upsert_conversation_tx(
         participants.extend(conv.participants);
         let next_rev = Revision::new(conv.revision.as_u64().saturating_add(1));
         let updated_json = serde_json::to_string(&participants.into_iter().collect::<Vec<_>>())?;
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE conversations
                 SET participants_json = ?1, revision = ?2, updated_at_ms = ?3
-              WHERE conversation_id = ?4",
+              WHERE conversation_id = ?4 AND revision = ?5",
             params![
                 updated_json,
                 i64::try_from(next_rev.as_u64()).unwrap_or(i64::MAX),
                 now_ms.as_i64(),
                 conv_id.to_string(),
+                i64::try_from(conv.revision.as_u64()).unwrap_or(i64::MAX),
             ],
         )?;
+        if changed != 1 {
+            return Err(StoreError::RevisionConflict {
+                current_revision: conv.revision,
+                expected_revision: conv.revision,
+                command_id: Some(req.command_id),
+            });
+        }
         Ok((conv_id, next_rev, conv.project_id))
     } else {
         let initial_json = serde_json::to_string(&participants.into_iter().collect::<Vec<_>>())?;
@@ -1294,8 +1410,9 @@ fn tx_revise_goal(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
-    req: ReviseGoalRequest,
+    req: &ReviseGoalRequest,
     command_digest: Sha256Digest,
+    policy: &dyn crate::decisions::DecisionProgressPolicyPort,
 ) -> Result<ReviseGoalResult, StoreError> {
     if let Some(receipt) = check_command_replay_tx(
         tx,
@@ -1309,9 +1426,67 @@ fn tx_revise_goal(
             receipt,
             goal,
             replayed: true,
+            extra_event_cursors: Vec::new(),
         });
     }
 
+    let (project_id, next_policy, next_state, next_rev) =
+        validate_and_apply_goal_revision_tx(tx, req)?;
+
+    let committed = commit_event_and_receipt_tx(
+        tx,
+        config,
+        now_ms,
+        command_digest,
+        TxCommandMeta {
+            actor_id: &req.actor_id,
+            command_id: req.command_id,
+            request_id: req.request_id,
+            authority_generation: req.authority_generation,
+            command_type: "ReviseGoal",
+            aggregate_type: "goal",
+            aggregate_id: req.goal_id.as_uuid(),
+            project_id: Some(project_id),
+            new_revision: next_rev,
+            event_type: "GoalRevised",
+            event_payload: json!({
+                "goal_id": req.goal_id,
+                "completion_policy": next_policy.as_str(),
+                "state": next_state,
+                "reason": req.reason,
+            }),
+            sensitivity: Sensitivity::Project,
+            receipt_state: ReceiptState::Completed,
+            result_ref: Some(format!("goal:{}", req.goal_id)),
+        },
+    )?;
+
+    let extra_event_cursors = crate::decisions::rearm_decision_chains_for_goal_revision_tx(
+        tx,
+        config,
+        now_ms,
+        req.goal_id,
+        crate::decisions::HumanRevisionRearmContext {
+            project_id: Some(project_id),
+            revision_event_id: committed.event_id,
+            reason: &req.reason,
+        },
+        policy,
+    )?;
+
+    let goal = read_goal_conn(tx, req.goal_id)?;
+    Ok(ReviseGoalResult {
+        receipt: committed.receipt,
+        goal,
+        replayed: false,
+        extra_event_cursors,
+    })
+}
+
+fn validate_and_apply_goal_revision_tx(
+    tx: &Transaction<'_>,
+    req: &ReviseGoalRequest,
+) -> Result<(ProjectId, CompletionPolicy, String, Revision), StoreError> {
     let current = read_goal_conn(tx, req.goal_id)?;
     if matches!(current.state.as_str(), "achieved" | "cancelled") {
         return Err(StoreError::ContractViolation {
@@ -1327,7 +1502,10 @@ fn tx_revise_goal(
         });
     }
 
-    let next_def = req.definition_ref.unwrap_or(current.definition_ref);
+    let next_def = req
+        .definition_ref
+        .as_deref()
+        .unwrap_or(&current.definition_ref);
     if next_def.trim().is_empty() {
         return Err(StoreError::InvalidArgument {
             reason: None,
@@ -1355,58 +1533,32 @@ fn tx_revise_goal(
     }
     let next_rev = Revision::new(current.revision.as_u64().saturating_add(1));
 
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE goals
             SET definition_ref = ?1, completion_policy = ?2, state = ?3, revision = ?4
-          WHERE goal_id = ?5",
+          WHERE goal_id = ?5 AND revision = ?6",
         params![
             next_def,
             next_policy.as_str(),
             next_state,
             i64::try_from(next_rev.as_u64()).unwrap_or(i64::MAX),
             req.goal_id.to_string(),
+            i64::try_from(current.revision.as_u64()).unwrap_or(i64::MAX),
         ],
     )?;
-
-    let committed = commit_event_and_receipt_tx(
-        tx,
-        config,
-        now_ms,
-        command_digest,
-        TxCommandMeta {
-            actor_id: &req.actor_id,
-            command_id: req.command_id,
-            request_id: req.request_id,
-            authority_generation: req.authority_generation,
-            command_type: "ReviseGoal",
-            aggregate_type: "goal",
-            aggregate_id: req.goal_id.as_uuid(),
-            project_id: Some(current.project_id),
-            new_revision: next_rev,
-            event_type: "GoalRevised",
-            event_payload: json!({
-                "goal_id": req.goal_id,
-                "completion_policy": next_policy.as_str(),
-                "state": next_state,
-                "reason": req.reason,
-            }),
-            sensitivity: Sensitivity::Project,
-            receipt_state: ReceiptState::Completed,
-            result_ref: Some(format!("goal:{}", req.goal_id)),
-        },
-    )?;
-
-    let goal = read_goal_conn(tx, req.goal_id)?;
-    Ok(ReviseGoalResult {
-        receipt: committed.receipt,
-        goal,
-        replayed: false,
-    })
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: current.revision,
+            expected_revision: req.expected_revision,
+            command_id: Some(req.command_id),
+        });
+    }
+    Ok((current.project_id, next_policy, next_state, next_rev))
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique ReviseMission : contrôles de révision, politique forbidden, mise à jour et reçu"
+    reason = "Transaction atomique ReviseMission : contrôles de révision, politique forbidden, mise à jour, réarmement chaîne et reçu"
 )]
 fn tx_revise_mission(
     tx: &Transaction<'_>,
@@ -1414,6 +1566,7 @@ fn tx_revise_mission(
     now_ms: TimestampMs,
     req: &ReviseMissionRequest,
     command_digest: Sha256Digest,
+    policy: &dyn crate::decisions::DecisionProgressPolicyPort,
 ) -> Result<ReviseMissionResult, StoreError> {
     if let Some(receipt) = check_command_replay_tx(
         tx,
@@ -1427,6 +1580,7 @@ fn tx_revise_mission(
             receipt,
             mission,
             replayed: true,
+            extra_event_cursors: Vec::new(),
         });
     }
 
@@ -1492,11 +1646,11 @@ fn tx_revise_mission(
     let next_worktree = req.worktree_id.or(current.worktree_id);
     let next_rev = Revision::new(current.revision.as_u64().saturating_add(1));
 
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE missions
             SET goal_id = ?1, completion_policy = ?2, leader_agent_id = ?3,
                 worktree_id = ?4, revision = ?5
-          WHERE mission_id = ?6",
+          WHERE mission_id = ?6 AND revision = ?7",
         params![
             next_goal_id.map(|id| id.to_string()),
             next_policy.as_str(),
@@ -1504,8 +1658,16 @@ fn tx_revise_mission(
             next_worktree.map(|id| id.to_string()),
             i64::try_from(next_rev.as_u64()).unwrap_or(i64::MAX),
             req.mission_id.to_string(),
+            i64::try_from(current.revision.as_u64()).unwrap_or(i64::MAX),
         ],
     )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: current.revision,
+            expected_revision: req.expected_revision,
+            command_id: Some(req.command_id),
+        });
+    }
 
     let committed = commit_event_and_receipt_tx(
         tx,
@@ -1537,25 +1699,45 @@ fn tx_revise_mission(
         },
     )?;
 
+    let extra_event_cursors = crate::decisions::rearm_decision_chain_in_tx(
+        tx,
+        config,
+        now_ms,
+        "mission",
+        &req.mission_id.to_string(),
+        crate::decisions::HumanRevisionRearmContext {
+            project_id: Some(current.project_id),
+            revision_event_id: committed.event_id,
+            reason: &req.reason,
+        },
+        policy,
+    )?
+    .map_or_else(Vec::new, |(_, cursors)| cursors);
+
     let mission = read_mission_conn(tx, req.mission_id)?;
     Ok(ReviseMissionResult {
         receipt: committed.receipt,
         mission,
         replayed: false,
+        extra_event_cursors,
     })
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique RequestAgentReassignment reliant parent, affectation d'époque et actions en vol"
+    reason = "Transaction atomique RequestAgentReassignment reliant parent, validation harness, affectation d'époque et actions en vol"
 )]
-fn tx_request_agent_reassignment(
+fn tx_request_agent_reassignment<F>(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
     req: &RequestAgentReassignmentRequest,
     command_digest: Sha256Digest,
-) -> Result<RequestAgentReassignmentResult, StoreError> {
+    validate: F,
+) -> Result<RequestAgentReassignmentResult, StoreError>
+where
+    F: FnOnce(&ReparentCheckSnapshot) -> Result<(), StoreError>,
+{
     if let Some(receipt) = check_command_replay_tx(
         tx,
         &req.actor_id,
@@ -1590,14 +1772,38 @@ fn tx_request_agent_reassignment(
         });
     }
 
-    if let Some(new_parent) = req.new_organization_parent_id {
-        verify_reassignment_parent_tx(tx, req.agent_id, &current.level, new_parent)?;
-    }
-
     let next_parent = req
         .new_organization_parent_id
         .or(current.organization_parent_id);
     let next_project = req.new_project_id.or(current.project_id);
+
+    if let Some(new_parent) = req.new_organization_parent_id {
+        if new_parent == req.agent_id {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DependencyCycle),
+                message: "un agent ne peut pas être son propre parent organisationnel".to_owned(),
+            });
+        }
+        let ancestor_chain = crate::decisions::load_ancestor_chain_tx(tx, new_parent, req.agent_id)
+            .map_err(|err| match err {
+                StoreError::InvalidArgument { message, .. } if message.contains("introuvable") => {
+                    StoreError::NotFound(message)
+                }
+                other => other,
+            })?;
+        let mut agent_snap = crate::decisions::read_hierarchy_agent_optional_tx(tx, req.agent_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("agent {} introuvable", req.agent_id)))?;
+        agent_snap.project_id = next_project;
+        let (descendant_max_depth, child_levels) =
+            compute_descendant_hierarchy_tx(tx, req.agent_id)?;
+        validate(&ReparentCheckSnapshot {
+            agent: agent_snap,
+            new_parent_id: new_parent,
+            ancestor_chain,
+            descendant_max_depth,
+            child_levels,
+        })?;
+    }
 
     let reconciling_action_ids = list_in_flight_agent_actions_conn(tx, req.agent_id)?;
     let assignment_epoch = if let Some(target_mission_id) = req.target_mission_id {
@@ -1670,17 +1876,25 @@ fn tx_request_agent_reassignment(
 
     let next_rev = Revision::new(current.revision.as_u64().saturating_add(1));
 
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE agents
             SET organization_parent_id = ?1, project_id = ?2, revision = ?3
-          WHERE agent_id = ?4",
+          WHERE agent_id = ?4 AND revision = ?5",
         params![
             next_parent.map(|id| id.to_string()),
             next_project.map(|id| id.to_string()),
             i64::try_from(next_rev.as_u64()).unwrap_or(i64::MAX),
             req.agent_id.to_string(),
+            i64::try_from(current.revision.as_u64()).unwrap_or(i64::MAX),
         ],
     )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: current.revision,
+            expected_revision: req.expected_revision,
+            command_id: Some(req.command_id),
+        });
+    }
 
     let committed = commit_event_and_receipt_tx(
         tx,
@@ -1721,6 +1935,135 @@ fn tx_request_agent_reassignment(
         reconciling_action_ids,
         replayed: false,
     })
+}
+
+fn compute_descendant_hierarchy_tx(
+    conn: &Connection,
+    root_agent_id: AgentId,
+) -> Result<(usize, Vec<String>), StoreError> {
+    let mut visited = HashSet::new();
+    visited.insert(root_agent_id);
+    let mut child_levels = Vec::new();
+    let mut max_depth = 0_usize;
+    let mut frontier: Vec<(AgentId, usize)> = Vec::new();
+
+    let mut direct_stmt =
+        conn.prepare("SELECT agent_id, level FROM agents WHERE organization_parent_id = ?1")?;
+    let direct_rows: Vec<(String, String)> = direct_stmt
+        .query_map([root_agent_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (aid_str, lvl) in direct_rows {
+        let cid: AgentId = aid_str.parse()?;
+        if !visited.insert(cid) {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DependencyCycle),
+                message: format!("cycle préexistant dans la descendance de {root_agent_id}"),
+            });
+        }
+        child_levels.push(lvl);
+        max_depth = max_depth.max(1);
+        frontier.push((cid, 1));
+    }
+
+    while let Some((cur_id, cur_depth)) = frontier.pop() {
+        let sub_rows: Vec<String> = direct_stmt
+            .query_map([cur_id.to_string()], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for sub_str in sub_rows {
+            let sub_id: AgentId = sub_str.parse()?;
+            if !visited.insert(sub_id) {
+                return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::DependencyCycle),
+                    message: format!("cycle préexistant dans la descendance de {cur_id}"),
+                });
+            }
+            let next_depth = cur_depth.saturating_add(1);
+            max_depth = max_depth.max(next_depth);
+            frontier.push((sub_id, next_depth));
+        }
+    }
+
+    Ok((max_depth, child_levels))
+}
+
+fn baseline_reparent_check(snap: &ReparentCheckSnapshot) -> Result<(), StoreError> {
+    if snap.agent.state == "retired" {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: format!("agent cible {} retiré et immuable", snap.agent.agent_id),
+        });
+    }
+    let Some(parent) = snap.ancestor_chain.first() else {
+        return Err(StoreError::NotFound(format!(
+            "parent organisationnel {} introuvable",
+            snap.new_parent_id
+        )));
+    };
+    if parent.agent_id != snap.new_parent_id {
+        return Err(StoreError::NotFound(format!(
+            "parent organisationnel {} introuvable",
+            snap.new_parent_id
+        )));
+    }
+    if parent.level == "N" {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "impossible de rattacher un descendant sous un agent N".to_owned(),
+        });
+    }
+    let tier_ancestors = tier_ancestors_for_reparent(snap);
+    let self_rank = agent_level_rank(&snap.agent.level)?;
+    let mut prev_rank = self_rank;
+    for anc in &snap.ancestor_chain {
+        if anc.agent_id == snap.agent.agent_id {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DependencyCycle),
+                message: "cycle détecté dans la chaîne organisationnelle".to_owned(),
+            });
+        }
+        if anc.state == "retired" {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: format!("parent organisationnel {} retiré", anc.agent_id),
+            });
+        }
+    }
+    for anc in tier_ancestors {
+        let anc_rank = agent_level_rank(&anc.level)?;
+        if anc_rank <= prev_rank {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: format!(
+                    "hiérarchie invalide : parent '{}' ({}) doit être strictement supérieur",
+                    anc.agent_id, anc.level
+                ),
+            });
+        }
+        prev_rank = anc_rank;
+    }
+    if tier_ancestors
+        .len()
+        .saturating_add(1)
+        .saturating_add(snap.descendant_max_depth)
+        > 3
+    {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "profondeur hiérarchique maximale de 3 niveaux dépassée".to_owned(),
+        });
+    }
+    for child_lvl in &snap.child_levels {
+        if agent_level_rank(child_lvl)? >= self_rank {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: format!(
+                    "hiérarchie invalide : enfant ({child_lvl}) doit être inférieur à ({})",
+                    snap.agent.level
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[expect(
@@ -2675,58 +3018,24 @@ pub(crate) fn commit_event_and_receipt_tx(
     Ok(CommittedEventReceipt { receipt, event_id })
 }
 
-/// Vérifie la parenté hiérarchique (`N` < `N+1` < `N+2`) et l'absence de cycle transitif.
-fn verify_reassignment_parent_tx(
-    tx: &Transaction<'_>,
-    agent_id: AgentId,
-    agent_level: &str,
-    new_parent: AgentId,
-) -> Result<(), StoreError> {
-    if new_parent == agent_id {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::DependencyCycle),
-            message: "un agent ne peut pas être son propre parent organisationnel".to_owned(),
-        });
+fn tier_ancestors_for_reparent(
+    snap: &ReparentCheckSnapshot,
+) -> &[crate::decisions::HierarchyAgentSnapshot] {
+    let Some((last, prefix)) = snap.ancestor_chain.split_last() else {
+        return snap.ancestor_chain.as_slice();
+    };
+    if last.level != "N+2" || last.project_id.is_some() || last.organization_parent_id.is_some() {
+        return snap.ancestor_chain.as_slice();
     }
-    let parent = read_agent_summary_conn(tx, new_parent)?;
-    if parent.state == "retired" {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::TerminalImmutable),
-            message: format!("parent organisationnel {new_parent} retiré"),
-        });
+    let caps_project_n2 = match prefix.last() {
+        Some(prev) => prev.level == "N+2" && prev.project_id.is_some(),
+        None => snap.agent.level == "N+2" && snap.agent.project_id.is_some(),
+    };
+    if caps_project_n2 {
+        prefix
+    } else {
+        snap.ancestor_chain.as_slice()
     }
-    let mut visited = HashSet::new();
-    let mut cursor = parent.organization_parent_id;
-    while let Some(ancestor_id) = cursor {
-        if ancestor_id == agent_id {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::DependencyCycle),
-                message: format!(
-                    "cycle transitif détecté dans la hiérarchie organisationnelle pour {agent_id}"
-                ),
-            });
-        }
-        if !visited.insert(ancestor_id) {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::DependencyCycle),
-                message: "cycle préexistant détecté dans la chaîne organisationnelle".to_owned(),
-            });
-        }
-        let anc = read_agent_summary_conn(tx, ancestor_id)?;
-        cursor = anc.organization_parent_id;
-    }
-    let child_rank = agent_level_rank(agent_level)?;
-    let parent_rank = agent_level_rank(&parent.level)?;
-    if parent_rank <= child_rank {
-        return Err(StoreError::InvalidArgument {
-            reason: None,
-            message: format!(
-                "hiérarchie invalide : parent '{}' ({}) doit être strictement supérieur à l'enfant '{}'",
-                new_parent, parent.level, agent_level
-            ),
-        });
-    }
-    Ok(())
 }
 
 fn agent_level_rank(level: &str) -> Result<u8, StoreError> {

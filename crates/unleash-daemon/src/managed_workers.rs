@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
-use unleash_domain::PoolId;
+use unleash_domain::{InvocationId, PoolId};
 use unleash_platform::OsProcessIdentity;
 use unleash_protocol::EventCursor;
 use unleash_store::{
-    AdmissionCommit, AdmissionOutcome, AdmissionSnapshotToken, StoreError, UnleashStore,
+    AdmissionCommit, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit, StoreError,
+    UnleashStore,
 };
 
 use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
@@ -86,6 +87,7 @@ impl ManagedWorkers {
 
     /// Lie le puits de publication d'événements et de réveil ordonnanceur.
     pub(crate) fn bind_event_sink(&self, sink: WorkerEventSink) {
+        crate::scheduler_wakeup::ensure_harness_progress_policy_registered();
         let _ = self.0.event_sink.set(sink);
     }
 
@@ -100,6 +102,7 @@ impl ManagedWorkers {
         executable: &Path,
         draining: watch::Receiver<bool>,
     ) -> Result<Started, WorkerLaunchError> {
+        crate::scheduler_wakeup::ensure_harness_progress_policy_registered();
         let gate = draining.clone();
         let executable = executable.to_path_buf();
         let event_sink = self.event_sink();
@@ -127,6 +130,7 @@ impl ManagedWorkers {
         executable: &Path,
         draining: watch::Receiver<bool>,
     ) -> Result<InvocationWorkerStep, WorkerLaunchError> {
+        crate::scheduler_wakeup::ensure_harness_progress_policy_registered();
         self.schedule_with(
             ScheduledTurn {
                 turn: schedule_invocation_execution,
@@ -149,6 +153,7 @@ impl ManagedWorkers {
         executable: &Path,
         draining: watch::Receiver<bool>,
     ) -> Result<InvocationWorkerStep, WorkerLaunchError> {
+        crate::scheduler_wakeup::ensure_harness_progress_policy_registered();
         let ScheduledTurn {
             turn,
             pool,
@@ -245,11 +250,26 @@ async fn run_worker(
         report(Err(WorkerLaunchError::Draining));
         return Ok(());
     }
+    let invocation_id = match admission.unit {
+        AdmissionUnit::Invocation(inv_id) => Some(inv_id),
+        _ => None,
+    };
+    let sink_for_settlement = event_sink.clone();
     let admission_cursor = admission.event_cursor;
     let pending = match prepare_invocation_worker(Arc::clone(&store), admission, &executable).await
     {
         Ok(pending) => pending,
-        Err(error) => return report_start_error(report, error),
+        Err(error) => {
+            settle_if_pre_activation_error(
+                &store,
+                invocation_id,
+                &draining,
+                &error,
+                sink_for_settlement.as_ref(),
+            )
+            .await;
+            return report_start_error(report, error);
+        }
     };
     if *draining.borrow() {
         report(Err(WorkerLaunchError::Draining));
@@ -262,7 +282,7 @@ async fn run_worker(
     {
         Ok(worker) => worker,
         Err(error) => {
-            if let Some(sink) = event_sink.as_ref()
+            if let Some(sink) = sink_for_settlement.as_ref()
                 && matches!(
                     error,
                     WorkerLaunchError::ContinuationUnknown { .. }
@@ -273,29 +293,125 @@ async fn run_worker(
                 sink.publish_admitted_step(&store, admission_cursor, Err(&error))
                     .await;
             }
+            settle_if_pre_activation_error(
+                &store,
+                invocation_id,
+                &draining,
+                &error,
+                sink_for_settlement.as_ref(),
+            )
+            .await;
             return report_start_error(report, error);
         }
     };
     let start_cursor = worker.start_cursor();
-    if let Some(sink) = event_sink.as_ref() {
+    if let Some(sink) = sink_for_settlement.as_ref() {
         sink.publish_admitted_step(&store, admission_cursor, Ok(start_cursor))
             .await;
     }
     worker.attach_event_sink(event_sink);
     report(Ok((start_cursor, identity)));
+    let mut output_failed = false;
     let outcome = match worker
         .collect_output_outcome_until_shutdown(wait_for_drain(&mut draining))
         .await
     {
         Ok(outcome) => outcome,
         Err(error) => {
+            output_failed = true;
             tracing::warn!(%error, "Collecting worker output candidate failed");
             OutputCollection::ChannelClosed
         }
     };
     let closed = worker.close_with_outcome(outcome).await;
+    if closed.is_ok()
+        && !matches!(outcome, OutputCollection::Shutdown)
+        && !*draining.borrow()
+        && let Some(inv_id) = invocation_id
+    {
+        let channel_closed = matches!(outcome, OutputCollection::ChannelClosed);
+        settle_control_wakeup_turn(
+            &store,
+            inv_id,
+            output_failed,
+            channel_closed,
+            sink_for_settlement.as_ref(),
+        )
+        .await;
+    }
     drop(store);
     closed
+}
+
+async fn settle_if_pre_activation_error(
+    store: &Arc<UnleashStore>,
+    invocation_id: Option<InvocationId>,
+    draining: &watch::Receiver<bool>,
+    error: &WorkerLaunchError,
+    event_sink: Option<&WorkerEventSink>,
+) {
+    if !*draining.borrow()
+        && !matches!(
+            error,
+            WorkerLaunchError::Draining
+                | WorkerLaunchError::Admission(_)
+                | WorkerLaunchError::ProcessExitUnconfirmed
+                | WorkerLaunchError::ContinuationNotRecorded { .. }
+        )
+        && let Some(inv_id) = invocation_id
+    {
+        settle_control_wakeup_turn(store, inv_id, true, false, event_sink).await;
+    }
+}
+
+async fn settle_control_wakeup_turn(
+    store: &Arc<UnleashStore>,
+    invocation_id: InvocationId,
+    failed: bool,
+    channel_closed: bool,
+    event_sink: Option<&WorkerEventSink>,
+) {
+    let settle_store = Arc::clone(store);
+    let settled = tokio::task::spawn_blocking(move || {
+        if channel_closed {
+            settle_store.settle_control_wakeup_on_channel_closed_with(
+                invocation_id,
+                failed,
+                &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+            )
+        } else if failed {
+            settle_store.settle_failed_control_wakeup_invocation_with(
+                invocation_id,
+                &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+            )
+        } else {
+            settle_store.settle_completed_control_wakeup_invocation_with(
+                invocation_id,
+                &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+            )
+        }
+    })
+    .await;
+    match settled {
+        Ok(Ok(Some((cursor, hint)))) => {
+            if let Some(sink) = event_sink {
+                sink.publish_cursor(store, cursor, hint).await;
+                sink.wake_scheduler();
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => tracing::warn!(
+            %invocation_id,
+            code = %error.error_code(),
+            reason = ?error.reason_code(),
+            "Règlement automatique du tour contrôle refusé"
+        ),
+        Err(error) => tracing::warn!(
+            %invocation_id,
+            %error,
+            "Tâche de règlement du tour contrôle interrompue"
+        ),
+    }
 }
 
 async fn wait_for_drain(draining: &mut watch::Receiver<bool>) {

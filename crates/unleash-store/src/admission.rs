@@ -533,6 +533,34 @@ impl crate::UnleashStore {
             .collect::<Result<BTreeSet<InvocationId>, StoreError>>()
         })
     }
+
+    /// Invocations de réveil des managers (`N+1`/`N+2`) mises en file durablement via
+    /// [`crate::UnleashStore::consume_pending_manager_wakeups`].
+    ///
+    /// Exclut explicitement les invocations synthétiques hors chaîne (`InvocationQueued`).
+    ///
+    /// # Errors
+    /// Retourne l'erreur du lecteur ou une identité d'invocation illisible.
+    pub fn queued_manager_wakeup_invocations(&self) -> Result<BTreeSet<InvocationId>, StoreError> {
+        self.read_snapshot(|db, _| {
+            let mut statement = db.prepare(
+                "SELECT i.invocation_id
+                   FROM invocations i
+                   JOIN events e ON e.event_id = i.trigger_event_id
+                  WHERE i.state='queued'
+                    AND i.wait_reason IS NULL
+                    AND i.admission_class='control'
+                    AND e.event_type='ManagerWakeupQueued'",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.map(|row| {
+                row?.parse().map_err(|_| {
+                    StoreError::InvariantViolation("identité d'invocation illisible".to_owned())
+                })
+            })
+            .collect::<Result<BTreeSet<InvocationId>, StoreError>>()
+        })
+    }
 }
 
 /// Projection interne réutilisée dans une lecture et dans le writer.
@@ -1102,6 +1130,53 @@ where
     } else {
         now
     };
+    if let AdmissionUnit::Invocation(inv_id) = unit
+        && candidate.class == AdmissionClass::Control
+        && let Some(crate::decisions::DecisionChainReservationOutcome::Stalled(stalled_chain)) =
+            crate::decisions::reserve_decision_chain_turn_tx(tx, config, now, inv_id)?
+    {
+        let next_rev = candidate
+            .revision
+            .as_u64()
+            .checked_add(1)
+            .map(Revision::new)
+            .ok_or_else(|| invalid("révision admission épuisée"))?;
+        let changed = tx.execute(
+            "UPDATE invocations
+                SET wait_reason = 'waiting_owner',
+                    revision = ?1
+              WHERE invocation_id = ?2
+                AND state = 'queued'
+                AND revision = ?3",
+            params![
+                integer(next_rev.as_u64())?,
+                inv_id.to_string(),
+                integer(candidate.revision.as_u64())?,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(invalid(
+                "statut invocation modifié pendant stationnement waiting_owner",
+            ));
+        }
+        let _wait_cursor = append_event(
+            tx,
+            config,
+            daemon,
+            now,
+            unit,
+            next_rev,
+            candidate.project_id,
+            "InvocationWaitingOwner",
+            &json!({
+                "invocation_id": inv_id,
+                "decision_chain_id": stalled_chain.decision_chain_id,
+                "wait_reason": "waiting_owner",
+                "reason_code": "NO_PROGRESS_LIMIT",
+            }),
+        )?;
+        return Ok((AdmissionOutcome::Unchanged, report));
+    }
     let lease = tx_acquire_lease(
         tx,
         &LeaseLineageCtx {

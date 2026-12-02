@@ -10,13 +10,23 @@
 //! vérifie à nouveau éligibilité, révision et capacité. Sans worker empaqueté
 //! sélectionné, le daemon n'engage aucune admission automatique.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
-use unleash_domain::DaemonMode;
+use unleash_domain::{AgentLevel, DaemonMode, InvocationId};
+use unleash_harness::orchestration::progress as orch_progress;
+use unleash_protocol::{EventCursor, ReasonCode};
+use unleash_store::decisions::{
+    DecisionChainPolicyState, DecisionChainProgressKind, DecisionChainStateKind,
+    DecisionProgressPolicyPort, PolicyFinishDecision, PolicyFinishRequest, PolicyProgressDecision,
+    PolicyReserveDecision, PolicyStallDecision, WakeupCoalesceDecision, WakeupCoalesceInput,
+    WakeupCoalesceKind, register_decision_progress_policy,
+};
 use unleash_store::{AdmissionUnit, StoreError, UnleashStore};
+use uuid::Uuid;
 
 use crate::broker_activity::{BrokerActivity, BrokerActivityGuard};
 use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_prepared_invocations};
@@ -82,9 +92,309 @@ impl Default for SchedulerWakeup {
     }
 }
 
+/// Adaptateur officiel injectant [`orch_progress::Policy`] (`unleash-harness`)
+/// dans `unleash-store::decisions`.
+pub(crate) struct HarnessDecisionProgressPolicy;
+
+pub(crate) static HARNESS_PROGRESS_POLICY: HarnessDecisionProgressPolicy =
+    HarnessDecisionProgressPolicy;
+
+/// Enregistre la politique de progression et de coalescence du harness dans `unleash-store`.
+pub(crate) fn ensure_harness_progress_policy_registered() {
+    register_decision_progress_policy(&HARNESS_PROGRESS_POLICY);
+}
+
+fn progress_error_to_store(err: &orch_progress::ProgressError) -> StoreError {
+    let message = err.to_string();
+    match err {
+        orch_progress::ProgressError::InvalidThreshold { .. } => StoreError::InvalidArgument {
+            reason: Some(ReasonCode::InvalidRuleParameters),
+            message,
+        },
+        orch_progress::ProgressError::ChainClosed { .. } => StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message,
+        },
+        orch_progress::ProgressError::InvalidState { .. } => {
+            StoreError::InvariantViolation(message)
+        }
+    }
+}
+
+const fn to_harness_lifecycle(state: DecisionChainStateKind) -> orch_progress::ChainLifecycleState {
+    match state {
+        DecisionChainStateKind::Open => orch_progress::ChainLifecycleState::Open,
+        DecisionChainStateKind::Stalled => orch_progress::ChainLifecycleState::Stalled,
+        DecisionChainStateKind::Closed => orch_progress::ChainLifecycleState::Closed,
+    }
+}
+
+const fn from_harness_lifecycle(
+    state: orch_progress::ChainLifecycleState,
+) -> DecisionChainStateKind {
+    match state {
+        orch_progress::ChainLifecycleState::Open => DecisionChainStateKind::Open,
+        orch_progress::ChainLifecycleState::Stalled => DecisionChainStateKind::Stalled,
+        orch_progress::ChainLifecycleState::Closed => DecisionChainStateKind::Closed,
+    }
+}
+
+const fn to_harness_progress_kind(kind: DecisionChainProgressKind) -> orch_progress::ProgressKind {
+    match kind {
+        DecisionChainProgressKind::StepTransitionWithEvidence => {
+            orch_progress::ProgressKind::StepTransitionWithEvidence
+        }
+        DecisionChainProgressKind::RequiredObservableResult => {
+            orch_progress::ProgressKind::RequiredObservableResult
+        }
+        DecisionChainProgressKind::ExternalEffectResolved => {
+            orch_progress::ProgressKind::ExternalEffectResolved
+        }
+        DecisionChainProgressKind::HumanMandateRevision => {
+            orch_progress::ProgressKind::HumanMandateRevision
+        }
+        DecisionChainProgressKind::NonAdmissible => {
+            orch_progress::ProgressKind::MessageOrParaphrase
+        }
+    }
+}
+
+const fn to_harness_wakeup_kind(kind: WakeupCoalesceKind) -> orch_progress::WakeupEventKind {
+    match kind {
+        WakeupCoalesceKind::HumanMessage => orch_progress::WakeupEventKind::HumanMessage,
+        WakeupCoalesceKind::BlockingIncident => orch_progress::WakeupEventKind::BlockingIncident,
+        WakeupCoalesceKind::CorrectionAvailable => {
+            orch_progress::WakeupEventKind::CorrectionAvailable
+        }
+        WakeupCoalesceKind::PriorityConflict => orch_progress::WakeupEventKind::PriorityConflict,
+        WakeupCoalesceKind::MandateRevision => orch_progress::WakeupEventKind::MandateRevision,
+        WakeupCoalesceKind::OrdinaryLog => orch_progress::WakeupEventKind::OrdinaryLog,
+    }
+}
+
+fn to_harness_chain_state(state: &DecisionChainPolicyState) -> orch_progress::ChainState {
+    orch_progress::ChainState {
+        decision_chain_id: state.decision_chain_id.to_string(),
+        policy_version: state.policy_version.clone(),
+        consecutive_turns: state.consecutive_turns,
+        cumulative_turns: state.cumulative_turns,
+        reserved_turns: state.reserved_turns,
+        cumulative_cost_micros: state.cumulative_cost_micros,
+        last_progress_event_id: state.last_progress_event_id.map(|id| id.to_string()),
+        state: to_harness_lifecycle(state.state),
+        revision: state.revision,
+        reserved_invocation_ids: state.reserved_invocation_ids.clone(),
+    }
+}
+
+impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
+    fn is_harness_backed(&self) -> bool {
+        true
+    }
+
+    fn check_stall(
+        &self,
+        state: &DecisionChainPolicyState,
+    ) -> Result<PolicyStallDecision, StoreError> {
+        let policy = orch_progress::Policy::new(state.max_no_progress_turns)
+            .map_err(|e| progress_error_to_store(&e))?;
+        let mut chain = to_harness_chain_state(state);
+        match policy
+            .check_stall(&mut chain)
+            .map_err(|e| progress_error_to_store(&e))?
+        {
+            Some(notice) => Ok(PolicyStallDecision::Stalled {
+                newly_stalled: notice.newly_stalled,
+                next_revision: chain.revision,
+            }),
+            None => Ok(PolicyStallDecision::Open),
+        }
+    }
+
+    fn try_reserve_turn(
+        &self,
+        state: &DecisionChainPolicyState,
+        invocation_id: InvocationId,
+        leader_level: AgentLevel,
+    ) -> Result<PolicyReserveDecision, StoreError> {
+        let policy = orch_progress::Policy::new(state.max_no_progress_turns)
+            .map_err(|e| progress_error_to_store(&e))?;
+        let mut chain = to_harness_chain_state(state);
+        let outcome = policy
+            .try_reserve_turn(
+                &mut chain,
+                &orch_progress::TurnReservationRequest {
+                    invocation_id,
+                    leader_level,
+                },
+            )
+            .map_err(|e| progress_error_to_store(&e))?;
+        match outcome {
+            orch_progress::TurnReservationOutcome::AlreadyReserved => {
+                Ok(PolicyReserveDecision::AlreadyReserved)
+            }
+            orch_progress::TurnReservationOutcome::Reserved => {
+                Ok(PolicyReserveDecision::Reserved {
+                    next_reserved_turns: chain.reserved_turns,
+                    next_revision: chain.revision,
+                })
+            }
+            orch_progress::TurnReservationOutcome::Stalled(notice) => {
+                Ok(PolicyReserveDecision::Stalled {
+                    newly_stalled: notice.newly_stalled,
+                    next_revision: chain.revision,
+                })
+            }
+        }
+    }
+
+    fn finish_turn(
+        &self,
+        state: &DecisionChainPolicyState,
+        req: &PolicyFinishRequest,
+    ) -> Result<PolicyFinishDecision, StoreError> {
+        let policy = orch_progress::Policy::new(state.max_no_progress_turns)
+            .map_err(|e| progress_error_to_store(&e))?;
+        let mut chain = to_harness_chain_state(state);
+        let progress = req
+            .progress_event_id
+            .map(|ev_id| orch_progress::AdmissibleProgress {
+                event_id: ev_id.to_string(),
+                kind: to_harness_progress_kind(
+                    req.progress_kind
+                        .unwrap_or(DecisionChainProgressKind::NonAdmissible),
+                ),
+            });
+        let outcome = policy
+            .finish_turn(
+                &mut chain,
+                &orch_progress::TurnCompletion {
+                    invocation_id: req.invocation_id,
+                    release_reservation: req.release_reservation,
+                    cost_micros: req.cost_micros,
+                    progress,
+                },
+            )
+            .map_err(|e| progress_error_to_store(&e))?;
+        let next_last_progress_event_id = chain
+            .last_progress_event_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|err| {
+                StoreError::InvariantViolation(format!(
+                    "identifiant last_progress_event_id invalide retourné par le harness : {err}"
+                ))
+            })?;
+        Ok(PolicyFinishDecision {
+            progressed: outcome.progressed,
+            rearmed: outcome.rearmed,
+            threshold_reached: outcome.threshold_reached,
+            next_consecutive_turns: chain.consecutive_turns,
+            next_cumulative_turns: chain.cumulative_turns,
+            next_reserved_turns: chain.reserved_turns,
+            next_cumulative_cost_micros: chain.cumulative_cost_micros,
+            next_last_progress_event_id,
+            next_state: from_harness_lifecycle(chain.state),
+            next_revision: chain.revision,
+        })
+    }
+
+    fn apply_admissible_progress(
+        &self,
+        state: &DecisionChainPolicyState,
+        event_id: Uuid,
+        kind: DecisionChainProgressKind,
+    ) -> Result<PolicyProgressDecision, StoreError> {
+        let policy = orch_progress::Policy::new(state.max_no_progress_turns)
+            .map_err(|e| progress_error_to_store(&e))?;
+        let mut chain = to_harness_chain_state(state);
+        let outcome = policy
+            .apply_admissible_progress(
+                &mut chain,
+                &orch_progress::AdmissibleProgress {
+                    event_id: event_id.to_string(),
+                    kind: to_harness_progress_kind(kind),
+                },
+            )
+            .map_err(|e| progress_error_to_store(&e))?;
+        match outcome {
+            orch_progress::ProgressApplicationOutcome::AlreadyApplied => {
+                Ok(PolicyProgressDecision::AlreadyApplied)
+            }
+            orch_progress::ProgressApplicationOutcome::IgnoredNonAdmissible => {
+                Ok(PolicyProgressDecision::IgnoredNonAdmissible)
+            }
+            orch_progress::ProgressApplicationOutcome::Applied { rearmed } => {
+                let parsed_id = chain
+                    .last_progress_event_id
+                    .as_deref()
+                    .map(Uuid::parse_str)
+                    .transpose()
+                    .map_err(|err| {
+                        StoreError::InvariantViolation(format!(
+                            "last_progress_event_id invalide retourné par le harness : {err}"
+                        ))
+                    })?
+                    .unwrap_or(event_id);
+                Ok(PolicyProgressDecision::Applied {
+                    rearmed,
+                    next_consecutive_turns: chain.consecutive_turns,
+                    next_last_progress_event_id: parsed_id,
+                    next_state: from_harness_lifecycle(chain.state),
+                    next_revision: chain.revision,
+                })
+            }
+        }
+    }
+
+    fn coalesce_wakeups(
+        &self,
+        events: &[WakeupCoalesceInput],
+    ) -> Result<WakeupCoalesceDecision, StoreError> {
+        let refs: Vec<orch_progress::WakeupEventRef> = events
+            .iter()
+            .map(|ev| orch_progress::WakeupEventRef {
+                event_id: ev.event_id.to_string(),
+                kind: to_harness_wakeup_kind(ev.kind),
+                coalescing_key: ev.coalescing_key.clone(),
+            })
+            .collect();
+        let batch = orch_progress::Policy::coalesce_wakeups(&refs);
+        let urgent_event_ids = batch
+            .urgent_event_ids
+            .iter()
+            .map(String::as_str)
+            .map(Uuid::parse_str)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| {
+                StoreError::InvariantViolation(format!(
+                    "identifiant d'événement urgent invalide retourné par le harness : {err}"
+                ))
+            })?;
+        let coalesced_log_event_ids = batch
+            .coalesced_log_event_ids
+            .iter()
+            .map(String::as_str)
+            .map(Uuid::parse_str)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| {
+                StoreError::InvariantViolation(format!(
+                    "identifiant de log coalescé invalide retourné par le harness : {err}"
+                ))
+            })?;
+        Ok(WakeupCoalesceDecision {
+            urgent_event_ids,
+            coalesced_log_event_ids,
+            requires_immediate_wake: batch.requires_immediate_wake,
+        })
+    }
+}
+
 impl SchedulerWakeup {
     /// Retient le worker empaqueté choisi par le runtime hôte.
     pub(crate) fn select_packaged_worker(&self, executable: PathBuf) {
+        ensure_harness_progress_policy_registered();
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -235,6 +545,7 @@ impl Drop for SchedulerLoopGuard {
 struct PreparedTurn {
     turn: Option<ScheduledTurn>,
     retry_needed: bool,
+    wakeup_cursors: Vec<EventCursor>,
 }
 
 struct TurnOutcome {
@@ -278,6 +589,7 @@ impl DaemonRuntimeState {
     /// Un réveil survenu pendant un tour en déclenche un autre ; si la boucle a été
     /// interrompue, elle est redémarrée proprement. Un réveil ne porte aucun droit.
     pub(crate) fn wake_scheduler(&self) {
+        ensure_harness_progress_policy_registered();
         if self.current_mode() != DaemonMode::Ready || *self.drain_started_tx.borrow() {
             return;
         }
@@ -436,7 +748,7 @@ async fn fetch_prepared_turn(
     task: &SchedulerTask,
     activity: &Arc<BrokerActivityGuard>,
     retry_needed: &mut bool,
-) -> Option<ScheduledTurn> {
+) -> (Option<ScheduledTurn>, Vec<EventCursor>) {
     let store = Arc::clone(&task.store);
     let guard = Arc::clone(activity);
     let broker = Arc::clone(&task.activity);
@@ -448,7 +760,7 @@ async fn fetch_prepared_turn(
     match prepared {
         Ok(Ok(prepared)) => {
             *retry_needed |= prepared.retry_needed;
-            prepared.turn
+            (prepared.turn, prepared.wakeup_cursors)
         }
         Ok(Err(error)) => {
             if is_retryable_observation_error(&error) {
@@ -460,13 +772,51 @@ async fn fetch_prepared_turn(
                 retry_needed = *retry_needed,
                 "Préparation du tour automatique refusée"
             );
-            None
+            (None, Vec::new())
         }
         Err(error) => {
             *retry_needed = true;
             tracing::warn!(%error, "Préparation du tour automatique interrompue");
-            None
+            (None, Vec::new())
         }
+    }
+}
+
+async fn publish_latest_store_cursor(
+    task: &SchedulerTask,
+    cursor: EventCursor,
+    num_events_hint: usize,
+) {
+    crate::ipc::publish_committed_events_ordered_with(
+        &task.store,
+        &task.subscriptions,
+        &task.last_published_seq,
+        cursor.stream_id,
+        cursor.sequence.as_u64(),
+        num_events_hint.max(1),
+        &[],
+    )
+    .await;
+}
+
+async fn publish_latest_store_cursors(task: &SchedulerTask, cursors: &[EventCursor]) {
+    if cursors.is_empty() {
+        return;
+    }
+    let mut per_stream: BTreeMap<unleash_domain::StreamId, (EventCursor, usize)> = BTreeMap::new();
+    for cursor in cursors {
+        per_stream
+            .entry(cursor.stream_id)
+            .and_modify(|(max_cur, count)| {
+                *count = count.saturating_add(1);
+                if cursor.sequence > max_cur.sequence {
+                    *max_cur = *cursor;
+                }
+            })
+            .or_insert((*cursor, 1));
+    }
+    for (_, (cursor, count)) in per_stream {
+        publish_latest_store_cursor(task, cursor, count).await;
     }
 }
 
@@ -483,7 +833,10 @@ async fn execute_turn_loop(
         if !task.accepting() {
             break;
         }
-        let Some(prepared) = fetch_prepared_turn(task, &activity, &mut retry_needed).await else {
+        let (prepared_opt, wakeup_cursors) =
+            fetch_prepared_turn(task, &activity, &mut retry_needed).await;
+        publish_latest_store_cursors(task, &wakeup_cursors).await;
+        let Some(prepared) = prepared_opt else {
             break;
         };
         let candidats: Vec<_> = prepared
@@ -518,7 +871,17 @@ async fn execute_turn_loop(
                     "Tour automatique : worker démarré"
                 );
             }
-            Ok(InvocationWorkerStep::Deferred(_)) => break,
+            Ok(InvocationWorkerStep::Deferred(_)) => {
+                // Une tentative de réservation contrôle peut avoir émis `DecisionStalled`
+                // tout en retournant `AdmissionOutcome::Unchanged`.
+                let latest_store = Arc::clone(&task.store);
+                if let Ok(Ok(cursor)) =
+                    tokio::task::spawn_blocking(move || latest_store.latest_event_cursor()).await
+                {
+                    publish_latest_store_cursor(task, cursor, 2).await;
+                }
+                break;
+            }
             Err(WorkerLaunchError::Admission(StoreError::RevisionConflict { .. })) => {
                 stale += 1;
             }
@@ -582,6 +945,8 @@ fn prepare_turn(
     store: &UnleashStore,
     activity: &BrokerActivity,
 ) -> Result<PreparedTurn, StoreError> {
+    ensure_harness_progress_policy_registered();
+    let wakeup_batch = store.consume_pending_manager_wakeups_with(&HARNESS_PROGRESS_POLICY)?;
     let pool = store.global_execution_pool_id()?;
     let before = store.execution_admission_snapshot(pool)?;
     let mut renewed = false;
@@ -597,7 +962,22 @@ fn prepare_turn(
         }
         match store.observe_invocation_admission_eligibility(invocation) {
             Ok(Some(_)) => renewed = true,
-            Ok(None) => {}
+            Ok(None) => match store.observe_manager_wakeup_eligibility(invocation) {
+                Ok(Some(_)) => renewed = true,
+                Ok(None) => {}
+                Err(error) => {
+                    if is_retryable_observation_error(&error) {
+                        retry_needed = true;
+                    }
+                    tracing::debug!(
+                        %invocation,
+                        code = %error.error_code(),
+                        reason = ?error.reason_code(),
+                        retry_needed,
+                        "Observation d'un réveil manager en attente impossible"
+                    );
+                }
+            },
             Err(error) => {
                 if is_retryable_observation_error(&error) {
                     retry_needed = true;
@@ -612,11 +992,19 @@ fn prepare_turn(
             }
         }
     }
-    let assignments = store.queued_task_assignments()?;
+    let mut assignments = store.queued_task_assignments()?;
+    assignments.extend(store.queued_manager_wakeup_invocations()?);
+    let mut wakeup_cursors = wakeup_batch.emitted_event_cursors;
+    if wakeup_cursors.is_empty()
+        && let Some(cursor) = wakeup_batch.latest_event_cursor
+    {
+        wakeup_cursors.push(cursor);
+    }
     if assignments.is_empty() {
         return Ok(PreparedTurn {
             turn: None,
             retry_needed,
+            wakeup_cursors,
         });
     }
     let snapshot = if renewed {
@@ -638,6 +1026,7 @@ fn prepare_turn(
             inputs,
         }),
         retry_needed,
+        wakeup_cursors,
     })
 }
 
