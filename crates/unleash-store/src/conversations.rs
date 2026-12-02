@@ -1431,7 +1431,7 @@ fn tx_revise_goal(
     }
 
     let (project_id, next_policy, next_state, next_rev) =
-        validate_and_apply_goal_revision_tx(tx, &req)?;
+        validate_and_apply_goal_revision_tx(tx, req)?;
 
     let committed = commit_event_and_receipt_tx(
         tx,
