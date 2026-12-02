@@ -158,13 +158,10 @@ fn unavailable() -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider_probes::{
-        ProbeGenerationLimits, ProbeProfileSnapshot, ProviderProbePreparation,
-    };
     use serde_json::json;
     use unleash_domain::{
-        ActionId, ActorId, AuthorityGeneration, DaemonEpoch, DataLocality, DispatchId, ManifestId,
-        MicrosAmount, ModelCallId, ModelPolicy, ReceiptId, Revision, TimestampMs,
+        ActionId, AuthorityGeneration, DaemonEpoch, DispatchId, ManifestId, ModelCallId, ReceiptId,
+        Revision, TimestampMs,
     };
 
     #[test]
@@ -175,58 +172,56 @@ mod tests {
         let request_digest = Sha256Digest::from_bytes(b"request");
         let response_digest = Sha256Digest::from_bytes(b"response");
         let outcome_digest = Sha256Digest::from_bytes(b"outcome");
-        let context = ProviderProbeContext {
-            schema_version: 3,
-            probe_id,
-            command_receipt_id: ReceiptId::from_u128(0xf012_4004),
-            actor_id: ActorId::new("user:test").unwrap(),
-            principal_id: ActorId::new("profile-user").unwrap(),
-            project_id: None,
-            authority_generation: AuthorityGeneration::from_u128(0xf012_4007),
-            daemon_epoch: DaemonEpoch::INITIAL,
-            action_id,
-            model_call_id: ModelCallId::from_u128(0xf012_4005),
-            manifest_id: ManifestId::from_u128(0xf012_4006),
-            preparation: ProviderProbePreparation {
-                requested_profile_id: "00000000-0000-0000-0000-000000000001".to_owned(),
-                requested_profile_version: 1,
-                profile_version_ref: "profile@1".to_owned(),
-                resolved_model_id: "requested-model".to_owned(),
-                capability_set: vec!["text".to_owned()],
-                capability_snapshot_hash: Sha256Digest::from_bytes(b"caps"),
-                fixture_id: "f012.synthetic_text.v1".to_owned(),
-                fixture_digest: Sha256Digest::from_bytes(b"fixture"),
-                payload_manifest_hash: Sha256Digest::from_bytes(b"payload"),
-                model_policy_hash: Sha256Digest::from_bytes(b"mp"),
-                data_policy_hash: Sha256Digest::from_bytes(b"dp"),
-                model_policy: ModelPolicy::AllowedBounded,
-                locality: DataLocality::ApprovedRemote,
-                mandate_ref: "mandate".to_owned(),
-                source_run_id: None,
-                secret_refs: vec![],
-                limits: ProbeGenerationLimits {
-                    timeout_ms: 1000,
-                    max_calls: 1,
-                    max_output_tokens: 32,
-                    max_cost_usd_micros: MicrosAmount::new(100),
-                },
+        let context_json = serde_json::to_string(&json!({
+            "schema_version": 1,
+            "probe_id": probe_id,
+            "command_receipt_id": ReceiptId::from_u128(0xf012_4004),
+            "actor_id": "user:test",
+            "principal_id": "profile-user",
+            "project_id": null,
+            "authority_generation": AuthorityGeneration::from_u128(0xf012_4007),
+            "daemon_epoch": DaemonEpoch::INITIAL,
+            "action_id": action_id,
+            "model_call_id": ModelCallId::from_u128(0xf012_4005),
+            "manifest_id": ManifestId::from_u128(0xf012_4006),
+            "preparation": {
+                "requested_profile_id": "00000000-0000-0000-0000-000000000001",
+                "requested_profile_version": 1,
+                "profile_version_ref": "profile@1",
+                "resolved_model_id": "requested-model",
+                "capability_set": ["text"],
+                "capability_snapshot_hash": Sha256Digest::from_bytes(b"caps"),
+                "fixture_id": "f012.synthetic_text.v1",
+                "fixture_digest": Sha256Digest::from_bytes(b"fixture"),
+                "payload_manifest_hash": Sha256Digest::from_bytes(b"payload"),
+                "model_policy_hash": Sha256Digest::from_bytes(b"mp"),
+                "data_policy_hash": Sha256Digest::from_bytes(b"dp"),
+                "model_policy": "allowed_bounded",
+                "locality": "approved_remote",
+                "mandate_ref": "mandate",
+                "source_run_id": null,
+                "secret_refs": [],
+                "limits": {
+                    "timeout_ms": 1000,
+                    "max_calls": 1,
+                    "max_output_tokens": 32,
+                    "max_cost_usd_micros": 100
+                }
             },
-            profile: ProbeProfileSnapshot {
-                profile_version_ref: "profile@1".to_owned(),
-                provider_id: "openai".to_owned(),
-                declared_locality: DataLocality::ApprovedRemote,
-                pricing_version: "p1".to_owned(),
-                price_valid_until_ms: None,
+            "profile": {
+                "profile_version_ref": "profile@1",
+                "provider_id": "openai",
+                "declared_locality": "approved_remote",
+                "pricing_version": "p1",
+                "price_valid_until_ms": null
             },
-            ollama_endpoint: None,
-            remote_endpoint: None,
-            scope_revision: Revision::INITIAL,
-            policy_revision: Revision::INITIAL,
-            security_policy_digest: Sha256Digest::from_bytes(b"sec"),
-            deadline: TimestampMs::new(10_000),
-            context_mode: "explicit_unleash_history".to_owned(),
-        };
-        let context_json = serde_json::to_string(&context).unwrap();
+            "scope_revision": Revision::INITIAL,
+            "policy_revision": Revision::INITIAL,
+            "security_policy_digest": Sha256Digest::from_bytes(b"sec"),
+            "deadline": TimestampMs::new(10_000),
+            "context_mode": "explicit_unleash_history",
+        }))
+        .unwrap();
 
         for (kind, reported, expected_divergence) in [
             (
