@@ -9413,9 +9413,9 @@ fn load_truth_bindings_into_pool_conn(
     )?;
     for (seq_i64, (stream_id, ev_json)) in raw_events {
         let Ok(ev_val) = parse_json_value_strict(&ev_json) else {
-            let _ = pool
-                .projection_invalid
-                .get_or_insert_with(|| String::from("événement ExecutionBindingSealed JSON malformé"));
+            let _ = pool.projection_invalid.get_or_insert_with(|| {
+                String::from("événement ExecutionBindingSealed JSON malformé")
+            });
             continue;
         };
         let Some(b_val) = ev_val.get("binding") else {

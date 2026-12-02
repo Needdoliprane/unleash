@@ -262,9 +262,10 @@ impl UnleashStore {
         self.read_snapshot(|conn, _| {
             let daemon = read_daemon_state_conn(conn)?;
             let stream_str = daemon.stream_id.to_string();
-            let context_doc = read_cas_json_strict(conn, &config, preparation.context_manifest_digest)
-                .ok()
-                .unwrap_or(Value::Null);
+            let context_doc =
+                read_cas_json_strict(conn, &config, preparation.context_manifest_digest)
+                    .ok()
+                    .unwrap_or(Value::Null);
             let bindings = read_worker_bindings_conn(
                 conn,
                 &stream_str,
@@ -315,11 +316,13 @@ fn read_worker_bindings_conn(
     let mut bindings = Vec::with_capacity(bind_rows.len());
     for (seq_i64, ev_json) in bind_rows {
         let Ok(ev_val) = parse_json_value_strict(&ev_json) else {
-            bindings.push(json!({ "corrupt_error": "événement ExecutionBindingSealed JSON invalide" }));
+            bindings
+                .push(json!({ "corrupt_error": "événement ExecutionBindingSealed JSON invalide" }));
             continue;
         };
         let Some(mut binding_val) = ev_val.get("binding").cloned() else {
-            bindings.push(json!({ "corrupt_error": "champ binding absent de ExecutionBindingSealed" }));
+            bindings
+                .push(json!({ "corrupt_error": "champ binding absent de ExecutionBindingSealed" }));
             continue;
         };
         let Ok(seq_u64) = u64::try_from(seq_i64) else {
@@ -418,7 +421,9 @@ fn read_worker_claims_conn(
           ORDER BY e.observed_at_ms ASC",
     )?;
     let claim_rows = claim_stmt
-        .query_map([run_str], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([run_str], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut claims = Vec::with_capacity(claim_rows.len());
     for (ev_id, hash_str) in claim_rows {
