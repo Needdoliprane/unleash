@@ -6951,10 +6951,6 @@ fn insert_outbox_entries_tx(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    reason = "Tests unitaires déterministes dans unleash-store::decisions"
-)]
 mod tests {
     use unleash_domain::AgentState;
     use unleash_testkit::local_test_dir;
@@ -7173,6 +7169,73 @@ mod tests {
         store.shutdown().unwrap();
     }
 
+    fn make_baseline_delegation_snap(
+        project_id: ProjectId,
+        mission_id: MissionId,
+        requested_level: &str,
+        target_agent_id: AgentId,
+        ancestor_chain: Vec<HierarchyAgentSnapshot>,
+        owner: HierarchyAgentSnapshot,
+    ) -> DirectDelegationSnapshot {
+        let hash = Sha256Digest::from_bytes(b"baseline-evidence");
+        DirectDelegationSnapshot {
+            caller: CallerAuthority {
+                actor_id: ActorId::new("uid:1000").unwrap(),
+                role: CallerRole::HumanOperator,
+            },
+            caller_agent: None,
+            target_agent_id,
+            target_project_id: project_id,
+            requested_level: requested_level.to_owned(),
+            mission_id,
+            mission_state: "active".to_owned(),
+            mission_project_id: project_id,
+            mission_owner_kind: "user".to_owned(),
+            mission_owner_user_id: Some("uid:1000".to_owned()),
+            mission_owner_agent_id: None,
+            mission_leader_agent_id: None,
+            prior_delegated_owner_agent_id: None,
+            mission_owner_epoch: 0,
+            mission_revision: Revision::new(1),
+            requested_mission_revision: Revision::new(1),
+            role_binding_ref: "binding:leader".to_owned(),
+            scope_ref: "scope:default".to_owned(),
+            ancestor_chain,
+            proposed_owner: Some(owner),
+            evidence: DirectDelegationEvidenceSnapshot {
+                evidence_id: "ev-1".to_owned(),
+                kind: "observation".to_owned(),
+                available: true,
+                project_id: Some(project_id),
+                mission_id: Some(mission_id),
+                expected_digest: Some(hash),
+                observed_digest: Some(hash),
+            },
+            model_calls_forbidden: false,
+            chain_stalled: false,
+            chain_consecutive_turns: 0,
+            chain_max_no_progress_turns: 8,
+            objective: "Direct N+2 cap baseline".to_owned(),
+            envelope_expected_revision: Revision::INITIAL,
+        }
+    }
+
+    fn hierarchy_node_fixture(
+        agent_id: AgentId,
+        level: &str,
+        project_id: Option<ProjectId>,
+        organization_parent_id: Option<AgentId>,
+    ) -> HierarchyAgentSnapshot {
+        HierarchyAgentSnapshot {
+            agent_id,
+            level: level.to_owned(),
+            state: format!("{}", AgentState::Active),
+            revision: Revision::new(1),
+            project_id,
+            organization_parent_id,
+        }
+    }
+
     #[test]
     fn enforce_direct_delegation_baseline_matches_global_n2_cap_exemption() {
         let project_id = ProjectId::from_u128(0x72b9_3001);
@@ -7181,80 +7244,15 @@ mod tests {
         let n2_proj = AgentId::from_u128(0x72b9_3011);
         let n1_proj = AgentId::from_u128(0x72b9_3012);
         let n0_target = AgentId::from_u128(0x72b9_3013);
-        let hash = Sha256Digest::from_bytes(b"baseline-evidence");
 
-        let make_snap =
-            |requested_level: &str,
-             target_agent_id: AgentId,
-             ancestor_chain: Vec<HierarchyAgentSnapshot>,
-             owner: HierarchyAgentSnapshot| DirectDelegationSnapshot {
-                caller: CallerAuthority {
-                    actor_id: ActorId::new("uid:1000").unwrap(),
-                    role: CallerRole::HumanOperator,
-                },
-                caller_agent: None,
-                target_agent_id,
-                target_project_id: project_id,
-                requested_level: requested_level.to_owned(),
-                mission_id,
-                mission_state: "active".to_owned(),
-                mission_project_id: project_id,
-                mission_owner_kind: "user".to_owned(),
-                mission_owner_user_id: Some("uid:1000".to_owned()),
-                mission_owner_agent_id: None,
-                mission_leader_agent_id: None,
-                prior_delegated_owner_agent_id: None,
-                mission_owner_epoch: 0,
-                mission_revision: Revision::new(1),
-                requested_mission_revision: Revision::new(1),
-                role_binding_ref: "binding:leader".to_owned(),
-                scope_ref: "scope:default".to_owned(),
-                ancestor_chain,
-                proposed_owner: Some(owner),
-                evidence: DirectDelegationEvidenceSnapshot {
-                    evidence_id: "ev-1".to_owned(),
-                    kind: "observation".to_owned(),
-                    available: true,
-                    project_id: Some(project_id),
-                    mission_id: Some(mission_id),
-                    expected_digest: Some(hash),
-                    observed_digest: Some(hash),
-                },
-                model_calls_forbidden: false,
-                chain_stalled: false,
-                chain_consecutive_turns: 0,
-                chain_max_no_progress_turns: 8,
-                objective: "Direct N+2 cap baseline".to_owned(),
-                envelope_expected_revision: Revision::INITIAL,
-            };
-
-        let n2_global_node = HierarchyAgentSnapshot {
-            agent_id: n2_global,
-            level: "N+2".to_owned(),
-            state: format!("{}", AgentState::Active),
-            revision: Revision::new(1),
-            project_id: None,
-            organization_parent_id: None,
-        };
-        let n2_proj_node = HierarchyAgentSnapshot {
-            agent_id: n2_proj,
-            level: "N+2".to_owned(),
-            state: format!("{}", AgentState::Active),
-            revision: Revision::new(1),
-            project_id: Some(project_id),
-            organization_parent_id: Some(n2_global),
-        };
-        let n1_proj_node = HierarchyAgentSnapshot {
-            agent_id: n1_proj,
-            level: "N+1".to_owned(),
-            state: format!("{}", AgentState::Active),
-            revision: Revision::new(1),
-            project_id: Some(project_id),
-            organization_parent_id: Some(n2_proj),
-        };
+        let n2_global_node = hierarchy_node_fixture(n2_global, "N+2", None, None);
+        let n2_proj_node = hierarchy_node_fixture(n2_proj, "N+2", Some(project_id), Some(n2_global));
+        let n1_proj_node = hierarchy_node_fixture(n1_proj, "N+1", Some(project_id), Some(n2_proj));
 
         assert!(
-            enforce_direct_delegation_baseline(&make_snap(
+            enforce_direct_delegation_baseline(&make_baseline_delegation_snap(
+                project_id,
+                mission_id,
                 "N+2",
                 n2_proj,
                 vec![n2_global_node.clone()],
@@ -7263,7 +7261,9 @@ mod tests {
             .is_ok()
         );
         assert!(
-            enforce_direct_delegation_baseline(&make_snap(
+            enforce_direct_delegation_baseline(&make_baseline_delegation_snap(
+                project_id,
+                mission_id,
                 "N",
                 n0_target,
                 vec![n1_proj_node, n2_proj_node.clone(), n2_global_node],
@@ -7272,7 +7272,9 @@ mod tests {
             .is_ok()
         );
         assert!(
-            enforce_direct_delegation_baseline(&make_snap(
+            enforce_direct_delegation_baseline(&make_baseline_delegation_snap(
+                project_id,
+                mission_id,
                 "N+2",
                 AgentId::from_u128(0x72b9_3014),
                 vec![n2_proj_node.clone()],

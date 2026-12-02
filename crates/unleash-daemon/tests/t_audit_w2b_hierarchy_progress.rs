@@ -3509,6 +3509,18 @@ async fn fun_012_eof_timeout_kill_and_nonzero_exit_code_settle_control_worker_as
     daemon.shutdown().await;
 }
 
+async fn read_agent_rev_ipc(daemon: &AuditDaemon, client: &mut UnleashClient, aid: AgentId) -> u64 {
+    let q = daemon.query("GetAgent", Some(PROJECT_A), json!({ "agent_id": aid }));
+    client
+        .query(&q)
+        .await
+        .unwrap()
+        .result
+        .get("revision")
+        .and_then(Value::as_u64)
+        .unwrap()
+}
+
 // FUN-011 Fix 3: Verify IPC RequestAgentReassignment enforces cycle, rank/depth,
 // and succeeds when project-scoped N+2 sits under projectless global N+2 root.
 #[tokio::test]
@@ -3623,22 +3635,9 @@ async fn fun_011_reparent_ipc_hierarchy_cycle_depth_and_global_n2_cap() {
         .await;
 
     let mut admin = daemon.connect(ClientKind::Cli, "audit-cli").await;
-    let read_rev = |client: &mut UnleashClient, aid: AgentId| {
-        let q = daemon.query("GetAgent", Some(PROJECT_A), json!({ "agent_id": aid }));
-        async move {
-            client
-                .query(&q)
-                .await
-                .unwrap()
-                .result
-                .get("revision")
-                .and_then(Value::as_u64)
-                .unwrap()
-        }
-    };
 
     // 1. Cycle via IPC: N2_AGENT -> m_leader_n0 (leader N0_EXISTING, whose parent is N1_AGENT -> N2_AGENT) => DependencyCycle
-    let n2_rev = read_rev(&mut admin, N2_AGENT).await;
+    let n2_rev = read_agent_rev_ipc(&daemon, &mut admin, N2_AGENT).await;
     let cycle_err = expect_remote_error(
         admin
             .send_command(&daemon.cmd(
@@ -3657,7 +3656,7 @@ async fn fun_011_reparent_ipc_hierarchy_cycle_depth_and_global_n2_cap() {
     assert_eq!(cycle_err.reason_code, Some(ReasonCode::DependencyCycle));
 
     // 2. Depth/leaf violation via IPC: N1_OTHER under leaf N0_EXISTING (N) => InvalidArgument (4th level / leaf parent forbidden)
-    let n1_other_rev = read_rev(&mut admin, N1_OTHER).await;
+    let n1_other_rev = read_agent_rev_ipc(&daemon, &mut admin, N1_OTHER).await;
     let depth_err = expect_remote_error(
         admin
             .send_command(&daemon.cmd(
@@ -3692,7 +3691,7 @@ async fn fun_011_reparent_ipc_hierarchy_cycle_depth_and_global_n2_cap() {
     assert_eq!(rank_err.code, ErrorCode::InvalidArgument);
 
     // 4. Valid reparent under global N+2 cap: move N0_EXISTING (N) from N1_AGENT to N1_OTHER (N+1 -> N2_AGENT -> N2_GLOBAL)
-    let n0_rev = read_rev(&mut admin, N0_EXISTING).await;
+    let n0_rev = read_agent_rev_ipc(&daemon, &mut admin, N0_EXISTING).await;
     let valid_rec = admin
         .send_command(&daemon.cmd(
             "RequestAgentReassignment",
