@@ -910,7 +910,10 @@ mod tests {
             descendant_max_depth: 1,
             child_levels: &[AgentLevel::N],
         });
-        assert!(matches!(stacked, Err(HierarchyError::InvalidParentRank { .. })));
+        assert!(matches!(
+            stacked,
+            Err(HierarchyError::InvalidParentRank { .. })
+        ));
 
         let n0_stacked = check(&HierarchyMutation::ReparentAgent {
             agent: &n0_proj,
