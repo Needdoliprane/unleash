@@ -2097,12 +2097,38 @@ impl UnleashStore {
         identity: crate::WorkerProcessObservation,
         process_exit_observed: bool,
     ) -> Result<unleash_protocol::EventCursor, StoreError> {
+        self.record_invocation_worker_channel_closed_with_exit(
+            preparation,
+            start,
+            identity,
+            process_exit_observed,
+            None,
+            None,
+        )
+    }
+
+    /// Record the daemon controller's observation of its private channel closing along with
+    /// the reaped OS exit code/signal when the worker exited within the grace window.
+    ///
+    /// # Errors
+    /// Refuses a divergent start, identity, incarnation, owner or replay.
+    pub fn record_invocation_worker_channel_closed_with_exit(
+        &self,
+        preparation: crate::WorkerLaunchPreparation,
+        start: unleash_protocol::EventCursor,
+        identity: crate::WorkerProcessObservation,
+        process_exit_observed: bool,
+        exit_code: Option<i32>,
+        exit_signal: Option<i32>,
+    ) -> Result<unleash_protocol::EventCursor, StoreError> {
         self.record_invocation_worker_reconciliation(
             preparation,
             start,
             identity,
             crate::admission::WorkerContinuationLoss::ControlChannelClosed {
                 process_exit_observed,
+                exit_code,
+                exit_signal,
             },
         )
     }

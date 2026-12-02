@@ -48,7 +48,8 @@ use crate::auth::AuthenticatedSession;
 use crate::error::store_error_to_ipc_error;
 use crate::ipc::{
     DaemonRuntimeState, decode_command_payload, decode_query_payload, ensure_principal_registered,
-    internal_ipc_error, invalid_projection, publish_command_events, query_projection_response,
+    internal_ipc_error, invalid_projection, publish_command_events,
+    publish_committed_events_ordered, query_projection_response,
 };
 
 /// Dispatch des 5 commandes workflows et contrôle d'exécution.
@@ -1727,7 +1728,7 @@ async fn cmd_accept_step(
     let cmd_clone = cmd.clone();
     let owner_proj = step_ctx.owner_proj;
     let commit = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
-        let res = store.accept_step(req)?;
+        let res = store.accept_step_with(req, &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY)?;
         if !res.replayed {
             persist_wire_record_blocking(
                 &store,
@@ -1742,8 +1743,55 @@ async fn cmd_accept_step(
     .await
     .map_err(|_| internal_ipc_error("Acceptation étape interrompue", Some(cid)))?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
-    publish_command_events(state, &commit.receipt, 1, !commit.replayed, false).await;
+    publish_step_decision_events(
+        state,
+        &commit.receipt,
+        &commit.extra_event_cursors,
+        !commit.replayed,
+    )
+    .await;
     Ok(commit.receipt)
+}
+
+async fn publish_step_decision_events(
+    state: &Arc<DaemonRuntimeState>,
+    receipt: &CommandReceipt,
+    extra_cursors: &[unleash_protocol::EventCursor],
+    newly_committed: bool,
+) {
+    if !newly_committed {
+        return;
+    }
+    let mut max_main = receipt.event_cursor;
+    for cursor in extra_cursors {
+        if cursor.stream_id == max_main.stream_id && cursor.sequence > max_main.sequence {
+            max_main = *cursor;
+        }
+    }
+    let hint = 1_usize.saturating_add(extra_cursors.len());
+    publish_committed_events_ordered(
+        state,
+        max_main.stream_id,
+        max_main.sequence.as_u64(),
+        hint,
+        &[],
+    )
+    .await;
+    for cursor in extra_cursors {
+        if cursor.stream_id != max_main.stream_id {
+            publish_committed_events_ordered(
+                state,
+                cursor.stream_id,
+                cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+        }
+    }
+    if !extra_cursors.is_empty() {
+        state.wake_scheduler();
+    }
 }
 
 struct StepAcceptContext {

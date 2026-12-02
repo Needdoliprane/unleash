@@ -19,8 +19,14 @@ const RECONCILING: &str = "InvocationReconciling";
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkerContinuationLoss {
-    PermitUnconfirmed { process_exit_observed: bool },
-    ControlChannelClosed { process_exit_observed: bool },
+    PermitUnconfirmed {
+        process_exit_observed: bool,
+    },
+    ControlChannelClosed {
+        process_exit_observed: bool,
+        exit_code: Option<i32>,
+        exit_signal: Option<i32>,
+    },
 }
 
 pub(crate) fn record_worker_continuation_lost(
@@ -57,15 +63,27 @@ pub(crate) fn record_worker_continuation_lost(
     validate_launch_sequence(start)?;
     let (running_revision, reconciliation_revision) = revisions(preparation.prepared_revision)?;
     let project = start_project(tx, preparation, start, identity, running_revision)?;
-    let (reason, process_exit_observed) = match loss {
+    let (reason, process_exit_observed, exit_code, exit_signal) = match loss {
         WorkerContinuationLoss::PermitUnconfirmed {
             process_exit_observed,
-        } => ("worker_continuation_unconfirmed", process_exit_observed),
+        } => (
+            "worker_continuation_unconfirmed",
+            process_exit_observed,
+            None,
+            None,
+        ),
         WorkerContinuationLoss::ControlChannelClosed {
             process_exit_observed,
-        } => ("worker_control_channel_closed", process_exit_observed),
+            exit_code,
+            exit_signal,
+        } => (
+            "worker_control_channel_closed",
+            process_exit_observed,
+            exit_code,
+            exit_signal,
+        ),
     };
-    let payload = json!({
+    let mut payload = json!({
         "reason": reason,
         "start_sequence": start.sequence,
         "attempt_id": preparation.attempt_id,
@@ -77,6 +95,18 @@ pub(crate) fn record_worker_continuation_lost(
         "process_identity": identity,
         "process_exit_observed": process_exit_observed,
     });
+    if (exit_code.is_some() || exit_signal.is_some())
+        && let Some(obj) = payload.as_object_mut()
+    {
+        if let Some(code) = exit_code {
+            obj.insert("exit_code".to_owned(), json!(code));
+        }
+        if let Some(sig) = exit_signal {
+            obj.insert("exit_signal".to_owned(), json!(sig));
+        }
+        let abnormal_exit = exit_signal.is_some() || exit_code.is_some_and(|c| c != 0);
+        obj.insert("abnormal_exit".to_owned(), json!(abnormal_exit));
+    }
     if let Some(cursor) = replay(tx, preparation, &daemon, reconciliation_revision, &payload)? {
         return Ok(cursor);
     }

@@ -676,7 +676,7 @@ async fn close_after_channel_closed(
     drop(pending.child.stdin.take());
     drop(pending.child.stdout.take());
     match tokio::time::timeout(CHANNEL_CLOSE_EXIT_GRACE, pending.child.wait()).await {
-        Ok(Ok(_status)) => {
+        Ok(Ok(status)) => {
             drop(pending.child);
             record_worker_channel_reconciling(
                 store,
@@ -684,6 +684,7 @@ async fn close_after_channel_closed(
                 start_cursor,
                 identity,
                 true,
+                Some(status),
                 event_sink,
             )
             .await
@@ -697,6 +698,7 @@ async fn close_after_channel_closed(
                 start_cursor,
                 identity,
                 false,
+                None,
                 event_sink,
             )
             .await?;
@@ -711,6 +713,7 @@ async fn close_after_channel_closed(
                 start_cursor,
                 identity,
                 false,
+                None,
                 event_sink,
             )
             .await;
@@ -727,21 +730,37 @@ async fn close_after_channel_closed(
     }
 }
 
+fn extract_exit_code_and_signal(status: std::process::ExitStatus) -> (Option<i32>, Option<i32>) {
+    let code = status.code();
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt as _;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+    (code, signal)
+}
+
 async fn record_worker_channel_reconciling(
     store: &Arc<UnleashStore>,
     preparation: WorkerLaunchPreparation,
     start_cursor: EventCursor,
     identity: WorkerProcessObservation,
     process_exit_observed: bool,
+    exit_status: Option<std::process::ExitStatus>,
     event_sink: Option<&WorkerEventSink>,
 ) -> Result<(), WorkerLaunchError> {
+    let (exit_code, exit_signal) = exit_status.map_or((None, None), extract_exit_code_and_signal);
     let reconcile_store = Arc::clone(store);
     let written = tokio::task::spawn_blocking(move || {
-        let result = reconcile_store.record_invocation_worker_channel_closed(
+        let result = reconcile_store.record_invocation_worker_channel_closed_with_exit(
             preparation,
             start_cursor,
             identity,
             process_exit_observed,
+            exit_code,
+            exit_signal,
         );
         if let Err(error) = &result {
             tracing::warn!(code = %error.error_code(), "Recording closed worker channel failed");
@@ -767,12 +786,14 @@ async fn finalize_reaped_reconciliation(
     event_sink: Option<&WorkerEventSink>,
 ) -> Result<(), WorkerLaunchError> {
     let process_exit_observed = exit.is_ok();
+    let exit_status = exit.as_ref().ok().copied();
     record_worker_channel_reconciling(
         store,
         preparation,
         start_cursor,
         identity,
         process_exit_observed,
+        exit_status,
         event_sink,
     )
     .await?;

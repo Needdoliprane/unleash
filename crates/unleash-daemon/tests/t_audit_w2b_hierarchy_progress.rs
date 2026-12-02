@@ -144,16 +144,29 @@ fn write_control_worker_script(path: &Path, started_log: &Path) {
 }
 
 fn write_eof_hanging_control_worker_script(path: &Path, started_log: &Path) {
-    write_python_control_worker(path, started_log, true);
+    write_python_control_worker_with_tail(
+        path,
+        started_log,
+        "import time\nsys.stdout.buffer.flush()\nos.close(1)\ntime.sleep(10.0)\nsys.exit(1)\n",
+    );
+}
+
+fn write_nonzero_exit_control_worker_script(path: &Path, started_log: &Path, exit_code: i32) {
+    let tail = format!("sys.stdout.buffer.close()\nsys.exit({exit_code})\n");
+    write_python_control_worker_with_tail(path, started_log, &tail);
 }
 
 fn write_python_control_worker(path: &Path, started_log: &Path, hang_after_eof: bool) {
-    let py = find_python3();
     let tail = if hang_after_eof {
         "import time\nsys.stdout.buffer.flush()\nos.close(1)\ntime.sleep(10.0)\nsys.exit(1)\n"
     } else {
         "sys.stdout.buffer.close()\nsys.exit(0)\n"
     };
+    write_python_control_worker_with_tail(path, started_log, tail);
+}
+
+fn write_python_control_worker_with_tail(path: &Path, started_log: &Path, tail: &str) {
+    let py = find_python3();
     let script = format!(
         r#"#!{py}
 import json, os, struct, sys
@@ -3513,6 +3526,125 @@ async fn fun_012_eof_timeout_kill_and_nonzero_exit_code_settle_control_worker_as
         })
         .await;
 
+    daemon.shutdown().await;
+}
+
+// FUN-012 int14: A real OS control worker exiting immediately with `exit(1)` after stdout EOF
+// MUST record `process_exit_observed = true`, `exit_code = 1`, `abnormal_exit = true` in
+// `InvocationReconciling` and settle as `failed` (`InvocationFailed`), NEVER `completed`.
+#[tokio::test]
+async fn fun_012_live_os_nonzero_exit_code_settles_control_worker_as_failed() {
+    let script_dir = local_test_dir("w2b-live-exit1-worker").unwrap();
+    let exit1_script = script_dir.path().join("ctrl_exit1.py");
+    let worker_log = script_dir.path().join("exit1_starts.log");
+    write_nonzero_exit_control_worker_script(&exit1_script, &worker_log, 1);
+    let _pid_guard = PidCleanupGuard {
+        marker_file: worker_log.clone(),
+    };
+
+    let daemon = AuditDaemon::start().await;
+    assert!(
+        daemon
+            .daemon
+            .as_ref()
+            .unwrap()
+            .select_packaged_worker(exit1_script.clone())
+    );
+    let mut admin = daemon.connect(ClientKind::Cli, "audit-cli").await;
+    let conv_id = Uuid::from_u128(0x72b0_c601);
+
+    let msg_rec = admin
+        .send_command(&daemon.cmd(
+            "SendHumanMessage",
+            Some(PROJECT_A),
+            conv_id,
+            0,
+            json!({
+                "conversation_id": conv_id.to_string(),
+                "mission_id": MISSION_HUMAN_LEADER_N1,
+                "recipient_agent_id": N1_AGENT,
+                "audience": "direct",
+                "body": "Crash immediately with OS exit(1)"
+            }),
+        ))
+        .await
+        .unwrap();
+    let msg_id = msg_rec
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("message:")
+        .unwrap()
+        .to_owned();
+
+    let inv_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut crashed_inv: Option<InvocationId> = None;
+    let mut crashed_state = String::new();
+    while tokio::time::Instant::now() < inv_deadline {
+        if crashed_inv.is_none() {
+            let msg: ConversationMessageProjection = decode_query(
+                admin
+                    .query(&daemon.query(
+                        "GetMessage",
+                        Some(PROJECT_A),
+                        json!({ "message_id": msg_id }),
+                    ))
+                    .await
+                    .unwrap(),
+            );
+            crashed_inv = msg.scheduled_invocation_id;
+        }
+        if let Some(inv) = crashed_inv {
+            let proj = admin
+                .query(&daemon.query(
+                    "GetInvocation",
+                    Some(PROJECT_A),
+                    json!({ "invocation_id": inv }),
+                ))
+                .await
+                .unwrap()
+                .result;
+            let st = proj.get("state").and_then(Value::as_str).unwrap_or("");
+            if matches!(st, "completed" | "failed" | "cancelled") {
+                crashed_state = st.to_owned();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let crashed_inv = crashed_inv.expect("SendHumanMessage must schedule wakeup");
+    assert_eq!(
+        crashed_state, "failed",
+        "real OS exit(1) control worker MUST settle as 'failed', NEVER 'completed'"
+    );
+
+    let conn = open_ro(daemon.data_root());
+    let (exit_observed, exit_code, abnormal): (bool, Option<i64>, Option<bool>) = conn
+        .query_row(
+            "SELECT json_extract(payload_json, '$.process_exit_observed') = 1,
+                    json_extract(payload_json, '$.exit_code'),
+                    json_extract(payload_json, '$.abnormal_exit') = 1
+               FROM events
+              WHERE aggregate_id = ?1 AND event_type = 'InvocationReconciling'
+              ORDER BY sequence DESC LIMIT 1",
+            [crashed_inv.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!(exit_observed);
+    assert_eq!(exit_code, Some(1));
+    assert_eq!(abnormal, Some(true));
+    let failed_ev: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE aggregate_id = ?1 AND event_type = 'InvocationFailed'",
+            [crashed_inv.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(failed_ev, 1);
+
+    drop(admin);
     daemon.shutdown().await;
 }
 
