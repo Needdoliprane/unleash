@@ -60,6 +60,7 @@ const GOAL_1: GoalId = GoalId::from_u128(0x72b0_0201);
 const MISSION_AGENT_OWNED: MissionId = MissionId::from_u128(0x72b0_0301);
 const MISSION_HUMAN_NO_OWNER: MissionId = MissionId::from_u128(0x72b0_0302);
 const MISSION_HUMAN_LEADER_N1: MissionId = MissionId::from_u128(0x72b0_0303);
+const MISSION_HUMAN_UNASSIGNED: MissionId = MissionId::from_u128(0x72b0_0304);
 
 const EV_AVAIL: EvidenceId = EvidenceId::from_u128(0x72b0_0401);
 const EV_UNAVAIL: EvidenceId = EvidenceId::from_u128(0x72b0_0402);
@@ -558,6 +559,13 @@ fn seed_hierarchy_store(root: &Path) {
             Some(human_actor.as_str().to_owned()),
             None,
             Some(N1_AGENT),
+        ),
+        (
+            24_u128,
+            MISSION_HUMAN_UNASSIGNED,
+            Some(human_actor.as_str().to_owned()),
+            None,
+            None,
         ),
     ] {
         store
@@ -1340,7 +1348,7 @@ async fn fun_011_direct_n2_delegation_creates_dormant_agent_and_enforces_atomic_
                 json!({
                     "level": "N",
                     "organization_parent_id": N2_AGENT,
-                    "mission_id": MISSION_HUMAN_NO_OWNER,
+                    "mission_id": MISSION_HUMAN_UNASSIGNED,
                     "owner_agent_id": N1_OTHER,
                     "scope_ref": "scope-integration-1",
                     "role_binding_ref": "binding-integrator-1",
@@ -2277,10 +2285,16 @@ async fn fun_012_progress_validation_and_waiting_owner_unparking_via_revise_goal
                          VALUES(?1,?2,0,?3,1,?4)",
                         params![inv_id, sess_id, hash.as_prefixed_str(), at],
                     )?;
+                    let bundle_hash = Sha256Digest::from_bytes(b"parked_wakeup_bundle_hash");
                     tx.execute(
                         "INSERT INTO effective_bundles(bundle_hash,schema_version,role_version_id,requested_model_profile_version_id,allowed_model_policy_hash,initial_context_manifest_id,scope_id,scope_revision,content_object_hash)
-                         VALUES(?2,1,'role.manager@1','model.manager@1',?2,?1,?3,0,?2)",
-                        params![inv_id, hash.as_prefixed_str(), MISSION_HUMAN_LEADER_N1.to_string()],
+                         VALUES(?1,1,'role.manager@1','model.manager@1',?2,?3,?4,0,?2)",
+                        params![
+                            bundle_hash.as_prefixed_str(),
+                            hash.as_prefixed_str(),
+                            inv_id,
+                            MISSION_HUMAN_LEADER_N1.to_string(),
+                        ],
                     )?;
                     tx.execute(
                         "INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,event_ordinal,event_type,schema_version,project_id,actor_ref,actor_id,occurred_at_ms,recorded_at_ms,payload_json,payload_state,payload_hash,sensitivity,causation_kind,causation_id,correlation_id)
@@ -2307,7 +2321,7 @@ async fn fun_012_progress_validation_and_waiting_owner_unparking_via_revise_goal
                             N1_AGENT.to_string(),
                             sess_id,
                             ev_id,
-                            hash.as_prefixed_str(),
+                            bundle_hash.as_prefixed_str(),
                             at,
                         ],
                     )?;
