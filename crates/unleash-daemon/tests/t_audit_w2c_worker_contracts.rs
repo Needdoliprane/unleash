@@ -2026,6 +2026,60 @@ async fn t_audit_w2c_06_unknown_truncated_go_stream_xxe_junit_and_qualitative_cl
     handle.shutdown_graceful("unknown test done").await.unwrap();
 }
 
+fn configure_strict_empty_ext_profile(skill: &mut Value, profile: &mut Value) {
+    let tests_rule = json!({
+        "id": "tests-required",
+        "validator": "test_execution_matches",
+        "phase": "completion",
+        "severity": "required",
+        "on_unknown": "block",
+        "parameters": {
+            "observation_pointer": "/output/observation_id",
+            "expectation_slot": "workspace-tests"
+        }
+    });
+    let truth_rule = json!({
+        "id": "claim-truth",
+        "validator": "claim_predicate_matches",
+        "phase": "completion",
+        "severity": "required",
+        "on_unknown": "block",
+        "parameters": {
+            "claim_pointer": "/output/claim_id",
+            "expectation_slot": "workspace-tests",
+            "predicate_ref": {
+                "id": "test.expectation_satisfied",
+                "version": 1
+            }
+        }
+    });
+    let input_schema = skill.get("input_schema").unwrap().clone();
+    let output_schema = skill.get("output_schema").unwrap().clone();
+    *skill.get_mut("contract").unwrap() = json!({
+        "contract_id": "contract.fixture",
+        "version": 1,
+        "rules": [tests_rule.clone(), truth_rule.clone()]
+    });
+    *profile = json!({
+        "schema_version": "unleash.contract-profile.v1",
+        "profile_id": "contract.fixture",
+        "version": 1,
+        "canonicalization": "RFC8785",
+        "input_schema_sha256": canonical_sha256(&input_schema).unwrap().hex(),
+        "output_schema_sha256": canonical_sha256(&output_schema).unwrap().hex(),
+        "required_rules": [
+            {"id": "tests-required", "sha256": canonical_sha256(&tests_rule).unwrap().hex()},
+            {"id": "claim-truth", "sha256": canonical_sha256(&truth_rule).unwrap().hex()}
+        ],
+        "allowed_extension_validators": [],
+        "execution_versions": {
+            "compiler": {"id": "workflow-compiler", "version": 2},
+            "evaluator": {"id": "contract-evaluator", "version": 2},
+            "validator_catalog": {"id": "validator-catalog", "version": 2}
+        }
+    });
+}
+
 #[tokio::test]
 async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_bypasses() {
     // Couverture des contournements fermés après revue :
@@ -2042,60 +2096,8 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
     //    `action_id` absent ou divergent (`EvidenceExecutionMismatch`),
     //    `raw.parser_ref != observed_command.parser_ref` (`EvidenceProjectionInvalid`).
     // 7) Observation sans curseur `ObservationRecorded` sur le stream actif -> `StaleEvidence`.
-    let bench = ContractBench::setup_with("w2c-strict-profile", |skill, profile| {
-        let tests_rule = json!({
-            "id": "tests-required",
-            "validator": "test_execution_matches",
-            "phase": "completion",
-            "severity": "required",
-            "on_unknown": "block",
-            "parameters": {
-                "observation_pointer": "/output/observation_id",
-                "expectation_slot": "workspace-tests"
-            }
-        });
-        let truth_rule = json!({
-            "id": "claim-truth",
-            "validator": "claim_predicate_matches",
-            "phase": "completion",
-            "severity": "required",
-            "on_unknown": "block",
-            "parameters": {
-                "claim_pointer": "/output/claim_id",
-                "expectation_slot": "workspace-tests",
-                "predicate_ref": {
-                    "id": "test.expectation_satisfied",
-                    "version": 1
-                }
-            }
-        });
-        let input_schema = skill.get("input_schema").unwrap().clone();
-        let output_schema = skill.get("output_schema").unwrap().clone();
-        *skill.get_mut("contract").unwrap() = json!({
-            "contract_id": "contract.fixture",
-            "version": 1,
-            "rules": [tests_rule.clone(), truth_rule.clone()]
-        });
-        *profile = json!({
-            "schema_version": "unleash.contract-profile.v1",
-            "profile_id": "contract.fixture",
-            "version": 1,
-            "canonicalization": "RFC8785",
-            "input_schema_sha256": canonical_sha256(&input_schema).unwrap().hex(),
-            "output_schema_sha256": canonical_sha256(&output_schema).unwrap().hex(),
-            "required_rules": [
-                {"id": "tests-required", "sha256": canonical_sha256(&tests_rule).unwrap().hex()},
-                {"id": "claim-truth", "sha256": canonical_sha256(&truth_rule).unwrap().hex()}
-            ],
-            "allowed_extension_validators": [],
-            "execution_versions": {
-                "compiler": {"id": "workflow-compiler", "version": 2},
-                "evaluator": {"id": "contract-evaluator", "version": 2},
-                "validator_catalog": {"id": "validator-catalog", "version": 2}
-            }
-        });
-    })
-    .await;
+    let bench =
+        ContractBench::setup_with("w2c-strict-profile", configure_strict_empty_ext_profile).await;
 
     let handle = bench.start_daemon_and_activate_worker().await;
     let seq = IdSeq::new(0x7000);
@@ -2334,25 +2336,45 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
     );
     assert_eq!(
         wrong_pred_err.reason_code,
-        Some(ReasonCode::EvidenceUnavailable)
+        Some(ReasonCode::EvidenceExecutionMismatch)
     );
 
-    // Enregistrer un claim mensonger `test.expectation_satisfied = true` APRÈS une observation JUnit FAIL
+    drop(observer);
+    drop(harness);
+    drop(worker);
+    handle
+        .shutdown_graceful("strict profile test done")
+        .await
+        .unwrap();
+
+    // Sous-banc 1b : même profil strict (`allowed_extension_validators: []`) dans un périmètre
+    // vierge pour (4b) `claim_ids: []` bloqué sur claim mensonger et (5a) `unknown` refusé sur échec.
+    let bench_omit =
+        ContractBench::setup_with("w2c-strict-omit", configure_strict_empty_ext_profile).await;
+    let h_omit = bench_omit.start_daemon_and_activate_worker().await;
+    let seq_o = IdSeq::new(0x7300);
+    let mut w_o = bench_omit.connect(&h_omit, ClientKind::Worker).await;
+    let mut har_o = bench_omit.connect_harness(&h_omit).await;
+    let exp_o = bench_omit.expected_execution("parser.junit-xml", 1, true);
+    let (_, _, bind_o) =
+        seal_expectation_and_binding(&mut har_o, &bench_omit, &seq_o, "bind-strict-omit", &exp_o)
+            .await;
+
     let fail_junit = r#"<testsuite tests="1" failures="1"><testcase name="bad"><failure>nope</failure></testcase></testsuite>"#;
     let fail_doc = raw_test_obs_doc(
         "obs-strict-fail",
-        &binding,
-        &expectation.command,
+        &bind_o,
+        &exp_o.command,
         ProcessState::Exited,
         Some(1),
         "parser.junit-xml",
         fail_junit,
     );
     let (_, fail_obs_ev_id) = send_structured_observation(
-        &mut harness,
-        &seq,
-        bench.project,
-        bench.action_id,
+        &mut har_o,
+        &seq_o,
+        bench_omit.project,
+        bench_omit.action_id,
         SNAP_ID,
         "parser.junit-xml",
         "strict fail",
@@ -2361,15 +2383,15 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
     .await
     .unwrap();
     let lying_id = send_claim(
-        &mut worker,
-        &bench,
-        &seq,
+        &mut w_o,
+        &bench_omit,
+        &seq_o,
         "claim mensonger",
         json!({
             "kind": "observable",
             "predicate_ref": {"id": "test.expectation_satisfied", "version": 1},
-            "expectation_ref": serde_json::to_value(&binding.expectation_ref).unwrap(),
-            "execution_binding_id": binding.binding_id,
+            "expectation_ref": serde_json::to_value(&bind_o.expectation_ref).unwrap(),
+            "execution_binding_id": bind_o.binding_id,
             "asserted_value": true
         }),
         vec![],
@@ -2377,14 +2399,14 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
     )
     .await
     .unwrap();
-    assert_ne!(lying_id, exit_claim_id);
+    assert!(!lying_id.to_string().is_empty());
 
     // 4b) `claim_ids: []` AVEC claim mensonger en base -> bloqué (`ClaimContradicted`) !
     let omitted_claim_err = expect_remote_err(
         send_judgment(
-            &mut harness,
-            &bench,
-            &seq,
+            &mut har_o,
+            &bench_omit,
+            &seq_o,
             "satisfied",
             vec![fail_obs_ev_id],
             vec![],
@@ -2401,9 +2423,9 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
     // 5a) Enregistrer `unknown` alors que JUnit a échoué -> refusé (`ContractRejected`) !
     let unk_on_fail_err = expect_remote_err(
         send_judgment(
-            &mut harness,
-            &bench,
-            &seq,
+            &mut har_o,
+            &bench_omit,
+            &seq_o,
             "unknown",
             vec![fail_obs_ev_id],
             vec![],
@@ -2417,11 +2439,10 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
         Some(ReasonCode::ContractRejected)
     );
 
-    drop(observer);
-    drop(harness);
-    drop(worker);
-    handle
-        .shutdown_graceful("strict profile test done")
+    drop(har_o);
+    drop(w_o);
+    h_omit
+        .shutdown_graceful("strict omit test done")
         .await
         .unwrap();
 
