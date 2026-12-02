@@ -115,7 +115,9 @@ fn progress_error_to_store(err: orch_progress::ProgressError) -> StoreError {
             reason: Some(ReasonCode::TerminalImmutable),
             message,
         },
-        orch_progress::ProgressError::InvalidState { .. } => StoreError::InvariantViolation(message),
+        orch_progress::ProgressError::InvalidState { .. } => {
+            StoreError::InvariantViolation(message)
+        }
     }
 }
 
@@ -151,7 +153,9 @@ const fn to_harness_progress_kind(kind: DecisionChainProgressKind) -> orch_progr
         DecisionChainProgressKind::HumanMandateRevision => {
             orch_progress::ProgressKind::HumanMandateRevision
         }
-        DecisionChainProgressKind::NonAdmissible => orch_progress::ProgressKind::MessageOrParaphrase,
+        DecisionChainProgressKind::NonAdmissible => {
+            orch_progress::ProgressKind::MessageOrParaphrase
+        }
     }
 }
 
@@ -229,10 +233,12 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
             orch_progress::TurnReservationOutcome::AlreadyReserved => {
                 Ok(PolicyReserveDecision::AlreadyReserved)
             }
-            orch_progress::TurnReservationOutcome::Reserved => Ok(PolicyReserveDecision::Reserved {
-                next_reserved_turns: chain.reserved_turns,
-                next_revision: chain.revision,
-            }),
+            orch_progress::TurnReservationOutcome::Reserved => {
+                Ok(PolicyReserveDecision::Reserved {
+                    next_reserved_turns: chain.reserved_turns,
+                    next_revision: chain.revision,
+                })
+            }
             orch_progress::TurnReservationOutcome::Stalled(notice) => {
                 Ok(PolicyReserveDecision::Stalled {
                     newly_stalled: notice.newly_stalled,
@@ -250,13 +256,15 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
         let policy = orch_progress::Policy::new(state.max_no_progress_turns)
             .map_err(progress_error_to_store)?;
         let mut chain = to_harness_chain_state(state);
-        let progress = req.progress_event_id.map(|ev_id| orch_progress::AdmissibleProgress {
-            event_id: ev_id.to_string(),
-            kind: to_harness_progress_kind(
-                req.progress_kind
-                    .unwrap_or(DecisionChainProgressKind::NonAdmissible),
-            ),
-        });
+        let progress = req
+            .progress_event_id
+            .map(|ev_id| orch_progress::AdmissibleProgress {
+                event_id: ev_id.to_string(),
+                kind: to_harness_progress_kind(
+                    req.progress_kind
+                        .unwrap_or(DecisionChainProgressKind::NonAdmissible),
+                ),
+            });
         let outcome = policy
             .finish_turn(
                 &mut chain,

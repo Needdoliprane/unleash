@@ -569,10 +569,13 @@ fn validate_closure_with_harness(snap: &ClosureCheckSnapshot) -> Result<(), Stor
                 .decider_principal_id
                 .strip_prefix("agent:")
                 .unwrap_or(&snap.decider_principal_id);
-            let agent_id = agent_raw.parse::<AgentId>().map_err(|_| StoreError::CapabilityDenied {
-                reason: ReasonCode::DecisionAuthorityRequired,
-                message: "identifiant d'agent décideur invalide".to_owned(),
-            })?;
+            let agent_id =
+                agent_raw
+                    .parse::<AgentId>()
+                    .map_err(|_| StoreError::CapabilityDenied {
+                        reason: ReasonCode::DecisionAuthorityRequired,
+                        message: "identifiant d'agent décideur invalide".to_owned(),
+                    })?;
             orch_closure::ClosureDecider::Agent {
                 principal_id: &snap.decider_principal_id,
                 agent_id,
@@ -3935,16 +3938,17 @@ async fn handle_revise_goal(
     let allowed = session.allowed_projects.clone();
     let session_clone = session.clone();
     let cmd_clone = cmd.clone();
-    let (receipt, newly_committed, extra_cursors) = run_blocking_cmd(cid, "ReviseGoal", move || {
-        execute_revise_goal(
-            &store,
-            &session_clone,
-            &cmd_clone,
-            allowed.as_ref(),
-            payload,
-        )
-    })
-    .await?;
+    let (receipt, newly_committed, extra_cursors) =
+        run_blocking_cmd(cid, "ReviseGoal", move || {
+            execute_revise_goal(
+                &store,
+                &session_clone,
+                &cmd_clone,
+                allowed.as_ref(),
+                payload,
+            )
+        })
+        .await?;
 
     publish_command_and_extra_events(state, &receipt, &extra_cursors, newly_committed).await;
     Ok(receipt)

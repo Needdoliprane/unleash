@@ -270,7 +270,8 @@ async fn run_worker(
                 )
                 && let Some(inv_id) = invocation_id
             {
-                settle_control_wakeup_turn(&store, inv_id, true, sink_for_settlement.as_ref()).await;
+                settle_control_wakeup_turn(&store, inv_id, true, sink_for_settlement.as_ref())
+                    .await;
             }
             return report_start_error(report, error);
         }
@@ -306,7 +307,8 @@ async fn run_worker(
                 )
                 && let Some(inv_id) = invocation_id
             {
-                settle_control_wakeup_turn(&store, inv_id, true, sink_for_settlement.as_ref()).await;
+                settle_control_wakeup_turn(&store, inv_id, true, sink_for_settlement.as_ref())
+                    .await;
             }
             return report_start_error(report, error);
         }
