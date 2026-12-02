@@ -16,7 +16,14 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use unleash_domain::{ActorId, ProjectId, ReceiptId, Revision, Sha256Digest, TimestampMs};
+use tokio::sync::{Notify, watch};
+use unleash_connectors::{
+    DEFAULT_AUTH_SESSION_TTL_MS, LoopbackCallbackListener, LoopbackHost, SystemConnectorClock,
+    build_authorization_url, generate_pkce_session_with_ttl,
+};
+use unleash_domain::{
+    ActorId, ClockPort, ProjectId, ReceiptId, Revision, SecretRef, Sha256Digest, TimestampMs,
+};
 use unleash_protocol::dto::RevocationScope;
 use unleash_protocol::dto::connectors::{
     AccountConnectionProjection, AccountConnectionState, AssignDocumentScopePayload,
@@ -33,28 +40,31 @@ use unleash_protocol::dto::connectors::{
     TestConnectorAccountPayload,
 };
 use unleash_protocol::{
-    CommandEnvelope, CommandReceipt, IpcError, QueryEnvelope, QueryResponse, ReasonCode,
-    ReceiptState,
+    CommandEnvelope, CommandReceipt, ErrorCode, IpcError, QueryEnvelope, QueryResponse, ReasonCode,
+    ReceiptState, RetryClass,
 };
 use unleash_store::connectors::{
-    AssignDocumentScopeRequest, AssignResourceRequest, CancelAccountConnectionRequest,
-    ConnectorAccessMode as StoreAccessMode, ConnectorAccountRecord as StoreAccountRecord,
-    ConnectorAccountState as StoreAccountState, ConnectorAccountTestOutcome,
-    ConnectorClientProfile as StoreClientProfile, ConnectorCommandContext,
-    ConnectorConnectionRecord, ConnectorConnectionState, ConnectorOwnerType as StoreOwnerType,
-    ConnectorProviderKind as StoreProviderKind, ConnectorResourceAccessState,
-    ConnectorResourceRecord, ConnectorResourceSnapshotRecord,
+    AssignDocumentScopeRequest, AssignResourceRequest, AttributedAccountVerification,
+    CancelAccountConnectionRequest, ConnectorAccessMode as StoreAccessMode,
+    ConnectorAccountRecord as StoreAccountRecord, ConnectorAccountState as StoreAccountState,
+    ConnectorAccountTestOutcome, ConnectorClientProfile as StoreClientProfile,
+    ConnectorCommandContext, ConnectorConnectionRecord, ConnectorConnectionState,
+    ConnectorOwnerType as StoreOwnerType, ConnectorProviderKind as StoreProviderKind,
+    ConnectorResourceAccessState, ConnectorResourceRecord, ConnectorResourceSnapshotRecord,
     ConnectorRevisionPolicy as StoreRevisionPolicy, ConnectorWatchState as StoreWatchState,
     ListConnectorAccountsQuery as StoreListAccountsQuery, MAX_CONNECTOR_PAGE_SIZE,
     MAX_WATCH_POLL_INTERVAL_S, MIN_WATCH_POLL_INTERVAL_S, PrincipalSubjectType,
     ProviderPrincipalBinding, RefreshResourceRequest, RemoveAssignmentRequest,
-    TestConnectorAccountRequest,
+    TestConnectorAccountAttributedRequest,
 };
 use unleash_store::{StoreError, WriteCriticality};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::auth::AuthenticatedSession;
+use crate::connector_runtime::{
+    PkceCallbackTaskParams, VerificationAccountInput, resolve_pkce_oauth_setup,
+    run_pkce_callback_task, runtime_for_state, to_oauth_authorization_config,
+};
 use crate::error::store_error_to_ipc_error;
 
 use super::skills_reports::{
@@ -548,10 +558,6 @@ async fn query_preview_resource(
 // Commandes F013 (9)
 // ============================================================================
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Orchestration atomique ConnectAccount en 1 transaction writer (PKCE CSPRNG S256 ou liaison directe secret_ref)"
-)]
 async fn cmd_connect_account(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -577,8 +583,37 @@ async fn cmd_connect_account(
             "ConnectAccount n'accepte pas simultanément pkce=true et secret_ref_id",
         ));
     }
-    let wire_digest = compute_wire_digest(cmd)?;
+    if payload.auth_mode.as_deref() == Some("secret_ref") && payload.secret_ref_id.is_none() {
+        return Err(invalid_cmd(
+            cmd.command_id,
+            "auth_mode=secret_ref exige secret_ref_id",
+        ));
+    }
 
+    if payload.secret_ref_id.is_some() {
+        if payload.auth_mode.as_deref() == Some("oauth_pkce") {
+            return Err(invalid_cmd(
+                cmd.command_id,
+                "auth_mode=oauth_pkce est incompatible avec secret_ref_id",
+            ));
+        }
+        cmd_connect_account_secret_ref(state, session, cmd, payload).await
+    } else {
+        cmd_connect_account_pkce(state, session, cmd, payload).await
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Liaison atomique ConnectAccount par SecretRef en 1 transaction writer"
+)]
+async fn cmd_connect_account_secret_ref(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+    payload: ConnectAccountPayload,
+) -> Result<CommandReceipt, IpcError> {
+    let wire_digest = compute_wire_digest(cmd)?;
     let store = Arc::clone(&state.store);
     let cmd_clone = cmd.clone();
     let actor_id = session.actor_id.clone();
@@ -595,33 +630,17 @@ async fn cmd_connect_account(
                 .is_none_or(|p| p.trim().is_empty())
         {
             return Err(StoreError::InvalidArgument {
-                reason: None,
+                reason: Some(ReasonCode::InvalidRuleParameters),
                 message: String::from(
                     "client_profile=bring_your_own exige un profile_ref non vide",
                 ),
             });
         }
-        if payload.auth_mode.as_deref() == Some("secret_ref") && payload.secret_ref_id.is_none() {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: String::from("auth_mode=secret_ref exige secret_ref_id"),
-            });
-        }
-
-        let pkce_consent_url = if payload.pkce == Some(true) {
-            Some(build_pkce_consent_url(
-                store_provider,
-                &payload.requested_scopes,
-            )?)
-        } else {
-            None
-        };
 
         let id_gen = Arc::clone(&store.config().id_generator);
         let consumer_ver = store.config().consumer_version.clone();
         let retention_days = store.config().default_receipt_retention_days;
         let connection_id = format!("conn-{}", cmd_clone.aggregate_id);
-        let immediate_secret_bind = payload.secret_ref_id.is_some();
 
         store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = check_daemon_guard_conn(tx, &cmd_clone, &[])?;
@@ -650,245 +669,56 @@ async fn cmd_connect_account(
                 });
             }
 
-            if immediate_secret_bind {
-                let secret_ref_id = payload.secret_ref_id.as_deref().ok_or_else(|| {
-                    StoreError::InvalidArgument {
-                        reason: None,
-                        message: String::from("secret_ref_id absent"),
-                    }
-                })?;
-                let target_account_id = payload
-                    .account_id
-                    .clone()
-                    .unwrap_or_else(|| cmd_clone.aggregate_id.to_string());
-                let existing_account = read_connector_account_sql(tx, &target_account_id)?;
-                if payload.account_id.is_some() && existing_account.is_none() {
-                    return Err(StoreError::NotFound(String::from(
-                        "compte connecteur introuvable",
-                    )));
+            let secret_ref_id = payload.secret_ref_id.as_deref().ok_or_else(|| {
+                StoreError::InvalidArgument {
+                    reason: None,
+                    message: String::from("secret_ref_id absent"),
                 }
-                if let Some(ref conn_row) = existing_conn
-                    && let Some(ref bound) = conn_row.connector_account_id
-                    && bound != &target_account_id
-                {
-                    return Err(StoreError::CapabilityDenied {
-                        reason: ReasonCode::AccountIdentityMismatch,
-                        message: String::from(
-                            "la connexion cible un autre compte connecteur",
-                        ),
-                    });
-                }
-                let current_rev = existing_account
-                    .as_ref()
-                    .map_or(Revision::INITIAL, |a| a.revision);
-                if current_rev != cmd_clone.expected_revision {
-                    return Err(StoreError::RevisionConflict {
-                        current_revision: current_rev,
-                        expected_revision: cmd_clone.expected_revision,
-                        command_id: Some(cmd_clone.command_id),
-                    });
-                }
-                ensure_bound_secret_ref_tx(tx, secret_ref_id, &target_account_id)?;
+            })?;
+            let target_account_id = payload
+                .account_id
+                .clone()
+                .unwrap_or_else(|| cmd_clone.aggregate_id.to_string());
+            let existing_account = read_connector_account_sql(tx, &target_account_id)?;
+            if payload.account_id.is_some() && existing_account.is_none() {
+                return Err(StoreError::NotFound(String::from(
+                    "compte connecteur introuvable",
+                )));
+            }
+            if let Some(ref conn_row) = existing_conn
+                && let Some(ref bound) = conn_row.connector_account_id
+                && bound != &target_account_id
+            {
+                return Err(StoreError::CapabilityDenied {
+                    reason: ReasonCode::AccountIdentityMismatch,
+                    message: String::from("la connexion cible un autre compte connecteur"),
+                });
+            }
+            let current_rev = existing_account
+                .as_ref()
+                .map_or(Revision::INITIAL, |a| a.revision);
+            if current_rev != cmd_clone.expected_revision {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: current_rev,
+                    expected_revision: cmd_clone.expected_revision,
+                    command_id: Some(cmd_clone.command_id),
+                });
+            }
+            ensure_bound_secret_ref_tx(tx, secret_ref_id, &target_account_id)?;
 
-                let consented_scopes = if payload.requested_scopes.is_empty() {
-                    vec![String::from("read:metadata"), String::from("read:content")]
-                } else {
-                    payload.requested_scopes.clone()
-                };
-                let scopes_json = serde_json::to_string(&consented_scopes)?;
-                let req_scopes_json = serde_json::to_string(&payload.requested_scopes)?;
-                let expires_at_ms = now.as_i64().saturating_add(CONNECTION_TTL_MS);
-                let receipt_id = ReceiptId::from_uuid(id_gen.new_uuid());
-
-                let (next_acc_rev, auth_gen, principal_binding, binding_digest) =
-                    if let Some(ref existing) = existing_account {
-                        if existing.provider_kind != store_provider {
-                            return Err(StoreError::CapabilityDenied {
-                                reason: ReasonCode::AccountIdentityMismatch,
-                                message: String::from(
-                                    "fournisseur différent du compte connecteur enregistré",
-                                ),
-                            });
-                        }
-                        let next_rev = existing.revision.next();
-                        let next_auth = existing.auth_generation.saturating_add(1);
-                        let next_auth_i64 = i64::try_from(next_auth).map_err(|_| {
-                            StoreError::InvariantViolation(String::from("auth_generation overflow"))
-                        })?;
-                        let next_rev_i64 = i64::try_from(next_rev.as_u64()).map_err(|_| {
-                            StoreError::InvariantViolation(String::from("revision overflow"))
-                        })?;
-                        tx.execute(
-                            "UPDATE connector_accounts
-                                SET client_profile = ?1,
-                                    profile_ref = ?2,
-                                    auth_generation = ?3,
-                                    secret_ref_id = ?4,
-                                    consented_scopes_json = ?5,
-                                    state = 'active',
-                                    revision = ?6,
-                                    updated_at_ms = ?7
-                              WHERE connector_account_id = ?8",
-                            params![
-                                client_profile.as_str(),
-                                payload.profile_ref,
-                                next_auth_i64,
-                                secret_ref_id,
-                                scopes_json,
-                                next_rev_i64,
-                                now.as_i64(),
-                                target_account_id,
-                            ],
-                        )?;
-                        (
-                            next_rev,
-                            next_auth,
-                            existing.principal_binding.clone(),
-                            existing.binding_digest.clone(),
-                        )
-                    } else {
-                        let binding = default_secret_principal_binding(
-                            store_provider,
-                            &target_account_id,
-                            secret_ref_id,
-                        );
-                        let digest_str = binding
-                            .compute_binding_digest(store_provider)?
-                            .as_prefixed_str();
-                        let next_rev = Revision::new(1);
-                        tx.execute(
-                            "INSERT INTO connector_accounts(
-                                connector_account_id, provider_kind, client_profile, profile_ref,
-                                principal_issuer, principal_subject_type, principal_subject_id,
-                                tenant_or_workspace_id, binding_digest, auth_generation, secret_ref_id,
-                                consented_scopes_json, state, revision, created_at_ms, updated_at_ms
-                             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, 'active', 1, ?12, ?12)",
-                            params![
-                                target_account_id,
-                                store_provider.as_str(),
-                                client_profile.as_str(),
-                                payload.profile_ref,
-                                binding.principal_issuer,
-                                binding.principal_subject_type.as_str(),
-                                binding.principal_subject_id,
-                                binding.tenant_or_workspace_id,
-                                digest_str,
-                                secret_ref_id,
-                                scopes_json,
-                                now.as_i64(),
-                            ],
-                        )?;
-                        (next_rev, 1, binding, digest_str)
-                    };
-
-                if let Some(ref conn_row) = existing_conn {
-                    let next_conn_rev = conn_row.revision.next();
-                    let next_conn_i64 = i64::try_from(next_conn_rev.as_u64()).map_err(|_| {
-                        StoreError::InvariantViolation(String::from("connection revision overflow"))
-                    })?;
-                    tx.execute(
-                        "UPDATE connector_account_connections
-                            SET connector_account_id = ?1,
-                                provider_kind = ?2,
-                                client_profile = ?3,
-                                profile_ref = ?4,
-                                requested_scopes_json = ?5,
-                                state = 'connected',
-                                command_receipt_id = ?6,
-                                revision = ?7,
-                                updated_at_ms = ?8
-                          WHERE connection_id = ?9",
-                        params![
-                            target_account_id,
-                            store_provider.as_str(),
-                            client_profile.as_str(),
-                            payload.profile_ref,
-                            req_scopes_json,
-                            receipt_id.to_string(),
-                            next_conn_i64,
-                            now.as_i64(),
-                            connection_id,
-                        ],
-                    )?;
-                } else {
-                    tx.execute(
-                        "INSERT INTO connector_account_connections(
-                            connection_id, connector_account_id, provider_kind, client_profile, profile_ref,
-                            requested_scopes_json, state, consent_url, remediation_json, failure_reason_code,
-                            command_receipt_id, expires_at_ms, created_by_actor, revision, created_at_ms,
-                            updated_at_ms
-                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'connected', NULL, NULL, NULL, ?7, ?8, ?9, 1, ?10, ?10)",
-                        params![
-                            connection_id,
-                            target_account_id,
-                            store_provider.as_str(),
-                            client_profile.as_str(),
-                            payload.profile_ref,
-                            req_scopes_json,
-                            receipt_id.to_string(),
-                            expires_at_ms,
-                            actor_id.as_str(),
-                            now.as_i64(),
-                        ],
-                    )?;
-                }
-
-                let seq = insert_direct_event_and_outbox_tx(
-                    tx,
-                    &daemon,
-                    &consumer_ver,
-                    now,
-                    id_gen.new_uuid(),
-                    &actor_ref,
-                    &actor_id,
-                    &cmd_clone,
-                    receipt_id,
-                    DirectEventParams {
-                        aggregate_type: "connector_account",
-                        aggregate_id: &target_account_id,
-                        aggregate_revision: next_acc_rev,
-                        event_ordinal: 0,
-                        event_type: "ConnectorAccountConnected",
-                        project_id: None,
-                        sensitivity: "project",
-                        payload: &json!({
-                            "connection_id": connection_id,
-                            "connector_account_id": target_account_id,
-                            "provider_kind": store_provider.as_str(),
-                            "principal_issuer": principal_binding.principal_issuer,
-                            "auth_generation": auth_gen,
-                            "binding_digest": binding_digest,
-                            "state": "active",
-                        }),
-                        outbox_destinations: &["clients"],
-                    },
-                )?;
-                let agg_uuid = parse_or_derive_uuid(&target_account_id);
-                let receipt = insert_direct_receipt_last_tx(
-                    tx,
-                    &daemon,
-                    retention_days,
-                    now,
-                    &actor_id,
-                    &cmd_clone,
-                    receipt_id,
-                    wire_digest,
-                    agg_uuid,
-                    next_acc_rev,
-                    ReceiptState::Completed,
-                    Some(seq),
-                    Some(seq),
-                    Some(format!("connector-account:{target_account_id}")),
-                )?;
-                Ok((receipt, true))
+            let consented_scopes = if payload.requested_scopes.is_empty() {
+                vec![String::from("read:metadata"), String::from("read:content")]
             } else {
-                let target_acc_opt = payload.account_id.clone();
-                if let Some(ref acc_id) = target_acc_opt {
-                    let existing_acc = read_connector_account_sql(tx, acc_id)?
-                        .ok_or_else(|| StoreError::NotFound(String::from(
-                            "compte connecteur introuvable",
-                        )))?;
-                    if existing_acc.provider_kind != store_provider {
+                payload.requested_scopes.clone()
+            };
+            let scopes_json = serde_json::to_string(&consented_scopes)?;
+            let req_scopes_json = serde_json::to_string(&payload.requested_scopes)?;
+            let expires_at_ms = now.as_i64().saturating_add(CONNECTION_TTL_MS);
+            let receipt_id = ReceiptId::from_uuid(id_gen.new_uuid());
+
+            let (next_acc_rev, auth_gen, principal_binding, binding_digest) =
+                if let Some(ref existing) = existing_account {
+                    if existing.provider_kind != store_provider {
                         return Err(StoreError::CapabilityDenied {
                             reason: ReasonCode::AccountIdentityMismatch,
                             message: String::from(
@@ -896,126 +726,177 @@ async fn cmd_connect_account(
                             ),
                         });
                     }
-                }
-                let current_conn_rev = existing_conn
-                    .as_ref()
-                    .map_or(Revision::INITIAL, |c| c.revision);
-                if current_conn_rev != cmd_clone.expected_revision {
-                    return Err(StoreError::RevisionConflict {
-                        current_revision: current_conn_rev,
-                        expected_revision: cmd_clone.expected_revision,
-                        command_id: Some(cmd_clone.command_id),
-                    });
-                }
+                    let next_rev = existing.revision.next();
+                    let next_auth = existing.auth_generation.saturating_add(1);
+                    let next_auth_i64 = i64::try_from(next_auth).map_err(|_| {
+                        StoreError::InvariantViolation(String::from("auth_generation overflow"))
+                    })?;
+                    let next_rev_i64 = i64::try_from(next_rev.as_u64()).map_err(|_| {
+                        StoreError::InvariantViolation(String::from("revision overflow"))
+                    })?;
+                    tx.execute(
+                        "UPDATE connector_accounts
+                            SET client_profile = ?1,
+                                profile_ref = ?2,
+                                auth_generation = ?3,
+                                secret_ref_id = ?4,
+                                consented_scopes_json = ?5,
+                                state = 'active',
+                                revision = ?6,
+                                updated_at_ms = ?7
+                          WHERE connector_account_id = ?8",
+                        params![
+                            client_profile.as_str(),
+                            payload.profile_ref,
+                            next_auth_i64,
+                            secret_ref_id,
+                            scopes_json,
+                            next_rev_i64,
+                            now.as_i64(),
+                            target_account_id,
+                        ],
+                    )?;
+                    (
+                        next_rev,
+                        next_auth,
+                        existing.principal_binding.clone(),
+                        existing.binding_digest.clone(),
+                    )
+                } else {
+                    let binding = default_secret_principal_binding(
+                        store_provider,
+                        &target_account_id,
+                        secret_ref_id,
+                    );
+                    let digest_str = binding
+                        .compute_binding_digest(store_provider)?
+                        .as_prefixed_str();
+                    let next_rev = Revision::new(1);
+                    tx.execute(
+                        "INSERT INTO connector_accounts(
+                            connector_account_id, provider_kind, client_profile, profile_ref,
+                            principal_issuer, principal_subject_type, principal_subject_id,
+                            tenant_or_workspace_id, binding_digest, auth_generation, secret_ref_id,
+                            consented_scopes_json, state, revision, created_at_ms, updated_at_ms
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, 'active', 1, ?12, ?12)",
+                        params![
+                            target_account_id,
+                            store_provider.as_str(),
+                            client_profile.as_str(),
+                            payload.profile_ref,
+                            binding.principal_issuer,
+                            binding.principal_subject_type.as_str(),
+                            binding.principal_subject_id,
+                            binding.tenant_or_workspace_id,
+                            digest_str,
+                            secret_ref_id,
+                            scopes_json,
+                            now.as_i64(),
+                        ],
+                    )?;
+                    (next_rev, 1, binding, digest_str)
+                };
 
-                let next_rev = current_conn_rev.next();
-                let next_rev_i64 = i64::try_from(next_rev.as_u64()).map_err(|_| {
+            if let Some(ref conn_row) = existing_conn {
+                let next_conn_rev = conn_row.revision.next();
+                let next_conn_i64 = i64::try_from(next_conn_rev.as_u64()).map_err(|_| {
                     StoreError::InvariantViolation(String::from("connection revision overflow"))
                 })?;
-                let scopes_json = serde_json::to_string(&payload.requested_scopes)?;
-                let expires_at_ms = now.as_i64().saturating_add(CONNECTION_TTL_MS);
-                let receipt_id = ReceiptId::from_uuid(id_gen.new_uuid());
-
-                if existing_conn.is_some() {
-                    tx.execute(
-                        "UPDATE connector_account_connections
-                            SET connector_account_id = ?1,
-                                provider_kind = ?2,
-                                client_profile = ?3,
-                                profile_ref = ?4,
-                                requested_scopes_json = ?5,
-                                state = 'user_action_required',
-                                consent_url = ?6,
-                                command_receipt_id = ?7,
-                                expires_at_ms = ?8,
-                                revision = ?9,
-                                updated_at_ms = ?10
-                          WHERE connection_id = ?11",
-                        params![
-                            target_acc_opt,
-                            store_provider.as_str(),
-                            client_profile.as_str(),
-                            payload.profile_ref,
-                            scopes_json,
-                            pkce_consent_url,
-                            receipt_id.to_string(),
-                            expires_at_ms,
-                            next_rev_i64,
-                            now.as_i64(),
-                            connection_id,
-                        ],
-                    )?;
-                } else {
-                    tx.execute(
-                        "INSERT INTO connector_account_connections(
-                            connection_id, connector_account_id, provider_kind, client_profile, profile_ref,
-                            requested_scopes_json, state, consent_url, remediation_json, failure_reason_code,
-                            command_receipt_id, expires_at_ms, created_by_actor, revision, created_at_ms,
-                            updated_at_ms
-                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'user_action_required', ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?12, ?12)",
-                        params![
-                            connection_id,
-                            target_acc_opt,
-                            store_provider.as_str(),
-                            client_profile.as_str(),
-                            payload.profile_ref,
-                            scopes_json,
-                            pkce_consent_url,
-                            receipt_id.to_string(),
-                            expires_at_ms,
-                            actor_id.as_str(),
-                            next_rev_i64,
-                            now.as_i64(),
-                        ],
-                    )?;
-                }
-
-                let seq = insert_direct_event_and_outbox_tx(
-                    tx,
-                    &daemon,
-                    &consumer_ver,
-                    now,
-                    id_gen.new_uuid(),
-                    &actor_ref,
-                    &actor_id,
-                    &cmd_clone,
-                    receipt_id,
-                    DirectEventParams {
-                        aggregate_type: "connector_connection",
-                        aggregate_id: &connection_id,
-                        aggregate_revision: next_rev,
-                        event_ordinal: 0,
-                        event_type: "ConnectorAccountConnectionUpdated",
-                        project_id: None,
-                        sensitivity: "project",
-                        payload: &json!({
-                            "connection_id": connection_id,
-                            "provider_kind": store_provider.as_str(),
-                            "client_profile": client_profile.as_str(),
-                            "state": "user_action_required",
-                            "expires_at_ms": expires_at_ms,
-                        }),
-                        outbox_destinations: &["clients"],
-                    },
+                tx.execute(
+                    "UPDATE connector_account_connections
+                        SET connector_account_id = ?1,
+                            provider_kind = ?2,
+                            client_profile = ?3,
+                            profile_ref = ?4,
+                            requested_scopes_json = ?5,
+                            state = 'connected',
+                            command_receipt_id = ?6,
+                            revision = ?7,
+                            updated_at_ms = ?8
+                      WHERE connection_id = ?9",
+                    params![
+                        target_account_id,
+                        store_provider.as_str(),
+                        client_profile.as_str(),
+                        payload.profile_ref,
+                        req_scopes_json,
+                        receipt_id.to_string(),
+                        next_conn_i64,
+                        now.as_i64(),
+                        connection_id,
+                    ],
                 )?;
-                let receipt = insert_direct_receipt_last_tx(
-                    tx,
-                    &daemon,
-                    retention_days,
-                    now,
-                    &actor_id,
-                    &cmd_clone,
-                    receipt_id,
-                    wire_digest,
-                    cmd_clone.aggregate_id,
-                    next_rev,
-                    ReceiptState::Completed,
-                    Some(seq),
-                    Some(seq),
-                    Some(format!("connector-connection:{connection_id}")),
+            } else {
+                tx.execute(
+                    "INSERT INTO connector_account_connections(
+                        connection_id, connector_account_id, provider_kind, client_profile, profile_ref,
+                        requested_scopes_json, state, consent_url, remediation_json, failure_reason_code,
+                        command_receipt_id, expires_at_ms, created_by_actor, revision, created_at_ms,
+                        updated_at_ms
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'connected', NULL, NULL, NULL, ?7, ?8, ?9, 1, ?10, ?10)",
+                    params![
+                        connection_id,
+                        target_account_id,
+                        store_provider.as_str(),
+                        client_profile.as_str(),
+                        payload.profile_ref,
+                        req_scopes_json,
+                        receipt_id.to_string(),
+                        expires_at_ms,
+                        actor_id.as_str(),
+                        now.as_i64(),
+                    ],
                 )?;
-                Ok((receipt, true))
             }
+
+            let seq = insert_direct_event_and_outbox_tx(
+                tx,
+                &daemon,
+                &consumer_ver,
+                now,
+                id_gen.new_uuid(),
+                &actor_ref,
+                &actor_id,
+                &cmd_clone,
+                receipt_id,
+                DirectEventParams {
+                    aggregate_type: "connector_account",
+                    aggregate_id: &target_account_id,
+                    aggregate_revision: next_acc_rev,
+                    event_ordinal: 0,
+                    event_type: "ConnectorAccountConnected",
+                    project_id: None,
+                    sensitivity: "project",
+                    payload: &json!({
+                        "connection_id": connection_id,
+                        "connector_account_id": target_account_id,
+                        "provider_kind": store_provider.as_str(),
+                        "principal_issuer": principal_binding.principal_issuer,
+                        "auth_generation": auth_gen,
+                        "binding_digest": binding_digest,
+                        "state": "active",
+                    }),
+                    outbox_destinations: &["clients"],
+                },
+            )?;
+            let agg_uuid = parse_or_derive_uuid(&target_account_id);
+            let receipt = insert_direct_receipt_last_tx(
+                tx,
+                &daemon,
+                retention_days,
+                now,
+                &actor_id,
+                &cmd_clone,
+                receipt_id,
+                wire_digest,
+                agg_uuid,
+                next_acc_rev,
+                ReceiptState::Completed,
+                Some(seq),
+                Some(seq),
+                Some(format!("connector-account:{target_account_id}")),
+            )?;
+            Ok((receipt, true))
         })
     })
     .await
@@ -1040,6 +921,465 @@ async fn cmd_connect_account(
     Ok(receipt)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Orchestration asynchrone ConnectAccount PKCE S256 (écouteur loopback réel, session en RAM, engagement SQLite atomique)"
+)]
+async fn cmd_connect_account_pkce(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+    payload: ConnectAccountPayload,
+) -> Result<CommandReceipt, IpcError> {
+    if payload.pkce == Some(false) {
+        return Err(invalid_cmd(
+            cmd.command_id,
+            "ConnectAccount sans secret_ref_id exige pkce=true",
+        ));
+    }
+    if let Some(ref mode) = payload.auth_mode
+        && mode != "oauth_pkce"
+    {
+        return Err(invalid_cmd(
+            cmd.command_id,
+            "auth_mode inconnu pour ConnectAccount PKCE (attendu oauth_pkce)",
+        ));
+    }
+    let store_provider = wire_to_store_provider(payload.provider)
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
+    let requested_profile = resolve_client_profile(&payload)
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
+
+    let wire_digest = compute_wire_digest(cmd)?;
+    let connection_id = format!("conn-{}", cmd.aggregate_id);
+
+    // 1. Rejeu idempotent préalable sans ouvrir de second socket loopback.
+    {
+        let store = Arc::clone(&state.store);
+        let cmd_clone = cmd.clone();
+        let actor_id = session.actor_id.clone();
+        let replay_opt = tokio::task::spawn_blocking(move || {
+            store.read_snapshot(|conn, _| {
+                let daemon = check_daemon_guard_conn(conn, &cmd_clone, &[])?;
+                check_direct_replay_tx(
+                    conn,
+                    &actor_id,
+                    &cmd_clone,
+                    wire_digest,
+                    daemon.authority_generation,
+                )
+            })
+        })
+        .await
+        .map_err(|_| internal_ipc_error("ConnectAccount rejeu interrompu", Some(cmd.command_id)))?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
+        if let Some(replay) = replay_opt {
+            return Ok(replay.receipt);
+        }
+    }
+
+    // 2. Résolution stricte fail-closed du client OAuth (jamais client_id="" ni port 0).
+    let registry = runtime_for_state(state);
+    let oauth_setup = resolve_pkce_oauth_setup(
+        &registry.config,
+        store_provider,
+        requested_profile,
+        payload.profile_ref.as_deref(),
+        &payload.requested_scopes,
+    )
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
+
+    // 3. Validation préalable état connexion & compte cible avant tout bind TCP.
+    {
+        let store = Arc::clone(&state.store);
+        let cmd_clone = cmd.clone();
+        let conn_id_chk = connection_id.clone();
+        let acc_id_chk = payload.account_id.clone();
+        tokio::task::spawn_blocking(move || {
+            store.read_snapshot(|conn, _| {
+                let _ = check_daemon_guard_conn(conn, &cmd_clone, &[])?;
+                let existing_conn = read_connection_sql(conn, &conn_id_chk)?;
+                if let Some(ref conn_row) = existing_conn {
+                    if !matches!(
+                        conn_row.state,
+                        ConnectorConnectionState::Pending
+                            | ConnectorConnectionState::UserActionRequired
+                    ) {
+                        return Err(StoreError::ContractViolation {
+                            reason: Some(ReasonCode::TerminalImmutable),
+                            message: String::from("connexion déjà dans un état terminal"),
+                        });
+                    }
+                    if let Some(ref bound) = conn_row.connector_account_id
+                        && let Some(ref req_acc) = acc_id_chk
+                        && bound != req_acc
+                    {
+                        return Err(StoreError::CapabilityDenied {
+                            reason: ReasonCode::AccountIdentityMismatch,
+                            message: String::from("la connexion cible un autre compte connecteur"),
+                        });
+                    }
+                }
+                if let Some(ref acc_id) = acc_id_chk {
+                    let existing_acc = read_connector_account_sql(conn, acc_id)?
+                        .ok_or_else(|| StoreError::NotFound(String::from("compte connecteur introuvable")))?;
+                    if existing_acc.provider_kind != store_provider {
+                        return Err(StoreError::CapabilityDenied {
+                            reason: ReasonCode::AccountIdentityMismatch,
+                            message: String::from(
+                                "fournisseur différent du compte connecteur enregistré",
+                            ),
+                        });
+                    }
+                }
+                let current_conn_rev = existing_conn
+                    .as_ref()
+                    .map_or(Revision::INITIAL, |c| c.revision);
+                if current_conn_rev != cmd_clone.expected_revision {
+                    return Err(StoreError::RevisionConflict {
+                        current_revision: current_conn_rev,
+                        expected_revision: cmd_clone.expected_revision,
+                        command_id: Some(cmd_clone.command_id),
+                    });
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|_| {
+            internal_ipc_error(
+                "ConnectAccount prévalidation interrompue",
+                Some(cmd.command_id),
+            )
+        })?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
+    }
+
+    // 4. Admission arrêt borné + écouteur TCP loopback réel + session PKCE S256 CSPRNG.
+    let Some(broker_guard) = state.broker_activity.admit() else {
+        return Err(IpcError::new(
+            ErrorCode::ResourceBusy,
+            None,
+            "Arrêt du daemon en cours : connexion PKCE refusée",
+            RetryClass::Never,
+        )
+        .with_command_id(cmd.command_id));
+    };
+
+    let listener = LoopbackCallbackListener::bind(LoopbackHost::Ipv4Localhost, "/callback")
+        .await
+        .map_err(|err| {
+            IpcError::new(
+                ErrorCode::ResourceBusy,
+                None,
+                format!("Échec d'écoute loopback OAuth : {err}"),
+                RetryClass::RetryableAfterDelay,
+            )
+            .with_command_id(cmd.command_id)
+        })?;
+    let ttl_ms = i64::try_from(registry.config.oauth_session_ttl.as_millis())
+        .unwrap_or(DEFAULT_AUTH_SESSION_TTL_MS)
+        .clamp(1, DEFAULT_AUTH_SESSION_TTL_MS);
+    let now_ms = SystemConnectorClock.now_ms();
+    let mut pkce_session = generate_pkce_session_with_ttl(
+        oauth_setup.connectors_provider,
+        listener.redirect_uri(),
+        now_ms,
+        ttl_ms,
+    )
+    .map_err(|err| {
+        store_error_to_ipc_error(
+            &StoreError::InvalidArgument {
+                reason: Some(ReasonCode::InvalidRuleParameters),
+                message: err.to_string(),
+            },
+            Some(cmd.command_id),
+        )
+    })?;
+    let oauth_cfg = to_oauth_authorization_config(
+        oauth_setup.connectors_provider,
+        oauth_setup.effective_client_profile,
+        oauth_setup.effective_profile_ref.as_deref(),
+        &oauth_setup.client,
+        listener.redirect_uri(),
+        oauth_setup.auth_scopes,
+    );
+    let consent_url = match build_authorization_url(&oauth_cfg, &pkce_session) {
+        Ok(u) => u.to_string(),
+        Err(err) => {
+            pkce_session.zeroize_secrets();
+            return Err(store_error_to_ipc_error(
+                &StoreError::InvalidArgument {
+                    reason: Some(ReasonCode::InvalidRuleParameters),
+                    message: err.to_string(),
+                },
+                Some(cmd.command_id),
+            ));
+        }
+    };
+
+    // 5. Transaction writer SQLite atomique (état user_action_required, consent_url port réel).
+    let store = Arc::clone(&state.store);
+    let cmd_clone = cmd.clone();
+    let actor_id = session.actor_id.clone();
+    let actor_ref = session.actor_ref.clone();
+    let client_kind = session.client_kind;
+    let conn_id_tx = connection_id.clone();
+    let consent_url_tx = consent_url;
+    let target_acc_opt = payload.account_id.clone();
+    let req_scopes = payload.requested_scopes;
+    let eff_profile = oauth_setup.effective_client_profile;
+    let eff_profile_ref = oauth_setup.effective_profile_ref;
+
+    let commit_res = tokio::task::spawn_blocking(move || {
+        let id_gen = Arc::clone(&store.config().id_generator);
+        let consumer_ver = store.config().consumer_version.clone();
+        let retention_days = store.config().default_receipt_retention_days;
+
+        store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let daemon = check_daemon_guard_conn(tx, &cmd_clone, &[])?;
+            if let Some(replay) = check_direct_replay_tx(
+                tx,
+                &actor_id,
+                &cmd_clone,
+                wire_digest,
+                daemon.authority_generation,
+            )? {
+                return Ok((replay.receipt, false, None, daemon.authority_generation));
+            }
+            ensure_active_user_principal_tx(tx, client_kind, &actor_ref, &actor_id, now)?;
+
+            let existing_conn = read_connection_sql(tx, &conn_id_tx)?;
+            if let Some(ref conn_row) = existing_conn {
+                if !matches!(
+                    conn_row.state,
+                    ConnectorConnectionState::Pending
+                        | ConnectorConnectionState::UserActionRequired
+                ) {
+                    return Err(StoreError::ContractViolation {
+                        reason: Some(ReasonCode::TerminalImmutable),
+                        message: String::from("connexion déjà dans un état terminal"),
+                    });
+                }
+                if let Some(ref bound) = conn_row.connector_account_id
+                    && let Some(ref req_acc) = target_acc_opt
+                    && bound != req_acc
+                {
+                    return Err(StoreError::CapabilityDenied {
+                        reason: ReasonCode::AccountIdentityMismatch,
+                        message: String::from("la connexion cible un autre compte connecteur"),
+                    });
+                }
+            }
+            if let Some(ref acc_id) = target_acc_opt {
+                let existing_acc = read_connector_account_sql(tx, acc_id)?
+                    .ok_or_else(|| StoreError::NotFound(String::from("compte connecteur introuvable")))?;
+                if existing_acc.provider_kind != store_provider {
+                    return Err(StoreError::CapabilityDenied {
+                        reason: ReasonCode::AccountIdentityMismatch,
+                        message: String::from(
+                            "fournisseur différent du compte connecteur enregistré",
+                        ),
+                    });
+                }
+            }
+            let current_conn_rev = existing_conn
+                .as_ref()
+                .map_or(Revision::INITIAL, |c| c.revision);
+            if current_conn_rev != cmd_clone.expected_revision {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: current_conn_rev,
+                    expected_revision: cmd_clone.expected_revision,
+                    command_id: Some(cmd_clone.command_id),
+                });
+            }
+
+            let next_rev = current_conn_rev.next();
+            let next_rev_i64 = i64::try_from(next_rev.as_u64()).map_err(|_| {
+                StoreError::InvariantViolation(String::from("connection revision overflow"))
+            })?;
+            let scopes_json = serde_json::to_string(&req_scopes)?;
+            let expires_at_ms = now.as_i64().saturating_add(ttl_ms);
+            let receipt_id = ReceiptId::from_uuid(id_gen.new_uuid());
+
+            if existing_conn.is_some() {
+                tx.execute(
+                    "UPDATE connector_account_connections
+                        SET connector_account_id = ?1,
+                            provider_kind = ?2,
+                            client_profile = ?3,
+                            profile_ref = ?4,
+                            requested_scopes_json = ?5,
+                            state = 'user_action_required',
+                            consent_url = ?6,
+                            command_receipt_id = ?7,
+                            expires_at_ms = ?8,
+                            revision = ?9,
+                            updated_at_ms = ?10
+                      WHERE connection_id = ?11",
+                    params![
+                        target_acc_opt,
+                        store_provider.as_str(),
+                        eff_profile.as_str(),
+                        eff_profile_ref,
+                        scopes_json,
+                        consent_url_tx,
+                        receipt_id.to_string(),
+                        expires_at_ms,
+                        next_rev_i64,
+                        now.as_i64(),
+                        conn_id_tx,
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO connector_account_connections(
+                        connection_id, connector_account_id, provider_kind, client_profile, profile_ref,
+                        requested_scopes_json, state, consent_url, remediation_json, failure_reason_code,
+                        command_receipt_id, expires_at_ms, created_by_actor, revision, created_at_ms,
+                        updated_at_ms
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'user_action_required', ?7, NULL, NULL, ?8, ?9, ?10, ?11, ?12, ?12)",
+                    params![
+                        conn_id_tx,
+                        target_acc_opt,
+                        store_provider.as_str(),
+                        eff_profile.as_str(),
+                        eff_profile_ref,
+                        scopes_json,
+                        consent_url_tx,
+                        receipt_id.to_string(),
+                        expires_at_ms,
+                        actor_id.as_str(),
+                        next_rev_i64,
+                        now.as_i64(),
+                    ],
+                )?;
+            }
+
+            let seq = insert_direct_event_and_outbox_tx(
+                tx,
+                &daemon,
+                &consumer_ver,
+                now,
+                id_gen.new_uuid(),
+                &actor_ref,
+                &actor_id,
+                &cmd_clone,
+                receipt_id,
+                DirectEventParams {
+                    aggregate_type: "connector_connection",
+                    aggregate_id: &conn_id_tx,
+                    aggregate_revision: next_rev,
+                    event_ordinal: 0,
+                    event_type: "ConnectorAccountConnectionUpdated",
+                    project_id: None,
+                    sensitivity: "project",
+                    payload: &json!({
+                        "connection_id": conn_id_tx,
+                        "provider_kind": store_provider.as_str(),
+                        "client_profile": eff_profile.as_str(),
+                        "state": "user_action_required",
+                        "expires_at_ms": expires_at_ms,
+                    }),
+                    outbox_destinations: &["clients"],
+                },
+            )?;
+            let receipt = insert_direct_receipt_last_tx(
+                tx,
+                &daemon,
+                retention_days,
+                now,
+                &actor_id,
+                &cmd_clone,
+                receipt_id,
+                wire_digest,
+                cmd_clone.aggregate_id,
+                next_rev,
+                ReceiptState::Completed,
+                Some(seq),
+                Some(seq),
+                Some(format!("connector-connection:{conn_id_tx}")),
+            )?;
+            Ok((receipt, true, Some(next_rev), daemon.authority_generation))
+        })
+    })
+    .await;
+
+    let (receipt, newly_committed, expected_conn_rev, auth_gen) = match commit_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(e)) => {
+            pkce_session.zeroize_secrets();
+            drop(listener);
+            drop(broker_guard);
+            return Err(store_error_to_ipc_error(&e, Some(cmd.command_id)));
+        }
+        Err(_) => {
+            pkce_session.zeroize_secrets();
+            drop(listener);
+            drop(broker_guard);
+            return Err(internal_ipc_error(
+                "ConnectAccount interrompu pendant l'engagement",
+                Some(cmd.command_id),
+            ));
+        }
+    };
+
+    if newly_committed && let Some(conn_rev) = expected_conn_rev {
+        let is_reconnect = payload.account_id.is_some();
+        let target_account_id = payload
+            .account_id
+            .unwrap_or_else(|| cmd.aggregate_id.to_string());
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let done_notify = Arc::new(Notify::new());
+        let drain_rx = state.subscribe_drain_started();
+        let registry_clone = Arc::clone(&registry);
+        registry
+            .spawn_in_flight(
+                connection_id.clone(),
+                Some(target_account_id.clone()),
+                cancel_tx.clone(),
+                Arc::clone(&done_notify),
+                run_pkce_callback_task(PkceCallbackTaskParams {
+                    state: Arc::downgrade(state),
+                    registry: registry_clone,
+                    broker_guard: Some(broker_guard),
+                    connection_id,
+                    expected_conn_rev: conn_rev,
+                    target_account_id,
+                    is_reconnect,
+                    oauth_cfg,
+                    client_cfg: oauth_setup.client,
+                    required_scopes: oauth_setup.required_scopes,
+                    listener,
+                    pkce_session,
+                    ttl_ms,
+                    actor_id: session.actor_id.clone(),
+                    authority_generation: auth_gen,
+                    cancel_rx,
+                    cancel_tx,
+                    drain_rx,
+                    done_notify,
+                }),
+            )
+            .await;
+
+        publish_committed_events_ordered(
+            state,
+            receipt.event_cursor.stream_id,
+            receipt.event_cursor.sequence.as_u64(),
+            1,
+            &[],
+        )
+        .await;
+    } else {
+        pkce_session.zeroize_secrets();
+        drop(listener);
+        drop(broker_guard);
+    }
+
+    Ok(receipt)
+}
+
 async fn cmd_cancel_connection(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -1061,7 +1401,7 @@ async fn cmd_cancel_connection(
     let actor_id = session.actor_id.clone();
     let cmd_clone = cmd.clone();
 
-    let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
+    let (receipt, newly_committed, resolved_conn_id) = tokio::task::spawn_blocking(move || {
         let (was_replayed, resolved_conn_id) = store.read_snapshot(|conn, _| {
             let _ = check_daemon_guard_conn(conn, &cmd_clone, &[])?;
             let rep = has_command_receipt_conn(conn, &actor_id, cmd_clone.command_id)?;
@@ -1075,18 +1415,21 @@ async fn cmd_cancel_connection(
         let ctx = connector_ctx(&actor_id, &cmd_clone);
         let _res = store.cancel_account_connection(CancelAccountConnectionRequest {
             command: ctx,
-            connection_id: resolved_conn_id,
+            connection_id: resolved_conn_id.clone(),
             expected_revision: cmd_clone.expected_revision,
             reason_code: payload.reason,
         })?;
         let receipt = read_committed_receipt_conn(&store, &actor_id, cmd_clone.command_id)?;
-        Ok::<_, StoreError>((receipt, !was_replayed))
+        Ok::<_, StoreError>((receipt, !was_replayed, resolved_conn_id))
     })
     .await
     .map_err(|_| internal_ipc_error("CancelAccountConnection interrompu", Some(cmd.command_id)))?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
 
     if newly_committed {
+        runtime_for_state(state)
+            .cancel_connection(&resolved_conn_id)
+            .await;
         publish_committed_events_ordered(
             state,
             receipt.event_cursor.stream_id,
@@ -1128,60 +1471,146 @@ async fn cmd_test_account(
             "connector_account_id ne peut pas être vide",
         ));
     }
+
+    enum TestPrep {
+        Replayed(CommandReceipt),
+        Verify {
+            account: StoreAccountRecord,
+            opaque_secret_ref: Option<String>,
+            secret_status: Option<String>,
+        },
+    }
+
+    let prep = {
+        let store = Arc::clone(&state.store);
+        let actor_id = session.actor_id.clone();
+        let cmd_clone = cmd.clone();
+        let account_id_preflight = account_id.clone();
+        let payload_preflight = payload.clone();
+        tokio::task::spawn_blocking(move || {
+            store.read_snapshot(|conn, _| {
+                let daemon = check_daemon_guard_conn(conn, &cmd_clone, &[&account_id_preflight])?;
+                if let Some(replayed) = check_test_account_replay_conn(
+                    conn,
+                    &actor_id,
+                    &cmd_clone,
+                    &account_id_preflight,
+                    &payload_preflight,
+                    daemon.authority_generation,
+                )? {
+                    return Ok(TestPrep::Replayed(replayed));
+                }
+                let acc = read_connector_account_sql(conn, &account_id_preflight)?.ok_or_else(|| {
+                    StoreError::NotFound(String::from("compte connecteur introuvable"))
+                })?;
+                if acc.state == StoreAccountState::Disconnected {
+                    return Err(StoreError::ContractViolation {
+                        reason: Some(ReasonCode::ContractRejected),
+                        message: format!(
+                            "impossible de tester le compte déconnecté '{}'",
+                            acc.connector_account_id
+                        ),
+                    });
+                }
+                if let Some(expected_provider) = payload_preflight.provider
+                    && wire_to_store_provider(expected_provider)? != acc.provider_kind
+                {
+                    return Err(StoreError::ContractViolation {
+                        reason: Some(ReasonCode::AccountIdentityMismatch),
+                        message: String::from(
+                            "fournisseur différent du compte connecteur enregistré",
+                        ),
+                    });
+                }
+                if acc.revision != cmd_clone.expected_revision {
+                    return Err(StoreError::RevisionConflict {
+                        current_revision: acc.revision,
+                        expected_revision: cmd_clone.expected_revision,
+                        command_id: Some(cmd_clone.command_id),
+                    });
+                }
+                let (opaque_secret_ref, secret_status) = match acc.secret_ref_id.as_deref() {
+                    Some(sec_id) => conn
+                        .query_row(
+                            "SELECT opaque_secret_ref, status FROM secret_references WHERE secret_ref_id = ?1",
+                            [sec_id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                        .map_or((None, None), |(o, s)| (Some(o), Some(s))),
+                    None => (None, None),
+                };
+                Ok(TestPrep::Verify {
+                    account: acc,
+                    opaque_secret_ref,
+                    secret_status,
+                })
+            })
+        })
+        .await
+        .map_err(|_| internal_ipc_error("TestConnectorAccount interrompu", Some(cmd.command_id)))?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?
+    };
+
+    let (account, opaque_secret_ref, secret_status) = match prep {
+        TestPrep::Replayed(r) => return Ok(r),
+        TestPrep::Verify {
+            account,
+            opaque_secret_ref,
+            secret_status,
+        } => (account, opaque_secret_ref, secret_status),
+    };
+
+    // Vérification distante attribuée et résolution KeyringPort HORS verrou SQLite (SEC-004).
+    let registry = runtime_for_state(state);
+    let verif_input = VerificationAccountInput {
+        account,
+        opaque_secret_ref,
+        secret_status,
+        keyring: Arc::clone(&state.provider_transport.keyring),
+        runtime: Arc::clone(&registry),
+        detail_hint: payload.auth_mode.clone(),
+    };
+    let verdict = registry.verification_port().verify_account(&verif_input).await;
+
     let store = Arc::clone(&state.store);
     let actor_id = session.actor_id.clone();
     let cmd_clone = cmd.clone();
-
-    let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
-        enum TestPrep {
-            Replayed(CommandReceipt),
-            Execute(ConnectorAccountTestOutcome),
-        }
-        let prep = store.read_snapshot(|conn, _| {
-            let daemon = check_daemon_guard_conn(conn, &cmd_clone, &[&account_id])?;
-            if let Some(replayed) = check_test_account_replay_conn(
-                conn,
-                &actor_id,
-                &cmd_clone,
-                &account_id,
-                &payload,
-                daemon.authority_generation,
-            )? {
-                return Ok(TestPrep::Replayed(replayed));
-            }
-            let outcome = determine_test_account_outcome_sql(conn, &account_id, payload.provider)?;
-            Ok(TestPrep::Execute(outcome))
-        })?;
-        let outcome = match prep {
-            TestPrep::Replayed(r) => return Ok::<_, StoreError>((r, false)),
-            TestPrep::Execute(outcome) => outcome,
-        };
+    let (receipt, num_events) = tokio::task::spawn_blocking(move || {
         let ctx = connector_ctx(&actor_id, &cmd_clone);
-        let _res = store.test_connector_account(TestConnectorAccountRequest {
+        let res = store.test_connector_account_attributed(TestConnectorAccountAttributedRequest {
             command: ctx,
             connector_account_id: account_id,
             expected_revision: cmd_clone.expected_revision,
-            outcome,
-            observed_scopes: None,
-            detail: payload.auth_mode,
+            outcome: verdict.outcome,
+            verification: verdict.verification,
+            auth_mode: payload.auth_mode,
+            detail: verdict.detail,
         })?;
+        let rid_str = res.receipt_id.to_string();
         let receipt = read_committed_receipt_conn(&store, &actor_id, cmd_clone.command_id)?;
-        Ok::<_, StoreError>((receipt, true))
+        let num_events = store.read_snapshot(|conn, _| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE command_receipt_id = ?1",
+                [&rid_str],
+                |r| r.get(0),
+            )?;
+            Ok(usize::try_from(count.max(1)).unwrap_or(1))
+        })?;
+        Ok::<_, StoreError>((receipt, num_events))
     })
     .await
     .map_err(|_| internal_ipc_error("TestConnectorAccount interrompu", Some(cmd.command_id)))?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
 
-    if newly_committed {
-        publish_committed_events_ordered(
-            state,
-            receipt.event_cursor.stream_id,
-            receipt.event_cursor.sequence.as_u64(),
-            1,
-            &[],
-        )
-        .await;
-    }
+    publish_committed_events_ordered(
+        state,
+        receipt.event_cursor.stream_id,
+        receipt.event_cursor.sequence.as_u64(),
+        num_events,
+        &[],
+    )
+    .await;
     Ok(receipt)
 }
 
@@ -1218,8 +1647,9 @@ async fn cmd_disconnect_account(
     let actor_ref = session.actor_ref.clone();
     let client_kind = session.client_kind;
     let cmd_clone = cmd.clone();
+    let account_id_post = account_id.clone();
 
-    let (receipt, newly_committed, num_events) = tokio::task::spawn_blocking(move || {
+    let (receipt, newly_committed, num_events, opaque_secret_ref) = tokio::task::spawn_blocking(move || {
         let id_gen = Arc::clone(&store.config().id_generator);
         let consumer_ver = store.config().consumer_version.clone();
         let retention_days = store.config().default_receipt_retention_days;
@@ -1233,7 +1663,7 @@ async fn cmd_disconnect_account(
                 wire_digest,
                 daemon.authority_generation,
             )? {
-                return Ok((replay.receipt, false, 0));
+                return Ok((replay.receipt, false, 0, None));
             }
             ensure_active_user_principal_tx(tx, client_kind, &actor_ref, &actor_id, now)?;
 
@@ -1470,7 +1900,14 @@ async fn cmd_disconnect_account(
             } else {
                 "not_applicable"
             };
-            if let Some(ref sec_id) = current.secret_ref_id {
+            let opaque_secret_ref = if let Some(ref sec_id) = current.secret_ref_id {
+                let opaque: Option<String> = tx
+                    .query_row(
+                        "SELECT opaque_secret_ref FROM secret_references WHERE secret_ref_id = ?1",
+                        [sec_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
                 tx.execute(
                     "UPDATE secret_references
                         SET status = CASE WHEN status = 'revoked_remote' THEN 'revoked_remote' ELSE 'revoked_local' END,
@@ -1484,7 +1921,10 @@ async fn cmd_disconnect_account(
                       WHERE secret_ref_id = ?3",
                     params![now.as_i64(), remote_rev_state, sec_id],
                 )?;
-            }
+                opaque
+            } else {
+                None
+            };
 
             let agg_uuid = parse_or_derive_uuid(&account_id);
             let receipt = insert_direct_receipt_last_tx(
@@ -1503,7 +1943,7 @@ async fn cmd_disconnect_account(
                 Some(last_seq),
                 Some(format!("connector-account:{account_id}")),
             )?;
-            Ok((receipt, true, total_events))
+            Ok((receipt, true, total_events, opaque_secret_ref))
         })
     })
     .await
@@ -1511,6 +1951,14 @@ async fn cmd_disconnect_account(
     .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
 
     if newly_committed {
+        let registry = runtime_for_state(state);
+        registry.cancel_account_connections(&account_id_post).await;
+        registry.evict_account_tokens(&account_id_post);
+        if let Some(ref opaque) = opaque_secret_ref
+            && let Ok(parsed_ref) = SecretRef::new(opaque)
+        {
+            let _ = state.provider_transport.keyring.delete(&parsed_ref);
+        }
         publish_committed_events_ordered(
             state,
             receipt.event_cursor.stream_id,
@@ -2910,96 +3358,6 @@ fn ensure_bound_secret_ref_tx(
     Ok(())
 }
 
-fn build_pkce_consent_url(
-    provider: StoreProviderKind,
-    requested_scopes: &[String],
-) -> Result<String, StoreError> {
-    let mut verifier_raw = Zeroizing::new([0_u8; 32]);
-    getrandom::fill(&mut *verifier_raw).map_err(|_| {
-        StoreError::InvariantViolation(String::from("entropie CSPRNG indisponible pour PKCE"))
-    })?;
-    let verifier = Zeroizing::new(base64url_no_pad(&*verifier_raw));
-    let challenge_digest = Sha256Digest::from_bytes(verifier.as_bytes());
-    let challenge = base64url_no_pad(challenge_digest.as_raw_bytes());
-    drop(verifier);
-    drop(verifier_raw);
-
-    let mut state_raw = [0_u8; 16];
-    getrandom::fill(&mut state_raw).map_err(|_| {
-        StoreError::InvariantViolation(String::from("entropie CSPRNG indisponible pour OAuth"))
-    })?;
-    let oauth_state = base64url_no_pad(&state_raw);
-
-    let endpoint = match provider {
-        StoreProviderKind::GoogleDrive => "https://accounts.google.com/o/oauth2/v2/auth",
-        StoreProviderKind::MicrosoftGraph => {
-            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
-        }
-        StoreProviderKind::Notion => "https://api.notion.com/v1/oauth/authorize",
-        StoreProviderKind::Mcp => "https://oauth.ovpt.local/mcp/authorize",
-    };
-    let scopes_joined = requested_scopes.join(" ");
-    let encoded_scope = percent_encode_query(&scopes_joined);
-    let redirect = "http%3A%2F%2F127.0.0.1%3A0%2Fcallback";
-    Ok(format!(
-        "{endpoint}?response_type=code&redirect_uri={redirect}&code_challenge={challenge}&code_challenge_method=S256&state={oauth_state}&scope={encoded_scope}"
-    ))
-}
-
-fn base64url_no_pad(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
-    let mut chunks = bytes.chunks_exact(3);
-    for chunk in &mut chunks {
-        let [b0, b1, b2] = *chunk else {
-            continue;
-        };
-        let v = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        for shift in [18_u32, 12, 6, 0] {
-            let idx = usize::try_from((v >> shift) & 0x3f).unwrap_or(0);
-            if let Some(&ch) = TABLE.get(idx) {
-                out.push(char::from(ch));
-            }
-        }
-    }
-    match chunks.remainder() {
-        [b0] => {
-            let v = u32::from(*b0) << 16;
-            for shift in [18_u32, 12] {
-                let idx = usize::try_from((v >> shift) & 0x3f).unwrap_or(0);
-                if let Some(&ch) = TABLE.get(idx) {
-                    out.push(char::from(ch));
-                }
-            }
-        }
-        [b0, b1] => {
-            let v = (u32::from(*b0) << 16) | (u32::from(*b1) << 8);
-            for shift in [18_u32, 12, 6] {
-                let idx = usize::try_from((v >> shift) & 0x3f).unwrap_or(0);
-                if let Some(&ch) = TABLE.get(idx) {
-                    out.push(char::from(ch));
-                }
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
-fn percent_encode_query(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~');
-        if unreserved {
-            out.push(char::from(*byte));
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
-}
-
 fn validate_page_size_query(page_size: Option<u32>) -> Result<(), IpcError> {
     if let Some(limit) = page_size
         && (limit == 0 || limit > MAX_CONNECTOR_PAGE_SIZE)
@@ -3547,44 +3905,6 @@ const fn store_to_wire_consistency(
     }
 }
 
-fn determine_test_account_outcome_sql(
-    conn: &Connection,
-    account_id: &str,
-    expected_provider: Option<ConnectorProviderKind>,
-) -> Result<ConnectorAccountTestOutcome, StoreError> {
-    let acc = read_connector_account_sql(conn, account_id)?
-        .ok_or_else(|| StoreError::NotFound(String::from("compte connecteur introuvable")))?;
-    if let Some(provider) = expected_provider
-        && wire_to_store_provider(provider)? != acc.provider_kind
-    {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::AccountIdentityMismatch),
-            message: String::from("fournisseur différent du compte connecteur enregistré"),
-        });
-    }
-    if acc.state == StoreAccountState::AccessRevoked {
-        return Ok(ConnectorAccountTestOutcome::AccessRevoked);
-    }
-    if acc.state == StoreAccountState::Disconnected {
-        return Ok(ConnectorAccountTestOutcome::AuthRequired);
-    }
-    let Some(sec_id) = acc.secret_ref_id.as_deref() else {
-        return Ok(ConnectorAccountTestOutcome::AuthRequired);
-    };
-    let status: Option<String> = conn
-        .query_row(
-            "SELECT status FROM secret_references WHERE secret_ref_id = ?1",
-            [sec_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match status.as_deref() {
-        Some("active") => Ok(ConnectorAccountTestOutcome::Active),
-        Some("revoked_local" | "revoked_remote") => Ok(ConnectorAccountTestOutcome::AccessRevoked),
-        _ => Ok(ConnectorAccountTestOutcome::AuthRequired),
-    }
-}
-
 fn resolve_document_scope_owner(
     cmd: &CommandEnvelope,
     owner_type: ConnectorOwnerType,
@@ -3787,6 +4107,8 @@ fn check_test_account_replay_conn(
         Some("active") => ConnectorAccountTestOutcome::Active,
         Some("access_revoked") => ConnectorAccountTestOutcome::AccessRevoked,
         Some("auth_required") => ConnectorAccountTestOutcome::AuthRequired,
+        Some("access_unverified") => ConnectorAccountTestOutcome::AccessUnverified,
+        Some("identity_mismatch") => ConnectorAccountTestOutcome::IdentityMismatch,
         other => {
             return Err(StoreError::StorageCorrupt(format!(
                 "état d'événement TestConnectorAccount invalide au rejeu : {other:?}"
@@ -3803,13 +4125,26 @@ fn check_test_account_replay_conn(
             });
         }
     }
-    let req = TestConnectorAccountRequest {
+    let verification: Option<AttributedAccountVerification> = serde_json::from_value(
+        ev_val.get("verification").cloned().unwrap_or(Value::Null),
+    )
+    .map_err(|e| {
+        StoreError::StorageCorrupt(format!("verification TestConnectorAccount invalide au rejeu : {e}"))
+    })?;
+    let detail: Option<String> = serde_json::from_value(
+        ev_val.get("detail").cloned().unwrap_or(Value::Null),
+    )
+    .map_err(|e| {
+        StoreError::StorageCorrupt(format!("detail TestConnectorAccount invalide au rejeu : {e}"))
+    })?;
+    let req = TestConnectorAccountAttributedRequest {
         command: connector_ctx(actor_id, cmd),
         connector_account_id: account_id.to_owned(),
         expected_revision: cmd.expected_revision,
         outcome,
-        observed_scopes: None,
-        detail: payload.auth_mode.clone(),
+        verification,
+        auth_mode: payload.auth_mode.clone(),
+        detail,
     };
     let digest = compute_store_request_digest("TestConnectorAccount", &req, true)?;
     finalize_verified_replay_receipt(cmd.command_id, meta, digest).map(Some)

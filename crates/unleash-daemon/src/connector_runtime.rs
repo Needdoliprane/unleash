@@ -347,7 +347,7 @@ impl ConnectorRuntimeRegistry {
             .unwrap_or_else(|| Arc::new(DefaultConnectorVerificationPort))
     }
 
-    pub(crate) fn cache_access_token(
+    fn cache_access_token(
         &self,
         account_id: &str,
         auth_generation: u64,
@@ -411,16 +411,19 @@ impl ConnectorRuntimeRegistry {
         }
     }
 
-    pub(crate) async fn register_in_flight(
+    pub(crate) async fn spawn_in_flight<F>(
         &self,
         connection_id: String,
         account_id: Option<String>,
         cancel_tx: watch::Sender<bool>,
         done_notify: Arc<Notify>,
-        task: JoinHandle<()>,
-    ) {
+        fut: F,
+    ) where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let previous = {
             let mut guard = self.in_flight_pkce.lock().await;
+            let task = tokio::spawn(fut);
             guard.insert(
                 connection_id,
                 InFlightPkceEntry {
@@ -1250,7 +1253,7 @@ async fn process_verified_callback(
             {
                 let _ = keyring.delete(&parsed_old);
             }
-            publish_receipt_events(&state, result.receipt_id, 1).await;
+            publish_receipt_events(&state, result.receipt_id).await;
         }
         _ => {
             // Annulation concurrente ou échec SQLite : nettoyer immédiatement le secret écrit.
@@ -1297,27 +1300,31 @@ fn synthetic_cmd_ctx(
     }
 }
 
-async fn publish_receipt_events(
-    state: &DaemonRuntimeState,
-    receipt_id: unleash_domain::ReceiptId,
-    num_events: usize,
-) {
+async fn publish_receipt_events(state: &DaemonRuntimeState, receipt_id: unleash_domain::ReceiptId) {
     let store = Arc::clone(&state.store);
     let seq_res = tokio::task::spawn_blocking(move || {
         store.read_snapshot(|conn, _| {
+            let rid = receipt_id.to_string();
             let seq: Option<i64> = conn
                 .query_row(
                     "SELECT last_event_seq FROM command_receipts WHERE receipt_id = ?1",
-                    [receipt_id.to_string()],
+                    [&rid],
                     |r| r.get(0),
                 )
                 .ok()
                 .flatten();
-            Ok(seq)
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE command_receipt_id = ?1",
+                    [&rid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            Ok((seq, usize::try_from(count.max(1)).unwrap_or(1)))
         })
     })
     .await;
-    if let Ok(Ok(Some(seq))) = seq_res
+    if let Ok(Ok((Some(seq), num_events))) = seq_res
         && let Ok(seq_u64) = u64::try_from(seq)
     {
         publish_committed_events_ordered(state, state.stream_id, seq_u64, num_events, &[]).await;
@@ -1348,7 +1355,7 @@ async fn terminate_connection_async(
     if let Ok(Ok(res)) =
         tokio::task::spawn_blocking(move || store.terminate_account_connection(req)).await
     {
-        publish_receipt_events(&state, res.receipt_id, 1).await;
+        publish_receipt_events(&state, res.receipt_id).await;
     }
 }
 
@@ -1390,7 +1397,7 @@ async fn record_identity_mismatch_async(
     if let Ok(Ok(res)) =
         tokio::task::spawn_blocking(move || store.record_connection_identity_mismatch(req)).await
     {
-        publish_receipt_events(state, res.receipt_id, 2).await;
+        publish_receipt_events(state, res.receipt_id).await;
     }
 }
 
