@@ -320,6 +320,7 @@ fn check_create_agent(ctx: &CreateCheckContext<'_>) -> Result<CheckedHierarchy, 
         ctx.organization_parent_id,
         ctx.target_project_id,
         ctx.ancestor_chain,
+        0,
     )?;
 
     if ctx.new_level == AgentLevel::N && ctx.mission.is_none() {
@@ -362,6 +363,7 @@ fn check_create_agent(ctx: &CreateCheckContext<'_>) -> Result<CheckedHierarchy, 
                 ),
             });
         }
+        verify_single_mission_owner(mission, requested_owner, ctx.creator)?;
         let owner_in_lineage = requested_owner == ctx.new_agent_id
             || ctx
                 .ancestor_chain
@@ -375,7 +377,6 @@ fn check_create_agent(ctx: &CreateCheckContext<'_>) -> Result<CheckedHierarchy, 
                 ),
             });
         }
-        verify_single_mission_owner(mission, requested_owner, ctx.creator)?;
         Some(requested_owner)
     } else {
         ctx.owner_agent_id
@@ -406,6 +407,7 @@ fn check_reparent_agent(
         Some(new_parent_id),
         agent.project_id,
         ancestor_chain,
+        descendant_max_depth,
     )?;
     if depth.saturating_add(descendant_max_depth) > MAX_HIERARCHY_LEVELS {
         return Err(HierarchyError::FourthLevelForbidden {
@@ -476,6 +478,7 @@ fn validate_ancestors(
     organization_parent_id: Option<AgentId>,
     target_project_id: Option<ProjectId>,
     ancestor_chain: &[AgentNode],
+    additional_descendant_depth: usize,
 ) -> Result<usize, HierarchyError> {
     let Some(parent_id) = organization_parent_id else {
         if subject_level != AgentLevel::NPlus2 && !ancestor_chain.is_empty() {
@@ -499,6 +502,10 @@ fn validate_ancestors(
         return Err(HierarchyError::MissingParent { parent_id });
     }
 
+    validate_ancestor_links(subject_id, parent_id, target_project_id, ancestor_chain)?;
+
+    let chain_depth = ancestor_chain.len().saturating_add(1);
+    let total_depth = chain_depth.saturating_add(additional_descendant_depth);
     if immediate_parent.level == AgentLevel::N {
         return Err(HierarchyError::FourthLevelForbidden {
             reason: format!(
@@ -507,10 +514,42 @@ fn validate_ancestors(
             ),
         });
     }
+    if total_depth > MAX_HIERARCHY_LEVELS {
+        return Err(HierarchyError::FourthLevelForbidden {
+            reason: format!(
+                "profondeur résultante {total_depth} supérieure aux {MAX_HIERARCHY_LEVELS} niveaux autorisés"
+            ),
+        });
+    }
 
+    let mut prev_rank = level_rank(subject_level);
+    for node in ancestor_chain {
+        let anc_rank = level_rank(node.level);
+        if anc_rank <= prev_rank {
+            let child_lvl = if node.agent_id == parent_id {
+                subject_level
+            } else {
+                AgentLevel::NPlus1
+            };
+            return Err(HierarchyError::InvalidParentRank {
+                parent_level: node.level,
+                child_level: child_lvl,
+            });
+        }
+        prev_rank = anc_rank;
+    }
+
+    Ok(chain_depth)
+}
+
+fn validate_ancestor_links(
+    subject_id: AgentId,
+    parent_id: AgentId,
+    target_project_id: Option<ProjectId>,
+    ancestor_chain: &[AgentNode],
+) -> Result<(), HierarchyError> {
     let mut visited = BTreeSet::new();
     visited.insert(subject_id);
-    let mut prev_rank = level_rank(subject_level);
     let mut expected_next_id = Some(parent_id);
 
     for node in ancestor_chain {
@@ -529,19 +568,6 @@ fn validate_ancestors(
                 parent_id: node.agent_id,
             });
         }
-        let anc_rank = level_rank(node.level);
-        if anc_rank <= prev_rank {
-            let child_lvl = if prev_rank == level_rank(subject_level) && node.agent_id == parent_id
-            {
-                subject_level
-            } else {
-                AgentLevel::NPlus1
-            };
-            return Err(HierarchyError::InvalidParentRank {
-                parent_level: node.level,
-                child_level: child_lvl,
-            });
-        }
         if let Some(anc_proj) = node.project_id
             && let Some(target_proj) = target_project_id
             && anc_proj != target_proj
@@ -553,19 +579,9 @@ fn validate_ancestors(
                 ),
             });
         }
-        prev_rank = anc_rank;
         expected_next_id = node.organization_parent_id;
     }
-
-    let depth = ancestor_chain.len().saturating_add(1);
-    if depth > MAX_HIERARCHY_LEVELS {
-        return Err(HierarchyError::FourthLevelForbidden {
-            reason: format!(
-                "profondeur résultante {depth} supérieure aux {MAX_HIERARCHY_LEVELS} niveaux autorisés"
-            ),
-        });
-    }
-    Ok(depth)
+    Ok(())
 }
 
 fn verify_single_mission_owner(

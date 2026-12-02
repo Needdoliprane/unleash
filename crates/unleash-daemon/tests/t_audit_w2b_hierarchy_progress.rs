@@ -1340,7 +1340,7 @@ async fn fun_011_direct_n2_delegation_creates_dormant_agent_and_enforces_atomic_
                 json!({
                     "level": "N",
                     "organization_parent_id": N2_AGENT,
-                    "mission_id": MISSION_HUMAN_LEADER_N1,
+                    "mission_id": MISSION_HUMAN_NO_OWNER,
                     "owner_agent_id": N1_OTHER,
                     "scope_ref": "scope-integration-1",
                     "role_binding_ref": "binding-integrator-1",
