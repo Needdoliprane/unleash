@@ -148,10 +148,7 @@ impl NotionConnector {
             } else if bot_scopes_vec.is_some() || bot_scope_str.is_some() {
                 resolve_explicit_or_fallback_scopes(bot_scopes_vec, bot_scope_str, None, &[])
             } else {
-                fallback
-                    .iter()
-                    .flat_map(|s| parse_scope_list(s))
-                    .collect()
+                fallback.iter().flat_map(|s| parse_scope_list(s)).collect()
             };
         Ok((binding, observed_scopes))
     }

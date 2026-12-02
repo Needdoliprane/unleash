@@ -139,7 +139,7 @@ impl RsaOidcAuthority {
     fn new(kid: &str) -> Self {
         let dir = local_test_dir("w2d-rsa").unwrap();
         let key_path = dir.path().join("oidc-rsa.pem");
-        let gen = Command::new("/usr/bin/openssl")
+        let keygen_out = Command::new("/usr/bin/openssl")
             .args([
                 "genpkey",
                 "-algorithm",
@@ -151,7 +151,7 @@ impl RsaOidcAuthority {
             .arg(&key_path)
             .output()
             .unwrap();
-        assert!(gen.status.success(), "openssl genpkey failed");
+        assert!(keygen_out.status.success(), "openssl genpkey failed");
 
         let modulus_out = Command::new("/usr/bin/openssl")
             .args(["rsa", "-in"])

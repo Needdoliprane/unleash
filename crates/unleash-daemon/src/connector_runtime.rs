@@ -276,8 +276,8 @@ fn compile_time_official_microsoft_client() -> Option<ConnectorOAuthClientConfig
     Some(ConnectorOAuthClientConfig {
         client_id,
         public_client_credential: None,
-        authorization_endpoint:
-            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize".to_owned(),
+        authorization_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+            .to_owned(),
         token_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/token".to_owned(),
         jwks_endpoint: Some(
             "https://login.microsoftonline.com/common/discovery/v2.0/keys".to_owned(),
@@ -365,11 +365,7 @@ impl ConnectorRuntimeRegistry {
         account_id: &str,
         auth_generation: u64,
         now_ms: TimestampMs,
-    ) -> Option<(
-        ConnectorSecret,
-        Vec<String>,
-        Option<ValidatedOidcIdentity>,
-    )> {
+    ) -> Option<(ConnectorSecret, Vec<String>, Option<ValidatedOidcIdentity>)> {
         let guard = self
             .access_tokens
             .lock()
@@ -439,7 +435,11 @@ impl ConnectorRuntimeRegistry {
         }
     }
 
-    pub(crate) async fn finish_in_flight(&self, connection_id: &str, cancel_tx: &watch::Sender<bool>) {
+    pub(crate) async fn finish_in_flight(
+        &self,
+        connection_id: &str,
+        cancel_tx: &watch::Sender<bool>,
+    ) {
         let mut guard = self.in_flight_pkce.lock().await;
         let should_remove = guard
             .get(connection_id)
@@ -623,9 +623,9 @@ pub(crate) fn resolve_pkce_oauth_setup(
             .map_err(|err| connector_err_to_config_store_err(&err))?;
             match effective {
                 ClientProfile::OvptOfficial => {
-                    let mut cfg = official_opt.clone().ok_or_else(|| {
-                        invalid_rule_err("profil client OAuth officiel absent")
-                    })?;
+                    let mut cfg = official_opt
+                        .clone()
+                        .ok_or_else(|| invalid_rule_err("profil client OAuth officiel absent"))?;
                     cfg.client_id = resolved_client_id;
                     (StoreClientProfile::OvptOfficial, None, cfg)
                 }
@@ -986,26 +986,25 @@ async fn process_verified_callback(
     };
 
     let mut granted_scopes = match token_set.scope.as_deref() {
-        Some(raw) => match check_required_scopes(
-            oauth_cfg.provider,
-            required_scopes,
-            &parse_scope_list(raw),
-        ) {
-            Ok(scopes) => scopes,
-            Err(_) => {
-                terminate_connection_async(
-                    weak_state,
-                    actor_id,
-                    authority_generation,
-                    connection_id,
-                    expected_conn_rev,
-                    ConnectionTerminationOutcome::Failed,
-                    Some("oauth_scope_insufficient".to_owned()),
-                )
-                .await;
-                return;
+        Some(raw) => {
+            match check_required_scopes(oauth_cfg.provider, required_scopes, &parse_scope_list(raw))
+            {
+                Ok(scopes) => scopes,
+                Err(_) => {
+                    terminate_connection_async(
+                        weak_state,
+                        actor_id,
+                        authority_generation,
+                        connection_id,
+                        expected_conn_rev,
+                        ConnectionTerminationOutcome::Failed,
+                        Some("oauth_scope_insufficient".to_owned()),
+                    )
+                    .await;
+                    return;
+                }
             }
-        },
+        }
         None => Vec::new(),
     };
 
@@ -1173,7 +1172,8 @@ async fn process_verified_callback(
         .as_ref()
         .map_or(1, |a| a.auth_generation.saturating_add(1));
     let secret_ref_id = format!("sec-conn-{target_account_id}-g{next_auth_gen}");
-    let opaque_secret_ref = format!("keychain://ovpt/connectors/{target_account_id}/g{next_auth_gen}");
+    let opaque_secret_ref =
+        format!("keychain://ovpt/connectors/{target_account_id}/g{next_auth_gen}");
     let prev_opaque_ref = read_account_opaque_ref(&state.store, existing_opt.as_ref()).await;
 
     let keyring = Arc::clone(&state.provider_transport.keyring);
@@ -1192,7 +1192,8 @@ async fn process_verified_callback(
         return;
     };
 
-    if let Err(kerr) = store_connector_secret_in_keyring(keyring.as_ref(), &parsed_ref, &refresh_token)
+    if let Err(kerr) =
+        store_connector_secret_in_keyring(keyring.as_ref(), &parsed_ref, &refresh_token)
     {
         let code = match kerr {
             KeyringError::Locked => "secret_store_locked",
@@ -1225,8 +1226,8 @@ async fn process_verified_callback(
         backend_kind: backend_kind.to_owned(),
     };
     let store = Arc::clone(&state.store);
-    let commit_res = tokio::task::spawn_blocking(move || store.complete_oauth_connection(complete_req))
-        .await;
+    let commit_res =
+        tokio::task::spawn_blocking(move || store.complete_oauth_connection(complete_req)).await;
 
     match commit_res {
         Ok(Ok(result)) => {
@@ -1458,7 +1459,10 @@ async fn verify_account_with_runtime(
 ) -> AccountVerificationVerdict {
     let acc = &input.account;
     if acc.state == StoreAccountState::AccessRevoked {
-        return verdict_only(ConnectorAccountTestOutcome::AccessRevoked, "compte déjà révoqué");
+        return verdict_only(
+            ConnectorAccountTestOutcome::AccessRevoked,
+            "compte déjà révoqué",
+        );
     }
     let Some(ref sec_id) = acc.secret_ref_id else {
         return verdict_only(
@@ -1502,27 +1506,28 @@ async fn verify_account_with_runtime(
         );
     };
 
-    let stored_secret = match load_connector_secret_from_keyring(input.keyring.as_ref(), &secret_ref) {
-        Ok(sec) if !sec.is_empty() => sec,
-        Ok(_) | Err(KeyringError::NotFound) => {
-            return verdict_only(
-                ConnectorAccountTestOutcome::AuthRequired,
-                "secret absent ou vide dans le coffre OS",
-            );
-        }
-        Err(KeyringError::Locked | KeyringError::AccessDenied { .. }) => {
-            return verdict_only(
-                ConnectorAccountTestOutcome::AuthRequired,
-                "coffre OS verrouillé ou accès refusé",
-            );
-        }
-        Err(_) => {
-            return degraded_unverified_or_mismatch(
-                acc.state,
-                "coffre de secrets OS indisponible",
-            );
-        }
-    };
+    let stored_secret =
+        match load_connector_secret_from_keyring(input.keyring.as_ref(), &secret_ref) {
+            Ok(sec) if !sec.is_empty() => sec,
+            Ok(_) | Err(KeyringError::NotFound) => {
+                return verdict_only(
+                    ConnectorAccountTestOutcome::AuthRequired,
+                    "secret absent ou vide dans le coffre OS",
+                );
+            }
+            Err(KeyringError::Locked | KeyringError::AccessDenied { .. }) => {
+                return verdict_only(
+                    ConnectorAccountTestOutcome::AuthRequired,
+                    "coffre OS verrouillé ou accès refusé",
+                );
+            }
+            Err(_) => {
+                return degraded_unverified_or_mismatch(
+                    acc.state,
+                    "coffre de secrets OS indisponible",
+                );
+            }
+        };
 
     match acc.provider_kind {
         StoreProviderKind::GoogleDrive | StoreProviderKind::MicrosoftGraph => {
@@ -1665,8 +1670,7 @@ async fn verify_oauth_provider_account(
     refresh_secret: ConnectorSecret,
 ) -> AccountVerificationVerdict {
     let acc = &input.account;
-    let Some((provider, client_cfg)) =
-        resolve_client_for_verification(&input.runtime.config, acc)
+    let Some((provider, client_cfg)) = resolve_client_for_verification(&input.runtime.config, acc)
     else {
         return degraded_unverified_or_mismatch(
             acc.state,
@@ -1778,10 +1782,9 @@ async fn refresh_and_rotate(
 ) -> Result<(ConnectorSecret, Vec<String>, Option<ValidatedOidcIdentity>), AccountVerificationVerdict>
 {
     let acc = &input.account;
-    let mut tokens: OAuthTokenSet =
-        refresh_access_token(oauth_cfg, refresh_secret, None, now_ms)
-            .await
-            .map_err(|err| map_connector_verify_error(acc.state, &err))?;
+    let mut tokens: OAuthTokenSet = refresh_access_token(oauth_cfg, refresh_secret, None, now_ms)
+        .await
+        .map_err(|err| map_connector_verify_error(acc.state, &err))?;
 
     let validated_id = if let Some(ref id_tok) = tokens.id_token {
         let jwks = resolve_jwks(oauth_cfg.provider, client_cfg, now_ms)

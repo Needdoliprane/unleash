@@ -1021,8 +1021,10 @@ async fn cmd_connect_account_pkce(
                     }
                 }
                 if let Some(ref acc_id) = acc_id_chk {
-                    let existing_acc = read_connector_account_sql(conn, acc_id)?
-                        .ok_or_else(|| StoreError::NotFound(String::from("compte connecteur introuvable")))?;
+                    let existing_acc =
+                        read_connector_account_sql(conn, acc_id)?.ok_or_else(|| {
+                            StoreError::NotFound(String::from("compte connecteur introuvable"))
+                        })?;
                     if existing_acc.provider_kind != store_provider {
                         return Err(StoreError::CapabilityDenied {
                             reason: ReasonCode::AccountIdentityMismatch,
@@ -1571,22 +1573,26 @@ async fn cmd_test_account(
         runtime: Arc::clone(&registry),
         detail_hint: payload.auth_mode.clone(),
     };
-    let verdict = registry.verification_port().verify_account(&verif_input).await;
+    let verdict = registry
+        .verification_port()
+        .verify_account(&verif_input)
+        .await;
 
     let store = Arc::clone(&state.store);
     let actor_id = session.actor_id.clone();
     let cmd_clone = cmd.clone();
     let (receipt, num_events) = tokio::task::spawn_blocking(move || {
         let ctx = connector_ctx(&actor_id, &cmd_clone);
-        let res = store.test_connector_account_attributed(TestConnectorAccountAttributedRequest {
-            command: ctx,
-            connector_account_id: account_id,
-            expected_revision: cmd_clone.expected_revision,
-            outcome: verdict.outcome,
-            verification: verdict.verification,
-            auth_mode: payload.auth_mode,
-            detail: verdict.detail,
-        })?;
+        let res =
+            store.test_connector_account_attributed(TestConnectorAccountAttributedRequest {
+                command: ctx,
+                connector_account_id: account_id,
+                expected_revision: cmd_clone.expected_revision,
+                outcome: verdict.outcome,
+                verification: verdict.verification,
+                auth_mode: payload.auth_mode,
+                detail: verdict.detail,
+            })?;
         let rid_str = res.receipt_id.to_string();
         let receipt = read_committed_receipt_conn(&store, &actor_id, cmd_clone.command_id)?;
         let num_events = store.read_snapshot(|conn, _| {
@@ -4125,17 +4131,20 @@ fn check_test_account_replay_conn(
             });
         }
     }
-    let verification: Option<AttributedAccountVerification> = serde_json::from_value(
-        ev_val.get("verification").cloned().unwrap_or(Value::Null),
-    )
-    .map_err(|e| {
-        StoreError::StorageCorrupt(format!("verification TestConnectorAccount invalide au rejeu : {e}"))
-    })?;
+    let verification: Option<AttributedAccountVerification> =
+        serde_json::from_value(ev_val.get("verification").cloned().unwrap_or(Value::Null))
+            .map_err(|e| {
+                StoreError::StorageCorrupt(format!(
+                    "verification TestConnectorAccount invalide au rejeu : {e}"
+                ))
+            })?;
     let detail: Option<String> = serde_json::from_value(
         ev_val.get("detail").cloned().unwrap_or(Value::Null),
     )
     .map_err(|e| {
-        StoreError::StorageCorrupt(format!("detail TestConnectorAccount invalide au rejeu : {e}"))
+        StoreError::StorageCorrupt(format!(
+            "detail TestConnectorAccount invalide au rejeu : {e}"
+        ))
     })?;
     let req = TestConnectorAccountAttributedRequest {
         command: connector_ctx(actor_id, cmd),

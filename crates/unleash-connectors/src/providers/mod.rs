@@ -303,9 +303,10 @@ impl ValidatedConnectorBase {
             self.clock.now_ms(),
         )
         .await?;
-        let parsed = serde_json::from_slice(&body).map_err(|_| ConnectorError::ContractViolation {
-            reason: format!("réponse JSON {} invalide", self.provider),
-        })?;
+        let parsed =
+            serde_json::from_slice(&body).map_err(|_| ConnectorError::ContractViolation {
+                reason: format!("réponse JSON {} invalide", self.provider),
+            })?;
         Ok((parsed, headers))
     }
 
@@ -1083,8 +1084,7 @@ mod tests {
         assert!(matches!(err_401, ConnectorError::Unauthorized { .. }));
 
         let revoked_url =
-            spawn_one_shot_http("403 Forbidden", json!({"code": "access_revoked"}))
-                .await;
+            spawn_one_shot_http("403 Forbidden", json!({"code": "access_revoked"})).await;
         let err_403 = verify_mcp_account_probe(
             &McpAccountProbeConfig {
                 probe_url: revoked_url,

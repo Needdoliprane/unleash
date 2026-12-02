@@ -1325,12 +1325,13 @@ pub async fn fetch_oidc_jwks(
     }
     let validated = security_policy.validate_url(jwks_url)?;
     let client = build_client(security_policy, timeouts)?;
-    let request = client
-        .get(validated)
-        .build()
-        .map_err(|_| ConnectorError::InvalidConfiguration {
-            reason: "impossible de construire la requête JWKS OIDC".to_owned(),
-        })?;
+    let request =
+        client
+            .get(validated)
+            .build()
+            .map_err(|_| ConnectorError::InvalidConfiguration {
+                reason: "impossible de construire la requête JWKS OIDC".to_owned(),
+            })?;
     let (body, _, _) = execute_validated(
         &client,
         request,
@@ -1403,7 +1404,9 @@ pub fn check_required_scopes(
             .any(|g| scope_covers(provider, g, req))
         {
             return Err(ConnectorError::ScopeDenied {
-                reason: format!("scope requis '{req}' absent des permissions observées chez {provider}"),
+                reason: format!(
+                    "scope requis '{req}' absent des permissions observées chez {provider}"
+                ),
             });
         }
     }
@@ -1445,18 +1448,25 @@ fn scope_covers(provider: ConnectorProvider, granted: &str, required: &str) -> b
     match provider {
         ConnectorProvider::GoogleDrive => matches!(
             (g.as_str(), r.as_str()),
-            ("drive", "drive.readonly" | "drive.metadata.readonly" | "drive.file")
-                | ("drive.readonly", "drive.metadata.readonly")
+            (
+                "drive",
+                "drive.readonly" | "drive.metadata.readonly" | "drive.file"
+            ) | ("drive.readonly", "drive.metadata.readonly")
         ),
         ConnectorProvider::OneDrive => matches!(
             (g.as_str(), r.as_str()),
-            ("files.read.all", "files.read")
-                | ("files.readwrite", "files.read")
-                | ("files.readwrite.all", "files.read" | "files.read.all" | "files.readwrite")
+            ("files.read.all" | "files.readwrite", "files.read")
+                | (
+                    "files.readwrite.all",
+                    "files.read" | "files.read.all" | "files.readwrite"
+                )
         ),
         ConnectorProvider::Notion => matches!(
             (g.as_str(), r.as_str()),
-            ("update_content" | "insert_content" | "write_content", "read_content")
+            (
+                "update_content" | "insert_content" | "write_content",
+                "read_content"
+            )
         ),
     }
 }
@@ -1834,7 +1844,8 @@ mod tests {
 
     async fn send_raw_get(port: u16, target: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        let req =
+            format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).await.unwrap();
@@ -1877,9 +1888,12 @@ mod tests {
 
         let callback_url = wait_task.await.unwrap().unwrap();
         let mut session = session;
-        let code =
-            verify_oauth_callback(&mut session, &callback_url, TimestampMs::new(1_760_000_001_000))
-                .unwrap();
+        let code = verify_oauth_callback(
+            &mut session,
+            &callback_url,
+            TimestampMs::new(1_760_000_001_000),
+        )
+        .unwrap();
         assert_eq!(code.expose_secret(), "good-code");
     }
 
@@ -1949,7 +1963,13 @@ mod tests {
         )
         .unwrap();
         session.zeroize_secrets();
-        assert!(session.code_verifier().expose_secret().bytes().all(|b| b == 0));
+        assert!(
+            session
+                .code_verifier()
+                .expose_secret()
+                .bytes()
+                .all(|b| b == 0)
+        );
         assert!(session.code_verifier().is_empty());
         assert!(session.state().is_empty());
         assert!(session.nonce().is_empty());

@@ -2616,6 +2616,46 @@ fn tx_disconnect_account(
     })
 }
 
+fn ensure_test_account_preconditions(
+    current: &ConnectorAccountRecord,
+    expected_revision: Revision,
+    command_id: CommandId,
+    outcome: ConnectorAccountTestOutcome,
+) -> Result<(), StoreError> {
+    ensure_revision(current.revision, expected_revision, command_id)?;
+    if current.state == ConnectorAccountState::Disconnected {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!(
+                "impossible de tester le compte déconnecté '{}'",
+                current.connector_account_id
+            ),
+        });
+    }
+    if current.state == ConnectorAccountState::AccessRevoked
+        && outcome != ConnectorAccountTestOutcome::AccessRevoked
+    {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::ConnectorAccessRevoked,
+            message: format!(
+                "compte révoqué '{}' ne peut pas être réactivé sans réauthentification",
+                current.connector_account_id
+            ),
+        });
+    }
+    if current.state == ConnectorAccountState::IdentityMismatch
+        && outcome == ConnectorAccountTestOutcome::AccessUnverified
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from(
+                "un compte identity_mismatch ne peut pas être masqué en access_unverified",
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn tx_test_connector_account(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -2625,31 +2665,12 @@ fn tx_test_connector_account(
 ) -> Result<ConnectorAccountResult, StoreError> {
     let mut current = read_connector_account_conn(tx, &req.connector_account_id)?
         .ok_or_else(|| StoreError::NotFound("compte connecteur".to_owned()))?;
-    ensure_revision(
-        current.revision,
+    ensure_test_account_preconditions(
+        &current,
         req.expected_revision,
         req.command.command_id,
+        req.outcome,
     )?;
-    if current.state == ConnectorAccountState::Disconnected {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: format!(
-                "impossible de tester le compte déconnecté '{}'",
-                req.connector_account_id
-            ),
-        });
-    }
-    if current.state == ConnectorAccountState::AccessRevoked
-        && req.outcome != ConnectorAccountTestOutcome::AccessRevoked
-    {
-        return Err(StoreError::CapabilityDenied {
-            reason: ReasonCode::ConnectorAccessRevoked,
-            message: format!(
-                "compte révoqué '{}' ne peut pas être réactivé sans réauthentification",
-                req.connector_account_id
-            ),
-        });
-    }
     if req.outcome == ConnectorAccountTestOutcome::Active
         && matches!(
             current.state,
@@ -2657,25 +2678,12 @@ fn tx_test_connector_account(
                 | ConnectorAccountState::IdentityMismatch
                 | ConnectorAccountState::AuthRequired
         )
-        && req
-            .observed_scopes
-            .as_ref()
-            .is_none_or(|scopes| scopes.is_empty())
+        && req.observed_scopes.as_ref().is_none_or(Vec::is_empty)
     {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::ContractRejected),
             message: String::from(
                 "promotion Active d'un compte dégradé interdite sans scopes observés",
-            ),
-        });
-    }
-    if current.state == ConnectorAccountState::IdentityMismatch
-        && req.outcome == ConnectorAccountTestOutcome::AccessUnverified
-    {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: String::from(
-                "un compte identity_mismatch ne peut pas être rétrogradé en access_unverified",
             ),
         });
     }
@@ -2798,10 +2806,6 @@ fn pause_active_watches_for_account_tx(
     Ok(last_seq)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Transaction atomique TestConnectorAccount attribuée avec preuves R6 et pause des veilles sur mismatch"
-)]
 fn tx_test_connector_account_attributed(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -2811,41 +2815,12 @@ fn tx_test_connector_account_attributed(
 ) -> Result<ConnectorAccountResult, StoreError> {
     let mut current = read_connector_account_conn(tx, &req.connector_account_id)?
         .ok_or_else(|| StoreError::NotFound("compte connecteur".to_owned()))?;
-    ensure_revision(
-        current.revision,
+    ensure_test_account_preconditions(
+        &current,
         req.expected_revision,
         req.command.command_id,
+        req.outcome,
     )?;
-    if current.state == ConnectorAccountState::Disconnected {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: format!(
-                "impossible de tester le compte déconnecté '{}'",
-                req.connector_account_id
-            ),
-        });
-    }
-    if current.state == ConnectorAccountState::AccessRevoked
-        && req.outcome != ConnectorAccountTestOutcome::AccessRevoked
-    {
-        return Err(StoreError::CapabilityDenied {
-            reason: ReasonCode::ConnectorAccessRevoked,
-            message: format!(
-                "compte révoqué '{}' ne peut pas être réactivé sans réauthentification",
-                req.connector_account_id
-            ),
-        });
-    }
-    if current.state == ConnectorAccountState::IdentityMismatch
-        && req.outcome == ConnectorAccountTestOutcome::AccessUnverified
-    {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: String::from(
-                "un compte identity_mismatch ne peut pas être masqué en access_unverified",
-            ),
-        });
-    }
 
     let next_state = req.outcome.to_account_state();
     let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
@@ -2871,12 +2846,14 @@ fn tx_test_connector_account_attributed(
                 ),
             });
         }
-        let sec_id = current.secret_ref_id.as_deref().ok_or_else(|| {
-            StoreError::CapabilityDenied {
-                reason: ReasonCode::ConnectorAuthRequired,
-                message: String::from("référence de secret absente pour activer le compte"),
-            }
-        })?;
+        let sec_id =
+            current
+                .secret_ref_id
+                .as_deref()
+                .ok_or_else(|| StoreError::CapabilityDenied {
+                    reason: ReasonCode::ConnectorAuthRequired,
+                    message: String::from("référence de secret absente pour activer le compte"),
+                })?;
         ensure_active_secret_reference_tx(tx, sec_id)?;
 
         let computed_digest = verif
@@ -2885,7 +2862,9 @@ fn tx_test_connector_account_attributed(
         if computed_digest != verif.binding_digest {
             return Err(StoreError::ContractViolation {
                 reason: Some(ReasonCode::ContractRejected),
-                message: String::from("binding_digest attribué incohérent avec la liaison observée"),
+                message: String::from(
+                    "binding_digest attribué incohérent avec la liaison observée",
+                ),
             });
         }
         let computed_str = computed_digest.as_prefixed_str();
@@ -3037,9 +3016,7 @@ fn tx_complete_oauth_connection(
                 .to_owned(),
         });
     }
-    if req.consented_scopes.is_empty()
-        || req.consented_scopes.iter().any(|s| s.trim().is_empty())
-    {
+    if req.consented_scopes.is_empty() || req.consented_scopes.iter().any(|s| s.trim().is_empty()) {
         return Err(invalid_arg("consented_scopes non vides requis pour OAuth"));
     }
 
@@ -3221,7 +3198,9 @@ fn tx_terminate_account_connection(
         ],
     )?;
     current.state = next_state;
-    current.failure_reason_code.clone_from(&req.failure_reason_code);
+    current
+        .failure_reason_code
+        .clone_from(&req.failure_reason_code);
     current.remediation.clone_from(&req.remediation);
     current.command_receipt_id = Some(receipt_id);
     current.revision = next_rev;
@@ -5431,7 +5410,10 @@ mod tests {
                 detail: None,
             })
             .unwrap_err();
-        assert_eq!(err_missing_proof.reason_code(), Some(ReasonCode::ContractRejected));
+        assert_eq!(
+            err_missing_proof.reason_code(),
+            Some(ReasonCode::ContractRejected)
+        );
 
         // 3. Degrade to AccessUnverified (rev -> 2), then block legacy Active without scopes
         let degraded = store
@@ -5445,7 +5427,10 @@ mod tests {
                 detail: Some("provider 503".to_owned()),
             })
             .unwrap();
-        assert_eq!(degraded.account.state, ConnectorAccountState::AccessUnverified);
+        assert_eq!(
+            degraded.account.state,
+            ConnectorAccountState::AccessUnverified
+        );
         assert!(matches!(
             store.test_connector_account(TestConnectorAccountRequest {
                 command: cmd(auth, 6),
@@ -5474,7 +5459,10 @@ mod tests {
                 detail: Some("sub mismatch".to_owned()),
             })
             .unwrap();
-        assert_eq!(mismatched.account.state, ConnectorAccountState::IdentityMismatch);
+        assert_eq!(
+            mismatched.account.state,
+            ConnectorAccountState::IdentityMismatch
+        );
 
         let (watch_state, last_ev_type): (String, String) = store
             .read_snapshot(|conn, _| {
@@ -5536,7 +5524,10 @@ mod tests {
                 observed_principal_summary: "observed:bob".to_owned(),
             })
             .unwrap();
-        assert_eq!(mismatch_res.connection.state, ConnectorConnectionState::Failed);
+        assert_eq!(
+            mismatch_res.connection.state,
+            ConnectorConnectionState::Failed
+        );
         assert_eq!(
             store
                 .get_connector_account("acc-g-1")
