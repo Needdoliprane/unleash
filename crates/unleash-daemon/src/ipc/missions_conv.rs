@@ -66,11 +66,11 @@ use unleash_store::conversations::{
     SendHumanMessageRequest,
 };
 use unleash_store::decisions::{
-    ClosureCheckSnapshot, ClosureVerdict, DecisionChainProgressKind, DirectDelegationSnapshot,
-    DomainDecisionKind, DomainDecisionRecord, HierarchyAgentSnapshot,
-    ListDecisionsQuery as StoreListDecisionsQuery, RecordGoalDecisionRequest,
-    RecordMissionDecisionRequest, looks_like_direct_delegation_payload,
-    parse_direct_delegation_payload,
+    ClosureCheckSnapshot, ClosureVerdict, CommandAdmissibleProgressRequest,
+    DecisionChainProgressKind, DirectDelegationSnapshot, DomainDecisionKind, DomainDecisionRecord,
+    HierarchyAgentSnapshot, ListDecisionsQuery as StoreListDecisionsQuery,
+    RecordGoalDecisionRequest, RecordMissionDecisionRequest,
+    looks_like_direct_delegation_payload, parse_direct_delegation_payload,
 };
 use unleash_store::guided_setup::{
     ApplyGuidedSetupRequest, CreateGuidedSetupDraftRequest, GuidedModelPolicy, GuidedSetupDocument,
@@ -589,11 +589,6 @@ fn validate_closure_with_harness(snap: &ClosureCheckSnapshot) -> Result<(), Stor
             });
         }
     };
-    let model_policy = if snap.model_calls_forbidden {
-        ModelPolicy::Forbidden
-    } else {
-        ModelPolicy::AllowedBounded
-    };
     let input = orch_closure::ClosureCheckInput {
         subject_kind,
         policy,
@@ -604,7 +599,7 @@ fn validate_closure_with_harness(snap: &ClosureCheckSnapshot) -> Result<(), Stor
         expected_owner_epoch: snap.expected_owner_epoch,
         current_owner_epoch: snap.current_owner_epoch,
         subject_owner_agent_id: snap.subject_owner_agent_id,
-        model_policy,
+        model_policy: snap.model_policy,
         verdict,
         criteria_satisfied: snap.criteria_satisfied,
         has_unresolved_effects: snap.unresolved_action_id.is_some(),
@@ -5160,38 +5155,62 @@ fn execute_request_correction(
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
     let (receipt, newly_committed) =
         finish_cmd_with_marker(store, &gate, commit.receipt, commit.replayed)?;
-    let mut extra_cursors = Vec::new();
-    if newly_committed && !gate.is_legacy_replay() {
+    let extra_cursors = if newly_committed && !gate.is_legacy_replay() {
+        record_correction_chain_progress(
+            store,
+            step_proj,
+            mission_id,
+            goal_id_opt,
+            receipt.event_cursor,
+            &reason_for_progress,
+            cid,
+        )?
+    } else {
+        Vec::new()
+    };
+    Ok((receipt, newly_committed, extra_cursors))
+}
+
+fn record_correction_chain_progress(
+    store: &UnleashStore,
+    project_id: ProjectId,
+    mission_id: MissionId,
+    goal_id_opt: Option<GoalId>,
+    progress_cursor: EventCursor,
+    reason: &str,
+    cid: CommandId,
+) -> Result<Vec<EventCursor>, IpcError> {
+    let mut extra_cursors = store
+        .record_command_admissible_progress_with(
+            CommandAdmissibleProgressRequest {
+                subject_kind: "mission".to_owned(),
+                subject_id: mission_id.to_string(),
+                project_id: Some(project_id),
+                progress_cursor,
+                kind: DecisionChainProgressKind::StepTransitionWithEvidence,
+                reason: reason.to_owned(),
+            },
+            &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
+        )
+        .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
+    if let Some(goal_id) = goal_id_opt {
         extra_cursors.extend(
             store
                 .record_command_admissible_progress_with(
-                    "mission",
-                    &mission_id.to_string(),
-                    Some(step_proj),
-                    receipt.event_cursor,
-                    DecisionChainProgressKind::StepTransitionWithEvidence,
-                    &reason_for_progress,
+                    CommandAdmissibleProgressRequest {
+                        subject_kind: "goal".to_owned(),
+                        subject_id: goal_id.to_string(),
+                        project_id: Some(project_id),
+                        progress_cursor,
+                        kind: DecisionChainProgressKind::StepTransitionWithEvidence,
+                        reason: reason.to_owned(),
+                    },
                     &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
                 )
                 .map_err(|e| map_store_or_hidden(&e, Some(cid)))?,
         );
-        if let Some(goal_id) = goal_id_opt {
-            extra_cursors.extend(
-                store
-                    .record_command_admissible_progress_with(
-                        "goal",
-                        &goal_id.to_string(),
-                        Some(step_proj),
-                        receipt.event_cursor,
-                        DecisionChainProgressKind::StepTransitionWithEvidence,
-                        &reason_for_progress,
-                        &crate::scheduler_wakeup::HARNESS_PROGRESS_POLICY,
-                    )
-                    .map_err(|e| map_store_or_hidden(&e, Some(cid)))?,
-            );
-        }
     }
-    Ok((receipt, newly_committed, extra_cursors))
+    Ok(extra_cursors)
 }
 
 fn load_step_run_and_project(

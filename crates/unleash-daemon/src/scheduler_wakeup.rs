@@ -364,7 +364,8 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
         let urgent_event_ids = batch
             .urgent_event_ids
             .iter()
-            .map(|raw| Uuid::parse_str(raw))
+            .map(String::as_str)
+            .map(Uuid::parse_str)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| {
                 StoreError::InvariantViolation(format!(
@@ -374,7 +375,8 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
         let coalesced_log_event_ids = batch
             .coalesced_log_event_ids
             .iter()
-            .map(|raw| Uuid::parse_str(raw))
+            .map(String::as_str)
+            .map(Uuid::parse_str)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| {
                 StoreError::InvariantViolation(format!(

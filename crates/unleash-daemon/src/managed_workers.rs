@@ -260,19 +260,14 @@ async fn run_worker(
     {
         Ok(pending) => pending,
         Err(error) => {
-            if !*draining.borrow()
-                && !matches!(
-                    error,
-                    WorkerLaunchError::Draining
-                        | WorkerLaunchError::Admission(_)
-                        | WorkerLaunchError::ProcessExitUnconfirmed
-                        | WorkerLaunchError::ContinuationNotRecorded { .. }
-                )
-                && let Some(inv_id) = invocation_id
-            {
-                settle_control_wakeup_turn(&store, inv_id, true, sink_for_settlement.as_ref())
-                    .await;
-            }
+            settle_if_pre_activation_error(
+                &store,
+                invocation_id,
+                &draining,
+                &error,
+                sink_for_settlement.as_ref(),
+            )
+            .await;
             return report_start_error(report, error);
         }
     };
@@ -298,18 +293,14 @@ async fn run_worker(
                 sink.publish_admitted_step(&store, admission_cursor, Err(&error))
                     .await;
             }
-            if !*draining.borrow()
-                && !matches!(
-                    error,
-                    WorkerLaunchError::Draining
-                        | WorkerLaunchError::ProcessExitUnconfirmed
-                        | WorkerLaunchError::ContinuationNotRecorded { .. }
-                )
-                && let Some(inv_id) = invocation_id
-            {
-                settle_control_wakeup_turn(&store, inv_id, true, sink_for_settlement.as_ref())
-                    .await;
-            }
+            settle_if_pre_activation_error(
+                &store,
+                invocation_id,
+                &draining,
+                &error,
+                sink_for_settlement.as_ref(),
+            )
+            .await;
             return report_start_error(report, error);
         }
     };
@@ -343,6 +334,27 @@ async fn run_worker(
     }
     drop(store);
     closed
+}
+
+async fn settle_if_pre_activation_error(
+    store: &Arc<UnleashStore>,
+    invocation_id: Option<InvocationId>,
+    draining: &watch::Receiver<bool>,
+    error: &WorkerLaunchError,
+    event_sink: Option<&WorkerEventSink>,
+) {
+    if !*draining.borrow()
+        && !matches!(
+            error,
+            WorkerLaunchError::Draining
+                | WorkerLaunchError::Admission(_)
+                | WorkerLaunchError::ProcessExitUnconfirmed
+                | WorkerLaunchError::ContinuationNotRecorded { .. }
+        )
+        && let Some(inv_id) = invocation_id
+    {
+        settle_control_wakeup_turn(store, inv_id, true, event_sink).await;
+    }
 }
 
 async fn settle_control_wakeup_turn(

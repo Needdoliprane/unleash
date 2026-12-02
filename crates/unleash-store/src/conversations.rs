@@ -1430,6 +1430,63 @@ fn tx_revise_goal(
         });
     }
 
+    let (project_id, next_policy, next_state, next_rev) =
+        validate_and_apply_goal_revision_tx(tx, &req)?;
+
+    let committed = commit_event_and_receipt_tx(
+        tx,
+        config,
+        now_ms,
+        command_digest,
+        TxCommandMeta {
+            actor_id: &req.actor_id,
+            command_id: req.command_id,
+            request_id: req.request_id,
+            authority_generation: req.authority_generation,
+            command_type: "ReviseGoal",
+            aggregate_type: "goal",
+            aggregate_id: req.goal_id.as_uuid(),
+            project_id: Some(project_id),
+            new_revision: next_rev,
+            event_type: "GoalRevised",
+            event_payload: json!({
+                "goal_id": req.goal_id,
+                "completion_policy": next_policy.as_str(),
+                "state": next_state,
+                "reason": req.reason,
+            }),
+            sensitivity: Sensitivity::Project,
+            receipt_state: ReceiptState::Completed,
+            result_ref: Some(format!("goal:{}", req.goal_id)),
+        },
+    )?;
+
+    let extra_event_cursors = crate::decisions::rearm_decision_chains_for_goal_revision_tx(
+        tx,
+        config,
+        now_ms,
+        req.goal_id,
+        crate::decisions::HumanRevisionRearmContext {
+            project_id: Some(project_id),
+            revision_event_id: committed.event_id,
+            reason: &req.reason,
+        },
+        policy,
+    )?;
+
+    let goal = read_goal_conn(tx, req.goal_id)?;
+    Ok(ReviseGoalResult {
+        receipt: committed.receipt,
+        goal,
+        replayed: false,
+        extra_event_cursors,
+    })
+}
+
+fn validate_and_apply_goal_revision_tx(
+    tx: &Transaction<'_>,
+    req: &ReviseGoalRequest,
+) -> Result<(ProjectId, CompletionPolicy, String, Revision), StoreError> {
     let current = read_goal_conn(tx, req.goal_id)?;
     if matches!(current.state.as_str(), "achieved" | "cancelled") {
         return Err(StoreError::ContractViolation {
@@ -1445,7 +1502,7 @@ fn tx_revise_goal(
         });
     }
 
-    let next_def = req.definition_ref.unwrap_or(current.definition_ref);
+    let next_def = req.definition_ref.as_deref().unwrap_or(&current.definition_ref);
     if next_def.trim().is_empty() {
         return Err(StoreError::InvalidArgument {
             reason: None,
@@ -1493,53 +1550,7 @@ fn tx_revise_goal(
             command_id: Some(req.command_id),
         });
     }
-
-    let committed = commit_event_and_receipt_tx(
-        tx,
-        config,
-        now_ms,
-        command_digest,
-        TxCommandMeta {
-            actor_id: &req.actor_id,
-            command_id: req.command_id,
-            request_id: req.request_id,
-            authority_generation: req.authority_generation,
-            command_type: "ReviseGoal",
-            aggregate_type: "goal",
-            aggregate_id: req.goal_id.as_uuid(),
-            project_id: Some(current.project_id),
-            new_revision: next_rev,
-            event_type: "GoalRevised",
-            event_payload: json!({
-                "goal_id": req.goal_id,
-                "completion_policy": next_policy.as_str(),
-                "state": next_state,
-                "reason": req.reason,
-            }),
-            sensitivity: Sensitivity::Project,
-            receipt_state: ReceiptState::Completed,
-            result_ref: Some(format!("goal:{}", req.goal_id)),
-        },
-    )?;
-
-    let extra_event_cursors = crate::decisions::rearm_decision_chains_for_goal_revision_tx(
-        tx,
-        config,
-        now_ms,
-        req.goal_id,
-        current.project_id,
-        committed.event_id,
-        &req.reason,
-        policy,
-    )?;
-
-    let goal = read_goal_conn(tx, req.goal_id)?;
-    Ok(ReviseGoalResult {
-        receipt: committed.receipt,
-        goal,
-        replayed: false,
-        extra_event_cursors,
-    })
+    Ok((current.project_id, next_policy, next_state, next_rev))
 }
 
 #[expect(
@@ -1691,9 +1702,11 @@ fn tx_revise_mission(
         now_ms,
         "mission",
         &req.mission_id.to_string(),
-        Some(current.project_id),
-        committed.event_id,
-        &req.reason,
+        crate::decisions::HumanRevisionRearmContext {
+            project_id: Some(current.project_id),
+            revision_event_id: committed.event_id,
+            reason: &req.reason,
+        },
         policy,
     )?
     .map_or_else(Vec::new, |(_, cursors)| cursors);
