@@ -174,11 +174,18 @@ fn t_f012_017_ollama_does_not_invent_missing_usage() -> Result<(), StreamError> 
 #[test]
 fn t_f012_r05_ollama_preserves_native_durations_and_keeps_missing_none() -> Result<(), StreamError>
 {
-    let mut with_durations = chat(&json!({"role":"assistant","content":"ok"}), Some("stop"));
-    with_durations = with_durations.replace(
-        "\"eval_count\":3}",
-        "\"eval_count\":3,\"total_duration\":45000000,\"load_duration\":0,\"prompt_eval_duration\":12000000,\"eval_duration\":33000000}",
-    );
+    let mut with_durations: Value = serde_json::from_str(&chat(
+        &json!({"role":"assistant","content":"ok"}),
+        Some("stop"),
+    ))
+    .expect("frame json");
+    if let Some(obj) = with_durations.as_object_mut() {
+        obj.insert("total_duration".into(), json!(45_000_000));
+        obj.insert("load_duration".into(), json!(0));
+        obj.insert("prompt_eval_duration".into(), json!(12_000_000));
+        obj.insert("eval_duration".into(), json!(33_000_000));
+    }
+    let with_durations = format!("{with_durations}\n");
     let mut decoded = OllamaStream::new(MODEL, BTreeMap::new())?;
     decoded.push(with_durations.as_bytes())?;
     assert_eq!(
@@ -203,10 +210,15 @@ fn t_f012_r05_ollama_preserves_native_durations_and_keeps_missing_none() -> Resu
     );
 
     // Durées partielles : seule la durée fournie est peuplée, les autres restent `None`.
-    let partial = chat(&json!({"role":"assistant","content":"hi"}), Some("stop")).replace(
-        "\"eval_count\":3}",
-        "\"eval_count\":3,\"total_duration\":1000}",
-    );
+    let mut partial: Value = serde_json::from_str(&chat(
+        &json!({"role":"assistant","content":"hi"}),
+        Some("stop"),
+    ))
+    .expect("frame json");
+    if let Some(obj) = partial.as_object_mut() {
+        obj.insert("total_duration".into(), json!(1_000));
+    }
+    let partial = format!("{partial}\n");
     let mut decoded_partial = OllamaStream::new(MODEL, BTreeMap::new())?;
     decoded_partial.push(partial.as_bytes())?;
     assert_eq!(

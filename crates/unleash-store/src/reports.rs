@@ -1172,6 +1172,57 @@ fn reconstruct_export_result_from_receipt_conn(
     })
 }
 
+/// Sections métier calculées nativement dans les rapports V1 (`D016-01`).
+pub const SUPPORTED_REPORT_SECTIONS: [&str; 6] = [
+    "outcome",
+    "deliverables",
+    "evidence",
+    "discovery",
+    "uncertainties",
+    "costs",
+];
+
+/// Indique si une section de rapport dispose d'un calculateur natif V1.
+#[must_use]
+pub fn is_supported_report_section(section: &str) -> bool {
+    SUPPORTED_REPORT_SECTIONS.contains(&section)
+}
+
+/// Résumé textuel optionnel de la section `costs` d'un rapport (`ListReports.cost_summary`).
+///
+/// Retourne `None` lorsque aucun usage ou réservation de coût n'est enregistré (`none_recorded`),
+/// évitant tout faux zéro chiffré, et distingue explicitement les coûts inconnus.
+#[must_use]
+pub fn summarize_report_costs_value(costs_val: &Value) -> Option<String> {
+    let coverage = costs_val.get("coverage").and_then(Value::as_str);
+    if coverage == Some("none_recorded") {
+        return None;
+    }
+    let reported = costs_val.get("reported_micros").and_then(Value::as_i64);
+    let reserved = costs_val.get("reserved_micros").and_then(Value::as_i64);
+    let unknown_count = costs_val
+        .get("unknown_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut parts = Vec::new();
+    if let Some(micros) = reported {
+        parts.push(format!("{micros} µUSD settled"));
+    }
+    if let Some(micros) = reserved
+        && micros > 0
+    {
+        parts.push(format!("{micros} µUSD reserved"));
+    }
+    if unknown_count > 0 {
+        parts.push(format!("{unknown_count} unknown"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
 const EVIDENCE_SCOPE_JOIN_AND_WHERE: &str = "
     FROM evidence e
     LEFT JOIN workflow_runs r ON r.run_id = e.run_id
@@ -1190,10 +1241,350 @@ const EVIDENCE_SCOPE_JOIN_AND_WHERE: &str = "
             AND a.subject_kind = ?2 AND a.subject_id = ?3)
      )";
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Capture cohérente du snapshot transactionnel scopé par projet/sujet et rendu JSON/Markdown/HTML"
-)]
+const ACTION_SCOPE_JOIN_AND_WHERE: &str = "
+    FROM actions a
+    LEFT JOIN workflow_runs ar ON ar.run_id = a.run_id
+    LEFT JOIN missions am ON am.mission_id = ar.mission_id
+   WHERE (?1 IS NULL OR COALESCE(a.project_id, am.project_id) = ?1)
+     AND (
+           (?2 IN ('run', 'automation') AND a.run_id = ?3)
+        OR (?2 = 'mission' AND ar.mission_id = ?3)
+        OR (?2 = 'goal' AND am.goal_id = ?3)
+        OR (?2 = 'project' AND COALESCE(a.project_id, am.project_id) = ?3)
+        OR (?2 = 'action' AND a.action_id = ?3)
+        OR (?2 IN ('global', 'daemon'))
+        OR (?2 NOT IN ('run', 'automation', 'mission', 'goal', 'project', 'action', 'global', 'daemon')
+            AND a.subject_kind = ?2 AND a.subject_id = ?3)
+     )";
+
+fn compute_outcome_section_conn(
+    conn: &Connection,
+    proj: Option<&str>,
+    req: &CreateReportSnapshotRequest,
+) -> Result<Value, StoreError> {
+    let decision_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM domain_decisions
+          WHERE (?1 IS NULL OR project_id = ?1)
+            AND subject_kind = ?2 AND subject_id = ?3",
+        params![proj, req.subject_kind, req.subject_id],
+        |r| r.get(0),
+    )?;
+    let latest_verdict: Option<String> = conn
+        .query_row(
+            "SELECT verdict FROM domain_decisions
+              WHERE (?1 IS NULL OR project_id = ?1)
+                AND subject_kind = ?2 AND subject_id = ?3
+              ORDER BY created_at_ms DESC, decision_id DESC
+              LIMIT 1",
+            params![proj, req.subject_kind, req.subject_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let (runs_total, runs_succeeded, runs_failed, runs_cancelled, runs_active): (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    ) = conn.query_row(
+        "SELECT COUNT(*),
+                SUM(CASE WHEN r.state = 'succeeded' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN r.state = 'failed' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN r.state = 'cancelled' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN r.state NOT IN ('succeeded', 'failed', 'cancelled') THEN 1 ELSE 0 END)
+           FROM workflow_runs r
+           JOIN missions m ON m.mission_id = r.mission_id
+          WHERE (?1 IS NULL OR m.project_id = ?1)
+            AND (
+                 (?2 IN ('run', 'automation') AND r.run_id = ?3)
+              OR (?2 = 'mission' AND r.mission_id = ?3)
+              OR (?2 = 'goal' AND m.goal_id = ?3)
+              OR (?2 = 'project' AND m.project_id = ?3)
+              OR (?2 IN ('global', 'daemon'))
+            )",
+        params![proj, req.subject_kind, req.subject_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    Ok(json!({
+        "status": "complete",
+        "subject_kind": req.subject_kind,
+        "subject_id": req.subject_id,
+        "decisions_count": decision_count,
+        "latest_verdict": latest_verdict,
+        "runs": {
+            "total": runs_total,
+            "succeeded": runs_succeeded.unwrap_or(0),
+            "failed": runs_failed.unwrap_or(0),
+            "cancelled": runs_cancelled.unwrap_or(0),
+            "active": runs_active.unwrap_or(0),
+        },
+    }))
+}
+
+fn compute_deliverables_section_conn(
+    conn: &Connection,
+    proj: Option<&str>,
+    req: &CreateReportSnapshotRequest,
+) -> Result<Value, StoreError> {
+    let items_sql = format!(
+        "SELECT a.action_id, a.action_type, a.state, a.subject_kind, a.subject_id
+           {ACTION_SCOPE_JOIN_AND_WHERE}
+          ORDER BY a.created_at_ms ASC, a.action_id ASC
+          LIMIT 50"
+    );
+    let mut items_stmt = conn.prepare(&items_sql)?;
+    let action_rows = items_stmt
+        .query_map(params![proj, req.subject_kind, req.subject_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let items_total_sql = format!("SELECT COUNT(*) {ACTION_SCOPE_JOIN_AND_WHERE}");
+    let items_total: i64 = conn.query_row(
+        &items_total_sql,
+        params![proj, req.subject_kind, req.subject_id],
+        |r| r.get(0),
+    )?;
+    let items: Vec<Value> = action_rows
+        .into_iter()
+        .map(|(action_id, action_type, state, sk, sid)| {
+            json!({
+                "action_id": action_id,
+                "action_type": action_type,
+                "state": state,
+                "subject_kind": sk,
+                "subject_id": sid,
+            })
+        })
+        .collect();
+
+    let pub_sql = format!(
+        "SELECT ip.publication_id, ip.repo_id, ip.target_ref, ip.state, ip.reconciliation_status
+           FROM integration_publications ip
+           JOIN (
+                SELECT a.action_id AS scoped_action_id
+                  {ACTION_SCOPE_JOIN_AND_WHERE}
+           ) sa ON sa.scoped_action_id = ip.action_id
+          ORDER BY ip.created_at_ms ASC, ip.publication_id ASC
+          LIMIT 50"
+    );
+    let mut pub_stmt = conn.prepare(&pub_sql)?;
+    let publications: Vec<Value> = pub_stmt
+        .query_map(params![proj, req.subject_kind, req.subject_id], |r| {
+            Ok(json!({
+                "publication_id": r.get::<_, String>(0)?,
+                "repo_id": r.get::<_, String>(1)?,
+                "target_ref": r.get::<_, String>(2)?,
+                "state": r.get::<_, String>(3)?,
+                "reconciliation_status": r.get::<_, Option<String>>(4)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let snapshots_count: i64 = if let Some(pid) = proj {
+        conn.query_row(
+            "SELECT COUNT(*) FROM source_snapshots WHERE project_id = ?1 AND state = 'live'",
+            [pid],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+
+    Ok(json!({
+        "status": "complete",
+        "items": items,
+        "items_count": items_total,
+        "publications": publications,
+        "publications_count": publications.len(),
+        "snapshots_count": snapshots_count,
+    }))
+}
+
+fn compute_discovery_section_conn(
+    conn: &Connection,
+    proj: Option<&str>,
+    req: &CreateReportSnapshotRequest,
+) -> Result<Value, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT du.use_id, du.discovery_receipt_id, du.use_kind, du.target_kind,
+                du.target_id, du.target_version, du.action_id
+           FROM discovery_uses du
+           LEFT JOIN actions a ON a.action_id = du.action_id
+           LEFT JOIN workflow_runs ar ON ar.run_id = a.run_id
+           LEFT JOIN missions am ON am.mission_id = ar.mission_id
+          WHERE (?1 IS NULL OR du.project_id = ?1)
+            AND (
+                 (?2 IN ('run', 'automation') AND a.run_id = ?3)
+              OR (?2 = 'mission' AND (ar.mission_id = ?3 OR (du.target_kind = 'mission' AND du.target_id = ?3)))
+              OR (?2 = 'goal' AND (am.goal_id = ?3 OR (du.target_kind = 'goal' AND du.target_id = ?3)))
+              OR (?2 = 'project' AND du.project_id = ?3)
+              OR (?2 = 'action' AND du.action_id = ?3)
+              OR (?2 IN ('global', 'daemon'))
+              OR (?2 NOT IN ('run', 'automation', 'mission', 'goal', 'project', 'action', 'global', 'daemon')
+                  AND ((du.target_kind = ?2 AND du.target_id = ?3)
+                       OR (a.subject_kind = ?2 AND a.subject_id = ?3)))
+            )
+          ORDER BY du.recorded_at_ms ASC, du.use_id ASC
+          LIMIT 50",
+    )?;
+    let uses_rows = stmt
+        .query_map(params![proj, req.subject_kind, req.subject_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut distinct_receipts = BTreeSet::new();
+    let uses: Vec<Value> = uses_rows
+        .into_iter()
+        .map(
+            |(use_id, receipt_id, use_kind, target_kind, target_id, target_ver, action_id)| {
+                distinct_receipts.insert(receipt_id.clone());
+                json!({
+                    "use_id": use_id,
+                    "discovery_receipt_id": receipt_id,
+                    "use_kind": use_kind,
+                    "target_kind": target_kind,
+                    "target_id": target_id,
+                    "target_version": target_ver,
+                    "action_id": action_id,
+                })
+            },
+        )
+        .collect();
+    Ok(json!({
+        "status": "complete",
+        "uses_count": uses.len(),
+        "distinct_receipts_count": distinct_receipts.len(),
+        "uses": uses,
+    }))
+}
+
+fn compute_costs_section_conn(
+    conn: &Connection,
+    proj: Option<&str>,
+    req: &CreateReportSnapshotRequest,
+) -> Result<Value, StoreError> {
+    let cost_sql = format!(
+        "SELECT bacc.currency,
+                COUNT(*),
+                SUM(CASE WHEN br.state = 'settled' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN br.state = 'settled' AND br.settled_micros IS NOT NULL THEN br.settled_micros ELSE 0 END),
+                SUM(CASE WHEN br.state = 'held' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN br.state = 'held' THEN br.reserved_micros ELSE 0 END),
+                SUM(CASE WHEN br.state = 'unknown' OR (br.state = 'settled' AND br.settled_micros IS NULL) THEN 1 ELSE 0 END)
+           FROM budget_reservations br
+           JOIN budget_accounts bacc ON bacc.account_id = br.account_id
+           JOIN (
+                SELECT a.action_id AS scoped_action_id
+                  {ACTION_SCOPE_JOIN_AND_WHERE}
+           ) sa ON sa.scoped_action_id = br.action_id
+          GROUP BY bacc.currency
+          ORDER BY bacc.currency ASC"
+    );
+    let mut cost_stmt = conn.prepare(&cost_sql)?;
+    let currency_rows = cost_stmt
+        .query_map(params![proj, req.subject_kind, req.subject_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mc_sql = format!(
+        "SELECT COUNT(*),
+                SUM(CASE WHEN NOT EXISTS (
+                    SELECT 1 FROM budget_reservations br WHERE br.action_id = mc.action_id
+                ) THEN 1 ELSE 0 END)
+           FROM model_calls mc
+           JOIN (
+                SELECT a.action_id AS scoped_action_id
+                  {ACTION_SCOPE_JOIN_AND_WHERE}
+           ) sa ON sa.scoped_action_id = mc.action_id"
+    );
+    let (model_calls_count, unbacked_calls): (i64, Option<i64>) = conn.query_row(
+        &mc_sql,
+        params![proj, req.subject_kind, req.subject_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let unbacked_calls_u64 = u64::try_from(unbacked_calls.unwrap_or(0)).unwrap_or(0);
+
+    let mut total_reservations = 0_i64;
+    let mut total_settled_count = 0_i64;
+    let mut total_settled_micros = 0_i64;
+    let mut total_held_count = 0_i64;
+    let mut total_held_micros = 0_i64;
+    let mut total_unknown_res = 0_u64;
+    let mut by_currency = Vec::with_capacity(currency_rows.len());
+
+    for (currency, res_cnt, set_cnt, set_sum, held_cnt, held_sum, unk_cnt) in currency_rows {
+        let s_cnt = set_cnt.unwrap_or(0);
+        let s_sum = set_sum.unwrap_or(0);
+        let h_cnt = held_cnt.unwrap_or(0);
+        let h_sum = held_sum.unwrap_or(0);
+        let u_cnt = u64::try_from(unk_cnt.unwrap_or(0)).unwrap_or(0);
+        total_reservations += res_cnt;
+        total_settled_count += s_cnt;
+        total_settled_micros += s_sum;
+        total_held_count += h_cnt;
+        total_held_micros += h_sum;
+        total_unknown_res = total_unknown_res.saturating_add(u_cnt);
+        by_currency.push(json!({
+            "currency": currency,
+            "reservations_count": res_cnt,
+            "reported_micros": if s_cnt > 0 { Value::from(s_sum) } else { Value::Null },
+            "reserved_micros": if h_cnt > 0 { Value::from(h_sum) } else { Value::Null },
+            "unknown_count": u_cnt,
+        }));
+    }
+
+    let unknown_total = total_unknown_res.saturating_add(unbacked_calls_u64);
+    if total_reservations == 0 && model_calls_count == 0 {
+        return Ok(json!({
+            "status": "complete",
+            "coverage": "none_recorded",
+            "reported_micros": Value::Null,
+            "reserved_micros": Value::Null,
+            "unknown_count": 0,
+            "model_calls_count": 0,
+            "by_currency": [],
+        }));
+    }
+
+    let (status, coverage) = if unknown_total > 0 {
+        ("partial", "partial")
+    } else {
+        ("complete", "complete")
+    };
+    Ok(json!({
+        "status": status,
+        "coverage": coverage,
+        "reported_micros": if total_settled_count > 0 { Value::from(total_settled_micros) } else { Value::Null },
+        "reserved_micros": if total_held_count > 0 { Value::from(total_held_micros) } else { Value::Null },
+        "unknown_count": unknown_total,
+        "model_calls_count": model_calls_count,
+        "by_currency": by_currency,
+    }))
+}
+
 fn capture_report_snapshot_conn(
     conn: &Connection,
     report_id: Uuid,
@@ -1252,12 +1643,6 @@ fn capture_report_snapshot_conn(
         });
     }
 
-    let decision_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM domain_decisions
-          WHERE subject_kind = ?1 AND subject_id = ?2",
-        params![req.subject_kind, req.subject_id],
-        |r| r.get(0),
-    )?;
     let blocking_alerts: i64 = conn.query_row(
         "SELECT COUNT(*) FROM alerts
           WHERE state = 'active' AND blocking = 1
@@ -1265,36 +1650,57 @@ fn capture_report_snapshot_conn(
         params![proj],
         |r| r.get(0),
     )?;
+    let unk_sql =
+        format!("SELECT COUNT(*) {ACTION_SCOPE_JOIN_AND_WHERE} AND a.state = 'outcome_unknown'");
+    let unknown_actions_count: i64 = conn.query_row(
+        &unk_sql,
+        params![proj, req.subject_kind, req.subject_id],
+        |r| r.get(0),
+    )?;
 
     let mut section_map = serde_json::Map::new();
+    let mut all_sections_complete = true;
     for section in &req.sections {
         let val = match section.as_str() {
             "evidence" => json!({
+                "status": if missing_sources.is_empty() { "complete" } else { "partial" },
                 "observations_count": obs_count,
                 "claims_count": claim_count,
                 "judgments_count": judgment_count,
                 "missing_count": missing_sources.len(),
             }),
             "uncertainties" => json!({
+                "status": "complete",
                 "blocking_alerts_count": blocking_alerts,
+                "unknown_actions_count": unknown_actions_count,
                 "missing_sources_count": missing_sources.len(),
             }),
-            "outcome" => json!({
-                "subject_kind": req.subject_kind,
-                "subject_id": req.subject_id,
-                "decisions_count": decision_count,
-            }),
+            "outcome" => compute_outcome_section_conn(conn, proj.as_deref(), req)?,
+            "deliverables" => compute_deliverables_section_conn(conn, proj.as_deref(), req)?,
+            "discovery" => compute_discovery_section_conn(conn, proj.as_deref(), req)?,
+            "costs" => compute_costs_section_conn(conn, proj.as_deref(), req)?,
             _ => json!({
                 "section": section,
+                "status": "partial",
+                "reason": "uncomputed_section",
                 "captured_at_sequence": as_of_sequence,
             }),
         };
+        if val.get("status").and_then(Value::as_str) != Some("complete") {
+            all_sections_complete = false;
+        }
         section_map.insert(section.clone(), val);
     }
+    let overall_status = if missing_sources.is_empty() && all_sections_complete {
+        "complete"
+    } else {
+        "partial"
+    };
 
     let payload_value = json!({
         "schema_version": 1,
         "report_id": report_id,
+        "status": overall_status,
         "subject": { "kind": req.subject_kind, "id": req.subject_id },
         "boundary": REPORT_BOUNDARY_CURRENT_SNAPSHOT,
         "as_of_cursor": { "stream_id": daemon.stream_id, "sequence": as_of_sequence },
@@ -1307,26 +1713,39 @@ fn capture_report_snapshot_conn(
         ReportFormat::Json => unleash_protocol::canonicalize_to_vec(&payload_value)?,
         ReportFormat::Markdown => {
             let mut md = format!(
-                "# Rapport {report_id}\n\n- Sujet : `{}` `{}`\n- Stream : `{}` @ `{}`\n- Observations : {obs_count}\n- Claims : {claim_count}\n- Jugements : {judgment_count}\n",
+                "# Rapport {report_id}\n\n- Statut : `{overall_status}`\n- Sujet : `{}` `{}`\n- Stream : `{}` @ `{}`\n- Observations : {obs_count}\n- Claims : {claim_count}\n- Jugements : {judgment_count}\n",
                 req.subject_kind,
                 req.subject_id,
                 daemon.stream_id,
                 as_of_sequence.as_u64()
             );
             for sec in &req.sections {
-                let _ = write!(md, "\n## {sec}\n");
+                let sec_pretty = section_map
+                    .get(sec)
+                    .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+                    .unwrap_or_default();
+                let _ = write!(md, "\n## {sec}\n\n```json\n{sec_pretty}\n```\n");
             }
             md.into_bytes()
         }
         ReportFormat::Html => {
             let mut html = format!(
-                "<!doctype html><html><body><h1>Rapport {report_id}</h1><p>{}:{}</p><p>seq={}</p>",
+                "<!doctype html><html><body><h1>Rapport {report_id}</h1><p>status={overall_status}</p><p>{}:{}</p><p>seq={}</p>",
                 escape_html(&req.subject_kind),
                 escape_html(&req.subject_id),
                 as_of_sequence.as_u64()
             );
             for sec in &req.sections {
-                let _ = write!(html, "<h2>{}</h2>", escape_html(sec));
+                let sec_pretty = section_map
+                    .get(sec)
+                    .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+                    .unwrap_or_default();
+                let _ = write!(
+                    html,
+                    "<h2>{}</h2><pre>{}</pre>",
+                    escape_html(sec),
+                    escape_html(&sec_pretty)
+                );
             }
             html.push_str("</body></html>");
             html.into_bytes()

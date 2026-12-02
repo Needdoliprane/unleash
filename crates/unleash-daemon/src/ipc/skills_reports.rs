@@ -40,30 +40,31 @@ use unleash_protocol::dto::{
     GetVersionDiffQuery, IntegrationPublicationProjection,
     IntegrationPublicationState as WirePubState,
     IntegrationReconciliationStatus as WireReconcileStatus, JudgmentVerdict, KnowledgeEntryItem,
-    ListReportsQuery as WireListReportsQuery, ListReportsResponse, ListVersionUsagesQuery,
-    ListVersionUsagesResponse, PublishIntegrationPayload, PublishRoleVersionPayload,
-    PublishSkillVersionPayload, PublishedVersionState, ReadEvidenceQuery as WireReadEvidenceQuery,
-    ReadEvidenceResponse, RebuildIndexPayload, RecordClaimPayload, RecordJudgmentPayload,
-    RecordObservationPayload, RegistryDraftProjection, RegistrySearchItem, RegistrySearchResponse,
-    RegistryVersionProjection, ReportDiffEntry, ReportFormat as WireReportFormat,
-    ReportRowProjection, ReportSnapshotProjection, ReportSummaryItem,
-    RequestSkillEvaluationPayload, RevokeRoleVersionPayload, RevokeSkillVersionPayload,
-    RoleBindingProjection, SaveRoleDraftPayload, SaveSkillDraftPayload, ScopeKind,
-    SearchKnowledgeQuery as WireSearchKnowledgeQuery, SearchKnowledgeResponse, SearchRolesQuery,
-    SearchSkillsQuery, TypedRef, ValidateRolePayload, ValidateSkillPayload, VersionArtifactKind,
-    VersionDiffEntry, VersionDiffResponse, VersionUsageItem,
+    KnowledgeEntryProvenance, ListReportsQuery as WireListReportsQuery, ListReportsResponse,
+    ListVersionUsagesQuery, ListVersionUsagesResponse, PublishIntegrationPayload,
+    PublishRoleVersionPayload, PublishSkillVersionPayload, PublishedVersionState,
+    ReadEvidenceQuery as WireReadEvidenceQuery, ReadEvidenceResponse, RebuildIndexPayload,
+    RecordClaimPayload, RecordJudgmentPayload, RecordObservationPayload, RegistryDraftProjection,
+    RegistrySearchItem, RegistrySearchResponse, RegistryVersionProjection, ReportDiffEntry,
+    ReportFormat as WireReportFormat, ReportRowProjection, ReportSnapshotProjection,
+    ReportSummaryItem, RequestSkillEvaluationPayload, RevokeRoleVersionPayload,
+    RevokeSkillVersionPayload, RoleBindingProjection, SaveRoleDraftPayload, SaveSkillDraftPayload,
+    ScopeKind, SearchKnowledgeQuery as WireSearchKnowledgeQuery, SearchKnowledgeResponse,
+    SearchRolesQuery, SearchSkillsQuery, TypedRef, ValidateRolePayload, ValidateSkillPayload,
+    VersionArtifactKind, VersionDiffEntry, VersionDiffResponse, VersionUsageItem,
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, GitObjectFormat,
-    GitObjectId, InventoryCoverageStatus, IpcError, QueryEnvelope, QueryResponse, ReasonCode,
-    ReceiptState, RetryClass, canonical_sha256, canonicalize_to_vec, from_json_str_strict,
-    is_worktree_branch_ref, parse_json_value_strict,
+    GitObjectId, InventoryCoverageStatus, IpcError, MAX_FRAME_BYTES, QueryEnvelope, QueryResponse,
+    ReasonCode, ReceiptState, RetryClass, canonical_sha256, canonicalize_to_vec,
+    encode_base64_standard, from_json_str_strict, is_worktree_branch_ref, parse_json_value_strict,
 };
 use unleash_store::knowledge_index::{
     AttachDiscoveryReceiptRequest, DiscoveryUseKind as StoreDiscoveryUseKind,
-    KnowledgeCommandContext, KnowledgeEntityKind, KnowledgeFreshnessStatus, RebuildIndexRequest,
-    RequiredFreshness, SearchKnowledgeQuery as StoreSearchKnowledgeQuery,
-    SourceSnapshotConsistency, SourceSnapshotKind,
+    KnowledgeCommandContext, KnowledgeCoverageStatus, KnowledgeEntityKind,
+    KnowledgeFreshnessStatus, RebuildIndexRequest, RequiredFreshness,
+    SearchKnowledgeQuery as StoreSearchKnowledgeQuery, SourceSnapshotConsistency,
+    SourceSnapshotKind,
 };
 use unleash_store::registry_studio::{
     CreateRegistryDraftRequest, PublicationState, RegistryBundleDocument, RegistryDraftDetail,
@@ -73,7 +74,7 @@ use unleash_store::registry_studio::{
 use unleash_store::reports::{
     CreateReportSnapshotRequest, REPORT_BOUNDARY_CURRENT_SNAPSHOT,
     ReadEvidenceQuery as StoreReadEvidenceQuery, ReportFormat as StoreReportFormat,
-    ReportSnapshotRecord,
+    ReportSnapshotRecord, is_supported_report_section, summarize_report_costs_value,
 };
 use unleash_store::{
     AggregateKind, CommandMutation, CommitOutcome, DirectIntegrationTarget,
@@ -128,14 +129,7 @@ async fn try_dispatch_query(
             crate::discovery_receipt_service::get(Arc::clone(&state.store), session, query.clone())
                 .await,
         ),
-        "ReadArtifact" => Some(
-            crate::discovery_receipt_service::read(
-                Arc::clone(&state.store),
-                session,
-                query.clone(),
-            )
-            .await,
-        ),
+        "ReadArtifact" => Some(dispatch_read_artifact(state, session, query).await),
         "SearchRoles" => {
             Some(query_search_studio(state, session, query, StudioEntryKind::Role).await)
         }
@@ -1061,6 +1055,285 @@ fn enrich_evidence_read_summary(
     }
 }
 
+const MAX_EXPORT_READ_BLOCK_BYTES: usize = 1_048_576;
+const MAX_EXPORT_WIRE_INT: u64 = (1 << 53) - 1;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadExportArtifactPayload {
+    artifact_ref: Value,
+    offset_bytes: u64,
+    limit_bytes: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportArtifactRefObject {
+    kind: String,
+    export_id: String,
+    digest: String,
+    #[serde(default)]
+    size_bytes: Option<u64>,
+    #[serde(default)]
+    media_type: Option<String>,
+    #[serde(default)]
+    schema_version: Option<String>,
+}
+
+struct ParsedExportArtifactRef {
+    export_id: Uuid,
+    digest: Sha256Digest,
+    size_bytes: Option<u64>,
+}
+
+fn parse_export_artifact_ref(val: &Value) -> Result<ParsedExportArtifactRef, IpcError> {
+    let invalid = || invalid_projection();
+    match val {
+        Value::String(raw) => {
+            let rest = raw.strip_prefix("export:").ok_or_else(invalid)?;
+            let (id_part, hash_part) = rest.split_once(':').ok_or_else(invalid)?;
+            let export_id = Uuid::parse_str(id_part)
+                .ok()
+                .filter(|id| !id.is_nil() && id.to_string() == id_part)
+                .ok_or_else(invalid)?;
+            let digest: Sha256Digest = hash_part.parse().map_err(|_| invalid())?;
+            Ok(ParsedExportArtifactRef {
+                export_id,
+                digest,
+                size_bytes: None,
+            })
+        }
+        Value::Object(_) => {
+            let obj: ExportArtifactRefObject =
+                serde_json::from_value(val.clone()).map_err(|_| invalid())?;
+            if obj.kind != "artifact_export" {
+                return Err(invalid());
+            }
+            if let Some(ref mt) = obj.media_type
+                && mt != "application/json"
+            {
+                return Err(invalid());
+            }
+            if let Some(ref sv) = obj.schema_version
+                && sv != "1"
+                && sv != "unleash.export.v1"
+            {
+                return Err(invalid());
+            }
+            if let Some(sz) = obj.size_bytes
+                && !(1..=MAX_EXPORT_WIRE_INT).contains(&sz)
+            {
+                return Err(invalid());
+            }
+            let export_id = Uuid::parse_str(&obj.export_id)
+                .ok()
+                .filter(|id| !id.is_nil() && id.to_string() == obj.export_id)
+                .ok_or_else(invalid)?;
+            let digest: Sha256Digest = obj.digest.parse().map_err(|_| invalid())?;
+            Ok(ParsedExportArtifactRef {
+                export_id,
+                digest,
+                size_bytes: obj.size_bytes,
+            })
+        }
+        _ => Err(invalid()),
+    }
+}
+
+async fn dispatch_read_artifact(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    match query.payload.get("artifact_ref") {
+        Some(Value::String(s)) if s.starts_with("export:") => {
+            query_read_export_artifact(state, session, query).await
+        }
+        Some(Value::Object(map))
+            if map.get("kind").and_then(Value::as_str) == Some("artifact_export") =>
+        {
+            query_read_export_artifact(state, session, query).await
+        }
+        _ => {
+            crate::discovery_receipt_service::read(Arc::clone(&state.store), session, query.clone())
+                .await
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Lecture CAS autorisée par projet d'un export Report/Bundle avec bornage trame et vérification empreinte"
+)]
+async fn query_read_export_artifact(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let payload: ReadExportArtifactPayload = decode_query_payload(query)?;
+    ensure_query_project_scope(session, query.project_id)?;
+    let parsed = parse_export_artifact_ref(&payload.artifact_ref)?;
+    if !(1..=MAX_EXPORT_READ_BLOCK_BYTES).contains(&payload.limit_bytes)
+        || payload.offset_bytes > MAX_EXPORT_WIRE_INT
+    {
+        return Err(invalid_projection());
+    }
+    let allowed = session.allowed_projects.clone();
+    let explicit_project = query.project_id;
+    let store = Arc::clone(&state.store);
+    let artifacts_dir = store.config().artifacts_dir.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection(&store, move |conn| {
+            let export_id_str = parsed.export_id.to_string();
+            let row: Option<(Option<String>, String)> = conn
+                .query_row(
+                    "SELECT project_id, payload_json
+                       FROM events
+                      WHERE aggregate_type = 'artifact_export'
+                        AND aggregate_id = ?1
+                        AND event_type IN ('ReportExported', 'BundleExported')
+                      ORDER BY sequence DESC
+                      LIMIT 1",
+                    [&export_id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((proj_raw, ev_payload_raw)) = row else {
+                return Err(StoreError::NotFound(String::from(
+                    "Artefact d'export introuvable",
+                )));
+            };
+            let export_project = proj_raw
+                .as_deref()
+                .map(|s| parse_db_project_id(s, "events.project_id"))
+                .transpose()?;
+            enforce_target_project_visibility(
+                export_project,
+                explicit_project,
+                allowed.as_ref(),
+                "Artefact d'export introuvable",
+            )?;
+
+            let ev_doc: Value = serde_json::from_str(&ev_payload_raw).map_err(|e| {
+                StoreError::StorageCorrupt(format!("events.payload_json export corrompu : {e}"))
+            })?;
+            let recorded_hash = ev_doc
+                .get("artifact_hash")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    StoreError::StorageCorrupt(String::from(
+                        "artifact_hash absent sur événement export",
+                    ))
+                })?;
+            if recorded_hash != parsed.digest.as_prefixed_str() {
+                return Err(StoreError::NotFound(String::from(
+                    "Artefact d'export introuvable",
+                )));
+            }
+
+            let obj_meta: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT o.byte_length, o.media_type
+                       FROM object_pins p
+                       JOIN object_records o ON o.object_hash = p.object_hash
+                      WHERE p.owner_kind = 'artifact_export'
+                        AND p.owner_id = ?1
+                        AND p.object_hash = ?2
+                        AND p.state = 'live'
+                        AND o.state = 'live'
+                      LIMIT 1",
+                    params![export_id_str, parsed.digest.as_prefixed_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((byte_len_i64, media_type)) = obj_meta else {
+                return Err(StoreError::NotFound(String::from(
+                    "Artefact d'export introuvable",
+                )));
+            };
+            let total_bytes = u64::try_from(byte_len_i64).map_err(|_| {
+                StoreError::StorageCorrupt(String::from("object_records.byte_length négative"))
+            })?;
+            if let Some(expected_sz) = parsed.size_bytes
+                && expected_sz != total_bytes
+            {
+                return Err(StoreError::NotFound(String::from(
+                    "Artefact d'export introuvable",
+                )));
+            }
+
+            let bytes = read_verified_cas_bytes_conn(conn, &artifacts_dir, parsed.digest)?;
+            let actual_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if actual_bytes != total_bytes || payload.offset_bytes > actual_bytes {
+                return Err(StoreError::InvalidArgument {
+                    reason: None,
+                    message: String::from("Plage d'octets hors limites de l'artefact d'export"),
+                });
+            }
+            let start =
+                usize::try_from(payload.offset_bytes).map_err(|_| StoreError::InvalidArgument {
+                    reason: None,
+                    message: String::from("offset_bytes invalide"),
+                })?;
+            let end = start.saturating_add(payload.limit_bytes).min(bytes.len());
+            let chunk = bytes.get(start..end).unwrap_or(&[]);
+            let next_offset_bytes =
+                (end < bytes.len()).then(|| u64::try_from(end).unwrap_or(u64::MAX));
+
+            Ok(json!({
+                "project_id": export_project,
+                "artifact_ref": {
+                    "kind": "artifact_export",
+                    "export_id": export_id_str,
+                    "digest": parsed.digest.as_prefixed_str(),
+                    "size_bytes": actual_bytes,
+                    "media_type": media_type,
+                },
+                "offset_bytes": payload.offset_bytes,
+                "data_base64": encode_base64_standard(chunk),
+                "next_offset_bytes": next_offset_bytes,
+            }))
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture d'artefact d'export interrompue", None))?
+    .map_err(|e| store_error_to_ipc_error(&e, None))?;
+
+    let resp = QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(snapshot.cursor),
+        result: snapshot.value,
+    };
+    let encoded_len = serde_json::to_vec(&resp)
+        .map_err(|_| internal_ipc_error("Sérialisation lecture export impossible", None))?
+        .len();
+    if encoded_len > MAX_FRAME_BYTES {
+        return Err(IpcError::from_reason(
+            ReasonCode::LocalResourceExhausted,
+            "Le bloc d'artefact d'export dépasse la limite de trame",
+        ));
+    }
+    Ok(resp)
+}
+
+fn knowledge_entry_has_individual_proof(
+    it: &unleash_store::knowledge_index::KnowledgeSearchItem,
+) -> bool {
+    it.digest.is_some()
+        && it.observed_at_ms.is_some()
+        && it.method.is_some()
+        && matches!(
+            it.consistency.as_deref(),
+            Some(
+                "git_tree_coherent"
+                    | "atomic_fs_coherent"
+                    | "immutable_version_coherent"
+                    | "recorded"
+            )
+        )
+}
+
 async fn query_search_knowledge(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -1098,28 +1371,56 @@ async fn query_search_knowledge(
     let freshness_label = match result.freshness.status {
         KnowledgeFreshnessStatus::Current => "fresh",
         KnowledgeFreshnessStatus::Stale => "stale",
+        KnowledgeFreshnessStatus::Unavailable => "unavailable",
+    };
+    let item_freshness_label = match result.freshness.status {
+        KnowledgeFreshnessStatus::Current => "fresh",
+        KnowledgeFreshnessStatus::Stale => "stale",
         KnowledgeFreshnessStatus::Unavailable => "unknown",
     };
-    let confidence_label = match result.freshness.status {
-        KnowledgeFreshnessStatus::Current => "verified",
-        KnowledgeFreshnessStatus::Stale => "inferred",
-        KnowledgeFreshnessStatus::Unavailable => "unverified",
+    let coverage_label = match result.coverage_status {
+        KnowledgeCoverageStatus::Complete => "complete",
+        KnowledgeCoverageStatus::Partial => "partial",
+        KnowledgeCoverageStatus::Stale => "stale",
+        KnowledgeCoverageStatus::Unavailable => "unavailable",
     };
     let items = result
         .items
         .into_iter()
-        .map(|it| KnowledgeEntryItem {
-            entry_id: it.entity_id,
-            kind: match it.entity_kind {
-                KnowledgeEntityKind::SourceSnapshot => String::from("snapshot"),
-                KnowledgeEntityKind::Workspace => String::from("artifact"),
-                KnowledgeEntityKind::DiscoveryReceipt => String::from("document"),
-                KnowledgeEntityKind::RegistryEntry => String::from("symbol"),
-            },
-            title: it.reference.clone(),
-            freshness: String::from(freshness_label),
-            confidence: String::from(confidence_label),
-            provenance_ref: it.digest.unwrap_or(it.reference),
+        .map(|it| {
+            let has_proof = knowledge_entry_has_individual_proof(&it);
+            let confidence = if !has_proof {
+                "unverified"
+            } else {
+                match result.freshness.status {
+                    KnowledgeFreshnessStatus::Current => "verified",
+                    KnowledgeFreshnessStatus::Stale => "inferred",
+                    KnowledgeFreshnessStatus::Unavailable => "unverified",
+                }
+            };
+            let provenance = KnowledgeEntryProvenance {
+                source_kind: it.provenance_kind,
+                source_ref: it.reference.clone(),
+                digest: it.digest,
+                observed_at_ms: it.observed_at_ms.map(|ts| ts.as_i64()),
+                consistency: it.consistency,
+                method: it.method,
+                access_scope: Some(it.access_scope),
+            };
+            KnowledgeEntryItem {
+                entry_id: it.entity_id,
+                kind: match it.entity_kind {
+                    KnowledgeEntityKind::SourceSnapshot => String::from("snapshot"),
+                    KnowledgeEntityKind::Workspace => String::from("artifact"),
+                    KnowledgeEntityKind::DiscoveryReceipt => String::from("document"),
+                    KnowledgeEntityKind::RegistryEntry => String::from("symbol"),
+                },
+                title: it.reference,
+                freshness: String::from(item_freshness_label),
+                confidence: String::from(confidence),
+                provenance_ref: it.provenance_ref,
+                provenance: Some(provenance),
+            }
         })
         .collect();
 
@@ -1129,6 +1430,9 @@ async fn query_search_knowledge(
             value: SearchKnowledgeResponse {
                 items,
                 index_generation_id: result.freshness.active_generation_id,
+                coverage_status: Some(String::from(coverage_label)),
+                freshness_status: Some(String::from(freshness_label)),
+                limitations: result.limitations,
                 next_cursor: result.opaque_next_cursor,
             },
             cursor: result.watermark,
@@ -1250,6 +1554,7 @@ async fn query_get_report_snapshot(
         let proj = map_report_record_to_wire(
             &detail.value.report,
             content_value.as_ref(),
+            detail.value.content_utf8.as_deref(),
             &detail.value.missing_sources,
             detail.value.content_available,
         );
@@ -1265,6 +1570,10 @@ async fn query_get_report_snapshot(
     query_projection_response(query.request_id, snapshot)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Projection ListReports avec vérification complétude des sections et synthèse de coûts non nulle"
+)]
 async fn query_list_reports(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -1281,6 +1590,7 @@ async fn query_list_reports(
         .transpose()
         .map_err(|e| store_error_to_ipc_error(&e, None))?;
     let store = Arc::clone(&state.store);
+    let artifacts_dir = store.config().artifacts_dir.clone();
 
     let snapshot = tokio::task::spawn_blocking(move || {
         read_snapshot_projection(&store, move |conn| {
@@ -1288,7 +1598,7 @@ async fn query_list_reports(
             let fmt_str = store_format.map(|f| f.as_str().to_owned());
             let mut stmt = conn.prepare(
                 "SELECT report_id, project_id, subject_kind, subject_id, format,
-                        missing_sources_json, created_at_ms
+                        sections_json, missing_sources_json, content_hash, created_at_ms
                    FROM report_snapshots
                   WHERE (?1 IS NULL OR project_id = ?1)
                     AND (?2 IS NULL OR subject_kind = ?2)
@@ -1307,15 +1617,26 @@ async fn query_list_reports(
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
                             r.get::<_, String>(5)?,
-                            r.get::<_, i64>(6)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, i64>(8)?,
                         ))
                     },
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
 
             let mut filtered = Vec::new();
-            for (rep_id, pid_raw, subject_kind, subject_id, fmt_raw, missing_json, created_ms) in
-                rows
+            for (
+                rep_id,
+                pid_raw,
+                subject_kind,
+                subject_id,
+                fmt_raw,
+                sections_json,
+                missing_json,
+                hash_raw,
+                created_ms,
+            ) in rows
             {
                 let pid = pid_raw
                     .as_deref()
@@ -1337,20 +1658,63 @@ async fn query_list_reports(
                     continue;
                 }
                 let fmt = parse_store_report_format_str(&fmt_raw)?;
+                let requested_sections: Vec<String> = serde_json::from_str(&sections_json)
+                    .map_err(|e| {
+                        StoreError::StorageCorrupt(format!("sections_json corrompu : {e}"))
+                    })?;
                 let missing: Vec<Value> = serde_json::from_str(&missing_json).map_err(|e| {
                     StoreError::StorageCorrupt(format!("missing_sources_json corrompu : {e}"))
                 })?;
+                let digest: Sha256Digest = hash_raw.parse().map_err(|_| {
+                    StoreError::StorageCorrupt(String::from(
+                        "report_snapshots.content_hash invalide",
+                    ))
+                })?;
+                let obj_state: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM object_records WHERE object_hash = ?1",
+                        [digest.as_prefixed_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let content_available = obj_state.as_deref() == Some("live");
+                let (content_value, content_utf8) = if content_available {
+                    match read_verified_cas_bytes_conn(conn, &artifacts_dir, digest) {
+                        Ok(bytes) if fmt == StoreReportFormat::Json => {
+                            let val = serde_json::from_slice::<Value>(&bytes).ok();
+                            (val, None)
+                        }
+                        Ok(bytes) => (None, String::from_utf8(bytes).ok()),
+                        Err(_) => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                let is_complete = evaluate_report_completeness(
+                    fmt,
+                    &requested_sections,
+                    missing.is_empty(),
+                    content_available,
+                    content_value.as_ref(),
+                    content_utf8.as_deref(),
+                );
+                let verdict = content_value
+                    .as_ref()
+                    .and_then(|v| v.pointer("/sections/outcome/latest_verdict"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let cost_summary = content_value
+                    .as_ref()
+                    .and_then(|v| v.pointer("/sections/costs"))
+                    .and_then(summarize_report_costs_value);
+
                 filtered.push(ReportSummaryItem {
                     report_id: rep_id,
                     title: format!("{subject_kind} {subject_id}"),
                     scope: subject_kind,
-                    status: if missing.is_empty() {
-                        String::from("complete")
-                    } else {
-                        String::from("partial")
-                    },
-                    verdict: None,
-                    cost_summary: None,
+                    status: String::from(if is_complete { "complete" } else { "partial" }),
+                    verdict,
+                    cost_summary,
                     format: store_to_wire_report_format(fmt),
                     revision: 1,
                     created_at_ms: created_ms,
@@ -4672,10 +5036,10 @@ async fn cmd_export_report(
                 "report_content",
             )?;
 
-            let evidence_refs = if payload.include_evidence_refs {
+            let (evidence_refs, evidence_refs_truncated) = if payload.include_evidence_refs {
                 collect_report_evidence_refs_conn(conn, &report)?
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
 
             let export_id = derive_uuid(cmd_clone.command_id.as_uuid(), "export-report");
@@ -4708,6 +5072,7 @@ async fn cmd_export_report(
                 "as_of_sequence": report.as_of_sequence,
                 "include_evidence_refs": payload.include_evidence_refs,
                 "evidence_refs": evidence_refs,
+                "evidence_refs_truncated": evidence_refs_truncated,
                 "secrets_redacted": true,
                 "manifest_files": manifest_files,
                 "missing_sources": missing_sources,
@@ -13383,7 +13748,7 @@ fn read_cas_bytes_or_missing_conn(
 fn collect_report_evidence_refs_conn(
     conn: &Connection,
     report: &ReportSnapshotRecord,
-) -> Result<Vec<Value>, StoreError> {
+) -> Result<(Vec<Value>, bool), StoreError> {
     let cutoff_ms = report.created_at_ms.as_i64();
     let proj_str = report.project_id.map(|p| p.to_string());
     let mut stmt = conn.prepare(
@@ -13395,18 +13760,21 @@ fn collect_report_evidence_refs_conn(
            LEFT JOIN workflow_runs awr ON awr.run_id = a.run_id
            LEFT JOIN missions awm ON awm.mission_id = awr.mission_id
           WHERE e.observed_at_ms <= ?1
+            AND (?4 IS NULL OR COALESCE(wm.project_id, a.project_id, awm.project_id) = ?4)
             AND (
-                (?2 IN ('run', 'automation') AND (e.run_id = ?3 OR a.run_id = ?3))
-                OR (?2 = 'mission' AND (wr.mission_id = ?3 OR awr.mission_id = ?3))
-                OR (?2 = 'goal' AND (wm.goal_id = ?3 OR awm.goal_id = ?3))
+                (?2 IN ('run', 'automation') AND COALESCE(e.run_id, a.run_id) = ?3)
+                OR (?2 = 'mission' AND COALESCE(wr.mission_id, awr.mission_id) = ?3)
+                OR (?2 = 'goal' AND COALESCE(wm.goal_id, awm.goal_id) = ?3)
                 OR (?2 = 'project' AND COALESCE(wm.project_id, a.project_id, awm.project_id) = ?3)
+                OR (?2 = 'action' AND e.action_id = ?3)
                 OR (?2 IN ('global', 'daemon'))
-                OR (?4 IS NOT NULL AND COALESCE(wm.project_id, a.project_id, awm.project_id) = ?4)
+                OR (?2 NOT IN ('run', 'automation', 'mission', 'goal', 'project', 'action', 'global', 'daemon')
+                    AND a.subject_kind = ?2 AND a.subject_id = ?3)
             )
           ORDER BY e.observed_at_ms ASC, e.evidence_id ASC
-          LIMIT 256",
+          LIMIT 257",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(
             params![
                 cutoff_ms,
@@ -13427,6 +13795,10 @@ fn collect_report_evidence_refs_conn(
         )?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let truncated = rows.len() > 256;
+    if truncated {
+        rows.truncate(256);
+    }
     let mut refs = Vec::with_capacity(rows.len());
     for (eid, kind, obj_hash, snap_ref, availability, observed_at_ms) in rows {
         refs.push(json!({
@@ -13438,7 +13810,7 @@ fn collect_report_evidence_refs_conn(
             "observed_at_ms": observed_at_ms,
         }));
     }
-    Ok(refs)
+    Ok((refs, truncated))
 }
 
 fn redact_and_convert_report_bytes(
@@ -14307,9 +14679,55 @@ fn build_export_bundle_document_conn(
     Ok((export_id, resolved_project, export_bytes))
 }
 
+fn evaluate_report_completeness(
+    format: StoreReportFormat,
+    requested_sections: &[String],
+    no_missing_sources: bool,
+    content_available: bool,
+    content_value: Option<&Value>,
+    content_utf8: Option<&str>,
+) -> bool {
+    if !content_available || !no_missing_sources || requested_sections.is_empty() {
+        return false;
+    }
+    match format {
+        StoreReportFormat::Json => {
+            let Some(val) = content_value else {
+                return false;
+            };
+            if val.get("status").and_then(Value::as_str) == Some("partial") {
+                return false;
+            }
+            let Some(sections_obj) = val.get("sections").and_then(Value::as_object) else {
+                return false;
+            };
+            requested_sections.iter().all(|sec_name| {
+                sections_obj
+                    .get(sec_name)
+                    .and_then(|s| s.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("complete")
+            })
+        }
+        StoreReportFormat::Markdown => {
+            requested_sections
+                .iter()
+                .all(|s| is_supported_report_section(s))
+                && !content_utf8.is_some_and(|txt| txt.contains("- Statut : `partial`"))
+        }
+        StoreReportFormat::Html => {
+            requested_sections
+                .iter()
+                .all(|s| is_supported_report_section(s))
+                && !content_utf8.is_some_and(|txt| txt.contains("<p>status=partial</p>"))
+        }
+    }
+}
+
 fn map_report_record_to_wire(
     rec: &ReportSnapshotRecord,
     content_value: Option<&Value>,
+    content_utf8: Option<&str>,
     missing_sources: &[unleash_store::reports::MissingSourceEntry],
     content_available: bool,
 ) -> ReportSnapshotProjection {
@@ -14320,9 +14738,11 @@ fn map_report_record_to_wire(
     let sections = content_value
         .and_then(|v| v.get("sections").cloned())
         .unwrap_or_else(|| json!({ "requested": rec.sections }));
-    let rows = sections
-        .get("deliverables")
-        .and_then(|d| d.as_array())
+    let deliverables_arr = sections.get("deliverables").and_then(|d| {
+        d.as_array()
+            .or_else(|| d.get("items").and_then(Value::as_array))
+    });
+    let rows = deliverables_arr
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| {
@@ -14341,6 +14761,15 @@ fn map_report_record_to_wire(
         })
         .unwrap_or_default();
 
+    let is_complete = evaluate_report_completeness(
+        rec.format,
+        &rec.sections,
+        missing.is_empty(),
+        content_available,
+        content_value,
+        content_utf8,
+    );
+
     ReportSnapshotProjection {
         report_id: rec.report_id.to_string(),
         project_id: rec.project_id,
@@ -14348,11 +14777,7 @@ fn map_report_record_to_wire(
         subject_id: rec.subject_id.clone(),
         scope: rec.subject_kind.clone(),
         title: format!("{} {}", rec.subject_kind, rec.subject_id),
-        status: if content_available && missing.is_empty() {
-            String::from("complete")
-        } else {
-            String::from("partial")
-        },
+        status: String::from(if is_complete { "complete" } else { "partial" }),
         schema_version: rec.schema_version,
         boundary: rec.boundary.clone(),
         as_of_stream_id: rec.as_of_stream_id,

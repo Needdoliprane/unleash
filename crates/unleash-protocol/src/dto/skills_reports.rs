@@ -1359,6 +1359,31 @@ pub struct SearchKnowledgeQuery {
     pub opaque_cursor: Option<String>,
 }
 
+/// Provenance typée et observée d'une entrée de connaissance (`SearchKnowledgeResponse`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeEntryProvenance {
+    /// Catégorie de source (`source_snapshot`, `workspace`, `discovery_receipt`, `registry_entry`).
+    pub source_kind: String,
+    /// Référence exacte de la source.
+    pub source_ref: String,
+    /// Empreinte propre de la source lorsqu'elle est observée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// Horodatage UTC d'observation propre à la source (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at_ms: Option<i64>,
+    /// Cohérence observée (`git_tree_coherent`, `atomic_fs_coherent`, `immutable_version_coherent`, `recorded`, `unverified`, `inconsistent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency: Option<String>,
+    /// Méthode ou analyseur ayant produit l'observation, si présent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Portée d'accès observée (`project:<uuid>`, `global`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_scope: Option<String>,
+}
+
 /// Entrée de connaissance partagée avec provenance et fraîcheur (`SearchKnowledgeResponse`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1375,6 +1400,9 @@ pub struct KnowledgeEntryItem {
     pub confidence: String,
     /// Provenance exacte (snapshot ou ressource).
     pub provenance_ref: String,
+    /// Métadonnées de provenance typées et datées propres à l'entrée (D009-02).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<KnowledgeEntryProvenance>,
 }
 
 /// Réponse fermée `SearchKnowledge` (F009).
@@ -1386,6 +1414,15 @@ pub struct SearchKnowledgeResponse {
     /// Génération d'index active utilisée pour la recherche.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_generation_id: Option<String>,
+    /// Couverture globale calculée par l'index (`complete`, `partial`, `stale`, `unavailable`, D009-01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_status: Option<String>,
+    /// État global de fraîcheur d'index (`fresh`, `stale`, `unavailable`, D009-01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_status: Option<String>,
+    /// Limites explicites lorsque la couverture ou fraîcheur n'est pas complète (D009-01).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limitations: Vec<String>,
     /// Curseur de page suivante.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,

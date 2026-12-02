@@ -1742,8 +1742,20 @@ fn domain_4_skills_reports_43_operations_roundtrip_and_deny_unknown() {
             freshness: String::from("fresh"),
             confidence: String::from("verified"),
             provenance_ref: String::from("snap-1"),
+            provenance: Some(unleash_protocol::dto::KnowledgeEntryProvenance {
+                source_kind: String::from("source_snapshot"),
+                source_ref: String::from("refs/heads/main"),
+                digest: Some(sample_digest().as_prefixed_str()),
+                observed_at_ms: Some(1_700_000_000_000),
+                consistency: Some(String::from("git_tree_coherent")),
+                method: Some(String::from("source_snapshot:git_snapshot")),
+                access_scope: Some(format!("project:{pid}")),
+            }),
         }],
         index_generation_id: Some(String::from("idx-1")),
+        coverage_status: Some(String::from("complete")),
+        freshness_status: Some(String::from("fresh")),
+        limitations: Vec::new(),
         next_cursor: None,
     });
 

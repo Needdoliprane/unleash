@@ -795,10 +795,20 @@ pub struct KnowledgeSearchItem {
     pub reference: String,
     /// État courant de l'entité.
     pub state: String,
-    /// Digest ou métadonnée de provenance associée éventuelle.
+    /// Digest propre de l'entité lorsqu'il est observé.
     pub digest: Option<String>,
     /// Horodatage d'observation éventuel (ms UTC).
     pub observed_at_ms: Option<TimestampMs>,
+    /// Catégorie de source de provenance (`source_snapshot`, `workspace`, `discovery_receipt`, `registry_entry`).
+    pub provenance_kind: String,
+    /// Référence typée de provenance.
+    pub provenance_ref: String,
+    /// Cohérence propre de l'observation si vérifiée.
+    pub consistency: Option<String>,
+    /// Méthode ou génération d'analyse ayant produit cette entrée si disponible.
+    pub method: Option<String>,
+    /// Portée d'accès observée (`project:<id>` ou `global`).
+    pub access_scope: String,
 }
 
 /// Résultat complet d'une requête `SearchKnowledge`.
@@ -1957,7 +1967,14 @@ fn read_search_knowledge_conn(
             .entity_kinds
             .contains(&KnowledgeEntityKind::SourceSnapshot)
     {
-        collect_snapshot_matches(conn, &project_str, &needle, &mut items)?;
+        collect_snapshot_matches(
+            conn,
+            &project_str,
+            &needle,
+            freshness.active_generation_id.as_deref(),
+            freshness.active_snapshot_id.as_deref(),
+            &mut items,
+        )?;
     }
     if include_all || query.entity_kinds.contains(&KnowledgeEntityKind::Workspace) {
         collect_workspace_matches(conn, &project_str, &needle, &mut items)?;
@@ -2075,10 +2092,12 @@ fn collect_snapshot_matches(
     conn: &Connection,
     project_str: &str,
     needle: &str,
+    active_gen_id: Option<&str>,
+    active_snap_id: Option<&str>,
     out: &mut Vec<KnowledgeSearchItem>,
 ) -> Result<(), StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT snapshot_id, source_ref, state, content_digest, observed_at_ms
+        "SELECT snapshot_id, source_kind, source_ref, state, content_digest, consistency, observed_at_ms
            FROM source_snapshots
           WHERE project_id = ?1 AND state = 'live'
           ORDER BY observed_at_ms DESC, snapshot_id ASC",
@@ -2090,12 +2109,19 @@ fn collect_snapshot_matches(
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (id, source_ref, state, digest, observed_ms) in rows {
+    for (id, source_kind, source_ref, state, digest, consistency, observed_ms) in rows {
         if matches_needle(needle, &[&id, &source_ref, &digest]) {
+            let method = match (active_gen_id, active_snap_id) {
+                (Some(gid), Some(sid)) if sid == id => format!("index_generation:{gid}"),
+                _ => format!("source_snapshot:{source_kind}"),
+            };
+            let provenance_ref = format!("source_snapshot:{id}:{source_ref}");
             out.push(KnowledgeSearchItem {
                 entity_kind: KnowledgeEntityKind::SourceSnapshot,
                 entity_id: id,
@@ -2103,6 +2129,11 @@ fn collect_snapshot_matches(
                 state,
                 digest: Some(digest),
                 observed_at_ms: Some(TimestampMs::new(observed_ms)),
+                provenance_kind: "source_snapshot".to_owned(),
+                provenance_ref,
+                consistency: Some(consistency),
+                method: Some(method),
+                access_scope: format!("project:{project_str}"),
             });
         }
     }
@@ -2116,10 +2147,12 @@ fn collect_workspace_matches(
     out: &mut Vec<KnowledgeSearchItem>,
 ) -> Result<(), StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT workspace_id, root_path, state, active_snapshot_id, updated_at_ms
-           FROM workspaces
-          WHERE project_id = ?1
-          ORDER BY updated_at_ms DESC, workspace_id ASC",
+        "SELECT w.workspace_id, w.kind, w.root_path, w.state, w.active_snapshot_id, w.updated_at_ms,
+                s.content_digest, s.consistency, s.state
+           FROM workspaces w
+           LEFT JOIN source_snapshots s ON s.snapshot_id = w.active_snapshot_id
+          WHERE w.project_id = ?1
+          ORDER BY w.updated_at_ms DESC, w.workspace_id ASC",
     )?;
     let rows = stmt
         .query_map([project_str], |row| {
@@ -2127,23 +2160,52 @@ fn collect_workspace_matches(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, i64>(4)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (id, root_path, state, active_snap, updated_ms) in rows {
+    for (
+        id,
+        ws_kind,
+        root_path,
+        state,
+        active_snap,
+        updated_ms,
+        snap_digest,
+        snap_consistency,
+        snap_state,
+    ) in rows
+    {
         if matches_needle(
             needle,
             &[&id, &root_path, active_snap.as_deref().unwrap_or("")],
         ) {
+            let live_snap = snap_state.as_deref() == Some("live");
+            let provenance_ref = match active_snap.as_deref() {
+                Some(snap) => format!("workspace:{id}@snapshot:{snap}"),
+                None => format!("workspace:{id}:{root_path}"),
+            };
             out.push(KnowledgeSearchItem {
                 entity_kind: KnowledgeEntityKind::Workspace,
                 entity_id: id,
                 reference: root_path,
                 state,
-                digest: active_snap,
+                digest: if live_snap { snap_digest } else { None },
                 observed_at_ms: Some(TimestampMs::new(updated_ms)),
+                provenance_kind: "workspace".to_owned(),
+                provenance_ref,
+                consistency: if live_snap { snap_consistency } else { None },
+                method: if live_snap {
+                    Some(format!("workspace:{ws_kind}"))
+                } else {
+                    None
+                },
+                access_scope: format!("project:{project_str}"),
             });
         }
     }
@@ -2176,6 +2238,7 @@ fn collect_discovery_matches(
         .collect::<Result<Vec<_>, _>>()?;
     for (id, decision, hash, created_ms) in rows {
         if matches_needle(needle, &[&id, &decision, &hash]) {
+            let provenance_ref = format!("discovery_receipt:{id}");
             out.push(KnowledgeSearchItem {
                 entity_kind: KnowledgeEntityKind::DiscoveryReceipt,
                 entity_id: id,
@@ -2183,6 +2246,11 @@ fn collect_discovery_matches(
                 state: "recorded".to_owned(),
                 digest: Some(hash),
                 observed_at_ms: Some(TimestampMs::new(created_ms)),
+                provenance_kind: "discovery_receipt".to_owned(),
+                provenance_ref,
+                consistency: Some("recorded".to_owned()),
+                method: Some("discovery_decision".to_owned()),
+                access_scope: format!("project:{project_str}"),
             });
         }
     }
@@ -2216,6 +2284,14 @@ fn collect_registry_matches(
     for (entry_kind, scope_kind, owner_key, entry_id, state) in rows {
         let qualified = format!("{entry_kind}:{scope_kind}:{owner_key}:{entry_id}");
         if matches_needle(needle, &[&entry_kind, &entry_id, &qualified]) {
+            let provenance_ref = format!("registry_entry:{qualified}");
+            let access_scope = if scope_kind == "global" {
+                "global".to_owned()
+            } else {
+                format!("{scope_kind}:{owner_key}")
+            };
+            // `registry_entries` ne porte ni empreinte, ni date d'observation, ni méthode d'analyse
+            // propres (D009-02) : rester explicitement sans preuve individuelle.
             out.push(KnowledgeSearchItem {
                 entity_kind: KnowledgeEntityKind::RegistryEntry,
                 entity_id: qualified,
@@ -2223,6 +2299,11 @@ fn collect_registry_matches(
                 state,
                 digest: None,
                 observed_at_ms: None,
+                provenance_kind: "registry_entry".to_owned(),
+                provenance_ref,
+                consistency: None,
+                method: None,
+                access_scope,
             });
         }
     }
