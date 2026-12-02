@@ -7246,7 +7246,8 @@ mod tests {
         let n0_target = AgentId::from_u128(0x72b9_3013);
 
         let n2_global_node = hierarchy_node_fixture(n2_global, "N+2", None, None);
-        let n2_proj_node = hierarchy_node_fixture(n2_proj, "N+2", Some(project_id), Some(n2_global));
+        let n2_proj_node =
+            hierarchy_node_fixture(n2_proj, "N+2", Some(project_id), Some(n2_global));
         let n1_proj_node = hierarchy_node_fixture(n1_proj, "N+1", Some(project_id), Some(n2_proj));
 
         assert!(
