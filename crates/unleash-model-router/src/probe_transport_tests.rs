@@ -700,7 +700,11 @@ async fn assert_http_refusal_case(
         Err(ActionBrokerError::ContractViolation { reason, .. })
             if reason == expected.reason()
     ));
-    let refusal = ex.execution.refusal?.ok_or("refus fournisseur attendu")?;
+    let refusal = ex
+        .execution
+        .diagnostics
+        .refusal?
+        .ok_or("refus fournisseur attendu")?;
     assert_eq!(
         refusal,
         RefusedByProvider {
@@ -749,6 +753,7 @@ async fn t_f012_r02_probe_classifies_http_refusals_and_rate_limits_without_retry
     ));
     let rate_limit = ex_429
         .execution
+        .diagnostics
         .rate_limited?
         .ok_or("observation 429 attendue")?;
     assert_eq!(
@@ -779,7 +784,7 @@ async fn t_f012_r02_probe_classifies_http_refusals_and_rate_limits_without_retry
         Err(ActionBrokerError::OutcomeUnknown { reason, .. })
             if reason == REMOTE_PROBE_OUTCOME_UNKNOWN
     ));
-    assert!(ex_503.execution.refusal?.is_none());
+    assert!(ex_503.execution.diagnostics.refusal?.is_none());
 
     // Coupure au milieu d'un flux SSE 200 : reste inconnue.
     let truncated_sse = RESPONSES
@@ -942,7 +947,7 @@ async fn t_f012_r04_probe_preserves_terminal_kind_and_reported_model_divergence(
             .ok_or("observation attendue")?;
         assert_eq!(obs.terminal_kind, expected_kind);
         assert_eq!(obs.reported_model.as_deref(), expected_model);
-        let divergence = ex.execution.divergence?;
+        let divergence = ex.execution.diagnostics.divergence?;
         if expected_model == Some("reported-snapshot-v2") {
             assert_eq!(
                 divergence,

@@ -28,9 +28,9 @@ use unleash_daemon::{
     DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
 };
 use unleash_domain::{
-    ActionId, ActorId, AgentId, AgentLevel, CommandId, DaemonMode, DiscoveryReceiptId, EvidenceId,
-    GoalId, InvocationId, MissionId, ProjectId, RequestId, Revision, RunId, Sha256Digest,
-    WorktreeId,
+    ActionId, ActorId, AgentId, AgentLevel, CommandId, DaemonMode, DiscoveryReceiptId, DraftId,
+    EvidenceId, GoalId, InvocationId, MissionId, ProjectId, RequestId, Revision, RunId,
+    Sha256Digest, WorktreeId,
 };
 use unleash_harness::engine::automation::canonical_jcs_digest;
 use unleash_harness::engine::automation::csv::{CsvParseProfile, import_csv_revision};
@@ -288,7 +288,6 @@ async fn read_export_via_ipc(
     let mut offset = 0_u64;
     let mut req_seq = 0xAA00_0000_u128 + offset as u128;
     let mut assembled = Vec::new();
-    let mut last_ref: Option<Value> = None;
     loop {
         req_seq += 1;
         let q = query_env(
@@ -308,16 +307,14 @@ async fn read_export_via_ipc(
         let decoded = decode_base64_std(&block.data_base64);
         assert!(decoded.len() <= chunk_limit);
         assembled.extend_from_slice(&decoded);
-        last_ref = Some(block.artifact_ref);
         match block.next_offset_bytes {
             Some(next) => {
                 assert_eq!(next, offset + u64::try_from(decoded.len()).unwrap());
                 offset = next;
             }
-            None => break,
+            None => return (assembled, block.artifact_ref),
         }
     }
-    (assembled, last_ref.unwrap_or(Value::Null))
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -1870,7 +1867,7 @@ async fn t_auto01_interrupt_after_row_zero_and_resume_across_restart_renewed_fen
         let mut deltas = BTreeMap::new();
         deltas.insert(Some(proj), 0);
         let (AdmissionOutcome::Admitted(commit_1), ()) = store
-            .commit_execution_admission_with_report(pool, snap.token, |_| {
+            .commit_execution_admission_with_report(pool, snap.token, move |_| {
                 Ok((
                     AdmissionDecision::Admit {
                         unit: unleash_store::AdmissionUnit::Replay(worker_id),

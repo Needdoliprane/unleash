@@ -288,17 +288,24 @@ impl ProbeTlsRoots {
     }
 }
 
+/// Diagnostics complémentaires locaux alloués sur le tas lors d'une sonde distante.
+#[derive(Debug)]
+pub struct ProbeExecutionDiagnostics {
+    /// Refus que le fournisseur a déclaré avant génération (`400`/`401`/`403`/`404`/`413`/`415`/`422`),
+    /// si observé ; observation locale, jamais corps fournisseur brut.
+    pub refusal: Result<Option<RefusedByProvider>, ProbeTransportError>,
+    /// Observation locale attribuée de limitation 429 ; ne vaut jamais reprise durable.
+    pub rate_limited: Result<Option<RateLimited>, ProbeTransportError>,
+    /// Autre modèle que celui demandé lorsque le fournisseur en nomme un ; signal, non échec.
+    pub divergence: Result<Option<ModelDivergence>, ProbeTransportError>,
+}
+
 /// Broker result of one probe exchange.
 pub struct ProbeExecution {
     /// Actual broker response; an error may indicate an uncertain durable observation.
     pub receipt: Result<ActionReceipt, ActionBrokerError>,
-    /// Refusal the provider stated before generating (`400`/`401`/`403`/`404`/`413`/`415`/`422`),
-    /// if observed; a local observation, never raw provider body.
-    pub refusal: Result<Option<RefusedByProvider>, ProbeTransportError>,
-    /// Attributed local 429 rate-limit observation; it is not a durable retry grant.
-    pub rate_limited: Result<Option<RateLimited>, ProbeTransportError>,
-    /// Another model than the requested one, when the provider named one; a signal, not a failure.
-    pub divergence: Result<Option<ModelDivergence>, ProbeTransportError>,
+    /// Diagnostics locaux complémentaires de l'échange (refus, 429, divergence de modèle).
+    pub diagnostics: Box<ProbeExecutionDiagnostics>,
 }
 
 impl fmt::Debug for ProbeExecution {
@@ -368,9 +375,11 @@ pub async fn execute_remote_probe(
             .map_err(|_| ProbeTransportError::StagingUnavailable);
         Ok(ProbeExecution {
             receipt,
-            refusal,
-            rate_limited,
-            divergence,
+            diagnostics: Box::new(ProbeExecutionDiagnostics {
+                refusal,
+                rate_limited,
+                divergence,
+            }),
         })
     })
     .await
