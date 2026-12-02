@@ -2190,7 +2190,7 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
             json!({ "connector_account_id": g_acc.to_string(), "provider": "google_drive" }),
         ))
         .await,
-        ErrorCode::InvalidArgument,
+        ErrorCode::ContractViolation,
     );
     assert_eq!(disc_err.reason_code, Some(ReasonCode::ContractRejected));
 
