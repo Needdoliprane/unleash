@@ -504,7 +504,16 @@ fn validate_ancestors(
 
     validate_ancestor_links(subject_id, parent_id, target_project_id, ancestor_chain)?;
 
-    let chain_depth = ancestor_chain.len().saturating_add(1);
+    let tier_ancestors = match ancestor_chain.split_last() {
+        Some((last, prefix))
+            if is_global_n2_cap(subject_level, target_project_id, prefix, last) =>
+        {
+            prefix
+        }
+        _ => ancestor_chain,
+    };
+
+    let chain_depth = tier_ancestors.len().saturating_add(1);
     let total_depth = chain_depth.saturating_add(additional_descendant_depth);
     if immediate_parent.level == AgentLevel::N {
         return Err(HierarchyError::FourthLevelForbidden {
@@ -523,7 +532,7 @@ fn validate_ancestors(
     }
 
     let mut prev_rank = level_rank(subject_level);
-    for node in ancestor_chain {
+    for node in tier_ancestors {
         let anc_rank = level_rank(node.level);
         if anc_rank <= prev_rank {
             let child_lvl = if node.agent_id == parent_id {
@@ -540,6 +549,24 @@ fn validate_ancestors(
     }
 
     Ok(chain_depth)
+}
+
+fn is_global_n2_cap(
+    subject_level: AgentLevel,
+    subject_project_id: Option<ProjectId>,
+    prefix: &[AgentNode],
+    last: &AgentNode,
+) -> bool {
+    if last.level != AgentLevel::NPlus2
+        || last.project_id.is_some()
+        || last.organization_parent_id.is_some()
+    {
+        return false;
+    }
+    match prefix.last() {
+        Some(prev) => prev.level == AgentLevel::NPlus2 && prev.project_id.is_some(),
+        None => subject_level == AgentLevel::NPlus2 && subject_project_id.is_some(),
+    }
 }
 
 fn validate_ancestor_links(
@@ -851,6 +878,53 @@ mod tests {
         });
         assert!(matches!(
             deep_reparent,
+            Err(HierarchyError::FourthLevelForbidden { .. })
+        ));
+    }
+
+    #[test]
+    fn allows_global_n2_cap_above_project_n2_and_blocks_project_n2_stacking() {
+        let proj = ProjectId::from_u128(1);
+        let n2_global = node(1, AgentLevel::NPlus2, None, None);
+        let n2_proj = node(100, AgentLevel::NPlus2, Some(1), Some(proj));
+        let n1_proj = node(200, AgentLevel::NPlus1, Some(100), Some(proj));
+        let n0_proj = node(300, AgentLevel::N, Some(200), Some(proj));
+
+        let reparent_under_n1 = check(&HierarchyMutation::ReparentAgent {
+            agent: &n0_proj,
+            new_parent_id: id(200),
+            ancestor_chain: &[n1_proj.clone(), n2_proj, n2_global],
+            descendant_max_depth: 0,
+            child_levels: &[],
+        })
+        .unwrap();
+        assert_eq!(reparent_under_n1.depth, 3);
+
+        // Two project-scoped N+2 agents stacked directly remains forbidden.
+        let n2_other_proj = node(101, AgentLevel::NPlus2, None, Some(proj));
+        let n1_under_stacked = node(201, AgentLevel::NPlus1, Some(101), Some(proj));
+        let stacked = check(&HierarchyMutation::ReparentAgent {
+            agent: &n1_proj,
+            new_parent_id: id(101),
+            ancestor_chain: &[n2_other_proj],
+            descendant_max_depth: 1,
+            child_levels: &[AgentLevel::N],
+        });
+        assert!(matches!(stacked, Err(HierarchyError::InvalidParentRank { .. })));
+
+        let n0_stacked = check(&HierarchyMutation::ReparentAgent {
+            agent: &n0_proj,
+            new_parent_id: id(201),
+            ancestor_chain: &[
+                n1_under_stacked,
+                node(102, AgentLevel::NPlus2, Some(103), Some(proj)),
+                node(103, AgentLevel::NPlus2, None, Some(proj)),
+            ],
+            descendant_max_depth: 0,
+            child_levels: &[],
+        });
+        assert!(matches!(
+            n0_stacked,
             Err(HierarchyError::FourthLevelForbidden { .. })
         ));
     }

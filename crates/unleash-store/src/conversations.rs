@@ -2012,6 +2012,7 @@ fn baseline_reparent_check(snap: &ReparentCheckSnapshot) -> Result<(), StoreErro
             message: "impossible de rattacher un descendant sous un agent N".to_owned(),
         });
     }
+    let tier_ancestors = tier_ancestors_for_reparent(snap);
     let self_rank = agent_level_rank(&snap.agent.level)?;
     let mut prev_rank = self_rank;
     for anc in &snap.ancestor_chain {
@@ -2027,6 +2028,8 @@ fn baseline_reparent_check(snap: &ReparentCheckSnapshot) -> Result<(), StoreErro
                 message: format!("parent organisationnel {} retiré", anc.agent_id),
             });
         }
+    }
+    for anc in tier_ancestors {
         let anc_rank = agent_level_rank(&anc.level)?;
         if anc_rank <= prev_rank {
             return Err(StoreError::InvalidArgument {
@@ -2039,8 +2042,7 @@ fn baseline_reparent_check(snap: &ReparentCheckSnapshot) -> Result<(), StoreErro
         }
         prev_rank = anc_rank;
     }
-    if snap
-        .ancestor_chain
+    if tier_ancestors
         .len()
         .saturating_add(1)
         .saturating_add(snap.descendant_max_depth)
@@ -3069,6 +3071,26 @@ fn verify_reassignment_parent_tx(
         });
     }
     Ok(())
+}
+
+fn tier_ancestors_for_reparent(
+    snap: &ReparentCheckSnapshot,
+) -> &[crate::decisions::HierarchyAgentSnapshot] {
+    let Some((last, prefix)) = snap.ancestor_chain.split_last() else {
+        return snap.ancestor_chain.as_slice();
+    };
+    if last.level != "N+2" || last.project_id.is_some() || last.organization_parent_id.is_some() {
+        return snap.ancestor_chain.as_slice();
+    }
+    let caps_project_n2 = match prefix.last() {
+        Some(prev) => prev.level == "N+2" && prev.project_id.is_some(),
+        None => snap.agent.level == "N+2" && snap.agent.project_id.is_some(),
+    };
+    if caps_project_n2 {
+        prefix
+    } else {
+        snap.ancestor_chain.as_slice()
+    }
 }
 
 fn agent_level_rank(level: &str) -> Result<u8, StoreError> {
