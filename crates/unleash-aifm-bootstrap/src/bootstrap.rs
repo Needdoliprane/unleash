@@ -20,7 +20,7 @@ use unleash_domain::{
 };
 use unleash_platform::{
     MAX_UNIX_SOCKET_PATH_BYTES, SOCKET_FILENAME, assert_not_under_claude,
-    read_private_file_to_string, validate_unix_socket_path_len, write_private_file_atomic,
+    validate_unix_socket_path_len, write_private_file_atomic,
 };
 use unleash_protocol::dto::WorkflowVersionProjection;
 use unleash_protocol::workflow_validation::WorkflowValidationStatus;
@@ -43,6 +43,12 @@ use crate::wire::{
 
 /// Version de schéma du fichier d'état de reprise `0600`.
 const SCHEMA_BOOTSTRAP_STATE_V1: &str = "unleash.aifm-bootstrap-state.v1";
+
+/// Taille maximale du fichier d'état de reprise `0600` (`64 KiB`).
+const MAX_STATE_FILE_BYTES: usize = 64 * 1024;
+
+/// Nombre maximal de rejeux `/acknowledge` sur coupure avant persistance serveur (`/acknowledgement` = `409`).
+const MAX_PRE_COMMIT_DROP_REPLAYS: u32 = 1;
 
 /// Version de schéma de la sortie structurée `BootstrapOutcome`.
 pub const SCHEMA_BOOTSTRAP_OUTCOME_V1: &str = "unleash.aifm-bootstrap-outcome.v1";
@@ -342,6 +348,10 @@ pub async fn run_worker_bootstrap_with_options(
         });
     }
 
+    let probe_acknowledgement_first = existing_state
+        .as_ref()
+        .is_some_and(|s| s.ack_dispatched && !s.ack_confirmed);
+
     if let Some(ref state_path) = validated.daemon.state_file_path {
         let state = PersistedBootstrapState {
             schema_version: String::from(SCHEMA_BOOTSTRAP_STATE_V1),
@@ -372,6 +382,7 @@ pub async fn run_worker_bootstrap_with_options(
         &http_client,
         &ack_req,
         &read_req,
+        probe_acknowledgement_first,
         manifest.mission.expires_at,
         &options,
         &clock_now_secs,
@@ -459,13 +470,57 @@ async fn verify_daemon_ready(ipc: &mut UnleashClient, seed: Uuid) -> Result<(), 
     Ok(())
 }
 
+struct UnavailableStatus {
+    status: u16,
+    code: String,
+    retry_after_secs: Option<u64>,
+    operation: &'static str,
+}
+
+async fn wait_before_503_retry(
+    attempt: u32,
+    unavailable: UnavailableStatus,
+    expires_at: Option<i64>,
+    options: &BootstrapOptions,
+    clock_now_secs: &impl Fn() -> i64,
+) -> Result<(), BootstrapError> {
+    let max_attempts = options.max_503_retries.saturating_add(1);
+    if attempt >= max_attempts {
+        return Err(BootstrapError::AifmUnavailable {
+            attempts: attempt,
+            last_status: Some(unavailable.status),
+            code: Some(unavailable.code),
+            reason: format!("quota de retries 503 épuisé sur {}", unavailable.operation),
+        });
+    }
+    let wait_secs = unavailable
+        .retry_after_secs
+        .unwrap_or(1)
+        .clamp(1, options.max_retry_after_secs.max(1));
+    if let Some(deadline) = expires_at {
+        let wait_i64 = i64::try_from(wait_secs).unwrap_or(i64::MAX);
+        if clock_now_secs().saturating_add(wait_i64) >= deadline {
+            return Err(BootstrapError::AifmUnavailable {
+                attempts: attempt,
+                last_status: Some(unavailable.status),
+                code: Some(unavailable.code),
+                reason: format!(
+                    "échéance de mission atteinte pendant le backoff {}",
+                    unavailable.operation
+                ),
+            });
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+    Ok(())
+}
+
 async fn fetch_with_retry(
     client: &AifmHttpClient,
     req: &WorkerMissionRequest,
     options: &BootstrapOptions,
     clock_now_secs: &impl Fn() -> i64,
 ) -> Result<WorkerMissionManifest, BootstrapError> {
-    let max_attempts = options.max_503_retries.saturating_add(1);
     let mut attempt: u32 = 0;
     loop {
         attempt = attempt.saturating_add(1);
@@ -476,21 +531,19 @@ async fn fetch_with_retry(
                 code,
                 retry_after_secs,
             } => {
-                if attempt >= max_attempts {
-                    return Err(BootstrapError::AifmUnavailable {
-                        attempts: attempt,
-                        last_status: Some(status),
-                        code: Some(code),
-                        reason: String::from(
-                            "quota de retries 503 épuisé lors de /fetch avant toute application",
-                        ),
-                    });
-                }
-                let wait_secs = retry_after_secs
-                    .unwrap_or(1)
-                    .clamp(1, options.max_retry_after_secs.max(1));
-                let _now = clock_now_secs();
-                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                wait_before_503_retry(
+                    attempt,
+                    UnavailableStatus {
+                        status,
+                        code,
+                        retry_after_secs,
+                        operation: "/fetch",
+                    },
+                    None,
+                    options,
+                    clock_now_secs,
+                )
+                .await?;
             }
         }
     }
@@ -943,18 +996,81 @@ async fn send_checked_command(
     Ok(receipt)
 }
 
-async fn acknowledge_with_recovery(
+enum ReadAckOutcome {
+    Recovered(Box<WorkerAcknowledgementReceipt>),
+    NotRecordedYet,
+}
+
+async fn read_acknowledgement_with_retry(
     client: &AifmHttpClient,
-    ack_req: &WorkerAcknowledgementRequest,
     read_req: &WorkerAcknowledgementReadRequest,
     expires_at: i64,
     options: &BootstrapOptions,
     clock_now_secs: &impl Fn() -> i64,
-) -> Result<(WorkerAcknowledgementReceipt, bool), BootstrapError> {
-    let max_attempts = options.max_503_retries.saturating_add(1);
+) -> Result<ReadAckOutcome, BootstrapError> {
     let mut attempt: u32 = 0;
     loop {
         attempt = attempt.saturating_add(1);
+        match client.read_acknowledgement_attempt(read_req).await {
+            Ok(EndpointOutcome::Ok(receipt)) => {
+                return Ok(ReadAckOutcome::Recovered(Box::new(receipt)));
+            }
+            Ok(EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
+            }) => {
+                wait_before_503_retry(
+                    attempt,
+                    UnavailableStatus {
+                        status,
+                        code,
+                        retry_after_secs,
+                        operation: "/acknowledgement",
+                    },
+                    Some(expires_at),
+                    options,
+                    clock_now_secs,
+                )
+                .await?;
+            }
+            Err(BootstrapError::AifmConflict { .. }) => {
+                return Ok(ReadAckOutcome::NotRecordedYet);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn acknowledge_with_recovery(
+    client: &AifmHttpClient,
+    ack_req: &WorkerAcknowledgementRequest,
+    read_req: &WorkerAcknowledgementReadRequest,
+    probe_acknowledgement_first: bool,
+    expires_at: i64,
+    options: &BootstrapOptions,
+    clock_now_secs: &impl Fn() -> i64,
+) -> Result<(WorkerAcknowledgementReceipt, bool), BootstrapError> {
+    if probe_acknowledgement_first
+        && let ReadAckOutcome::Recovered(receipt) =
+            read_acknowledgement_with_retry(client, read_req, expires_at, options, clock_now_secs)
+                .await?
+    {
+        return Ok((*receipt, true));
+    }
+
+    if clock_now_secs() >= expires_at {
+        return Err(BootstrapError::AifmRejected {
+            status: 403,
+            code: String::from("MISSION_EXPIRED_BEFORE_ACK"),
+            retryable: false,
+            retry_after_secs: None,
+        });
+    }
+
+    let mut availability_attempts: u32 = 0;
+    let mut drop_replays: u32 = 0;
+    loop {
         match client.acknowledge_attempt(ack_req).await {
             Ok(EndpointOutcome::Ok(receipt)) => return Ok((receipt, false)),
             Ok(EndpointOutcome::Unavailable {
@@ -962,64 +1078,52 @@ async fn acknowledge_with_recovery(
                 code,
                 retry_after_secs,
             }) => {
-                if attempt >= max_attempts {
-                    return Err(BootstrapError::AifmUnavailable {
-                        attempts: attempt,
-                        last_status: Some(status),
-                        code: Some(code),
-                        reason: String::from("quota de retries 503 épuisé sur /acknowledge"),
-                    });
-                }
-                let wait_secs = retry_after_secs
-                    .unwrap_or(1)
-                    .clamp(1, options.max_retry_after_secs.max(1));
-                if clock_now_secs().saturating_add(i64::try_from(wait_secs).unwrap_or(i64::MAX))
-                    >= expires_at
-                {
-                    return Err(BootstrapError::AifmUnavailable {
-                        attempts: attempt,
-                        last_status: Some(status),
-                        code: Some(code),
-                        reason: String::from(
-                            "échéance de mission atteinte pendant le backoff /acknowledge",
-                        ),
-                    });
-                }
-                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
-            }
-            Err(BootstrapError::HttpTransport {
-                timed_out: true, ..
-            }) => {
-                // Perte de réponse ou coupure après envoi : relire le reçu avec le même couple
-                // (mission_id, attempt_id) sans jamais régénérer un nouvel acknowledgement_id.
-                match client.read_acknowledgement_attempt(read_req).await {
-                    Ok(EndpointOutcome::Ok(receipt)) => return Ok((receipt, true)),
-                    Err(BootstrapError::AifmConflict { .. }) if attempt < max_attempts => {
-                        // Le serveur n'avait pas encore persisté l'acquittement avant coupure :
-                        // rejouer /acknowledge avec le même acknowledgement_id déterministe.
-                    }
-                    Ok(EndpointOutcome::Unavailable {
+                availability_attempts = availability_attempts.saturating_add(1);
+                wait_before_503_retry(
+                    availability_attempts,
+                    UnavailableStatus {
                         status,
                         code,
                         retry_after_secs,
-                    }) if attempt < max_attempts => {
-                        let wait_secs = retry_after_secs
-                            .unwrap_or(1)
-                            .clamp(1, options.max_retry_after_secs.max(1));
-                        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
-                        let _ = (status, code);
+                        operation: "/acknowledge",
+                    },
+                    Some(expires_at),
+                    options,
+                    clock_now_secs,
+                )
+                .await?;
+            }
+            Err(
+                err @ BootstrapError::HttpTransport {
+                    timed_out: true, ..
+                },
+            ) => {
+                // Perte de réponse ou coupure après envoi : relire le reçu avec le même couple
+                // (mission_id, attempt_id) sans jamais régénérer un nouvel acknowledgement_id.
+                match read_acknowledgement_with_retry(
+                    client,
+                    read_req,
+                    expires_at,
+                    options,
+                    clock_now_secs,
+                )
+                .await?
+                {
+                    ReadAckOutcome::Recovered(receipt) => return Ok((*receipt, true)),
+                    ReadAckOutcome::NotRecordedYet => {
+                        if drop_replays >= MAX_PRE_COMMIT_DROP_REPLAYS {
+                            return Err(err);
+                        }
+                        if clock_now_secs() >= expires_at {
+                            return Err(BootstrapError::AifmRejected {
+                                status: 403,
+                                code: String::from("MISSION_EXPIRED_BEFORE_ACK"),
+                                retryable: false,
+                                retry_after_secs: None,
+                            });
+                        }
+                        drop_replays = drop_replays.saturating_add(1);
                     }
-                    Ok(EndpointOutcome::Unavailable { status, code, .. }) => {
-                        return Err(BootstrapError::AifmUnavailable {
-                            attempts: attempt,
-                            last_status: Some(status),
-                            code: Some(code),
-                            reason: String::from(
-                                "relecture /acknowledgement indisponible après perte de réponse",
-                            ),
-                        });
-                    }
-                    Err(err) => return Err(err),
                 }
             }
             Err(err) => return Err(err),
@@ -1099,10 +1203,9 @@ fn load_existing_state(
     attempt_id: Uuid,
 ) -> Result<Option<PersistedBootstrapState>, BootstrapError> {
     assert_not_under_claude(path)?;
-    let Some(content) = read_private_file_to_string(path)? else {
+    let Some(content) = read_verified_private_state_file(path)? else {
         return Ok(None);
     };
-    enforce_mode_0600(path)?;
     let parsed: PersistedBootstrapState =
         from_json_str_strict(&content).map_err(|err| BootstrapError::StatePersistence {
             path: path.display().to_string(),
@@ -1127,20 +1230,110 @@ fn load_existing_state(
     Ok(Some(parsed))
 }
 
-fn enforce_mode_0600(path: &Path) -> Result<(), BootstrapError> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let meta = std::fs::symlink_metadata(path).map_err(|err| BootstrapError::StatePersistence {
-        path: path.display().to_string(),
-        reason: format!("métadonnées state_file_path illisibles : {err}"),
-    })?;
-    let mode = meta.permissions().mode() & 0o7777;
-    if mode != 0o600 {
+#[cfg(unix)]
+fn read_verified_private_state_file(path: &Path) -> Result<Option<String>, BootstrapError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::Errno;
+
+    let fd = match open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => {
+            return Err(BootstrapError::StatePersistence {
+                path: path.display().to_string(),
+                reason: String::from("lien symbolique refusé sur state_file_path"),
+            });
+        }
+        Err(errno) => {
+            return Err(BootstrapError::StatePersistence {
+                path: path.display().to_string(),
+                reason: format!(
+                    "ouverture O_NOFOLLOW de state_file_path impossible : {}",
+                    std::io::Error::from(errno)
+                ),
+            });
+        }
+    };
+
+    let file = std::fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|err| BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("fstat state_file_path impossible : {err}"),
+        })?;
+    if !meta.is_file() {
         return Err(BootstrapError::StatePersistence {
             path: path.display().to_string(),
-            reason: format!("permissions attendues 0600 sur state_file_path, observées {mode:04o}"),
+            reason: String::from("state_file_path doit être un fichier régulier"),
         });
     }
-    Ok(())
+    let expected_uid = unleash_platform::effective_uid();
+    if meta.uid() != expected_uid {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!(
+                "propriétaire state_file_path invalide : attendu UID {expected_uid}, observé {}",
+                meta.uid()
+            ),
+        });
+    }
+    let raw_mode = meta.permissions().mode();
+    let mode_perm = raw_mode & 0o777;
+    let mode_full = raw_mode & 0o7777;
+    if mode_perm != 0o600 || mode_full != 0o600 {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!(
+                "permissions attendues 0600 sur state_file_path, observées {mode_full:04o}"
+            ),
+        });
+    }
+    let max_u64 = u64::try_from(MAX_STATE_FILE_BYTES).unwrap_or(u64::MAX);
+    if meta.len() > max_u64 {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!(
+                "state_file_path dépasse le plafond de {MAX_STATE_FILE_BYTES} octets ({})",
+                meta.len()
+            ),
+        });
+    }
+
+    let mut bytes = Vec::new();
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("lecture bornée state_file_path impossible : {err}"),
+        })?;
+    if bytes.len() > MAX_STATE_FILE_BYTES {
+        return Err(BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("state_file_path dépasse le plafond de {MAX_STATE_FILE_BYTES} octets"),
+        });
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|err| BootstrapError::StatePersistence {
+            path: path.display().to_string(),
+            reason: format!("state_file_path non UTF-8 : {err}"),
+        })
+}
+
+#[cfg(not(unix))]
+fn read_verified_private_state_file(path: &Path) -> Result<Option<String>, BootstrapError> {
+    Err(BootstrapError::StatePersistence {
+        path: path.display().to_string(),
+        reason: String::from("persistance POSIX 0600 non prise en charge hors Unix"),
+    })
 }
 
 fn persist_state_file(path: &Path, state: &PersistedBootstrapState) -> Result<(), BootstrapError> {
@@ -1277,5 +1470,66 @@ mod tests {
             extract_and_verify_workflow_version(r#"{"workflow_id":"abc","version":0}"#, "abc")
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_existing_state_enforces_nofollow_uid_0600_and_size_before_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use unleash_testkit::local_test_dir;
+
+        let dir = local_test_dir("aifm-state-fstat").unwrap();
+        let mission_id = Uuid::from_u128(0xAA01);
+        let attempt_id = Uuid::from_u128(0xBB01);
+        let admission_id = Uuid::from_u128(0xCC01);
+        let ack_id = Uuid::from_u128(0xDD01);
+
+        let missing = dir.path().join("missing-state.json");
+        assert!(
+            load_existing_state(&missing, mission_id, attempt_id)
+                .unwrap()
+                .is_none()
+        );
+
+        let state = PersistedBootstrapState {
+            schema_version: String::from(SCHEMA_BOOTSTRAP_STATE_V1),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            admission_id: admission_id.hyphenated().to_string(),
+            acknowledgement_id: ack_id.hyphenated().to_string(),
+            ack_dispatched: true,
+            ack_confirmed: false,
+            report: None,
+        };
+        let state_path = dir.path().join("state.json");
+        persist_state_file(&state_path, &state).unwrap();
+        let loaded = load_existing_state(&state_path, mission_id, attempt_id)
+            .unwrap()
+            .expect("valid state loaded");
+        assert!(loaded.ack_dispatched && !loaded.ack_confirmed);
+
+        // Symlink refusé via O_NOFOLLOW même vers un fichier 0600 légitime.
+        let symlink_path = dir.path().join("state-link.json");
+        std::os::unix::fs::symlink(&state_path, &symlink_path).unwrap();
+        assert!(matches!(
+            load_existing_state(&symlink_path, mission_id, attempt_id).unwrap_err(),
+            BootstrapError::StatePersistence { .. }
+        ));
+
+        // Permissions 0644 refusées avant lecture.
+        std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load_existing_state(&state_path, mission_id, attempt_id).unwrap_err(),
+            BootstrapError::StatePersistence { .. }
+        ));
+
+        // Taille > 64 KiB refusée sur fstat avant allocation/lecture complète.
+        let oversized = dir.path().join("oversized.json");
+        std::fs::write(&oversized, vec![b' '; MAX_STATE_FILE_BYTES + 1]).unwrap();
+        std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            load_existing_state(&oversized, mission_id, attempt_id).unwrap_err(),
+            BootstrapError::StatePersistence { .. }
+        ));
     }
 }

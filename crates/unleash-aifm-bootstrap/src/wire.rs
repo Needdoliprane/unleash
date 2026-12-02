@@ -409,9 +409,11 @@ impl VerifiedAssignment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifiedWorkloadIdentity {
-    /// Émetteur du jeton / de l'identité workload.
+    /// Émetteur du jeton / de l'identité workload (`1..=512`).
+    #[serde(deserialize_with = "deserialize_workload_identity_field")]
     pub issuer: String,
-    /// Sujet authentifié (ex. `ServiceAccount`).
+    /// Sujet authentifié (ex. `ServiceAccount`, `1..=512`).
+    #[serde(deserialize_with = "deserialize_workload_identity_field")]
     pub subject: String,
     /// UUID du tenant associé.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
@@ -769,6 +771,20 @@ where
     Ok(raw)
 }
 
+fn deserialize_workload_identity_field<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    let char_len = raw.chars().count();
+    if char_len == 0 || char_len > 512 {
+        return Err(de::Error::custom(
+            "issuer et subject doivent contenir entre 1 et 512 caractères",
+        ));
+    }
+    Ok(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -845,5 +861,105 @@ mod tests {
         );
         let tampered = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
         assert!(verify_sha256_header(HEADER_MANIFEST_SHA256, &[tampered], body).is_err());
+    }
+
+    #[test]
+    fn base64_rejects_unpadded_and_non_canonical_trailing_bits() {
+        let two_bytes = b"{}";
+        let digest = prefixed_sha256(two_bytes);
+        let build_manifest = |b64: &str| {
+            serde_json::json!({
+                "schema_version": SCHEMA_MANIFEST_V1,
+                "mission": {
+                    "mission_id": "11111111-1111-4111-8111-111111111111",
+                    "tenant_id": "00000001-abcd-4abc-8123-000000000001",
+                    "project_id": "00000002-abcd-4abc-8123-000000000001",
+                    "run_id": "00000003-abcd-4abc-8123-000000000001",
+                    "attempt_id": "22222222-2222-4222-8222-222222222222",
+                    "generation": 1,
+                    "workflow": "abc",
+                    "revision": 7,
+                    "installation_id": "00000004-abcd-4abc-8123-000000000001",
+                    "policy_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "image_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "expires_at": 1_893_456_000
+                },
+                "workflow": {
+                    "name": "abc",
+                    "revision": 7,
+                    "digest": digest,
+                    "content_base64": b64,
+                    "published_by": "00000008-abcd-4abc-8123-000000000001"
+                },
+                "admission_id": "44444444-4444-4444-8444-444444444444"
+            })
+            .to_string()
+        };
+
+        let valid = decode_manifest_strict(build_manifest("e30=").as_bytes()).unwrap();
+        assert_eq!(valid.decode_and_verify_workflow_utf8().unwrap().0, "{}");
+
+        // Sans padding `=` -> refusé.
+        let unpadded = decode_manifest_strict(build_manifest("e30").as_bytes()).unwrap();
+        assert!(matches!(
+            unpadded.decode_and_verify_workflow_utf8().unwrap_err(),
+            BootstrapError::IntegrityViolation { .. }
+        ));
+
+        // Bits de queue non canoniques (`e31=` au lieu de `e30=`) -> refusé.
+        let non_canonical = decode_manifest_strict(build_manifest("e31=").as_bytes()).unwrap();
+        assert!(matches!(
+            non_canonical.decode_and_verify_workflow_utf8().unwrap_err(),
+            BootstrapError::IntegrityViolation { .. }
+        ));
+    }
+
+    #[test]
+    fn workload_identity_rejects_empty_or_overlong_issuer_and_subject() {
+        let base_identity = |issuer: &str, subject: &str| {
+            serde_json::json!({
+                "issuer": issuer,
+                "subject": subject,
+                "tenant_id": "00000001-abcd-4abc-8123-000000000001",
+                "installation_id": "00000004-abcd-4abc-8123-000000000001",
+                "instance_id": "pod-one"
+            })
+        };
+
+        assert!(
+            serde_json::from_value::<VerifiedWorkloadIdentity>(base_identity(
+                &"i".repeat(512),
+                &"s".repeat(512),
+            ))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<VerifiedWorkloadIdentity>(base_identity(
+                "",
+                "system:serviceaccount:ns:sa",
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<VerifiedWorkloadIdentity>(base_identity(
+                "https://issuer.example.invalid",
+                "",
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<VerifiedWorkloadIdentity>(base_identity(
+                &"i".repeat(513),
+                "system:serviceaccount:ns:sa",
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<VerifiedWorkloadIdentity>(base_identity(
+                "https://issuer.example.invalid",
+                &"s".repeat(513),
+            ))
+            .is_err()
+        );
     }
 }

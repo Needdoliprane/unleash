@@ -130,7 +130,7 @@ c12cf528f88e01d378db100e1305361faa4fc65ff49f47a122398ab268dfa24f  .claude/archit
 f31af798bcabf9ce4883f246c26aeeb09533bf2380b0b7a54f814953780042fa  .claude/architecture/adr/ADR-20-contribution-signoff.md
 67ddcadb72fe1682b2b9b6f2d882fd14c54d4e659099fe2645ec70da3be8cca9  .claude/architecture/adr/ADR-21-mysql-persistence.md
 5133724076cec8afa03dcb923bb4895d7da54a70a052ddb237820b5810c6411b  .claude/architecture/adr/ADR-23-current-database-schema.md
-7752f2a2519b8f11468c2c88bb36495eb2e3cf53ec61e1a4d7352be0d272a583  .claude/architecture/adr/ADR-24-aifm-worker-pull.md
+dd7694bbddaebc1dfcffc81de04f456ee8f0cce4a4eb4553cd904de432c82e3b  .claude/architecture/adr/ADR-24-aifm-worker-pull.md
 b10b4d70e7905935359a040ff543221c3c966391754fa6445e5dd5bdfaeedfd0  .claude/architecture/adr/README.md
 ff8d58cd8af7133dc77115acbcc6689bbb6a954f99c0f84aa1263d87ae1a307c  .claude/architecture/automation-artifact-model.md
 103957ea6a997435aad0f73e103e0bc92a2916836a964d8f57292bb2855cef57  .claude/architecture/automation-execution-profile.md
@@ -207,7 +207,7 @@ ef70c3e669fff22384a91b767449f98b0890239eee75e8a7a9d2e4491178c2ea  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 5aa74974ad08d692ab280ebd803760d01c142060a36267ada50271dfbd8da0ab  .claude/catalog/design-catalog.json
 1e4a0c8bd8f28506eb5c5f42b4fd6e31e09b519feb71b4d5c06c30c4ed4ccb92  .claude/catalog/operations.json
-98a16fad8df0cd6e1be32ff33b63da0459c67fa55a60667388bca477d74a53e1  .claude/catalog/package-manifest.json
+1305bab874b2dfe1f10d3237e7dfc9635533c5341008f1aaa0f872998c4eb6f1  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -501,7 +501,7 @@ e825345899a6460a1c376cb5fbd0ad20ab3956ec5db3b546d8b1a969fef87aac  .claude/schema
 32eacb3fd5cc6e69c56d351951a865b229fbd0ced86f8ddab80a4569ff32888f  .claude/specs/acceptance-criteria.md
 341b352280c4e1f1e9558430e98d4feb1d9021922c77a581412b03f0d07f5bf5  .claude/specs/agent-hierarchy.md
 7e0060d02b2539a4ddf3dbfb74cb12eb77e3a023a47af044014655c7e62223b8  .claude/specs/ai-guard.md
-d1684b6e9e2b45a92538c4218b5f1933f71a21e911f0bfefa9bfd99388263c30  .claude/specs/aifm-worker-pull.md
+63302fe6a32501719c1e6f950b515d79ea5d5dd2b1226107d370848845708bf0  .claude/specs/aifm-worker-pull.md
 466ab2cc0783325dceedc32b4f7769466f874c7cdccc35b0e3fc0538636a8665  .claude/specs/browser-automation.md
 b4f291dccc42c24554464a78a39b10205bda9ce994299797c0b4981f8893258f  .claude/specs/connectors.md
 468691223b134c5f9add7aa6a402d1ed989d6897155c95435d23b6392c16e781  .claude/specs/contract-enforcement.md

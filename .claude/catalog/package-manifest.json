@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "3615b1f486c4d6cf6321f03ab96bbdcf1a365bf770be48321249e959328abebd",
+  "source_tree_digest": "f2604c251e763c00c74dff7f105df40499422dcc395144e41112ab11f631e41f",
   "files": [
     {
       "path": "INDEX.md",
@@ -306,8 +306,8 @@
     },
     {
       "path": "architecture/adr/ADR-24-aifm-worker-pull.md",
-      "sha256": "7752f2a2519b8f11468c2c88bb36495eb2e3cf53ec61e1a4d7352be0d272a583",
-      "bytes": 4750,
+      "sha256": "dd7694bbddaebc1dfcffc81de04f456ee8f0cce4a4eb4553cd904de432c82e3b",
+      "bytes": 4808,
       "media_type": "text/markdown"
     },
     {
@@ -2526,8 +2526,8 @@
     },
     {
       "path": "specs/aifm-worker-pull.md",
-      "sha256": "d1684b6e9e2b45a92538c4218b5f1933f71a21e911f0bfefa9bfd99388263c30",
-      "bytes": 7406,
+      "sha256": "63302fe6a32501719c1e6f950b515d79ea5d5dd2b1226107d370848845708bf0",
+      "bytes": 8385,
       "media_type": "text/markdown"
     },
     {

@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, RETRY_AFTER};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER,
+};
 use reqwest::{Certificate, Client, Identity, StatusCode};
 use unleash_platform::redact_url_for_audit;
 use zeroize::Zeroizing;
@@ -25,6 +27,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Résultat d'un appel POST à AIFM C12 distinguant le succès, un `503` réessayable et un refus.
+#[derive(Debug)]
 pub(crate) enum EndpointOutcome<T> {
     Ok(T),
     Unavailable {
@@ -272,8 +275,7 @@ impl AifmHttpClient {
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, content_len);
         if let Some(ref token) = self.bearer_token {
-            let auth_header = Zeroizing::new(format!("Bearer {}", token.as_str()));
-            builder = builder.header(AUTHORIZATION, auth_header.as_str());
+            builder = builder.header(AUTHORIZATION, build_sensitive_bearer_header(token)?);
         }
         let mut response =
             builder
@@ -290,49 +292,91 @@ impl AifmHttpClient {
         let headers = response.headers().clone();
 
         if status == StatusCode::OK {
-            let raw = read_bounded_response(&mut response, max_success_bytes, operation).await?;
+            let raw = read_bounded_response(
+                &mut response,
+                max_success_bytes,
+                operation,
+                false,
+                &self.base_origin,
+            )
+            .await?;
             let header_strs = collect_header_values(&headers, sha_header_name)?;
             verify_sha256_header(sha_header_name, &header_strs, &raw)?;
             return Ok(EndpointOutcome::Ok(raw));
         }
 
-        let err_bytes = read_bounded_response(&mut response, MAX_REQUEST_BYTES, operation).await?;
-        let parsed_err = decode_error_strict(&err_bytes).ok();
-        let retry_after_secs = parse_retry_after(&headers);
-        let code = parsed_err
-            .as_ref()
-            .map_or_else(|| format!("HTTP_{}", status.as_u16()), |e| e.code.clone());
-        let retryable = parsed_err
-            .as_ref()
-            .map_or(status == StatusCode::SERVICE_UNAVAILABLE, |e| e.retryable);
+        let err_bytes = read_bounded_response(
+            &mut response,
+            MAX_REQUEST_BYTES,
+            operation,
+            true,
+            &self.base_origin,
+        )
+        .await?;
+        classify_error_response(operation, status, &headers, &err_bytes)
+    }
+}
 
-        if status == StatusCode::SERVICE_UNAVAILABLE {
-            return Ok(EndpointOutcome::Unavailable {
-                status: status.as_u16(),
-                code,
-                retry_after_secs,
-            });
+fn build_sensitive_bearer_header(token: &Zeroizing<String>) -> Result<HeaderValue, BootstrapError> {
+    let auth_header = Zeroizing::new(format!("Bearer {}", token.as_str()));
+    let mut header_val = HeaderValue::from_str(auth_header.as_str()).map_err(|_| {
+        BootstrapError::ConfigValidation {
+            reason: String::from("jeton porteur incompatible avec un en-tête HTTP Authorization"),
         }
-        if status == StatusCode::CONFLICT {
-            return Err(BootstrapError::AifmConflict {
-                status: status.as_u16(),
-                code,
-                reason: format!("conflit signalé sur '{operation}'"),
-            });
-        }
-        Err(BootstrapError::AifmRejected {
+    })?;
+    header_val.set_sensitive(true);
+    Ok(header_val)
+}
+
+fn classify_error_response<T>(
+    operation: &'static str,
+    status: StatusCode,
+    headers: &HeaderMap,
+    err_bytes: &[u8],
+) -> Result<EndpointOutcome<T>, BootstrapError> {
+    let parsed_err = if err_bytes.is_empty() {
+        None
+    } else {
+        decode_error_strict(err_bytes).ok()
+    };
+    let retry_after_secs = parse_retry_after(headers);
+    let code = parsed_err
+        .as_ref()
+        .map_or_else(|| format!("HTTP_{}", status.as_u16()), |e| e.code.clone());
+    let retryable = parsed_err.as_ref().is_some_and(|e| e.retryable);
+    let is_retryable_503 = status == StatusCode::SERVICE_UNAVAILABLE
+        && parsed_err
+            .as_ref()
+            .is_some_and(|e| e.code == "MISSION_UNAVAILABLE" || e.retryable);
+
+    if is_retryable_503 {
+        return Ok(EndpointOutcome::Unavailable {
             status: status.as_u16(),
             code,
-            retryable,
             retry_after_secs,
-        })
+        });
     }
+    if status == StatusCode::CONFLICT {
+        return Err(BootstrapError::AifmConflict {
+            status: status.as_u16(),
+            code,
+            reason: format!("conflit signalé sur '{operation}'"),
+        });
+    }
+    Err(BootstrapError::AifmRejected {
+        status: status.as_u16(),
+        code,
+        retryable,
+        retry_after_secs,
+    })
 }
 
 async fn read_bounded_response(
     response: &mut reqwest::Response,
     max_bytes: usize,
     operation: &'static str,
+    allow_empty: bool,
+    base_origin: &str,
 ) -> Result<Vec<u8>, BootstrapError> {
     let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if let Some(len) = response.content_length()
@@ -351,7 +395,7 @@ async fn read_bounded_response(
         .map_err(|err| BootstrapError::HttpTransport {
             operation,
             timed_out: true,
-            reason: format!("lecture interrompue de la réponse HTTP : {err}"),
+            reason: sanitize_reqwest_error(&err, base_origin),
         })?
     {
         if out.len().saturating_add(chunk.len()) > max_bytes {
@@ -361,16 +405,9 @@ async fn read_bounded_response(
         }
         out.extend_from_slice(&chunk);
     }
-    if out.is_empty() {
-        if operation == "acknowledge" {
-            return Err(BootstrapError::HttpTransport {
-                operation,
-                timed_out: true,
-                reason: String::from("réponse HTTP vide après envoi sur /acknowledge"),
-            });
-        }
+    if out.is_empty() && !allow_empty {
         return Err(BootstrapError::IntegrityViolation {
-            reason: format!("réponse HTTP '{operation}' vide"),
+            reason: format!("réponse HTTP 200 '{operation}' vide"),
         });
     }
     Ok(out)
@@ -410,4 +447,92 @@ fn sanitize_reqwest_error(err: &reqwest::Error, base_origin: &str) -> String {
         return format!("connexion HTTPS mTLS impossible vers {redacted_origin}");
     }
     format!("erreur réseau ou perte de réponse envers {redacted_origin}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_header_is_marked_sensitive_and_hidden_in_debug() {
+        let token = Zeroizing::new(String::from("top-secret-jwt-value"));
+        let val = build_sensitive_bearer_header(&token).unwrap();
+        assert!(val.is_sensitive());
+        let dbg = format!("{val:?}");
+        assert!(!dbg.contains("top-secret-jwt-value"));
+        assert!(dbg.contains("Sensitive"));
+    }
+
+    #[test]
+    fn empty_403_409_503_and_non_retryable_503_are_classified_cleanly() {
+        let headers = HeaderMap::new();
+
+        let err_403 =
+            classify_error_response::<()>("acknowledge", StatusCode::FORBIDDEN, &headers, &[])
+                .unwrap_err();
+        assert!(matches!(
+            err_403,
+            BootstrapError::AifmRejected {
+                status: 403,
+                retryable: false,
+                ..
+            }
+        ));
+
+        let err_409 =
+            classify_error_response::<()>("acknowledge", StatusCode::CONFLICT, &headers, &[])
+                .unwrap_err();
+        assert!(matches!(
+            err_409,
+            BootstrapError::AifmConflict { status: 409, .. }
+        ));
+
+        let err_empty_503 =
+            classify_error_response::<()>("fetch", StatusCode::SERVICE_UNAVAILABLE, &headers, &[])
+                .unwrap_err();
+        assert!(matches!(
+            err_empty_503,
+            BootstrapError::AifmRejected {
+                status: 503,
+                retryable: false,
+                ..
+            }
+        ));
+
+        let non_retry_body = br#"{"schema_version":"aifm.worker-mission-error.v1","code":"GATEWAY_DISABLED","retryable":false}"#;
+        let err_json_503 = classify_error_response::<()>(
+            "fetch",
+            StatusCode::SERVICE_UNAVAILABLE,
+            &headers,
+            non_retry_body,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_json_503,
+            BootstrapError::AifmRejected {
+                status: 503,
+                retryable: false,
+                ..
+            }
+        ));
+
+        let mut retry_headers = HeaderMap::new();
+        retry_headers.insert(RETRY_AFTER, HeaderValue::from_static("3"));
+        let ok_503 = br#"{"schema_version":"aifm.worker-mission-error.v1","code":"MISSION_UNAVAILABLE","retryable":true}"#;
+        let outcome = classify_error_response::<()>(
+            "fetch",
+            StatusCode::SERVICE_UNAVAILABLE,
+            &retry_headers,
+            ok_503,
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            EndpointOutcome::Unavailable {
+                status: 503,
+                retry_after_secs: Some(3),
+                ..
+            }
+        ));
+    }
 }

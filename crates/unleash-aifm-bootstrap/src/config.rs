@@ -361,18 +361,25 @@ impl AifmBootstrapConfig {
     }
 
     fn load_trust_material(&self) -> Result<LoadedTrustMaterial, BootstrapError> {
-        let server_ca_pem =
-            read_bounded_bytes_file(&self.server_ca_pem_path, MAX_PEM_FILE_BYTES, "read_ca_pem")?;
-        let cert_pem = Zeroizing::new(read_bounded_bytes_file(
+        let mut server_ca_buf = read_bounded_bytes_checked(
+            &self.server_ca_pem_path,
+            MAX_PEM_FILE_BYTES,
+            "read_ca_pem",
+            false,
+        )?;
+        let server_ca_pem = std::mem::take(&mut *server_ca_buf);
+        let cert_pem = read_bounded_bytes_checked(
             &self.client_cert_pem_path,
             MAX_PEM_FILE_BYTES,
             "read_client_cert_pem",
-        )?);
-        let key_pem = Zeroizing::new(read_bounded_bytes_file(
+            false,
+        )?;
+        let key_pem = read_bounded_bytes_checked(
             &self.client_key_pem_path,
             MAX_PEM_FILE_BYTES,
             "read_client_key_pem",
-        )?);
+            true,
+        )?;
         let client_identity_pem = combine_cert_and_key_pem(&cert_pem, &key_pem);
 
         let bearer_token = match self.bearer_token_path {
@@ -540,12 +547,40 @@ fn combine_cert_and_key_pem(cert_pem: &[u8], key_pem: &[u8]) -> Zeroizing<Vec<u8
     combined
 }
 
-fn read_bounded_bytes_file(
+fn open_bounded_regular_file(path: &Path, op: &'static str) -> Result<File, BootstrapError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|err| BootstrapError::Io {
+            operation: op,
+            path: path.display().to_string(),
+            source: std::io::Error::from(err),
+        })?;
+        Ok(File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path).map_err(|source| BootstrapError::Io {
+            operation: op,
+            path: path.display().to_string(),
+            source,
+        })
+    }
+}
+
+fn read_bounded_bytes_checked(
     path: &Path,
     max_bytes: usize,
     op: &'static str,
-) -> Result<Vec<u8>, BootstrapError> {
-    let meta = std::fs::metadata(path).map_err(|source| BootstrapError::Io {
+    require_private_secret: bool,
+) -> Result<Zeroizing<Vec<u8>>, BootstrapError> {
+    let file = open_bounded_regular_file(path, op)?;
+    let meta = file.metadata().map_err(|source| BootstrapError::Io {
         operation: op,
         path: path.display().to_string(),
         source,
@@ -555,15 +590,35 @@ fn read_bounded_bytes_file(
             reason: format!("'{}' doit être un fichier régulier", path.display()),
         });
     }
-    let file = File::open(path).map_err(|source| BootstrapError::Io {
-        operation: op,
-        path: path.display().to_string(),
-        source,
-    })?;
-    let mut buf = Vec::new();
-    let limit = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
+    #[cfg(unix)]
+    if require_private_secret {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o027) != 0 {
+            return Err(BootstrapError::ConfigValidation {
+                reason: format!(
+                    "permissions trop larges ({mode:04o}) sur le fichier secret '{}' \
+                     (écriture groupe et tout accès public interdits)",
+                    path.display()
+                ),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_private_secret;
+
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() == 0 || meta.len() > max_u64 {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!(
+                "fichier '{}' vide ou supérieur à {max_bytes} octets",
+                path.display()
+            ),
+        });
+    }
+
+    let mut buf = Zeroizing::new(Vec::new());
+    let limit = max_u64.saturating_add(1);
     file.take(limit)
         .read_to_end(&mut buf)
         .map_err(|source| BootstrapError::Io {
@@ -587,54 +642,29 @@ fn read_bounded_utf8_file(
     max_bytes: usize,
     op: &'static str,
 ) -> Result<String, BootstrapError> {
-    let bytes = read_bounded_bytes_file(path, max_bytes, op)?;
-    String::from_utf8(bytes).map_err(|_| BootstrapError::ConfigValidation {
+    let mut bytes = read_bounded_bytes_checked(path, max_bytes, op, false)?;
+    String::from_utf8(std::mem::take(&mut *bytes)).map_err(|_| BootstrapError::ConfigValidation {
         reason: format!("fichier '{}' non UTF-8", path.display()),
     })
 }
 
 fn read_bearer_token_file(path: &Path) -> Result<Zeroizing<String>, BootstrapError> {
-    let meta = std::fs::metadata(path).map_err(|source| BootstrapError::Io {
-        operation: "read_bearer_token",
-        path: path.display().to_string(),
-        source,
-    })?;
-    if !meta.is_file() {
-        return Err(BootstrapError::ConfigValidation {
-            reason: format!(
-                "bearer_token_path '{}' n'est pas un fichier",
-                path.display()
-            ),
-        });
-    }
-    let file = File::open(path).map_err(|source| BootstrapError::Io {
-        operation: "read_bearer_token",
-        path: path.display().to_string(),
-        source,
-    })?;
-    let mut raw_bytes = Zeroizing::new(Vec::new());
-    let limit = u64::try_from(MAX_BEARER_TOKEN_BYTES + 4).unwrap_or(8196);
-    file.take(limit)
-        .read_to_end(&mut raw_bytes)
-        .map_err(|source| BootstrapError::Io {
-            operation: "read_bearer_token",
-            path: path.display().to_string(),
-            source,
-        })?;
-    let owned_bytes = std::mem::take(&mut *raw_bytes);
-    let raw_str = Zeroizing::new(String::from_utf8(owned_bytes).map_err(|_| {
-        BootstrapError::ConfigValidation {
+    let raw_bytes =
+        read_bounded_bytes_checked(path, MAX_BEARER_TOKEN_BYTES + 4, "read_bearer_token", true)?;
+    let raw_str =
+        std::str::from_utf8(&raw_bytes).map_err(|_| BootstrapError::ConfigValidation {
             reason: format!("jeton porteur dans '{}' non UTF-8", path.display()),
-        }
-    })?);
+        })?;
     let trimmed = raw_str.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty()
         || trimmed.len() > MAX_BEARER_TOKEN_BYTES
+        || trimmed.bytes().any(|b| b.is_ascii_control())
         || trimmed.chars().any(char::is_whitespace)
     {
         return Err(BootstrapError::ConfigValidation {
             reason: format!(
-                "jeton porteur dans '{}' vide, > {MAX_BEARER_TOKEN_BYTES} octets ou contenant un espace",
+                "jeton porteur dans '{}' vide, > {MAX_BEARER_TOKEN_BYTES} octets \
+                 ou contenant un caractère de contrôle ou un blanc",
                 path.display()
             ),
         });
@@ -660,6 +690,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use unleash_testkit::local_test_dir;
 
@@ -671,12 +702,18 @@ mod tests {
         let rdv = dir.join("rdv");
         let data = dir.join("data");
         std::fs::create_dir_all(&rdv).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&rdv, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(&ca, b"dummy-ca").unwrap();
         std::fs::write(&cert, b"dummy-cert").unwrap();
         std::fs::write(&key, b"SUPER-SECRET-PRIVATE-KEY").unwrap();
         std::fs::write(&tok, b"super-secret-bearer-token\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         (ca, cert, key, tok, rdv, data)
     }
 
@@ -756,6 +793,79 @@ mod tests {
         assert!(matches!(
             huge_space.validate_and_load().unwrap_err(),
             BootstrapError::InsufficientStorage { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_world_or_group_writable_secret_files_and_permits_0640() {
+        let dir = local_test_dir("aifm-cfg-perms").unwrap();
+        let cfg = sample_config(dir.path());
+
+        // 0644 sur la clé privée -> refusé avant toute lecture.
+        std::fs::set_permissions(
+            &cfg.client_key_pem_path,
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(matches!(
+            cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
+        ));
+
+        // Rétablir 0640 (profil K8s fsGroup) sur la clé, mais exposer le bearer en 0644 -> refusé.
+        std::fs::set_permissions(
+            &cfg.client_key_pem_path,
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        let bearer_path = cfg.bearer_token_path.as_ref().unwrap();
+        std::fs::set_permissions(bearer_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
+        ));
+
+        // Rétablir 0440 (K8s fsGroup lecture seule) sur le bearer et 0640 sur la clé -> accepté.
+        std::fs::set_permissions(bearer_path, std::fs::Permissions::from_mode(0o440)).unwrap();
+        assert!(cfg.validate_and_load().is_ok());
+
+        // 0660 (group-write) sur la clé -> refusé.
+        std::fs::set_permissions(
+            &cfg.client_key_pem_path,
+            std::fs::Permissions::from_mode(0o660),
+        )
+        .unwrap();
+        assert!(matches!(
+            cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_control_characters_and_invalid_utf8_in_bearer_token() {
+        let dir = local_test_dir("aifm-cfg-ctrl-tok").unwrap();
+        let cfg = sample_config(dir.path());
+        let bearer_path = cfg.bearer_token_path.as_ref().unwrap();
+
+        std::fs::write(bearer_path, b"tok\x00en\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(bearer_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
+        ));
+
+        std::fs::write(bearer_path, b"tok\x1ben\n").unwrap();
+        assert!(matches!(
+            cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
+        ));
+
+        std::fs::write(bearer_path, [0xff, 0xfe, b'\n']).unwrap();
+        assert!(matches!(
+            cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
         ));
     }
 }
