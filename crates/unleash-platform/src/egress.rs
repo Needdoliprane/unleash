@@ -15,6 +15,10 @@ use std::collections::{BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
+use std::os::fd::AsFd as _;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -31,10 +35,21 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream, lookup_host};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use unleash_domain::{LeaseId, ModelPolicy, RunId};
 use url::{Host, Url};
+
+#[cfg(unix)]
+use crate::paths::assert_not_under_claude;
+#[cfg(unix)]
+use crate::peer_cred::verify_same_uid_peer;
+#[cfg(unix)]
+use crate::rendezvous::{
+    bind_private_unix_listener, ensure_private_rendezvous_dir, validate_socket_file,
+};
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type TunnelFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -708,6 +723,7 @@ pub struct EgressProxy {
     addr: SocketAddr,
     state: Arc<ProxyState>,
     cancel_tx: watch::Sender<bool>,
+    shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -745,21 +761,25 @@ impl EgressProxy {
             events: Mutex::new(VecDeque::new()),
         });
 
-        let (cancel_tx, accept_cancel_rx) = watch::channel(false);
+        let (cancel_tx, _) = watch::channel(false);
+        let (shutdown_tx, accept_shutdown_rx) = watch::channel(false);
         let loop_cancel_rx = cancel_tx.subscribe();
+        let loop_shutdown_rx = shutdown_tx.subscribe();
         let accept_state = Arc::clone(&state);
 
         let task = tokio::spawn(run_accept_loop(
             listener,
             accept_state,
-            accept_cancel_rx,
+            accept_shutdown_rx,
             loop_cancel_rx,
+            loop_shutdown_rx,
         ));
 
         Ok(Self {
             addr,
             state,
             cancel_tx,
+            shutdown_tx,
             task: Some(task),
         })
     }
@@ -798,9 +818,69 @@ impl EgressProxy {
         ]
     }
 
-    /// Révoque immédiatement le mandat : toute requête suivante est bloquée (`403 Forbidden`).
+    /// Démarre un pont Unix domain socket (`0600`) reliant `socket_path` vers ce proxy loopback.
+    ///
+    /// Doit être appelé depuis un runtime Tokio actif. Les tunnels et connexions actifs sur ce
+    /// pont sont immédiatement interrompus si [`EgressProxy::revoke`] ou [`EgressProxy::shutdown`]
+    /// est appelé, et le socket est supprimé à l'arrêt ou au relâchement du pont (`SEC-002`, `Q-05`).
+    ///
+    /// # Errors
+    /// - [`EgressError::EgressBlocked`] si le mandat est déjà révoqué ou arrêté.
+    /// - [`EgressError::InvalidConfiguration`] si le chemin, ses permissions ou le bind UDS échouent.
+    #[cfg(unix)]
+    pub fn start_unix_bridge(
+        &self,
+        socket_path: impl AsRef<Path>,
+    ) -> Result<EgressUnixBridge, EgressError> {
+        if self.state.revoked.load(Ordering::SeqCst) || !self.state.alive.load(Ordering::SeqCst) {
+            return Err(EgressError::EgressBlocked {
+                origin: socket_path.as_ref().display().to_string(),
+                reason: String::from("mandate_revoked"),
+            });
+        }
+        let socket_path = socket_path.as_ref().to_path_buf();
+        let std_listener = prepare_bridge_unix_listener(&socket_path)?;
+        let tokio_listener = UnixListener::from_std(std_listener).map_err(|err| {
+            cleanup_bridge_socket(&socket_path);
+            EgressError::InvalidConfiguration {
+                reason: format!(
+                    "Impossible d'enregistrer le pont UDS '{}' sur Tokio : {err}",
+                    socket_path.display()
+                ),
+            }
+        })?;
+
+        let (local_shutdown_tx, local_shutdown_rx) = watch::channel(false);
+        let task_socket = socket_path.clone();
+        let target_addr = self.addr;
+        let state = Some(Arc::clone(&self.state));
+        let proxy_cancel_rx = Some(self.cancel_tx.subscribe());
+        let proxy_shutdown_rx = Some(self.shutdown_tx.subscribe());
+
+        let task = tokio::spawn(run_unix_bridge_loop(
+            tokio_listener,
+            task_socket,
+            target_addr,
+            state,
+            proxy_cancel_rx,
+            proxy_shutdown_rx,
+            local_shutdown_rx,
+        ));
+
+        Ok(EgressUnixBridge {
+            socket_path,
+            target_addr,
+            local_shutdown_tx,
+            task: Some(task),
+        })
+    }
+
+    /// Révoque immédiatement le mandat : coupe sur-le-champ les tunnels `CONNECT` et
+    /// connexions keep-alive déjà ouverts (y compris via pont UDS) et bloque toute requête
+    /// ultérieure (`403 Forbidden`, `mandate_revoked`).
     pub fn revoke(&self) {
         self.state.revoked.store(true, Ordering::SeqCst);
+        let _ = self.cancel_tx.send(true);
     }
 
     /// Indique si le mandat du proxy a déjà été révoqué.
@@ -829,7 +909,7 @@ impl EgressProxy {
     pub async fn shutdown(mut self) {
         self.revoke();
         self.state.alive.store(false, Ordering::SeqCst);
-        let _ = self.cancel_tx.send(true);
+        let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.task.take() {
             let abort_handle = handle.abort_handle();
             if tokio::time::timeout(PROXY_CONNECT_TIMEOUT, handle)
@@ -847,8 +927,531 @@ impl Drop for EgressProxy {
         self.state.revoked.store(true, Ordering::SeqCst);
         self.state.alive.store(false, Ordering::SeqCst);
         let _ = self.cancel_tx.send(true);
+        let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.task.take() {
             handle.abort();
+        }
+    }
+}
+
+/// Pont Unix domain socket (`0600`) asynchrone lié à un [`EgressProxy`] (`SEC-002`, `Q-05`).
+///
+/// Relaye chaque connexion entrante du socket Unix vers le proxy loopback de l'hôte, propage
+/// immédiatement la révocation ou l'arrêt du proxy aux tunnels UDS ouverts et supprime le socket
+/// à la fermeture ou au relâchement.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct EgressUnixBridge {
+    socket_path: PathBuf,
+    target_addr: SocketAddr,
+    local_shutdown_tx: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl EgressUnixBridge {
+    /// Chemin du socket Unix écouté côté hôte.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Adresse loopback du [`EgressProxy`] cible.
+    #[must_use]
+    pub const fn target_addr(&self) -> SocketAddr {
+        self.target_addr
+    }
+
+    /// Arrête proprement le pont, ferme les relais actifs et supprime le fichier socket.
+    pub async fn shutdown(mut self) {
+        let _ = self.local_shutdown_tx.send(true);
+        if let Some(handle) = self.task.take() {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(PROXY_CONNECT_TIMEOUT, handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
+        }
+        cleanup_bridge_socket(&self.socket_path);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EgressUnixBridge {
+    fn drop(&mut self) {
+        let _ = self.local_shutdown_tx.send(true);
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+        cleanup_bridge_socket(&self.socket_path);
+    }
+}
+
+/// Pont Unix domain socket (`0600`) synchrone autonome pour appelants sans runtime Tokio
+/// (notamment `unleash-process-host` sous Linux `--unshare-net`).
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct SyncEgressUnixBridge {
+    socket_path: PathBuf,
+    target_addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl SyncEgressUnixBridge {
+    /// Démarre de manière synchrone un pont UDS<->TCP reliant `socket_path` vers `target_addr`
+    /// et vérifie qu'il écoute avant de retourner (`SEC-002`).
+    ///
+    /// # Errors
+    /// - [`EgressError::InvalidConfiguration`] si `target_addr` n'est pas loopback non nul, si le
+    ///   répertoire/socket UDS échoue les contrôles `0700`/`0600`/`SUN_LEN`, ou si le thread échoue.
+    pub fn start(
+        socket_path: impl AsRef<Path>,
+        target_addr: SocketAddr,
+    ) -> Result<Self, EgressError> {
+        if !target_addr.ip().is_loopback() || target_addr.port() == 0 {
+            return Err(EgressError::InvalidConfiguration {
+                reason: format!(
+                    "Cible de pont d'egress doit être loopback avec port non nul, reçu {target_addr}"
+                ),
+            });
+        }
+        let socket_path = socket_path.as_ref().to_path_buf();
+        let std_listener = prepare_bridge_unix_listener(&socket_path)?;
+        let (shutdown_tx, local_shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        let thread_socket = socket_path.clone();
+        let thread = std::thread::Builder::new()
+            .name(String::from("unleash-egress-uds-bridge"))
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "Impossible de créer le runtime Tokio du pont UDS : {err}"
+                        )));
+                        cleanup_bridge_socket(&thread_socket);
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let tokio_listener = match UnixListener::from_std(std_listener) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(format!(
+                                "Impossible d'enregistrer le socket UDS '{}' : {err}",
+                                thread_socket.display()
+                            )));
+                            cleanup_bridge_socket(&thread_socket);
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+                    run_unix_bridge_loop(
+                        tokio_listener,
+                        thread_socket,
+                        target_addr,
+                        None,
+                        None,
+                        None,
+                        local_shutdown_rx,
+                    )
+                    .await;
+                });
+            })
+            .map_err(|err| {
+                cleanup_bridge_socket(&socket_path);
+                EgressError::InvalidConfiguration {
+                    reason: format!("Impossible de démarrer le thread pont UDS : {err}"),
+                }
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                socket_path,
+                target_addr,
+                shutdown_tx,
+                thread: Some(thread),
+            }),
+            Ok(Err(reason)) => {
+                let _ = thread.join();
+                cleanup_bridge_socket(&socket_path);
+                Err(EgressError::InvalidConfiguration { reason })
+            }
+            Err(err) => {
+                let _ = thread.join();
+                cleanup_bridge_socket(&socket_path);
+                Err(EgressError::InvalidConfiguration {
+                    reason: format!("Échec d'initialisation du pont UDS : {err}"),
+                })
+            }
+        }
+    }
+
+    /// Chemin du socket Unix écouté côté hôte.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Adresse TCP loopback cible du pont.
+    #[must_use]
+    pub const fn target_addr(&self) -> SocketAddr {
+        self.target_addr
+    }
+
+    /// Arrête le pont UDS, attend la fermeture de sa boucle et supprime le socket.
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        cleanup_bridge_socket(&self.socket_path);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SyncEgressUnixBridge {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+/// Proxy d'egress HTTP/`CONNECT` géré sur un thread Tokio dédié pour appelants synchrones.
+#[derive(Debug)]
+pub struct SyncEgressProxy {
+    addr: SocketAddr,
+    state: Arc<ProxyState>,
+    cancel_tx: watch::Sender<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SyncEgressProxy {
+    /// Démarre un [`EgressProxy`] sur un thread Tokio dédié et attend qu'il écoute sur loopback.
+    ///
+    /// # Errors
+    /// Retourne [`EgressError::InvalidConfiguration`] si la politique, le runtime Tokio ou la
+    /// liaison TCP échoue.
+    pub fn start(
+        run_id: RunId,
+        lease_id: LeaseId,
+        model_policy: ModelPolicy,
+        policy: EgressPolicy,
+    ) -> Result<Self, EgressError> {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<
+            Result<(SocketAddr, Arc<ProxyState>, watch::Sender<bool>), EgressError>,
+        >(1);
+
+        let thread = std::thread::Builder::new()
+            .name(String::from("unleash-egress-sync-proxy"))
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = ready_tx.send(Err(EgressError::InvalidConfiguration {
+                        reason: String::from("Impossible de créer le runtime Tokio du proxy sync"),
+                    }));
+                    return;
+                };
+                rt.block_on(async move {
+                    let proxy =
+                        match EgressProxy::start(run_id, lease_id, model_policy, policy).await {
+                            Ok(p) => p,
+                            Err(err) => {
+                                let _ = ready_tx.send(Err(err));
+                                return;
+                            }
+                        };
+                    let info = (
+                        proxy.addr(),
+                        Arc::clone(&proxy.state),
+                        proxy.cancel_tx.clone(),
+                    );
+                    let _ = ready_tx.send(Ok(info));
+                    wait_for_cancel(&mut shutdown_rx).await;
+                    proxy.shutdown().await;
+                });
+            })
+            .map_err(|err| EgressError::InvalidConfiguration {
+                reason: format!("Impossible de démarrer le thread proxy sync : {err}"),
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok((addr, state, cancel_tx))) => Ok(Self {
+                addr,
+                state,
+                cancel_tx,
+                shutdown_tx,
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(err) => {
+                let _ = thread.join();
+                Err(EgressError::InvalidConfiguration {
+                    reason: format!("Échec d'initialisation du proxy sync : {err}"),
+                })
+            }
+        }
+    }
+
+    /// Adresse loopback TCP d'écoute du proxy.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Révoque immédiatement le mandat et coupe sur-le-champ les connexions et tunnels actifs.
+    pub fn revoke(&self) {
+        self.state.revoked.store(true, Ordering::SeqCst);
+        let _ = self.cancel_tx.send(true);
+    }
+
+    /// Indique si le mandat du proxy a déjà été révoqué.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.state.revoked.load(Ordering::SeqCst)
+    }
+
+    /// Nombre total de requêtes ou redirections bloquées depuis le démarrage.
+    #[must_use]
+    pub fn blocked_count(&self) -> u64 {
+        self.state.blocked_count.load(Ordering::SeqCst)
+    }
+
+    /// Arrête proprement le proxy synchrone et attend la fin de son thread.
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.revoke();
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SyncEgressProxy {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+#[cfg(unix)]
+fn prepare_bridge_unix_listener(
+    socket_path: &Path,
+) -> Result<std::os::unix::net::UnixListener, EgressError> {
+    assert_not_under_claude(socket_path).map_err(|err| EgressError::InvalidConfiguration {
+        reason: err.to_string(),
+    })?;
+    let parent = socket_path
+        .parent()
+        .ok_or_else(|| EgressError::InvalidConfiguration {
+            reason: format!(
+                "Chemin de socket pont UDS sans répertoire parent : '{}'",
+                socket_path.display()
+            ),
+        })?;
+    ensure_private_rendezvous_dir(parent).map_err(|err| EgressError::InvalidConfiguration {
+        reason: err.to_string(),
+    })?;
+
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(EgressError::InvalidConfiguration {
+                    reason: format!(
+                        "Lien symbolique interdit sur le chemin de pont UDS '{}'",
+                        socket_path.display()
+                    ),
+                });
+            }
+            if !std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()) {
+                return Err(EgressError::InvalidConfiguration {
+                    reason: format!(
+                        "Entrée non-socket existante sur le chemin de pont UDS '{}'",
+                        socket_path.display()
+                    ),
+                });
+            }
+            std::fs::remove_file(socket_path).map_err(|err| EgressError::InvalidConfiguration {
+                reason: format!(
+                    "Impossible de nettoyer l'ancien socket UDS '{}' : {err}",
+                    socket_path.display()
+                ),
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(EgressError::InvalidConfiguration {
+                reason: format!(
+                    "Impossible d'inspecter le chemin de pont UDS '{}' : {err}",
+                    socket_path.display()
+                ),
+            });
+        }
+    }
+
+    let listener = bind_private_unix_listener(socket_path).map_err(|err| {
+        EgressError::InvalidConfiguration {
+            reason: err.to_string(),
+        }
+    })?;
+    validate_socket_file(socket_path).map_err(|err| {
+        cleanup_bridge_socket(socket_path);
+        EgressError::InvalidConfiguration {
+            reason: err.to_string(),
+        }
+    })?;
+    listener.set_nonblocking(true).map_err(|err| {
+        cleanup_bridge_socket(socket_path);
+        EgressError::InvalidConfiguration {
+            reason: format!(
+                "Impossible de passer le socket UDS '{}' en non-bloquant : {err}",
+                socket_path.display()
+            ),
+        }
+    })?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+fn cleanup_bridge_socket(socket_path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(socket_path)
+        && std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type())
+    {
+        let _ = std::fs::remove_file(socket_path);
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_optional_cancel(rx: &mut Option<watch::Receiver<bool>>) {
+    match rx.as_mut() {
+        Some(inner) => wait_for_cancel(inner).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(unix)]
+async fn run_unix_bridge_loop(
+    listener: UnixListener,
+    socket_path: PathBuf,
+    target_addr: SocketAddr,
+    proxy_state: Option<Arc<ProxyState>>,
+    proxy_cancel_rx: Option<watch::Receiver<bool>>,
+    mut proxy_shutdown_rx: Option<watch::Receiver<bool>>,
+    mut local_shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut child_tasks: JoinSet<()> = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            () = wait_for_cancel(&mut local_shutdown_rx) => break,
+            () = wait_for_optional_cancel(&mut proxy_shutdown_rx) => break,
+            Some(_) = child_tasks.join_next(), if !child_tasks.is_empty() => {}
+            accepted = listener.accept(), if child_tasks.len() < MAX_CONCURRENT_PROXY_TASKS => {
+                match accepted {
+                    Ok((unix_stream, _peer)) => {
+                        if verify_same_uid_peer(unix_stream.as_fd()).is_err() {
+                            continue;
+                        }
+                        let accepted_while_revoked = proxy_state
+                            .as_ref()
+                            .is_some_and(|st| st.revoked.load(Ordering::SeqCst));
+                        let mut conn_cancel = if accepted_while_revoked {
+                            None
+                        } else {
+                            proxy_cancel_rx.clone()
+                        };
+                        let mut conn_proxy_shutdown = proxy_shutdown_rx.clone();
+                        let mut conn_local_shutdown = local_shutdown_rx.clone();
+                        child_tasks.spawn(async move {
+                            let Ok(Ok(tcp_stream)) = tokio::time::timeout(
+                                PROXY_CONNECT_TIMEOUT,
+                                TcpStream::connect(target_addr),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            let io_timeout = if accepted_while_revoked {
+                                PROXY_CONNECT_TIMEOUT
+                            } else {
+                                PROXY_IO_TIMEOUT
+                            };
+                            tokio::select! {
+                                () = wait_for_cancel(&mut conn_local_shutdown) => {}
+                                () = wait_for_optional_cancel(&mut conn_proxy_shutdown) => {}
+                                () = wait_for_optional_cancel(&mut conn_cancel) => {}
+                                _ = tokio::time::timeout(
+                                    io_timeout,
+                                    relay_unix_tcp(unix_stream, tcp_stream),
+                                ) => {}
+                            }
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    child_tasks.shutdown().await;
+    cleanup_bridge_socket(&socket_path);
+}
+
+#[cfg(unix)]
+async fn relay_unix_tcp(unix_stream: UnixStream, tcp_stream: TcpStream) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (mut u_read, mut u_write) = tokio::io::split(unix_stream);
+    let (mut t_read, mut t_write) = tokio::io::split(tcp_stream);
+
+    let mut u_to_t = std::pin::pin!(async {
+        let res = tokio::io::copy(&mut u_read, &mut t_write).await;
+        if res.is_ok() {
+            let _ = t_write.shutdown().await;
+        }
+        res
+    });
+
+    let mut t_to_u = std::pin::pin!(async {
+        let res = tokio::io::copy(&mut t_read, &mut u_write).await;
+        let _ = u_write.flush().await;
+        res
+    });
+
+    let mut u_to_t_done = false;
+    loop {
+        tokio::select! {
+            // Dès que `tcp -> unix` se termine (EOF ou erreur, ex. révocation côté EgressProxy),
+            // couper immédiatement les deux directions et relâcher les sockets sans attendre
+            // `PROXY_IO_TIMEOUT` (300 s).
+            _ = &mut t_to_u => break,
+            res = &mut u_to_t, if !u_to_t_done => {
+                u_to_t_done = true;
+                if res.is_err() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -856,8 +1459,9 @@ impl Drop for EgressProxy {
 async fn run_accept_loop(
     listener: TcpListener,
     accept_state: Arc<ProxyState>,
-    mut accept_cancel_rx: watch::Receiver<bool>,
+    mut accept_shutdown_rx: watch::Receiver<bool>,
     loop_cancel_rx: watch::Receiver<bool>,
+    loop_shutdown_rx: watch::Receiver<bool>,
 ) {
     let _alive_guard = AcceptLoopAliveGuard(Arc::clone(&accept_state));
     let (tunnel_tx, mut tunnel_rx) = mpsc::channel::<TunnelFuture>(TUNNEL_QUEUE_CAPACITY);
@@ -865,7 +1469,7 @@ async fn run_accept_loop(
 
     loop {
         tokio::select! {
-            () = wait_for_cancel(&mut accept_cancel_rx) => {
+            () = wait_for_cancel(&mut accept_shutdown_rx) => {
                 break;
             }
             Some(_) = child_tasks.join_next(), if !child_tasks.is_empty() => {}
@@ -877,9 +1481,11 @@ async fn run_accept_loop(
             accepted = listener.accept(), if child_tasks.len() < MAX_CONCURRENT_PROXY_TASKS / 2 => {
                 match accepted {
                     Ok((stream, _peer)) => {
+                        let accepted_while_revoked = accept_state.revoked.load(Ordering::SeqCst);
                         let conn_state = Arc::clone(&accept_state);
                         let conn_tunnel_tx = tunnel_tx.clone();
                         let mut conn_cancel = loop_cancel_rx.clone();
+                        let mut conn_shutdown = loop_shutdown_rx.clone();
                         let svc_cancel = loop_cancel_rx.clone();
                         child_tasks.spawn(async move {
                             let io = TokioIo::new(stream);
@@ -894,9 +1500,17 @@ async fn run_accept_loop(
                                 .title_case_headers(true)
                                 .serve_connection(io, svc)
                                 .with_upgrades();
-                            tokio::select! {
-                                () = wait_for_cancel(&mut conn_cancel) => {}
-                                _ = tokio::time::timeout(PROXY_IO_TIMEOUT, conn_fut) => {}
+                            if accepted_while_revoked {
+                                tokio::select! {
+                                    () = wait_for_cancel(&mut conn_shutdown) => {}
+                                    _ = tokio::time::timeout(PROXY_CONNECT_TIMEOUT, conn_fut) => {}
+                                }
+                            } else {
+                                tokio::select! {
+                                    () = wait_for_cancel(&mut conn_cancel) => {}
+                                    () = wait_for_cancel(&mut conn_shutdown) => {}
+                                    _ = tokio::time::timeout(PROXY_IO_TIMEOUT, conn_fut) => {}
+                                }
                             }
                         });
                     }
@@ -929,10 +1543,10 @@ async fn handle_proxy_request(
 
     if state.revoked.load(Ordering::SeqCst) {
         state.record_event(&method, &raw_target, "", false, "mandate_revoked", None);
-        return Ok(forbidden_response(
-            "mandate_revoked",
-            "Mandat d'egress révoqué",
-        ));
+        let mut resp = forbidden_response("mandate_revoked", "Mandat d'egress révoqué");
+        resp.headers_mut()
+            .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+        return Ok(resp);
     }
 
     if method == Method::CONNECT {
@@ -945,7 +1559,7 @@ async fn handle_proxy_request(
             Err(resp) => return Ok(*resp),
         };
 
-    forward_http_to_validated_addrs(state, req, &target_url, &origin, &dial_addrs).await
+    forward_http_to_validated_addrs(state, cancel_rx, req, &target_url, &origin, &dial_addrs).await
 }
 
 async fn authorize_http_request(
@@ -1297,6 +1911,7 @@ async fn run_connect_tunnel(req: Request<Incoming>, dial_addrs: Vec<SocketAddr>)
 
 async fn forward_http_to_validated_addrs(
     state: &ProxyState,
+    cancel_rx: &watch::Receiver<bool>,
     req: Request<Incoming>,
     target_url: &Url,
     origin: &str,
@@ -1311,13 +1926,14 @@ async fn forward_http_to_validated_addrs(
         }
     };
 
-    let upstream_resp =
-        match connect_and_send_upstream(state, &method, target_url, origin, dial_addrs, outbound)
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err_resp) => return Ok(*err_resp),
-        };
+    let upstream_resp = match connect_and_send_upstream(
+        state, cancel_rx, &method, target_url, origin, dial_addrs, outbound,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err_resp) => return Ok(*err_resp),
+    };
 
     if state.policy.block_redirects_outside_mandate
         && is_redirect_status(upstream_resp.status())
@@ -1333,6 +1949,7 @@ async fn forward_http_to_validated_addrs(
 
 async fn connect_and_send_upstream(
     state: &ProxyState,
+    cancel_rx: &watch::Receiver<bool>,
     method: &Method,
     target_url: &Url,
     origin: &str,
@@ -1390,8 +2007,12 @@ async fn connect_and_send_upstream(
             "Échec handshake HTTP amont",
         ));
     };
+    let mut upstream_cancel = cancel_rx.clone();
     tokio::spawn(async move {
-        let _ = conn.await;
+        tokio::select! {
+            () = wait_for_cancel(&mut upstream_cancel) => {}
+            _ = conn => {}
+        }
     });
 
     match tokio::time::timeout(PROXY_IO_TIMEOUT, sender.send_request(outbound)).await {

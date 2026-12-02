@@ -17,10 +17,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -383,29 +388,180 @@ impl LinuxBwrapPlan {
     /// # Errors
     /// Retourne [`StrictIsolationError::ObligationUnenforceable`] si `fd < 0`.
     pub fn args_with_seccomp_fd(&self, fd: i32) -> Result<Vec<String>, StrictIsolationError> {
-        if fd < 0 {
-            return Err(StrictIsolationError::ObligationUnenforceable {
-                backend: String::from("linux-bubblewrap"),
-                reason: format!("descripteur seccomp négatif interdit : {fd}"),
-                remediation: String::from("Fournir un descripteur seccomp valide (>= 0)"),
-            });
-        }
-        let mut out = Vec::with_capacity(self.bwrap_args.len() + 2);
-        let mut inserted = false;
-        for arg in &self.bwrap_args {
-            if !inserted && arg == "--" {
-                out.push(String::from("--seccomp"));
-                out.push(fd.to_string());
-                inserted = true;
-            }
-            out.push(arg.clone());
-        }
-        if !inserted {
+        insert_seccomp_fd_arg(&self.bwrap_args, fd)
+    }
+}
+
+/// Insère `--seccomp <fd>` juste avant le séparateur `--` d'une liste d'arguments `bwrap`.
+///
+/// # Errors
+/// Retourne [`StrictIsolationError::ObligationUnenforceable`] si `fd < 0`.
+pub fn insert_seccomp_fd_arg(
+    bwrap_args: &[String],
+    fd: i32,
+) -> Result<Vec<String>, StrictIsolationError> {
+    if fd < 0 {
+        return Err(StrictIsolationError::ObligationUnenforceable {
+            backend: String::from("linux-bubblewrap"),
+            reason: format!("descripteur seccomp négatif interdit : {fd}"),
+            remediation: String::from("Fournir un descripteur seccomp valide (>= 0)"),
+        });
+    }
+    let mut out = Vec::with_capacity(bwrap_args.len() + 2);
+    let mut inserted = false;
+    for arg in bwrap_args {
+        if !inserted && arg == "--" {
             out.push(String::from("--seccomp"));
             out.push(fd.to_string());
+            inserted = true;
         }
-        Ok(out)
+        out.push(arg.clone());
     }
+    if !inserted {
+        out.push(String::from("--seccomp"));
+        out.push(fd.to_string());
+    }
+    Ok(out)
+}
+
+/// Tube anonyme pré-rempli avec le bytecode `seccomp-bpf` prêt pour `bwrap --seccomp <fd>`.
+///
+/// L'extrémité en lecture conserve `FD_CLOEXEC` côté parent afin qu'aucun autre thread effectuant
+/// un `fork`/`exec` concurrent n'hérite accidentellement du descripteur ; seule l'exécution enfant
+/// préparée via [`SeccompBpfPipe::configure_child_inherit`] efface `FD_CLOEXEC` après `fork()`.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct SeccompBpfPipe {
+    read_end: OwnedFd,
+}
+
+#[cfg(unix)]
+impl SeccompBpfPipe {
+    /// Crée un tube anonyme contenant exactement `bpf_bytes` et ferme immédiatement l'extrémité
+    /// d'écriture afin que le processus enfant observe EOF dès la lecture complète du filtre.
+    ///
+    /// # Errors
+    /// Retourne [`StrictIsolationError::ObligationUnenforceable`] si `bpf_bytes` est vide, n'est
+    /// pas un multiple de 8 octets, dépasse `4096` octets (`PIPE_BUF`), ou si le tube échoue.
+    pub fn from_bpf_bytes(bpf_bytes: &[u8]) -> Result<Self, StrictIsolationError> {
+        if bpf_bytes.is_empty() || !bpf_bytes.len().is_multiple_of(8) || bpf_bytes.len() > 4096 {
+            return Err(StrictIsolationError::ObligationUnenforceable {
+                backend: String::from("linux-bubblewrap"),
+                reason: format!(
+                    "payload seccomp-bpf invalide ({} octets, attendu multiple de 8 dans [8..=4096])",
+                    bpf_bytes.len()
+                ),
+                remediation: String::from("Générer un filtre seccomp-bpf compact et valide"),
+            });
+        }
+
+        let (reader, mut writer) =
+            std::io::pipe().map_err(|err| StrictIsolationError::ObligationUnenforceable {
+                backend: String::from("linux-bubblewrap"),
+                reason: format!("impossible de créer le tube seccomp : {err}"),
+                remediation: String::from(
+                    "Vérifier les limites de descripteurs de fichiers (RLIMIT_NOFILE)",
+                ),
+            })?;
+
+        writer.write_all(bpf_bytes).map_err(|err| {
+            StrictIsolationError::ObligationUnenforceable {
+                backend: String::from("linux-bubblewrap"),
+                reason: format!("impossible d'écrire le filtre seccomp dans le tube : {err}"),
+                remediation: String::from("Vérifier les limites de descripteurs et d'E/S"),
+            }
+        })?;
+        // Fermer immédiatement l'extrémité écriture avant tout fork().
+        drop(writer);
+
+        let read_end = ensure_cloexec_fd_at_least_3(OwnedFd::from(reader))?;
+        Ok(Self { read_end })
+    }
+
+    /// Numéro de descripteur en lecture à fournir à `bwrap --seccomp <fd>`.
+    #[must_use]
+    pub fn raw_fd(&self) -> i32 {
+        self.read_end.as_raw_fd()
+    }
+
+    /// Configure `cmd` pour effacer `FD_CLOEXEC` uniquement sur ce descripteur dans l'enfant
+    /// entre `fork()` et `execve()` via des appels exclusivement async-signal-safe.
+    ///
+    /// L'appelant doit conserver `self` vivant jusqu'après `cmd.spawn()`, puis le relâcher.
+    #[allow(unsafe_code)]
+    pub fn configure_child_inherit(&self, cmd: &mut Command) {
+        let target_fd = self.raw_fd();
+        // SAFETY: La fermeture `pre_exec` n'exécute exclusivement que des appels POSIX
+        // async-signal-safe (`libc::fcntl` `F_GETFD`/`F_SETFD`) sur `target_fd` (`>= 3`), sans
+        // allocation heap ni verrou. Si `self` était déjà détruit, `fcntl` renverrait `EBADF`.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(target_fd, libc::F_GETFD);
+                if flags == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if (flags & libc::FD_CLOEXEC) != 0
+                    && libc::fcntl(target_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn ensure_cloexec_fd_at_least_3(fd: OwnedFd) -> Result<OwnedFd, StrictIsolationError> {
+    let raw = fd.as_raw_fd();
+    if raw >= 3 {
+        // SAFETY: `raw` appartient à `fd` et reste ouvert ; `F_GETFD`/`F_SETFD` sont valides.
+        unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFD);
+            if flags == -1 {
+                return Err(StrictIsolationError::ObligationUnenforceable {
+                    backend: String::from("linux-bubblewrap"),
+                    reason: format!(
+                        "impossible de lire FD_CLOEXEC du tube seccomp : {}",
+                        std::io::Error::last_os_error()
+                    ),
+                    remediation: String::from("Vérifier les descripteurs disponibles"),
+                });
+            }
+            if (flags & libc::FD_CLOEXEC) == 0
+                && libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) == -1
+            {
+                return Err(StrictIsolationError::ObligationUnenforceable {
+                    backend: String::from("linux-bubblewrap"),
+                    reason: format!(
+                        "impossible d'imposer FD_CLOEXEC sur le tube seccomp : {}",
+                        std::io::Error::last_os_error()
+                    ),
+                    remediation: String::from("Vérifier les descripteurs disponibles"),
+                });
+            }
+        }
+        return Ok(fd);
+    }
+
+    // SAFETY: `raw` est valide ; `F_DUPFD_CLOEXEC` alloue un descripteur exclusif >= 3 avec
+    // `FD_CLOEXEC` ou retourne `-1`.
+    let dup_raw = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
+    if dup_raw == -1 {
+        return Err(StrictIsolationError::ObligationUnenforceable {
+            backend: String::from("linux-bubblewrap"),
+            reason: format!(
+                "impossible de dupliquer le tube seccomp (>= 3) : {}",
+                std::io::Error::last_os_error()
+            ),
+            remediation: String::from("Vérifier RLIMIT_NOFILE"),
+        });
+    }
+    // SAFETY: `dup_raw` est un nouveau descripteur ouvert retourné avec succès par `fcntl`.
+    let dup_owned = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+    drop(fd);
+    Ok(dup_owned)
 }
 
 /// Plateforme cible observée pour la qualification d'isolation stricte.
@@ -565,6 +721,20 @@ impl OsIsolationPreflight {
     ) -> Result<String, StrictIsolationError> {
         run_macos_seatbelt_preflight(sandbox_exec, Some(profile_path))
     }
+
+    /// Sonde Linux `bwrap` avec les montages, masques, `--clearenv`, pont egress et `--seccomp <fd>`
+    /// exacts d'un [`LinuxBwrapPlan`] préparé (en substituant `/bin/true` après `--`).
+    ///
+    /// # Errors
+    /// Retourne [`StrictIsolationError::StrictIsolationUnavailable`] si `bwrap` manque ou échoue à
+    /// appliquer les montages, masques ou le filtre `--seccomp <fd>`.
+    pub fn preflight_linux_bwrap_plan(
+        &self,
+        bwrap: &Path,
+        plan: &LinuxBwrapPlan,
+    ) -> Result<String, StrictIsolationError> {
+        run_linux_bwrap_plan_preflight(bwrap, plan)
+    }
 }
 
 impl IsolationPreflightPort for OsIsolationPreflight {
@@ -669,49 +839,165 @@ fn run_macos_seatbelt_preflight(
     }
 }
 
-fn run_linux_bwrap_preflight(bwrap_path: &Path) -> Result<String, StrictIsolationError> {
-    if !is_executable_file(bwrap_path) {
-        return Err(StrictIsolationError::StrictIsolationUnavailable {
-            backend: String::from("linux-bubblewrap"),
-            reason: format!(
-                "exécutable bubblewrap '{}' introuvable ou non exécutable",
-                bwrap_path.display()
-            ),
-            backend_missing: true,
-            remediation: String::from(
-                "Installer bubblewrap (bwrap) ou repasser explicitement le projet en mode standard",
-            ),
-        });
-    }
-
-    let probe_target = if Path::new("/bin/true").exists() {
+fn linux_bwrap_probe_target() -> &'static str {
+    if Path::new("/bin/true").exists() {
         "/bin/true"
     } else {
         "/usr/bin/true"
+    }
+}
+
+fn ensure_bwrap_executable(bwrap_path: &Path) -> Result<(), StrictIsolationError> {
+    if is_executable_file(bwrap_path) {
+        return Ok(());
+    }
+    Err(StrictIsolationError::StrictIsolationUnavailable {
+        backend: String::from("linux-bubblewrap"),
+        reason: format!(
+            "exécutable bubblewrap '{}' introuvable ou non exécutable",
+            bwrap_path.display()
+        ),
+        backend_missing: true,
+        remediation: String::from(
+            "Installer bubblewrap (bwrap) ou repasser explicitement le projet en mode standard",
+        ),
+    })
+}
+
+fn run_linux_bwrap_command(
+    bwrap_path: &Path,
+    base_args: &[String],
+    seccomp_bpf: &[u8],
+) -> Result<String, StrictIsolationError> {
+    ensure_bwrap_executable(bwrap_path)?;
+    let seccomp_pipe = SeccompBpfPipe::from_bpf_bytes(seccomp_bpf).map_err(|err| {
+        StrictIsolationError::StrictIsolationUnavailable {
+            backend: String::from("linux-bubblewrap"),
+            reason: format!("impossible de préparer le descripteur --seccomp : {err}"),
+            backend_missing: false,
+            remediation: String::from(
+                "Vérifier les descripteurs de fichiers disponibles ou repasser en mode standard",
+            ),
+        }
+    })?;
+    let launch_args = insert_seccomp_fd_arg(base_args, seccomp_pipe.raw_fd()).map_err(|err| {
+        StrictIsolationError::StrictIsolationUnavailable {
+            backend: String::from("linux-bubblewrap"),
+            reason: format!("impossible d'injecter --seccomp <fd> : {err}"),
+            backend_missing: false,
+            remediation: String::from("Régénérer le plan d'isolation Linux"),
+        }
+    })?;
+
+    let mut cmd = Command::new(bwrap_path);
+    cmd.args(&launch_args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    seccomp_pipe.configure_child_inherit(&mut cmd);
+
+    let spawned = cmd.spawn();
+    drop(seccomp_pipe);
+    let output = match spawned {
+        Ok(child) => child.wait_with_output(),
+        Err(err) => Err(err),
     };
 
-    let output = Command::new(bwrap_path)
-        .args([
-            "--unshare-all",
-            "--unshare-net",
-            "--ro-bind",
-            "/",
-            "/",
-            "--die-with-parent",
-            probe_target,
-        ])
-        .env_clear()
-        .output();
+    interpret_linux_bwrap_preflight_output(bwrap_path, output)
+}
 
+fn run_linux_bwrap_preflight(bwrap_path: &Path) -> Result<String, StrictIsolationError> {
+    ensure_bwrap_executable(bwrap_path)?;
+    let seccomp_filter = LinuxSeccompFilter::for_arch(LinuxSeccompArch::for_host()).map_err(
+        |err| StrictIsolationError::StrictIsolationUnavailable {
+            backend: String::from("linux-bubblewrap"),
+            reason: format!("impossible de compiler le filtre seccomp-bpf : {err}"),
+            backend_missing: false,
+            remediation: String::from(
+                "Vérifier l'architecture hôte ou repasser explicitement le projet en mode standard",
+            ),
+        },
+    )?;
+    let base_args = vec![
+        String::from("--unshare-all"),
+        String::from("--unshare-net"),
+        String::from("--ro-bind"),
+        String::from("/"),
+        String::from("/"),
+        String::from("--die-with-parent"),
+        String::from("--"),
+        String::from(linux_bwrap_probe_target()),
+    ];
+    run_linux_bwrap_command(bwrap_path, &base_args, &seccomp_filter.to_bpf_bytes())
+}
+
+struct ProbeBridgeDirGuard {
+    created_dir: Option<PathBuf>,
+}
+
+impl Drop for ProbeBridgeDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.created_dir.take() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn run_linux_bwrap_plan_preflight(
+    bwrap_path: &Path,
+    plan: &LinuxBwrapPlan,
+) -> Result<String, StrictIsolationError> {
+    ensure_bwrap_executable(bwrap_path)?;
+
+    let mut guard = ProbeBridgeDirGuard { created_dir: None };
+    if let Some(ref bridge) = plan.egress_bridge
+        && !bridge.host_bridge_dir.exists()
+    {
+        crate::rendezvous::ensure_private_rendezvous_dir(&bridge.host_bridge_dir).map_err(
+            |err| StrictIsolationError::StrictIsolationUnavailable {
+                backend: String::from("linux-bubblewrap"),
+                reason: format!("impossible de préparer le montage de sonde pont egress : {err}"),
+                backend_missing: false,
+                remediation: String::from(
+                    "Vérifier les permissions du répertoire runtime pour la sonde stricte",
+                ),
+            },
+        )?;
+        guard.created_dir = Some(bridge.host_bridge_dir.clone());
+    }
+
+    let mut probe_args = Vec::with_capacity(plan.bwrap_args.len());
+    for arg in &plan.bwrap_args {
+        if arg == "--" {
+            break;
+        }
+        probe_args.push(arg.clone());
+    }
+    probe_args.push(String::from("--"));
+    probe_args.push(String::from(linux_bwrap_probe_target()));
+
+    let res = run_linux_bwrap_command(bwrap_path, &probe_args, &plan.seccomp_filter.to_bpf_bytes());
+    drop(guard);
+    res
+}
+
+fn interpret_linux_bwrap_preflight_output(
+    bwrap_path: &Path,
+    output: std::io::Result<std::process::Output>,
+) -> Result<String, StrictIsolationError> {
     match output {
-        Ok(out) if out.status.success() => Ok(String::from("linux-bwrap-unshare-net-v1")),
+        Ok(out) if out.status.success() => Ok(String::from("linux-bwrap-unshare-net-seccomp-v1")),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             let reason = if stderr.is_empty() {
-                format!("bwrap --unshare-all --unshare-net refusé ({})", out.status)
+                format!(
+                    "bwrap --unshare-all --unshare-net --seccomp refusé ({})",
+                    out.status
+                )
             } else {
                 format!(
-                    "bwrap --unshare-all --unshare-net refusé ({}) : {stderr}",
+                    "bwrap --unshare-all --unshare-net --seccomp refusé ({}) : {stderr}",
                     out.status
                 )
             };
@@ -720,7 +1006,7 @@ fn run_linux_bwrap_preflight(bwrap_path: &Path) -> Result<String, StrictIsolatio
                 reason,
                 backend_missing: false,
                 remediation: String::from(
-                    "Activer les espaces de noms utilisateur/réseau ou repasser explicitement le projet en mode standard",
+                    "Activer les espaces de noms utilisateur/réseau et seccomp, ou repasser explicitement le projet en mode standard",
                 ),
             })
         }
@@ -739,10 +1025,10 @@ fn run_linux_bwrap_preflight(bwrap_path: &Path) -> Result<String, StrictIsolatio
         }
         Err(err) => Err(StrictIsolationError::StrictIsolationUnavailable {
             backend: String::from("linux-bubblewrap"),
-            reason: format!("impossible d'exécuter bwrap : {err}"),
+            reason: format!("impossible d'exécuter bwrap --seccomp : {err}"),
             backend_missing: false,
             remediation: String::from(
-                "Activer les espaces de noms utilisateur/réseau ou repasser explicitement le projet en mode standard",
+                "Activer les espaces de noms utilisateur/réseau et seccomp, ou repasser explicitement le projet en mode standard",
             ),
         }),
     }
@@ -872,6 +1158,66 @@ pub fn build_linux_bwrap_plan(
     build_linux_bwrap_plan_for_arch(program, args, clean_env, spec, LinuxSeccompArch::for_host())
 }
 
+/// Résout de façon déterministe le répertoire personnel de l'utilisateur OS courant
+/// indépendamment de l'effacement d'environnement (`env_clear()`), en consultant d'abord la base
+/// système (`getpwuid_r(geteuid())` sous Unix) puis en dernier recours `HOME`.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn resolve_os_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        // SAFETY: `geteuid` et `sysconf` lisent sans état muté des métadonnées POSIX du processus.
+        let (uid, initial) =
+            unsafe { (libc::geteuid(), libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX)) };
+        let mut buf_len = usize::try_from(initial)
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(1024)
+            .min(16_384);
+        for _ in 0..6 {
+            let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let mut buf = vec![0_u8; buf_len];
+            // SAFETY: `pwd`, `buf` et `result` sont exclusifs et dimensionnés pour `getpwuid_r`.
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    uid,
+                    pwd.as_mut_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &raw mut result,
+                )
+            };
+            if rc == libc::ERANGE {
+                buf_len = buf_len.saturating_mul(2);
+                if buf_len > 65_536 {
+                    break;
+                }
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                break;
+            }
+            // SAFETY: `rc == 0 && !result.is_null()`, donc `pwd` est initialisé et pointe dans `buf`.
+            let pwd = unsafe { pwd.assume_init() };
+            if !pwd.pw_dir.is_null() {
+                // SAFETY: `pw_dir` est une chaîne C valide terminée par NUL dans `buf`.
+                let bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+                if !bytes.is_empty() {
+                    return Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+                }
+            }
+            break;
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Variante de [`build_linux_bwrap_plan`] ciblant explicitement `arch` (tests multi-architectures).
 ///
 /// # Errors
@@ -883,7 +1229,7 @@ pub fn build_linux_bwrap_plan_for_arch(
     spec: &StrictIsolationSpec,
     arch: LinuxSeccompArch,
 ) -> Result<LinuxBwrapPlan, StrictIsolationError> {
-    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+    let os_home = resolve_os_home_dir();
     let env_cwd = std::env::current_dir().ok();
     build_linux_bwrap_plan_with_context(
         program,
@@ -891,7 +1237,7 @@ pub fn build_linux_bwrap_plan_for_arch(
         clean_env,
         spec,
         arch,
-        env_home.as_deref(),
+        os_home.as_deref(),
         env_cwd.as_deref(),
     )
 }
@@ -923,11 +1269,30 @@ pub fn build_linux_bwrap_plan_with_context(
             host_bridge_dir: spec.profile_output_dir.join("egress-bridge"),
             container_socket_path: PathBuf::from(CONTAINER_EGRESS_BRIDGE_SOCKET),
         });
+    if egress_bridge.is_some() {
+        let bridge_mount = Path::new(CONTAINER_EGRESS_BRIDGE_DIR);
+        for wr in &validated.write_roots {
+            if bridge_mount.starts_with(wr) || wr.starts_with(bridge_mount) {
+                return Err(StrictIsolationError::ObligationUnenforceable {
+                    backend: String::from(BACKEND),
+                    reason: format!(
+                        "racine d'écriture '{}' chevauche le point de montage pont '{}'",
+                        wr.display(),
+                        bridge_mount.display()
+                    ),
+                    remediation: String::from(
+                        "Séparer les racines d'écriture de /run/unleash/egress",
+                    ),
+                });
+            }
+        }
+    }
 
     let mut bwrap_args = build_base_bwrap_args(
         clean_env,
         &validated,
         spec.profile_kind,
+        egress_bridge.as_ref(),
         home_dir,
         cwd_dir,
         BACKEND,
@@ -1024,6 +1389,7 @@ fn build_base_bwrap_args(
     clean_env: &BTreeMap<String, String>,
     validated: &ValidatedIsolationPaths,
     profile_kind: IsolationProfileKind,
+    egress_bridge: Option<&LinuxEgressBridgePlan>,
     home_dir: Option<&Path>,
     cwd_dir: Option<&Path>,
     backend: &'static str,
@@ -1041,6 +1407,13 @@ fn build_base_bwrap_args(
         String::from("/proc"),
         String::from("--clearenv"),
     ];
+
+    if egress_bridge.is_some() {
+        // Sous `--ro-bind / /`, `/run` est en lecture seule : monter un tmpfs sur `/run` avant
+        // les masques et montages suivants permet de créer `/run/unleash/egress` sans EROFS.
+        bwrap_args.push(String::from("--tmpfs"));
+        bwrap_args.push(String::from("/run"));
+    }
 
     for (key, val) in clean_env {
         bwrap_args.push(String::from("--setenv"));
@@ -1090,6 +1463,12 @@ fn build_base_bwrap_args(
 
     for target in &post_bind_claude_masks {
         append_bwrap_mask(&mut bwrap_args, target, true, backend)?;
+    }
+
+    if let Some(bridge) = egress_bridge {
+        bwrap_args.push(String::from("--bind"));
+        bwrap_args.push(bridge.host_bridge_dir.display().to_string());
+        bwrap_args.push(String::from(CONTAINER_EGRESS_BRIDGE_DIR));
     }
 
     Ok(bwrap_args)
@@ -1266,12 +1645,23 @@ fn append_bwrap_mask(
     Ok(())
 }
 
+/// Expose les variables d'environnement du pont d'egress à l'intérieur du conteneur `--unshare-net`.
+///
+/// Sous `--unshare-net`, la loopback de l'hôte (`UNLEASH_EGRESS_PROXY_ADDR`) n'est pas joignable
+/// directement : le mécanisme effectif monté dans le conteneur est le socket Unix
+/// `UNLEASH_EGRESS_BRIDGE_SOCK` (`/run/unleash/egress/proxy.sock`), tandis que
+/// `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` restent alignés avec l'URL du proxy hôte pour les
+/// clients ou adaptateurs qui consomment ce contrat.
 fn append_bwrap_egress_env(bwrap_args: &mut Vec<String>, bridge: &LinuxEgressBridgePlan) {
     let proxy_url = format!("http://{}", bridge.host_proxy_addr);
     for (key, val) in [
         (
             "UNLEASH_EGRESS_PROXY_ADDR",
             bridge.host_proxy_addr.to_string(),
+        ),
+        (
+            "UNLEASH_EGRESS_BRIDGE_DIR",
+            String::from(CONTAINER_EGRESS_BRIDGE_DIR),
         ),
         (
             "UNLEASH_EGRESS_BRIDGE_SOCK",

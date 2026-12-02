@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use unleash_domain::Sha256Digest;
+#[cfg(any(target_os = "linux", test))]
+use unleash_platform::isolation::{
+    LinuxSeccompArch, build_linux_bwrap_plan_with_context, resolve_os_home_dir,
+};
 use unleash_platform::isolation::{
     OsIsolationPreflight, StrictIsolationError,
     build_linux_bwrap_plan as platform_build_linux_bwrap_plan,
@@ -30,7 +34,9 @@ use unleash_platform::{
     assert_not_under_claude, ensure_private_rendezvous_dir, write_private_file_atomic,
 };
 
-pub use unleash_platform::isolation::{IsolationProfileKind, LinuxBwrapPlan, StrictIsolationSpec};
+pub use unleash_platform::isolation::{
+    IsolationProfileKind, LinuxBwrapPlan, LinuxEgressBridgePlan, StrictIsolationSpec,
+};
 
 use crate::error::ProcessHostError;
 
@@ -60,6 +66,10 @@ pub struct PreparedLaunchCommand {
     pub profile_digest: Option<Sha256Digest>,
     /// Chemin du fichier profil généré en mode `strict` (mode `0600`).
     pub profile_path: Option<PathBuf>,
+    /// Octets bruts du filtre `seccomp-bpf` (`struct sock_filter`) à transmettre via `--seccomp <fd>` sous Linux.
+    pub seccomp_bpf: Option<Vec<u8>>,
+    /// Plan du pont d'egress UDS<->TCP à démarrer côté hôte avant le lancement `--unshare-net`.
+    pub egress_bridge: Option<LinuxEgressBridgePlan>,
 }
 
 /// Résultat d'une sonde d'exécution de capacité sur un binaire de sandbox.
@@ -93,6 +103,16 @@ pub trait IsolationBackendProbe: Send + Sync {
 
     /// Vérifie si `bwrap` sait créer un espace de noms isolé (`--unshare-all --unshare-net`).
     fn probe_linux_bwrap(&self, bwrap_path: &Path) -> SandboxProbeOutcome;
+
+    /// Vérifie si `bwrap` sait appliquer exactement les montages, masques, `--clearenv` et
+    /// `--seccomp <fd>` du [`LinuxBwrapPlan`] préparé.
+    fn probe_linux_bwrap_plan(
+        &self,
+        bwrap_path: &Path,
+        _plan: &LinuxBwrapPlan,
+    ) -> SandboxProbeOutcome {
+        self.probe_linux_bwrap(bwrap_path)
+    }
 }
 
 /// Sonde OS réelle de production utilisant [`OsIsolationPreflight`] (`unleash-platform`).
@@ -141,6 +161,14 @@ impl IsolationBackendProbe for OsIsolationBackendProbe {
         use unleash_platform::isolation::IsolationPreflightPort as _;
         map_preflight_outcome(self.inner.preflight_linux_bwrap(bwrap_path))
     }
+
+    fn probe_linux_bwrap_plan(
+        &self,
+        bwrap_path: &Path,
+        plan: &LinuxBwrapPlan,
+    ) -> SandboxProbeOutcome {
+        map_preflight_outcome(self.inner.preflight_linux_bwrap_plan(bwrap_path, plan))
+    }
 }
 
 fn map_preflight_outcome(res: Result<String, StrictIsolationError>) -> SandboxProbeOutcome {
@@ -180,19 +208,21 @@ pub(crate) fn prepare_strict_launch_command(
     args: &[String],
     clean_env: BTreeMap<String, String>,
     spec: &StrictIsolationSpec,
+    cwd: Option<&Path>,
     probe: &dyn IsolationBackendProbe,
 ) -> Result<PreparedLaunchCommand, ProcessHostError> {
     #[cfg(target_os = "macos")]
     {
+        let _ = cwd;
         prepare_macos_seatbelt_launch(program, args, clean_env, spec, probe)
     }
     #[cfg(target_os = "linux")]
     {
-        prepare_linux_bwrap_launch(program, args, clean_env, spec, probe)
+        prepare_linux_bwrap_launch(program, args, clean_env, spec, cwd, probe)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (program, args, clean_env, spec, probe);
+        let _ = (program, args, clean_env, spec, cwd, probe);
         Err(ProcessHostError::IsolationBackendMissing {
             backend: String::from("unsupported-os"),
             remediation: String::from(
@@ -202,6 +232,7 @@ pub(crate) fn prepare_strict_launch_command(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MACOS_SEATBELT_PROFILE_FILENAME: &str = "seatbelt-strict.sb";
 
 #[cfg(any(target_os = "macos", test))]
@@ -260,6 +291,8 @@ fn prepare_macos_seatbelt_launch(
         backend_name: String::from("macos-seatbelt"),
         profile_digest: Some(digest),
         profile_path: Some(profile_path),
+        seccomp_bpf: None,
+        egress_bridge: None,
     })
 }
 
@@ -292,17 +325,42 @@ pub fn build_linux_bwrap_plan(
 }
 
 #[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_linux_bwrap_plan_for_cwd(
+    program: &str,
+    args: &[String],
+    clean_env: &BTreeMap<String, String>,
+    spec: &StrictIsolationSpec,
+    cwd: &Path,
+) -> Result<LinuxBwrapPlan, ProcessHostError> {
+    let os_home = resolve_os_home_dir();
+    build_linux_bwrap_plan_with_context(
+        program,
+        args,
+        clean_env,
+        spec,
+        LinuxSeccompArch::for_host(),
+        os_home.as_deref(),
+        Some(cwd),
+    )
+    .map_err(map_strict_isolation_error)
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn prepare_linux_bwrap_launch(
     program: &str,
     args: &[String],
     clean_env: BTreeMap<String, String>,
     spec: &StrictIsolationSpec,
+    cwd: Option<&Path>,
     probe: &dyn IsolationBackendProbe,
 ) -> Result<PreparedLaunchCommand, ProcessHostError> {
     let bwrap_path = probe.linux_bwrap_path();
-    let plan = build_linux_bwrap_plan(program, args, &clean_env, spec)?;
+    let plan = match cwd {
+        Some(cwd_dir) => build_linux_bwrap_plan_for_cwd(program, args, &clean_env, spec, cwd_dir)?,
+        None => build_linux_bwrap_plan(program, args, &clean_env, spec)?,
+    };
 
-    match probe.probe_linux_bwrap(bwrap_path) {
+    match probe.probe_linux_bwrap_plan(bwrap_path, &plan) {
         SandboxProbeOutcome::Supported => {}
         SandboxProbeOutcome::MissingBackend { detail } => {
             return Err(ProcessHostError::IsolationBackendMissing {
@@ -323,6 +381,15 @@ fn prepare_linux_bwrap_launch(
         }
     }
 
+    let seccomp_bpf = plan.seccomp_filter.to_bpf_bytes();
+    if seccomp_bpf.is_empty() || !seccomp_bpf.len().is_multiple_of(8) {
+        return Err(ProcessHostError::IsolationObligationUnenforceable {
+            backend: String::from("linux-bubblewrap"),
+            reason: String::from("filtre seccomp-bpf vide ou mal aligné"),
+            remediation: String::from("Régénérer le plan d'isolation Linux"),
+        });
+    }
+
     Ok(PreparedLaunchCommand {
         executable: bwrap_path.to_path_buf(),
         args: plan.bwrap_args,
@@ -330,10 +397,12 @@ fn prepare_linux_bwrap_launch(
         backend_name: String::from("linux-bubblewrap"),
         profile_digest: Some(plan.profile_digest),
         profile_path: None,
+        seccomp_bpf: Some(seccomp_bpf),
+        egress_bridge: plan.egress_bridge,
     })
 }
 
-fn map_strict_isolation_error(err: StrictIsolationError) -> ProcessHostError {
+pub(crate) fn map_strict_isolation_error(err: StrictIsolationError) -> ProcessHostError {
     match err {
         StrictIsolationError::StrictIsolationUnavailable {
             backend,
@@ -435,6 +504,7 @@ mod tests {
             &["hi".into()],
             BTreeMap::new(),
             &spec,
+            None,
             &probe,
         )
         .unwrap_err();
@@ -597,7 +667,7 @@ mod tests {
 
         let spec = StrictIsolationSpec {
             profile_kind: IsolationProfileKind::WorkspaceCommand,
-            assigned_write_roots: vec![work],
+            assigned_write_roots: vec![work.clone()],
             data_root: data,
             socket_dir: sock,
             keychain_paths: vec![],
@@ -615,10 +685,32 @@ mod tests {
             &["hi".into()],
             BTreeMap::new(),
             &spec,
+            Some(&work),
             &ok_probe,
         )
         .unwrap();
         assert_eq!(linux_ok.backend_name, "linux-bubblewrap");
+        assert!(linux_ok.seccomp_bpf.as_ref().is_some_and(|b| !b.is_empty()));
+        assert!(linux_ok.egress_bridge.is_none());
+
+        let mut proxy_spec = spec.clone();
+        proxy_spec.egress_proxy_addr = Some("127.0.0.1:18080".parse().unwrap());
+        let linux_proxy_ok = prepare_linux_bwrap_launch(
+            "/bin/echo",
+            &["hi".into()],
+            BTreeMap::new(),
+            &proxy_spec,
+            Some(&work),
+            &ok_probe,
+        )
+        .unwrap();
+        assert_eq!(
+            linux_proxy_ok
+                .egress_bridge
+                .as_ref()
+                .map(|b| b.host_proxy_addr),
+            Some("127.0.0.1:18080".parse().unwrap())
+        );
 
         let mac_ok = prepare_macos_seatbelt_launch(
             "/bin/echo",
@@ -630,17 +722,24 @@ mod tests {
         .unwrap();
         assert_eq!(mac_ok.backend_name, "macos-seatbelt");
 
+        assert_launcher_refuses(&spec, &work);
+    }
+
+    fn assert_launcher_refuses(spec: &StrictIsolationSpec, work: &Path) {
+        let run_linux = |probe: &dyn IsolationBackendProbe| {
+            prepare_linux_bwrap_launch("/bin/echo", &[], BTreeMap::new(), spec, Some(work), probe)
+        };
         let miss_probe = FakeProbe {
             outcome: SandboxProbeOutcome::MissingBackend {
                 detail: "absent".into(),
             },
         };
         assert!(matches!(
-            prepare_linux_bwrap_launch("/bin/echo", &[], BTreeMap::new(), &spec, &miss_probe),
+            run_linux(&miss_probe),
             Err(ProcessHostError::IsolationBackendMissing { .. })
         ));
         assert!(matches!(
-            prepare_macos_seatbelt_launch("/bin/echo", &[], BTreeMap::new(), &spec, &miss_probe),
+            prepare_macos_seatbelt_launch("/bin/echo", &[], BTreeMap::new(), spec, &miss_probe),
             Err(ProcessHostError::IsolationBackendMissing { .. })
         ));
 
@@ -650,11 +749,11 @@ mod tests {
             },
         };
         assert!(matches!(
-            prepare_linux_bwrap_launch("/bin/echo", &[], BTreeMap::new(), &spec, &unenf_probe),
+            run_linux(&unenf_probe),
             Err(ProcessHostError::IsolationObligationUnenforceable { .. })
         ));
         assert!(matches!(
-            prepare_macos_seatbelt_launch("/bin/echo", &[], BTreeMap::new(), &spec, &unenf_probe),
+            prepare_macos_seatbelt_launch("/bin/echo", &[], BTreeMap::new(), spec, &unenf_probe),
             Err(ProcessHostError::IsolationObligationUnenforceable { .. })
         ));
     }
