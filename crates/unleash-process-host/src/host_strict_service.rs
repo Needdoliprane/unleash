@@ -1,28 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Explicit launch environment for a directly owned, egress-denied macOS service.
+//! Explicit launch environment for a strictly confined local service (`macOS` Seatbelt / `Linux` bubblewrap+seccomp).
 
 use std::collections::BTreeMap;
 use std::fs::File;
+#[cfg(target_os = "macos")]
 use std::io::Write;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 use unleash_domain::{CommandId, Sha256Digest};
+#[cfg(target_os = "macos")]
+use unleash_platform::read_private_file_to_string;
 use unleash_platform::{
     OsProcessIdentity, effective_uid, ensure_private_rendezvous_dir, inspect_process_identity,
-    read_private_file_to_string, validate_rendezvous_dir,
+    validate_rendezvous_dir,
 };
 
 use crate::HostControlState;
 use crate::error::ProcessHostError;
 use crate::host::{HOST_SOCKET_FILENAME, HostClient};
+#[cfg(target_os = "linux")]
+use crate::isolation::build_linux_bwrap_plan;
 use crate::isolation::{
-    IsolationBackendProbe, IsolationMode, IsolationProfileKind, MACOS_SEATBELT_PROFILE_FILENAME,
-    OsIsolationBackendProbe, PreparedLaunchCommand, SandboxProbeOutcome, StrictIsolationSpec,
-    prepare_strict_launch_command, render_macos_seatbelt_profile,
+    IsolationBackendProbe, IsolationMode, IsolationProfileKind, OsIsolationBackendProbe,
+    PreparedLaunchCommand, SandboxProbeOutcome, StrictIsolationSpec, prepare_strict_launch_command,
 };
+#[cfg(target_os = "macos")]
+use crate::isolation::{MACOS_SEATBELT_PROFILE_FILENAME, render_macos_seatbelt_profile};
 use crate::manifest::{
     CANARY_SECRETS_FILENAME, CONTROL_SECRET_FILENAME, EnvironmentMode, HOST_MANIFEST_FILENAME,
     HostBootstrapSpec, HostControlSecret, HostLaunchState, HostManifest, ResourceKind,
@@ -30,6 +37,7 @@ use crate::manifest::{
 };
 use crate::protocol::{HostRequest, HostResponse};
 
+#[cfg(target_os = "macos")]
 static SERVICE_PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn prepare(
@@ -69,8 +77,53 @@ pub struct StrictServiceLaunchDigests {
     pub confinement_digest: Sha256Digest,
 }
 
+struct ConfinementArtifact {
+    backend_name: &'static str,
+    digest: Sha256Digest,
+    #[cfg(target_os = "macos")]
+    seatbelt_profile: String,
+}
+
+fn build_strict_service_confinement(
+    spec: &HostBootstrapSpec,
+    plan: &StrictServicePlan,
+) -> Result<ConfinementArtifact, ProcessHostError> {
+    #[cfg(target_os = "macos")]
+    {
+        let seatbelt_profile = render_macos_seatbelt_profile(&plan.confinement)?;
+        let digest = Sha256Digest::from_bytes(seatbelt_profile.as_bytes());
+        Ok(ConfinementArtifact {
+            backend_name: "macos-seatbelt",
+            digest,
+            seatbelt_profile,
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bwrap_plan = build_linux_bwrap_plan(
+            &spec.program,
+            &spec.arguments,
+            &plan.environment,
+            &plan.confinement,
+        )?;
+        Ok(ConfinementArtifact {
+            backend_name: "linux-bubblewrap",
+            digest: bwrap_plan.profile_digest,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (spec, plan);
+        Err(ProcessHostError::IsolationBackendMissing {
+            backend: "unsupported-os".into(),
+            remediation: "StrictServiceV1 requires macOS Seatbelt or Linux bubblewrap+seccomp"
+                .into(),
+        })
+    }
+}
+
 /// Inspect the exact configuration that a Strict service would use.
-/// This reads the executable and renders the profile in memory. The host
+/// This reads the executable and renders the confinement plan in memory. The host
 /// still has to check and enforce the profile at launch.
 ///
 /// # Errors
@@ -80,7 +133,7 @@ pub fn inspect_strict_service_launch_plan(
 ) -> Result<StrictServiceLaunchDigests, ProcessHostError> {
     let cwd = spec.cwd.canonicalize()?;
     let plan = validate_launch(spec, &cwd)?;
-    let profile = render_macos_seatbelt_profile(&plan.confinement)?;
+    let artifact = build_strict_service_confinement(spec, &plan)?;
     let fd = rustix::fs::open(
         Path::new(&spec.program),
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -99,12 +152,12 @@ pub fn inspect_strict_service_launch_plan(
         executable_digest: Sha256Digest::from_raw_bytes(digest.finalize().into()),
         command_digest: spec.compute_command_digest()?,
         environment_digest: plan.environment_digest,
-        confinement_digest: Sha256Digest::from_bytes(profile.as_bytes()),
+        confinement_digest: artifact.digest,
     })
 }
 
-/// Confirm that native Seatbelt can load the exact prepared profile.
-/// The OS probe runs its inert command and the profile file is then removed.
+/// Confirm that the host strict backend can enforce the exact prepared profile (`macOS` Seatbelt
+/// or `Linux` `bwrap --unshare-all --unshare-net --seccomp`).
 ///
 /// # Errors
 /// Refuses a divergent profile, an unavailable backend, or a failed profile probe.
@@ -114,40 +167,54 @@ pub fn probe_strict_service_confinement(
 ) -> Result<(), ProcessHostError> {
     let cwd = spec.cwd.canonicalize()?;
     let plan = validate_launch(spec, &cwd)?;
-    let profile = render_macos_seatbelt_profile(&plan.confinement)?;
-    if Sha256Digest::from_bytes(profile.as_bytes()) != expected_profile {
+    let artifact = build_strict_service_confinement(spec, &plan)?;
+    if artifact.digest != expected_profile {
         return Err(ProcessHostError::InvalidArgument {
             reason: "strict service profile differs from its preparation".into(),
         });
     }
     validate_rendezvous_dir(&spec.runtime_dir)?;
-    let sequence = SERVICE_PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let probe_profile = spec.runtime_dir.join(format!(
-        "service-probe-{}-{sequence}.sb",
-        std::process::id()
-    ));
-    let fd = rustix::fs::open(
-        &probe_profile,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(std::io::Error::from)?;
-    let probe = OsIsolationBackendProbe::default();
-    let written = File::from(fd).write_all(profile.as_bytes());
-    let result = written
-        .map(|()| probe.probe_macos_seatbelt(probe.macos_sandbox_exec_path(), &probe_profile));
-    std::fs::remove_file(probe_profile)?;
-    match result? {
+    #[cfg(target_os = "macos")]
+    let outcome = {
+        let sequence = SERVICE_PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let probe_profile = spec.runtime_dir.join(format!(
+            "service-probe-{}-{sequence}.sb",
+            std::process::id()
+        ));
+        let fd = rustix::fs::open(
+            &probe_profile,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(std::io::Error::from)?;
+        let probe = OsIsolationBackendProbe::default();
+        let written = File::from(fd).write_all(artifact.seatbelt_profile.as_bytes());
+        let result = written
+            .map(|()| probe.probe_macos_seatbelt(probe.macos_sandbox_exec_path(), &probe_profile));
+        std::fs::remove_file(probe_profile)?;
+        result?
+    };
+    #[cfg(target_os = "linux")]
+    let outcome = {
+        let probe = OsIsolationBackendProbe::default();
+        probe.probe_linux_bwrap(probe.linux_bwrap_path())
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let outcome = SandboxProbeOutcome::MissingBackend {
+        detail: "strict service backend unsupported on this OS".into(),
+    };
+
+    match outcome {
         SandboxProbeOutcome::Supported => Ok(()),
         SandboxProbeOutcome::MissingBackend { detail } => {
             Err(ProcessHostError::IsolationBackendMissing {
-                backend: "macos-seatbelt".into(),
+                backend: artifact.backend_name.into(),
                 remediation: detail,
             })
         }
         SandboxProbeOutcome::Unenforceable { detail } => {
             Err(ProcessHostError::IsolationObligationUnenforceable {
-                backend: "macos-seatbelt".into(),
+                backend: artifact.backend_name.into(),
                 reason: detail,
                 remediation: "verify availability of the prepared Strict service profile".into(),
             })
@@ -162,23 +229,26 @@ fn validate_launch(
     let invalid = || ProcessHostError::InvalidArgument {
         reason: "strict service launch is not qualified".into(),
     };
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
         return Err(ProcessHostError::IsolationObligationUnenforceable {
             backend: "strict_service_v1".into(),
-            reason: "this service profile requires qualified macOS confinement".into(),
+            reason: "this service profile requires qualified macOS or Linux confinement".into(),
             remediation: "use a platform with qualified service confinement".into(),
         });
     }
     let strict = spec.strict_spec.as_ref().ok_or_else(invalid)?;
     let program = Path::new(&spec.program);
     let allocation_context_digest = spec.allocation_context_digest;
+    // Sur macOS, StrictServiceV1 n'admet pas de proxy d'egress sortant ; sur Linux, un
+    // `egress_proxy_addr` loopback est routé via le pont UDS dans `--unshare-net`.
+    let unsupported_proxy = cfg!(target_os = "macos") && strict.egress_proxy_addr.is_some();
     if spec.environment_mode != EnvironmentMode::StrictServiceV1
         || spec.resource_kind != ResourceKind::Service
         || spec.terminal_id.is_some()
         || spec.isolation_mode != IsolationMode::Strict
         || strict.profile_kind != IsolationProfileKind::LocalManagedService
         || spec.isolation_profile_kind != Some(strict.profile_kind)
-        || strict.egress_proxy_addr.is_some()
+        || unsupported_proxy
         || !strict.extra_loopback_control_ports.is_empty()
         || strict.profile_output_dir != spec.runtime_dir
         || cwd != spec.cwd
@@ -284,10 +354,10 @@ pub fn attest_strict_service_launch(
 ) -> Result<StrictServiceLaunchObservation, ProcessHostError> {
     let cwd = spec.cwd.canonicalize()?;
     let plan = validate_launch(spec, &cwd)?;
-    let profile = render_macos_seatbelt_profile(&plan.confinement)?;
-    let profile_digest = Sha256Digest::from_bytes(profile.as_bytes());
+    let artifact = build_strict_service_confinement(spec, &plan)?;
+    let profile_digest = artifact.digest;
     let command_digest = spec.compute_command_digest()?;
-    let before = read_verified_child(spec, &plan, command_digest, &profile)?;
+    let before = read_verified_child(spec, &plan, command_digest, &artifact)?;
     let mut client = HostClient::connect(
         &spec.runtime_dir.join(HOST_SOCKET_FILENAME),
         spec.process_run_uuid,
@@ -332,7 +402,7 @@ pub fn attest_strict_service_launch(
         return Err(unverified());
     }
     client.verify_owned_peer(expected_host)?;
-    let after = read_verified_child(spec, &plan, command_digest, &profile)?;
+    let after = read_verified_child(spec, &plan, command_digest, &artifact)?;
     if after != before {
         return Err(unverified());
     }
@@ -348,7 +418,7 @@ fn read_verified_child(
     spec: &HostBootstrapSpec,
     plan: &StrictServicePlan,
     command_digest: Sha256Digest,
-    profile: &str,
+    artifact: &ConfinementArtifact,
 ) -> Result<OsProcessIdentity, ProcessHostError> {
     let runtime = &spec.runtime_dir;
     let manifest = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME))?;
@@ -369,8 +439,8 @@ fn read_verified_child(
         || manifest.effective_environment_digest != plan.environment_digest
         || manifest.owner_uid != effective_uid()
         || manifest.isolation_mode != IsolationMode::Strict
-        || manifest.isolation_backend.as_deref() != Some("macos-seatbelt")
-        || manifest.isolation_profile_digest != Some(Sha256Digest::from_bytes(profile.as_bytes()))
+        || manifest.isolation_backend.as_deref() != Some(artifact.backend_name)
+        || manifest.isolation_profile_digest != Some(artifact.digest)
         || manifest.socket_path != runtime.join(HOST_SOCKET_FILENAME)
         || manifest.control_secret_path != spec.control_secret_path
         || manifest.spool_dir != runtime.join("spool")
@@ -383,8 +453,13 @@ fn read_verified_child(
                 last_reacquisition: None
             }
         )
-        || read_private_file_to_string(&runtime.join(MACOS_SEATBELT_PROFILE_FILENAME))?.as_deref()
-            != Some(profile)
+    {
+        return Err(unverified());
+    }
+
+    #[cfg(target_os = "macos")]
+    if read_private_file_to_string(&runtime.join(MACOS_SEATBELT_PROFILE_FILENAME))?.as_deref()
+        != Some(artifact.seatbelt_profile.as_str())
     {
         return Err(unverified());
     }

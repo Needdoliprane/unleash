@@ -33,10 +33,11 @@ use crate::anchor::{
 };
 use crate::error::ProcessHostError;
 use crate::fencing::{FencingGate, HostCommandHeader};
-use crate::isolation::IsolationBackendProbe;
+use crate::isolation::{IsolationBackendProbe, IsolationMode, IsolationProfileKind};
 use crate::manifest::{
-    HOST_MANIFEST_FILENAME, HostBootstrapSpec, HostControlSecret, HostLaunchState, HostManifest,
-    ResourceKind, load_canary_secrets, load_control_secret, store_control_secret,
+    CANARY_SECRETS_FILENAME, CONTROL_SECRET_FILENAME, HOST_MANIFEST_FILENAME, HostBootstrapSpec,
+    HostControlSecret, HostLaunchState, HostManifest, ResourceKind, load_canary_secrets,
+    load_control_secret, store_control_secret,
 };
 use crate::protocol::{HostRequest, HostResponse};
 use crate::pty_input::{
@@ -104,11 +105,33 @@ struct ServerShared {
     anchor: OwnedChildAnchor,
     pty_master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
+    egress_bridge: Mutex<Option<unleash_platform::egress::SyncEgressUnixBridge>>,
     spool: Arc<LogSpool>,
     inputs: PtyInputTracker,
     cutpoints: Arc<dyn HostCutpointObserver>,
     shutdown: AtomicBool,
     active_connections: AtomicU64,
+}
+
+impl Drop for ServerShared {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.egress_bridge.get_mut()
+            && let Some(bridge) = guard.take()
+        {
+            bridge.shutdown();
+        }
+    }
+}
+
+fn shutdown_egress_bridge(shared: &ServerShared) {
+    let bridge = shared
+        .egress_bridge
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(bridge) = bridge {
+        bridge.shutdown();
+    }
 }
 
 struct ControlTransferAttempt {
@@ -174,49 +197,29 @@ impl ProcessHostServer {
         // le mode strict y valide et sonde l'isolation OS.
         let (prepared, effective_environment_digest) = match spec.environment_mode {
             crate::manifest::EnvironmentMode::ExplicitV1 => {
-                let invalid = || ProcessHostError::InvalidArgument {
-                    reason: "explicit terminal environment is not qualified".into(),
-                };
-                // Strict with an explicit managed TMPDIR requires its own confinement qualification.
-                // Refuse before a probe or child instead of inheriting or weakening the request.
-                if spec.isolation_mode != crate::isolation::IsolationMode::Standard
-                    || !Path::new(&spec.program).is_absolute()
-                    || spec.program.contains('\0')
-                    || spec.arguments.iter().any(|v| v.contains('\0'))
-                    || canon_cwd != spec.cwd
-                {
-                    return Err(invalid());
-                }
-                let runtime = std::fs::canonicalize(&spec.runtime_dir)?;
-                if runtime != spec.runtime_dir {
-                    return Err(invalid());
-                }
-                let child_tmp = runtime.join("child-tmp");
-                let clean_env =
-                    crate::manifest::explicit_environment_v1(&spec.explicit_env, &child_tmp)?;
-                let digest = crate::manifest::effective_environment_digest_v1(&clean_env)?;
-                if spec.expected_effective_environment_digest != digest {
-                    return Err(invalid());
-                }
-                unleash_platform::ensure_private_rendezvous_dir(&child_tmp)?;
-                unleash_platform::validate_rendezvous_dir(&child_tmp)?;
-                (
-                    crate::isolation::PreparedLaunchCommand {
-                        executable: PathBuf::from(&spec.program),
-                        args: spec.arguments.clone(),
-                        clean_env,
-                        backend_name: "none_standard".into(),
-                        profile_digest: None,
-                        profile_path: None,
-                    },
-                    digest,
-                )
+                prepare_explicit_v1_launch(spec, &canon_cwd, isolation_probe)?
             }
             crate::manifest::EnvironmentMode::StrictServiceV1 => {
-                let (prepared, digest) =
-                    strict_service::prepare(spec, &canon_cwd, isolation_probe)?;
-                (prepared, digest)
+                strict_service::prepare(spec, &canon_cwd, isolation_probe)?
             }
+        };
+
+        let egress_bridge = if let Some(ref bridge_plan) = prepared.egress_bridge {
+            let bridge_socket_path = bridge_plan.host_bridge_dir.join("proxy.sock");
+            let bridge = unleash_platform::egress::SyncEgressUnixBridge::start(
+                &bridge_socket_path,
+                bridge_plan.host_proxy_addr,
+            )
+            .map_err(|err| ProcessHostError::IsolationObligationUnenforceable {
+                backend: prepared.backend_name.clone(),
+                reason: format!("échec démarrage pont UDS d'egress : {err}"),
+                remediation: String::from(
+                    "Vérifier le répertoire de rendez-vous et la longueur du chemin de socket (<= 103 octets)",
+                ),
+            })?;
+            Some(bridge)
+        } else {
+            None
         };
 
         let command_digest = spec.compute_command_digest()?;
@@ -343,8 +346,24 @@ impl ProcessHostServer {
                 (anchor, Some(pair.master), Some(master_writer))
             }
             ResourceKind::Service => {
+                let seccomp_pipe = match prepared.seccomp_bpf.as_deref() {
+                    Some(bpf_bytes) => Some(
+                        unleash_platform::isolation::SeccompBpfPipe::from_bpf_bytes(bpf_bytes)
+                            .map_err(crate::isolation::map_strict_isolation_error)?,
+                    ),
+                    None => None,
+                };
+                let launch_args = match seccomp_pipe.as_ref() {
+                    Some(pipe) => unleash_platform::isolation::insert_seccomp_fd_arg(
+                        &prepared.args,
+                        pipe.raw_fd(),
+                    )
+                    .map_err(crate::isolation::map_strict_isolation_error)?,
+                    None => prepared.args.clone(),
+                };
+
                 let mut cmd = Command::new(&prepared.executable);
-                cmd.args(&prepared.args)
+                cmd.args(&launch_args)
                     .env_clear()
                     .envs(&prepared.clean_env)
                     .current_dir(&canon_cwd)
@@ -352,8 +371,13 @@ impl ProcessHostServer {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 configure_setsid_pre_exec(&mut cmd);
+                if let Some(pipe) = seccomp_pipe.as_ref() {
+                    pipe.configure_child_inherit(&mut cmd);
+                }
 
-                let mut child = cmd.spawn()?;
+                let spawn_res = cmd.spawn();
+                drop(seccomp_pipe);
+                let mut child = spawn_res?;
                 let child_stdin = child.stdin.take();
                 let child_stdout = child.stdout.take();
                 let child_stderr = child.stderr.take();
@@ -420,6 +444,7 @@ impl ProcessHostServer {
             anchor,
             pty_master: Mutex::new(pty_master),
             writer: Mutex::new(writer),
+            egress_bridge: Mutex::new(egress_bridge),
             spool,
             inputs,
             cutpoints,
@@ -553,6 +578,7 @@ impl ProcessHostServer {
         }
 
         let durable_seq = self.shared.spool.flush_and_sync_durable()?;
+        shutdown_egress_bridge(&self.shared);
         let polled_exit = self.shared.anchor.poll_exit(true).ok().flatten();
         {
             let mut mf = self
@@ -572,6 +598,156 @@ impl ProcessHostServer {
 
         Ok(())
     }
+}
+
+fn prepare_explicit_v1_launch(
+    spec: &HostBootstrapSpec,
+    canon_cwd: &Path,
+    isolation_probe: &dyn IsolationBackendProbe,
+) -> Result<
+    (
+        crate::isolation::PreparedLaunchCommand,
+        unleash_domain::Sha256Digest,
+    ),
+    ProcessHostError,
+> {
+    let invalid = || ProcessHostError::InvalidArgument {
+        reason: String::from("explicit launch environment is not qualified"),
+    };
+    if !Path::new(&spec.program).is_absolute()
+        || spec.program.contains('\0')
+        || spec.arguments.iter().any(|v| v.contains('\0'))
+        || canon_cwd != spec.cwd
+    {
+        return Err(invalid());
+    }
+    let runtime = std::fs::canonicalize(&spec.runtime_dir)?;
+    if runtime != spec.runtime_dir {
+        return Err(invalid());
+    }
+
+    match spec.isolation_mode {
+        IsolationMode::Standard => prepare_explicit_v1_standard(spec, &runtime),
+        IsolationMode::Strict => {
+            prepare_explicit_v1_strict(spec, canon_cwd, &runtime, isolation_probe)
+        }
+    }
+}
+
+fn prepare_explicit_v1_standard(
+    spec: &HostBootstrapSpec,
+    runtime: &Path,
+) -> Result<
+    (
+        crate::isolation::PreparedLaunchCommand,
+        unleash_domain::Sha256Digest,
+    ),
+    ProcessHostError,
+> {
+    if spec.strict_spec.is_some() || spec.isolation_profile_kind.is_some() {
+        return Err(ProcessHostError::InvalidArgument {
+            reason: String::from(
+                "standard ExplicitV1 launch must not carry strict confinement specifications",
+            ),
+        });
+    }
+    let child_tmp = runtime.join("child-tmp");
+    let clean_env = crate::manifest::explicit_environment_v1(&spec.explicit_env, &child_tmp)?;
+    let digest = crate::manifest::effective_environment_digest_v1(&clean_env)?;
+    if spec.expected_effective_environment_digest != digest {
+        return Err(ProcessHostError::InvalidArgument {
+            reason: String::from("explicit terminal environment is not qualified"),
+        });
+    }
+    ensure_private_rendezvous_dir(&child_tmp)?;
+    validate_rendezvous_dir(&child_tmp)?;
+    Ok((
+        crate::isolation::PreparedLaunchCommand {
+            executable: PathBuf::from(&spec.program),
+            args: spec.arguments.clone(),
+            clean_env,
+            backend_name: String::from("none_standard"),
+            profile_digest: None,
+            profile_path: None,
+            seccomp_bpf: None,
+            egress_bridge: None,
+        },
+        digest,
+    ))
+}
+
+fn prepare_explicit_v1_strict(
+    spec: &HostBootstrapSpec,
+    canon_cwd: &Path,
+    runtime: &Path,
+    isolation_probe: &dyn IsolationBackendProbe,
+) -> Result<
+    (
+        crate::isolation::PreparedLaunchCommand,
+        unleash_domain::Sha256Digest,
+    ),
+    ProcessHostError,
+> {
+    let invalid = || ProcessHostError::InvalidArgument {
+        reason: String::from("explicit strict launch is not qualified"),
+    };
+    let strict = spec.strict_spec.as_ref().ok_or_else(invalid)?;
+    if spec.isolation_profile_kind != Some(strict.profile_kind)
+        || !matches!(
+            strict.profile_kind,
+            IsolationProfileKind::WorkspaceCommand | IsolationProfileKind::BrowserEngine
+        )
+        || strict.profile_output_dir != runtime
+        || spec.control_secret_path != runtime.join(CONTROL_SECRET_FILENAME)
+        || spec
+            .canaries_secret_path
+            .as_deref()
+            .is_some_and(|path| path != runtime.join(CANARY_SECRETS_FILENAME))
+        || canon_cwd.starts_with(runtime)
+        || runtime.starts_with(canon_cwd)
+    {
+        return Err(invalid());
+    }
+    let child_tmp = canon_cwd.join("child-tmp");
+    if !strict
+        .assigned_write_roots
+        .iter()
+        .any(|root| root == canon_cwd || root == &child_tmp)
+    {
+        return Err(invalid());
+    }
+    ensure_private_rendezvous_dir(&child_tmp)?;
+    validate_rendezvous_dir(&child_tmp)?;
+    let clean_env = crate::manifest::explicit_environment_v1(&spec.explicit_env, &child_tmp)?;
+    let digest = crate::manifest::effective_environment_digest_v1(&clean_env)?;
+    if spec.expected_effective_environment_digest != digest {
+        return Err(invalid());
+    }
+
+    let mut confinement = strict.clone();
+    // Le child confiné ne doit ni lire ni modifier les secrets/manifeste/profil du host.
+    confinement
+        .declared_credential_paths
+        .push(runtime.to_path_buf());
+    let prepared = crate::isolation::prepare_strict_launch_command(
+        &spec.program,
+        &spec.arguments,
+        clean_env,
+        &confinement,
+        isolation_probe,
+    )?;
+    if matches!(spec.resource_kind, ResourceKind::Pty { .. }) && prepared.seccomp_bpf.is_some() {
+        return Err(ProcessHostError::IsolationObligationUnenforceable {
+            backend: prepared.backend_name,
+            reason: String::from(
+                "portable-pty ferme tous les descripteurs > 2 avant exec et supprime --seccomp <fd> ; utiliser ResourceKind::Service pour les lancements stricts sous Linux",
+            ),
+            remediation: String::from(
+                "Utiliser ResourceKind::Service avec ExplicitV1 + Strict sous Linux ou exécuter en standard pour un PTY interactif",
+            ),
+        });
+    }
+    Ok((prepared, digest))
 }
 
 fn drain_reader_to_spool<R: Read>(mut reader: R, spool: &LogSpool, sync_on_eof: bool) {
@@ -1178,6 +1354,7 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
             let observation = shared
                 .anchor
                 .stop_and_observe(escalate_to_sigkill, &known_descendant_pids)?;
+            shutdown_egress_bridge(shared);
             let durable_seq = shared.spool.flush_and_sync_durable()?;
             {
                 let mut mf = shared
@@ -1246,6 +1423,7 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
                 fencing.check_and_advance(&header)?;
             }
             shared.shutdown.store(true, Ordering::SeqCst);
+            shutdown_egress_bridge(shared);
             let _ = UnixStream::connect(&shared.socket_path);
             Ok(HostResponse::ShutdownAck)
         }),

@@ -30,7 +30,9 @@ use unleash_platform::{
     assert_not_under_claude, ensure_private_rendezvous_dir, write_private_file_atomic,
 };
 
-pub use unleash_platform::isolation::{IsolationProfileKind, LinuxBwrapPlan, StrictIsolationSpec};
+pub use unleash_platform::isolation::{
+    IsolationProfileKind, LinuxBwrapPlan, LinuxEgressBridgePlan, StrictIsolationSpec,
+};
 
 use crate::error::ProcessHostError;
 
@@ -60,6 +62,10 @@ pub struct PreparedLaunchCommand {
     pub profile_digest: Option<Sha256Digest>,
     /// Chemin du fichier profil généré en mode `strict` (mode `0600`).
     pub profile_path: Option<PathBuf>,
+    /// Octets bruts du filtre `seccomp-bpf` (`struct sock_filter`) à transmettre via `--seccomp <fd>` sous Linux.
+    pub seccomp_bpf: Option<Vec<u8>>,
+    /// Plan du pont d'egress UDS<->TCP à démarrer côté hôte avant le lancement `--unshare-net`.
+    pub egress_bridge: Option<LinuxEgressBridgePlan>,
 }
 
 /// Résultat d'une sonde d'exécution de capacité sur un binaire de sandbox.
@@ -202,6 +208,7 @@ pub(crate) fn prepare_strict_launch_command(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MACOS_SEATBELT_PROFILE_FILENAME: &str = "seatbelt-strict.sb";
 
 #[cfg(any(target_os = "macos", test))]
@@ -260,6 +267,8 @@ fn prepare_macos_seatbelt_launch(
         backend_name: String::from("macos-seatbelt"),
         profile_digest: Some(digest),
         profile_path: Some(profile_path),
+        seccomp_bpf: None,
+        egress_bridge: None,
     })
 }
 
@@ -323,6 +332,15 @@ fn prepare_linux_bwrap_launch(
         }
     }
 
+    let seccomp_bpf = plan.seccomp_filter.to_bpf_bytes();
+    if seccomp_bpf.is_empty() || !seccomp_bpf.len().is_multiple_of(8) {
+        return Err(ProcessHostError::IsolationObligationUnenforceable {
+            backend: String::from("linux-bubblewrap"),
+            reason: String::from("filtre seccomp-bpf vide ou mal aligné"),
+            remediation: String::from("Régénérer le plan d'isolation Linux"),
+        });
+    }
+
     Ok(PreparedLaunchCommand {
         executable: bwrap_path.to_path_buf(),
         args: plan.bwrap_args,
@@ -330,10 +348,12 @@ fn prepare_linux_bwrap_launch(
         backend_name: String::from("linux-bubblewrap"),
         profile_digest: Some(plan.profile_digest),
         profile_path: None,
+        seccomp_bpf: Some(seccomp_bpf),
+        egress_bridge: plan.egress_bridge,
     })
 }
 
-fn map_strict_isolation_error(err: StrictIsolationError) -> ProcessHostError {
+pub(crate) fn map_strict_isolation_error(err: StrictIsolationError) -> ProcessHostError {
     match err {
         StrictIsolationError::StrictIsolationUnavailable {
             backend,
@@ -619,6 +639,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(linux_ok.backend_name, "linux-bubblewrap");
+        assert!(linux_ok.seccomp_bpf.as_ref().is_some_and(|b| !b.is_empty()));
+        assert!(linux_ok.egress_bridge.is_none());
+
+        let mut proxy_spec = spec.clone();
+        proxy_spec.egress_proxy_addr = Some("127.0.0.1:18080".parse().unwrap());
+        let linux_proxy_ok = prepare_linux_bwrap_launch(
+            "/bin/echo",
+            &["hi".into()],
+            BTreeMap::new(),
+            &proxy_spec,
+            &ok_probe,
+        )
+        .unwrap();
+        assert_eq!(
+            linux_proxy_ok
+                .egress_bridge
+                .as_ref()
+                .map(|b| b.host_proxy_addr),
+            Some("127.0.0.1:18080".parse().unwrap())
+        );
 
         let mac_ok = prepare_macos_seatbelt_launch(
             "/bin/echo",
