@@ -98,6 +98,7 @@ impl ProgressKind {
 
 /// Référence à une preuve ou décision candidate de progression.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdmissibleProgress {
     /// Identifiant unique de l'événement de progrès (dédupliqué contre `last_progress_event_id`).
     pub event_id: String,
@@ -141,6 +142,7 @@ pub struct TurnReservationRequest {
 
 /// Notification déterministe produite lorsque la borne `max_no_progress_turns` est atteinte.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionStalledNotice {
     /// Chaîne bloquée.
     pub decision_chain_id: String,
@@ -187,7 +189,12 @@ pub struct TurnCompletion {
 pub struct TurnCompletionOutcome {
     /// Vrai si une progression admissible nouvelle a réarmé `consecutive_turns` à `0`.
     pub progressed: bool,
-    /// Notification de blocage si le tour achevé a atteint le seuil sans progression.
+    /// Vrai si une progression admissible a fait repasser la chaîne de `stalled` à `open`.
+    pub rearmed: bool,
+    /// Vrai si `consecutive_turns + reserved_turns >= max_no_progress_turns` à l'issue du tour
+    /// (le prochain tour sans progrès basculera la chaîne en `stalled`).
+    pub threshold_reached: bool,
+    /// Notification émise uniquement si la chaîne se trouvait déjà en état `stalled`.
     pub stalled_notice: Option<DecisionStalledNotice>,
 }
 
@@ -323,6 +330,43 @@ impl Policy {
         self.max_no_progress_turns
     }
 
+    /// Évalue si `state` a atteint la borne `max_no_progress_turns` ou est déjà `stalled`.
+    ///
+    /// Bascule `Open -> Stalled` (et incrémente `revision`) dès `consecutive_turns + reserved_turns >= max_no_progress_turns`.
+    ///
+    /// # Errors
+    /// Retourne [`ProgressError::ChainClosed`] si la chaîne est déjà `closed`.
+    pub fn check_stall(
+        &self,
+        state: &mut ChainState,
+    ) -> Result<Option<DecisionStalledNotice>, ProgressError> {
+        if state.state == ChainLifecycleState::Closed {
+            return Err(ProgressError::ChainClosed {
+                decision_chain_id: state.decision_chain_id.clone(),
+            });
+        }
+        let in_flight_or_counted = state.consecutive_turns.saturating_add(state.reserved_turns);
+        if state.state == ChainLifecycleState::Stalled
+            || in_flight_or_counted >= self.max_no_progress_turns
+        {
+            let newly_stalled = state.state != ChainLifecycleState::Stalled;
+            if newly_stalled {
+                state.state = ChainLifecycleState::Stalled;
+                state.revision = state.revision.next();
+            }
+            return Ok(Some(DecisionStalledNotice {
+                decision_chain_id: state.decision_chain_id.clone(),
+                reason_code: "NO_PROGRESS_LIMIT".to_owned(),
+                consecutive_turns: state.consecutive_turns,
+                cumulative_turns: state.cumulative_turns,
+                cumulative_cost_micros: state.cumulative_cost_micros,
+                max_no_progress_turns: self.max_no_progress_turns,
+                newly_stalled,
+            }));
+        }
+        Ok(None)
+    }
+
     /// Vérifie et réserve atomiquement un tour sur `state` avant admission.
     ///
     /// - Idempotent sur `req.invocation_id` (redelivery / reprise après crash sans double débit).
@@ -345,24 +389,8 @@ impl Policy {
         if state.reserved_invocation_ids.contains(&req.invocation_id) {
             return Ok(TurnReservationOutcome::AlreadyReserved);
         }
-        let in_flight_or_counted = state.consecutive_turns.saturating_add(state.reserved_turns);
-        if state.state == ChainLifecycleState::Stalled
-            || in_flight_or_counted >= self.max_no_progress_turns
-        {
-            let newly_stalled = state.state != ChainLifecycleState::Stalled;
-            if newly_stalled {
-                state.state = ChainLifecycleState::Stalled;
-                state.revision = state.revision.next();
-            }
-            return Ok(TurnReservationOutcome::Stalled(DecisionStalledNotice {
-                decision_chain_id: state.decision_chain_id.clone(),
-                reason_code: "NO_PROGRESS_LIMIT".to_owned(),
-                consecutive_turns: state.consecutive_turns,
-                cumulative_turns: state.cumulative_turns,
-                cumulative_cost_micros: state.cumulative_cost_micros,
-                max_no_progress_turns: self.max_no_progress_turns,
-                newly_stalled,
-            }));
+        if let Some(notice) = self.check_stall(state)? {
+            return Ok(TurnReservationOutcome::Stalled(notice));
         }
 
         state.reserved_invocation_ids.insert(req.invocation_id);
@@ -374,8 +402,11 @@ impl Policy {
     /// Clôt un tour sur la chaîne, libère sa réservation éventuelle et met à jour les compteurs.
     ///
     /// - `cumulative_turns` et `cumulative_cost_micros` sont toujours incrémentés sans jamais être remis à zéro.
-    /// - Une preuve admissible nouvelle remet `consecutive_turns` à `0` et met à jour `last_progress_event_id`.
-    /// - En l'absence de preuve admissible, `consecutive_turns` augmente et déclenche `Stalled` au seuil.
+    /// - Toute preuve admissible nouvelle remet `consecutive_turns` à `0`, met à jour
+    ///   `last_progress_event_id` et réarme une chaîne `stalled` vers `open` (`rearmed = true`).
+    /// - En l'absence de preuve admissible nouvelle, `consecutive_turns` augmente et signale
+    ///   `threshold_reached = true` dès que la borne est atteinte (le basculement `Open -> Stalled`
+    ///   survient à la tentative du tour suivant via [`Policy::try_reserve_turn`]).
     ///
     /// # Errors
     /// Retourne [`ProgressError::ChainClosed`] si la chaîne est `closed`.
@@ -400,38 +431,39 @@ impl Policy {
             .cumulative_cost_micros
             .saturating_add(completion.cost_micros);
 
-        let admissible_fresh = completion.progress.as_ref().filter(|progress| {
-            progress.kind.is_admissible()
-                && state.last_progress_event_id.as_deref() != Some(progress.event_id.as_str())
-        });
-
         let mut outcome = TurnCompletionOutcome {
             progressed: false,
+            rearmed: false,
+            threshold_reached: false,
             stalled_notice: None,
         };
 
-        if let Some(progress) = admissible_fresh {
-            state.consecutive_turns = 0;
-            state.last_progress_event_id = Some(progress.event_id.clone());
-            if state.state == ChainLifecycleState::Stalled
-                && progress.kind == ProgressKind::HumanMandateRevision
-            {
-                state.state = ChainLifecycleState::Open;
-            }
+        if let Some(progress) = completion.progress.as_ref()
+            && matches!(
+                apply_admissible_progress_inner(state, progress),
+                ProgressApplicationOutcome::Applied { rearmed } if {
+                    outcome.rearmed = rearmed;
+                    true
+                }
+            )
+        {
             outcome.progressed = true;
-        } else {
-            state.consecutive_turns = state.consecutive_turns.saturating_add(1);
-            if state.consecutive_turns >= self.max_no_progress_turns {
-                outcome.stalled_notice = Some(DecisionStalledNotice {
-                    decision_chain_id: state.decision_chain_id.clone(),
-                    reason_code: "NO_PROGRESS_LIMIT".to_owned(),
-                    consecutive_turns: state.consecutive_turns,
-                    cumulative_turns: state.cumulative_turns,
-                    cumulative_cost_micros: state.cumulative_cost_micros,
-                    max_no_progress_turns: self.max_no_progress_turns,
-                    newly_stalled: false,
-                });
-            }
+            return Ok(outcome);
+        }
+
+        state.consecutive_turns = state.consecutive_turns.saturating_add(1);
+        let in_flight_or_counted = state.consecutive_turns.saturating_add(state.reserved_turns);
+        outcome.threshold_reached = in_flight_or_counted >= self.max_no_progress_turns;
+        if state.state == ChainLifecycleState::Stalled {
+            outcome.stalled_notice = Some(DecisionStalledNotice {
+                decision_chain_id: state.decision_chain_id.clone(),
+                reason_code: "NO_PROGRESS_LIMIT".to_owned(),
+                consecutive_turns: state.consecutive_turns,
+                cumulative_turns: state.cumulative_turns,
+                cumulative_cost_micros: state.cumulative_cost_micros,
+                max_no_progress_turns: self.max_no_progress_turns,
+                newly_stalled: false,
+            });
         }
         state.revision = state.revision.next();
         Ok(outcome)
@@ -453,22 +485,7 @@ impl Policy {
                 decision_chain_id: state.decision_chain_id.clone(),
             });
         }
-        if state.last_progress_event_id.as_deref() == Some(progress.event_id.as_str()) {
-            return Ok(ProgressApplicationOutcome::AlreadyApplied);
-        }
-        if !progress.kind.is_admissible() {
-            return Ok(ProgressApplicationOutcome::IgnoredNonAdmissible);
-        }
-        state.consecutive_turns = 0;
-        state.last_progress_event_id = Some(progress.event_id.clone());
-        let rearmed = if state.state == ChainLifecycleState::Stalled {
-            state.state = ChainLifecycleState::Open;
-            true
-        } else {
-            false
-        };
-        state.revision = state.revision.next();
-        Ok(ProgressApplicationOutcome::Applied { rearmed })
+        Ok(apply_admissible_progress_inner(state, progress))
     }
 
     /// Coalesce les logs ordinaires sans jamais supprimer les demandes urgentes ni réarmer le compteur.
@@ -489,6 +506,28 @@ impl Policy {
         batch.requires_immediate_wake = !batch.urgent_event_ids.is_empty();
         batch
     }
+}
+
+fn apply_admissible_progress_inner(
+    state: &mut ChainState,
+    progress: &AdmissibleProgress,
+) -> ProgressApplicationOutcome {
+    if state.last_progress_event_id.as_deref() == Some(progress.event_id.as_str()) {
+        return ProgressApplicationOutcome::AlreadyApplied;
+    }
+    if !progress.kind.is_admissible() {
+        return ProgressApplicationOutcome::IgnoredNonAdmissible;
+    }
+    state.consecutive_turns = 0;
+    state.last_progress_event_id = Some(progress.event_id.clone());
+    let rearmed = if state.state == ChainLifecycleState::Stalled {
+        state.state = ChainLifecycleState::Open;
+        true
+    } else {
+        false
+    };
+    state.revision = state.revision.next();
+    ProgressApplicationOutcome::Applied { rearmed }
 }
 
 #[cfg(test)]
@@ -548,10 +587,12 @@ mod tests {
                 )
                 .unwrap();
             assert!(!done.progressed);
+            assert!(!done.rearmed);
+            assert!(done.stalled_notice.is_none());
             if i < 8 {
-                assert!(done.stalled_notice.is_none());
+                assert!(!done.threshold_reached);
             } else {
-                assert!(done.stalled_notice.is_some());
+                assert!(done.threshold_reached);
             }
         }
 

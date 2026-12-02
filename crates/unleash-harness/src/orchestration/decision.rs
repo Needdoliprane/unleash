@@ -380,6 +380,13 @@ fn validate_evidence(
             bundle_id: bundle_id.to_owned(),
         });
     }
+    if evidence.required
+        && (evidence.expected_digest.is_none() || evidence.observed_digest.is_none())
+    {
+        return Err(DecisionError::EvidenceBundleUnavailable {
+            bundle_id: bundle_id.to_owned(),
+        });
+    }
     if let (Some(expected), Some(actual)) = (evidence.expected_digest, evidence.observed_digest)
         && expected != actual
     {

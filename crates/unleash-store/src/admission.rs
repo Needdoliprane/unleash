@@ -1132,15 +1132,46 @@ where
     };
     if let AdmissionUnit::Invocation(inv_id) = unit
         && candidate.class == AdmissionClass::Control
-        && let Some(crate::decisions::DecisionChainReservationOutcome::Stalled(_)) =
+        && let Some(crate::decisions::DecisionChainReservationOutcome::Stalled(stalled_chain)) =
             crate::decisions::reserve_decision_chain_turn_tx(tx, config, now, inv_id)?
     {
-        tx.execute(
+        let next_rev = candidate
+            .revision
+            .as_u64()
+            .checked_add(1)
+            .map(Revision::new)
+            .ok_or_else(|| invalid("révision admission épuisée"))?;
+        let changed = tx.execute(
             "UPDATE invocations
                 SET wait_reason = 'waiting_owner',
-                    revision = revision + 1
-              WHERE invocation_id = ?1 AND state = 'queued'",
-            [inv_id.to_string()],
+                    revision = ?1
+              WHERE invocation_id = ?2
+                AND state = 'queued'
+                AND revision = ?3",
+            params![
+                integer(next_rev.as_u64())?,
+                inv_id.to_string(),
+                integer(candidate.revision.as_u64())?,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(invalid("statut invocation modifié pendant stationnement waiting_owner"));
+        }
+        let _wait_cursor = append_event(
+            tx,
+            config,
+            daemon,
+            now,
+            unit,
+            next_rev,
+            candidate.project_id,
+            "InvocationWaitingOwner",
+            &json!({
+                "invocation_id": inv_id,
+                "decision_chain_id": stalled_chain.decision_chain_id,
+                "wait_reason": "waiting_owner",
+                "reason_code": "NO_PROGRESS_LIMIT",
+            }),
         )?;
         return Ok((AdmissionOutcome::Unchanged, report));
     }

@@ -362,7 +362,20 @@ fn check_create_agent(ctx: &CreateCheckContext<'_>) -> Result<CheckedHierarchy, 
                 ),
             });
         }
-        verify_single_mission_owner(mission, requested_owner)?;
+        let owner_in_lineage = requested_owner == ctx.new_agent_id
+            || ctx
+                .ancestor_chain
+                .iter()
+                .any(|node| node.agent_id == requested_owner);
+        if !owner_in_lineage {
+            return Err(HierarchyError::CreatorNotAuthorized {
+                reason: format!(
+                    "owner proposé {requested_owner} absent de la lignée hiérarchique du nouvel agent {}",
+                    ctx.new_agent_id
+                ),
+            });
+        }
+        verify_single_mission_owner(mission, requested_owner, ctx.creator)?;
         Some(requested_owner)
     } else {
         ctx.owner_agent_id
@@ -558,7 +571,17 @@ fn validate_ancestors(
 fn verify_single_mission_owner(
     mission: &MissionOwnershipSpec,
     requested_owner: AgentId,
+    creator: &CreatorAuthority,
 ) -> Result<(), HierarchyError> {
+    if let Some(existing_leader) = mission.current_leader_agent_id
+        && existing_leader != requested_owner
+    {
+        return Err(HierarchyError::MultipleEffectiveOwners {
+            mission_id: mission.mission_id,
+            existing_owner: existing_leader,
+            requested_owner,
+        });
+    }
     match &mission.current_effective_owner {
         EffectiveMissionOwner::Agent(existing) if *existing != requested_owner => {
             return Err(HierarchyError::MultipleEffectiveOwners {
@@ -567,17 +590,19 @@ fn verify_single_mission_owner(
                 requested_owner,
             });
         }
-        _ => {}
-    }
-    if let Some(existing_leader) = mission.current_leader_agent_id
-        && existing_leader != requested_owner
-        && !matches!(mission.current_effective_owner, EffectiveMissionOwner::Agent(a) if a == requested_owner)
-    {
-        return Err(HierarchyError::MultipleEffectiveOwners {
-            mission_id: mission.mission_id,
-            existing_owner: existing_leader,
-            requested_owner,
-        });
+        EffectiveMissionOwner::HumanPrincipal(human_owner) => {
+            if let CreatorAuthority::Agent { agent_id, .. } = creator
+                && *agent_id != requested_owner
+                && mission.current_leader_agent_id != Some(requested_owner)
+            {
+                return Err(HierarchyError::CreatorNotAuthorized {
+                    reason: format!(
+                        "l'agent {agent_id} ne peut désigner un autre propriétaire {requested_owner} sur la mission détenue par {human_owner}"
+                    ),
+                });
+            }
+        }
+        EffectiveMissionOwner::Agent(_) | EffectiveMissionOwner::Unassigned => {}
     }
     Ok(())
 }
@@ -745,5 +770,72 @@ mod tests {
             ));
         }
         assert_eq!(level_rank(n1.level), 1);
+    }
+
+    #[test]
+    fn enforces_human_owned_delegation_single_owner_and_reparent_depth() {
+        let proj = ProjectId::from_u128(1);
+        let n2_a = node(100, AgentLevel::NPlus2, None, Some(proj));
+        let n2_b = node(101, AgentLevel::NPlus2, None, Some(proj));
+        let n1 = node(200, AgentLevel::NPlus1, Some(100), Some(proj));
+        let creator_a = CreatorAuthority::Agent {
+            agent_id: id(100),
+            level: AgentLevel::NPlus2,
+            state: AgentState::Active,
+            project_id: Some(proj),
+        };
+        let human_mission = MissionOwnershipSpec {
+            mission_id: MissionId::from_u128(20),
+            project_id: proj,
+            current_effective_owner: EffectiveMissionOwner::HumanPrincipal("uid:1000".to_owned()),
+            current_leader_agent_id: None,
+        };
+        // Agent A cannot designate a third-party N+2_B on a human-owned mission.
+        let hijack = check(&HierarchyMutation::CreateAgent {
+            new_agent_id: id(201),
+            new_level: AgentLevel::NPlus1,
+            target_project_id: Some(proj),
+            organization_parent_id: Some(id(101)),
+            owner_agent_id: Some(id(101)),
+            creator: &creator_a,
+            mission: Some(&human_mission),
+            ancestor_chain: std::slice::from_ref(&n2_b),
+            proposed_owner_node: Some(&n2_b),
+        });
+        assert!(matches!(
+            hijack,
+            Err(HierarchyError::CreatorNotAuthorized { .. })
+        ));
+
+        // Detached owner outside ancestor_chain is also rejected.
+        let detached = check(&HierarchyMutation::CreateAgent {
+            new_agent_id: id(301),
+            new_level: AgentLevel::N,
+            target_project_id: Some(proj),
+            organization_parent_id: Some(id(100)),
+            owner_agent_id: Some(id(101)),
+            creator: &CreatorAuthority::HumanOperator,
+            mission: Some(&human_mission),
+            ancestor_chain: std::slice::from_ref(&n2_a),
+            proposed_owner_node: Some(&n2_b),
+        });
+        assert!(matches!(
+            detached,
+            Err(HierarchyError::CreatorNotAuthorized { .. })
+        ));
+
+        // ReparentAgent: moving N+1 (which already has an N child, depth 1) under another N+1 causes depth > 3.
+        let n1_other = node(202, AgentLevel::NPlus1, Some(100), Some(proj));
+        let deep_reparent = check(&HierarchyMutation::ReparentAgent {
+            agent: &n1,
+            new_parent_id: id(202),
+            ancestor_chain: &[n1_other, n2_a],
+            descendant_max_depth: 1,
+            child_levels: &[AgentLevel::N],
+        });
+        assert!(matches!(
+            deep_reparent,
+            Err(HierarchyError::FourthLevelForbidden { .. })
+        ));
     }
 }

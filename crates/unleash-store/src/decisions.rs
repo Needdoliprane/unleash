@@ -3,15 +3,16 @@
 //! Couvre les 5 opérations : `RecordGoalDecision`, `RecordMissionDecision`,
 //! `RecordDeclassificationDecision`, `GetDecision` et `ListDecisions`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unleash_domain::{
     ActionId, ActorId, AgentId, AgentLevel, AgentState, AuthorityGeneration, CommandId, DaemonMode,
-    GoalId, InvocationId, MissionId, ProjectId, ReceiptId, RequestId, Revision, Sequence,
-    Sha256Digest, TimestampMs,
+    GoalId, InvocationId, MissionId, ModelPolicy, ProjectId, ReceiptId, RequestId, Revision,
+    Sequence, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, EventCursor, ReasonCode, ReceiptState, Sensitivity,
@@ -33,10 +34,12 @@ use crate::conversations::{
     parse_prefixed_uuid, parse_uuid, publish_staged_cas_tx, read_goal_conn, read_mission_conn,
     release_staged_pin, require_active_principal_tx, stage_cas_bytes,
 };
+use crate::objects::read_verified_object_bytes_conn;
 use crate::policies_secrets::{
     AlertSeverity, CallerAuthority, CallerRole, NewAlertSpec, SubjectKind,
     ensure_subject_not_blocked_tx, record_alert_tx,
 };
+use crate::workflow_run_plan::MissionScopes;
 use crate::{CommitOutcome, SnapshotProjection, StoreError, UnleashStore};
 
 const DEFAULT_PAGE_LIMIT: u32 = 50;
@@ -299,6 +302,52 @@ pub struct DomainDecisionResult {
     pub resulting_subject_state: Option<String>,
     /// Vrai si rejeu idempotent.
     pub replayed: bool,
+    /// Curseurs additionnels émis atomiquement (clôture ou réarmement de chaîne de décision).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_event_cursors: Vec<EventCursor>,
+}
+
+/// Instantané transactionnel d'une clôture `goal` ou `mission` validé par `unleash-harness::orchestration::closure::check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureCheckSnapshot {
+    /// Nature du sujet (`goal` ou `mission`).
+    pub subject_kind: String,
+    /// Politique de clôture active.
+    pub policy: CompletionPolicy,
+    /// État courant du sujet.
+    pub subject_state: String,
+    /// Révision attendue dans l'enveloppe.
+    pub expected_revision: Revision,
+    /// Révision exacte examinée.
+    pub reviewed_revision: Revision,
+    /// Révision actuelle en base.
+    pub current_revision: Revision,
+    /// Époque attendue par la requête.
+    pub expected_owner_epoch: u64,
+    /// Époque active en base.
+    pub current_owner_epoch: u64,
+    /// Propriétaire humain éventuel.
+    pub subject_owner_user_id: Option<String>,
+    /// Propriétaire agent effectif éventuel.
+    pub subject_owner_agent_id: Option<AgentId>,
+    /// Vrai si la portée porte un run `model_policy = 'forbidden'`.
+    pub model_calls_forbidden: bool,
+    /// Verdict demandé.
+    pub verdict: ClosureVerdict,
+    /// Critères observables satisfaits.
+    pub criteria_satisfied: bool,
+    /// Identifiant d'action bloquante en `outcome_unknown` si présente.
+    pub unresolved_action_id: Option<ActionId>,
+    /// Quiescence des missions/runs enfants.
+    pub is_quiescent: bool,
+    /// Principal décideur.
+    pub decider_principal_id: String,
+    /// Type de principal (`user`, `agent`, `system`, `service`).
+    pub decider_principal_kind: String,
+    /// Dérogation humaine explicite.
+    pub human_override: bool,
+    /// Justification partageable.
+    pub reason: String,
 }
 
 /// Requête de lecture `ListDecisions`.
@@ -345,6 +394,23 @@ impl UnleashStore {
         &self,
         req: RecordGoalDecisionRequest,
     ) -> Result<DomainDecisionResult, StoreError> {
+        self.record_goal_decision_with(req, baseline_closure_check)
+    }
+
+    /// Variante de [`Self::record_goal_decision`] injectant le vérificateur de clôture
+    /// du harness (`unleash-harness::orchestration::closure::check`) dans la transaction writer.
+    ///
+    /// # Errors
+    /// Retourne les mêmes erreurs que [`Self::record_goal_decision`] ainsi que les refus
+    /// retournés par `validate`.
+    pub fn record_goal_decision_with<F>(
+        &self,
+        req: RecordGoalDecisionRequest,
+        validate: F,
+    ) -> Result<DomainDecisionResult, StoreError>
+    where
+        F: FnOnce(&ClosureCheckSnapshot) -> Result<(), StoreError> + Send + 'static,
+    {
         if req.reason.trim().is_empty() {
             return Err(StoreError::InvalidArgument {
                 reason: None,
@@ -354,7 +420,15 @@ impl UnleashStore {
         let command_digest = compute_request_command_digest("RecordGoalDecision", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_record_goal_decision(tx, &config, now_ms, &req, command_digest)
+            tx_record_goal_decision(
+                tx,
+                &config,
+                now_ms,
+                &req,
+                command_digest,
+                validate,
+                active_progress_policy(),
+            )
         })
     }
 
@@ -368,6 +442,23 @@ impl UnleashStore {
         &self,
         req: RecordMissionDecisionRequest,
     ) -> Result<DomainDecisionResult, StoreError> {
+        self.record_mission_decision_with(req, baseline_closure_check)
+    }
+
+    /// Variante de [`Self::record_mission_decision`] injectant le vérificateur de clôture
+    /// du harness (`unleash-harness::orchestration::closure::check`) dans la transaction writer.
+    ///
+    /// # Errors
+    /// Retourne les mêmes erreurs que [`Self::record_mission_decision`] ainsi que les refus
+    /// retournés par `validate`.
+    pub fn record_mission_decision_with<F>(
+        &self,
+        req: RecordMissionDecisionRequest,
+        validate: F,
+    ) -> Result<DomainDecisionResult, StoreError>
+    where
+        F: FnOnce(&ClosureCheckSnapshot) -> Result<(), StoreError> + Send + 'static,
+    {
         if req.reason.trim().is_empty() {
             return Err(StoreError::InvalidArgument {
                 reason: None,
@@ -377,7 +468,15 @@ impl UnleashStore {
         let command_digest = compute_request_command_digest("RecordMissionDecision", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_record_mission_decision(tx, &config, now_ms, &req, command_digest)
+            tx_record_mission_decision(
+                tx,
+                &config,
+                now_ms,
+                &req,
+                command_digest,
+                validate,
+                active_progress_policy(),
+            )
         })
     }
 
@@ -438,15 +537,20 @@ impl UnleashStore {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique RecordGoalDecision : contrôles d'epoch, autorité, critères, transition et journalisation"
+    reason = "Transaction atomique RecordGoalDecision : contrôles d'epoch, autorité, critères, transition, chaîne de décision et journalisation"
 )]
-fn tx_record_goal_decision(
+fn tx_record_goal_decision<F>(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
     req: &RecordGoalDecisionRequest,
     command_digest: Sha256Digest,
-) -> Result<DomainDecisionResult, StoreError> {
+    validate: F,
+    progress_policy: &dyn DecisionProgressPolicyPort,
+) -> Result<DomainDecisionResult, StoreError>
+where
+    F: FnOnce(&ClosureCheckSnapshot) -> Result<(), StoreError>,
+{
     if let Some(receipt) = check_command_replay_tx(
         tx,
         &req.actor_id,
@@ -466,51 +570,39 @@ fn tx_record_goal_decision(
             decision,
             resulting_subject_state,
             replayed: true,
+            extra_event_cursors: Vec::new(),
         });
     }
 
     let goal = read_goal_conn(tx, req.goal_id)?;
-    if matches!(goal.state.as_str(), "achieved" | "cancelled") {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::TerminalImmutable),
-            message: format!("goal {} déjà terminal ({})", req.goal_id, goal.state),
-        });
-    }
-    if goal.revision != req.expected_revision || req.reviewed_revision != goal.revision {
-        return Err(StoreError::RevisionConflict {
-            current_revision: goal.revision,
-            expected_revision: req.expected_revision,
-            command_id: Some(req.command_id),
-        });
-    }
-    if req.owner_epoch != goal.owner_epoch {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::OwnerEpochChanged),
-            message: format!(
-                "owner_epoch périmé pour goal {} : attendu {}, courant {}",
-                req.goal_id, req.owner_epoch, goal.owner_epoch
-            ),
-        });
-    }
+    let decider_principal_kind = require_active_principal_tx(tx, &req.decided_by_principal_id)?;
+    let unresolved_action_id = find_unresolved_goal_action_tx(tx, req.goal_id)?;
+    let is_quiescent = goal_is_quiescent_tx(tx, req.goal_id)?;
+    let model_calls_forbidden = goal_has_forbidden_run_tx(tx, req.goal_id)?;
 
-    verify_closure_authority_tx(
-        tx,
-        goal.completion_policy,
-        goal.owner_agent_id.map(|id| id.to_string()).as_deref(),
-        &req.decided_by_principal_id,
-        req.human_override,
-    )?;
-
-    if req.verdict == ClosureVerdict::Accept {
-        ensure_no_unresolved_goal_actions_tx(tx, req.goal_id)?;
-        ensure_goal_quiescent_tx(tx, req.goal_id)?;
-        if !req.criteria_satisfied {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::DoneNotMet),
-                message: format!("critères de fin non satisfaits pour goal {}", req.goal_id),
-            });
-        }
-    }
+    let snapshot = ClosureCheckSnapshot {
+        subject_kind: "goal".to_owned(),
+        policy: goal.completion_policy,
+        subject_state: goal.state.clone(),
+        expected_revision: req.expected_revision,
+        reviewed_revision: req.reviewed_revision,
+        current_revision: goal.revision,
+        expected_owner_epoch: req.owner_epoch,
+        current_owner_epoch: goal.owner_epoch,
+        subject_owner_user_id: goal.owner_user_id.clone(),
+        subject_owner_agent_id: goal.owner_agent_id,
+        model_calls_forbidden,
+        verdict: req.verdict,
+        criteria_satisfied: req.criteria_satisfied,
+        unresolved_action_id,
+        is_quiescent,
+        decider_principal_id: req.decided_by_principal_id.clone(),
+        decider_principal_kind: decider_principal_kind.clone(),
+        human_override: req.human_override,
+        reason: req.reason.clone(),
+    };
+    validate(&snapshot).map_err(|err| attach_command_id(err, req.command_id))?;
+    baseline_closure_check(&snapshot).map_err(|err| attach_command_id(err, req.command_id))?;
 
     let next_state = match req.verdict {
         ClosureVerdict::Accept => "achieved",
@@ -525,14 +617,22 @@ fn tx_record_goal_decision(
     };
     let next_rev = Revision::new(goal.revision.as_u64().saturating_add(1));
 
-    tx.execute(
-        "UPDATE goals SET state = ?1, revision = ?2 WHERE goal_id = ?3",
+    let changed = tx.execute(
+        "UPDATE goals SET state = ?1, revision = ?2 WHERE goal_id = ?3 AND revision = ?4",
         params![
             next_state,
             i64::try_from(next_rev.as_u64()).unwrap_or(i64::MAX),
             req.goal_id.to_string(),
+            i64::try_from(goal.revision.as_u64()).unwrap_or(i64::MAX),
         ],
     )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: goal.revision,
+            expected_revision: req.expected_revision,
+            command_id: Some(req.command_id),
+        });
+    }
 
     let decision_id = config.id_generator.new_uuid();
     let payload = json!({
@@ -591,26 +691,65 @@ fn tx_record_goal_decision(
         ],
     )?;
 
+    let mut extra_event_cursors = Vec::new();
+    if req.verdict == ClosureVerdict::Accept {
+        extra_event_cursors.extend(close_decision_chain_for_subject_tx(
+            tx,
+            config,
+            now_ms,
+            "goal",
+            &req.goal_id.to_string(),
+            Some(goal.project_id),
+            &req.reason,
+        )?);
+    } else if req.verdict == ClosureVerdict::Rework || decider_principal_kind == "user" {
+        let kind = if decider_principal_kind == "user" {
+            DecisionChainProgressKind::HumanMandateRevision
+        } else {
+            DecisionChainProgressKind::RequiredObservableResult
+        };
+        if let Some(cursors) = record_admissible_progress_in_tx(
+            tx,
+            config,
+            now_ms,
+            "goal",
+            &req.goal_id.to_string(),
+            Some(goal.project_id),
+            committed.event_id,
+            kind,
+            &req.reason,
+            progress_policy,
+        )? {
+            extra_event_cursors.extend(cursors);
+        }
+    }
+
     let decision = read_decision_conn(tx, decision_id)?;
     Ok(DomainDecisionResult {
         receipt: committed.receipt,
         decision,
         resulting_subject_state: Some(next_state.to_owned()),
         replayed: false,
+        extra_event_cursors,
     })
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Transaction atomique RecordMissionDecision : contrôles d'epoch, autorité, critères, transition et journalisation"
+    reason = "Transaction atomique RecordMissionDecision : contrôles d'epoch, autorité, critères, transition, chaîne de décision et journalisation"
 )]
-fn tx_record_mission_decision(
+fn tx_record_mission_decision<F>(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
     req: &RecordMissionDecisionRequest,
     command_digest: Sha256Digest,
-) -> Result<DomainDecisionResult, StoreError> {
+    validate: F,
+    progress_policy: &dyn DecisionProgressPolicyPort,
+) -> Result<DomainDecisionResult, StoreError>
+where
+    F: FnOnce(&ClosureCheckSnapshot) -> Result<(), StoreError>,
+{
     if let Some(receipt) = check_command_replay_tx(
         tx,
         &req.actor_id,
@@ -630,74 +769,40 @@ fn tx_record_mission_decision(
             decision,
             resulting_subject_state,
             replayed: true,
+            extra_event_cursors: Vec::new(),
         });
     }
 
     let mission = read_mission_conn(tx, req.mission_id)?;
-    if matches!(mission.state.as_str(), "succeeded" | "failed" | "cancelled") {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::TerminalImmutable),
-            message: format!(
-                "mission {} déjà terminale ({})",
-                req.mission_id, mission.state
-            ),
-        });
-    }
-    if mission.revision != req.expected_revision || req.reviewed_revision != mission.revision {
-        return Err(StoreError::RevisionConflict {
-            current_revision: mission.revision,
-            expected_revision: req.expected_revision,
-            command_id: Some(req.command_id),
-        });
-    }
+    let expected_epoch = read_mission_owner_epoch_conn(tx, req.mission_id)?;
+    let decider_principal_kind = require_active_principal_tx(tx, &req.decided_by_principal_id)?;
+    let unresolved_action_id = find_unresolved_mission_action_tx(tx, req.mission_id)?;
+    let is_quiescent = mission_is_quiescent_tx(tx, req.mission_id)?;
+    let model_calls_forbidden = mission_has_any_forbidden_run_tx(tx, req.mission_id)?;
 
-    let active_epoch: Option<i64> = tx.query_row(
-        "SELECT MAX(assignment_epoch) FROM mission_assignments
-          WHERE mission_id = ?1 AND state = 'active'",
-        [req.mission_id.to_string()],
-        |r| r.get(0),
-    )?;
-    let expected_epoch_i64: i64 = match active_epoch {
-        Some(ep) => ep,
-        None => tx.query_row(
-            "SELECT COALESCE(MAX(assignment_epoch), 0) FROM mission_assignments
-              WHERE mission_id = ?1",
-            [req.mission_id.to_string()],
-            |r| r.get(0),
-        )?,
+    let snapshot = ClosureCheckSnapshot {
+        subject_kind: "mission".to_owned(),
+        policy: mission.completion_policy,
+        subject_state: mission.state.clone(),
+        expected_revision: req.expected_revision,
+        reviewed_revision: req.reviewed_revision,
+        current_revision: mission.revision,
+        expected_owner_epoch: req.owner_epoch,
+        current_owner_epoch: expected_epoch,
+        subject_owner_user_id: mission.owner_user_id.clone(),
+        subject_owner_agent_id: mission.owner_agent_id,
+        model_calls_forbidden,
+        verdict: req.verdict,
+        criteria_satisfied: req.criteria_satisfied,
+        unresolved_action_id,
+        is_quiescent,
+        decider_principal_id: req.decided_by_principal_id.clone(),
+        decider_principal_kind: decider_principal_kind.clone(),
+        human_override: req.human_override,
+        reason: req.reason.clone(),
     };
-    let expected_epoch = u64::try_from(expected_epoch_i64).unwrap_or(0);
-    if expected_epoch != req.owner_epoch {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::OwnerEpochChanged),
-            message: format!(
-                "owner_epoch périmé pour mission {} : attendu {}, courant {expected_epoch}",
-                req.mission_id, req.owner_epoch
-            ),
-        });
-    }
-
-    verify_closure_authority_tx(
-        tx,
-        mission.completion_policy,
-        mission.owner_agent_id.map(|id| id.to_string()).as_deref(),
-        &req.decided_by_principal_id,
-        req.human_override,
-    )?;
-
-    if matches!(req.verdict, ClosureVerdict::Accept | ClosureVerdict::Fail) {
-        ensure_no_unresolved_mission_actions_tx(tx, req.mission_id)?;
-        ensure_mission_quiescent_tx(tx, req.mission_id)?;
-    }
-    if req.verdict == ClosureVerdict::Accept && !req.criteria_satisfied {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::DoneNotMet),
-            message: format!(
-                "critères de fin non satisfaits pour mission {}",
-                req.mission_id
-            ),
-        });
-    }
+    validate(&snapshot).map_err(|err| attach_command_id(err, req.command_id))?;
+    baseline_closure_check(&snapshot).map_err(|err| attach_command_id(err, req.command_id))?;
 
     let next_state = match req.verdict {
         ClosureVerdict::Accept => "succeeded",
@@ -713,14 +818,22 @@ fn tx_record_mission_decision(
     };
     let next_rev = Revision::new(mission.revision.as_u64().saturating_add(1));
 
-    tx.execute(
-        "UPDATE missions SET state = ?1, revision = ?2 WHERE mission_id = ?3",
+    let changed = tx.execute(
+        "UPDATE missions SET state = ?1, revision = ?2 WHERE mission_id = ?3 AND revision = ?4",
         params![
             next_state,
             i64::try_from(next_rev.as_u64()).unwrap_or(i64::MAX),
             req.mission_id.to_string(),
+            i64::try_from(mission.revision.as_u64()).unwrap_or(i64::MAX),
         ],
     )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: mission.revision,
+            expected_revision: req.expected_revision,
+            command_id: Some(req.command_id),
+        });
+    }
 
     let decision_id = config.id_generator.new_uuid();
     let payload = json!({
@@ -779,13 +892,183 @@ fn tx_record_mission_decision(
         ],
     )?;
 
+    let mut extra_event_cursors = Vec::new();
+    if matches!(req.verdict, ClosureVerdict::Accept | ClosureVerdict::Fail) {
+        extra_event_cursors.extend(close_decision_chain_for_subject_tx(
+            tx,
+            config,
+            now_ms,
+            "mission",
+            &req.mission_id.to_string(),
+            Some(mission.project_id),
+            &req.reason,
+        )?);
+    } else if req.verdict == ClosureVerdict::Rework || decider_principal_kind == "user" {
+        let kind = if decider_principal_kind == "user" {
+            DecisionChainProgressKind::HumanMandateRevision
+        } else {
+            DecisionChainProgressKind::RequiredObservableResult
+        };
+        if let Some(cursors) = record_admissible_progress_in_tx(
+            tx,
+            config,
+            now_ms,
+            "mission",
+            &req.mission_id.to_string(),
+            Some(mission.project_id),
+            committed.event_id,
+            kind,
+            &req.reason,
+            progress_policy,
+        )? {
+            extra_event_cursors.extend(cursors);
+        }
+    }
+
     let decision = read_decision_conn(tx, decision_id)?;
     Ok(DomainDecisionResult {
         receipt: committed.receipt,
         decision,
         resulting_subject_state: Some(next_state.to_owned()),
         replayed: false,
+        extra_event_cursors,
     })
+}
+
+fn read_mission_owner_epoch_conn(
+    conn: &Connection,
+    mission_id: MissionId,
+) -> Result<u64, StoreError> {
+    let active_epoch: Option<i64> = conn.query_row(
+        "SELECT MAX(assignment_epoch) FROM mission_assignments
+          WHERE mission_id = ?1 AND state = 'active'",
+        [mission_id.to_string()],
+        |r| r.get(0),
+    )?;
+    let epoch_i64: i64 = match active_epoch {
+        Some(ep) => ep,
+        None => conn.query_row(
+            "SELECT COALESCE(MAX(assignment_epoch), 0) FROM mission_assignments
+              WHERE mission_id = ?1",
+            [mission_id.to_string()],
+            |r| r.get(0),
+        )?,
+    };
+    u64::try_from(epoch_i64)
+        .map_err(|_| StoreError::InvariantViolation("assignment_epoch négatif en base".to_owned()))
+}
+
+fn baseline_closure_check(snap: &ClosureCheckSnapshot) -> Result<(), StoreError> {
+    if snap.reason.trim().is_empty() {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "motif de clôture obligatoire non vide".to_owned(),
+        });
+    }
+    let is_terminal = if snap.subject_kind == "goal" {
+        matches!(snap.subject_state.as_str(), "achieved" | "cancelled")
+    } else {
+        matches!(
+            snap.subject_state.as_str(),
+            "succeeded" | "failed" | "cancelled"
+        )
+    };
+    if is_terminal {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: format!("sujet {} déjà terminal ({})", snap.subject_kind, snap.subject_state),
+        });
+    }
+    if snap.current_revision != snap.expected_revision
+        || snap.reviewed_revision != snap.current_revision
+    {
+        return Err(StoreError::RevisionConflict {
+            current_revision: snap.current_revision,
+            expected_revision: snap.expected_revision,
+            command_id: None,
+        });
+    }
+    if snap.expected_owner_epoch != snap.current_owner_epoch {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::OwnerEpochChanged),
+            message: format!(
+                "owner_epoch périmé : attendu {}, courant {}",
+                snap.expected_owner_epoch, snap.current_owner_epoch
+            ),
+        });
+    }
+    if snap.model_calls_forbidden
+        && snap.policy == CompletionPolicy::OwnerAgent
+        && !(snap.decider_principal_kind == "user" && snap.human_override)
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::AutomationModePolicyMismatch),
+            message: "politique owner_agent interdite sous model_policy=forbidden".to_owned(),
+        });
+    }
+    let allowed = match snap.policy {
+        CompletionPolicy::Human => {
+            snap.decider_principal_kind == "user"
+                && snap
+                    .subject_owner_user_id
+                    .as_deref()
+                    .is_none_or(|owner| owner == snap.decider_principal_id)
+        }
+        CompletionPolicy::Mechanical => {
+            matches!(snap.decider_principal_kind.as_str(), "system" | "service")
+                || (snap.decider_principal_kind == "user" && snap.human_override)
+        }
+        CompletionPolicy::OwnerAgent => {
+            if snap.decider_principal_kind == "user" && snap.human_override {
+                true
+            } else if snap.decider_principal_kind == "agent" {
+                snap.subject_owner_agent_id.is_some_and(|owner| {
+                    let owner_s = owner.to_string();
+                    snap.decider_principal_id == owner_s
+                        || snap.decider_principal_id == format!("agent:{owner_s}")
+                })
+            } else {
+                false
+            }
+        }
+    };
+    if !allowed {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::DecisionAuthorityRequired,
+            message: format!(
+                "principal '{}' ({}) non habilité pour completion_policy={}",
+                snap.decider_principal_id,
+                snap.decider_principal_kind,
+                snap.policy.as_str()
+            ),
+        });
+    }
+    let requires_quiescent_clean = if snap.subject_kind == "goal" {
+        snap.verdict == ClosureVerdict::Accept
+    } else {
+        matches!(snap.verdict, ClosureVerdict::Accept | ClosureVerdict::Fail)
+    };
+    if requires_quiescent_clean {
+        if let Some(action_id) = snap.unresolved_action_id {
+            return Err(StoreError::ActionOutcomeUnknown {
+                action_id,
+                detail: "action en état outcome_unknown bloque la clôture".to_owned(),
+            });
+        }
+        if !snap.is_quiescent {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::DoneNotMet),
+                message: "sujet non quiescent pour cette clôture finale".to_owned(),
+            });
+        }
+    }
+    if snap.verdict == ClosureVerdict::Accept && !snap.criteria_satisfied {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::DoneNotMet),
+            message: "critères de fin non satisfaits".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn tx_record_declassification_decision(
@@ -809,6 +1092,7 @@ fn tx_record_declassification_decision(
             decision,
             resulting_subject_state: None,
             replayed: true,
+            extra_event_cursors: Vec::new(),
         });
     }
 
@@ -898,52 +1182,14 @@ fn tx_record_declassification_decision(
         decision,
         resulting_subject_state: None,
         replayed: false,
+        extra_event_cursors: Vec::new(),
     })
 }
 
-fn verify_closure_authority_tx(
-    tx: &Transaction<'_>,
-    policy: CompletionPolicy,
-    owner_agent_id: Option<&str>,
-    decided_by_principal_id: &str,
-    human_override: bool,
-) -> Result<(), StoreError> {
-    let principal_kind = require_active_principal_tx(tx, decided_by_principal_id)?;
-    let allowed = match policy {
-        CompletionPolicy::Human => principal_kind == "user",
-        CompletionPolicy::Mechanical => {
-            matches!(principal_kind.as_str(), "system" | "service")
-                || (principal_kind == "user" && human_override)
-        }
-        CompletionPolicy::OwnerAgent => {
-            if principal_kind == "user" && human_override {
-                true
-            } else if principal_kind == "agent" {
-                owner_agent_id.is_some_and(|owner| {
-                    decided_by_principal_id == owner
-                        || decided_by_principal_id == format!("agent:{owner}")
-                })
-            } else {
-                false
-            }
-        }
-    };
-    if !allowed {
-        return Err(StoreError::CapabilityDenied {
-            reason: ReasonCode::DecisionAuthorityRequired,
-            message: format!(
-                "principal '{decided_by_principal_id}' ({principal_kind}) non habilité pour completion_policy={}",
-                policy.as_str()
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn ensure_no_unresolved_goal_actions_tx(
+fn find_unresolved_goal_action_tx(
     tx: &Transaction<'_>,
     goal_id: GoalId,
-) -> Result<(), StoreError> {
+) -> Result<Option<ActionId>, StoreError> {
     let unresolved: Option<String> = tx
         .query_row(
             "SELECT a.action_id
@@ -956,83 +1202,53 @@ fn ensure_no_unresolved_goal_actions_tx(
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(action_str) = unresolved {
-        let action_id: ActionId = action_str.parse()?;
-        return Err(StoreError::ActionOutcomeUnknown {
-            action_id,
-            detail: format!(
-                "action en état outcome_unknown bloque l'acceptation du goal {goal_id}"
-            ),
-        });
-    }
-    Ok(())
+    unresolved.map(|s| s.parse().map_err(Into::into)).transpose()
 }
 
-fn ensure_goal_quiescent_tx(tx: &Transaction<'_>, goal_id: GoalId) -> Result<(), StoreError> {
-    let active_mission: Option<String> = tx
-        .query_row(
-            "SELECT mission_id FROM missions
-              WHERE goal_id = ?1
-                AND state NOT IN ('succeeded', 'failed', 'cancelled')
-              LIMIT 1",
-            [goal_id.to_string()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(mid) = active_mission {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::DoneNotMet),
-            message: format!("goal {goal_id} non quiescent : mission {mid} encore non terminale"),
-        });
+fn goal_is_quiescent_tx(tx: &Transaction<'_>, goal_id: GoalId) -> Result<bool, StoreError> {
+    let active_mission: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM missions
+             WHERE goal_id = ?1
+               AND state NOT IN ('succeeded', 'failed', 'cancelled')
+         )",
+        [goal_id.to_string()],
+        |r| r.get(0),
+    )?;
+    if active_mission {
+        return Ok(false);
     }
-    let active_run: Option<String> = tx
-        .query_row(
-            "SELECT r.run_id
-               FROM workflow_runs r
-               JOIN missions m ON m.mission_id = r.mission_id
-              WHERE m.goal_id = ?1
-                AND r.state NOT IN ('succeeded', 'failed', 'cancelled')
-              LIMIT 1",
-            [goal_id.to_string()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(rid) = active_run {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::DoneNotMet),
-            message: format!("goal {goal_id} non quiescent : run {rid} encore non terminal"),
-        });
-    }
-    Ok(())
+    let active_run: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+              FROM workflow_runs r
+              JOIN missions m ON m.mission_id = r.mission_id
+             WHERE m.goal_id = ?1
+               AND r.state NOT IN ('succeeded', 'failed', 'cancelled')
+         )",
+        [goal_id.to_string()],
+        |r| r.get(0),
+    )?;
+    Ok(!active_run)
 }
 
-fn ensure_mission_quiescent_tx(
+fn mission_is_quiescent_tx(tx: &Transaction<'_>, mission_id: MissionId) -> Result<bool, StoreError> {
+    let active_run: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM workflow_runs
+             WHERE mission_id = ?1
+               AND state NOT IN ('succeeded', 'failed', 'cancelled')
+         )",
+        [mission_id.to_string()],
+        |r| r.get(0),
+    )?;
+    Ok(!active_run)
+}
+
+fn find_unresolved_mission_action_tx(
     tx: &Transaction<'_>,
     mission_id: MissionId,
-) -> Result<(), StoreError> {
-    let active_run: Option<String> = tx
-        .query_row(
-            "SELECT run_id FROM workflow_runs
-              WHERE mission_id = ?1
-                AND state NOT IN ('succeeded', 'failed', 'cancelled')
-              LIMIT 1",
-            [mission_id.to_string()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(rid) = active_run {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::DoneNotMet),
-            message: format!("mission {mission_id} non quiescente : run {rid} encore non terminal"),
-        });
-    }
-    Ok(())
-}
-
-fn ensure_no_unresolved_mission_actions_tx(
-    tx: &Transaction<'_>,
-    mission_id: MissionId,
-) -> Result<(), StoreError> {
+) -> Result<Option<ActionId>, StoreError> {
     let unresolved: Option<String> = tx
         .query_row(
             "SELECT a.action_id
@@ -1044,16 +1260,43 @@ fn ensure_no_unresolved_mission_actions_tx(
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(action_str) = unresolved {
-        let action_id: ActionId = action_str.parse()?;
-        return Err(StoreError::ActionOutcomeUnknown {
-            action_id,
-            detail: format!(
-                "action en état outcome_unknown bloque l'acceptation de la mission {mission_id}"
-            ),
-        });
-    }
-    Ok(())
+    unresolved.map(|s| s.parse().map_err(Into::into)).transpose()
+}
+
+fn goal_has_forbidden_run_tx(tx: &Transaction<'_>, goal_id: GoalId) -> Result<bool, StoreError> {
+    tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+              FROM automation_runs ar
+              JOIN workflow_runs wr ON wr.run_id = ar.run_id
+              JOIN missions m ON m.mission_id = wr.mission_id
+             WHERE m.goal_id = ?1
+               AND ar.model_policy = 'forbidden'
+               AND wr.state NOT IN ('succeeded', 'failed', 'cancelled')
+         )",
+        [goal_id.to_string()],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
+fn mission_has_any_forbidden_run_tx(
+    tx: &Transaction<'_>,
+    mission_id: MissionId,
+) -> Result<bool, StoreError> {
+    tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+              FROM automation_runs ar
+              JOIN workflow_runs wr ON wr.run_id = ar.run_id
+             WHERE wr.mission_id = ?1
+               AND ar.model_policy = 'forbidden'
+               AND wr.state NOT IN ('succeeded', 'failed', 'cancelled')
+         )",
+        [mission_id.to_string()],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
 }
 
 fn read_decision_conn(
@@ -1204,8 +1447,8 @@ pub struct DirectDelegationCoordinates {
     pub objective: String,
     /// Identifiant du bundle de preuves justifiant la délégation.
     pub evidence_bundle_id: String,
-    /// Révision attendue optionnelle de la mission cible.
-    pub mission_revision: Option<Revision>,
+    /// Révision attendue obligatoire de la mission cible.
+    pub mission_revision: Revision,
     /// Révision optionnelle de portée.
     pub scope_revision: Option<Revision>,
 }
@@ -1219,6 +1462,8 @@ pub struct HierarchyAgentSnapshot {
     pub level: String,
     /// État courant dans `agents.state`.
     pub state: String,
+    /// Révision persistée dans `agents.revision`.
+    pub revision: Revision,
     /// Projet associé éventuel.
     pub project_id: Option<ProjectId>,
     /// Parent organisationnel direct éventuel.
@@ -1230,6 +1475,8 @@ pub struct HierarchyAgentSnapshot {
 pub struct DirectDelegationEvidenceSnapshot {
     /// Identifiant brut du bundle demandé.
     pub evidence_id: String,
+    /// Nature persistée (`observation`, `claim`, `judgment`).
+    pub kind: String,
     /// Vrai si le bundle existe et reste disponible (`availability = 'available'`).
     pub available: bool,
     /// Projet de rattachement du bundle lorsqu'il est connu.
@@ -1238,7 +1485,7 @@ pub struct DirectDelegationEvidenceSnapshot {
     pub mission_id: Option<MissionId>,
     /// Empreinte attendue / référencée par le bundle.
     pub expected_digest: Option<Sha256Digest>,
-    /// Empreinte réelle de l'objet CAS associé si vérifiée.
+    /// Empreinte réelle de l'objet CAS associé vérifiée sur disque.
     pub observed_digest: Option<Sha256Digest>,
 }
 
@@ -1272,15 +1519,21 @@ pub struct DirectDelegationSnapshot {
     pub mission_leader_agent_id: Option<AgentId>,
     /// Owner agent retenu par une délégation antérieure sur la mission.
     pub prior_delegated_owner_agent_id: Option<AgentId>,
+    /// Époque d'affectation courante de la mission.
+    pub mission_owner_epoch: u64,
     /// Révision courante persistée de la mission.
     pub mission_revision: Revision,
-    /// Révision de mission attendue par le client si fournie.
-    pub requested_mission_revision: Option<Revision>,
+    /// Révision de mission attendue par le client.
+    pub requested_mission_revision: Revision,
+    /// Référence du binding de rôle demandé.
+    pub role_binding_ref: String,
+    /// Référence de portée demandée.
+    pub scope_ref: String,
     /// Chaîne des ancêtres de bas en haut en partant de `organization_parent_id`.
     pub ancestor_chain: Vec<HierarchyAgentSnapshot>,
     /// Enregistrement du propriétaire proposé.
     pub proposed_owner: Option<HierarchyAgentSnapshot>,
-    /// Métadonnées de disponibilité et portée du bundle de preuves.
+    /// Métadonnées de disponibilité, portée et empreinte CAS réelle du bundle de preuves.
     pub evidence: DirectDelegationEvidenceSnapshot,
     /// Vrai si la mission a un run actif sous politique `forbidden`.
     pub model_calls_forbidden: bool,
@@ -1321,8 +1574,7 @@ struct RawDirectDelegationPayload {
     role_binding_ref: String,
     objective: String,
     evidence_bundle_id: String,
-    #[serde(default)]
-    mission_revision: Option<Revision>,
+    mission_revision: Revision,
     #[serde(default)]
     scope_revision: Option<Revision>,
 }
@@ -1620,12 +1872,10 @@ where
         )));
     }
 
-    if let Some(expected_mission_rev) = coords.mission_revision
-        && mission.revision != expected_mission_rev
-    {
+    if mission.revision != coords.mission_revision {
         return Err(StoreError::RevisionConflict {
             current_revision: mission.revision,
-            expected_revision: expected_mission_rev,
+            expected_revision: coords.mission_revision,
             command_id: Some(envelope.command_id),
         });
     }
@@ -1643,10 +1893,25 @@ where
     let proposed_owner = read_hierarchy_agent_optional_tx(tx, coords.owner_agent_id)?;
     let prior_delegated_owner_agent_id =
         read_prior_delegated_mission_owner_tx(tx, coords.mission_id)?;
-    let evidence = load_delegation_evidence_tx(tx, &coords.evidence_bundle_id)?;
-    if evidence.project_id.is_some() && evidence.project_id != Some(project_id) {
+    let mission_owner_epoch = read_mission_owner_epoch_conn(tx, coords.mission_id)?;
+    validate_delegation_role_binding_tx(tx, project_id, &coords.role_binding_ref)?;
+    validate_delegation_scope_tx(
+        tx,
+        config,
+        project_id,
+        coords.mission_id,
+        &coords.scope_ref,
+        coords.scope_revision,
+    )?;
+
+    let evidence = load_delegation_evidence_tx(tx, config, &coords.evidence_bundle_id)?;
+    if evidence.project_id != Some(project_id)
+        || evidence
+            .mission_id
+            .is_some_and(|ev_mid| ev_mid != coords.mission_id)
+    {
         return Err(StoreError::NotFound(
-            "evidence bundle introuvable dans ce projet".to_owned(),
+            "evidence bundle introuvable dans le périmètre de cette mission".to_owned(),
         ));
     }
 
@@ -1673,8 +1938,11 @@ where
         mission_owner_agent_id: mission.owner_agent_id,
         mission_leader_agent_id: mission.leader_agent_id,
         prior_delegated_owner_agent_id,
+        mission_owner_epoch,
         mission_revision: mission.revision,
         requested_mission_revision: coords.mission_revision,
+        role_binding_ref: coords.role_binding_ref.clone(),
+        scope_ref: coords.scope_ref.clone(),
         ancestor_chain: ancestor_chain.clone(),
         proposed_owner: proposed_owner.clone(),
         evidence: evidence.clone(),
@@ -1696,6 +1964,26 @@ where
         tx,
         SubjectKind::Actor,
         caller.actor_id.as_str(),
+        Some(project_id),
+    )?;
+    if let Some(caller_ag) = &caller_agent {
+        ensure_subject_not_blocked_tx(
+            tx,
+            SubjectKind::Agent,
+            &caller_ag.agent_id.to_string(),
+            Some(project_id),
+        )?;
+    }
+    ensure_subject_not_blocked_tx(
+        tx,
+        SubjectKind::Agent,
+        &coords.owner_agent_id.to_string(),
+        Some(project_id),
+    )?;
+    ensure_subject_not_blocked_tx(
+        tx,
+        SubjectKind::Agent,
+        &coords.organization_parent_id.to_string(),
         Some(project_id),
     )?;
 
@@ -1918,24 +2206,27 @@ fn lookup_or_register_human_principal_tx(
     Ok(actor.to_owned())
 }
 
-fn read_hierarchy_agent_optional_tx(
+pub(crate) fn read_hierarchy_agent_optional_tx(
     conn: &Connection,
     agent_id: AgentId,
 ) -> Result<Option<HierarchyAgentSnapshot>, StoreError> {
-    let row: Option<(String, String, Option<String>, Option<String>)> = conn
+    let row: Option<(String, String, i64, Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT level, state, project_id, organization_parent_id
+            "SELECT level, state, revision, project_id, organization_parent_id
                FROM agents
               WHERE agent_id = ?1",
             [agent_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    row.map(|(level, state, proj_opt, parent_opt)| {
+    row.map(|(level, state, rev_i64, proj_opt, parent_opt)| {
+        let rev_u64 = u64::try_from(rev_i64)
+            .map_err(|_| StoreError::InvariantViolation("révision agent négative".to_owned()))?;
         Ok(HierarchyAgentSnapshot {
             agent_id,
             level,
             state,
+            revision: Revision::new(rev_u64),
             project_id: proj_opt.map(|s| s.parse::<ProjectId>()).transpose()?,
             organization_parent_id: parent_opt.map(|s| s.parse::<AgentId>()).transpose()?,
         })
@@ -1943,7 +2234,7 @@ fn read_hierarchy_agent_optional_tx(
     .transpose()
 }
 
-fn load_ancestor_chain_tx(
+pub(crate) fn load_ancestor_chain_tx(
     conn: &Connection,
     start_parent_id: AgentId,
     subject_id: AgentId,
@@ -2001,11 +2292,154 @@ fn read_prior_delegated_mission_owner_tx(
         .map_err(Into::into)
 }
 
+fn validate_delegation_role_binding_tx(
+    conn: &Connection,
+    project_id: ProjectId,
+    role_binding_ref: &str,
+) -> Result<(), StoreError> {
+    let valid: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+              FROM registry_versions v
+              JOIN object_records o ON o.object_hash = v.content_hash AND o.state = 'live'
+              JOIN object_references rr ON rr.object_hash = o.object_hash AND rr.state = 'live'
+                   AND rr.owner_kind = 'registry_version'
+                   AND rr.owner_id = v.registry_version_id
+                   AND rr.source_field = 'content_hash'
+             WHERE v.registry_version_id = ?1
+               AND v.entry_kind = 'role'
+               AND v.publication_state = 'published'
+               AND (v.scope_kind = 'global'
+                    OR (v.scope_kind = 'project' AND v.scope_owner_key = ?2))
+         )",
+        params![role_binding_ref, project_id.to_string()],
+        |r| r.get(0),
+    )?;
+    if !valid {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!(
+                "version de rôle publiée '{role_binding_ref}' indisponible pour le projet {project_id}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_delegation_scope_tx(
+    conn: &Connection,
+    config: &StoreConfig,
+    project_id: ProjectId,
+    mission_id: MissionId,
+    scope_ref: &str,
+    scope_revision: Option<Revision>,
+) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT r.object_hash
+           FROM object_references r
+           JOIN object_records o ON o.object_hash = r.object_hash
+          WHERE r.owner_kind = 'mission'
+            AND r.owner_id = ?1
+            AND r.source_field LIKE 'scopes:%'
+            AND r.state = 'live'
+            AND o.state = 'live'
+          ORDER BY r.reference_id ASC",
+    )?;
+    let hashes: Vec<String> = stmt
+        .query_map([mission_id.to_string()], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for hash_str in hashes {
+        let hash: Sha256Digest = hash_str.parse()?;
+        let bytes = read_verified_object_bytes_conn(conn, config, hash)?;
+        let manifest: MissionScopes = serde_json::from_slice(&bytes)?;
+        if manifest.mission_id != mission_id {
+            continue;
+        }
+        if hash.as_prefixed_str() == scope_ref {
+            if let Some(expected_rev) = scope_revision
+                && expected_rev != manifest.mission_revision
+            {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: manifest.mission_revision,
+                    expected_revision: expected_rev,
+                    command_id: None,
+                });
+            }
+            return Ok(());
+        }
+        if let Some(entry) = manifest.scopes.get(scope_ref) {
+            if let Some(expected_rev) = scope_revision
+                && expected_rev != entry.scope_revision
+            {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: entry.scope_revision,
+                    expected_revision: expected_rev,
+                    command_id: None,
+                });
+            }
+            return Ok(());
+        }
+    }
+
+    let binding_active: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM source_bindings
+             WHERE source_binding_id = ?1 AND project_id = ?2 AND state = 'active'
+         )",
+        params![scope_ref, project_id.to_string()],
+        |r| r.get(0),
+    )?;
+    if binding_active {
+        return Ok(());
+    }
+
+    let (proj_rev_raw, settings_raw): (i64, String) = conn.query_row(
+        "SELECT revision, settings_json FROM projects WHERE project_id = ?1 AND state = 'active'",
+        [project_id.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let proj_rev = Revision::new(u64::try_from(proj_rev_raw).map_err(|_| {
+        StoreError::InvariantViolation("révision projet négative en base".to_owned())
+    })?);
+    if scope_ref == project_id.to_string() {
+        if let Some(expected_rev) = scope_revision
+            && expected_rev != proj_rev
+        {
+            return Err(StoreError::RevisionConflict {
+                current_revision: proj_rev,
+                expected_revision: expected_rev,
+                command_id: None,
+            });
+        }
+        return Ok(());
+    }
+    let settings: Value = serde_json::from_str(&settings_raw)?;
+    if let Some(scopes_val) = settings.get("scopes") {
+        let matched = match scopes_val {
+            Value::Array(arr) => arr.iter().any(|item| item.as_str() == Some(scope_ref)),
+            Value::Object(map) => map.contains_key(scope_ref),
+            _ => false,
+        };
+        if matched {
+            return Ok(());
+        }
+    }
+
+    Err(StoreError::ContractViolation {
+        reason: Some(ReasonCode::ContractRejected),
+        message: format!(
+            "scope_ref '{scope_ref}' introuvable ou hors périmètre pour la mission {mission_id}"
+        ),
+    })
+}
+
 fn load_delegation_evidence_tx(
     conn: &Connection,
+    config: &StoreConfig,
     evidence_id: &str,
 ) -> Result<DirectDelegationEvidenceSnapshot, StoreError> {
     let row: Option<(
+        String,
         String,
         Option<String>,
         Option<String>,
@@ -2013,7 +2447,8 @@ fn load_delegation_evidence_tx(
         String,
     )> = conn
         .query_row(
-            "SELECT e.availability,
+            "SELECT e.kind,
+                    e.availability,
                     COALESCE(mr.project_id, ma.project_id, a.project_id, o.project_id),
                     COALESCE(wr_e.mission_id, wr_a.mission_id),
                     e.object_hash,
@@ -2027,31 +2462,81 @@ fn load_delegation_evidence_tx(
                JOIN object_records o ON o.object_hash = e.object_hash
               WHERE e.evidence_id = ?1",
             [evidence_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((availability, proj_opt, miss_opt, obj_hash_opt, obj_state)) = row else {
+    let Some((kind, availability, proj_opt, miss_opt, obj_hash_opt, obj_state)) = row else {
         return Err(StoreError::NotFound(format!(
             "evidence bundle '{evidence_id}' introuvable"
         )));
     };
-    let digest = obj_hash_opt
+    if !matches!(kind.as_str(), "observation" | "judgment") {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceUnavailable),
+            message: format!(
+                "evidence '{evidence_id}' de nature '{kind}' insuffisante : observation ou judgment requis"
+            ),
+        });
+    }
+    let expected_digest = obj_hash_opt
         .map(|s| s.parse::<Sha256Digest>())
         .transpose()?;
+    let (observed_digest, cas_ok) = if availability == "available" && obj_state == "live" {
+        if let Some(digest) = expected_digest {
+            match read_verified_object_bytes_conn(conn, config, digest) {
+                Ok(bytes) => {
+                    let computed = Sha256Digest::from_bytes(&bytes);
+                    (Some(computed), computed == digest)
+                }
+                Err(_) => (None, false),
+            }
+        } else {
+            (None, false)
+        }
+    } else {
+        (None, false)
+    };
     Ok(DirectDelegationEvidenceSnapshot {
         evidence_id: evidence_id.to_owned(),
-        available: availability == "available" && obj_state == "live",
+        kind,
+        available: availability == "available" && obj_state == "live" && cas_ok,
         project_id: proj_opt.map(|s| s.parse::<ProjectId>()).transpose()?,
         mission_id: miss_opt.map(|s| s.parse::<MissionId>()).transpose()?,
-        expected_digest: digest,
-        observed_digest: digest,
+        expected_digest,
+        observed_digest,
     })
 }
 
 fn enforce_direct_delegation_baseline(snap: &DirectDelegationSnapshot) -> Result<(), StoreError> {
-    if !snap.evidence.available {
+    if !matches!(snap.evidence.kind.as_str(), "observation" | "judgment") {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceUnavailable),
+            message: format!(
+                "evidence bundle '{}' de type '{}' insuffisant",
+                snap.evidence.evidence_id, snap.evidence.kind
+            ),
+        });
+    }
+    if snap.evidence.project_id != Some(snap.target_project_id) {
+        return Err(StoreError::NotFound(
+            "evidence bundle introuvable dans ce projet".to_owned(),
+        ));
+    }
+    if !snap.evidence.available
+        || snap.evidence.expected_digest != snap.evidence.observed_digest
+        || snap.evidence.observed_digest.is_none()
+    {
         return Err(StoreError::EvidenceUnavailable(format!(
-            "evidence bundle '{}' indisponible",
+            "evidence bundle '{}' indisponible ou corrompu",
             snap.evidence.evidence_id
         )));
     }
@@ -2191,6 +2676,7 @@ impl DecisionChainProgressKind {
 
 /// État durable d'une ligne de `decision_chains` enrichi du coût cumulé journalisé.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionChainRecord {
     /// Identifiant unique de la chaîne.
     pub decision_chain_id: Uuid,
@@ -2220,6 +2706,502 @@ pub struct DecisionChainRecord {
     pub revision: Revision,
     /// Seuil configuré de tours sans progression.
     pub max_no_progress_turns: u32,
+}
+
+/// État canonique typé du cycle de vie d'une chaîne de décision (`open`, `stalled`, `closed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionChainStateKind {
+    /// Chaîne ouverte pouvant encore admettre un tour dans son seuil.
+    Open,
+    /// Borne atteinte : réarmement humain ou progression admissible vérifiée requis.
+    Stalled,
+    /// Chaîne définitivement close.
+    Closed,
+}
+
+impl DecisionChainStateKind {
+    /// Représentation SQL canonique (`open`, `stalled`, `closed`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Stalled => "stalled",
+            Self::Closed => "closed",
+        }
+    }
+
+    /// Analyse l'état SQL canonique de `decision_chains.state`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::InvariantViolation`] pour toute valeur inconnue.
+    pub fn parse(raw: &str) -> Result<Self, StoreError> {
+        match raw {
+            "open" => Ok(Self::Open),
+            "stalled" => Ok(Self::Stalled),
+            "closed" => Ok(Self::Closed),
+            other => Err(StoreError::InvariantViolation(format!(
+                "état decision_chains inconnu : '{other}'"
+            ))),
+        }
+    }
+}
+
+/// État complet transmis au port pur [`DecisionProgressPolicyPort`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionChainPolicyState {
+    /// Identifiant durable de chaîne.
+    pub decision_chain_id: Uuid,
+    /// Version de politique appliquée.
+    pub policy_version: String,
+    /// Tours consécutifs sans progression admissible.
+    pub consecutive_turns: u32,
+    /// Tours cumulés historiques.
+    pub cumulative_turns: u32,
+    /// Réservations en vol.
+    pub reserved_turns: u32,
+    /// Coût cumulé en micro-unités.
+    pub cumulative_cost_micros: u64,
+    /// Dernier événement de progression appliqué.
+    pub last_progress_event_id: Option<Uuid>,
+    /// État courant de la chaîne.
+    pub state: DecisionChainStateKind,
+    /// Révision courante persistée.
+    pub revision: Revision,
+    /// Plafond configuré (`1..=100`).
+    pub max_no_progress_turns: u32,
+    /// Invocations actuellement réservées sans événement `DecisionChainTurnFinished`.
+    pub reserved_invocation_ids: BTreeSet<InvocationId>,
+}
+
+impl DecisionChainPolicyState {
+    fn from_record(
+        rec: &DecisionChainRecord,
+        reserved_invocation_ids: BTreeSet<InvocationId>,
+    ) -> Result<Self, StoreError> {
+        Ok(Self {
+            decision_chain_id: rec.decision_chain_id,
+            policy_version: rec.policy_version.clone(),
+            consecutive_turns: rec.consecutive_turns,
+            cumulative_turns: rec.cumulative_turns,
+            reserved_turns: rec.reserved_turns,
+            cumulative_cost_micros: rec.cumulative_cost_micros,
+            last_progress_event_id: rec.last_progress_event_id,
+            state: DecisionChainStateKind::parse(&rec.state)?,
+            revision: rec.revision,
+            max_no_progress_turns: rec.max_no_progress_turns,
+            reserved_invocation_ids,
+        })
+    }
+}
+
+/// Verdict pur d'évaluation de seuil hors réservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyStallDecision {
+    /// Chaîne en deçà du seuil.
+    Open,
+    /// Chaîne bloquée ou venant de basculer à `stalled`.
+    Stalled {
+        /// Vrai si cette vérification provoque la transition `Open -> Stalled`.
+        newly_stalled: bool,
+        /// Prochaine révision de la chaîne.
+        next_revision: Revision,
+    },
+}
+
+/// Issue pure d'une tentative de réservation avant admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyReserveDecision {
+    /// Réservation déjà enregistrée pour cette `invocation_id` (crash/redelivery sans double débit).
+    AlreadyReserved,
+    /// Nouvelle réservation accordée.
+    Reserved {
+        /// Prochain compteur `reserved_turns`.
+        next_reserved_turns: u32,
+        /// Prochaine révision de la chaîne.
+        next_revision: Revision,
+    },
+    /// Borne atteinte ou chaîne déjà `stalled`.
+    Stalled {
+        /// Vrai si cette évaluation bascule `Open -> Stalled`.
+        newly_stalled: bool,
+        /// Prochaine révision de la chaîne.
+        next_revision: Revision,
+    },
+}
+
+/// Paramètres soumis au port pur pour clôturer un tour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyFinishRequest {
+    /// Invocation achevée.
+    pub invocation_id: InvocationId,
+    /// Vrai si une réservation existait pour cette invocation.
+    pub release_reservation: bool,
+    /// Coût consommé en micro-unités.
+    pub cost_micros: u64,
+    /// Événement de progression candidat.
+    pub progress_event_id: Option<Uuid>,
+    /// Nature de cet événement.
+    pub progress_kind: Option<DecisionChainProgressKind>,
+}
+
+/// Issue calculée pour un tour terminé.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyFinishDecision {
+    /// Vrai si une progression admissible nouvelle a réinitialisé `consecutive_turns`.
+    pub progressed: bool,
+    /// Vrai si une progression admissible nouvelle a réarmé `stalled -> open`.
+    pub rearmed: bool,
+    /// Vrai si `consecutive_turns + reserved_turns >= max_no_progress_turns`.
+    pub threshold_reached: bool,
+    /// Prochain `consecutive_turns`.
+    pub next_consecutive_turns: u32,
+    /// Prochain `cumulative_turns`.
+    pub next_cumulative_turns: u32,
+    /// Prochain `reserved_turns`.
+    pub next_reserved_turns: u32,
+    /// Prochain `cumulative_cost_micros`.
+    pub next_cumulative_cost_micros: u64,
+    /// Prochain `last_progress_event_id`.
+    pub next_last_progress_event_id: Option<Uuid>,
+    /// Prochain état `decision_chains.state`.
+    pub next_state: DecisionChainStateKind,
+    /// Prochaine révision.
+    pub next_revision: Revision,
+}
+
+/// Issue calculée pour l'application d'une progression admissible ou d'une révision humaine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyProgressDecision {
+    /// Événement déjà dédupliqué sur `last_progress_event_id`.
+    AlreadyApplied,
+    /// Événement non admissible (`NonAdmissible`).
+    IgnoredNonAdmissible,
+    /// Compteur réinitialisé et réarmement éventuel calculé.
+    Applied {
+        /// Vrai si la chaîne repasse de `stalled` à `open`.
+        rearmed: bool,
+        /// Prochain `consecutive_turns` (`0`).
+        next_consecutive_turns: u32,
+        /// Nouvel événement retenu.
+        next_last_progress_event_id: Uuid,
+        /// Prochain état (`open`).
+        next_state: DecisionChainStateKind,
+        /// Prochaine révision.
+        next_revision: Revision,
+    },
+}
+
+/// Catégorie d'événement soumise à la coalescence pure de réveil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeupCoalesceKind {
+    /// Message humain adressé ou visible.
+    HumanMessage,
+    /// Incident bloquant.
+    BlockingIncident,
+    /// Demande ou résultat de correction.
+    CorrectionAvailable,
+    /// Conflit de priorité.
+    PriorityConflict,
+    /// Révision de mandat.
+    MandateRevision,
+    /// Log ordinaire / heartbeat coalesçable.
+    OrdinaryLog,
+}
+
+/// Entrée individuelle d'un événement candidat à la coalescence de réveils.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeupCoalesceInput {
+    /// Identifiant de l'événement durable.
+    pub event_id: Uuid,
+    /// Catégorie de réveil.
+    pub kind: WakeupCoalesceKind,
+    /// Clé de coalescence optionnelle.
+    pub coalescing_key: Option<String>,
+}
+
+/// Résultat déterministe de coalescence produit par [`DecisionProgressPolicyPort::coalesce_wakeups`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WakeupCoalesceDecision {
+    /// Événements urgents conservés individuellement.
+    pub urgent_event_ids: Vec<Uuid>,
+    /// Logs ordinaires regroupés sans réveil dédié.
+    pub coalesced_log_event_ids: Vec<Uuid>,
+    /// Vrai si au moins un événement urgent impose un réveil.
+    pub requires_immediate_wake: bool,
+}
+
+/// Port pur injecté par `unleash-daemon` depuis `unleash_harness::orchestration::progress::Policy`.
+pub trait DecisionProgressPolicyPort: Send + Sync {
+    /// Vrai uniquement pour l'adaptateur officiel adossé à `unleash-harness`.
+    fn is_harness_backed(&self) -> bool {
+        false
+    }
+
+    /// Vérifie si la chaîne est déjà `stalled` ou a atteint le seuil `max_no_progress_turns`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::ContractViolation`] si la chaîne est `closed` ou invalide.
+    fn check_stall(&self, state: &DecisionChainPolicyState) -> Result<PolicyStallDecision, StoreError>;
+
+    /// Évalue la réservation d'un tour sur chaîne avant admission.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la chaîne est `closed` ou si le seuil est invalide.
+    fn try_reserve_turn(
+        &self,
+        state: &DecisionChainPolicyState,
+        invocation_id: InvocationId,
+        leader_level: AgentLevel,
+    ) -> Result<PolicyReserveDecision, StoreError>;
+
+    /// Clôt un tour sur chaîne en calculant compteurs, coût cumulé et éventuel réarmement.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la chaîne est `closed` ou si le seuil est invalide.
+    fn finish_turn(
+        &self,
+        state: &DecisionChainPolicyState,
+        req: &PolicyFinishRequest,
+    ) -> Result<PolicyFinishDecision, StoreError>;
+
+    /// Applique une progression admissible ou révision humaine hors clôture de tour d'invocation.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la chaîne est `closed` ou si le seuil est invalide.
+    fn apply_admissible_progress(
+        &self,
+        state: &DecisionChainPolicyState,
+        event_id: Uuid,
+        kind: DecisionChainProgressKind,
+    ) -> Result<PolicyProgressDecision, StoreError>;
+
+    /// Coalesce les logs ordinaires sans jamais supprimer les réveils urgents ni réarmer le compteur.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la politique ne peut pas être évaluée.
+    fn coalesce_wakeups(
+        &self,
+        events: &[WakeupCoalesceInput],
+    ) -> Result<WakeupCoalesceDecision, StoreError>;
+}
+
+static HARNESS_PROGRESS_POLICY: OnceLock<&'static dyn DecisionProgressPolicyPort> =
+    OnceLock::new();
+
+/// Enregistre l'implémentation officielle de [`DecisionProgressPolicyPort`] fournie par
+/// `unleash-daemon` (adossée à `unleash_harness::orchestration::progress::Policy`).
+pub fn register_decision_progress_policy(policy: &'static dyn DecisionProgressPolicyPort) {
+    let _ = HARNESS_PROGRESS_POLICY.set(policy);
+}
+
+/// Indique si le processus courant a enregistré le port officiel `unleash-harness` pour `progress::Policy`.
+#[must_use]
+pub fn is_harness_progress_policy_registered() -> bool {
+    HARNESS_PROGRESS_POLICY
+        .get()
+        .is_some_and(|p| p.is_harness_backed())
+}
+
+/// Retourne la politique active (`unleash-harness` dès l'enregistrement côté daemon, ou
+/// repli structurel équivalent pour les tests unitaires autonomes de `unleash-store`).
+#[must_use]
+pub fn active_progress_policy() -> &'static dyn DecisionProgressPolicyPort {
+    HARNESS_PROGRESS_POLICY
+        .get()
+        .copied()
+        .unwrap_or(&STORE_FALLBACK_PROGRESS_POLICY)
+}
+
+struct StoreFallbackDecisionProgressPolicy;
+
+static STORE_FALLBACK_PROGRESS_POLICY: StoreFallbackDecisionProgressPolicy =
+    StoreFallbackDecisionProgressPolicy;
+
+impl DecisionProgressPolicyPort for StoreFallbackDecisionProgressPolicy {
+    fn check_stall(&self, state: &DecisionChainPolicyState) -> Result<PolicyStallDecision, StoreError> {
+        validate_fallback_threshold(state.max_no_progress_turns)?;
+        if state.state == DecisionChainStateKind::Closed {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: format!("chaîne de décision {} déjà close", state.decision_chain_id),
+            });
+        }
+        if state.state == DecisionChainStateKind::Stalled
+            || state.consecutive_turns.saturating_add(state.reserved_turns)
+                >= state.max_no_progress_turns
+        {
+            let newly_stalled = state.state != DecisionChainStateKind::Stalled;
+            let next_revision = if newly_stalled {
+                state.revision.next()
+            } else {
+                state.revision
+            };
+            Ok(PolicyStallDecision::Stalled {
+                newly_stalled,
+                next_revision,
+            })
+        } else {
+            Ok(PolicyStallDecision::Open)
+        }
+    }
+
+    fn try_reserve_turn(
+        &self,
+        state: &DecisionChainPolicyState,
+        invocation_id: InvocationId,
+        _leader_level: AgentLevel,
+    ) -> Result<PolicyReserveDecision, StoreError> {
+        validate_fallback_threshold(state.max_no_progress_turns)?;
+        if state.state == DecisionChainStateKind::Closed {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: format!("chaîne de décision {} déjà close", state.decision_chain_id),
+            });
+        }
+        if state.reserved_invocation_ids.contains(&invocation_id) {
+            return Ok(PolicyReserveDecision::AlreadyReserved);
+        }
+        match self.check_stall(state)? {
+            PolicyStallDecision::Stalled {
+                newly_stalled,
+                next_revision,
+            } => Ok(PolicyReserveDecision::Stalled {
+                newly_stalled,
+                next_revision,
+            }),
+            PolicyStallDecision::Open => Ok(PolicyReserveDecision::Reserved {
+                next_reserved_turns: state.reserved_turns.saturating_add(1),
+                next_revision: state.revision.next(),
+            }),
+        }
+    }
+
+    fn finish_turn(
+        &self,
+        state: &DecisionChainPolicyState,
+        req: &PolicyFinishRequest,
+    ) -> Result<PolicyFinishDecision, StoreError> {
+        validate_fallback_threshold(state.max_no_progress_turns)?;
+        if state.state == DecisionChainStateKind::Closed {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: format!("chaîne de décision {} déjà close", state.decision_chain_id),
+            });
+        }
+        let next_reserved_turns = if req.release_reservation
+            || state.reserved_invocation_ids.contains(&req.invocation_id)
+        {
+            state.reserved_turns.saturating_sub(1)
+        } else {
+            state.reserved_turns
+        };
+        let next_cumulative_turns = state.cumulative_turns.saturating_add(1);
+        let next_cumulative_cost_micros = state.cumulative_cost_micros.saturating_add(req.cost_micros);
+
+        if let Some(ev_id) = req.progress_event_id
+            && let Some(kind) = req.progress_kind
+            && let PolicyProgressDecision::Applied {
+                rearmed,
+                next_consecutive_turns,
+                next_last_progress_event_id,
+                next_state,
+                next_revision,
+            } = self.apply_admissible_progress(state, ev_id, kind)?
+        {
+            return Ok(PolicyFinishDecision {
+                progressed: true,
+                rearmed,
+                threshold_reached: false,
+                next_consecutive_turns,
+                next_cumulative_turns,
+                next_reserved_turns,
+                next_cumulative_cost_micros,
+                next_last_progress_event_id: Some(next_last_progress_event_id),
+                next_state,
+                next_revision,
+            });
+        }
+
+        let next_consecutive_turns = state.consecutive_turns.saturating_add(1);
+        let threshold_reached = next_consecutive_turns.saturating_add(next_reserved_turns)
+            >= state.max_no_progress_turns;
+        Ok(PolicyFinishDecision {
+            progressed: false,
+            rearmed: false,
+            threshold_reached,
+            next_consecutive_turns,
+            next_cumulative_turns,
+            next_reserved_turns,
+            next_cumulative_cost_micros,
+            next_last_progress_event_id: state.last_progress_event_id,
+            next_state: state.state,
+            next_revision: state.revision.next(),
+        })
+    }
+
+    fn apply_admissible_progress(
+        &self,
+        state: &DecisionChainPolicyState,
+        event_id: Uuid,
+        kind: DecisionChainProgressKind,
+    ) -> Result<PolicyProgressDecision, StoreError> {
+        validate_fallback_threshold(state.max_no_progress_turns)?;
+        if state.state == DecisionChainStateKind::Closed {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: format!("chaîne de décision {} déjà close", state.decision_chain_id),
+            });
+        }
+        if state.last_progress_event_id == Some(event_id) {
+            return Ok(PolicyProgressDecision::AlreadyApplied);
+        }
+        if !kind.is_admissible() {
+            return Ok(PolicyProgressDecision::IgnoredNonAdmissible);
+        }
+        let rearmed = state.state == DecisionChainStateKind::Stalled;
+        Ok(PolicyProgressDecision::Applied {
+            rearmed,
+            next_consecutive_turns: 0,
+            next_last_progress_event_id: event_id,
+            next_state: DecisionChainStateKind::Open,
+            next_revision: state.revision.next(),
+        })
+    }
+
+    fn coalesce_wakeups(
+        &self,
+        events: &[WakeupCoalesceInput],
+    ) -> Result<WakeupCoalesceDecision, StoreError> {
+        let mut out = WakeupCoalesceDecision::default();
+        let mut seen_urgent = BTreeSet::new();
+        let mut seen_logs = BTreeSet::new();
+        for ev in events {
+            if ev.kind == WakeupCoalesceKind::OrdinaryLog {
+                if seen_logs.insert(ev.event_id) {
+                    out.coalesced_log_event_ids.push(ev.event_id);
+                }
+            } else if seen_urgent.insert(ev.event_id) {
+                out.urgent_event_ids.push(ev.event_id);
+            }
+        }
+        out.requires_immediate_wake = !out.urgent_event_ids.is_empty();
+        Ok(out)
+    }
+}
+
+fn validate_fallback_threshold(max_no_progress_turns: u32) -> Result<(), StoreError> {
+    if !(MIN_DECISION_CHAIN_NO_PROGRESS_TURNS..=MAX_DECISION_CHAIN_NO_PROGRESS_TURNS)
+        .contains(&max_no_progress_turns)
+    {
+        return Err(StoreError::InvalidArgument {
+            reason: Some(ReasonCode::InvalidRuleParameters),
+            message: format!(
+                "max_no_progress_turns {max_no_progress_turns} hors plage [{MIN_DECISION_CHAIN_NO_PROGRESS_TURNS}..={MAX_DECISION_CHAIN_NO_PROGRESS_TURNS}]"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Issue de la réservation d'un tour de décision à l'admission.
@@ -2265,6 +3247,23 @@ pub struct DecisionChainTurnOutcomeRequest {
     pub finalize_invocation_as_completed: bool,
 }
 
+/// Contexte durable d'une invocation de réveil manager (`ManagerWakeupQueued`) prête à être réglée.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlWakeupChainContext {
+    /// Nature du sujet (`mission`, `goal`, `agent`).
+    pub subject_kind: String,
+    /// Identifiant du sujet.
+    pub subject_id: String,
+    /// Catégorie (`manager_decision`).
+    pub category: String,
+    /// Projet associé éventuel.
+    pub project_id: Option<ProjectId>,
+    /// Invocation concernée.
+    pub invocation_id: InvocationId,
+    /// Coût cumulé des réservations/règlements budgétaires associés à cette invocation.
+    pub cost_micros: u64,
+}
+
 /// Résumé d'une passe de consommation de réveils managers (`consume_pending_manager_wakeups`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ManagerWakeupBatchSummary {
@@ -2272,6 +3271,8 @@ pub struct ManagerWakeupBatchSummary {
     pub queued_invocations: Vec<InvocationId>,
     /// Dernier curseur d'événement durable émis (`ManagerWakeupQueued` ou `DecisionStalled`).
     pub latest_event_cursor: Option<EventCursor>,
+    /// Tous les curseurs d'événements émis pendant cette passe.
+    pub emitted_event_cursors: Vec<EventCursor>,
     /// Chaînes passées ou confirmées en `stalled` pendant cette passe.
     pub stalled_chains: Vec<Uuid>,
 }
@@ -2306,40 +3307,29 @@ impl UnleashStore {
     ) -> Result<MessageDecisionGateResult, StoreError> {
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            let Some((subject_kind, subject_id, effective_proj)) =
-                resolve_message_chain_subject_conn(tx, mission_id, recipient_agent_id, project_id)?
-            else {
-                return Ok(MessageDecisionGateResult {
-                    stalled: false,
-                    stalled_event_cursor: None,
-                });
-            };
-            let Some(chain) = read_decision_chain_conn(
+            prepare_human_message_decision_chain_tx(
                 tx,
-                &subject_kind,
-                &subject_id,
-                MANAGER_DECISION_CATEGORY,
-            )?
-            else {
-                return Ok(MessageDecisionGateResult {
-                    stalled: false,
-                    stalled_event_cursor: None,
-                });
-            };
-            if chain.state == "stalled"
-                || chain.consecutive_turns.saturating_add(chain.reserved_turns)
-                    >= chain.max_no_progress_turns
-            {
-                let cursor = stall_decision_chain_tx(tx, &config, now_ms, &chain, effective_proj)?;
-                return Ok(MessageDecisionGateResult {
-                    stalled: true,
-                    stalled_event_cursor: cursor,
-                });
-            }
-            Ok(MessageDecisionGateResult {
-                stalled: false,
-                stalled_event_cursor: None,
-            })
+                &config,
+                now_ms,
+                mission_id,
+                recipient_agent_id,
+                project_id,
+                active_progress_policy(),
+            )
+        })
+    }
+
+    /// Retourne le contexte de chaîne d'une invocation de contrôle issue de `ManagerWakeupQueued`
+    /// afin que `managed_workers` règle automatiquement son tour à sa terminaison.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si les métadonnées durables sont incohérentes.
+    pub fn manager_wakeup_chain_context_for_invocation(
+        &self,
+        invocation_id: InvocationId,
+    ) -> Result<Option<ControlWakeupChainContext>, StoreError> {
+        self.read_snapshot(move |conn, _| {
+            load_manager_wakeup_chain_context_conn(conn, invocation_id)
         })
     }
 
@@ -2347,14 +3337,217 @@ impl UnleashStore {
     /// met à jour `decision_chains` et finalise l'invocation associée si demandé.
     ///
     /// # Errors
-    /// Retourne [`StoreError`] si la chaîne est close ou la persistance échoue.
+    /// Retourne [`StoreError`] si la chaîne est close, si `progress_event_id` est absent/étranger/invalide,
+    /// ou si la persistance échoue.
     pub fn record_decision_chain_turn_outcome(
         &self,
         req: DecisionChainTurnOutcomeRequest,
     ) -> Result<DecisionChainRecord, StoreError> {
+        let (record, _) =
+            self.record_decision_chain_turn_outcome_with(req, active_progress_policy())?;
+        Ok(record)
+    }
+
+    /// Variante de [`Self::record_decision_chain_turn_outcome`] injectant explicitement le port
+    /// [`DecisionProgressPolicyPort`] (`unleash-harness`) et retournant le curseur durable émis.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la chaîne est close, si `progress_event_id` est absent/étranger/invalide,
+    /// ou si la persistance échoue.
+    pub fn record_decision_chain_turn_outcome_with(
+        &self,
+        req: DecisionChainTurnOutcomeRequest,
+        policy: &dyn DecisionProgressPolicyPort,
+    ) -> Result<(DecisionChainRecord, EventCursor), StoreError> {
+        let config = self.config().clone();
+        let (record, finish_cursor, _) =
+            self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+                tx_record_decision_chain_turn_outcome(
+                    tx,
+                    &config,
+                    now_ms,
+                    &req,
+                    "completed",
+                    policy,
+                )
+            })?;
+        Ok((record, finish_cursor))
+    }
+
+    /// Règle en succès (ou clôture de chaîne déjà fermée) une invocation de réveil manager
+    /// dont le worker s'est arrêté proprement après ouverture du canal, en libérant
+    /// `reserved_turns`, le bail et la place globale dans `capacity_reservations`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si l'état durable est incohérent.
+    pub fn settle_completed_control_wakeup_invocation_with(
+        &self,
+        invocation_id: InvocationId,
+        policy: &dyn DecisionProgressPolicyPort,
+    ) -> Result<Option<(EventCursor, usize)>, StoreError> {
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_record_decision_chain_turn_outcome(tx, &config, now_ms, &req)
+            let Some(ctx) = load_manager_wakeup_chain_context_conn(tx, invocation_id)? else {
+                return Ok(None);
+            };
+            let existing = read_decision_chain_conn(
+                tx,
+                &ctx.subject_kind,
+                &ctx.subject_id,
+                &ctx.category,
+            )?;
+            let subject_closed =
+                is_subject_closed_or_terminal_tx(tx, &ctx.subject_kind, &ctx.subject_id)?;
+            if existing.is_none() || subject_closed {
+                return finalize_control_invocation_tx(
+                    tx,
+                    &config,
+                    now_ms,
+                    invocation_id,
+                    "completed",
+                )
+                .map(|cur_opt| cur_opt.map(|c| (c, 1)));
+            }
+            let req = DecisionChainTurnOutcomeRequest {
+                subject_kind: ctx.subject_kind,
+                subject_id: ctx.subject_id,
+                category: ctx.category,
+                project_id: ctx.project_id,
+                invocation_id,
+                cost_micros: ctx.cost_micros,
+                progress_event_id: None,
+                progress_kind: None,
+                finalize_invocation_as_completed: true,
+            };
+            let (_, finish_cur, extra_cursors) = tx_record_decision_chain_turn_outcome(
+                tx,
+                &config,
+                now_ms,
+                &req,
+                "completed",
+                policy,
+            )?;
+            Ok(Some((finish_cur, 1_usize.saturating_add(extra_cursors.len()))))
+        })
+    }
+
+    /// Règle en échec une invocation de réveil manager dont le worker a échoué après admission
+    /// avec sortie processus confirmée, en libérant la réservation `reserved_turns` et la capacité.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si l'état durable est incohérent.
+    pub fn settle_failed_control_wakeup_invocation_with(
+        &self,
+        invocation_id: InvocationId,
+        policy: &dyn DecisionProgressPolicyPort,
+    ) -> Result<Option<(EventCursor, usize)>, StoreError> {
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+            let state_opt: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM invocations WHERE invocation_id = ?1",
+                    [invocation_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(state) = state_opt else {
+                return Ok(None);
+            };
+            if !matches!(
+                state.as_str(),
+                "admitted" | "running" | "checkpointing" | "reconciling"
+            ) {
+                return Ok(None);
+            }
+            let Some(ctx) = load_manager_wakeup_chain_context_conn(tx, invocation_id)? else {
+                return Ok(None);
+            };
+            let existing = read_decision_chain_conn(
+                tx,
+                &ctx.subject_kind,
+                &ctx.subject_id,
+                &ctx.category,
+            )?;
+            let subject_closed =
+                is_subject_closed_or_terminal_tx(tx, &ctx.subject_kind, &ctx.subject_id)?;
+            if existing.is_none() || subject_closed {
+                // La chaîne a pu être fermée avant la sortie du worker : libérer l'invocation sans rouvrir.
+                return finalize_control_invocation_tx(
+                    tx,
+                    &config,
+                    now_ms,
+                    invocation_id,
+                    "failed",
+                )
+                .map(|cur_opt| cur_opt.map(|c| (c, 1)));
+            }
+            let req = DecisionChainTurnOutcomeRequest {
+                subject_kind: ctx.subject_kind,
+                subject_id: ctx.subject_id,
+                category: ctx.category,
+                project_id: ctx.project_id,
+                invocation_id,
+                cost_micros: ctx.cost_micros,
+                progress_event_id: None,
+                progress_kind: None,
+                finalize_invocation_as_completed: true,
+            };
+            let (_, cur, extra_cursors) =
+                tx_record_decision_chain_turn_outcome(tx, &config, now_ms, &req, "failed", policy)?;
+            Ok(Some((cur, 1_usize.saturating_add(extra_cursors.len()))))
+        })
+    }
+
+    /// Applique une progression admissible issue d'une commande hors clôture de mission/goal
+    /// (par exemple `RequestCorrection`) à une chaîne de décision ouverte ou bloquée existante.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la vérification d'événement ou la mise à jour échoue.
+    pub fn record_command_admissible_progress_with(
+        &self,
+        subject_kind: &str,
+        subject_id: &str,
+        project_id: Option<ProjectId>,
+        progress_cursor: EventCursor,
+        kind: DecisionChainProgressKind,
+        reason: &str,
+        policy: &dyn DecisionProgressPolicyPort,
+    ) -> Result<Vec<EventCursor>, StoreError> {
+        let sk = subject_kind.to_owned();
+        let sid = subject_id.to_owned();
+        let reason_owned = reason.to_owned();
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+            let seq_i64 = i64::try_from(progress_cursor.sequence.as_u64()).map_err(|_| {
+                StoreError::InvariantViolation("séquence d'événement hors plage i64".to_owned())
+            })?;
+            let ev_id_str: String = tx
+                .query_row(
+                    "SELECT event_id FROM events WHERE stream_id = ?1 AND sequence = ?2",
+                    params![progress_cursor.stream_id.to_string(), seq_i64],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    StoreError::NotFound(format!(
+                        "événement de progression {}:{} introuvable",
+                        progress_cursor.stream_id, progress_cursor.sequence
+                    ))
+                })?;
+            let ev_id = parse_uuid(&ev_id_str)?;
+            Ok(record_admissible_progress_in_tx(
+                tx,
+                &config,
+                now_ms,
+                &sk,
+                &sid,
+                project_id,
+                ev_id,
+                kind,
+                &reason_owned,
+                policy,
+            )?
+            .unwrap_or_default())
         })
     }
 
@@ -2362,7 +3555,7 @@ impl UnleashStore {
     /// sans jamais réinitialiser `cumulative_turns` ni `cumulative_cost_micros`.
     ///
     /// # Errors
-    /// Retourne [`StoreError`] si la mise à jour échoue.
+    /// Retourne [`StoreError`] si l'événement de révision manque ou si la mise à jour échoue.
     pub fn rearm_decision_chain_on_human_revision(
         &self,
         subject_kind: &str,
@@ -2375,80 +3568,47 @@ impl UnleashStore {
         let sid = subject_id.to_owned();
         let reason_owned = reason.to_owned();
         let config = self.config().clone();
+        let policy = active_progress_policy();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            let Some(chain) = read_decision_chain_conn(tx, &sk, &sid, MANAGER_DECISION_CATEGORY)?
-            else {
-                return Ok(None);
-            };
-            if chain.state == "closed" {
-                return Ok(None);
-            }
-            let rev_event_id = if let Some(cur) = revision_cursor {
-                tx.query_row(
+            let cur = revision_cursor.ok_or_else(|| StoreError::InvalidArgument {
+                reason: None,
+                message: "revision_cursor obligatoire pour réarmer une chaîne".to_owned(),
+            })?;
+            let seq_i64 = i64::try_from(cur.sequence.as_u64()).map_err(|_| {
+                StoreError::InvariantViolation("séquence de révision hors plage i64".to_owned())
+            })?;
+            let ev_id_str = tx
+                .query_row(
                     "SELECT event_id FROM events WHERE stream_id = ?1 AND sequence = ?2",
-                    params![
-                        cur.stream_id.to_string(),
-                        i64::try_from(cur.sequence.as_u64()).unwrap_or(i64::MAX)
-                    ],
+                    params![cur.stream_id.to_string(), seq_i64],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?
-                .map(|s| parse_uuid(&s))
-                .transpose()?
-            } else {
-                None
-            };
-            let ev_id = rev_event_id.unwrap_or_else(|| config.id_generator.new_uuid());
-            if chain.last_progress_event_id == Some(ev_id) {
-                return Ok(None);
-            }
-
-            let next_rev = chain.revision.next();
-            tx.execute(
-                "UPDATE decision_chains
-                    SET consecutive_turns = 0,
-                        state = 'open',
-                        last_progress_event_id = CASE
-                            WHEN EXISTS(SELECT 1 FROM events WHERE event_id = ?1) THEN ?1
-                            ELSE last_progress_event_id
-                        END,
-                        revision = ?2
-                  WHERE decision_chain_id = ?3",
-                params![
-                    ev_id.to_string(),
-                    i64::try_from(next_rev.as_u64()).unwrap_or(i64::MAX),
-                    chain.decision_chain_id.to_string(),
-                ],
-            )?;
-            resolve_stalled_alert_tx(tx, now_ms, chain.decision_chain_id)?;
-            let updated = read_decision_chain_by_id_conn(tx, chain.decision_chain_id, project_id)?
                 .ok_or_else(|| {
-                    StoreError::InvariantViolation(
-                        "chaîne de décision réarmée introuvable".to_owned(),
-                    )
+                    StoreError::NotFound(format!(
+                        "événement de révision {}:{} introuvable",
+                        cur.stream_id, cur.sequence
+                    ))
                 })?;
-            let (_, cursor) = append_decision_chain_event_tx(
+            let ev_id = parse_uuid(&ev_id_str)?;
+            let Some((chain, cursors)) = rearm_decision_chain_in_tx(
                 tx,
                 &config,
                 now_ms,
-                chain.decision_chain_id,
-                updated.revision,
+                &sk,
+                &sid,
                 project_id,
-                "DecisionChainRearmed",
-                &json!({
-                    "decision_chain_id": updated.decision_chain_id,
-                    "subject_kind": updated.subject_kind,
-                    "subject_id": updated.subject_id,
-                    "consecutive_turns": updated.consecutive_turns,
-                    "cumulative_turns": updated.cumulative_turns,
-                    "reserved_turns": updated.reserved_turns,
-                    "cumulative_cost_micros": updated.cumulative_cost_micros,
-                    "last_progress_event_id": ev_id,
-                    "state": updated.state,
-                    "reason": reason_owned,
-                }),
-            )?;
-            Ok(Some((updated, cursor)))
+                ev_id,
+                &reason_owned,
+                policy,
+            )?
+            else {
+                return Ok(None);
+            };
+            let rearm_cur = cursors.last().copied().ok_or_else(|| {
+                StoreError::InvariantViolation("curseur DecisionChainRearmed manquant".to_owned())
+            })?;
+            Ok(Some((chain, rearm_cur)))
         })
     }
 
@@ -2482,7 +3642,9 @@ impl UnleashStore {
             return Ok(None);
         };
         let object_hash = hash_str.parse::<Sha256Digest>()?;
-        let unit_revision = Revision::new(u64::try_from(rev_raw).unwrap_or(0));
+        let rev_u64 = u64::try_from(rev_raw)
+            .map_err(|_| StoreError::InvariantViolation("révision invocation négative".to_owned()))?;
+        let unit_revision = Revision::new(rev_u64);
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
             let daemon = read_daemon_state_tx(tx)?;
@@ -2498,7 +3660,7 @@ impl UnleashStore {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if still_queued != Some(i64::try_from(unit_revision.as_u64()).unwrap_or(i64::MAX)) {
+            if still_queued != Some(rev_raw) {
                 return Ok(None);
             }
             let source_revision = read_admission_source_revision_conn(tx)?;
@@ -2530,50 +3692,756 @@ impl UnleashStore {
     /// # Errors
     /// Retourne [`StoreError`] si l'état ou le stockage est incohérent.
     pub fn consume_pending_manager_wakeups(&self) -> Result<ManagerWakeupBatchSummary, StoreError> {
-        let has_work: bool = self.read_snapshot(|conn, _| {
-            let pending: bool = conn.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM conversation_messages
-                     WHERE needs_processing = 1 AND scheduled_invocation_id IS NULL
-                 ) OR EXISTS(
-                    SELECT 1 FROM mailbox_items WHERE state = 'pending'
-                 )",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok(pending)
+        self.consume_pending_manager_wakeups_with(active_progress_policy())
+    }
+
+    /// Variante de [`Self::consume_pending_manager_wakeups`] utilisant explicitement le port
+    /// [`DecisionProgressPolicyPort`] (`unleash-harness`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si l'état ou le stockage est incohérent.
+    pub fn consume_pending_manager_wakeups_with(
+        &self,
+        policy: &dyn DecisionProgressPolicyPort,
+    ) -> Result<ManagerWakeupBatchSummary, StoreError> {
+        let (has_work, needs_cas): (bool, bool) = self.read_snapshot(|conn, _| {
+            let pending_msgs = load_pending_messages_tx(conn)?;
+            let pending_mb = load_pending_mailbox_tx(conn)?;
+            if pending_msgs.is_empty() && pending_mb.is_empty() {
+                return Ok((false, false));
+            }
+            let any_enqueue_candidate = precheck_any_wakeup_enqueue_candidate(conn, &pending_msgs, &pending_mb)?;
+            Ok((true, any_enqueue_candidate))
         })?;
         if !has_work {
             return Ok(ManagerWakeupBatchSummary::default());
         }
 
-        let manifest_bytes = br#"{"schema_version":1,"kind":"manager_wakeup","entries":[]}"#;
-        let staged = stage_cas_bytes(
-            self,
-            manifest_bytes,
-            "application/json",
-            "evidence",
-            "system:manager-wakeup",
-            "manager_wakeup_manifest",
-        )?;
+        let staged_opt = if needs_cas {
+            let manifest_bytes = br#"{"schema_version":1,"kind":"manager_wakeup","entries":[]}"#;
+            Some(stage_cas_bytes(
+                self,
+                manifest_bytes,
+                "application/json",
+                "evidence",
+                "system:manager-wakeup",
+                "manager_wakeup_manifest",
+            )?)
+        } else {
+            None
+        };
 
         let config = self.config().clone();
-        let staged_clone = staged.clone();
-        let res = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_consume_pending_manager_wakeups(tx, &config, now_ms, &staged_clone)
+        let staged_for_tx = staged_opt.clone();
+        let tx_res = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+            // Exécute la logique sous le writer ; si une mise en file devient nécessaire
+            // sans pré-staging CAS (course critique), retourne `None` pour réessayer avec CAS.
+            tx_consume_pending_manager_wakeups(
+                tx,
+                &config,
+                now_ms,
+                staged_for_tx.as_ref(),
+                policy,
+            )
         });
-        match res {
-            Ok((summary, used_cas)) => {
-                if !used_cas {
-                    release_staged_pin(self, &staged);
+        let final_res = match tx_res {
+            Ok((summary, used_cas, need_retry_with_cas)) => {
+                if let Some(ref staged) = staged_opt
+                    && !used_cas
+                {
+                    release_staged_pin(self, staged);
                 }
-                Ok(summary)
+                if need_retry_with_cas {
+                    let manifest_bytes =
+                        br#"{"schema_version":1,"kind":"manager_wakeup","entries":[]}"#;
+                    let staged = stage_cas_bytes(
+                        self,
+                        manifest_bytes,
+                        "application/json",
+                        "evidence",
+                        "system:manager-wakeup",
+                        "manager_wakeup_manifest",
+                    )?;
+                    let config2 = self.config().clone();
+                    let staged_clone = staged.clone();
+                    let res2 = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
+                        tx_consume_pending_manager_wakeups(
+                            tx,
+                            &config2,
+                            now_ms,
+                            Some(&staged_clone),
+                            policy,
+                        )
+                    });
+                    match res2 {
+                        Ok((summary2, used2, _)) => {
+                            if !used2 {
+                                release_staged_pin(self, &staged);
+                            }
+                            Ok(summary2)
+                        }
+                        Err(err) => {
+                            release_staged_pin(self, &staged);
+                            Err(err)
+                        }
+                    }
+                } else {
+                    Ok(summary)
+                }
             }
             Err(err) => {
-                release_staged_pin(self, &staged);
+                if let Some(ref staged) = staged_opt {
+                    release_staged_pin(self, staged);
+                }
                 Err(err)
             }
+        };
+        final_res
+    }
+}
+
+pub(crate) fn prepare_human_message_decision_chain_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    mission_id: Option<MissionId>,
+    recipient_agent_id: Option<AgentId>,
+    project_id: Option<ProjectId>,
+    policy: &dyn DecisionProgressPolicyPort,
+) -> Result<MessageDecisionGateResult, StoreError> {
+    let Some((subject_kind, subject_id, effective_proj)) =
+        resolve_message_chain_subject_conn(tx, mission_id, recipient_agent_id, project_id)?
+    else {
+        return Ok(MessageDecisionGateResult {
+            stalled: false,
+            stalled_event_cursor: None,
+        });
+    };
+    let Some(chain) =
+        read_decision_chain_conn(tx, &subject_kind, &subject_id, MANAGER_DECISION_CATEGORY)?
+    else {
+        return Ok(MessageDecisionGateResult {
+            stalled: false,
+            stalled_event_cursor: None,
+        });
+    };
+    let reserved_ids = load_open_reserved_invocation_ids_tx(tx, chain.decision_chain_id)?;
+    let policy_state = DecisionChainPolicyState::from_record(&chain, reserved_ids)?;
+    match policy.check_stall(&policy_state)? {
+        PolicyStallDecision::Stalled {
+            newly_stalled,
+            next_revision,
+        } => {
+            let cursor = stall_decision_chain_tx(
+                tx,
+                config,
+                now_ms,
+                &chain,
+                effective_proj,
+                newly_stalled,
+                next_revision,
+            )?;
+            Ok(MessageDecisionGateResult {
+                stalled: true,
+                stalled_event_cursor: cursor,
+            })
         }
+        PolicyStallDecision::Open => Ok(MessageDecisionGateResult {
+            stalled: false,
+            stalled_event_cursor: None,
+        }),
+    }
+}
+
+pub(crate) fn rearm_decision_chains_for_goal_revision_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    goal_id: GoalId,
+    project_id: ProjectId,
+    revision_event_id: Uuid,
+    reason: &str,
+    policy: &dyn DecisionProgressPolicyPort,
+) -> Result<Vec<EventCursor>, StoreError> {
+    let mut cursors = Vec::new();
+    if let Some((_, goal_cursors)) = rearm_decision_chain_in_tx(
+        tx,
+        config,
+        now_ms,
+        "goal",
+        &goal_id.to_string(),
+        Some(project_id),
+        revision_event_id,
+        reason,
+        policy,
+    )? {
+        cursors.extend(goal_cursors);
+    }
+
+    let mut stmt = tx.prepare(
+        "SELECT mission_id FROM missions
+          WHERE goal_id = ?1
+            AND state NOT IN ('succeeded', 'failed', 'cancelled')
+          ORDER BY mission_id ASC",
+    )?;
+    let child_missions: Vec<String> = stmt
+        .query_map([goal_id.to_string()], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for mission_str in child_missions {
+        if let Some((_, mission_cursors)) = rearm_decision_chain_in_tx(
+            tx,
+            config,
+            now_ms,
+            "mission",
+            &mission_str,
+            Some(project_id),
+            revision_event_id,
+            reason,
+            policy,
+        )? {
+            cursors.extend(mission_cursors);
+        }
+    }
+    Ok(cursors)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Réarmement atomique avec CAS, résolution d'alerte et levée du stationnement waiting_owner"
+)]
+pub(crate) fn rearm_decision_chain_in_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    subject_kind: &str,
+    subject_id: &str,
+    project_id: Option<ProjectId>,
+    progress_event_id: Uuid,
+    reason: &str,
+    policy: &dyn DecisionProgressPolicyPort,
+) -> Result<Option<(DecisionChainRecord, Vec<EventCursor>)>, StoreError> {
+    let Some(chain) =
+        read_decision_chain_conn(tx, subject_kind, subject_id, MANAGER_DECISION_CATEGORY)?
+    else {
+        return Ok(None);
+    };
+    let ev_exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE event_id = ?1)",
+        [progress_event_id.to_string()],
+        |r| r.get(0),
+    )?;
+    if !ev_exists {
+        return Err(StoreError::NotFound(format!(
+            "événement de révision {progress_event_id} introuvable"
+        )));
+    }
+    let reserved_ids = load_open_reserved_invocation_ids_tx(tx, chain.decision_chain_id)?;
+    let policy_state = DecisionChainPolicyState::from_record(&chain, reserved_ids)?;
+    let PolicyProgressDecision::Applied {
+        rearmed,
+        next_consecutive_turns,
+        next_last_progress_event_id,
+        next_state,
+        next_revision,
+    } = policy.apply_admissible_progress(
+        &policy_state,
+        progress_event_id,
+        DecisionChainProgressKind::HumanMandateRevision,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let changed = tx.execute(
+        "UPDATE decision_chains
+            SET consecutive_turns = ?1,
+                state = ?2,
+                last_progress_event_id = ?3,
+                revision = ?4
+          WHERE decision_chain_id = ?5 AND revision = ?6 AND state != 'closed'",
+        params![
+            i64::from(next_consecutive_turns),
+            next_state.as_str(),
+            next_last_progress_event_id.to_string(),
+            rev_to_i64(next_revision)?,
+            chain.decision_chain_id.to_string(),
+            rev_to_i64(chain.revision)?,
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: chain.revision,
+            expected_revision: chain.revision,
+            command_id: None,
+        });
+    }
+
+    let mut emitted_cursors = Vec::new();
+    if rearmed || chain.state == "stalled" {
+        resolve_stalled_alert_tx(tx, now_ms, chain.decision_chain_id)?;
+        emitted_cursors.extend(unpark_waiting_owner_invocations_tx(
+            tx,
+            config,
+            now_ms,
+            chain.decision_chain_id,
+            project_id,
+        )?);
+    }
+
+    let updated = read_decision_chain_by_id_conn(tx, chain.decision_chain_id, project_id)?
+        .ok_or_else(|| {
+            StoreError::InvariantViolation("chaîne de décision réarmée introuvable".to_owned())
+        })?;
+    let (_, rearm_cursor) = append_decision_chain_event_tx(
+        tx,
+        config,
+        now_ms,
+        updated.decision_chain_id,
+        updated.revision,
+        project_id,
+        "DecisionChainRearmed",
+        &json!({
+            "decision_chain_id": updated.decision_chain_id,
+            "subject_kind": updated.subject_kind,
+            "subject_id": updated.subject_id,
+            "consecutive_turns": updated.consecutive_turns,
+            "cumulative_turns": updated.cumulative_turns,
+            "reserved_turns": updated.reserved_turns,
+            "cumulative_cost_micros": updated.cumulative_cost_micros,
+            "last_progress_event_id": progress_event_id,
+            "state": updated.state,
+            "reason": reason,
+        }),
+    )?;
+    emitted_cursors.push(rearm_cursor);
+    Ok(Some((updated, emitted_cursors)))
+}
+
+fn close_decision_chain_for_subject_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    subject_kind: &str,
+    subject_id: &str,
+    project_id: Option<ProjectId>,
+    reason: &str,
+) -> Result<Vec<EventCursor>, StoreError> {
+    let mut emitted_cursors = Vec::new();
+    if let Some(chain) =
+        read_decision_chain_conn(tx, subject_kind, subject_id, MANAGER_DECISION_CATEGORY)?
+    {
+        let next_rev = chain.revision.next();
+        let changed = tx.execute(
+            "UPDATE decision_chains
+                SET state = 'closed',
+                    revision = ?1
+              WHERE decision_chain_id = ?2 AND revision = ?3 AND state != 'closed'",
+            params![
+                rev_to_i64(next_rev)?,
+                chain.decision_chain_id.to_string(),
+                rev_to_i64(chain.revision)?,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::RevisionConflict {
+                current_revision: chain.revision,
+                expected_revision: chain.revision,
+                command_id: None,
+            });
+        }
+        resolve_stalled_alert_tx(tx, now_ms, chain.decision_chain_id)?;
+        emitted_cursors.extend(cancel_waiting_owner_invocations_for_closed_chain_tx(
+            tx,
+            config,
+            now_ms,
+            chain.decision_chain_id,
+            project_id,
+        )?);
+        let (_, close_cursor) = append_decision_chain_event_tx(
+            tx,
+            config,
+            now_ms,
+            chain.decision_chain_id,
+            next_rev,
+            project_id,
+            "DecisionChainClosed",
+            &json!({
+                "decision_chain_id": chain.decision_chain_id,
+                "subject_kind": chain.subject_kind,
+                "subject_id": chain.subject_id,
+                "consecutive_turns": chain.consecutive_turns,
+                "cumulative_turns": chain.cumulative_turns,
+                "cumulative_cost_micros": chain.cumulative_cost_micros,
+                "state": "closed",
+                "reason": reason,
+            }),
+        )?;
+        emitted_cursors.push(close_cursor);
+    }
+
+    if subject_kind == "goal" {
+        let mut stmt = tx.prepare(
+            "SELECT m.mission_id FROM missions m
+               JOIN decision_chains dc ON dc.subject_kind = 'mission'
+                AND dc.subject_id = m.mission_id
+              WHERE m.goal_id = ?1
+                AND dc.category = ?2
+                AND dc.state IN ('open', 'stalled')
+              ORDER BY m.mission_id ASC",
+        )?;
+        let open_children: Vec<String> = stmt
+            .query_map(params![subject_id, MANAGER_DECISION_CATEGORY], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for child_mid in open_children {
+            emitted_cursors.extend(close_decision_chain_for_subject_tx(
+                tx,
+                config,
+                now_ms,
+                "mission",
+                &child_mid,
+                project_id,
+                reason,
+            )?);
+        }
+    }
+
+    Ok(emitted_cursors)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Application atomique d'une progression vérifiée depuis une commande domaine avec CAS"
+)]
+fn record_admissible_progress_in_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    subject_kind: &str,
+    subject_id: &str,
+    project_id: Option<ProjectId>,
+    progress_event_id: Uuid,
+    kind: DecisionChainProgressKind,
+    reason: &str,
+    policy: &dyn DecisionProgressPolicyPort,
+) -> Result<Option<Vec<EventCursor>>, StoreError> {
+    let Some(chain) =
+        read_decision_chain_conn(tx, subject_kind, subject_id, MANAGER_DECISION_CATEGORY)?
+    else {
+        return Ok(None);
+    };
+    verify_admissible_progress_event_tx(tx, &chain, project_id, progress_event_id, Some(kind))?;
+    let reserved_ids = load_open_reserved_invocation_ids_tx(tx, chain.decision_chain_id)?;
+    let policy_state = DecisionChainPolicyState::from_record(&chain, reserved_ids)?;
+    let PolicyProgressDecision::Applied {
+        rearmed,
+        next_consecutive_turns,
+        next_last_progress_event_id,
+        next_state,
+        next_revision,
+    } = policy.apply_admissible_progress(&policy_state, progress_event_id, kind)?
+    else {
+        return Ok(None);
+    };
+
+    let changed = tx.execute(
+        "UPDATE decision_chains
+            SET consecutive_turns = ?1,
+                state = ?2,
+                last_progress_event_id = ?3,
+                revision = ?4
+          WHERE decision_chain_id = ?5 AND revision = ?6 AND state != 'closed'",
+        params![
+            i64::from(next_consecutive_turns),
+            next_state.as_str(),
+            next_last_progress_event_id.to_string(),
+            rev_to_i64(next_revision)?,
+            chain.decision_chain_id.to_string(),
+            rev_to_i64(chain.revision)?,
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: chain.revision,
+            expected_revision: chain.revision,
+            command_id: None,
+        });
+    }
+
+    let mut emitted_cursors = Vec::new();
+    if rearmed {
+        resolve_stalled_alert_tx(tx, now_ms, chain.decision_chain_id)?;
+        emitted_cursors.extend(unpark_waiting_owner_invocations_tx(
+            tx,
+            config,
+            now_ms,
+            chain.decision_chain_id,
+            project_id,
+        )?);
+    }
+
+    let event_name = if rearmed {
+        "DecisionChainRearmed"
+    } else {
+        "DecisionChainProgressRecorded"
+    };
+    let (_, prog_cursor) = append_decision_chain_event_tx(
+        tx,
+        config,
+        now_ms,
+        chain.decision_chain_id,
+        next_revision,
+        project_id,
+        event_name,
+        &json!({
+            "decision_chain_id": chain.decision_chain_id,
+            "subject_kind": chain.subject_kind,
+            "subject_id": chain.subject_id,
+            "consecutive_turns": next_consecutive_turns,
+            "cumulative_turns": chain.cumulative_turns,
+            "reserved_turns": chain.reserved_turns,
+            "cumulative_cost_micros": chain.cumulative_cost_micros,
+            "last_progress_event_id": next_last_progress_event_id,
+            "progress_kind": kind,
+            "state": next_state.as_str(),
+            "rearmed": rearmed,
+            "reason": reason,
+        }),
+    )?;
+    emitted_cursors.push(prog_cursor);
+    Ok(Some(emitted_cursors))
+}
+
+fn unpark_waiting_owner_invocations_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    decision_chain_id: Uuid,
+    fallback_project_id: Option<ProjectId>,
+) -> Result<Vec<EventCursor>, StoreError> {
+    let daemon = read_daemon_state_tx(tx)?;
+    let mut stmt = tx.prepare(
+        "SELECT i.invocation_id, i.revision, a.project_id
+           FROM invocations i
+           JOIN agents a ON a.agent_id = i.agent_id
+           JOIN events e ON e.event_id = i.trigger_event_id
+          WHERE i.state = 'queued'
+            AND i.wait_reason = 'waiting_owner'
+            AND json_extract(e.payload_json, '$.decision_chain_id') = ?1
+          ORDER BY i.created_at_ms ASC, i.invocation_id ASC",
+    )?;
+    let rows: Vec<(String, i64, Option<String>)> = stmt
+        .query_map([decision_chain_id.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut cursors = Vec::with_capacity(rows.len());
+    for (inv_str, rev_raw, proj_opt) in rows {
+        let inv_id: InvocationId = inv_str.parse()?;
+        let cur_rev = parse_non_negative_rev(rev_raw, "invocation")?;
+        let next_rev = cur_rev.next();
+        let proj_id = proj_opt
+            .map(|s| s.parse::<ProjectId>())
+            .transpose()?
+            .or(fallback_project_id);
+        let changed = tx.execute(
+            "UPDATE invocations
+                SET wait_reason = NULL,
+                    revision = ?1
+              WHERE invocation_id = ?2
+                AND state = 'queued'
+                AND wait_reason = 'waiting_owner'
+                AND revision = ?3",
+            params![rev_to_i64(next_rev)?, inv_str, rev_raw],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::RevisionConflict {
+                current_revision: cur_rev,
+                expected_revision: cur_rev,
+                command_id: None,
+            });
+        }
+        let (_, cur) = append_system_aggregate_event_tx(
+            tx,
+            config,
+            &daemon,
+            now_ms,
+            "invocation",
+            inv_id.as_uuid(),
+            next_rev,
+            proj_id,
+            "InvocationWaitCleared",
+            &decision_chain_id.to_string(),
+            &json!({
+                "invocation_id": inv_id,
+                "decision_chain_id": decision_chain_id,
+                "cleared_wait_reason": "waiting_owner",
+            }),
+        )?;
+        cursors.push(cur);
+    }
+    Ok(cursors)
+}
+
+fn cancel_waiting_owner_invocations_for_closed_chain_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now_ms: TimestampMs,
+    decision_chain_id: Uuid,
+    fallback_project_id: Option<ProjectId>,
+) -> Result<Vec<EventCursor>, StoreError> {
+    let daemon = read_daemon_state_tx(tx)?;
+    let mut stmt = tx.prepare(
+        "SELECT i.invocation_id, i.revision, a.project_id
+           FROM invocations i
+           JOIN agents a ON a.agent_id = i.agent_id
+           JOIN events e ON e.event_id = i.trigger_event_id
+          WHERE i.state = 'queued'
+            AND i.wait_reason = 'waiting_owner'
+            AND json_extract(e.payload_json, '$.decision_chain_id') = ?1
+          ORDER BY i.created_at_ms ASC, i.invocation_id ASC",
+    )?;
+    let rows: Vec<(String, i64, Option<String>)> = stmt
+        .query_map([decision_chain_id.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut cursors = Vec::with_capacity(rows.len());
+    for (inv_str, rev_raw, proj_opt) in rows {
+        let inv_id: InvocationId = inv_str.parse()?;
+        let cur_rev = parse_non_negative_rev(rev_raw, "invocation")?;
+        let next_rev = cur_rev.next();
+        let proj_id = proj_opt
+            .map(|s| s.parse::<ProjectId>())
+            .transpose()?
+            .or(fallback_project_id);
+        let changed = tx.execute(
+            "UPDATE invocations
+                SET state = 'cancelled',
+                    wait_reason = NULL,
+                    terminal_at_ms = COALESCE(terminal_at_ms, ?1),
+                    revision = ?2
+              WHERE invocation_id = ?3
+                AND state = 'queued'
+                AND revision = ?4",
+            params![now_ms.as_i64(), rev_to_i64(next_rev)?, inv_str, rev_raw],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::RevisionConflict {
+                current_revision: cur_rev,
+                expected_revision: cur_rev,
+                command_id: None,
+            });
+        }
+        let (_, cur) = append_system_aggregate_event_tx(
+            tx,
+            config,
+            &daemon,
+            now_ms,
+            "invocation",
+            inv_id.as_uuid(),
+            next_rev,
+            proj_id,
+            "InvocationCancelled",
+            &decision_chain_id.to_string(),
+            &json!({
+                "invocation_id": inv_id,
+                "decision_chain_id": decision_chain_id,
+                "reason": "decision_chain_closed",
+            }),
+        )?;
+        cursors.push(cur);
+    }
+    Ok(cursors)
+}
+
+fn load_manager_wakeup_chain_context_conn(
+    conn: &Connection,
+    invocation_id: InvocationId,
+) -> Result<Option<ControlWakeupChainContext>, StoreError> {
+    let row: Option<(String, Option<String>, String, String, String)> = conn
+        .query_row(
+            "SELECT i.admission_class, a.project_id, e.event_type, e.payload_json, i.agent_id
+               FROM invocations i
+               JOIN agents a ON a.agent_id = i.agent_id
+               JOIN events e ON e.event_id = i.trigger_event_id
+              WHERE i.invocation_id = ?1",
+            [invocation_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((adm_class, proj_opt, event_type, payload_raw, agent_str)) = row else {
+        return Ok(None);
+    };
+    if adm_class != "control" || event_type != "ManagerWakeupQueued" {
+        return Ok(None);
+    }
+    let payload: Value = serde_json::from_str(&payload_raw)?;
+    let proj_id = proj_opt.map(|s| s.parse::<ProjectId>()).transpose()?;
+
+    let explicit_chain = payload
+        .get("decision_chain_id")
+        .and_then(Value::as_str)
+        .map(parse_uuid)
+        .transpose()?;
+
+    let (subject_kind, subject_id, category, effective_proj) = if let (Some(sk), Some(sid)) = (
+        payload.get("subject_kind").and_then(Value::as_str),
+        payload.get("subject_id").and_then(Value::as_str),
+    ) {
+        (sk.to_owned(), sid.to_owned(), MANAGER_DECISION_CATEGORY.to_owned(), proj_id)
+    } else if let Some(chain_id) = explicit_chain {
+        let ch = read_decision_chain_by_id_conn(conn, chain_id, proj_id)?.ok_or_else(|| {
+            StoreError::NotFound(format!("chaîne de décision {chain_id} introuvable"))
+        })?;
+        (ch.subject_kind, ch.subject_id, ch.category, proj_id)
+    } else {
+        let aid: AgentId = agent_str.parse()?;
+        resolve_message_chain_subject_conn(conn, None, Some(aid), proj_id)?.unwrap_or((
+            "agent".to_owned(),
+            agent_str,
+            proj_id,
+        ))
+        .pipe_with_category(MANAGER_DECISION_CATEGORY)
+    };
+
+    let cost_raw: i64 = conn.query_row(
+        "SELECT COALESCE(
+            SUM(CASE
+                WHEN br.state = 'settled' THEN COALESCE(br.settled_micros, br.reserved_micros)
+                WHEN br.state IN ('held', 'unknown') THEN br.reserved_micros
+                ELSE 0
+            END),
+            0
+         )
+           FROM budget_reservations br
+           JOIN actions a ON a.action_id = br.action_id
+          WHERE a.invocation_id = ?1",
+        [invocation_id.to_string()],
+        |r| r.get(0),
+    )?;
+    let cost_micros = u64::try_from(cost_raw).map_err(|_| {
+        StoreError::InvariantViolation("coût budgétaire négatif sur invocation".to_owned())
+    })?;
+
+    Ok(Some(ControlWakeupChainContext {
+        subject_kind,
+        subject_id,
+        category,
+        project_id: effective_proj,
+        invocation_id,
+        cost_micros,
+    }))
+}
+
+trait SubjectTupleExt {
+    fn pipe_with_category(self, category: &str) -> (String, String, String, Option<ProjectId>);
+}
+
+impl SubjectTupleExt for (String, String, Option<ProjectId>) {
+    fn pipe_with_category(self, category: &str) -> (String, String, String, Option<ProjectId>) {
+        (self.0, self.1, category.to_owned(), self.2)
     }
 }
 
@@ -2618,7 +4486,7 @@ fn resolve_control_invocation_chain_tx(
         return Ok(None);
     }
 
-    let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+    let payload: Value = serde_json::from_str(&payload_raw)?;
     let explicit_chain = payload
         .get("decision_chain_id")
         .and_then(Value::as_str)
@@ -2626,7 +4494,7 @@ fn resolve_control_invocation_chain_tx(
         .transpose()?;
 
     if explicit_chain.is_none()
-        && event_type != "ManagerWakeupQueued"
+        && event_type == "InvocationQueued"
         && actor_ref == "test:admission-bench"
     {
         return Ok(None);
@@ -2634,25 +4502,40 @@ fn resolve_control_invocation_chain_tx(
 
     let proj_id = proj_opt.map(|s| s.parse::<ProjectId>()).transpose()?;
     let chain = if let Some(chain_id) = explicit_chain {
-        read_decision_chain_by_id_conn(tx, chain_id, proj_id)?
+        read_decision_chain_by_id_conn(tx, chain_id, proj_id)?.ok_or_else(|| {
+            StoreError::NotFound(format!("chaîne de décision {chain_id} introuvable"))
+        })?
     } else if event_type == "ManagerWakeupQueued" {
         let agent_id: AgentId = agent_str.parse()?;
         let (sk, sid, resolved_proj) =
             resolve_message_chain_subject_conn(tx, None, Some(agent_id), proj_id)?
                 .unwrap_or_else(|| ("agent".to_owned(), agent_str.clone(), proj_id));
-        Some(ensure_open_decision_chain_tx(
+        if is_subject_closed_or_terminal_tx(tx, &sk, &sid)? {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: format!(
+                    "sujet {sk} {sid} déjà terminal ou chaîne close pour réveil manager"
+                ),
+            });
+        }
+        ensure_open_decision_chain_tx(
             tx,
             config,
             &sk,
             &sid,
             MANAGER_DECISION_CATEGORY,
             resolved_proj,
-        )?)
+        )?
     } else {
-        None
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!(
+                "invocation control {invocation_id} ({event_type}) sans decision_chain_id valide"
+            ),
+        });
     };
 
-    Ok(chain.map(|chain| ControlInvocationChainContext {
+    Ok(Some(ControlInvocationChainContext {
         agent_str,
         level,
         proj_id,
@@ -2663,7 +4546,8 @@ fn resolve_control_invocation_chain_tx(
 /// Vérifie et réserve un tour sur la chaîne de décision avant l'admission d'une invocation
 /// de contrôle manager (`admission::commit_selection`).
 ///
-/// Retourne `Ok(None)` pour les invocations synthétiques hors chaîne (ex: bancs `admission_fixture`).
+/// Retourne `Ok(None)` uniquement pour les invocations non-control ou les bancs `test:admission-bench`
+/// antérieurs aux chaînes de décision.
 pub(crate) fn reserve_decision_chain_turn_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -2680,88 +4564,117 @@ pub(crate) fn reserve_decision_chain_turn_tx(
         return Ok(None);
     };
 
-    if chain.state == "closed" {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::TerminalImmutable),
-            message: format!("chaîne de décision {} déjà close", chain.decision_chain_id),
-        });
-    }
+    let leader_level = parse_agent_level_str(&level)?;
+    let reserved_ids = load_open_reserved_invocation_ids_tx(tx, chain.decision_chain_id)?;
+    let policy_state = DecisionChainPolicyState::from_record(&chain, reserved_ids)?;
+    let policy = active_progress_policy();
 
-    let already_reserved: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM events
-             WHERE aggregate_type = 'decision_chain'
-               AND aggregate_id = ?1
-               AND event_type = 'DecisionChainTurnReserved'
-               AND json_extract(payload_json, '$.invocation_id') = ?2
-         ) AND NOT EXISTS(
-            SELECT 1 FROM events
-             WHERE aggregate_type = 'decision_chain'
-               AND aggregate_id = ?1
-               AND event_type = 'DecisionChainTurnFinished'
-               AND json_extract(payload_json, '$.invocation_id') = ?2
-         )",
-        params![
-            chain.decision_chain_id.to_string(),
-            invocation_id.to_string()
-        ],
-        |r| r.get(0),
-    )?;
-    if already_reserved {
-        return Ok(Some(DecisionChainReservationOutcome::AlreadyReserved(
-            chain,
-        )));
+    match policy.try_reserve_turn(&policy_state, invocation_id, leader_level)? {
+        PolicyReserveDecision::AlreadyReserved => {
+            Ok(Some(DecisionChainReservationOutcome::AlreadyReserved(chain)))
+        }
+        PolicyReserveDecision::Stalled {
+            newly_stalled,
+            next_revision,
+        } => {
+            let _ = stall_decision_chain_tx(
+                tx,
+                config,
+                now_ms,
+                &chain,
+                proj_id,
+                newly_stalled,
+                next_revision,
+            )?;
+            let stalled = read_decision_chain_by_id_conn(tx, chain.decision_chain_id, proj_id)?
+                .ok_or_else(|| {
+                    StoreError::InvariantViolation(
+                        "chaîne de décision introuvable après blocage".to_owned(),
+                    )
+                })?;
+            Ok(Some(DecisionChainReservationOutcome::Stalled(stalled)))
+        }
+        PolicyReserveDecision::Reserved {
+            next_reserved_turns,
+            next_revision,
+        } => {
+            let changed = tx.execute(
+                "UPDATE decision_chains
+                    SET reserved_turns = ?1, revision = ?2
+                  WHERE decision_chain_id = ?3 AND state = 'open' AND revision = ?4",
+                params![
+                    i64::from(next_reserved_turns),
+                    rev_to_i64(next_revision)?,
+                    chain.decision_chain_id.to_string(),
+                    rev_to_i64(chain.revision)?,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: chain.revision,
+                    expected_revision: chain.revision,
+                    command_id: None,
+                });
+            }
+            let updated = read_decision_chain_by_id_conn(tx, chain.decision_chain_id, proj_id)?
+                .ok_or_else(|| {
+                    StoreError::InvariantViolation(
+                        "chaîne de décision introuvable après réserve".to_owned(),
+                    )
+                })?;
+            let _ = append_decision_chain_event_tx(
+                tx,
+                config,
+                now_ms,
+                updated.decision_chain_id,
+                updated.revision,
+                proj_id,
+                "DecisionChainTurnReserved",
+                &json!({
+                    "decision_chain_id": updated.decision_chain_id,
+                    "invocation_id": invocation_id,
+                    "agent_id": agent_str,
+                    "agent_level": level,
+                    "consecutive_turns": updated.consecutive_turns,
+                    "cumulative_turns": updated.cumulative_turns,
+                    "reserved_turns": updated.reserved_turns,
+                    "cumulative_cost_micros": updated.cumulative_cost_micros,
+                    "state": updated.state,
+                }),
+            )?;
+            Ok(Some(DecisionChainReservationOutcome::Reserved(updated)))
+        }
     }
+}
 
-    if chain.state == "stalled"
-        || chain.consecutive_turns.saturating_add(chain.reserved_turns)
-            >= chain.max_no_progress_turns
-    {
-        let _ = stall_decision_chain_tx(tx, config, now_ms, &chain, proj_id)?;
-        let stalled =
-            read_decision_chain_by_id_conn(tx, chain.decision_chain_id, proj_id)?.unwrap_or(chain);
-        return Ok(Some(DecisionChainReservationOutcome::Stalled(stalled)));
+fn load_open_reserved_invocation_ids_tx(
+    conn: &Connection,
+    decision_chain_id: Uuid,
+) -> Result<BTreeSet<InvocationId>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(r.payload_json, '$.invocation_id')
+           FROM events r
+          WHERE r.aggregate_type = 'decision_chain'
+            AND r.aggregate_id = ?1
+            AND r.event_type = 'DecisionChainTurnReserved'
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM events f
+                 WHERE f.aggregate_type = 'decision_chain'
+                   AND f.aggregate_id = ?1
+                   AND f.event_type = 'DecisionChainTurnFinished'
+                   AND json_extract(f.payload_json, '$.invocation_id')
+                       = json_extract(r.payload_json, '$.invocation_id')
+            )",
+    )?;
+    let raw_ids: Vec<Option<String>> = stmt
+        .query_map([decision_chain_id.to_string()], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut set = BTreeSet::new();
+    for raw in raw_ids.into_iter().flatten() {
+        set.insert(raw.parse::<InvocationId>()?);
     }
-
-    let next_reserved = chain.reserved_turns.saturating_add(1);
-    let next_rev = chain.revision.next();
-    tx.execute(
-        "UPDATE decision_chains
-            SET reserved_turns = ?1, revision = ?2
-          WHERE decision_chain_id = ?3 AND state = 'open'",
-        params![
-            i64::from(next_reserved),
-            i64::try_from(next_rev.as_u64()).unwrap_or(i64::MAX),
-            chain.decision_chain_id.to_string(),
-        ],
-    )?;
-    let updated = read_decision_chain_by_id_conn(tx, chain.decision_chain_id, proj_id)?
-        .ok_or_else(|| {
-            StoreError::InvariantViolation(
-                "chaîne de décision introuvable après réserve".to_owned(),
-            )
-        })?;
-    let _ = append_decision_chain_event_tx(
-        tx,
-        config,
-        now_ms,
-        updated.decision_chain_id,
-        updated.revision,
-        proj_id,
-        "DecisionChainTurnReserved",
-        &json!({
-            "decision_chain_id": updated.decision_chain_id,
-            "invocation_id": invocation_id,
-            "agent_id": agent_str,
-            "agent_level": level,
-            "consecutive_turns": updated.consecutive_turns,
-            "cumulative_turns": updated.cumulative_turns,
-            "reserved_turns": updated.reserved_turns,
-            "cumulative_cost_micros": updated.cumulative_cost_micros,
-            "state": updated.state,
-        }),
-    )?;
-    Ok(Some(DecisionChainReservationOutcome::Reserved(updated)))
+    Ok(set)
 }
 
 struct PendingMessageRow {
@@ -2798,6 +4711,83 @@ struct WakeupGroup {
     message_ids: Vec<Uuid>,
     mailbox_item_ids: Vec<Uuid>,
     source_event_ids: Vec<Uuid>,
+    coalesce_inputs: Vec<WakeupCoalesceInput>,
+}
+
+fn precheck_any_wakeup_enqueue_candidate(
+    conn: &Connection,
+    pending_messages: &[PendingMessageRow],
+    pending_mailbox: &[PendingMailboxRow],
+) -> Result<bool, StoreError> {
+    let mut msg_events: BTreeSet<Uuid> = BTreeSet::new();
+    for msg in pending_messages {
+        if let Some(ev) = msg.causation_event_id {
+            msg_events.insert(ev);
+        }
+        let resolved_mission = resolve_message_mission_opt(msg)?;
+        let Some(recipient_id) =
+            resolve_wakeup_target_agent_tx(conn, msg.recipient_agent_id, resolved_mission)?
+        else {
+            continue;
+        };
+        if let Some(mid) = resolved_mission
+            && mission_has_forbidden_active_run_tx(conn, mid)?
+        {
+            continue;
+        }
+        let (sk, sid, _) =
+            resolve_message_chain_subject_conn(conn, resolved_mission, Some(recipient_id), msg.project_id)?
+                .unwrap_or_else(|| ("agent".to_owned(), recipient_id.to_string(), msg.project_id));
+        if is_subject_closed_or_terminal_tx(conn, &sk, &sid)? {
+            continue;
+        }
+        if let Some(chain) =
+            read_decision_chain_conn(conn, &sk, &sid, MANAGER_DECISION_CATEGORY)?
+            && (chain.state == "stalled"
+                || chain.consecutive_turns.saturating_add(chain.reserved_turns)
+                    >= chain.max_no_progress_turns)
+        {
+            continue;
+        }
+        return Ok(true);
+    }
+
+    for mb in pending_mailbox {
+        if mb.wake_rule != "wake_eligible"
+            || msg_events.contains(&mb.event_id)
+            || mailbox_row_coalesce_kind(mb) == WakeupCoalesceKind::OrdinaryLog
+        {
+            continue;
+        }
+        let Some(ag) = read_hierarchy_agent_optional_tx(conn, mb.recipient_agent_id)? else {
+            continue;
+        };
+        if matches!(ag.level.as_str(), "N+1" | "N+2")
+            && matches!(ag.state.as_str(), "dormant" | "eligible" | "active")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_message_mission_opt(msg: &PendingMessageRow) -> Result<Option<MissionId>, StoreError> {
+    match msg.mission_id {
+        Some(mid) => Ok(Some(mid)),
+        None if msg.subject_kind == "mission" => Ok(Some(msg.subject_id.parse::<MissionId>()?)),
+        None => Ok(None),
+    }
+}
+
+fn mailbox_row_coalesce_kind(mb: &PendingMailboxRow) -> WakeupCoalesceKind {
+    match mb.coalescing_key.as_deref() {
+        Some("ordinary_log" | "heartbeat" | "log") => WakeupCoalesceKind::OrdinaryLog,
+        Some("blocking_incident") => WakeupCoalesceKind::BlockingIncident,
+        Some("correction_available") => WakeupCoalesceKind::CorrectionAvailable,
+        Some("priority_conflict") => WakeupCoalesceKind::PriorityConflict,
+        Some("mandate_revision") => WakeupCoalesceKind::MandateRevision,
+        _ => WakeupCoalesceKind::HumanMessage,
+    }
 }
 
 #[expect(
@@ -2808,17 +4798,23 @@ fn tx_consume_pending_manager_wakeups(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
-    staged_manifest: &StagedCasObject,
-) -> Result<(ManagerWakeupBatchSummary, bool), StoreError> {
+    staged_manifest: Option<&StagedCasObject>,
+    policy: &dyn DecisionProgressPolicyPort,
+) -> Result<(ManagerWakeupBatchSummary, bool, bool), StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
     if daemon.mode != DaemonMode::Ready {
-        return Ok((ManagerWakeupBatchSummary::default(), false));
+        return Ok((ManagerWakeupBatchSummary::default(), false, false));
     }
 
     let pending_messages = load_pending_messages_tx(tx)?;
     let pending_mailbox = load_pending_mailbox_tx(tx)?;
     if pending_messages.is_empty() && pending_mailbox.is_empty() {
-        return Ok((ManagerWakeupBatchSummary::default(), false));
+        return Ok((ManagerWakeupBatchSummary::default(), false, false));
+    }
+    if staged_manifest.is_none()
+        && precheck_any_wakeup_enqueue_candidate(tx, &pending_messages, &pending_mailbox)?
+    {
+        return Ok((ManagerWakeupBatchSummary::default(), false, true));
     }
 
     let mut message_recipients_by_event: BTreeMap<Uuid, AgentId> = BTreeMap::new();
@@ -2832,13 +4828,7 @@ fn tx_consume_pending_manager_wakeups(
     let mut non_waking_messages = Vec::new();
 
     for msg in pending_messages {
-        let resolved_mission = msg.mission_id.or_else(|| {
-            if msg.subject_kind == "mission" {
-                msg.subject_id.parse::<MissionId>().ok()
-            } else {
-                None
-            }
-        });
+        let resolved_mission = resolve_message_mission_opt(&msg)?;
         let target_agent =
             resolve_wakeup_target_agent_tx(tx, msg.recipient_agent_id, resolved_mission)?;
         let Some(recipient_agent_id) = target_agent else {
@@ -2871,9 +4861,13 @@ fn tx_consume_pending_manager_wakeups(
             group.mission_id = resolved_mission;
         }
         group.message_ids.push(msg.message_id);
-        if let Some(ev_id) = msg.causation_event_id {
-            group.source_event_ids.push(ev_id);
-        }
+        let ev_id = msg.causation_event_id.unwrap_or(msg.message_id);
+        group.source_event_ids.push(ev_id);
+        group.coalesce_inputs.push(WakeupCoalesceInput {
+            event_id: ev_id,
+            kind: WakeupCoalesceKind::HumanMessage,
+            coalescing_key: None,
+        });
     }
 
     for mb in pending_mailbox {
@@ -2889,14 +4883,6 @@ fn tx_consume_pending_manager_wakeups(
             mark_mailbox_state_tx(tx, mb.mailbox_item_id, "delivered")?;
             continue;
         }
-        if mb
-            .coalescing_key
-            .as_deref()
-            .is_some_and(|k| k == "ordinary_log")
-        {
-            mark_mailbox_state_tx(tx, mb.mailbox_item_id, "delivered")?;
-            continue;
-        }
         if let Some(primary) = message_recipients_by_event.get(&mb.event_id)
             && *primary == mb.recipient_agent_id
             && let Some((_, group)) = groups
@@ -2906,11 +4892,12 @@ fn tx_consume_pending_manager_wakeups(
             group.mailbox_item_ids.push(mb.mailbox_item_id);
             continue;
         }
-        let payload_val: Value = serde_json::from_str(&mb.payload_raw).unwrap_or(Value::Null);
+        let payload_val: Value = serde_json::from_str(&mb.payload_raw)?;
         let parsed_mid = payload_val
             .get("mission_id")
             .and_then(Value::as_str)
-            .and_then(|s| s.parse::<MissionId>().ok());
+            .map(|s| s.parse::<MissionId>())
+            .transpose()?;
         let Some(agent_info) = read_hierarchy_agent_optional_tx(tx, mb.recipient_agent_id)? else {
             mark_mailbox_state_tx(tx, mb.mailbox_item_id, "processed")?;
             continue;
@@ -2939,6 +4926,7 @@ fn tx_consume_pending_manager_wakeups(
             subject_id: sid,
             recipient_agent_id: mb.recipient_agent_id,
         };
+        let kind = mailbox_row_coalesce_kind(&mb);
         let group = groups.entry(key).or_default();
         if group.project_id.is_none() {
             group.project_id = eff_proj;
@@ -2948,6 +4936,11 @@ fn tx_consume_pending_manager_wakeups(
         }
         group.mailbox_item_ids.push(mb.mailbox_item_id);
         group.source_event_ids.push(mb.event_id);
+        group.coalesce_inputs.push(WakeupCoalesceInput {
+            event_id: mb.event_id,
+            kind,
+            coalescing_key: mb.coalescing_key,
+        });
     }
 
     for msg_id in non_waking_messages {
@@ -2963,12 +4956,31 @@ fn tx_consume_pending_manager_wakeups(
     let mut manifest_hash_opt: Option<Sha256Digest> = None;
 
     for (key, group) in groups {
+        let coalesced = policy.coalesce_wakeups(&group.coalesce_inputs)?;
+        if !coalesced.requires_immediate_wake {
+            for msg_id in &group.message_ids {
+                tx.execute(
+                    "UPDATE conversation_messages SET needs_processing = 0 WHERE message_id = ?1",
+                    [msg_id.to_string()],
+                )?;
+            }
+            for mb_id in &group.mailbox_item_ids {
+                mark_mailbox_state_tx(tx, *mb_id, "delivered")?;
+            }
+            continue;
+        }
+
         let forbidden = if let Some(mid) = group.mission_id {
             mission_has_forbidden_active_run_tx(tx, mid)?
         } else {
             false
         };
         if forbidden {
+            clear_group_messages_and_mailbox_tx(tx, &group, None)?;
+            continue;
+        }
+
+        if is_subject_closed_or_terminal_tx(tx, &key.subject_kind, &key.subject_id)? {
             clear_group_messages_and_mailbox_tx(tx, &group, None)?;
             continue;
         }
@@ -2994,14 +5006,24 @@ fn tx_consume_pending_manager_wakeups(
             MANAGER_DECISION_CATEGORY,
             group.project_id,
         )?;
-        if chain.state == "stalled"
-            || chain.consecutive_turns.saturating_add(chain.reserved_turns)
-                >= chain.max_no_progress_turns
+        let reserved_ids = load_open_reserved_invocation_ids_tx(tx, chain.decision_chain_id)?;
+        let policy_state = DecisionChainPolicyState::from_record(&chain, reserved_ids)?;
+        if let PolicyStallDecision::Stalled {
+            newly_stalled,
+            next_revision,
+        } = policy.check_stall(&policy_state)?
         {
-            if let Some(cursor) =
-                stall_decision_chain_tx(tx, config, now_ms, &chain, group.project_id)?
-            {
+            if let Some(cursor) = stall_decision_chain_tx(
+                tx,
+                config,
+                now_ms,
+                &chain,
+                group.project_id,
+                newly_stalled,
+                next_revision,
+            )? {
                 summary.latest_event_cursor = Some(cursor);
+                summary.emitted_event_cursors.push(cursor);
             }
             summary.stalled_chains.push(chain.decision_chain_id);
             clear_group_messages_and_mailbox_tx(tx, &group, None)?;
@@ -3018,12 +5040,49 @@ fn tx_consume_pending_manager_wakeups(
             clear_group_messages_and_mailbox_tx(tx, &group, None)?;
             continue;
         }
+
+        let Some(staged_obj) = staged_manifest else {
+            return Ok((ManagerWakeupBatchSummary::default(), false, true));
+        };
+
         if agent_info.state == "dormant" {
-            tx.execute(
-                "UPDATE agents SET state = 'eligible', revision = revision + 1
-                  WHERE agent_id = ?1 AND state = 'dormant'",
-                [key.recipient_agent_id.to_string()],
+            let next_ag_rev = agent_info.revision.next();
+            let changed = tx.execute(
+                "UPDATE agents SET state = 'eligible', revision = ?1
+                  WHERE agent_id = ?2 AND state = 'dormant' AND revision = ?3",
+                params![
+                    rev_to_i64(next_ag_rev)?,
+                    key.recipient_agent_id.to_string(),
+                    rev_to_i64(agent_info.revision)?,
+                ],
             )?;
+            if changed != 1 {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: agent_info.revision,
+                    expected_revision: agent_info.revision,
+                    command_id: None,
+                });
+            }
+            let (_, ag_cursor) = append_system_aggregate_event_tx(
+                tx,
+                config,
+                &daemon,
+                now_ms,
+                "agent",
+                key.recipient_agent_id.as_uuid(),
+                next_ag_rev,
+                agent_info.project_id,
+                "AgentStateChanged",
+                &chain.decision_chain_id.to_string(),
+                &json!({
+                    "agent_id": key.recipient_agent_id,
+                    "previous_state": "dormant",
+                    "state": "eligible",
+                    "decision_chain_id": chain.decision_chain_id,
+                }),
+            )?;
+            summary.latest_event_cursor = Some(ag_cursor);
+            summary.emitted_event_cursors.push(ag_cursor);
         }
 
         let session_id =
@@ -3032,7 +5091,7 @@ fn tx_consume_pending_manager_wakeups(
             h
         } else {
             ensure_wakeup_observer_principal_tx(tx, now_ms)?;
-            let h = publish_staged_cas_tx(tx, config, now_ms, staged_manifest)?;
+            let h = publish_staged_cas_tx(tx, config, now_ms, staged_obj)?;
             cas_published = true;
             manifest_hash_opt = Some(h);
             h
@@ -3089,10 +5148,13 @@ fn tx_consume_pending_manager_wakeups(
                 "recipient_agent_id": key.recipient_agent_id,
                 "message_ids": group.message_ids,
                 "mailbox_item_ids": group.mailbox_item_ids,
+                "urgent_event_ids": coalesced.urgent_event_ids,
+                "coalesced_log_event_ids": coalesced.coalesced_log_event_ids,
                 "coalesced_event_ids": group.source_event_ids,
             }),
         )?;
         summary.latest_event_cursor = Some(trigger_cursor);
+        summary.emitted_event_cursors.push(trigger_cursor);
 
         tx.execute(
             "INSERT INTO invocations(
@@ -3139,7 +5201,7 @@ fn tx_consume_pending_manager_wakeups(
         }
     }
 
-    Ok((summary, cas_published))
+    Ok((summary, cas_published, false))
 }
 
 fn load_pending_messages_tx(conn: &Connection) -> Result<Vec<PendingMessageRow>, StoreError> {
@@ -3321,10 +5383,10 @@ fn read_admission_source_revision_conn(conn: &Connection) -> Result<Revision, St
         [],
         |r| r.get(0),
     )?;
-    Ok(Revision::new(u64::try_from(val).unwrap_or(0)))
+    parse_non_negative_rev(val, "admission_source_clock")
 }
 
-fn resolve_message_chain_subject_conn(
+pub(crate) fn resolve_message_chain_subject_conn(
     conn: &Connection,
     mission_id: Option<MissionId>,
     recipient_agent_id: Option<AgentId>,
@@ -3349,24 +5411,105 @@ fn resolve_message_chain_subject_conn(
         )));
     }
     if let Some(aid) = recipient_agent_id {
-        let mission_row: Option<(String, String)> = conn
-            .query_row(
-                "SELECT mission_id, project_id FROM missions
-                  WHERE state NOT IN ('succeeded', 'failed', 'cancelled')
-                    AND (leader_agent_id = ?1 OR owner_agent_id = ?1)
-                  ORDER BY mission_id ASC
-                  LIMIT 1",
-                [aid.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((mid_str, proj_str)) = mission_row {
+        let mut stmt = conn.prepare(
+            "SELECT mission_id, project_id FROM missions
+              WHERE state NOT IN ('succeeded', 'failed', 'cancelled')
+                AND (leader_agent_id = ?1 OR owner_agent_id = ?1)
+              ORDER BY mission_id ASC
+              LIMIT 2",
+        )?;
+        let direct_missions: Vec<(String, String)> = stmt
+            .query_map([aid.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if direct_missions.len() == 1 {
+            let (mid_str, proj_str) = &direct_missions[0];
             let proj = proj_str.parse::<ProjectId>()?;
-            return Ok(Some(("mission".to_owned(), mid_str, Some(proj))));
+            return Ok(Some(("mission".to_owned(), mid_str.clone(), Some(proj))));
         }
-        return Ok(Some(("agent".to_owned(), aid.to_string(), project_id)));
+        if direct_missions.is_empty() {
+            let mut stmt_assign = conn.prepare(
+                "SELECT DISTINCT m.mission_id, m.project_id
+                   FROM mission_assignments ma
+                   JOIN missions m ON m.mission_id = ma.mission_id
+                  WHERE ma.agent_id = ?1
+                    AND ma.state = 'active'
+                    AND m.state NOT IN ('succeeded', 'failed', 'cancelled')
+                  ORDER BY m.mission_id ASC
+                  LIMIT 2",
+            )?;
+            let assigned: Vec<(String, String)> = stmt_assign
+                .query_map([aid.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if assigned.len() == 1 {
+                let (mid_str, proj_str) = &assigned[0];
+                let proj = proj_str.parse::<ProjectId>()?;
+                return Ok(Some(("mission".to_owned(), mid_str.clone(), Some(proj))));
+            }
+        }
+        let resolved_proj = if project_id.is_some() {
+            project_id
+        } else {
+            read_hierarchy_agent_optional_tx(conn, aid)?.and_then(|a| a.project_id)
+        };
+        return Ok(Some(("agent".to_owned(), aid.to_string(), resolved_proj)));
     }
     Ok(None)
+}
+
+fn is_subject_closed_or_terminal_tx(
+    conn: &Connection,
+    subject_kind: &str,
+    subject_id: &str,
+) -> Result<bool, StoreError> {
+    let closed_without_open: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM decision_chains
+             WHERE subject_kind = ?1 AND subject_id = ?2 AND category = ?3
+               AND parent_chain_id IS NULL AND state = 'closed'
+         ) AND NOT EXISTS(
+            SELECT 1 FROM decision_chains
+             WHERE subject_kind = ?1 AND subject_id = ?2 AND category = ?3
+               AND parent_chain_id IS NULL AND state IN ('open', 'stalled')
+         )",
+        params![subject_kind, subject_id, MANAGER_DECISION_CATEGORY],
+        |r| r.get(0),
+    )?;
+    if closed_without_open {
+        return Ok(true);
+    }
+    match subject_kind {
+        "mission" => {
+            let st: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM missions WHERE mission_id = ?1",
+                    [subject_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(st.is_some_and(|s| matches!(s.as_str(), "succeeded" | "failed" | "cancelled")))
+        }
+        "goal" => {
+            let st: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM goals WHERE goal_id = ?1",
+                    [subject_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(st.is_some_and(|s| matches!(s.as_str(), "achieved" | "cancelled")))
+        }
+        "agent" => {
+            let st: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM agents WHERE agent_id = ?1",
+                    [subject_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(st.is_some_and(|s| s == "retired"))
+        }
+        _ => Ok(false),
+    }
 }
 
 fn mission_has_forbidden_active_run_tx(
@@ -3392,7 +5535,7 @@ fn read_max_no_progress_turns_conn(
     conn: &Connection,
     project_id: Option<ProjectId>,
 ) -> Result<u32, StoreError> {
-    let candidate_json = if let Some(pid) = project_id {
+    if let Some(pid) = project_id {
         let proj_extra: Option<String> = conn
             .query_row(
                 "SELECT extra_typed_json FROM settings WHERE scope_kind = 'project' AND scope_id = ?1",
@@ -3400,12 +5543,11 @@ fn read_max_no_progress_turns_conn(
                 |r| r.get(0),
             )
             .optional()?;
-        proj_extra.and_then(|raw| extract_max_turns_value(&raw).transpose())
-    } else {
-        None
-    };
-    if let Some(parsed) = candidate_json {
-        return parsed;
+        if let Some(raw) = proj_extra
+            && let Some(parsed) = extract_max_turns_value(&raw)?
+        {
+            return Ok(parsed);
+        }
     }
 
     let user_extra: Option<String> = conn
@@ -3427,7 +5569,7 @@ fn read_max_no_progress_turns_conn(
 }
 
 fn extract_max_turns_value(extra_json: &str) -> Result<Option<u32>, StoreError> {
-    let parsed: Value = serde_json::from_str(extra_json).unwrap_or(Value::Null);
+    let parsed: Value = serde_json::from_str(extra_json)?;
     let raw_val = parsed
         .get("decision_progress_policy")
         .and_then(|p| p.get("max_no_progress_turns"))
@@ -3490,6 +5632,39 @@ fn map_decision_chain_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawDecision
     })
 }
 
+fn resolve_chain_subject_project_conn(
+    conn: &Connection,
+    subject_kind: &str,
+    subject_id: &str,
+) -> Result<Option<ProjectId>, StoreError> {
+    let proj_opt: Option<String> = match subject_kind {
+        "mission" => conn
+            .query_row(
+                "SELECT project_id FROM missions WHERE mission_id = ?1",
+                [subject_id],
+                |r| r.get(0),
+            )
+            .optional()?,
+        "goal" => conn
+            .query_row(
+                "SELECT project_id FROM goals WHERE goal_id = ?1",
+                [subject_id],
+                |r| r.get(0),
+            )
+            .optional()?,
+        "agent" => conn
+            .query_row(
+                "SELECT project_id FROM agents WHERE agent_id = ?1",
+                [subject_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten(),
+        _ => None,
+    };
+    proj_opt.map(|s| s.parse::<ProjectId>()).transpose().map_err(Into::into)
+}
+
 fn read_decision_chain_conn(
     conn: &Connection,
     subject_kind: &str,
@@ -3515,21 +5690,7 @@ fn read_decision_chain_conn(
     let Some(raw) = row else {
         return Ok(None);
     };
-    let proj_opt = if subject_kind == "mission" {
-        subject_id
-            .parse::<MissionId>()
-            .ok()
-            .and_then(|mid| read_mission_conn(conn, mid).ok())
-            .map(|m| m.project_id)
-    } else if subject_kind == "goal" {
-        subject_id
-            .parse::<GoalId>()
-            .ok()
-            .and_then(|gid| read_goal_conn(conn, gid).ok())
-            .map(|g| g.project_id)
-    } else {
-        None
-    };
+    let proj_opt = resolve_chain_subject_project_conn(conn, subject_kind, subject_id)?;
     hydrate_decision_chain_record(conn, raw, proj_opt).map(Some)
 }
 
@@ -3549,8 +5710,15 @@ fn read_decision_chain_by_id_conn(
             map_decision_chain_row,
         )
         .optional()?;
-    row.map(|raw| hydrate_decision_chain_record(conn, raw, project_id))
-        .transpose()
+    let Some(raw) = row else {
+        return Ok(None);
+    };
+    let eff_proj = if project_id.is_some() {
+        project_id
+    } else {
+        resolve_chain_subject_project_conn(conn, &raw.subject_kind, &raw.subject_id)?
+    };
+    hydrate_decision_chain_record(conn, raw, eff_proj).map(Some)
 }
 
 fn hydrate_decision_chain_record(
@@ -3574,6 +5742,21 @@ fn hydrate_decision_chain_record(
         |r| r.get(0),
     )?;
     let max_turns = read_max_no_progress_turns_conn(conn, project_id)?;
+    let consecutive_turns = u32::try_from(raw.consecutive_turns).map_err(|_| {
+        StoreError::InvariantViolation("consecutive_turns hors plage u32 en base".to_owned())
+    })?;
+    let cumulative_turns = u32::try_from(raw.cumulative_turns).map_err(|_| {
+        StoreError::InvariantViolation("cumulative_turns hors plage u32 en base".to_owned())
+    })?;
+    let reserved_turns = u32::try_from(raw.reserved_turns).map_err(|_| {
+        StoreError::InvariantViolation("reserved_turns hors plage u32 en base".to_owned())
+    })?;
+    let cumulative_cost_micros = u64::try_from(cumulative_cost_raw).map_err(|_| {
+        StoreError::InvariantViolation("cumulative_cost_micros négatif en base".to_owned())
+    })?;
+    let revision = parse_non_negative_rev(raw.revision, "decision_chain")?;
+    let _state = DecisionChainStateKind::parse(&raw.state)?;
+
     Ok(DecisionChainRecord {
         decision_chain_id: chain_id,
         subject_kind: raw.subject_kind,
@@ -3581,17 +5764,17 @@ fn hydrate_decision_chain_record(
         category: raw.category,
         parent_chain_id: raw.parent_chain_id.as_deref().map(parse_uuid).transpose()?,
         policy_version: raw.policy_version,
-        consecutive_turns: u32::try_from(raw.consecutive_turns).unwrap_or(u32::MAX),
-        cumulative_turns: u32::try_from(raw.cumulative_turns).unwrap_or(u32::MAX),
-        reserved_turns: u32::try_from(raw.reserved_turns).unwrap_or(u32::MAX),
-        cumulative_cost_micros: u64::try_from(cumulative_cost_raw).unwrap_or(0),
+        consecutive_turns,
+        cumulative_turns,
+        reserved_turns,
+        cumulative_cost_micros,
         last_progress_event_id: raw
             .last_progress_event_id
             .as_deref()
             .map(parse_uuid)
             .transpose()?,
         state: raw.state,
-        revision: Revision::new(u64::try_from(raw.revision).unwrap_or(0)),
+        revision,
         max_no_progress_turns: max_turns,
     })
 }
@@ -3633,18 +5816,28 @@ fn stall_decision_chain_tx(
     now_ms: TimestampMs,
     chain: &DecisionChainRecord,
     project_id: Option<ProjectId>,
+    newly_stalled: bool,
+    next_revision: Revision,
 ) -> Result<Option<EventCursor>, StoreError> {
-    let newly_stalled = chain.state != "stalled";
     let target_rev = if newly_stalled {
-        let next = chain.revision.next();
-        tx.execute(
-            "UPDATE decision_chains SET state = 'stalled', revision = ?1 WHERE decision_chain_id = ?2",
+        let changed = tx.execute(
+            "UPDATE decision_chains
+                SET state = 'stalled', revision = ?1
+              WHERE decision_chain_id = ?2 AND revision = ?3 AND state = 'open'",
             params![
-                i64::try_from(next.as_u64()).unwrap_or(i64::MAX),
+                rev_to_i64(next_revision)?,
                 chain.decision_chain_id.to_string(),
+                rev_to_i64(chain.revision)?,
             ],
         )?;
-        next
+        if changed != 1 {
+            return Err(StoreError::RevisionConflict {
+                current_revision: chain.revision,
+                expected_revision: chain.revision,
+                command_id: None,
+            });
+        }
+        next_revision
     } else {
         chain.revision
     };
@@ -3745,18 +5938,255 @@ fn resolve_stalled_alert_tx(
     Ok(())
 }
 
+fn verify_admissible_progress_event_tx(
+    conn: &Connection,
+    chain: &DecisionChainRecord,
+    req_project_id: Option<ProjectId>,
+    progress_event_id: Uuid,
+    progress_kind: Option<DecisionChainProgressKind>,
+) -> Result<(), StoreError> {
+    let row: Option<(String, String, String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT aggregate_type, aggregate_id, event_type, project_id, payload_json
+               FROM events
+              WHERE event_id = ?1",
+            [progress_event_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((agg_type, agg_id, event_type, ev_proj_opt, payload_raw)) = row else {
+        return Err(StoreError::NotFound(format!(
+            "événement de progression {progress_event_id} introuvable dans events"
+        )));
+    };
+
+    let subject_proj =
+        resolve_chain_subject_project_conn(conn, &chain.subject_kind, &chain.subject_id)?;
+    if let (Some(req_p), Some(sub_p)) = (req_project_id, subject_proj)
+        && req_p != sub_p
+    {
+        return Err(StoreError::NotFound(
+            "projet demandé incompatible avec la chaîne de décision".to_owned(),
+        ));
+    }
+    let expected_proj = subject_proj.or(req_project_id);
+    let ev_proj = ev_proj_opt.map(|s| s.parse::<ProjectId>()).transpose()?;
+    if let Some(exp_p) = expected_proj
+        && ev_proj != Some(exp_p)
+    {
+        return Err(StoreError::NotFound(format!(
+            "événement de progression {progress_event_id} hors projet attendu {exp_p}"
+        )));
+    }
+
+    let payload: Value = serde_json::from_str(&payload_raw)?;
+    if !event_belongs_to_chain_subject_tx(
+        conn,
+        chain,
+        &agg_type,
+        &agg_id,
+        &payload,
+    )? {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!(
+                "événement {progress_event_id} ({agg_type}:{agg_id}) étranger au sujet {}:{}",
+                chain.subject_kind, chain.subject_id
+            ),
+        });
+    }
+
+    if let Some(kind) = progress_kind
+        && kind.is_admissible()
+        && !event_matches_progress_kind(&event_type, kind)
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!(
+                "événement '{event_type}' non admissible pour la classe {kind:?}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn event_belongs_to_chain_subject_tx(
+    conn: &Connection,
+    chain: &DecisionChainRecord,
+    agg_type: &str,
+    agg_id: &str,
+    payload: &Value,
+) -> Result<bool, StoreError> {
+    match chain.subject_kind.as_str() {
+        "mission" => mission_owns_event_tx(conn, &chain.subject_id, agg_type, agg_id, payload),
+        "goal" => {
+            if agg_type == "goal" && agg_id == chain.subject_id {
+                return Ok(true);
+            }
+            if payload.get("goal_id").and_then(Value::as_str) == Some(chain.subject_id.as_str()) {
+                return Ok(true);
+            }
+            let mut stmt = conn.prepare("SELECT mission_id FROM missions WHERE goal_id = ?1")?;
+            let child_missions: Vec<String> = stmt
+                .query_map([&chain.subject_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for mid in child_missions {
+                if mission_owns_event_tx(conn, &mid, agg_type, agg_id, payload)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        "agent" => {
+            if agg_type == "agent" && agg_id == chain.subject_id {
+                return Ok(true);
+            }
+            if payload.get("agent_id").and_then(Value::as_str) == Some(chain.subject_id.as_str()) {
+                return Ok(true);
+            }
+            if agg_type == "invocation" {
+                let belongs: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM invocations WHERE invocation_id = ?1 AND agent_id = ?2)",
+                    params![agg_id, &chain.subject_id],
+                    |r| r.get(0),
+                )?;
+                return Ok(belongs);
+            }
+            Ok(false)
+        }
+        _ => Ok(agg_id == chain.subject_id),
+    }
+}
+
+fn mission_owns_event_tx(
+    conn: &Connection,
+    mission_id: &str,
+    agg_type: &str,
+    agg_id: &str,
+    payload: &Value,
+) -> Result<bool, StoreError> {
+    if agg_type == "mission" && agg_id == mission_id {
+        return Ok(true);
+    }
+    if payload.get("mission_id").and_then(Value::as_str) == Some(mission_id) {
+        return Ok(true);
+    }
+    match agg_type {
+        "workflow_run" => Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id = ?1 AND mission_id = ?2)",
+            params![agg_id, mission_id],
+            |r| r.get(0),
+        )?),
+        "step" | "step_instance" => Ok(conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                  FROM step_instances s
+                  JOIN workflow_runs wr ON wr.run_id = s.run_id
+                 WHERE s.step_id = ?1 AND wr.mission_id = ?2
+             )",
+            params![agg_id, mission_id],
+            |r| r.get(0),
+        )?),
+        "action" => Ok(conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                  FROM actions a
+                  LEFT JOIN workflow_runs wr ON wr.run_id = a.run_id
+                  LEFT JOIN invocations i ON i.invocation_id = a.invocation_id
+                  LEFT JOIN workflow_runs wri ON wri.run_id = i.run_id
+                 WHERE a.action_id = ?1
+                   AND COALESCE(wr.mission_id, wri.mission_id) = ?2
+             )",
+            params![agg_id, mission_id],
+            |r| r.get(0),
+        )?),
+        "evidence" => Ok(conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                  FROM evidence e
+                  LEFT JOIN actions a ON a.action_id = e.action_id
+                  LEFT JOIN workflow_runs wr ON wr.run_id = COALESCE(e.run_id, a.run_id)
+                 WHERE e.evidence_id = ?1 AND wr.mission_id = ?2
+             )",
+            params![agg_id, mission_id],
+            |r| r.get(0),
+        )?),
+        "agent" => Ok(conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM missions
+                 WHERE mission_id = ?1 AND (leader_agent_id = ?2 OR owner_agent_id = ?2)
+             ) OR EXISTS(
+                SELECT 1 FROM mission_assignments
+                 WHERE mission_id = ?1 AND agent_id = ?2 AND state = 'active'
+             )",
+            params![mission_id, agg_id],
+            |r| r.get(0),
+        )?),
+        _ => Ok(false),
+    }
+}
+
+fn event_matches_progress_kind(event_type: &str, kind: DecisionChainProgressKind) -> bool {
+    match kind {
+        DecisionChainProgressKind::StepTransitionWithEvidence => matches!(
+            event_type,
+            "StepAccepted"
+                | "CorrectionRequested"
+                | "StepCompleted"
+                | "StepTransitioned"
+                | "RunResumed"
+                | "RunTerminated"
+        ),
+        DecisionChainProgressKind::RequiredObservableResult => matches!(
+            event_type,
+            "EvidenceRecorded"
+                | "EvidenceObserved"
+                | "InvocationOutputAccepted"
+                | "StepAccepted"
+                | "RunTerminated"
+                | "MissionDecisionRecorded"
+                | "GoalDecisionRecorded"
+        ),
+        DecisionChainProgressKind::ExternalEffectResolved => matches!(
+            event_type,
+            "ActionReconciled"
+                | "ActionObserved"
+                | "ActionApproved"
+                | "ActionDenied"
+                | "ApprovalResolved"
+                | "ExternalEffectResolved"
+        ),
+        DecisionChainProgressKind::HumanMandateRevision => matches!(
+            event_type,
+            "GoalRevised"
+                | "MissionRevised"
+                | "GoalDecisionRecorded"
+                | "MissionDecisionRecorded"
+                | "CorrectionRequested"
+        ),
+        DecisionChainProgressKind::NonAdmissible => true,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "Règlement atomique d'un tour sur chaîne avec finalisation optionnelle de l'invocation"
+    reason = "Règlement atomique d'un tour sur chaîne avec vérification stricte d'événement et CAS"
 )]
 fn tx_record_decision_chain_turn_outcome(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
     req: &DecisionChainTurnOutcomeRequest,
-) -> Result<DecisionChainRecord, StoreError> {
-    if req.finalize_invocation_as_completed {
-        finalize_control_invocation_tx(tx, now_ms, req.invocation_id)?;
+    terminal_invocation_state: &str,
+    policy: &dyn DecisionProgressPolicyPort,
+) -> Result<(DecisionChainRecord, EventCursor, Vec<EventCursor>), StoreError> {
+    if req.progress_kind.is_some_and(DecisionChainProgressKind::is_admissible)
+        && req.progress_event_id.is_none()
+    {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "progress_event_id obligatoire pour une progression admissible".to_owned(),
+        });
     }
 
     let chain = ensure_open_decision_chain_tx(
@@ -3774,85 +6204,81 @@ fn tx_record_decision_chain_turn_outcome(
         });
     }
 
-    let already_settled: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM events
-             WHERE aggregate_type = 'decision_chain'
-               AND aggregate_id = ?1
-               AND event_type = 'DecisionChainTurnFinished'
-               AND json_extract(payload_json, '$.invocation_id') = ?2
-         )",
-        params![
-            chain.decision_chain_id.to_string(),
-            req.invocation_id.to_string()
-        ],
-        |r| r.get(0),
-    )?;
-    if already_settled {
-        return Ok(chain);
+    if let Some(ev_id) = req.progress_event_id {
+        verify_admissible_progress_event_tx(tx, &chain, req.project_id, ev_id, req.progress_kind)?;
     }
 
-    let was_reserved: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM events
-             WHERE aggregate_type = 'decision_chain'
-               AND aggregate_id = ?1
-               AND event_type = 'DecisionChainTurnReserved'
-               AND json_extract(payload_json, '$.invocation_id') = ?2
-         )",
-        params![
-            chain.decision_chain_id.to_string(),
-            req.invocation_id.to_string()
-        ],
-        |r| r.get(0),
+    let existing_finish_seq: Option<i64> = tx
+        .query_row(
+            "SELECT sequence
+               FROM events
+              WHERE aggregate_type = 'decision_chain'
+                AND aggregate_id = ?1
+                AND event_type = 'DecisionChainTurnFinished'
+                AND json_extract(payload_json, '$.invocation_id') = ?2
+              ORDER BY sequence DESC
+              LIMIT 1",
+            params![
+                chain.decision_chain_id.to_string(),
+                req.invocation_id.to_string()
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut extra_cursors = Vec::new();
+    if let Some(seq_raw) = existing_finish_seq {
+        if req.finalize_invocation_as_completed
+            && let Some(inv_cur) = finalize_control_invocation_tx(
+                tx,
+                config,
+                now_ms,
+                req.invocation_id,
+                terminal_invocation_state,
+            )?
+        {
+            extra_cursors.push(inv_cur);
+        }
+        let daemon = read_daemon_state_tx(tx)?;
+        let seq = Sequence::new(u64::try_from(seq_raw).map_err(|_| {
+            StoreError::InvariantViolation("séquence négative sur DecisionChainTurnFinished".to_owned())
+        })?);
+        let mut cursor = EventCursor::new(daemon.stream_id, seq);
+        if let Some(inv_cur) = extra_cursors.last()
+            && inv_cur.stream_id == cursor.stream_id
+            && inv_cur.sequence > cursor.sequence
+        {
+            cursor = *inv_cur;
+        }
+        return Ok((chain, cursor, extra_cursors));
+    }
+
+    let reserved_ids = load_open_reserved_invocation_ids_tx(tx, chain.decision_chain_id)?;
+    let was_reserved = reserved_ids.contains(&req.invocation_id);
+    let policy_state = DecisionChainPolicyState::from_record(&chain, reserved_ids)?;
+    let decision = policy.finish_turn(
+        &policy_state,
+        &PolicyFinishRequest {
+            invocation_id: req.invocation_id,
+            release_reservation: was_reserved,
+            cost_micros: req.cost_micros,
+            progress_event_id: req.progress_event_id,
+            progress_kind: req.progress_kind,
+        },
     )?;
 
-    let next_reserved = if was_reserved {
-        chain.reserved_turns.saturating_sub(1)
-    } else {
-        chain.reserved_turns
-    };
-    let next_cumulative = chain.cumulative_turns.saturating_add(1);
-    let next_cost = chain.cumulative_cost_micros.saturating_add(req.cost_micros);
+    if req.finalize_invocation_as_completed
+        && let Some(inv_cur) = finalize_control_invocation_tx(
+            tx,
+            config,
+            now_ms,
+            req.invocation_id,
+            terminal_invocation_state,
+        )?
+    {
+        extra_cursors.push(inv_cur);
+    }
 
-    let admissible_fresh = req.progress_event_id.filter(|ev_id| {
-        req.progress_kind
-            .is_some_and(DecisionChainProgressKind::is_admissible)
-            && chain.last_progress_event_id != Some(*ev_id)
-    });
-
-    let (next_consecutive, next_progress_event_id, next_state) =
-        if let Some(ev_id) = admissible_fresh {
-            let rearmed_state = if chain.state == "stalled"
-                && req.progress_kind == Some(DecisionChainProgressKind::HumanMandateRevision)
-            {
-                resolve_stalled_alert_tx(tx, now_ms, chain.decision_chain_id)?;
-                "open".to_owned()
-            } else {
-                chain.state.clone()
-            };
-            (0_u32, Some(ev_id), rearmed_state)
-        } else {
-            (
-                chain.consecutive_turns.saturating_add(1),
-                chain.last_progress_event_id,
-                chain.state.clone(),
-            )
-        };
-
-    let progress_in_events = next_progress_event_id.and_then(|id| {
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE event_id = ?1)",
-                [id.to_string()],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        exists.then(|| id.to_string())
-    });
-
-    let next_rev = chain.revision.next();
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE decision_chains
             SET consecutive_turns = ?1,
                 cumulative_turns = ?2,
@@ -3860,59 +6286,133 @@ fn tx_record_decision_chain_turn_outcome(
                 last_progress_event_id = ?4,
                 state = ?5,
                 revision = ?6
-          WHERE decision_chain_id = ?7",
+          WHERE decision_chain_id = ?7 AND revision = ?8 AND state != 'closed'",
         params![
-            i64::from(next_consecutive),
-            i64::from(next_cumulative),
-            i64::from(next_reserved),
-            progress_in_events,
-            next_state,
-            i64::try_from(next_rev.as_u64()).unwrap_or(i64::MAX),
+            i64::from(decision.next_consecutive_turns),
+            i64::from(decision.next_cumulative_turns),
+            i64::from(decision.next_reserved_turns),
+            decision.next_last_progress_event_id.map(|id| id.to_string()),
+            decision.next_state.as_str(),
+            rev_to_i64(decision.next_revision)?,
             chain.decision_chain_id.to_string(),
+            rev_to_i64(chain.revision)?,
         ],
     )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: chain.revision,
+            expected_revision: chain.revision,
+            command_id: None,
+        });
+    }
 
-    let (_, _) = append_decision_chain_event_tx(
+    if decision.rearmed {
+        resolve_stalled_alert_tx(tx, now_ms, chain.decision_chain_id)?;
+        extra_cursors.extend(unpark_waiting_owner_invocations_tx(
+            tx,
+            config,
+            now_ms,
+            chain.decision_chain_id,
+            req.project_id,
+        )?);
+        let (_, rearm_cursor) = append_decision_chain_event_tx(
+            tx,
+            config,
+            now_ms,
+            chain.decision_chain_id,
+            decision.next_revision,
+            req.project_id,
+            "DecisionChainRearmed",
+            &json!({
+                "decision_chain_id": chain.decision_chain_id,
+                "subject_kind": chain.subject_kind,
+                "subject_id": chain.subject_id,
+                "consecutive_turns": decision.next_consecutive_turns,
+                "cumulative_turns": decision.next_cumulative_turns,
+                "reserved_turns": decision.next_reserved_turns,
+                "cumulative_cost_micros": decision.next_cumulative_cost_micros,
+                "last_progress_event_id": decision.next_last_progress_event_id,
+                "state": decision.next_state.as_str(),
+                "reason": "verified_admissible_progress",
+            }),
+        )?;
+        extra_cursors.push(rearm_cursor);
+    }
+
+    let (_, finish_cursor) = append_decision_chain_event_tx(
         tx,
         config,
         now_ms,
         chain.decision_chain_id,
-        next_rev,
+        decision.next_revision,
         req.project_id,
         "DecisionChainTurnFinished",
         &json!({
             "decision_chain_id": chain.decision_chain_id,
             "invocation_id": req.invocation_id,
-            "consecutive_turns": next_consecutive,
-            "cumulative_turns": next_cumulative,
-            "reserved_turns": next_reserved,
+            "consecutive_turns": decision.next_consecutive_turns,
+            "cumulative_turns": decision.next_cumulative_turns,
+            "reserved_turns": decision.next_reserved_turns,
             "cost_micros": req.cost_micros,
-            "cumulative_cost_micros": next_cost,
+            "cumulative_cost_micros": decision.next_cumulative_cost_micros,
             "progress_event_id": req.progress_event_id,
-            "progressed": admissible_fresh.is_some(),
-            "state": next_state,
+            "progressed": decision.progressed,
+            "rearmed": decision.rearmed,
+            "threshold_reached": decision.threshold_reached,
+            "state": decision.next_state.as_str(),
         }),
     )?;
 
     let mut updated = read_decision_chain_by_id_conn(tx, chain.decision_chain_id, req.project_id)?
-        .unwrap_or(chain);
-    updated.cumulative_cost_micros = next_cost;
-    Ok(updated)
+        .ok_or_else(|| {
+            StoreError::InvariantViolation(
+                "chaîne de décision introuvable après règlement du tour".to_owned(),
+            )
+        })?;
+    updated.cumulative_cost_micros = decision.next_cumulative_cost_micros;
+    Ok((updated, finish_cursor, extra_cursors))
 }
 
 fn finalize_control_invocation_tx(
     tx: &Transaction<'_>,
+    config: &StoreConfig,
     now_ms: TimestampMs,
     invocation_id: InvocationId,
-) -> Result<(), StoreError> {
+    terminal_state: &str,
+) -> Result<Option<EventCursor>, StoreError> {
     let inv_str = invocation_id.to_string();
+    let row: Option<(String, i64, Option<String>)> = tx
+        .query_row(
+            "SELECT i.state, i.revision, a.project_id
+               FROM invocations i
+               LEFT JOIN agents a ON a.agent_id = i.agent_id
+              WHERE i.invocation_id = ?1",
+            [inv_str.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((cur_state, rev_raw, proj_opt)) = row else {
+        return Ok(None);
+    };
+    if matches!(cur_state.as_str(), "completed" | "failed" | "cancelled") {
+        return Ok(None);
+    }
+    let cur_rev = parse_non_negative_rev(rev_raw, "invocation")?;
+    let next_rev = cur_rev.next();
+    let proj_id = proj_opt.map(|s| s.parse::<ProjectId>()).transpose()?;
+
+    let attempt_terminal = if terminal_state == "failed" {
+        "failed"
+    } else {
+        "ended"
+    };
     tx.execute(
         "UPDATE invocation_attempts
-            SET state = 'ended',
-                ended_at_ms = COALESCE(ended_at_ms, ?1)
-          WHERE invocation_id = ?2
+            SET state = ?1,
+                ended_at_ms = COALESCE(ended_at_ms, ?2)
+          WHERE invocation_id = ?3
             AND state IN ('admitted', 'running', 'checkpointing', 'reconciling')",
-        params![now_ms.as_i64(), inv_str],
+        params![attempt_terminal, now_ms.as_i64(), inv_str],
     )?;
     tx.execute(
         "UPDATE capacity_reservations
@@ -3931,17 +6431,65 @@ fn finalize_control_invocation_tx(
             AND state IN ('held', 'suspect', 'reconciling')",
         [inv_str.as_str()],
     )?;
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE invocations
-            SET state = 'completed',
+            SET state = ?1,
                 wait_reason = NULL,
-                terminal_at_ms = COALESCE(terminal_at_ms, ?1),
-                revision = revision + 1
-          WHERE invocation_id = ?2
+                terminal_at_ms = COALESCE(terminal_at_ms, ?2),
+                revision = ?3
+          WHERE invocation_id = ?4
+            AND revision = ?5
             AND state NOT IN ('completed', 'failed', 'cancelled')",
-        params![now_ms.as_i64(), inv_str],
+        params![
+            terminal_state,
+            now_ms.as_i64(),
+            rev_to_i64(next_rev)?,
+            inv_str,
+            rev_raw,
+        ],
     )?;
-    Ok(())
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: cur_rev,
+            expected_revision: cur_rev,
+            command_id: None,
+        });
+    }
+    let daemon = read_daemon_state_tx(tx)?;
+    let event_type = if terminal_state == "failed" {
+        "InvocationFailed"
+    } else {
+        "InvocationCompleted"
+    };
+    let (_, cursor) = append_system_aggregate_event_tx(
+        tx,
+        config,
+        &daemon,
+        now_ms,
+        "invocation",
+        invocation_id.as_uuid(),
+        next_rev,
+        proj_id,
+        event_type,
+        &inv_str,
+        &json!({
+            "invocation_id": invocation_id,
+            "state": terminal_state,
+            "admission_class": "control",
+        }),
+    )?;
+    Ok(Some(cursor))
+}
+
+fn rev_to_i64(rev: Revision) -> Result<i64, StoreError> {
+    i64::try_from(rev.as_u64())
+        .map_err(|_| StoreError::InvariantViolation("révision hors plage i64".to_owned()))
+}
+
+fn parse_non_negative_rev(raw: i64, label: &str) -> Result<Revision, StoreError> {
+    u64::try_from(raw)
+        .map(Revision::new)
+        .map_err(|_| StoreError::InvariantViolation(format!("révision {label} négative en base")))
 }
 
 #[expect(
@@ -3959,15 +6507,49 @@ fn append_decision_chain_event_tx(
     payload: &Value,
 ) -> Result<(Uuid, EventCursor), StoreError> {
     let daemon = read_daemon_state_tx(tx)?;
+    append_system_aggregate_event_tx(
+        tx,
+        config,
+        &daemon,
+        now_ms,
+        "decision_chain",
+        chain_id,
+        aggregate_revision,
+        project_id,
+        event_type,
+        &chain_id.to_string(),
+        payload,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Émission atomique d'un événement système durable + outbox sur n'importe quel agrégat"
+)]
+fn append_system_aggregate_event_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now_ms: TimestampMs,
+    aggregate_type: &str,
+    aggregate_id: Uuid,
+    aggregate_revision: Revision,
+    project_id: Option<ProjectId>,
+    event_type: &str,
+    causation_id: &str,
+    payload: &Value,
+) -> Result<(Uuid, EventCursor), StoreError> {
     let event_id = config.id_generator.new_uuid();
-    let agg_rev_i64 = i64::try_from(aggregate_revision.as_u64().max(1)).unwrap_or(i64::MAX);
+    let agg_rev_i64 = i64::try_from(aggregate_revision.as_u64().max(1)).map_err(|_| {
+        StoreError::InvariantViolation("aggregate_revision hors plage i64".to_owned())
+    })?;
     let ordinal: i64 = tx.query_row(
         "SELECT COALESCE(MAX(event_ordinal) + 1, 0)
            FROM events
-          WHERE aggregate_type = 'decision_chain'
-            AND aggregate_id = ?1
-            AND aggregate_revision = ?2",
-        params![chain_id.to_string(), agg_rev_i64],
+          WHERE aggregate_type = ?1
+            AND aggregate_id = ?2
+            AND aggregate_revision = ?3",
+        params![aggregate_type, aggregate_id.to_string(), agg_rev_i64],
         |r| r.get(0),
     )?;
     let payload_str = serde_json::to_string(payload)?;
@@ -3978,11 +6560,12 @@ fn append_decision_chain_event_tx(
             event_ordinal, event_type, schema_version, project_id, actor_ref, actor_id,
             occurred_at_ms, recorded_at_ms, payload_json, payload_state, payload_hash,
             sensitivity, causation_kind, causation_id, correlation_id
-         ) VALUES(?1, ?2, 'decision_chain', ?3, ?4, ?5, ?6, 1, ?7, 'system:harness', 'system:harness', ?8, ?8, ?9, 'full', ?10, 'project', 'event', ?3, ?1)",
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 'system:harness', 'system:harness', ?9, ?9, ?10, 'full', ?11, 'project', 'event', ?12, ?1)",
         params![
             event_id.to_string(),
             daemon.stream_id.to_string(),
-            chain_id.to_string(),
+            aggregate_type,
+            aggregate_id.to_string(),
             agg_rev_i64,
             ordinal,
             event_type,
@@ -3990,12 +6573,14 @@ fn append_decision_chain_event_tx(
             now_ms.as_i64(),
             payload_str,
             payload_hash,
+            causation_id,
         ],
     )?;
     let seq_raw = tx.last_insert_rowid();
-    let seq = Sequence::new(u64::try_from(seq_raw).unwrap_or(0));
-    insert_outbox_entries_tx(tx, config, &daemon, now_ms, event_id)?;
-    Ok((event_id, EventCursor::new(daemon.stream_id, seq)))
+    let seq_u64 = u64::try_from(seq_raw)
+        .map_err(|_| StoreError::InvariantViolation("sequence SQLite négative".to_owned()))?;
+    insert_outbox_entries_tx(tx, config, daemon, now_ms, event_id)?;
+    Ok((event_id, EventCursor::new(daemon.stream_id, Sequence::new(seq_u64))))
 }
 
 fn append_invocation_wakeup_event_tx(
@@ -4038,9 +6623,10 @@ fn append_invocation_wakeup_event_tx(
         ],
     )?;
     let seq_raw = tx.last_insert_rowid();
-    let seq = Sequence::new(u64::try_from(seq_raw).unwrap_or(0));
+    let seq_u64 = u64::try_from(seq_raw)
+        .map_err(|_| StoreError::InvariantViolation("sequence SQLite négative".to_owned()))?;
     insert_outbox_entries_tx(tx, config, daemon, now_ms, event_id)?;
-    Ok((event_id, EventCursor::new(daemon.stream_id, seq)))
+    Ok((event_id, EventCursor::new(daemon.stream_id, Sequence::new(seq_u64))))
 }
 
 fn insert_outbox_entries_tx(
