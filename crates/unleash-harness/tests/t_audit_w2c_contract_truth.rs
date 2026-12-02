@@ -9,6 +9,8 @@
     reason = "Les fixtures et assertions de preuve utilisent expect pour les erreurs inattendues"
 )]
 
+use std::fmt::Write as _;
+
 use serde_json::{Value, json};
 use unleash_domain::Sha256Digest;
 use unleash_harness::contract::claims::{
@@ -387,7 +389,7 @@ fn t_junit_xml_parser_rejects_oom_amplification_nested_suites_and_bad_pi() {
     let long_suite = "s".repeat(100 * 1024);
     let mut xml_small_batch = format!(r#"<testsuite name="{long_suite}" tests="10">"#);
     for i in 0..10 {
-        xml_small_batch.push_str(&format!(r#"<testcase name="case_{i}"/>"#));
+        let _ = write!(xml_small_batch, r#"<testcase name="case_{i}"/>"#);
     }
     xml_small_batch.push_str("</testsuite>");
     let bounded = parse_test_report("parser.junit-xml", 1, xml_small_batch.as_bytes());
@@ -523,7 +525,7 @@ fn t_definition_rejects_duplicate_json_keys_and_duplicate_required_rules() {
 
 #[test]
 fn t_execution_binding_validate_parser_mismatch_and_strict_claim_schema() {
-    let (expected, mut binding, observation, _claim) = load_fixture_exec_and_binding();
+    let (expected, binding, observation, _claim) = load_fixture_exec_and_binding();
 
     // 1. SealedExecutionBinding::validate rejette un stream_id non UUID, rule_ids dupliqués, seq=0
     binding.validate().expect("fixture binding valid");
