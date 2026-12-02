@@ -277,6 +277,10 @@ pub struct TestExecutionObservation {
 }
 
 /// Métadonnées serveur accompagnant une observation lors de son évaluation.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Indicateurs orthogonaux (snapshot, disponibilité, échec paquet, curseur)"
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObservationMetadata {
     /// Curseur d'enregistrement de l'observation (doit être postérieur à `sealed_cursor`).
