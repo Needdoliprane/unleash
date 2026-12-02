@@ -912,7 +912,7 @@ mod tests {
 
         // Two project-scoped N+2 agents stacked directly remains forbidden.
         let n2_other_proj = node(101, AgentLevel::NPlus2, None, Some(proj));
-        let n1_under_stacked = node(201, AgentLevel::NPlus1, Some(101), Some(proj));
+        let n1_under_stacked = node(201, AgentLevel::NPlus1, Some(102), Some(proj));
         let stacked = check(&HierarchyMutation::ReparentAgent {
             agent: &n2_proj,
             new_parent_id: id(101),
