@@ -22,7 +22,8 @@ use crate::sanitize::sanitize_single_line;
 use crate::spaces::overview::CommandOutcome;
 use crate::spaces::overview_panel::GuidedSetupDraftState;
 use crate::spaces::settings::{
-    ExecutionPoolView, build_set_provider_profile_payload, provider_profile_preset,
+    ExecutionPoolView, build_set_provider_profile_payload, canonical_connector_auth_mode,
+    canonical_connector_client_profile, provider_profile_preset,
 };
 use crate::spaces::theme::{
     CommandTarget, ConfirmStep, DispatchAttempt, PendingConfirmation, TrackedMutation,
@@ -88,6 +89,8 @@ pub struct CommandFormField {
     pub value: String,
     /// Position du curseur en indices de scalaires Unicode (`0..=chars().count()`).
     pub cursor: usize,
+    /// Vrai lorsque ce champ a été modifié localement par l'opérateur.
+    pub edited_by_user: bool,
     /// Aide concise sur le format attendu.
     pub help: &'static str,
 }
@@ -99,11 +102,19 @@ impl CommandFormField {
         self.cursor
     }
 
+    fn set_hydrated_value(&mut self, next: String) {
+        if !self.edited_by_user {
+            self.value = next;
+            self.cursor = self.value.chars().count();
+        }
+    }
+
     fn insert_char_at_cursor(&mut self, c: char) {
         let idx = self.clamp_cursor();
         let byte_idx = char_to_byte_idx(&self.value, idx);
         self.value.insert(byte_idx, c);
         self.cursor = idx + 1;
+        self.edited_by_user = true;
     }
 
     fn insert_str_at_cursor(&mut self, text: &str) {
@@ -111,6 +122,7 @@ impl CommandFormField {
         let byte_idx = char_to_byte_idx(&self.value, idx);
         self.value.insert_str(byte_idx, text);
         self.cursor = idx + text.chars().count();
+        self.edited_by_user = true;
     }
 
     fn backspace_at_cursor(&mut self) -> bool {
@@ -122,6 +134,7 @@ impl CommandFormField {
         let end = char_to_byte_idx(&self.value, idx);
         self.value.replace_range(start..end, "");
         self.cursor = idx - 1;
+        self.edited_by_user = true;
         true
     }
 
@@ -134,6 +147,7 @@ impl CommandFormField {
         let start = char_to_byte_idx(&self.value, idx);
         let end = char_to_byte_idx(&self.value, idx + 1);
         self.value.replace_range(start..end, "");
+        self.edited_by_user = true;
         true
     }
 }
@@ -175,6 +189,12 @@ pub struct CommandFormState {
     pub pending_confirm: Option<PendingConfirmation>,
     /// Dernière intention émise depuis ce tiroir.
     pub tracked_command: Option<TrackedMutation>,
+    /// Sources projet conservées depuis `GetProject` pour éviter leur perte lors de `ReviseProject`.
+    pub preserved_sources: Vec<Value>,
+    /// Dépôts projet conservés depuis `GetProject` pour éviter leur perte lors de `ReviseProject`.
+    pub preserved_repositories: Vec<Value>,
+    /// Paramètres JSON projet conservés depuis `GetProject` pour éviter leur perte lors de `ReviseProject`.
+    pub preserved_settings_json: Map<String, Value>,
 }
 
 struct CommandSpec {
@@ -254,6 +274,9 @@ impl CommandFormState {
             last_ipc_error: draft.last_error.clone(),
             pending_confirm: None,
             tracked_command: None,
+            preserved_sources: Vec::new(),
+            preserved_repositories: Vec::new(),
+            preserved_settings_json: Map::new(),
         }
     }
 
@@ -268,6 +291,19 @@ impl CommandFormState {
         }
         let spec = build_spec(state, op)?;
         let summary = dynamic_summary_for(state, op).unwrap_or_else(|| spec.summary.to_owned());
+        let (preserved_sources, preserved_repositories, preserved_settings_json) = if op
+            == OperationName::ReviseProject
+            && let Some(pid) = spec.project_id
+            && let Some(meta) = state.spaces.overview.project_details.get(&pid)
+        {
+            (
+                meta.sources.clone(),
+                meta.repositories.clone(),
+                meta.settings_json.clone(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Map::new())
+        };
         Some(Self {
             target: CommandFormTarget::Operation(op),
             title: op.as_str().to_owned(),
@@ -288,6 +324,9 @@ impl CommandFormState {
             last_ipc_error: None,
             pending_confirm: None,
             tracked_command: None,
+            preserved_sources,
+            preserved_repositories,
+            preserved_settings_json,
         })
     }
 
@@ -374,6 +413,9 @@ impl CommandFormState {
             refused_without_rev,
         ) = {
             let drawer = state.command_drawer.as_mut()?;
+            if hydrate_drawer_from_query(drawer, update) {
+                return None;
+            }
             let target_op = drawer.target_operation();
             let drawer_proj = drawer.project_id.or(fallback_proj);
             let tracked = drawer.tracked_command.as_mut()?;
@@ -566,6 +608,158 @@ impl CommandFormState {
             lines.push(Line::from(confirm.banner_line()));
         }
         lines
+    }
+}
+
+fn hydrate_drawer_from_query(drawer: &mut CommandFormState, update: &BackendUpdate) -> bool {
+    let BackendUpdate::QueryAnswered {
+        operation, result, ..
+    } = update
+    else {
+        return false;
+    };
+    match (drawer.target_operation(), *operation) {
+        (Some(OperationName::ReviseProject), OperationName::GetProject) => {
+            hydrate_revise_project_drawer(drawer, result);
+            true
+        }
+        (Some(OperationName::ReviseGoal), OperationName::ListGoals) => {
+            hydrate_revise_goal_drawer(drawer, result);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn hydrate_revise_project_drawer(drawer: &mut CommandFormState, result: &Value) {
+    let target_id = drawer.aggregate_id.to_string();
+    if result
+        .get("project_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id != target_id)
+    {
+        return;
+    }
+    if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
+        drawer.expected_revision = Revision::new(rev);
+    }
+    if let Some(arr) = result.get("sources").and_then(Value::as_array) {
+        drawer.preserved_sources = arr
+            .iter()
+            .filter_map(|item| {
+                let kind = item.get("kind").and_then(Value::as_str)?;
+                let path_or_uri = item.get("path_or_uri").and_then(Value::as_str)?;
+                let label = item
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or(path_or_uri);
+                let read_only = item
+                    .get("read_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Some(json!({
+                    "kind": kind,
+                    "path_or_uri": path_or_uri,
+                    "label": label,
+                    "read_only": read_only,
+                }))
+            })
+            .collect();
+    }
+    if let Some(arr) = result.get("repositories").and_then(Value::as_array) {
+        drawer.preserved_repositories = arr
+            .iter()
+            .filter_map(|item| {
+                let repo_id = item.get("repo_id").and_then(Value::as_str)?;
+                let root_path = item
+                    .get("root_path")
+                    .or_else(|| item.get("local_path"))
+                    .and_then(Value::as_str)?;
+                let default_branch = item
+                    .get("default_branch")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                Some(json!({
+                    "repo_id": repo_id,
+                    "root_path": root_path,
+                    "default_branch": default_branch,
+                }))
+            })
+            .collect();
+    }
+    if let Some(obj) = result.get("settings_json").and_then(Value::as_object) {
+        drawer.preserved_settings_json.clone_from(obj);
+    }
+    for field in &mut drawer.fields {
+        match field.key {
+            "name" => {
+                if let Some(v) = result.get("name").and_then(Value::as_str) {
+                    field.set_hydrated_value(sanitize_single_line(v));
+                }
+            }
+            "description" => {
+                if let Some(v) = result.get("description").and_then(Value::as_str) {
+                    field.set_hydrated_value(sanitize_single_line(v));
+                }
+            }
+            "weight" => {
+                if let Some(w) = result.get("weight").and_then(Value::as_i64) {
+                    field.set_hydrated_value(w.clamp(1, 10).to_string());
+                }
+            }
+            "primary_root_path" => {
+                if result.get("primary_root_path").is_some() {
+                    let next = result
+                        .get("primary_root_path")
+                        .and_then(Value::as_str)
+                        .map_or_else(String::new, sanitize_single_line);
+                    field.set_hydrated_value(next);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hydrate_revise_goal_drawer(drawer: &mut CommandFormState, result: &Value) {
+    let Some(items) = result
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| result.as_array())
+    else {
+        return;
+    };
+    let target_id = drawer.aggregate_id.to_string();
+    let Some(goal) = items
+        .iter()
+        .find(|item| item.get("goal_id").and_then(Value::as_str) == Some(target_id.as_str()))
+    else {
+        return;
+    };
+    if let Some(rev) = goal.get("revision").and_then(Value::as_u64) {
+        drawer.expected_revision = Revision::new(rev);
+    }
+    if let Some(pid) = goal
+        .get("project_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Uuid>().ok())
+    {
+        drawer.project_id = Some(ProjectId::from_uuid(pid));
+    }
+    for field in &mut drawer.fields {
+        match field.key {
+            "definition_ref" => {
+                if let Some(v) = goal.get("definition_ref").and_then(Value::as_str) {
+                    field.set_hydrated_value(sanitize_single_line(v));
+                }
+            }
+            "completion_policy" => {
+                if let Some(v) = goal.get("completion_policy").and_then(Value::as_str) {
+                    field.set_hydrated_value(sanitize_single_line(v));
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1032,36 +1226,111 @@ fn handle_field_select_key(
 }
 
 fn cycle_enum_or_bool(drawer: &mut CommandFormState, forward: bool) {
-    let Some(field) = drawer.fields.get_mut(drawer.focused_field) else {
-        return;
-    };
-    match field.kind {
-        FieldKind::Bool => {
-            field.value = if field.value.trim() == "true" {
-                String::from("false")
-            } else {
-                String::from("true")
-            };
-            drawer.dirty = true;
-            drawer.validation_error = None;
-        }
-        FieldKind::Enum(opts) if !opts.is_empty() => {
-            let cur = opts
-                .iter()
-                .position(|o| *o == field.value.trim())
-                .unwrap_or(0);
-            let next = if forward {
-                (cur + 1) % opts.len()
-            } else {
-                (cur + opts.len() - 1) % opts.len()
-            };
-            if let Some(choice) = opts.get(next) {
-                field.value = (*choice).to_owned();
+    let target_op = drawer.target_operation();
+    let changed_key: Option<&'static str>;
+    let changed_val: Option<String>;
+    {
+        let Some(field) = drawer.fields.get_mut(drawer.focused_field) else {
+            return;
+        };
+        match field.kind {
+            FieldKind::Bool => {
+                field.value = if field.value.trim() == "true" {
+                    String::from("false")
+                } else {
+                    String::from("true")
+                };
+                field.cursor = field.value.chars().count();
+                field.edited_by_user = true;
+                changed_key = Some(field.key);
+                changed_val = Some(field.value.clone());
                 drawer.dirty = true;
                 drawer.validation_error = None;
             }
+            FieldKind::Enum(opts) if !opts.is_empty() => {
+                let cur = opts
+                    .iter()
+                    .position(|o| *o == field.value.trim())
+                    .unwrap_or(0);
+                let next = if forward {
+                    (cur + 1) % opts.len()
+                } else {
+                    (cur + opts.len() - 1) % opts.len()
+                };
+                if let Some(choice) = opts.get(next) {
+                    field.value = (*choice).to_owned();
+                    field.cursor = field.value.chars().count();
+                    field.edited_by_user = true;
+                    changed_key = Some(field.key);
+                    changed_val = Some(field.value.clone());
+                    drawer.dirty = true;
+                    drawer.validation_error = None;
+                } else {
+                    changed_key = None;
+                    changed_val = None;
+                }
+            }
+            _ => {
+                changed_key = None;
+                changed_val = None;
+            }
         }
-        _ => {}
+    }
+    if target_op == Some(OperationName::ConfigureGuard)
+        && changed_key == Some("guard_mode")
+        && let Some(mode) = changed_val
+    {
+        sync_guard_dependent_fields(drawer, &mode);
+    } else if target_op == Some(OperationName::ConnectAccount)
+        && changed_key == Some("auth_mode")
+        && let Some(mode) = changed_val
+    {
+        sync_connector_dependent_fields(drawer, &mode);
+    }
+}
+
+fn sync_guard_dependent_fields(drawer: &mut CommandFormState, mode: &str) {
+    for f in &mut drawer.fields {
+        match f.key {
+            "guard_mapping_profile" => {
+                if mode == "broker_only" {
+                    f.set_hydrated_value(String::from("none_accepted"));
+                } else if !f.edited_by_user
+                    || matches!(f.value.trim(), "" | "none_accepted" | "unverified")
+                {
+                    f.value = String::from("unleash.guard_mapping.approval_v1");
+                    f.cursor = f.value.chars().count();
+                }
+            }
+            "fallback_policy_ref" => {
+                if mode == "guard_optional" {
+                    if !f.edited_by_user && f.value.trim().is_empty() {
+                        f.value = String::from("policy.local.fallback.v1");
+                        f.cursor = f.value.chars().count();
+                    }
+                } else if mode == "broker_only" {
+                    f.set_hydrated_value(String::new());
+                }
+            }
+            "transport" if mode == "broker_only" => {
+                f.set_hydrated_value(String::from("none"));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sync_connector_dependent_fields(drawer: &mut CommandFormState, mode: &str) {
+    for f in &mut drawer.fields {
+        if f.key == "client_profile" && !f.edited_by_user {
+            let next = if mode == "secret_ref" {
+                "internal_token"
+            } else {
+                "ovpt_official"
+            };
+            f.value = String::from(next);
+            f.cursor = f.value.chars().count();
+        }
     }
 }
 
@@ -1257,6 +1526,7 @@ fn txt(
         required,
         value: value.to_owned(),
         cursor: value.chars().count(),
+        edited_by_user: false,
         help,
     }
 }
@@ -1275,6 +1545,7 @@ fn uuid_f(
         required,
         value: value.to_owned(),
         cursor: value.chars().count(),
+        edited_by_user: false,
         help,
     }
 }
@@ -1293,6 +1564,7 @@ fn sha_f(
         required,
         value: value.to_owned(),
         cursor: value.chars().count(),
+        edited_by_user: false,
         help,
     }
 }
@@ -1315,6 +1587,7 @@ fn int_f(
         required,
         value: val,
         cursor,
+        edited_by_user: false,
         help,
     }
 }
@@ -1338,6 +1611,7 @@ fn bool_f(
         required: true,
         value: val,
         cursor,
+        edited_by_user: false,
         help,
     }
 }
@@ -1356,6 +1630,7 @@ fn enum_f(
         required: true,
         value: value.to_owned(),
         cursor: value.chars().count(),
+        edited_by_user: false,
         help,
     }
 }
@@ -1374,6 +1649,7 @@ fn csv_f(
         required,
         value: value.to_owned(),
         cursor: value.chars().count(),
+        edited_by_user: false,
         help,
     }
 }
@@ -1751,12 +2027,14 @@ fn spec_goal_revise(state: &TuiState, op: OperationName) -> Option<CommandSpec> 
     if op != OperationName::ReviseGoal {
         return None;
     }
-    let pid = ctx_project_or_fallback(state);
     let goal = state
         .spaces
         .overview_meta
         .goals
         .get(state.spaces.overview_meta.selected_goal);
+    let pid = goal
+        .and_then(|g| g.project_id)
+        .unwrap_or_else(|| ctx_project_or_fallback(state));
     let gid = goal
         .and_then(|g| g.goal_id.parse::<Uuid>().ok())
         .unwrap_or(fallback_uuid_a());
@@ -4562,31 +4840,78 @@ fn spec_connectors(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
     let fresh = crate::backend::fresh_uuid();
 
     Some(match op {
-        OperationName::ConnectAccount => CommandSpec {
-            summary: "Initier la connexion OAuth PKCE ou SecretRef d'un connecteur",
-            project_id: state.spaces.overview.selected_project,
-            aggregate_id: conn
-                .and_then(|c| c.account_id.parse::<Uuid>().ok())
-                .unwrap_or(fresh),
-            expected_revision: conn.map_or(Revision::INITIAL, |c| c.revision),
-            requires_confirmation: true,
-            fields: vec![
-                enum_f(
-                    "provider",
-                    "Fournisseur",
-                    conn.map_or("google_drive", |c| c.provider.as_str()),
-                    &["google_drive", "microsoft_graph", "notion", "mcp"],
-                    "Fournisseur",
-                ),
-                txt(
-                    "auth_mode",
-                    "Mode auth",
-                    conn.map_or("oauth_pkce", |c| c.auth_mode.as_str()),
-                    false,
-                    "oauth_pkce/internal_token_secret_ref",
-                ),
-            ],
-        },
+        OperationName::ConnectAccount => {
+            let provider = conn.map_or("google_drive", |c| match c.provider.as_str() {
+                "onedrive" => "microsoft_graph",
+                other => other,
+            });
+            let extras =
+                conn.and_then(|c| state.spaces.settings.connector_extras.get(&c.account_id));
+            let is_secret_ref = provider == "notion"
+                || conn
+                    .is_some_and(|c| canonical_connector_auth_mode(&c.auth_mode) == "secret_ref")
+                || extras.and_then(|e| e.secret_ref_id.as_ref()).is_some();
+            let default_auth = if is_secret_ref {
+                "secret_ref"
+            } else {
+                "oauth_pkce"
+            };
+            let default_profile_ref = extras.and_then(|e| e.profile_ref.as_deref()).unwrap_or("");
+            let default_client_profile = canonical_connector_client_profile(
+                extras.and_then(|e| e.client_profile.as_deref()),
+                (!default_profile_ref.is_empty()).then_some(default_profile_ref),
+                is_secret_ref,
+            );
+            let default_secret_ref = extras
+                .and_then(|e| e.secret_ref_id.as_deref())
+                .unwrap_or("");
+            CommandSpec {
+                summary: "Initier la connexion OAuth PKCE ou SecretRef d'un connecteur",
+                project_id: state.spaces.overview.selected_project,
+                aggregate_id: conn
+                    .and_then(|c| c.account_id.parse::<Uuid>().ok())
+                    .unwrap_or(fresh),
+                expected_revision: conn.map_or(Revision::INITIAL, |c| c.revision),
+                requires_confirmation: true,
+                fields: vec![
+                    enum_f(
+                        "provider",
+                        "Fournisseur",
+                        provider,
+                        &["google_drive", "microsoft_graph", "notion", "mcp"],
+                        "Fournisseur",
+                    ),
+                    enum_f(
+                        "auth_mode",
+                        "Mode auth",
+                        default_auth,
+                        &["oauth_pkce", "secret_ref"],
+                        "oauth_pkce ou secret_ref",
+                    ),
+                    enum_f(
+                        "client_profile",
+                        "Profil client",
+                        default_client_profile,
+                        &["ovpt_official", "bring_your_own", "internal_token"],
+                        "ovpt_official | bring_your_own | internal_token",
+                    ),
+                    txt(
+                        "profile_ref",
+                        "Réf profil (BYO)",
+                        default_profile_ref,
+                        false,
+                        "Requis si bring_your_own",
+                    ),
+                    txt(
+                        "secret_ref_id",
+                        "ID SecretRef",
+                        default_secret_ref,
+                        false,
+                        "Requis si auth_mode=secret_ref",
+                    ),
+                ],
+            }
+        }
         OperationName::CancelAccountConnection
         | OperationName::DisconnectAccount
         | OperationName::TestConnectorAccount => {
@@ -4787,14 +5112,23 @@ fn spec_configure_guard(state: &TuiState, lineage: Uuid) -> CommandSpec {
         .as_deref()
         .filter(|m| matches!(*m, "broker_only" | "guard_optional" | "guard_required"))
         .unwrap_or("broker_only");
-    let cur_map = state
-        .spaces
-        .settings
-        .guard_health
-        .guard_mapping_profile
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-        .unwrap_or("none_accepted");
+    let cur_map = if cur_mode == "broker_only" {
+        "none_accepted"
+    } else {
+        state
+            .spaces
+            .settings
+            .guard_health
+            .guard_mapping_profile
+            .as_deref()
+            .filter(|p| !p.trim().is_empty() && *p != "unverified" && *p != "none_accepted")
+            .unwrap_or("unleash.guard_mapping.approval_v1")
+    };
+    let default_fallback = if cur_mode == "guard_optional" {
+        "policy.local.fallback.v1"
+    } else {
+        ""
+    };
     CommandSpec {
         summary: "Configurer AI-Guard (mode, transport, endpoint, SecretRef et mapping)",
         project_id: None,
@@ -4813,8 +5147,8 @@ fn spec_configure_guard(state: &TuiState, lineage: Uuid) -> CommandSpec {
                 "transport",
                 "Transport",
                 "none",
-                &["none", "unix_socket", "https_tls", "https_mtls"],
-                "Transport réseau ou socket Unix",
+                &["none", "https_tls", "https_mtls"],
+                "none | https_tls | https_mtls",
             ),
             txt(
                 "endpoint",
@@ -4833,16 +5167,16 @@ fn spec_configure_guard(state: &TuiState, lineage: Uuid) -> CommandSpec {
             txt(
                 "fallback_policy_ref",
                 "Politique de repli",
-                "",
+                default_fallback,
                 false,
-                "Requis si guard_optional",
+                "Requis si guard_optional (policy.local.fallback.v1)",
             ),
             txt(
                 "guard_mapping_profile",
                 "Profil mapping",
                 cur_map,
                 true,
-                "none_accepted ou profil mappé",
+                "none_accepted ou unleash.guard_mapping.approval_v1",
             ),
             txt(
                 "reason",
@@ -5200,7 +5534,7 @@ fn spec_backups(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
         .unwrap_or_else(|_| fallback_uuid_a());
     let manifest_path = selected
         .and_then(|b| b.manifest_path.as_deref())
-        .unwrap_or("backup/manifest.json");
+        .unwrap_or("");
     Some(match op {
         OperationName::RequestBackup => CommandSpec {
             summary: "Déclencher une sauvegarde transactionnelle cohérente du ledger",
@@ -5328,8 +5662,14 @@ fn build_command_envelope_parts(
     let mut aggregate_id = drawer.aggregate_id;
     let mut expected_revision = drawer.expected_revision;
 
-    let _ = payload_overview(op, &map, &mut aggregate_id, project_id, &mut payload)
-        || payload_goals(op, &map, &mut aggregate_id, &mut payload)
+    let _ = payload_overview(
+        op,
+        &map,
+        drawer,
+        &mut aggregate_id,
+        project_id,
+        &mut payload,
+    ) || payload_goals(op, &map, &mut aggregate_id, &mut payload)
         || payload_missions(op, &map, &mut aggregate_id, &mut payload)
         || payload_guided_setup(
             op,
@@ -5382,6 +5722,7 @@ fn build_command_envelope_parts(
 fn payload_overview(
     op: OperationName,
     map: &BTreeMap<&'static str, String>,
+    drawer: &CommandFormState,
     aggregate_id: &mut Uuid,
     project_id: Option<ProjectId>,
     payload: &mut Map<String, Value>,
@@ -5407,7 +5748,7 @@ fn payload_overview(
             );
             payload.insert(
                 String::from("description"),
-                Value::String(str_or(map, "description", "")),
+                Value::String(map.get("description").cloned().unwrap_or_default()),
             );
             payload.insert(
                 String::from("weight"),
@@ -5417,9 +5758,18 @@ fn payload_overview(
                 String::from("primary_root_path"),
                 opt_str(map, "primary_root_path").map_or(Value::Null, Value::String),
             );
-            payload.insert(String::from("sources"), Value::Array(Vec::new()));
-            payload.insert(String::from("repositories"), Value::Array(Vec::new()));
-            payload.insert(String::from("settings_json"), Value::Object(Map::new()));
+            payload.insert(
+                String::from("sources"),
+                Value::Array(drawer.preserved_sources.clone()),
+            );
+            payload.insert(
+                String::from("repositories"),
+                Value::Array(drawer.preserved_repositories.clone()),
+            );
+            payload.insert(
+                String::from("settings_json"),
+                Value::Object(drawer.preserved_settings_json.clone()),
+            );
             if let Some(pid) = project_id {
                 *aggregate_id = pid.as_uuid();
             }
@@ -6819,12 +7169,52 @@ fn payload_connectors(
 ) -> bool {
     match op {
         OperationName::ConnectAccount => {
-            payload.insert(
-                String::from("provider"),
-                Value::String(str_or(map, "provider", "google_drive")),
-            );
-            if let Some(m) = opt_str(map, "auth_mode") {
-                payload.insert(String::from("auth_mode"), Value::String(m));
+            let provider = str_or(map, "provider", "google_drive");
+            let provider = if provider == "onedrive" {
+                String::from("microsoft_graph")
+            } else {
+                provider
+            };
+            payload.insert(String::from("provider"), Value::String(provider.clone()));
+            let raw_auth = opt_str(map, "auth_mode");
+            let is_secret_ref = provider == "notion"
+                || raw_auth
+                    .as_deref()
+                    .is_some_and(|a| canonical_connector_auth_mode(a) == "secret_ref");
+            let secret_ref = opt_str(map, "secret_ref_id");
+            let profile_ref = opt_str(map, "profile_ref");
+            if is_secret_ref {
+                payload.insert(
+                    String::from("auth_mode"),
+                    Value::String(String::from("secret_ref")),
+                );
+                payload.insert(
+                    String::from("client_profile"),
+                    Value::String(String::from("internal_token")),
+                );
+                if let Some(sr) = secret_ref {
+                    payload.insert(String::from("secret_ref_id"), Value::String(sr));
+                }
+            } else {
+                let client_profile = canonical_connector_client_profile(
+                    opt_str(map, "client_profile").as_deref(),
+                    profile_ref.as_deref(),
+                    false,
+                );
+                payload.insert(
+                    String::from("auth_mode"),
+                    Value::String(String::from("oauth_pkce")),
+                );
+                payload.insert(
+                    String::from("client_profile"),
+                    Value::String(String::from(client_profile)),
+                );
+                if client_profile == "bring_your_own"
+                    && let Some(pref) = profile_ref
+                {
+                    payload.insert(String::from("profile_ref"), Value::String(pref));
+                }
+                payload.insert(String::from("pkce"), Value::Bool(true));
             }
         }
         OperationName::CancelAccountConnection => {
@@ -6843,9 +7233,10 @@ fn payload_connectors(
                 String::from("connector_account_id"),
                 Value::String(str_or(map, "account_id", "acc-default")),
             );
-            if op == OperationName::DisconnectAccount
-                && let Some(r) = opt_str(map, "reason")
-            {
+            if op == OperationName::TestConnectorAccount {
+                payload.insert(String::from("bounded_check"), Value::Bool(true));
+                payload.insert(String::from("max_items"), Value::from(10u64));
+            } else if let Some(r) = opt_str(map, "reason") {
                 payload.insert(String::from("reason"), Value::String(r));
             }
         }
@@ -6941,19 +7332,34 @@ fn payload_policy_and_settings(
             );
         }
         OperationName::ConfigureGuard => {
+            let guard_mode = str_or(map, "guard_mode", "broker_only");
+            let fallback_policy_ref = if guard_mode == "guard_optional" {
+                opt_str(map, "fallback_policy_ref")
+                    .or_else(|| Some(String::from("policy.local.fallback.v1")))
+            } else {
+                opt_str(map, "fallback_policy_ref")
+            };
+            let raw_mapping = str_or(map, "guard_mapping_profile", "none_accepted");
+            let guard_mapping_profile = if guard_mode != "broker_only"
+                && matches!(raw_mapping.as_str(), "none_accepted" | "unverified")
+            {
+                String::from("unleash.guard_mapping.approval_v1")
+            } else {
+                raw_mapping
+            };
             payload.insert(
                 String::from("config"),
                 json!({
                     "config_id": "default",
-                    "guard_mode": str_or(map, "guard_mode", "broker_only"),
+                    "guard_mode": guard_mode,
                     "endpoint": opt_str(map, "endpoint"),
                     "transport": str_or(map, "transport", "none"),
                     "secret_ref_id": opt_str(map, "secret_ref_id"),
                     "evaluate_timeout_ms": 2000,
                     "health_check_interval_s": 30,
                     "decision_cache_max_age_s": 300,
-                    "fallback_policy_ref": opt_str(map, "fallback_policy_ref"),
-                    "guard_mapping_profile": str_or(map, "guard_mapping_profile", "none_accepted"),
+                    "fallback_policy_ref": fallback_policy_ref,
+                    "guard_mapping_profile": guard_mapping_profile,
                     "reason": str_or(map, "reason", "Configuration AI-Guard TUI")
                 }),
             );
@@ -7320,6 +7726,11 @@ fn sync_context_after_completed(
         OperationName::SendTerminalInput => {
             state.spaces.terminals.terminal_input_draft.clear();
             let tid = agg.to_string();
+            let sent_seq = envelope
+                .payload
+                .get("input_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
             if let Some(p) = state
                 .spaces
                 .terminals
@@ -7327,7 +7738,7 @@ fn sync_context_after_completed(
                 .iter_mut()
                 .find(|p| p.terminal_id == tid)
             {
-                p.input_seq = p.input_seq.saturating_add(1);
+                p.input_seq = p.input_seq.max(sent_seq).saturating_add(1);
                 p.revision = rev;
             }
         }

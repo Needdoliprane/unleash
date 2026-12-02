@@ -149,10 +149,18 @@ pub struct GuidedSetupDraftState {
     pub completion_criteria: Vec<String>,
     /// Sources sélectionnées.
     pub sources: Vec<String>,
+    /// Paramètres structurés éventuels du template.
+    pub parameters: Option<Map<String, Value>>,
     /// Mode d'exécution guidé (`forbidden`, `supervised`, `dev_workflow`).
     pub mode: String,
     /// Politique modèle (`forbidden` ou `allowed_bounded`).
     pub model_policy: String,
+    /// Profil fournisseur référencé lorsque le modèle est autorisé.
+    pub provider_profile_ref: Option<String>,
+    /// Plafond de budget éventuel en micro-dollars.
+    pub budget_micros: Option<u64>,
+    /// Références de politiques associées.
+    pub policy_refs: Vec<String>,
     /// Empreinte CAS courante lue via `GetGuidedSetupDraft`.
     pub content_hash: Option<String>,
     /// État serveur (`uncreated`, `draft`, `applied`).
@@ -169,6 +177,8 @@ pub struct GuidedSetupDraftState {
     pub missing_prerequisites: Vec<String>,
     /// Empreinte d'aperçu confirmée par un appel explicite à `GetSetupPreview`.
     pub preview_digest: Option<String>,
+    /// Empreinte d'aperçu signalée par `GetGuidedSetupDraft.preview_hash`.
+    pub server_preview_hash: Option<String>,
     /// Détail projeté de `GetSetupPreview`.
     pub preview: Option<GuidedPreviewSummary>,
     /// Dernière erreur structurée ou motif de recouvrement.
@@ -200,8 +210,12 @@ impl GuidedSetupDraftState {
             goal: default_goal,
             completion_criteria: vec![String::from("Livrables vérifiés et preuves enregistrées")],
             sources: default_sources,
+            parameters: None,
             mode: tpl.mode.clone(),
             model_policy: tpl.model_policy.clone(),
+            provider_profile_ref: None,
+            budget_micros: None,
+            policy_refs: Vec::new(),
             content_hash: None,
             draft_state: String::from("uncreated"),
             dirty: false,
@@ -210,6 +224,7 @@ impl GuidedSetupDraftState {
             validation_errors: Vec::new(),
             missing_prerequisites: tpl.missing_prerequisites.clone(),
             preview_digest: None,
+            server_preview_hash: None,
             preview: None,
             last_error: None,
         }
@@ -221,6 +236,7 @@ impl GuidedSetupDraftState {
         self.validation_status = None;
         self.validation_errors.clear();
         self.preview_digest = None;
+        self.server_preview_hash = None;
         self.preview = None;
     }
 
@@ -518,7 +534,7 @@ impl OverviewMetaState {
             }
             BackendUpdate::QueryAnswered {
                 operation, result, ..
-            } => self.project_query(*operation, result),
+            } => self.project_query(*operation, result, transport),
             BackendUpdate::QueryRefused { operation, error }
                 if matches!(
                     operation,
@@ -546,10 +562,16 @@ impl OverviewMetaState {
                         } else if let Some(did) = draft.draft_id {
                             request_guided_draft_read(transport, draft.project_id, did);
                         }
-                        if *operation == OperationName::GetGuidedSetupValidation {
+                        if *operation == OperationName::GetGuidedSetupValidation
+                            || matches!(
+                                error.code,
+                                ErrorCode::RevisionConflict | ErrorCode::StaleFence
+                            )
+                        {
                             draft.invalidate_verification();
                         } else if *operation == OperationName::GetSetupPreview {
                             draft.preview_digest = None;
+                            draft.server_preview_hash = None;
                             draft.preview = None;
                         }
                         draft.last_error = Some(format!(
@@ -629,7 +651,12 @@ impl OverviewMetaState {
         Some(status_line)
     }
 
-    fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
+    fn project_query(
+        &mut self,
+        operation: OperationName,
+        result: &Value,
+        transport: Transport<'_>,
+    ) -> Option<String> {
         match operation {
             OperationName::GetDaemonStatus
             | OperationName::GetHealth
@@ -659,8 +686,10 @@ impl OverviewMetaState {
                     self.load_state = SpaceLoadState::Ready;
                 }
             }
-            OperationName::GetGuidedSetupDraft => self.project_guided_draft(result),
-            OperationName::GetGuidedSetupValidation => self.project_guided_validation(result),
+            OperationName::GetGuidedSetupDraft => self.project_guided_draft(result, transport),
+            OperationName::GetGuidedSetupValidation => {
+                self.project_guided_validation(result, transport);
+            }
             OperationName::GetSetupPreview => self.project_setup_preview(result),
             _ => {}
         }
@@ -888,7 +917,7 @@ impl OverviewMetaState {
         GuidedSetupDraftState::from_template(&tpl, None)
     }
 
-    fn project_guided_draft(&mut self, result: &Value) {
+    fn project_guided_draft(&mut self, result: &Value, transport: Transport<'_>) {
         let Some(did_str) = result.get("draft_id").and_then(Value::as_str) else {
             return;
         };
@@ -914,57 +943,42 @@ impl OverviewMetaState {
             .or_else(|| self.draft_cache.get(&did).cloned())
             .unwrap_or_else(|| self.build_template_fallback(&template_id));
 
+        let prev_content_hash = server_draft.content_hash.clone();
+        let prev_revision = server_draft.expected_revision;
         server_draft.draft_id = Some(did);
         server_draft.template_id = template_id;
-        if let Some(name) = result.get("name").and_then(Value::as_str) {
-            server_draft.name = sanitize_single_line(name);
-        }
-        if let Some(goal) = result.get("goal").and_then(Value::as_str) {
-            server_draft.goal = sanitize_single_line(goal);
-        }
-        if let Some(arr) = result.get("completion_criteria").and_then(Value::as_array) {
-            let parsed: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(sanitize_single_line)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !parsed.is_empty() {
-                server_draft.completion_criteria = parsed;
-            }
-        }
-        if let Some(arr) = result.get("sources").and_then(Value::as_array) {
-            server_draft.sources = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(sanitize_single_line)
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        if let Some(mp) = result.get("model_policy").and_then(Value::as_str) {
-            server_draft.model_policy = sanitize_single_line(mp);
-        }
-        if let Some(mode) = result.get("mode").and_then(Value::as_str) {
-            server_draft.mode = sanitize_single_line(mode);
-        }
-        if let Some(pid) = result
-            .get("project_id")
+        merge_guided_draft_fields(&mut server_draft, result, template_ver);
+
+        let validation_receipt_id = result
+            .get("validation_receipt_id")
             .and_then(Value::as_str)
-            .and_then(|s| s.parse::<Uuid>().ok())
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty());
+        let server_preview_hash = result
+            .get("preview_hash")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty());
+        let content_changed = prev_content_hash
+            .as_deref()
+            .zip(server_draft.content_hash.as_deref())
+            .is_some_and(|(a, b)| a != b);
+        let explicitly_unvalidated = result
+            .get("validation_receipt_id")
+            .is_some_and(Value::is_null)
+            && prev_revision != server_draft.expected_revision;
+        if content_changed || explicitly_unvalidated {
+            server_draft.invalidate_verification();
+        }
+        server_draft
+            .server_preview_hash
+            .clone_from(&server_preview_hash);
+        if let Some(ref prev_dig) = server_draft.preview_digest
+            && server_preview_hash.as_deref() != Some(prev_dig.as_str())
+            && result.get("preview_hash").is_some()
         {
-            server_draft.project_id = Some(ProjectId::from_uuid(pid));
-        }
-        if let Some(tv) = template_ver {
-            server_draft.template_version_id = Some(tv);
-        }
-        if let Some(ch) = result.get("content_hash").and_then(Value::as_str) {
-            server_draft.content_hash = Some(sanitize_single_line(ch));
-        }
-        if let Some(st) = result.get("state").and_then(Value::as_str) {
-            server_draft.draft_state = sanitize_single_line(st);
-        }
-        if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
-            server_draft.expected_revision = Revision::new(rev);
+            server_draft.preview_digest = None;
+            server_draft.preview = None;
         }
         server_draft.dirty = false;
 
@@ -975,14 +989,21 @@ impl OverviewMetaState {
         if local_dirty {
             self.server_draft_conflict = Some(server_draft);
         } else {
+            let needs_validation_read =
+                validation_receipt_id.is_some() && server_draft.validation_id.is_none();
+            let draft_proj = server_draft.project_id;
+            let draft_rev = server_draft.expected_revision;
             self.server_draft_conflict = None;
             self.draft_cache.insert(did, server_draft.clone());
             self.guided_draft = Some(server_draft);
+            if needs_validation_read {
+                request_guided_validation_read(transport, draft_proj, did, draft_rev);
+            }
         }
         self.load_state = SpaceLoadState::Ready;
     }
 
-    fn project_guided_validation(&mut self, result: &Value) {
+    fn project_guided_validation(&mut self, result: &Value, transport: Transport<'_>) {
         let Some(draft) = self.guided_draft.as_mut() else {
             return;
         };
@@ -1033,12 +1054,47 @@ impl OverviewMetaState {
             errors.push(format!("Prérequis manquants: {}", missing.join(", ")));
         }
         draft.validation_errors = errors;
-        // Important : `GetGuidedSetupValidation` ne remplit JAMAIS `preview_digest` ; l'utilisateur
-        // doit explicitement invoquer `GetSetupPreview` ('p') avant `ApplyGuidedSetup`.
-        draft.preview_digest = None;
-        draft.preview = None;
+        // Important : `GetGuidedSetupValidation` ne crée JAMAIS un `preview` à lui seul ;
+        // on ne conserve un aperçu existant que si son digest coïncide toujours.
+        let resp_preview_dig = result
+            .get("preview_digest")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
+        let preview_matches = draft.preview.as_ref().is_some_and(|p| {
+            resp_preview_dig
+                .as_deref()
+                .or(draft.server_preview_hash.as_deref())
+                .is_some_and(|expected| expected == p.preview_digest)
+        });
+        if preview_matches {
+            draft.preview_digest = draft.preview.as_ref().map(|p| p.preview_digest.clone());
+        } else {
+            draft.preview_digest = None;
+            draft.preview = None;
+        }
         if status.as_deref() == Some("valid") {
             draft.last_error = None;
+            if draft.preview.is_none()
+                && draft.server_preview_hash.is_some()
+                && let Some(did) = draft.draft_id
+            {
+                let mut q = Map::new();
+                q.insert(String::from("draft_id"), Value::String(did.to_string()));
+                q.insert(
+                    String::from("template_id"),
+                    Value::String(draft.template_id.clone()),
+                );
+                q.insert(
+                    String::from("draft_revision"),
+                    Value::from(draft.expected_revision.as_u64()),
+                );
+                let _ = request_query(
+                    transport,
+                    OperationName::GetSetupPreview,
+                    draft.project_id,
+                    q,
+                );
+            }
         } else {
             draft.last_error = Some(format!(
                 "Validation {} — corriger puis re-valider ('t') et prévisualiser ('p')",
@@ -1065,6 +1121,7 @@ impl OverviewMetaState {
         };
         let clean_digest = sanitize_single_line(digest);
         draft.preview_digest = Some(clean_digest.clone());
+        draft.server_preview_hash = Some(clean_digest.clone());
         let str_vec = |key: &str| -> Vec<String> {
             result
                 .get(key)
@@ -1235,7 +1292,10 @@ fn apply_refused_guided_command(
     let stale_validation = matches!(
         error.reason_code,
         Some(ReasonCode::ValidationMissing | ReasonCode::AppliedDraftConflict)
-    ) || error.code == ErrorCode::RevisionConflict
+    ) || matches!(
+        error.code,
+        ErrorCode::RevisionConflict | ErrorCode::StaleFence
+    ) || op == OperationName::ValidateGuidedSetup.as_str()
         || op == OperationName::ApplyGuidedSetup.as_str();
     if stale_validation {
         draft.invalidate_verification();
@@ -1268,6 +1328,110 @@ pub(crate) fn request_guided_draft_read(
         project_id,
         payload,
     );
+}
+
+fn request_guided_validation_read(
+    transport: Transport<'_>,
+    project_id: Option<ProjectId>,
+    draft_id: Uuid,
+    draft_revision: Revision,
+) {
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("draft_id"),
+        Value::String(draft_id.to_string()),
+    );
+    payload.insert(
+        String::from("draft_revision"),
+        Value::from(draft_revision.as_u64()),
+    );
+    let _ = request_query(
+        transport,
+        OperationName::GetGuidedSetupValidation,
+        project_id,
+        payload,
+    );
+}
+
+fn merge_guided_draft_fields(
+    server_draft: &mut GuidedSetupDraftState,
+    result: &Value,
+    template_ver: Option<String>,
+) {
+    if let Some(name) = result.get("name").and_then(Value::as_str) {
+        server_draft.name = sanitize_single_line(name);
+    }
+    if let Some(goal) = result.get("goal").and_then(Value::as_str) {
+        server_draft.goal = sanitize_single_line(goal);
+    }
+    if let Some(arr) = result.get("completion_criteria").and_then(Value::as_array) {
+        let parsed: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parsed.is_empty() {
+            server_draft.completion_criteria = parsed;
+        }
+    }
+    if let Some(arr) = result.get("sources").and_then(Value::as_array) {
+        server_draft.sources = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(obj) = result.get("parameters").and_then(Value::as_object) {
+        server_draft.parameters = Some(obj.clone());
+    }
+    if let Some(mp) = result.get("model_policy").and_then(Value::as_str) {
+        server_draft.model_policy = sanitize_single_line(mp);
+        if result.get("mode").is_none() {
+            server_draft.mode = if server_draft.model_policy == "forbidden" {
+                String::from("forbidden")
+            } else {
+                String::from("supervised")
+            };
+        }
+    }
+    if let Some(mode) = result.get("mode").and_then(Value::as_str) {
+        server_draft.mode = sanitize_single_line(mode);
+    }
+    if let Some(pref) = result.get("provider_profile_ref").and_then(Value::as_str) {
+        server_draft.provider_profile_ref = Some(sanitize_single_line(pref));
+    }
+    if let Some(budget) = result.get("budget_micros").and_then(Value::as_u64) {
+        server_draft.budget_micros = Some(budget);
+    }
+    if let Some(arr) = result.get("policy_refs").and_then(Value::as_array) {
+        server_draft.policy_refs = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(pid) = result
+        .get("project_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Uuid>().ok())
+    {
+        server_draft.project_id = Some(ProjectId::from_uuid(pid));
+    }
+    if let Some(tv) = template_ver {
+        server_draft.template_version_id = Some(tv);
+    }
+    if let Some(ch) = result.get("content_hash").and_then(Value::as_str) {
+        server_draft.content_hash = Some(sanitize_single_line(ch));
+    }
+    if let Some(st) = result.get("state").and_then(Value::as_str) {
+        server_draft.draft_state = sanitize_single_line(st);
+    }
+    if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
+        server_draft.expected_revision = Revision::new(rev);
+    }
 }
 
 fn handle_dashboard_key(state: &mut TuiState, code: KeyCode, transport: Transport<'_>) -> KeyFlow {
@@ -1518,6 +1682,21 @@ fn queue_create_guided_draft(state: &mut TuiState) {
         String::from("model_policy"),
         Value::String(draft.model_policy),
     );
+    if let Some(params) = draft.parameters {
+        payload.insert(String::from("parameters"), Value::Object(params));
+    }
+    if let Some(pref) = draft.provider_profile_ref {
+        payload.insert(String::from("provider_profile_ref"), Value::String(pref));
+    }
+    if let Some(budget) = draft.budget_micros {
+        payload.insert(String::from("budget_micros"), Value::from(budget));
+    }
+    if !draft.policy_refs.is_empty() {
+        payload.insert(
+            String::from("policy_refs"),
+            Value::Array(draft.policy_refs.into_iter().map(Value::String).collect()),
+        );
+    }
 
     let confirm = PendingConfirmation::new(
         OperationName::CreateGuidedSetupDraft,
@@ -1593,6 +1772,21 @@ fn queue_save_guided_draft(state: &mut TuiState) {
         String::from("model_policy"),
         Value::String(draft.model_policy),
     );
+    if let Some(params) = draft.parameters {
+        payload.insert(String::from("parameters"), Value::Object(params));
+    }
+    if let Some(pref) = draft.provider_profile_ref {
+        payload.insert(String::from("provider_profile_ref"), Value::String(pref));
+    }
+    if let Some(budget) = draft.budget_micros {
+        payload.insert(String::from("budget_micros"), Value::from(budget));
+    }
+    if !draft.policy_refs.is_empty() {
+        payload.insert(
+            String::from("policy_refs"),
+            Value::Array(draft.policy_refs.into_iter().map(Value::String).collect()),
+        );
+    }
 
     let confirm = PendingConfirmation::new(
         OperationName::SaveGuidedSetupDraft,

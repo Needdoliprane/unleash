@@ -38,6 +38,14 @@ pub struct ProjectDetailMeta {
     pub weight: i64,
     /// Racine locale principale optionnelle.
     pub primary_root_path: Option<String>,
+    /// Sources déclarées conservées depuis `GetProject`.
+    pub sources: Vec<Value>,
+    /// Dépôts Git associés conservés depuis `GetProject`.
+    pub repositories: Vec<Value>,
+    /// Paramètres JSON structurés conservés depuis `GetProject`.
+    pub settings_json: serde_json::Map<String, Value>,
+    /// Vrai lorsque ces métadonnées proviennent d'une lecture complète `GetProject`.
+    pub hydrated_from_get_project: bool,
 }
 
 impl Default for ProjectDetailMeta {
@@ -46,6 +54,10 @@ impl Default for ProjectDetailMeta {
             description: String::new(),
             weight: 5,
             primary_root_path: None,
+            sources: Vec::new(),
+            repositories: Vec::new(),
+            settings_json: serde_json::Map::new(),
+            hydrated_from_get_project: false,
         }
     }
 }
@@ -314,8 +326,65 @@ impl<'a> Fields<'a> {
     }
 }
 
+fn normalize_project_sources(value: &Value) -> Vec<Value> {
+    value
+        .get("sources")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let kind = item.get("kind").and_then(Value::as_str)?;
+                    let path_or_uri = item.get("path_or_uri").and_then(Value::as_str)?;
+                    let label = item
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or(path_or_uri);
+                    let read_only = item
+                        .get("read_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Some(serde_json::json!({
+                        "kind": kind,
+                        "path_or_uri": path_or_uri,
+                        "label": label,
+                        "read_only": read_only,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn normalize_project_repositories(value: &Value) -> Vec<Value> {
+    value
+        .get("repositories")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let repo_id = item.get("repo_id").and_then(Value::as_str)?;
+                    let root_path = item
+                        .get("root_path")
+                        .or_else(|| item.get("local_path"))
+                        .and_then(Value::as_str)?;
+                    let default_branch = item
+                        .get("default_branch")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    Some(serde_json::json!({
+                        "repo_id": repo_id,
+                        "root_path": root_path,
+                        "default_branch": default_branch,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn read_project_with_meta(
     value: &Value,
+    from_get_project: bool,
 ) -> Result<(ProjectEntry, Option<ProjectDetailMeta>), UnreadableResponse> {
     let fields = Fields::new("un projet", value)?;
     let entry = ProjectEntry {
@@ -324,9 +393,13 @@ fn read_project_with_meta(
         state: sanitize_single_line(fields.optional_text("state").unwrap_or("active")),
         revision: Revision::new(fields.number("revision")?),
     };
-    let has_meta = value.get("description").is_some()
+    let has_meta = from_get_project
+        || value.get("description").is_some()
         || value.get("weight").is_some()
-        || value.get("primary_root_path").is_some();
+        || value.get("primary_root_path").is_some()
+        || value.get("sources").is_some()
+        || value.get("repositories").is_some()
+        || value.get("settings_json").is_some();
     let meta = has_meta.then(|| ProjectDetailMeta {
         description: value
             .get("description")
@@ -342,6 +415,14 @@ fn read_project_with_meta(
             .and_then(Value::as_str)
             .map(sanitize_single_line)
             .filter(|s| !s.is_empty()),
+        sources: normalize_project_sources(value),
+        repositories: normalize_project_repositories(value),
+        settings_json: value
+            .get("settings_json")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+        hydrated_from_get_project: from_get_project,
     });
     Ok((entry, meta))
 }
@@ -362,7 +443,7 @@ fn read_snapshot(result: &Value) -> Result<Snapshot, UnreadableResponse> {
     let mut projects = Vec::new();
     let mut project_details = Vec::new();
     for item in fields.array("projects")? {
-        let (entry, meta) = read_project_with_meta(item)?;
+        let (entry, meta) = read_project_with_meta(item, false)?;
         if let Some(m) = meta {
             project_details.push((entry.project_id, m));
         }
@@ -389,7 +470,7 @@ fn read_projects(
         kind: "la liste des projets",
         field: "(liste)",
     })? {
-        let (entry, meta) = read_project_with_meta(item)?;
+        let (entry, meta) = read_project_with_meta(item, false)?;
         if let Some(m) = meta {
             details.push((entry.project_id, m));
         }
@@ -438,11 +519,23 @@ fn reconcile_selections(ov: &mut OverviewState) {
     }
 }
 
+fn merge_project_meta(ov: &mut OverviewState, pid: ProjectId, incoming: ProjectDetailMeta) {
+    if !incoming.hydrated_from_get_project
+        && ov
+            .project_details
+            .get(&pid)
+            .is_some_and(|existing| existing.hydrated_from_get_project)
+    {
+        return;
+    }
+    ov.project_details.insert(pid, incoming);
+}
+
 /// Intègre un instantané lu : missions remplacées, projets mis à jour ou complétés.
 fn project_snapshot(ov: &mut OverviewState, snapshot: Snapshot, watermark: Option<EventCursor>) {
     ov.missions = snapshot.missions;
     for (pid, meta) in snapshot.project_details {
-        ov.project_details.insert(pid, meta);
+        merge_project_meta(ov, pid, meta);
     }
     for read in snapshot.projects {
         match ov
@@ -466,7 +559,7 @@ fn project_projects(
 ) {
     ov.projects = projects;
     for (pid, meta) in details {
-        ov.project_details.insert(pid, meta);
+        merge_project_meta(ov, pid, meta);
     }
     ov.watermark = watermark;
     reconcile_selections(ov);
@@ -497,9 +590,9 @@ fn answer(
     let projection = if operation == OperationName::GetStateSnapshot {
         read_snapshot(result).map(|snapshot| project_snapshot(ov, snapshot, watermark))
     } else if operation == OperationName::GetProject {
-        read_project_with_meta(result).map(|(entry, meta)| {
+        read_project_with_meta(result, true).map(|(entry, meta)| {
             if let Some(m) = meta {
-                ov.project_details.insert(entry.project_id, m);
+                merge_project_meta(ov, entry.project_id, m);
             }
             if let Some(known) = ov
                 .projects
@@ -937,22 +1030,22 @@ pub(super) fn handle_navigation_key(
             KeyFlow::Handled
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            step_overview_selection(state, true);
+            step_overview_selection(state, true, transport);
             KeyFlow::Handled
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            step_overview_selection(state, false);
+            step_overview_selection(state, false, transport);
             KeyFlow::Handled
         }
         KeyCode::Char('p') => request(state, MissionAction::Pause, transport),
         KeyCode::Char('c') => open_overview_command_drawer(state, OperationName::CreateProject),
         KeyCode::Char('G') => open_overview_command_drawer(state, OperationName::CreateGoal),
-        KeyCode::Char('e' | 'E') => open_contextual_revise(state),
+        KeyCode::Char('e' | 'E') => open_contextual_revise(state, transport),
         _ => KeyFlow::Unhandled,
     }
 }
 
-fn step_overview_selection(state: &mut TuiState, down: bool) {
+fn step_overview_selection(state: &mut TuiState, down: bool, transport: Transport<'_>) {
     let filter = state.filter_query.as_str();
     let ov = &mut state.spaces.overview;
     match ov.pane {
@@ -964,8 +1057,8 @@ fn step_overview_selection(state: &mut TuiState, down: bool) {
             if ids.is_empty() {
                 return;
             }
-            let cur = ov
-                .selected_project
+            let prev = ov.selected_project;
+            let cur = prev
                 .and_then(|id| ids.iter().position(|x| *x == id))
                 .unwrap_or(0);
             let next = if down {
@@ -975,6 +1068,21 @@ fn step_overview_selection(state: &mut TuiState, down: bool) {
             };
             ov.selected_project = ids.get(next).copied();
             reconcile_selections(ov);
+            if let Some(pid) = ov.selected_project
+                && matches!(state.connection, ConnectionBanner::Connected { .. })
+                && (prev != Some(pid)
+                    || !ov
+                        .project_details
+                        .get(&pid)
+                        .is_some_and(|m| m.hydrated_from_get_project))
+            {
+                let _ = crate::spaces::theme::request_query(
+                    transport,
+                    OperationName::GetProject,
+                    Some(pid),
+                    serde_json::Map::new(),
+                );
+            }
         }
         OverviewPane::Missions => {
             let ids: Vec<MissionId> = visible_missions(ov, filter)
@@ -998,7 +1106,7 @@ fn step_overview_selection(state: &mut TuiState, down: bool) {
     }
 }
 
-fn open_contextual_revise(state: &mut TuiState) -> KeyFlow {
+fn open_contextual_revise(state: &mut TuiState, transport: Transport<'_>) -> KeyFlow {
     let op = match state.spaces.overview.pane {
         OverviewPane::Projects => OperationName::ReviseProject,
         OverviewPane::Missions => {
@@ -1023,6 +1131,17 @@ fn open_contextual_revise(state: &mut TuiState) -> KeyFlow {
             }
         }
     };
+    if op == OperationName::ReviseProject
+        && let Some(pid) = state.spaces.overview.selected_project
+        && matches!(state.connection, ConnectionBanner::Connected { .. })
+    {
+        let _ = crate::spaces::theme::request_query(
+            transport,
+            OperationName::GetProject,
+            Some(pid),
+            serde_json::Map::new(),
+        );
+    }
     open_overview_command_drawer(state, op)
 }
 

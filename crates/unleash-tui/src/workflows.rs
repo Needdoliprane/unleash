@@ -329,6 +329,7 @@ impl Workflows {
             .as_ref()
             .and_then(|p| p.detail.as_ref().map(|d| d.id));
         let mut grouped: BTreeMap<RunId, Vec<RunEventEntry>> = BTreeMap::new();
+        let mut latest_costs: BTreeMap<RunId, (u64, String)> = BTreeMap::new();
         for ev in arr {
             let target_rid = ev
                 .get("aggregate_id")
@@ -356,19 +357,9 @@ impl Workflows {
                 .get("payload")
                 .and_then(|p| p.get("cost_summary"))
                 .and_then(Value::as_str)
+                && latest_costs.get(&rid).is_none_or(|(s, _)| seq >= *s)
             {
-                let entry = self
-                    .run_meta_cache
-                    .entry(rid)
-                    .or_insert_with(|| RunDetailMeta {
-                        state: String::from("inconnu"),
-                        mission_id: String::from("-"),
-                        version: String::from("-"),
-                        cost_summary: None,
-                        last_observation: None,
-                        events: Vec::new(),
-                    });
-                entry.cost_summary = Some(sanitize_single_line(cost));
+                latest_costs.insert(rid, (seq, sanitize_single_line(cost)));
             }
             grouped.entry(rid).or_default().push(RunEventEntry {
                 sequence: seq,
@@ -376,8 +367,23 @@ impl Workflows {
                 summary,
             });
         }
-        for (rid, evs) in grouped {
-            let last_obs = evs.last().map(|e| {
+        for (rid, (_, cost)) in latest_costs {
+            let entry = self
+                .run_meta_cache
+                .entry(rid)
+                .or_insert_with(|| RunDetailMeta {
+                    state: String::from("inconnu"),
+                    mission_id: String::from("-"),
+                    version: String::from("-"),
+                    cost_summary: None,
+                    last_observation: None,
+                    events: Vec::new(),
+                });
+            entry.cost_summary = Some(cost);
+        }
+        for (rid, mut evs) in grouped {
+            evs.sort_by_key(|e| std::cmp::Reverse(e.sequence));
+            let last_obs = evs.iter().max_by_key(|e| e.sequence).map(|e| {
                 if e.summary.is_empty() {
                     e.event_type.clone()
                 } else {

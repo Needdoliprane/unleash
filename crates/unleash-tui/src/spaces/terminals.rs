@@ -230,6 +230,8 @@ pub struct TerminalsState {
     pub approvals: Vec<ApprovalItem>,
     /// Sélection dans `approvals`.
     pub selected_approval: usize,
+    /// Vrai lorsque la navigation verticale cible la liste des approbations plutôt que `uncertain_actions`.
+    pub approval_focus: bool,
     /// Actions en état `OutcomeUnknown` attendant réconciliation explicite.
     pub uncertain_actions: Vec<UncertainActionEntry>,
     /// Sélection dans `uncertain_actions`.
@@ -418,6 +420,14 @@ impl TerminalsState {
                 open_selected_approval_form(state);
                 KeyFlow::Handled
             }
+            KeyCode::Char('{') => {
+                cycle_selected_approval(state, false);
+                KeyFlow::Handled
+            }
+            KeyCode::Char('}') => {
+                cycle_selected_approval(state, true);
+                KeyFlow::Handled
+            }
             KeyCode::Char('I') => {
                 open_terminal_input_form(state);
                 KeyFlow::Handled
@@ -520,31 +530,14 @@ impl TerminalsState {
             return None;
         }
         let status_out = tracked.status_line();
+        let outcome = tracked.outcome.clone();
+        let sent_seq = tracked
+            .envelope
+            .payload
+            .get("input_seq")
+            .and_then(Value::as_u64);
         if tracked_op == OperationName::SendTerminalInput.as_str() {
-            match &tracked.outcome {
-                CommandOutcome::Receipted(receipt) if receipt.state == ReceiptState::Completed => {
-                    self.pending_sent_input = None;
-                    self.terminal_input_draft.clear();
-                }
-                CommandOutcome::Receipted(receipt)
-                    if matches!(
-                        receipt.state,
-                        ReceiptState::Blocked | ReceiptState::Rejected
-                    ) =>
-                {
-                    if let Some(bytes) = self.pending_sent_input.take() {
-                        self.terminal_input_draft = String::from_utf8_lossy(&bytes).into_owned();
-                    }
-                }
-                CommandOutcome::Refused(_)
-                | CommandOutcome::NotSent { .. }
-                | CommandOutcome::OutcomeUnknown { .. } => {
-                    if let Some(bytes) = self.pending_sent_input.take() {
-                        self.terminal_input_draft = String::from_utf8_lossy(&bytes).into_owned();
-                    }
-                }
-                _ => {}
-            }
+            self.settle_pending_terminal_input(&outcome, sent_seq);
         }
         let is_reconcile_op = matches!(
             tracked_op.as_str(),
@@ -572,6 +565,39 @@ impl TerminalsState {
             );
         }
         Some(status_out)
+    }
+
+    fn settle_pending_terminal_input(&mut self, outcome: &CommandOutcome, sent_seq: Option<u64>) {
+        match outcome {
+            CommandOutcome::Receipted(receipt) if receipt.state == ReceiptState::Completed => {
+                self.pending_sent_input = None;
+                self.terminal_input_draft.clear();
+                let tid = receipt.aggregate_id.to_string();
+                let seq = sent_seq.unwrap_or(1);
+                if let Some(p) = self.processes.iter_mut().find(|p| p.terminal_id == tid) {
+                    p.input_seq = p.input_seq.max(seq).saturating_add(1);
+                    p.revision = receipt.new_revision;
+                }
+            }
+            CommandOutcome::Receipted(receipt)
+                if matches!(
+                    receipt.state,
+                    ReceiptState::Blocked | ReceiptState::Rejected
+                ) =>
+            {
+                if let Some(bytes) = self.pending_sent_input.take() {
+                    self.terminal_input_draft = String::from_utf8_lossy(&bytes).into_owned();
+                }
+            }
+            CommandOutcome::Refused(_)
+            | CommandOutcome::NotSent { .. }
+            | CommandOutcome::OutcomeUnknown { .. } => {
+                if let Some(bytes) = self.pending_sent_input.take() {
+                    self.terminal_input_draft = String::from_utf8_lossy(&bytes).into_owned();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn update_reconciling_items(
@@ -701,6 +727,7 @@ impl TerminalsState {
         let Some(arr) = result.get("items").and_then(Value::as_array) else {
             return;
         };
+        let mut latest_cost: Option<(u64, String)> = None;
         self.timeline_events = arr
             .iter()
             .map(|ev| {
@@ -730,8 +757,9 @@ impl TerminalsState {
                     .get("payload")
                     .and_then(|p| p.get("cost_summary"))
                     .and_then(Value::as_str)
+                    && latest_cost.as_ref().is_none_or(|(s, _)| seq >= *s)
                 {
-                    self.cost_summary = Some(sanitize_single_line(cost));
+                    latest_cost = Some((seq, sanitize_single_line(cost)));
                 }
                 ActivityEventEntry {
                     sequence: seq,
@@ -742,7 +770,12 @@ impl TerminalsState {
                 }
             })
             .collect();
-        if let Some(latest) = self.timeline_events.last() {
+        if let Some((_, cost)) = latest_cost {
+            self.cost_summary = Some(cost);
+        }
+        self.timeline_events
+            .sort_by_key(|ev| std::cmp::Reverse(ev.sequence));
+        if let Some(latest) = self.timeline_events.iter().max_by_key(|e| e.sequence) {
             self.last_observation = Some(if latest.summary.is_empty() {
                 latest.event_type.clone()
             } else {
@@ -792,6 +825,7 @@ impl TerminalsState {
             .uncertain_actions
             .get(self.selected_uncertain)
             .map(|u| u.action_id.clone());
+        let mut seen_approval_ids = Vec::with_capacity(arr.len());
         for item in arr {
             let id = item
                 .get("action_id")
@@ -828,6 +862,7 @@ impl TerminalsState {
                 || allowed_approval
             {
                 let approval = parse_approval_item(item, id, proj, reason, rev);
+                seen_approval_ids.push(approval.action_id.clone());
                 if let Some(existing) = self
                     .approvals
                     .iter_mut()
@@ -858,6 +893,11 @@ impl TerminalsState {
                 strategy,
                 dispatch_id,
             );
+        }
+        self.approvals
+            .retain(|a| seen_approval_ids.contains(&a.action_id));
+        if self.approvals.is_empty() {
+            self.approval_focus = false;
         }
         self.selected_approval = prev_approval_id
             .and_then(|id| self.approvals.iter().position(|a| a.action_id == id))
@@ -915,61 +955,7 @@ impl TerminalsState {
         self.processes = arr
             .iter()
             .enumerate()
-            .map(|(i, item)| {
-                let run_uuid = item
-                    .get("process_run_uuid")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| format!("proc-{i}"), sanitize_single_line);
-                let terminal_id = item
-                    .get("terminal_id")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| run_uuid.clone(), sanitize_single_line);
-                let state = match (
-                    item.get("process_state").and_then(Value::as_str),
-                    item.get("terminal_state").and_then(Value::as_str),
-                ) {
-                    (Some(p), Some(t)) => sanitize_single_line(&format!("{p}/{t}")),
-                    _ => item
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("unknown"), sanitize_single_line),
-                };
-                let rev = item
-                    .get("control_revision")
-                    .or_else(|| item.get("revision"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let input_seq = item
-                    .get("input_seq")
-                    .and_then(Value::as_u64)
-                    .or_else(|| prev_seqs.get(&terminal_id).copied())
-                    .unwrap_or(1);
-                TerminalProcessEntry {
-                    terminal_id,
-                    process_run_uuid: run_uuid,
-                    project_id: item
-                        .get("project_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| s.parse::<ProjectId>().ok()),
-                    generation: item.get("generation").and_then(Value::as_u64).unwrap_or(1),
-                    state,
-                    lease_state: item
-                        .get("lease_state")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("none"), sanitize_single_line),
-                    lease_id: item
-                        .get("lease_id")
-                        .and_then(Value::as_str)
-                        .map(sanitize_single_line),
-                    fence: item.get("fence").and_then(Value::as_u64).unwrap_or(0),
-                    worktree: item
-                        .get("worktree")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| String::from("."), sanitize_single_line),
-                    revision: Revision::new(rev),
-                    input_seq,
-                }
-            })
+            .map(|(i, item)| parse_terminal_process_entry(i, item, &prev_seqs))
             .collect();
         self.selected_process = prev_id
             .and_then(|id| self.processes.iter().position(|p| p.terminal_id == id))
@@ -982,6 +968,76 @@ impl TerminalsState {
         } else {
             SpaceLoadState::Ready
         };
+    }
+}
+
+fn parse_terminal_process_entry(
+    i: usize,
+    item: &Value,
+    prev_seqs: &std::collections::BTreeMap<String, u64>,
+) -> TerminalProcessEntry {
+    let run_uuid = item
+        .get("process_run_uuid")
+        .and_then(Value::as_str)
+        .map_or_else(|| format!("proc-{i}"), sanitize_single_line);
+    let terminal_id = item
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .map_or_else(|| run_uuid.clone(), sanitize_single_line);
+    let state = match (
+        item.get("process_state").and_then(Value::as_str),
+        item.get("terminal_state").and_then(Value::as_str),
+    ) {
+        (Some(p), Some(t)) => sanitize_single_line(&format!("{p}/{t}")),
+        _ => item
+            .get("state")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("unknown"), sanitize_single_line),
+    };
+    let rev = item
+        .get("control_revision")
+        .or_else(|| item.get("revision"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let input_seq = item
+        .get("next_input_seq")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            item.get("input_seq")
+                .and_then(Value::as_u64)
+                .map(|s| s.saturating_add(1))
+        })
+        .or_else(|| prev_seqs.get(&terminal_id).copied())
+        .unwrap_or(1);
+    let fence = item
+        .get("resource_fence")
+        .or_else(|| item.get("fence"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    TerminalProcessEntry {
+        terminal_id,
+        process_run_uuid: run_uuid,
+        project_id: item
+            .get("project_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<ProjectId>().ok()),
+        generation: item.get("generation").and_then(Value::as_u64).unwrap_or(1),
+        state,
+        lease_state: item
+            .get("lease_state")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("none"), sanitize_single_line),
+        lease_id: item
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line),
+        fence,
+        worktree: item
+            .get("worktree")
+            .and_then(Value::as_str)
+            .map_or_else(|| String::from("."), sanitize_single_line),
+        revision: Revision::new(rev),
+        input_seq,
     }
 }
 
@@ -1009,14 +1065,6 @@ fn apply_confirmation_side_effect(state: &mut TuiState, tag: &str) {
                     .as_bytes()
                     .to_vec(),
             );
-        }
-        if let Some(proc_entry) = state
-            .spaces
-            .terminals
-            .processes
-            .get_mut(state.spaces.terminals.selected_process)
-        {
-            proc_entry.input_seq = proc_entry.input_seq.saturating_add(1);
         }
     }
 }
@@ -1076,7 +1124,25 @@ fn move_terminals_selection(term: &mut TerminalsState, down: bool) {
         }
         TerminalsPane::ReconciliationAndBackups => {
             if term.uncertain_actions.is_empty() {
+                term.approval_focus = !term.approvals.is_empty();
                 move_index(&mut term.selected_approval, term.approvals.len(), down);
+            } else if term.approvals.is_empty() {
+                term.approval_focus = false;
+                move_index(
+                    &mut term.selected_uncertain,
+                    term.uncertain_actions.len(),
+                    down,
+                );
+            } else if term.approval_focus {
+                if !down && term.selected_approval == 0 {
+                    term.approval_focus = false;
+                    term.selected_uncertain = term.uncertain_actions.len().saturating_sub(1);
+                } else {
+                    move_index(&mut term.selected_approval, term.approvals.len(), down);
+                }
+            } else if down && term.selected_uncertain + 1 >= term.uncertain_actions.len() {
+                term.approval_focus = true;
+                term.selected_approval = 0;
             } else {
                 move_index(
                     &mut term.selected_uncertain,
@@ -1086,6 +1152,30 @@ fn move_terminals_selection(term: &mut TerminalsState, down: bool) {
             }
         }
         TerminalsPane::TimelineAndCheckpoints => {}
+    }
+}
+
+pub(crate) fn cycle_selected_approval(state: &mut TuiState, forward: bool) {
+    let term = &mut state.spaces.terminals;
+    if term.approvals.is_empty() {
+        state.status_line = String::from("Aucune approbation AI-Guard en attente");
+        return;
+    }
+    term.approval_focus = true;
+    let count = term.approvals.len();
+    term.selected_approval = if forward {
+        (term.selected_approval + 1) % count
+    } else {
+        (term.selected_approval + count - 1) % count
+    };
+    if let Some(a) = term.selected_approval_entry() {
+        state.status_line = format!(
+            "Approbation sélectionnée ({}/{}): {} · {}",
+            term.selected_approval + 1,
+            count,
+            a.action_id,
+            a.scope_key
+        );
     }
 }
 

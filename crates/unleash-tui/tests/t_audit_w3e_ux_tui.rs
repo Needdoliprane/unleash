@@ -34,6 +34,7 @@ use unleash_protocol::{
     ReceiptState, RetryClass, RunCoverageStatus, RunListEntry, RunPage, RunPageCoverage,
     RunPurpose,
 };
+use unleash_tui::spaces::command_form::FieldKind;
 use unleash_tui::spaces::parity::TUI_SPACES;
 use unleash_tui::spaces::settings::SettingsPane;
 use unleash_tui::spaces::terminals::TerminalsPane;
@@ -140,18 +141,12 @@ fn connected_state(caps: TerminalCapabilities) -> TuiState {
                     {
                         "project_id": Uuid::from_u128(PROJECT_A).to_string(),
                         "name": "Projet Principal",
-                        "description": "Description actuelle projet",
-                        "weight": 7,
-                        "primary_root_path": "/srv/workspace/principal",
                         "state": "active",
                         "revision": 3
                     },
                     {
                         "project_id": Uuid::from_u128(PROJECT_B).to_string(),
                         "name": "Projet Secondaire",
-                        "description": "Deuxième projet",
-                        "weight": 4,
-                        "primary_root_path": "/srv/workspace/secondaire",
                         "state": "active",
                         "revision": 2
                     }
@@ -314,7 +309,8 @@ fn v1_05_ascii_mode_zero_unicode_box_drawing_preserving_french_business_text() {
                         "state": "running",
                         "lease_state": "held",
                         "lease_id": Uuid::from_u128(0xABCD_0003).to_string(),
-                        "fence": 2,
+                        "resource_fence": 2,
+                        "next_input_seq": 1,
                         "revision": 1
                     }]
                 }),
@@ -725,6 +721,145 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         reload_prompt_screen.contains("Recharger"),
         "une option explicite de rechargement doit être proposée en cas d'édition locale : {reload_prompt_screen}"
     );
+
+    // Cold-resume Q-20 (B1) : instance fraîche sans cache, validation_receipt_id déclenche GetGuidedSetupValidation
+    let mut cold = connected_state(TerminalCapabilities::default());
+    let _ = drain(&mut cmd_rx);
+    let cold_id = Uuid::from_u128(0xFEED_C01D);
+    let cold_val_id = Uuid::from_u128(0xABCD_C01D);
+    apply_backend_update_with_transport(
+        &mut cold,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetOverview,
+            result: json!({
+                "mode": "ready",
+                "active_slots": 0,
+                "configured_limit": 5,
+                "tasks": [],
+                "alerts": [],
+                "guided_setup_drafts": [{
+                    "draft_id": cold_id.to_string(),
+                    "name": "Brouillon froid validé",
+                    "project_id": Uuid::from_u128(PROJECT_A).to_string(),
+                    "template_version_id": "template.reconcile-csv@1",
+                    "state": "draft",
+                    "revision": 4,
+                    "saved_at_ms": 300
+                }]
+            }),
+            watermark: Some(cursor(19)),
+        },
+        transport,
+    );
+    handle_terminal_event(&mut cold, key(KeyCode::Char('g')), transport);
+    handle_terminal_event(&mut cold, key(KeyCode::Tab), transport);
+    handle_terminal_event(&mut cold, key(KeyCode::Enter), transport);
+    let _ = drain(&mut cmd_rx);
+
+    apply_backend_update_with_transport(
+        &mut cold,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetGuidedSetupDraft,
+            result: json!({
+                "draft_id": cold_id.to_string(),
+                "name": "Brouillon froid validé",
+                "project_id": Uuid::from_u128(PROJECT_A).to_string(),
+                "template_version_id": "template.reconcile-csv@1",
+                "content_hash": ALT_DIGEST,
+                "state": "draft",
+                "revision": 4,
+                "validation_receipt_id": ReceiptId::from_u128(0x8888_1111).to_string(),
+                "preview_hash": null,
+                "goal": "Objectif int15 sauvegardé",
+                "sources": ["cold_a.csv", "cold_b.csv"],
+                "completion_criteria": ["Preuve froide ok"]
+            }),
+            watermark: Some(cursor(20)),
+        },
+        transport,
+    );
+    let cold_after_draft = drain(&mut cmd_rx);
+    assert!(
+        cold_after_draft.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::GetGuidedSetupValidation,
+                payload,
+                ..
+            } if payload.get("draft_id").and_then(Value::as_str) == Some(&cold_id.to_string())
+                && payload.get("draft_revision").and_then(Value::as_u64) == Some(4)
+        )),
+        "cold resume avec validation_receipt_id doit interroger GetGuidedSetupValidation : {cold_after_draft:?}"
+    );
+    // Ne JAMAIS confondre validation_receipt_id et validation_id
+    assert!(
+        cold.spaces
+            .overview_meta
+            .guided_draft
+            .as_ref()
+            .unwrap()
+            .validation_id
+            .is_none()
+    );
+    apply_backend_update_with_transport(
+        &mut cold,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetGuidedSetupValidation,
+            result: json!({
+                "validation_id": cold_val_id.to_string(),
+                "draft_id": cold_id.to_string(),
+                "draft_revision": 4,
+                "content_hash": ALT_DIGEST,
+                "template_version_id": "template.reconcile-csv@1",
+                "status": "valid",
+                "diagnostics": [],
+                "missing_prerequisites": []
+            }),
+            watermark: Some(cursor(21)),
+        },
+        transport,
+    );
+    let cold_draft = cold.spaces.overview_meta.guided_draft.as_ref().unwrap();
+    assert_eq!(
+        cold_draft.validation_id.as_deref(),
+        Some(cold_val_id.to_string().as_str())
+    );
+    assert_eq!(cold_draft.goal, "Objectif int15 sauvegardé");
+    assert_eq!(cold_draft.sources, vec!["cold_a.csv", "cold_b.csv"]);
+    render_once(&mut term80, &mut cold).unwrap();
+    let cold_step4 = buffer_text(&term80);
+    assert!(
+        cold_step4.contains("Étape 4/5"),
+        "cold resume validé sans preview doit atteindre Étape 4/5 :\n{cold_step4}"
+    );
+
+    // StaleFence sur ValidateGuidedSetup invalide aussi la vérification précédente
+    handle_terminal_event(&mut cold, key(KeyCode::Char('t')), transport);
+    handle_terminal_event(&mut cold, key(KeyCode::Char('y')), transport);
+    let stale_val_env = next_sent_command(&mut cmd_rx);
+    apply_backend_update_with_transport(
+        &mut cold,
+        BackendUpdate::CommandRefused {
+            command_id: stale_val_env.command_id,
+            error: IpcError::new(
+                ErrorCode::StaleFence,
+                Some(ReasonCode::StaleEpoch),
+                String::from("fence brouillon périmée"),
+                RetryClass::AfterRefresh,
+            )
+            .with_command_id(stale_val_env.command_id),
+        },
+        transport,
+    );
+    assert!(
+        cold.spaces
+            .overview_meta
+            .guided_draft
+            .as_ref()
+            .unwrap()
+            .validation_id
+            .is_none()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -754,8 +889,8 @@ fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedba
                     "state": "running",
                     "lease_state": "none",
                     "lease_id": null,
-                    "fence": 4,
-                    "input_seq": 7,
+                    "resource_fence": 4,
+                    "next_input_seq": 7,
                     "revision": 3
                 }]
             }),
@@ -772,13 +907,13 @@ fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedba
     handle_terminal_event(&mut state, key(KeyCode::Char('w')), transport);
     assert!(drain(&mut cmd_rx).is_empty());
 
-    // 2. Fournir le lease, annuler d'abord 'n', puis envoyer ('w' -> 'y') et refuser côté daemon
+    // 2. Fournir le lease via DiscoverTerminals (`resource_fence`, `input_seq` confirmée = 6, `next_input_seq` = 7)
     apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::QueryAnswered {
-            operation: OperationName::ListProcesses,
+            operation: OperationName::DiscoverTerminals,
             result: json!({
-                "processes": [{
+                "items": [{
                     "terminal_id": term_id.to_string(),
                     "process_run_uuid": proc_run.to_string(),
                     "project_id": Uuid::from_u128(PROJECT_A).to_string(),
@@ -786,8 +921,9 @@ fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedba
                     "state": "running",
                     "lease_state": "held",
                     "lease_id": lease_id.to_string(),
-                    "fence": 4,
-                    "input_seq": 7,
+                    "resource_fence": 4,
+                    "input_seq": 6,
+                    "next_input_seq": 7,
                     "revision": 3
                 }]
             }),
@@ -795,6 +931,8 @@ fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedba
         },
         transport,
     );
+    assert_eq!(state.spaces.terminals.processes[0].fence, 4);
+    assert_eq!(state.spaces.terminals.processes[0].input_seq, 7);
 
     handle_terminal_event(&mut state, key(KeyCode::Char('w')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('n')), transport);
@@ -847,10 +985,15 @@ fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedba
         state.status_line
     );
 
-    // 3. Après refus, ré-émettre 'w' -> 'y' doit toujours contenir la saisie préservée ; puis Completed l'efface
+    // 3. Après refus, input_seq NE doit PAS avoir avancé : ré-émettre 'w' -> 'y' renvoie EXACTEMENT input_seq=7
     handle_terminal_event(&mut state, key(KeyCode::Char('w')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
     let resend_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(
+        resend_env.payload.get("input_seq").and_then(Value::as_u64),
+        Some(7),
+        "après refus, la réémission doit conserver input_seq=7 sans saut prématuré"
+    );
     let resend_bytes: Vec<u8> = resend_env.payload["payload_bytes"]
         .as_array()
         .unwrap()
@@ -882,7 +1025,7 @@ fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedba
         "une fois le reçu Completed obtenu, aucune saisie obsolète ne doit rester en attente"
     );
 
-    // 4. Formulaire SendTerminalInput via palette : respecte `input_seq` et préserve la saisie
+    // 4. Formulaire SendTerminalInput via palette : respecte `input_seq` (avancé à 8 après Completed) et préserve la saisie
     handle_terminal_event(&mut state, ctrl('p'), transport);
     type_str(&mut state, "SendTerminalInput", transport);
     handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
@@ -894,7 +1037,7 @@ fn v1_02_terminal_input_preserved_on_lease_error_and_refusal_with_receipt_feedba
         .iter()
         .find(|f| f.key == "input_seq")
         .expect("le formulaire SendTerminalInput doit exposer input_seq");
-    assert_eq!(seq_field.value, "9");
+    assert_eq!(seq_field.value, "8");
 }
 
 #[test]
@@ -917,7 +1060,11 @@ fn v1_03_backup_selection_validation_status_and_restore_impact_confirmation() {
                 "state": "completed",
                 "action_state": "validated",
                 "manifest_digest": ZERO_DIGEST,
-                "manifest": { "path": "/backups/b1/manifest.json" }
+                "manifest": {
+                    "backup_id": backup_1.to_string(),
+                    "state": "complete",
+                    "coverage": "db_and_objects"
+                }
             }),
             watermark: Some(cursor(30)),
         },
@@ -933,7 +1080,11 @@ fn v1_03_backup_selection_validation_status_and_restore_impact_confirmation() {
                 "state": "completed",
                 "action_state": "pending_validation",
                 "manifest_digest": ALT_DIGEST,
-                "manifest": { "path": "/backups/b2/manifest.json" }
+                "manifest": {
+                    "backup_id": backup_2.to_string(),
+                    "state": "complete",
+                    "coverage": "db_and_objects"
+                }
             }),
             watermark: Some(cursor(31)),
         },
@@ -987,6 +1138,11 @@ fn v1_03_backup_selection_validation_status_and_restore_impact_confirmation() {
     let val_env = next_sent_command(&mut cmd_rx);
     assert_eq!(val_env.aggregate_id, backup_2);
     assert_eq!(val_env.expected_revision, Revision::INITIAL);
+    assert!(
+        !val_env.payload.contains_key("manifest_path"),
+        "ValidateBackup sans manifest.path ne doit pas inventer backup/manifest.json : {:?}",
+        val_env.payload
+    );
     apply_backend_update_with_transport(
         &mut state,
         receipt_with_state(
@@ -1121,8 +1277,50 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         transport,
     );
 
-    // V1-09a : Réviser le projet sélectionné depuis Overview Projets ('e') -> champs pré-remplis + préservation conflit
+    // V1-09a : Réviser le projet sélectionné depuis Overview Projets ('e') -> émet GetProject, hydrate champs & préserve sources/repos/settings_json
+    let _ = drain(&mut cmd_rx);
     handle_terminal_event(&mut state, key(KeyCode::Char('e')), transport);
+    let get_proj_cmds = drain(&mut cmd_rx);
+    assert!(
+        get_proj_cmds.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::GetProject,
+                project_id: Some(pid),
+                ..
+            } if *pid == ProjectId::from_u128(PROJECT_A)
+        )),
+        "ouvrir ReviseProject doit interroger GetProject : {get_proj_cmds:?}"
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetProject,
+            result: json!({
+                "project_id": Uuid::from_u128(PROJECT_A).to_string(),
+                "name": "Projet Principal",
+                "description": "Description actuelle projet",
+                "weight": 7,
+                "primary_root_path": "/srv/workspace/principal",
+                "sources": [{
+                    "kind": "directory",
+                    "path_or_uri": "/srv/workspace/principal/docs",
+                    "label": "Docs",
+                    "read_only": true
+                }],
+                "repositories": [{
+                    "repo_id": "repo-principal",
+                    "root_path": "/srv/workspace/principal",
+                    "default_branch": "main"
+                }],
+                "settings_json": {},
+                "state": "active",
+                "revision": 3
+            }),
+            watermark: Some(cursor(41)),
+        },
+        transport,
+    );
     let proj_drawer = state
         .command_drawer
         .as_ref()
@@ -1169,12 +1367,24 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         "/srv/workspace/principal"
     );
 
-    // Éditer le nom -> soumettre -> simuler conflit de révision : saisie conservée + révision mise à jour !
+    // Éditer le nom -> soumettre -> vérifier préservation sources/repositories & conflit sans révision puis refresh GetProject
     handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
     type_str(&mut state, " Modifié", transport);
     handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
     handle_terminal_event(&mut state, ctrl('s'), transport);
     let rev_proj_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(
+        rev_proj_env.payload["sources"][0]["path_or_uri"].as_str(),
+        Some("/srv/workspace/principal/docs"),
+        "ReviseProject doit préserver sources : {:?}",
+        rev_proj_env.payload
+    );
+    assert_eq!(
+        rev_proj_env.payload["repositories"][0]["repo_id"].as_str(),
+        Some("repo-principal"),
+        "ReviseProject doit préserver repositories : {:?}",
+        rev_proj_env.payload
+    );
     apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::CommandRefused {
@@ -1185,8 +1395,47 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
                 String::from("projet modifié entre-temps"),
                 RetryClass::AfterRefresh,
             )
-            .with_command_id(rev_proj_env.command_id)
-            .with_current_revision(Revision::new(4)),
+            .with_command_id(rev_proj_env.command_id),
+        },
+        transport,
+    );
+    let conflict_refresh_cmds = drain(&mut cmd_rx);
+    assert!(
+        conflict_refresh_cmds.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::GetProject,
+                ..
+            }
+        )),
+        "conflit sans current_revision doit demander GetProject : {conflict_refresh_cmds:?}"
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetProject,
+            result: json!({
+                "project_id": Uuid::from_u128(PROJECT_A).to_string(),
+                "name": "Nom Concurrent Serveur",
+                "description": "Description rafraîchie",
+                "weight": 8,
+                "primary_root_path": "/srv/workspace/principal",
+                "sources": [{
+                    "kind": "directory",
+                    "path_or_uri": "/srv/workspace/principal/docs",
+                    "label": "Docs",
+                    "read_only": true
+                }],
+                "repositories": [{
+                    "repo_id": "repo-principal",
+                    "root_path": "/srv/workspace/principal",
+                    "default_branch": "main"
+                }],
+                "settings_json": {},
+                "state": "active",
+                "revision": 4
+            }),
+            watermark: Some(cursor(42)),
         },
         transport,
     );
@@ -1196,9 +1445,10 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         .expect("tiroir reste ouvert après conflit");
     assert_eq!(after_conflict.expected_revision, Revision::new(4));
     assert_eq!(after_conflict.fields[0].value, "Projet Principal Modifié");
+    assert_eq!(after_conflict.fields[1].value, "Description rafraîchie");
     handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
 
-    // V1-09b : Basculer panneau Missions ('l') -> 'e' ouvre ReviseGoal pré-rempli avec goal_id, definition_ref, completion_policy, rev 6
+    // V1-09b : Basculer panneau Missions ('l') -> 'e' ouvre ReviseGoal pré-rempli avec goal_id, goal.project_id, definition_ref, completion_policy, rev 6
     handle_terminal_event(&mut state, key(KeyCode::Char('l')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('e')), transport);
     let goal_drawer = state
@@ -1208,6 +1458,10 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
     assert_eq!(
         goal_drawer.target_operation(),
         Some(OperationName::ReviseGoal)
+    );
+    assert_eq!(
+        goal_drawer.project_id,
+        Some(ProjectId::from_u128(PROJECT_A))
     );
     assert_eq!(goal_drawer.expected_revision, Revision::new(6));
     assert_eq!(
@@ -1239,9 +1493,75 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
     );
     handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
 
-    // S-02 : Approbations lisibles + pré-remplissage ResolveActionApproval sans recopie manuelle + champs ConfigureGuard
+    // S-02 : Approbations lisibles, sélection avec uncertain_actions présent, purge des résolues, & ConfigureGuard
     let action_id = Uuid::from_u128(0xAA01_0001);
+    let action_id_2 = Uuid::from_u128(0xAA01_0002);
+    let uncertain_id = Uuid::from_u128(0xAA01_00FF);
     let action_digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::InspectRecovery,
+            result: json!({
+                "daemon_mode": "ready",
+                "storage_corrupt": false,
+                "blocked_runs": [],
+                "frozen_scopes": [],
+                "items": [
+                    {
+                        "action_id": uncertain_id.to_string(),
+                        "project_id": Uuid::from_u128(PROJECT_A).to_string(),
+                        "state": "outcome_unknown",
+                        "classification": "unknown",
+                        "reconcile_strategy": "manual",
+                        "reason": "timeout externe",
+                        "revision": 2
+                    },
+                    {
+                        "action_id": action_id.to_string(),
+                        "run_id": Uuid::from_u128(0xCC01_0001).to_string(),
+                        "project_id": Uuid::from_u128(PROJECT_A).to_string(),
+                        "scope_key": "github:push:main",
+                        "state": "approval_required",
+                        "classification": "approval_pending",
+                        "reconcile_strategy": "human_approval",
+                        "approval_scope": "external_git_push",
+                        "payload_hash": action_digest,
+                        "last_receipt_hash": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                        "reason": "Validation humaine requise avant push",
+                        "allowed_operations": ["ResolveActionApproval"],
+                        "revision": 9
+                    },
+                    {
+                        "action_id": action_id_2.to_string(),
+                        "run_id": Uuid::from_u128(0xCC01_0002).to_string(),
+                        "project_id": Uuid::from_u128(PROJECT_A).to_string(),
+                        "scope_key": "slack:post:release",
+                        "state": "approval_required",
+                        "classification": "approval_pending",
+                        "reconcile_strategy": "human_approval",
+                        "approval_scope": "external_message",
+                        "payload_hash": action_digest,
+                        "reason": "Confirmation envoi message",
+                        "allowed_operations": ["ResolveActionApproval"],
+                        "revision": 3
+                    }
+                ]
+            }),
+            watermark: Some(cursor(43)),
+        },
+        transport,
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Char('8')), transport);
+    state.spaces.terminals.pane = TerminalsPane::ReconciliationAndBackups;
+    // Même avec `uncertain_actions` non vide, `Down` traverse jusqu'aux approbations puis sélectionne la 2e !
+    handle_terminal_event(&mut state, key(KeyCode::Down), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Down), transport);
+    assert_eq!(state.spaces.terminals.selected_approval, 1);
+    handle_terminal_event(&mut state, key(KeyCode::Char('{')), transport);
+    assert_eq!(state.spaces.terminals.selected_approval, 0);
+
+    // Une relecture InspectRecovery qui n'inclut plus `action_id_2` la purge de `approvals`
     apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::QueryAnswered {
@@ -1267,11 +1587,11 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
                     "revision": 9
                 }]
             }),
-            watermark: Some(cursor(41)),
+            watermark: Some(cursor(44)),
         },
         transport,
     );
-    handle_terminal_event(&mut state, key(KeyCode::Char('8')), transport);
+    assert_eq!(state.spaces.terminals.approvals.len(), 1);
     render_once(&mut term, &mut state).unwrap();
     let act_screen = buffer_text(&term);
     assert!(
@@ -1311,7 +1631,23 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
     );
     handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
 
-    // S-02b : ConfigureGuard expose mode, endpoint, transport, secret_ref_id, fallback_policy_ref, mapping_profile
+    // S-02b : ConfigureGuard exclut `unix_socket`, ne pré-remplit jamais `unverified`, et fournit `policy.local.fallback.v1` pour `guard_optional`
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ReadGuardHealth,
+            result: json!({
+                "guard_mode": "guard_optional",
+                "guard_mapping_profile": "unverified",
+                "health_status": "unknown",
+                "negotiated_version": null,
+                "capabilities": [],
+                "last_health_check_ms": null
+            }),
+            watermark: Some(cursor(45)),
+        },
+        transport,
+    );
     handle_terminal_event(&mut state, key(KeyCode::Char('0')), transport);
     handle_terminal_event(&mut state, key(KeyCode::Char('G')), transport);
     let guard_drawer = state
@@ -1336,25 +1672,86 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
             "ConfigureGuard doit exposer {expected_key}"
         );
     }
+    let transport_field = guard_drawer
+        .fields
+        .iter()
+        .find(|f| f.key == "transport")
+        .unwrap();
+    assert_eq!(
+        transport_field.kind,
+        FieldKind::Enum(&["none", "https_tls", "https_mtls"])
+    );
+    let mapping_val = &guard_drawer
+        .fields
+        .iter()
+        .find(|f| f.key == "guard_mapping_profile")
+        .unwrap()
+        .value;
+    assert_ne!(mapping_val, "unverified");
+    assert_eq!(mapping_val, "unleash.guard_mapping.approval_v1");
+    assert_eq!(
+        guard_drawer
+            .fields
+            .iter()
+            .find(|f| f.key == "fallback_policy_ref")
+            .unwrap()
+            .value,
+        "policy.local.fallback.v1"
+    );
     handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
 
-    // S-03 : Connecteurs champs canoniques (`status`, `consented_scopes`) + nom projet à côté de l'ID
+    // S-03 : Connecteurs champs canoniques (`status`, `consented_scopes`, `ovpt_official`) + ListConnectorAccounts `project_id: None` + oauth_pkce vs secret_ref
+    let _ = drain(&mut cmd_rx);
+    handle_terminal_event(&mut state, key(KeyCode::Char('r')), transport);
+    let refresh_settings_cmds = drain(&mut cmd_rx);
+    assert!(
+        refresh_settings_cmds.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::ListConnectorAccounts,
+                project_id: None,
+                ..
+            }
+        )),
+        "ListConnectorAccounts doit toujours passer project_id: None : {refresh_settings_cmds:?}"
+    );
     let acc_id = Uuid::from_u128(0xDD01_0001);
+    let disc_id = Uuid::from_u128(0xDD01_0002);
+    let notion_id = Uuid::from_u128(0xDD01_0003);
     apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::QueryAnswered {
             operation: OperationName::ListConnectorAccounts,
             result: json!({
-                "accounts": [{
-                    "account_id": acc_id.to_string(),
-                    "provider": "google_drive",
-                    "status": "active",
-                    "consented_scopes": ["drive.readonly", "drive.metadata"],
-                    "client_profile": "desktop_pkce",
-                    "revision": 2
-                }]
+                "accounts": [
+                    {
+                        "account_id": acc_id.to_string(),
+                        "provider": "google_drive",
+                        "status": "active",
+                        "consented_scopes": ["drive.readonly", "drive.metadata"],
+                        "client_profile": "ovpt_official",
+                        "revision": 2
+                    },
+                    {
+                        "account_id": disc_id.to_string(),
+                        "provider": "google_drive",
+                        "status": "auth_required",
+                        "consented_scopes": ["drive.readonly"],
+                        "client_profile": "ovpt_official",
+                        "revision": 1
+                    },
+                    {
+                        "account_id": notion_id.to_string(),
+                        "provider": "notion",
+                        "status": "disconnected",
+                        "consented_scopes": [],
+                        "client_profile": "internal_token",
+                        "secret_ref_id": "sec-notion-01",
+                        "revision": 1
+                    }
+                ]
             }),
-            watermark: Some(cursor(42)),
+            watermark: Some(cursor(46)),
         },
         transport,
     );
@@ -1363,7 +1760,7 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
     let settings_screen = buffer_text(&term);
     assert!(
         settings_screen.contains("drive.readonly")
-            && settings_screen.contains("Projet Principal")
+            && settings_screen.contains("Nom Concurrent Serveur")
             && settings_screen.contains(&Uuid::from_u128(PROJECT_A).to_string()),
         "Settings doit afficher consented_scopes et le nom + ID du projet :\n{settings_screen}"
     );
@@ -1374,6 +1771,88 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         conn_env.command_type, "TestConnectorAccount",
         "status=\"active\" doit déclencher TestConnectorAccount et non ConnectAccount"
     );
+    assert_eq!(
+        conn_env
+            .payload
+            .get("connector_account_id")
+            .and_then(Value::as_str),
+        Some(acc_id.to_string().as_str())
+    );
+    assert_eq!(
+        conn_env.payload.get("auth_mode").and_then(Value::as_str),
+        Some("oauth_pkce")
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        receipt_with_state(
+            conn_env.command_id,
+            conn_env.aggregate_id,
+            2,
+            47,
+            ReceiptState::Completed,
+            None,
+        ),
+        transport,
+    );
+    let _ = drain(&mut cmd_rx);
+
+    // 2e connecteur (`google_drive`, `auth_required`) -> ConnectAccount OAuth PKCE (`pkce: true`, `client_profile: ovpt_official`)
+    handle_terminal_event(&mut state, key(KeyCode::Down), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('o')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let pkce_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(pkce_env.command_type, "ConnectAccount");
+    assert_eq!(
+        pkce_env.payload.get("pkce").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        pkce_env
+            .payload
+            .get("client_profile")
+            .and_then(Value::as_str),
+        Some("ovpt_official")
+    );
+    assert!(pkce_env.payload.get("secret_ref_id").is_none());
+    apply_backend_update_with_transport(
+        &mut state,
+        receipt_with_state(
+            pkce_env.command_id,
+            pkce_env.aggregate_id,
+            1,
+            48,
+            ReceiptState::Completed,
+            None,
+        ),
+        transport,
+    );
+    let _ = drain(&mut cmd_rx);
+
+    // 3e connecteur (`notion`) -> ConnectAccount secret_ref (`client_profile: internal_token`, `secret_ref_id`, sans `pkce: true`)
+    handle_terminal_event(&mut state, key(KeyCode::Down), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('o')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let notion_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(notion_env.command_type, "ConnectAccount");
+    assert_eq!(
+        notion_env.payload.get("auth_mode").and_then(Value::as_str),
+        Some("secret_ref")
+    );
+    assert_eq!(
+        notion_env
+            .payload
+            .get("client_profile")
+            .and_then(Value::as_str),
+        Some("internal_token")
+    );
+    assert_eq!(
+        notion_env
+            .payload
+            .get("secret_ref_id")
+            .and_then(Value::as_str),
+        Some("sec-notion-01")
+    );
+    assert!(notion_env.payload.get("pkce").is_none());
 
     // S-04a : Conservation sélection Activity/Processes lors du refresh
     let term_1 = Uuid::from_u128(0xEE01_0001);
@@ -1514,25 +1993,46 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         BackendUpdate::QueryAnswered {
             operation: OperationName::SearchEvents,
             result: json!({
-                "items": [{
-                    "event_id": Uuid::from_u128(0x1111_2222_0001).to_string(),
-                    "stream_id": StreamId::from_u128(STREAM).to_string(),
-                    "sequence": 47,
-                    "event_type": "StepObservedSucceeded",
-                    "schema_version": 1,
-                    "occurred_at": "2026-12-02T12:00:05Z",
-                    "recorded_at": "2026-12-02T12:00:05Z",
-                    "project_id": ProjectId::from_u128(PROJECT_A).to_string(),
-                    "aggregate_id": run_id.to_string(),
-                    "aggregate_revision": 4,
-                    "actor_ref": "harness",
-                    "correlation_id": Uuid::from_u128(0x1111_2222_0002).to_string(),
-                    "causation": { "kind": "command", "command_id": CommandId::from_u128(0x1111_2222_0003).to_string() },
-                    "command_id": null,
-                    "payload_hash": ZERO_DIGEST,
-                    "payload": { "summary": "Validation CSV terminée" },
-                    "sensitivity": "public"
-                }],
+                "items": [
+                    {
+                        "event_id": Uuid::from_u128(0x1111_2222_0001).to_string(),
+                        "stream_id": StreamId::from_u128(STREAM).to_string(),
+                        "sequence": 48,
+                        "event_type": "StepObservedSucceeded",
+                        "schema_version": 1,
+                        "occurred_at": "2026-12-02T12:00:05Z",
+                        "recorded_at": "2026-12-02T12:00:05Z",
+                        "project_id": ProjectId::from_u128(PROJECT_A).to_string(),
+                        "aggregate_id": run_id.to_string(),
+                        "aggregate_revision": 4,
+                        "actor_ref": "harness",
+                        "correlation_id": Uuid::from_u128(0x1111_2222_0002).to_string(),
+                        "causation": { "kind": "command", "command_id": CommandId::from_u128(0x1111_2222_0003).to_string() },
+                        "command_id": null,
+                        "payload_hash": ZERO_DIGEST,
+                        "payload": { "summary": "Validation CSV terminée" },
+                        "sensitivity": "public"
+                    },
+                    {
+                        "event_id": Uuid::from_u128(0x1111_2222_0004).to_string(),
+                        "stream_id": StreamId::from_u128(STREAM).to_string(),
+                        "sequence": 47,
+                        "event_type": "StepStartedLegacy",
+                        "schema_version": 1,
+                        "occurred_at": "2026-12-02T12:00:01Z",
+                        "recorded_at": "2026-12-02T12:00:01Z",
+                        "project_id": ProjectId::from_u128(PROJECT_A).to_string(),
+                        "aggregate_id": run_id.to_string(),
+                        "aggregate_revision": 4,
+                        "actor_ref": "harness",
+                        "correlation_id": Uuid::from_u128(0x1111_2222_0002).to_string(),
+                        "causation": { "kind": "command", "command_id": CommandId::from_u128(0x1111_2222_0003).to_string() },
+                        "command_id": null,
+                        "payload_hash": ZERO_DIGEST,
+                        "payload": { "summary": "Étape ancienne" },
+                        "sensitivity": "public"
+                    }
+                ],
                 "next_cursor": null
             }),
             watermark: Some(cursor(48)),
@@ -1547,6 +2047,15 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
             && wf_screen.contains("demo.reconcile.csv:2")
             && wf_screen.contains("StepObservedSucceeded")
             && wf_screen.contains("Coût inconnu"),
-        "le détail run doit afficher état/mission/version/dernière observation et Coût inconnu (jamais 0) :\n{wf_screen}"
+        "le détail run doit afficher état/mission/version/dernière observation (seq 48 DESC) et Coût inconnu (jamais 0) :\n{wf_screen}"
+    );
+    assert!(
+        wf_screen.contains("Dernière observation : StepObservedSucceeded"),
+        "SearchEvents DESC doit retenir seq 48 et non .last() (seq 47) :\n{wf_screen}"
+    );
+    assert_eq!(
+        state.spaces.terminals.last_observation.as_deref(),
+        Some("StepObservedSucceeded (Validation CSV terminée)"),
+        "TerminalsState SearchEvents DESC doit aussi retenir seq 48 comme dernière observation"
     );
 }
