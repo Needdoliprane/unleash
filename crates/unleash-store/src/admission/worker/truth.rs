@@ -249,13 +249,13 @@ impl UnleashStore {
     /// que le moteur conclue à `fail` (`EvidenceProjectionInvalid`) et jamais `unknown`.
     ///
     /// # Errors
-    /// Retourne une erreur si l'état SQLite du daemon ou de la tentative est illisible.
+    /// Retourne une erreur si l'état `SQLite` du daemon ou de la tentative est illisible.
     pub fn read_worker_truth_evidence(
         &self,
         preparation: &WorkerLaunchPreparation,
     ) -> Result<Value, StoreError> {
         let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
-        let run_id = task.run_id();
+        let run_str = task.run_id().to_string();
         let inv_id_str = preparation.invocation_id.to_string();
         let attempt_id_str = preparation.attempt_id.to_string();
         let config = self.config().clone();
@@ -265,144 +265,16 @@ impl UnleashStore {
             let context_doc = read_cas_json_strict(conn, &config, preparation.context_manifest_digest)
                 .ok()
                 .unwrap_or(Value::Null);
-            let run_str = run_id.to_string();
-
-            let mut bind_stmt = conn.prepare(
-                "SELECT sequence, payload_json
-                   FROM events
-                  WHERE event_type = 'ExecutionBindingSealed'
-                    AND stream_id = ?1
-                    AND json_extract(payload_json, '$.run_id') = ?2
-                    AND (json_extract(payload_json, '$.invocation_id') IS NULL
-                         OR json_extract(payload_json, '$.invocation_id') = ?3)
-                    AND (json_extract(payload_json, '$.attempt_id') IS NULL
-                         OR json_extract(payload_json, '$.attempt_id') = ?4)
-                  ORDER BY sequence ASC",
+            let bindings = read_worker_bindings_conn(
+                conn,
+                &stream_str,
+                &run_str,
+                &inv_id_str,
+                &attempt_id_str,
             )?;
-            let bind_rows = bind_stmt
-                .query_map(
-                    params![stream_str, run_str, inv_id_str, attempt_id_str],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut bindings = Vec::with_capacity(bind_rows.len());
-            for (seq_i64, ev_json) in bind_rows {
-                let Ok(ev_val) = parse_json_value_strict(&ev_json) else {
-                    bindings.push(json!({ "corrupt_error": "événement ExecutionBindingSealed JSON invalide" }));
-                    continue;
-                };
-                let Some(mut binding_val) = ev_val.get("binding").cloned() else {
-                    bindings.push(json!({ "corrupt_error": "champ binding absent de ExecutionBindingSealed" }));
-                    continue;
-                };
-                let Ok(seq_u64) = u64::try_from(seq_i64) else {
-                    bindings.push(json!({ "corrupt_error": "séquence ExecutionBindingSealed négative" }));
-                    continue;
-                };
-                if let Some(obj) = binding_val.as_object_mut() {
-                    obj.insert(
-                        String::from("sealed_cursor"),
-                        json!({ "stream_id": stream_str, "sequence": seq_u64 }),
-                    );
-                }
-                bindings.push(json!({ "binding": binding_val }));
-            }
-
-            let mut obs_stmt = conn.prepare(
-                "SELECT e.evidence_id, e.object_hash, ev.stream_id, ev.sequence
-                   FROM evidence e
-                   LEFT JOIN principals p ON p.principal_id = e.producer_id
-                   LEFT JOIN object_records o ON o.object_hash = e.object_hash
-                   LEFT JOIN events ev ON ev.stream_id = ?2
-                        AND ev.aggregate_type = 'evidence'
-                        AND ev.aggregate_id = e.evidence_id
-                        AND ev.event_type = 'ObservationRecorded'
-                  WHERE e.kind = 'observation'
-                    AND e.run_id = ?1
-                    AND e.availability = 'available'
-                    AND o.state = 'live'
-                    AND COALESCE(p.principal_kind, CASE WHEN e.producer_id = 'system:harness' THEN 'system' ELSE '' END) IN ('service', 'system')
-                    AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
-                  ORDER BY COALESCE(ev.sequence, 0) ASC, e.observed_at_ms ASC",
-            )?;
-            let obs_rows = obs_stmt
-                .query_map(params![run_str, stream_str], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<i64>>(3)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut expectations = Vec::new();
-            let mut observations = Vec::new();
-            for (ev_id, hash_str, ev_stream, ev_seq) in obs_rows {
-                let doc = match hash_str
-                    .parse::<Sha256Digest>()
-                    .map_err(StoreError::from)
-                    .and_then(|d| read_cas_json_strict(conn, &config, d))
-                {
-                    Ok(doc) => doc,
-                    Err(err) => {
-                        observations.push(json!({
-                            "evidence_id": ev_id,
-                            "corrupt_error": err.to_string(),
-                        }));
-                        continue;
-                    }
-                };
-                match doc.get("schema_version").and_then(Value::as_str) {
-                    Some("unleash.expected-test-execution.v1") => {
-                        expectations.push(doc);
-                    }
-                    Some("unleash.expected-execution-binding.v1") => {
-                        // Les bindings ne proviennent jamais d'un simple repli `evidence`.
-                    }
-                    _ => {
-                        observations.push(json!({
-                            "evidence_id": ev_id,
-                            "stream_id": ev_stream,
-                            "sequence": ev_seq,
-                            "doc": doc,
-                        }));
-                    }
-                }
-            }
-
-            let mut claim_stmt = conn.prepare(
-                "SELECT e.evidence_id, e.object_hash
-                   FROM evidence e
-                   LEFT JOIN object_records o ON o.object_hash = e.object_hash
-                  WHERE e.kind = 'claim'
-                    AND e.run_id = ?1
-                    AND e.availability = 'available'
-                    AND o.state = 'live'
-                    AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
-                  ORDER BY e.observed_at_ms ASC",
-            )?;
-            let claim_rows = claim_stmt
-                .query_map([&run_str], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut claims = Vec::with_capacity(claim_rows.len());
-            for (ev_id, hash_str) in claim_rows {
-                match hash_str
-                    .parse::<Sha256Digest>()
-                    .map_err(StoreError::from)
-                    .and_then(|d| read_cas_json_strict(conn, &config, d))
-                {
-                    Ok(doc) => claims.push(json!({
-                        "evidence_id": ev_id,
-                        "doc": doc,
-                    })),
-                    Err(err) => claims.push(json!({
-                        "evidence_id": ev_id,
-                        "corrupt_error": err.to_string(),
-                    })),
-                }
-            }
+            let (expectations, observations) =
+                read_worker_observations_conn(conn, &config, &stream_str, &run_str)?;
+            let claims = read_worker_claims_conn(conn, &config, &run_str)?;
 
             Ok(json!({
                 "context": context_doc,
@@ -413,6 +285,159 @@ impl UnleashStore {
             }))
         })
     }
+}
+
+fn read_worker_bindings_conn(
+    conn: &Connection,
+    stream_str: &str,
+    run_str: &str,
+    inv_id_str: &str,
+    attempt_id_str: &str,
+) -> Result<Vec<Value>, StoreError> {
+    let mut bind_stmt = conn.prepare(
+        "SELECT sequence, payload_json
+           FROM events
+          WHERE event_type = 'ExecutionBindingSealed'
+            AND stream_id = ?1
+            AND json_extract(payload_json, '$.run_id') = ?2
+            AND (json_extract(payload_json, '$.invocation_id') IS NULL
+                 OR json_extract(payload_json, '$.invocation_id') = ?3)
+            AND (json_extract(payload_json, '$.attempt_id') IS NULL
+                 OR json_extract(payload_json, '$.attempt_id') = ?4)
+          ORDER BY sequence ASC",
+    )?;
+    let bind_rows = bind_stmt
+        .query_map(
+            params![stream_str, run_str, inv_id_str, attempt_id_str],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut bindings = Vec::with_capacity(bind_rows.len());
+    for (seq_i64, ev_json) in bind_rows {
+        let Ok(ev_val) = parse_json_value_strict(&ev_json) else {
+            bindings.push(json!({ "corrupt_error": "événement ExecutionBindingSealed JSON invalide" }));
+            continue;
+        };
+        let Some(mut binding_val) = ev_val.get("binding").cloned() else {
+            bindings.push(json!({ "corrupt_error": "champ binding absent de ExecutionBindingSealed" }));
+            continue;
+        };
+        let Ok(seq_u64) = u64::try_from(seq_i64) else {
+            bindings.push(json!({ "corrupt_error": "séquence ExecutionBindingSealed négative" }));
+            continue;
+        };
+        if let Some(obj) = binding_val.as_object_mut() {
+            obj.insert(
+                String::from("sealed_cursor"),
+                json!({ "stream_id": stream_str, "sequence": seq_u64 }),
+            );
+        }
+        bindings.push(json!({ "binding": binding_val }));
+    }
+    Ok(bindings)
+}
+
+fn read_worker_observations_conn(
+    conn: &Connection,
+    config: &StoreConfig,
+    stream_str: &str,
+    run_str: &str,
+) -> Result<(Vec<Value>, Vec<Value>), StoreError> {
+    let mut obs_stmt = conn.prepare(
+        "SELECT e.evidence_id, e.object_hash, ev.stream_id, ev.sequence
+           FROM evidence e
+           LEFT JOIN principals p ON p.principal_id = e.producer_id
+           LEFT JOIN object_records o ON o.object_hash = e.object_hash
+           LEFT JOIN events ev ON ev.stream_id = ?2
+                AND ev.aggregate_type = 'evidence'
+                AND ev.aggregate_id = e.evidence_id
+                AND ev.event_type = 'ObservationRecorded'
+          WHERE e.kind = 'observation'
+            AND e.run_id = ?1
+            AND e.availability = 'available'
+            AND o.state = 'live'
+            AND COALESCE(p.principal_kind, CASE WHEN e.producer_id = 'system:harness' THEN 'system' ELSE '' END) IN ('service', 'system')
+            AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
+          ORDER BY COALESCE(ev.sequence, 0) ASC, e.observed_at_ms ASC",
+    )?;
+    let obs_rows = obs_stmt
+        .query_map(params![run_str, stream_str], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut expectations = Vec::new();
+    let mut observations = Vec::new();
+    for (ev_id, hash_str, ev_stream, ev_seq) in obs_rows {
+        let doc = match hash_str
+            .parse::<Sha256Digest>()
+            .map_err(StoreError::from)
+            .and_then(|d| read_cas_json_strict(conn, config, d))
+        {
+            Ok(doc) => doc,
+            Err(err) => {
+                observations.push(json!({
+                    "evidence_id": ev_id,
+                    "corrupt_error": err.to_string(),
+                }));
+                continue;
+            }
+        };
+        match doc.get("schema_version").and_then(Value::as_str) {
+            Some("unleash.expected-test-execution.v1") => expectations.push(doc),
+            Some("unleash.expected-execution-binding.v1") => {}
+            _ => observations.push(json!({
+                "evidence_id": ev_id,
+                "stream_id": ev_stream,
+                "sequence": ev_seq,
+                "doc": doc,
+            })),
+        }
+    }
+    Ok((expectations, observations))
+}
+
+fn read_worker_claims_conn(
+    conn: &Connection,
+    config: &StoreConfig,
+    run_str: &str,
+) -> Result<Vec<Value>, StoreError> {
+    let mut claim_stmt = conn.prepare(
+        "SELECT e.evidence_id, e.object_hash
+           FROM evidence e
+           LEFT JOIN object_records o ON o.object_hash = e.object_hash
+          WHERE e.kind = 'claim'
+            AND e.run_id = ?1
+            AND e.availability = 'available'
+            AND o.state = 'live'
+            AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
+          ORDER BY e.observed_at_ms ASC",
+    )?;
+    let claim_rows = claim_stmt
+        .query_map([run_str], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut claims = Vec::with_capacity(claim_rows.len());
+    for (ev_id, hash_str) in claim_rows {
+        match hash_str
+            .parse::<Sha256Digest>()
+            .map_err(StoreError::from)
+            .and_then(|d| read_cas_json_strict(conn, config, d))
+        {
+            Ok(doc) => claims.push(json!({
+                "evidence_id": ev_id,
+                "doc": doc,
+            })),
+            Err(err) => claims.push(json!({
+                "evidence_id": ev_id,
+                "corrupt_error": err.to_string(),
+            })),
+        }
+    }
+    Ok(claims)
 }
 
 pub(super) fn stage_truth_judgment_cas(
@@ -720,7 +745,37 @@ fn commit_one_pre_dispatch_seal_tx(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(output_unavailable)?;
+    let published_bind_hash = publish_seal_cas_and_evidence_tx(
+        tx,
+        config,
+        (daemon, now),
+        run_id,
+        (attempt_str, snap_id),
+        entry,
+        binding_val,
+    )?;
+    insert_sealed_binding_event_tx(
+        tx,
+        config,
+        (daemon, now),
+        (run_id, inv_id, attempt_id, project_id),
+        (start_ev_id, correlation_id, action_id),
+        expected_seq,
+        entry,
+        published_bind_hash,
+        binding_val,
+    )
+}
 
+fn publish_seal_cas_and_evidence_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    (daemon, now): (&DaemonStateRow, TimestampMs),
+    run_id: RunId,
+    (attempt_str, snap_id): (&str, &str),
+    entry: &PreStagedSeal,
+    binding_val: &Value,
+) -> Result<Sha256Digest, StoreError> {
     let exp_hash = tx_publish_staged_object(
         tx,
         config.id_generator.as_ref(),
@@ -760,34 +815,47 @@ fn commit_one_pre_dispatch_seal_tx(
         attempt_str,
         &format!("sealed_execution_binding.{}", entry.slot),
     )?;
+    for (ev_id, obj_hash) in [
+        (&entry.exp_ev_id, exp_hash),
+        (&entry.bind_ev_id, published_bind_hash),
+    ] {
+        tx.execute(
+            "INSERT INTO evidence(
+                evidence_id, kind, action_id, run_id, snapshot_ref, object_hash,
+                producer_id, observed_at_ms, schema_version, supersedes_id, availability
+             ) VALUES(?1, 'observation', NULL, ?2, ?3, ?4, 'system:harness', ?5, 1, NULL, 'available')",
+            params![
+                ev_id.to_string(),
+                run_id.to_string(),
+                snap_id,
+                obj_hash.as_prefixed_str(),
+                now.as_i64(),
+            ],
+        )?;
+    }
+    Ok(published_bind_hash)
+}
 
-    tx.execute(
-        "INSERT INTO evidence(
-            evidence_id, kind, action_id, run_id, snapshot_ref, object_hash,
-            producer_id, observed_at_ms, schema_version, supersedes_id, availability
-         ) VALUES(?1, 'observation', NULL, ?2, ?3, ?4, 'system:harness', ?5, 1, NULL, 'available')",
-        params![
-            entry.exp_ev_id.to_string(),
-            run_id.to_string(),
-            snap_id,
-            exp_hash.as_prefixed_str(),
-            now.as_i64(),
-        ],
-    )?;
-    tx.execute(
-        "INSERT INTO evidence(
-            evidence_id, kind, action_id, run_id, snapshot_ref, object_hash,
-            producer_id, observed_at_ms, schema_version, supersedes_id, availability
-         ) VALUES(?1, 'observation', NULL, ?2, ?3, ?4, 'system:harness', ?5, 1, NULL, 'available')",
-        params![
-            entry.bind_ev_id.to_string(),
-            run_id.to_string(),
-            snap_id,
-            published_bind_hash.as_prefixed_str(),
-            now.as_i64(),
-        ],
-    )?;
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Émission causale ExecutionBindingSealed avec vérification exacte de séquence"
+)]
+fn insert_sealed_binding_event_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    (daemon, now): (&DaemonStateRow, TimestampMs),
+    (run_id, inv_id, attempt_id, project_id): (
+        RunId,
+        unleash_domain::InvocationId,
+        unleash_domain::AttemptId,
+        Option<ProjectId>,
+    ),
+    (start_ev_id, correlation_id, action_id): (&str, &str, &str),
+    expected_seq: u64,
+    entry: &PreStagedSeal,
+    published_bind_hash: Sha256Digest,
+    binding_val: &Value,
+) -> Result<(), StoreError> {
     let ev_payload = json!({
         "evidence_id": entry.bind_ev_id,
         "binding_id": binding_val.get("binding_id").cloned().unwrap_or(Value::Null),
