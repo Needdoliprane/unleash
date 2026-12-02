@@ -2999,8 +2999,7 @@ async fn t_audit_w2c_09_closes_omitted_run_anchor_cross_run_mix_and_mixed_on_unk
 
     let exp_o = bench_omit.expected_execution("parser.junit-xml", 1, true);
     let (_, _, bind_o) =
-        seal_expectation_and_binding(&mut har_o, &bench_omit, &seq_o, "bind-b1-omit", &exp_o)
-            .await;
+        seal_expectation_and_binding(&mut har_o, &bench_omit, &seq_o, "bind-b1-omit", &exp_o).await;
     let fail_doc = raw_test_obs_doc(
         "obs-b1-fail",
         &bind_o,
@@ -3506,8 +3505,7 @@ async fn t_audit_w2c_09_closes_omitted_run_anchor_cross_run_mix_and_mixed_on_unk
     let mut har_l = bench_leak.connect_harness(&h_leak).await;
     let exp_l = bench_leak.expected_execution("parser.go-test-json", 1, true);
     let (_, _, bind_l) =
-        seal_expectation_and_binding(&mut har_l, &bench_leak, &seq_l, "bind-b2-leak", &exp_l)
-            .await;
+        seal_expectation_and_binding(&mut har_l, &bench_leak, &seq_l, "bind-b2-leak", &exp_l).await;
     let trunc_leak_doc = raw_test_obs_doc(
         "obs-b2-leak",
         &bind_l,
@@ -4109,7 +4107,8 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
     .await
     .unwrap();
 
-    let cmd_spec: CommandSpec = serde_json::from_value(exp_json.get("command").unwrap().clone()).unwrap();
+    let cmd_spec: CommandSpec =
+        serde_json::from_value(exp_json.get("command").unwrap().clone()).unwrap();
     let junit_xml = r#"<testsuite tests="2" failures="0"><testcase name="t1"/><testcase name="t2"/></testsuite>"#;
 
     // 1) Rejet avec `action_id` absent du payload ET `obs.action_id` ne correspondant pas au binding

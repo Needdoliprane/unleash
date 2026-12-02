@@ -8554,7 +8554,10 @@ fn verify_judgment_observation_item_conn(
         obs_run
     } else if let Some(bid) = doc
         .as_ref()
-        .and_then(|d| d.get("execution_binding_id").or_else(|| d.get("binding_id")))
+        .and_then(|d| {
+            d.get("execution_binding_id")
+                .or_else(|| d.get("binding_id"))
+        })
         .and_then(Value::as_str)
     {
         resolve_binding_run_hint_conn(conn, daemon_stream_id, bid)?
@@ -9076,9 +9079,7 @@ fn verify_f008_obs_action_or_pre_dispatch_seal_conn(
     let Some(rid) = run_id else {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::EvidenceExecutionMismatch),
-            message: format!(
-                "action_id ou run_id requis pour {kind_label} dans RecordObservation"
-            ),
+            message: format!("action_id ou run_id requis pour {kind_label} dans RecordObservation"),
         });
     };
     let has_action_row: bool = conn.query_row(
@@ -10069,8 +10070,7 @@ fn obs_doc_matches_binding_scope(
     {
         return true;
     }
-    doc.get("schema_version").and_then(Value::as_str)
-        == Some("unleash.expected-test-execution.v1")
+    doc.get("schema_version").and_then(Value::as_str) == Some("unleash.expected-test-execution.v1")
         && serde_json::from_value::<ExpectedTestExecution>(doc)
             .ok()
             .and_then(|exp| exp.exact_ref().ok())
@@ -10253,11 +10253,10 @@ fn load_truth_pool_conn(
           ORDER BY COALESCE(ev.sequence, 0) ASC, e.observed_at_ms ASC",
     )?;
 
-    let mut action_or_ev_keys: Vec<(Option<&str>, Option<&str>, Option<&str>, i64)> =
-        scope_actions
-            .iter()
-            .map(|a| (Some(a.as_str()), None, None, 0))
-            .collect();
+    let mut action_or_ev_keys: Vec<(Option<&str>, Option<&str>, Option<&str>, i64)> = scope_actions
+        .iter()
+        .map(|a| (Some(a.as_str()), None, None, 0))
+        .collect();
     for obs_id in &linked_ev_ids {
         action_or_ev_keys.push((None, Some(obs_id.as_str()), None, 0));
     }
@@ -10348,9 +10347,7 @@ fn load_one_scope_claim_conn(
     {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::EvidenceSnapshotMismatch),
-            message: String::from(
-                "divergence de run_id entre claim du périmètre et jugement",
-            ),
+            message: String::from("divergence de run_id entre claim du périmètre et jugement"),
         });
     }
     if claim_row.producer_id == judge_actor_ref {
