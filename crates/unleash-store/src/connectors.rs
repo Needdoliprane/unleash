@@ -2849,8 +2849,7 @@ fn apply_attributed_active_proof_tx(
         });
     }
     let computed_str = computed_digest.as_prefixed_str();
-    if verif.observed_binding != current.principal_binding
-        || computed_str != current.binding_digest
+    if verif.observed_binding != current.principal_binding || computed_str != current.binding_digest
     {
         return Err(StoreError::CapabilityDenied {
             reason: ReasonCode::AccountIdentityMismatch,

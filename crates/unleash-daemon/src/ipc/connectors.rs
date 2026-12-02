@@ -624,7 +624,13 @@ fn validate_secret_ref_target_sql(
     store_provider: StoreProviderKind,
     secret_ref_id: &str,
     require_explicit_account: bool,
-) -> Result<(Option<ConnectorConnectionRecord>, Option<StoreAccountRecord>), StoreError> {
+) -> Result<
+    (
+        Option<ConnectorConnectionRecord>,
+        Option<StoreAccountRecord>,
+    ),
+    StoreError,
+> {
     let existing_conn = read_connection_sql(conn, connection_id)?;
     if let Some(ref conn_row) = existing_conn {
         if !matches!(
@@ -695,9 +701,13 @@ fn prepare_secret_ref_connect_conn(
         });
     }
     let daemon = check_daemon_guard_conn(conn, cmd, &[])?;
-    if let Some(replay) =
-        check_direct_replay_tx(conn, actor_id, cmd, wire_digest, daemon.authority_generation)?
-    {
+    if let Some(replay) = check_direct_replay_tx(
+        conn,
+        actor_id,
+        cmd,
+        wire_digest,
+        daemon.authority_generation,
+    )? {
         return Ok(SecretRefConnectPrep::Replayed(replay.receipt));
     }
 
@@ -821,9 +831,7 @@ async fn cmd_connect_account_secret_ref(
         return Err(store_error_to_ipc_error(
             &StoreError::CapabilityDenied {
                 reason: ReasonCode::AccountIdentityMismatch,
-                message: String::from(
-                    "identité distante divergente du compte connecteur existant",
-                ),
+                message: String::from("identité distante divergente du compte connecteur existant"),
             },
             Some(cmd.command_id),
         ));

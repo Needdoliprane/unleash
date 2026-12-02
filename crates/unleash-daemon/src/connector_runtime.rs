@@ -1983,10 +1983,11 @@ fn load_connect_secret(
     opaque_secret_ref: &str,
     empty_msg: &str,
 ) -> Result<ConnectorSecret, StoreError> {
-    let secret_ref = SecretRef::new(opaque_secret_ref).map_err(|_| StoreError::CapabilityDenied {
-        reason: unleash_protocol::ReasonCode::ConnectorAuthRequired,
-        message: String::from("référence opaque de secret invalide"),
-    })?;
+    let secret_ref =
+        SecretRef::new(opaque_secret_ref).map_err(|_| StoreError::CapabilityDenied {
+            reason: unleash_protocol::ReasonCode::ConnectorAuthRequired,
+            message: String::from("référence opaque de secret invalide"),
+        })?;
     let secret = load_connector_secret_from_keyring(keyring, &secret_ref)
         .map_err(|e| keyring_error_to_connect_store_err(&e))?;
     if secret.is_empty() {
@@ -2026,7 +2027,7 @@ async fn probe_notion_account_raw(
 }
 
 fn mcp_observation_to_store_binding(
-    obs: unleash_connectors::McpProbeObservation,
+    obs: unleash_connectors::McpAccountObservation,
 ) -> Result<(StorePrincipalBinding, Sha256Digest, Vec<String>, String), StoreError> {
     let subject_type = match obs.subject_type {
         unleash_connectors::PrincipalSubjectType::User => StoreSubjectType::User,
@@ -2040,7 +2041,12 @@ fn mcp_observation_to_store_binding(
         tenant_or_workspace_id: obs.tenant_or_workspace_id,
     };
     let digest = observed_binding.compute_binding_digest(StoreProviderKind::Mcp)?;
-    Ok((observed_binding, digest, obs.observed_scopes, obs.proof_summary))
+    Ok((
+        observed_binding,
+        digest,
+        obs.observed_scopes,
+        obs.proof_summary,
+    ))
 }
 
 /// Résout l'identité attribuée distante pour `ConnectAccount(secret_ref_id)` hors verrou SQLite.
@@ -2103,15 +2109,10 @@ pub(crate) async fn resolve_secret_ref_connection(
                 requested_scopes.to_vec()
             };
             let now_ms = SystemConnectorClock.now_ms();
-            let obs = verify_mcp_account_probe(
-                probe_cfg,
-                account_id,
-                &bearer,
-                &required_scopes,
-                now_ms,
-            )
-            .await
-            .map_err(|e| connector_probe_err_to_store_err(&e))?;
+            let obs =
+                verify_mcp_account_probe(probe_cfg, account_id, &bearer, &required_scopes, now_ms)
+                    .await
+                    .map_err(|e| connector_probe_err_to_store_err(&e))?;
             let (binding, digest, observed_scopes, _) = mcp_observation_to_store_binding(obs)?;
             Ok(Some(ResolvedSecretRefIdentity {
                 principal_binding: binding,
@@ -2175,7 +2176,10 @@ async fn verify_mcp_account(
             let Ok((observed_binding, digest, observed_scopes, proof_summary)) =
                 mcp_observation_to_store_binding(obs)
             else {
-                return degraded_unverified_or_mismatch(acc.state, "échec canonisation liaison MCP");
+                return degraded_unverified_or_mismatch(
+                    acc.state,
+                    "échec canonisation liaison MCP",
+                );
             };
             if observed_binding != acc.principal_binding
                 || digest.as_prefixed_str() != acc.binding_digest
