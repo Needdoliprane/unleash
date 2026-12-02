@@ -296,12 +296,6 @@ struct CapturedHttpRequest {
     body: String,
 }
 
-#[derive(Debug, Clone)]
-enum EndpointResponse {
-    Json(u16, Value),
-    StatusOnly(u16, Value),
-}
-
 #[derive(Clone)]
 struct MockProviderState {
     // OAuth token issuance settings
@@ -319,11 +313,11 @@ struct MockProviderState {
     ms_refresh_token: String,
     ms_access_token: String,
     token_error: Option<(u16, Value)>,
-    about_override: Option<EndpointResponse>,
-    userinfo_override: Option<EndpointResponse>,
-    graph_me_override: Option<EndpointResponse>,
-    notion_override: Option<EndpointResponse>,
-    mcp_override: Option<EndpointResponse>,
+    about_override: Option<(u16, Value)>,
+    userinfo_override: Option<(u16, Value)>,
+    graph_me_override: Option<(u16, Value)>,
+    notion_override: Option<(u16, Value)>,
+    mcp_override: Option<(u16, Value)>,
     expected_notion_version: String,
     notion_bot_id: String,
     notion_ws_id: String,
@@ -370,7 +364,6 @@ impl Default for MockProviderState {
 
 struct MockOAuthProviderServer {
     base_url: String,
-    authority: Arc<RsaOidcAuthority>,
     state: Arc<Mutex<MockProviderState>>,
     requests: Arc<Mutex<Vec<CapturedHttpRequest>>>,
     task: JoinHandle<()>,
@@ -386,7 +379,7 @@ impl MockOAuthProviderServer {
 
         let st_clone = Arc::clone(&state);
         let reqs_clone = Arc::clone(&requests);
-        let auth_clone = Arc::clone(&authority);
+        let auth_clone = authority;
 
         let task = tokio::spawn(async move {
             loop {
@@ -411,7 +404,6 @@ impl MockOAuthProviderServer {
 
         Self {
             base_url,
-            authority,
             state,
             requests,
             task,
@@ -505,6 +497,9 @@ fn route_mock_provider(
     }
 
     if path == "/google/token" || path == "/ms/token" {
+        if req.method != "POST" {
+            return (400, json!({"error": "method_not_allowed"}));
+        }
         if let Some((code, body)) = st.token_error {
             return (code, body);
         }
@@ -622,9 +617,7 @@ fn route_mock_provider(
 
     if path == "/drive/v3/about" {
         if let Some(ov) = st.about_override {
-            return match ov {
-                EndpointResponse::Json(c, v) | EndpointResponse::StatusOnly(c, v) => (c, v),
-            };
+            return ov;
         }
         return (
             200,
@@ -637,9 +630,7 @@ fn route_mock_provider(
 
     if path == "/google/userinfo" {
         if let Some(ov) = st.userinfo_override {
-            return match ov {
-                EndpointResponse::Json(c, v) | EndpointResponse::StatusOnly(c, v) => (c, v),
-            };
+            return ov;
         }
         return (
             200,
@@ -653,9 +644,7 @@ fn route_mock_provider(
 
     if path == "/graph/v1.0/me" {
         if let Some(ov) = st.graph_me_override {
-            return match ov {
-                EndpointResponse::Json(c, v) | EndpointResponse::StatusOnly(c, v) => (c, v),
-            };
+            return ov;
         }
         return (
             200,
@@ -670,9 +659,7 @@ fn route_mock_provider(
 
     if path == "/ms/userinfo" {
         if let Some(ov) = st.userinfo_override {
-            return match ov {
-                EndpointResponse::Json(c, v) | EndpointResponse::StatusOnly(c, v) => (c, v),
-            };
+            return ov;
         }
         return (
             200,
@@ -693,9 +680,7 @@ fn route_mock_provider(
             return (400, json!({"message": "missing or invalid Notion-Version"}));
         }
         if let Some(ov) = st.notion_override {
-            return match ov {
-                EndpointResponse::Json(c, v) | EndpointResponse::StatusOnly(c, v) => (c, v),
-            };
+            return ov;
         }
         return (
             200,
@@ -714,9 +699,7 @@ fn route_mock_provider(
 
     if path == "/mcp/probe" {
         if let Some(ov) = st.mcp_override {
-            return match ov {
-                EndpointResponse::Json(c, v) | EndpointResponse::StatusOnly(c, v) => (c, v),
-            };
+            return ov;
         }
         return (
             200,
@@ -889,7 +872,7 @@ async fn start_daemon_with_cfg(
             allowed_project: scoped_project,
         }),
         provider_keyring: keyring,
-        connector_runtime,
+        connector_runtime: Arc::new(connector_runtime),
         ..DaemonConfig::default()
     };
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
@@ -1960,7 +1943,7 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         mock.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .notion_override = Some(EndpointResponse::Json(503, json!({"message": "down"})));
+            .notion_override = Some((503, json!({"message": "down"})));
     }
     cli.send_command(&cmd_env(
         &cli,
@@ -1984,7 +1967,7 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         mock.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .mcp_override = Some(EndpointResponse::Json(503, json!({"error": "down"})));
+            .mcp_override = Some((503, json!({"error": "down"})));
     }
     cli.send_command(&cmd_env(
         &cli,
@@ -2008,7 +1991,7 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.google_scope =
             "openid https://www.googleapis.com/auth/drive.metadata.readonly".to_owned();
-        st.about_override = Some(EndpointResponse::Json(
+        st.about_override = Some((
             200,
             json!({
                 "user": { "permissionId": "perm-1" },
@@ -2140,7 +2123,7 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         mock.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .notion_override = Some(EndpointResponse::Json(
+            .notion_override = Some((
             403,
             json!({"code": "restricted_resource", "message": "revoked"}),
         ));

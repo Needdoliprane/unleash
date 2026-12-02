@@ -127,7 +127,7 @@ pub struct DaemonConfig {
     /// Le défaut refuse tout accès tant qu'un coffre OS n'est pas qualifié (REQ-SEC-003).
     pub provider_keyring: Arc<dyn unleash_platform::KeyringPort>,
     /// Configuration runtime des connecteurs documentaires (`OAuth` `PKCE`, Notion, sonde MCP).
-    pub connector_runtime: crate::connector_runtime::ConnectorRuntimeConfig,
+    pub connector_runtime: Arc<crate::connector_runtime::ConnectorRuntimeConfig>,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -169,7 +169,7 @@ impl Default for DaemonConfig {
             provider_keyring: Arc::new(unleash_platform::UnavailableOsKeyring::new(
                 "Coffre fournisseur du daemon non qualifié",
             )),
-            connector_runtime: crate::connector_runtime::ConnectorRuntimeConfig::default(),
+            connector_runtime: Arc::new(crate::connector_runtime::ConnectorRuntimeConfig::default()),
         }
     }
 }

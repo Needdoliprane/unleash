@@ -14,12 +14,12 @@ use unleash_connectors::{
     BoxFuture, ClientProfile, ConnectorConfig, ConnectorError, ConnectorGrant, ConnectorProvider,
     ConnectorSecret, DEFAULT_AUTH_SESSION_TTL_MS, EndpointSecurityPolicy, GoogleDriveConnector,
     HttpTimeouts, LoopbackCallbackListener, McpAccountProbeConfig, NotionConnector,
-    OAuthAuthorizationConfig, OAuthTokenSet, OidcIdentityProbeInput,
-    OidcJwkSet, OneDriveConnector, PkceAuthorizationSession, ProviderAccountObservation,
-    SystemConnectorClock, ValidatedOidcIdentity, check_required_scopes,
-    exchange_authorization_code, fetch_oidc_jwks, parse_scope_list, refresh_access_token,
-    resolve_effective_client_profile, validate_oidc_id_token, validate_oidc_refresh_id_token,
-    verify_mcp_account_probe, verify_oauth_callback,
+    OAuthAuthorizationConfig, OAuthTokenSet, OidcIdentityProbeInput, OidcJwkSet, OneDriveConnector,
+    PkceAuthorizationSession, ProviderAccountObservation, SystemConnectorClock,
+    ValidatedOidcIdentity, check_required_scopes, exchange_authorization_code, fetch_oidc_jwks,
+    parse_scope_list, refresh_access_token, resolve_effective_client_profile,
+    validate_oidc_id_token, validate_oidc_refresh_id_token, verify_mcp_account_probe,
+    verify_oauth_callback,
 };
 use unleash_domain::{
     ActorId, AuthorityGeneration, ClockPort, CommandId, DaemonInstanceId, RequestId, Revision,
@@ -994,11 +994,9 @@ async fn process_verified_callback(
 
     let mut granted_scopes = match token_set.scope.as_deref() {
         Some(raw) => {
-            let Ok(scopes) = check_required_scopes(
-                oauth_cfg.provider,
-                required_scopes,
-                &parse_scope_list(raw),
-            ) else {
+            let Ok(scopes) =
+                check_required_scopes(oauth_cfg.provider, required_scopes, &parse_scope_list(raw))
+            else {
                 terminate_connection_async(
                     weak_state,
                     actor_id,

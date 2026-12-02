@@ -2890,7 +2890,7 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
         .unwrap();
     let mut bench = TestBench::new("w3bd-conn", proj_a);
     bench.config.provider_keyring = keyring;
-    bench.config.connector_runtime = ConnectorRuntimeConfig {
+    bench.config.connector_runtime = Arc::new(ConnectorRuntimeConfig {
         official_google: Some(double.google_test_client()),
         notion: NotionConnectorEndpointConfig {
             api_base_url: format!("{}/notion/v1", double.base_url),
@@ -2899,7 +2899,7 @@ async fn t_3b_d_04_connectors_full_lifecycle_revocation_and_scope() {
             timeouts: HttpTimeouts::default(),
         },
         ..ConnectorRuntimeConfig::default()
-    };
+    });
     let handle = bench.start().await;
     let mut cli = bench.connect(&handle, ClientKind::Cli).await;
     let scoped_a = bench
@@ -5823,14 +5823,14 @@ async fn t_3b_d_07_delta_fixes_regression_coverage() {
             allowed_project: proj_a,
         }),
         provider_keyring: d7_keyring,
-        connector_runtime: ConnectorRuntimeConfig {
+        connector_runtime: Arc::new(ConnectorRuntimeConfig {
             mcp_probe: Some(McpAccountProbeConfig {
                 probe_url: format!("{}/mcp/probe", mcp_double.base_url),
                 security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
                 timeouts: HttpTimeouts::default(),
             }),
             ..ConnectorRuntimeConfig::default()
-        },
+        }),
         ..DaemonConfig::default()
     })
     .await

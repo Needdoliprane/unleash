@@ -2080,7 +2080,7 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
         .unwrap();
 
     std::fs::set_permissions(rdv.path(), PermissionsExt::from_mode(0o700)).unwrap();
-    let connector_runtime = ConnectorRuntimeConfig {
+    let connector_runtime = Arc::new(ConnectorRuntimeConfig {
         official_google: Some(ConnectorOAuthClientConfig {
             client_id: "ovpt-e2e-google-client".to_owned(),
             public_client_credential: None,
@@ -2101,7 +2101,7 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
             timeouts: HttpTimeouts::default(),
         },
         ..ConnectorRuntimeConfig::default()
-    };
+    });
     let cfg = DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
         rendezvous_dir: Some(rdv.path().to_path_buf()),
@@ -2109,7 +2109,7 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
             scoped_project: proj_a,
         }),
         provider_keyring: Arc::clone(&e2e_keyring) as Arc<dyn KeyringPort>,
-        connector_runtime: connector_runtime.clone(),
+        connector_runtime: Arc::clone(&connector_runtime),
         ..DaemonConfig::default()
     };
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
