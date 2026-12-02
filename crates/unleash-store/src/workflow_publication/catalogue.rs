@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use unleash_domain::{ProjectId, Sha256Digest, skill::is_supported_skill_format};
@@ -30,6 +30,8 @@ struct Definition {
     schema_version: WorkflowValidationProfile,
     workflow_id: String,
     version: u32,
+    #[serde(default)]
+    model_policy: Option<String>,
     bindings: BTreeMap<String, Binding>,
     body: Value,
 }
@@ -263,6 +265,12 @@ pub(super) fn verify(
         ));
     }
     verify_nodes(&definition)?;
+    ensure_intent_questions_resolved(
+        conn,
+        project,
+        &payload.draft_id().to_string(),
+        definition_bytes,
+    )?;
     let manifest = Manifest::decode(manifest_bytes, profile)?;
     let entries = manifest
         .versions
@@ -430,14 +438,103 @@ fn select(
     })
 }
 
+const QUALIFIED_LOCAL_ACTIONS: &[&str] = &[
+    "demo.data.reconcile",
+    "demo.data.observe",
+    "demo.data.render",
+    "fixture.rows-replay",
+    "fixture.observe-row",
+    "fixture.record-batch",
+    "workflow.input.acquire",
+    "workflow.document.parse",
+    "workflow.date.extract",
+    "workflow.records.sort_by_date",
+    "workflow.table.discover",
+    "workflow.table.count_rows",
+    "workflow.aggregate.summarize",
+    "workflow.extract.pattern",
+    "workflow.index.build",
+    "workflow.build.compile",
+    "workflow.tests.execute",
+    "workflow.output.verify",
+    "workflow.artifact.render",
+    "workflow.step.prepare",
+    "workflow.step.execute",
+    "workflow.clarify.specify",
+];
+
+fn ensure_intent_questions_resolved(
+    conn: &Connection,
+    project: ProjectId,
+    draft_id: &str,
+    definition_bytes: &[u8],
+) -> Result<(), StoreError> {
+    let payload_json: Option<String> = conn
+        .query_row(
+            "SELECT payload_json
+             FROM events
+             WHERE aggregate_type = 'workflow_draft'
+               AND aggregate_id = ?1
+               AND project_id = ?2
+               AND event_type = 'WorkflowDraftCreatedFromIntent'
+             ORDER BY sequence DESC
+             LIMIT 1",
+            params![draft_id, project.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload_json) = payload_json else {
+        return Ok(());
+    };
+    let event: Value = serde_json::from_str(&payload_json)?;
+    let has_open_questions = event
+        .get("open_questions")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if !has_open_questions {
+        return Ok(());
+    }
+    let current_digest = Sha256Digest::from_bytes(definition_bytes).as_prefixed_str();
+    let unresolved_marker = format!("unresolved_canonical_sha256:{current_digest}");
+    let still_unresolved = event
+        .get("assumptions")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.as_str() == Some(unresolved_marker.as_str()))
+        });
+    if still_unresolved {
+        return Err(invalid(
+            "Le brouillon issu d'intention comporte des questions ouvertes à résoudre via SaveWorkflowDraft avant publication",
+        ));
+    }
+    Ok(())
+}
+
+fn supports_bindingless_builtin_action(definition: &Definition, node: &Value) -> bool {
+    matches!(
+        definition.schema_version,
+        WorkflowValidationProfile::V1_1 | WorkflowValidationProfile::V1_2
+    ) && definition.bindings.is_empty()
+        && definition.model_policy.as_deref() == Some("forbidden")
+        && node.pointer("/operation/version").and_then(Value::as_u64) == Some(1)
+        && node
+            .pointer("/operation/id")
+            .and_then(Value::as_str)
+            .is_some_and(|op_id| QUALIFIED_LOCAL_ACTIONS.contains(&op_id))
+}
+
 fn verify_nodes(definition: &Definition) -> Result<(), StoreError> {
     let mut pending = vec![&definition.body];
     while let Some(node) = pending.pop() {
         match node.get("kind").and_then(Value::as_str) {
             Some("action") => {
-                return Err(invalid(
-                    "Les dépendances d'opération ne peuvent pas être vérifiées",
-                ));
+                if !supports_bindingless_builtin_action(definition, node) {
+                    return Err(invalid(
+                        "Les dépendances d'opération ne peuvent pas être vérifiées",
+                    ));
+                }
             }
             Some("task") => {
                 if !node

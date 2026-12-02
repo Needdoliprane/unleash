@@ -10,6 +10,10 @@ use unleash_domain::{CommandId, DraftId, ProjectId, Revision, RunId, Sha256Diges
 use unleash_harness::ast::{
     self, ChoiceNode, Definition, ForEachNode, Guard, Node, NodeKind, RepeatNode,
 };
+use unleash_harness::intent_compiler::{
+    IntentCompilationRequest, IntentCompilerError, IntentContextRef, IntentModelConstraint,
+    IntentProfileLocality, IntentSynthesisPort, StructuredIntentCompiler,
+};
 use unleash_harness::values::Scalar;
 use unleash_protocol::dto::workflows_auto::{
     AcceptStepPayload, CancelRunPayload, DraftWorkflowFromIntentPayload,
@@ -618,14 +622,36 @@ async fn cmd_draft_workflow_from_intent(
         .to_ipc_error());
     }
 
-    ensure_intent_draft_absent(&state.store, project_id, &draft_id, cid).await?;
+    let prepared = prepare_intent_context(
+        &state.store,
+        project_id,
+        &draft_id,
+        payload.provider_profile_ref.as_deref(),
+        wire_digest,
+        cid,
+    )
+    .await?;
     let intent_trimmed = payload.intent_text.trim().to_owned();
-    let doc = build_intent_draft_doc(&wf_id, &intent_trimmed);
-    let initial_text_utf8 = serde_json::to_string_pretty(&doc).map_err(|_| {
+    let compiled = StructuredIntentCompiler
+        .synthesize_draft(&IntentCompilationRequest {
+            workflow_id: &wf_id,
+            intent_text: &intent_trimmed,
+            intent_id: payload.intent_id.as_deref(),
+            provider_profile_ref: payload.provider_profile_ref.as_deref(),
+            provider_locality: prepared.provider_locality,
+            model_constraint: prepared.model_constraint,
+            budget_micros: payload.budget_micros,
+            context_refs: prepared.context_refs,
+        })
+        .map_err(|err| intent_compiler_error_to_ipc(&err, cid))?;
+    let initial_text_utf8 = serde_json::to_string_pretty(&compiled.document).map_err(|_| {
         internal_ipc_error("Sérialisation brouillon intention impossible", Some(cid))
     })?;
-    let wire_tag = format!("wire_digest:{}", wire_digest.as_prefixed_str());
-    let (assumptions, open_questions) = build_intent_metadata(wire_tag, &payload);
+    tracing::debug!(
+        workflow_id = %wf_id,
+        summary = %truncate_display(&compiled.provenance.validation_summary, 160),
+        "Brouillon structuré compilé depuis intention"
+    );
 
     let req = DraftWorkflowFromIntentRequest {
         command_id: cid,
@@ -636,9 +662,21 @@ async fn cmd_draft_workflow_from_intent(
         project_id,
         intent_text: intent_trimmed,
         initial_text_utf8,
-        assumptions,
-        open_questions,
+        assumptions: compiled.assumptions,
+        open_questions: compiled.open_questions,
     };
+    commit_intent_draft(state, session, cmd, req, wire_digest, project_id).await
+}
+
+async fn commit_intent_draft(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+    req: DraftWorkflowFromIntentRequest,
+    wire_digest: Sha256Digest,
+    project_id: ProjectId,
+) -> Result<CommandReceipt, IpcError> {
+    let cid = cmd.command_id;
     let store = Arc::clone(&state.store);
     let actor_for_wire = session.actor_id.clone();
     let cmd_clone = cmd.clone();
@@ -662,92 +700,284 @@ async fn cmd_draft_workflow_from_intent(
     Ok(commit.receipt)
 }
 
-async fn ensure_intent_draft_absent(
+struct PreparedIntentContext {
+    model_constraint: IntentModelConstraint,
+    provider_locality: Option<IntentProfileLocality>,
+    context_refs: Vec<IntentContextRef>,
+}
+
+async fn prepare_intent_context(
     store: &Arc<UnleashStore>,
     project_id: ProjectId,
     draft_id: &str,
+    provider_profile_ref: Option<&str>,
+    wire_digest: Sha256Digest,
     cid: CommandId,
-) -> Result<(), IpcError> {
+) -> Result<PreparedIntentContext, IpcError> {
     let store_check = Arc::clone(store);
     let check_draft = draft_id.to_owned();
-    tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+    let profile_lookup = provider_profile_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    tokio::task::spawn_blocking(move || -> Result<PreparedIntentContext, StoreError> {
         check_project_exists_blocking(&store_check, project_id)?;
-        let exists: bool = store_check.read_snapshot(move |conn, _| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workflow_drafts WHERE draft_id = ?1)",
-                [check_draft],
-                |r| r.get(0),
-            )
-            .map_err(StoreError::from_rusqlite)
-        })?;
-        if exists {
-            return Err(StoreError::RevisionConflict {
-                current_revision: Revision::new(1),
-                expected_revision: Revision::INITIAL,
-                command_id: Some(cid),
-            });
-        }
-        Ok(())
+        store_check.read_snapshot(move |conn, _| {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_drafts WHERE draft_id = ?1)",
+                    [&check_draft],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from_rusqlite)?;
+            if exists {
+                return Err(StoreError::RevisionConflict {
+                    current_revision: Revision::new(1),
+                    expected_revision: Revision::INITIAL,
+                    command_id: Some(cid),
+                });
+            }
+            let (model_constraint, mut context_refs) =
+                read_project_intent_policy_and_context(conn, project_id)?;
+            context_refs.insert(
+                0,
+                IntentContextRef {
+                    kind: "wire_digest".to_owned(),
+                    value: wire_digest.as_prefixed_str(),
+                },
+            );
+            let provider_locality = profile_lookup
+                .as_deref()
+                .map(|profile_ref| resolve_profile_locality(conn, project_id, profile_ref))
+                .transpose()?
+                .flatten();
+            Ok(PreparedIntentContext {
+                model_constraint,
+                provider_locality,
+                context_refs,
+            })
+        })
     })
     .await
-    .map_err(|_| internal_ipc_error("Vérification du brouillon interrompue", Some(cid)))?
+    .map_err(|_| internal_ipc_error("Préparation du contexte d'intention interrompue", Some(cid)))?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))
 }
 
-fn build_intent_draft_doc(wf_id: &str, intent_trimmed: &str) -> Value {
-    json!({
-        "schema_version": "unleash.workflow.v1.1",
-        "workflow_id": wf_id,
-        "version": 1,
-        "name": format!("Brouillon : {}", truncate_display(intent_trimmed, 80)),
-        "description": intent_trimmed,
-        "model_policy": "forbidden",
-        "bindings": {},
-        "budget": {
-            "max_duration_seconds": 60,
-            "max_step_activations": 1,
-            "max_llm_calls": 0,
-            "max_output_tokens": 0,
-            "max_cost_microusd": 0,
-            "max_agent_executions": 0,
-            "max_concurrent_action_executions": 0
-        },
-        "body": {
-            "id": "intent_root",
-            "kind": "fail",
-            "code": "INTENT_DRAFT",
-            "message": "Brouillon initialisé depuis intention, en attente de finalisation"
-        },
-        "completion": {
-            "success_when": {
-                "op": "eq",
-                "path": "/results/intent_root/status",
-                "value": "succeeded"
+fn read_project_intent_policy_and_context(
+    conn: &Connection,
+    project_id: ProjectId,
+) -> Result<(IntentModelConstraint, Vec<IntentContextRef>), StoreError> {
+    let pid_str = project_id.to_string();
+    let project_row: Option<(Option<String>, String, String)> = conn
+        .query_row(
+            "SELECT primary_root_path, sources_json, settings_json
+             FROM projects
+             WHERE project_id = ?1",
+            [&pid_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let mut context_refs = Vec::new();
+    let mut is_forbidden = false;
+    let mut is_local_only = false;
+
+    if let Some((root_path, sources_json, settings_json)) = project_row {
+        if let Some(root) = root_path.filter(|s| !s.trim().is_empty()) {
+            context_refs.push(IntentContextRef {
+                kind: "project_root".to_owned(),
+                value: root,
+            });
+        }
+        if let Ok(Value::Array(sources)) = serde_json::from_str::<Value>(&sources_json) {
+            for (idx, src) in sources.iter().take(8).enumerate() {
+                if let Some(label) = src
+                    .get("path")
+                    .or_else(|| src.get("root_path"))
+                    .or_else(|| src.get("source_id"))
+                    .and_then(Value::as_str)
+                {
+                    context_refs.push(IntentContextRef {
+                        kind: format!("project_source_{idx}"),
+                        value: label.to_owned(),
+                    });
+                }
             }
         }
+        if let Ok(settings_val) = serde_json::from_str::<Value>(&settings_json) {
+            apply_settings_flags(&settings_val, &mut is_forbidden, &mut is_local_only);
+        }
+    }
+
+    for (scope_kind, scope_id) in [("project", pid_str.as_str()), ("user", "default")] {
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT extra_typed_json, model_policy_history_json
+                 FROM settings
+                 WHERE scope_kind = ?1 AND scope_id = ?2",
+                params![scope_kind, scope_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((extra_json, history_json)) = row {
+            if let Ok(extra_val) = serde_json::from_str::<Value>(&extra_json) {
+                apply_settings_flags(&extra_val, &mut is_forbidden, &mut is_local_only);
+            }
+            active_history_policy_flags(
+                conn,
+                project_id,
+                &history_json,
+                &mut is_forbidden,
+                &mut is_local_only,
+            )?;
+        }
+    }
+
+    let constraint = if is_forbidden {
+        IntentModelConstraint::Forbidden
+    } else if is_local_only {
+        IntentModelConstraint::LocalOnly
+    } else {
+        IntentModelConstraint::Unbounded
+    };
+    Ok((constraint, context_refs))
+}
+
+fn apply_settings_flags(val: &Value, is_forbidden: &mut bool, is_local_only: &mut bool) {
+    if val.get("model_policy").and_then(Value::as_str) == Some("forbidden") {
+        *is_forbidden = true;
+    }
+    if val.get("local_only").and_then(Value::as_bool) == Some(true) {
+        *is_local_only = true;
+    }
+}
+
+fn active_history_policy_flags(
+    conn: &Connection,
+    project_id: ProjectId,
+    history_json: &str,
+    is_forbidden: &mut bool,
+    is_local_only: &mut bool,
+) -> Result<(), StoreError> {
+    let Ok(Value::Array(facts)) = serde_json::from_str::<Value>(history_json) else {
+        return Ok(());
+    };
+    let mut published = std::collections::BTreeMap::<(String, u64), Value>::new();
+    let mut revoked = HashSet::<(String, u64)>::new();
+    for fact in &facts {
+        match fact.get("kind").and_then(Value::as_str) {
+            Some("published") => {
+                if let Some(doc) = fact.get("document")
+                    && let (Some(pid), Some(ver)) = (
+                        doc.get("policy_id").and_then(Value::as_str),
+                        doc.get("version").and_then(Value::as_u64),
+                    )
+                {
+                    let _ = published.insert((pid.to_owned(), ver), doc.clone());
+                }
+            }
+            Some("revoked") => {
+                if let (Some(pid), Some(ver)) = (
+                    fact.get("policy_id").and_then(Value::as_str),
+                    fact.get("version").and_then(Value::as_u64),
+                ) {
+                    let _ = revoked.insert((pid.to_owned(), ver));
+                }
+            }
+            _ => {}
+        }
+    }
+    let pid_str = project_id.to_string();
+    for (key, doc) in published {
+        if revoked.contains(&key) {
+            continue;
+        }
+        if doc.pointer("/limits/max_llm_calls").and_then(Value::as_u64) == Some(0) {
+            *is_forbidden = true;
+        }
+        let allowed = doc.get("allowed_profiles").and_then(Value::as_array);
+        let fallback = doc.get("fallback_profiles").and_then(Value::as_array);
+        if let Some(allowed) = allowed
+            && !allowed.is_empty()
+        {
+            let mut all_local = true;
+            for entry in allowed.iter().chain(fallback.into_iter().flatten()) {
+                let Some(prof_id) = entry.get("profile_id").and_then(Value::as_str) else {
+                    all_local = false;
+                    break;
+                };
+                let Some(prof_ver) = entry.get("profile_version").and_then(Value::as_u64) else {
+                    all_local = false;
+                    break;
+                };
+                let loc: Option<String> = conn
+                    .query_row(
+                        "SELECT locality
+                         FROM provider_profiles
+                         WHERE profile_id = ?1 AND profile_version = ?2
+                           AND ((scope_kind = 'project' AND scope_owner_key = ?3)
+                                OR (scope_kind = 'user' AND scope_owner_key = 'default'))
+                         ORDER BY CASE WHEN scope_kind = 'project' THEN 0 ELSE 1 END
+                         LIMIT 1",
+                        params![prof_id, prof_ver.cast_signed(), pid_str],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if loc.as_deref() != Some("local_only") {
+                    all_local = false;
+                    break;
+                }
+            }
+            if all_local {
+                *is_local_only = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_profile_locality(
+    conn: &Connection,
+    project_id: ProjectId,
+    profile_ref: &str,
+) -> Result<Option<IntentProfileLocality>, StoreError> {
+    let pid_str = project_id.to_string();
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT locality
+             FROM provider_profiles
+             WHERE (profile_version_ref = ?1 OR profile_id = ?1)
+               AND ((scope_kind = 'project' AND scope_owner_key = ?2)
+                    OR (scope_kind = 'user' AND scope_owner_key = 'default'))
+             ORDER BY CASE WHEN scope_kind = 'project' THEN 0 ELSE 1 END,
+                      profile_version DESC
+             LIMIT 1",
+            params![profile_ref, pid_str],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match raw.as_deref() {
+        Some("local_only") => Some(IntentProfileLocality::LocalOnly),
+        Some("approved_remote") => Some(IntentProfileLocality::ApprovedRemote),
+        _ => None,
     })
 }
 
-fn build_intent_metadata(
-    wire_tag: String,
-    payload: &DraftWorkflowFromIntentPayload,
-) -> (Vec<String>, Vec<String>) {
-    let mut assumptions = vec![
-        wire_tag,
-        "Brouillon initialisé en profil déterministe unleash.workflow.v1.1 (model_policy=forbidden)"
-            .to_owned(),
-    ];
-    if let Some(ref profile) = payload.provider_profile_ref {
-        assumptions.push(format!(
-            "Profil suggéré noté sans exécution modèle : {profile}"
-        ));
+fn intent_compiler_error_to_ipc(err: &IntentCompilerError, cid: CommandId) -> IpcError {
+    match err {
+        IntentCompilerError::EmptyIntent | IntentCompilerError::InvalidWorkflowId(_) => {
+            invalid_cmd_err(cid, err.to_string())
+        }
+        IntentCompilerError::ModelPolicyForbidden { .. } => {
+            reason_cmd_err(cid, ReasonCode::ModelCallsForbidden, err.to_string())
+        }
+        IntentCompilerError::DataLocalityViolation { .. } => {
+            reason_cmd_err(cid, ReasonCode::DataLocalityViolation, err.to_string())
+        }
+        IntentCompilerError::RemoteSynthesisUnavailable { .. } => {
+            reason_cmd_err(cid, ReasonCode::CapabilityUnavailable, err.to_string())
+        }
+        _ => reason_cmd_err(cid, ReasonCode::ContractRejected, err.to_string()),
     }
-    if let Some(budget) = payload.budget_micros {
-        assumptions.push(format!("Plafond budgétaire déclaré : {budget} micro-USD"));
-    }
-    let open_questions =
-        vec!["Compléter les étapes opérationnelles et revalider avant exécution.".to_owned()];
-    (assumptions, open_questions)
 }
 
 async fn cmd_normalize_workflow_draft(

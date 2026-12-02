@@ -7,16 +7,21 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 use unleash_domain::{ProjectId, Revision, Sha256Digest};
 use unleash_harness::{
-    ast::{Binding, Definition, decode},
+    ast::{Binding, Definition, ModelPolicy, NodeKind, decode},
     compiler::{
-        CompilationBounds, CompilationDiagnostic, CompileWorkflowError, CompiledWorkflow,
-        LocalReferenceDiagnostic, LocalReferenceProblem, compile_workflow,
+        CompilationBounds, CompilationDiagnostic, CompileWorkflowError, LocalReferenceDiagnostic,
+        LocalReferenceProblem, compile_workflow,
+    },
+    engine::automation::AutomationError,
+    intent_compiler::{
+        CompiledLocalWorkflow, LocalWorkflowCompileError, compile_local_bindingless_workflow,
+        format_local_compile_problem, format_visibility_problem,
     },
     profile::Profile,
 };
 use unleash_protocol::{
     CommandEnvelope, ErrorCode, IpcError, ReasonCode, ReceiptState, RetryClass,
-    ValidateWorkflowDraftPayload, WorkflowValidationProjection,
+    ValidateWorkflowDraftPayload, WorkflowValidationProjection, canonicalize_to_vec,
     workflow_validation::{
         WorkflowCatalogueSnapshotRef, WorkflowDiagnosticSeverity, WorkflowValidationBounds,
         WorkflowValidationDiagnostic, WorkflowValidationProfile, WorkflowValidationStatus,
@@ -219,7 +224,7 @@ fn report_bounds(bounds: &CompilationBounds) -> Result<WorkflowValidationBounds,
 fn prepare_normalized_object(
     store: &UnleashStore,
     report_id: Uuid,
-    compiled: &CompiledWorkflow,
+    compiled: &ValidatedDefinition,
 ) -> Result<PreparedObjectHandle, StoreError> {
     let handle = store.prepare_object(PrepareObjectRequest {
         object_hash: compiled.normalized_digest,
@@ -248,12 +253,41 @@ struct PreparedValidation {
     outcome: ValidationOutcome,
 }
 
+struct ValidatedDefinition {
+    profile: Profile,
+    normalized_bytes: Vec<u8>,
+    normalized_digest: Sha256Digest,
+    bounds: CompilationBounds,
+}
+
+impl From<unleash_harness::compiler::CompiledWorkflow> for ValidatedDefinition {
+    fn from(value: unleash_harness::compiler::CompiledWorkflow) -> Self {
+        Self {
+            profile: value.profile,
+            normalized_bytes: value.normalized_bytes,
+            normalized_digest: value.normalized_digest,
+            bounds: value.bounds,
+        }
+    }
+}
+
+impl From<CompiledLocalWorkflow> for ValidatedDefinition {
+    fn from(value: CompiledLocalWorkflow) -> Self {
+        Self {
+            profile: value.profile,
+            normalized_bytes: value.normalized_bytes,
+            normalized_digest: value.normalized_digest,
+            bounds: value.bounds,
+        }
+    }
+}
+
 enum ValidationOutcome {
     Invalid {
         profile: Option<WorkflowValidationProfile>,
         diagnostic: WorkflowValidationDiagnostic,
     },
-    Valid(CompiledWorkflow),
+    Valid(ValidatedDefinition),
 }
 
 fn prepare_validation(
@@ -278,6 +312,11 @@ fn prepare_validation(
     };
     let bytes = text.as_bytes();
     let definition = decode(bytes);
+    if let Ok(ref definition) = definition
+        && is_local_bindingless_candidate(definition)
+    {
+        return validate_local_bindingless(bytes, definition, retained.as_deref());
+    }
     if entries.is_empty()
         && !definition
             .as_ref()
@@ -289,6 +328,108 @@ fn prepare_validation(
         capability_unavailable("La validation sur catalogue exige une définition décodable")
     })?;
     validate_with_catalogue(store, &entries, bytes, &definition, retained)
+}
+
+fn is_local_bindingless_candidate(definition: &Definition) -> bool {
+    let is_v1_1_root_fail = definition.profile() == Profile::V1_1
+        && matches!(definition.body().kind(), NodeKind::Fail(_));
+    matches!(definition.profile(), Profile::V1_1 | Profile::V1_2)
+        && !is_v1_1_root_fail
+        && definition.bindings().next().is_none()
+        && definition.model_policy() == Some(ModelPolicy::Forbidden)
+}
+
+fn empty_local_profiles_manifest() -> Result<Vec<u8>, StoreError> {
+    canonicalize_to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "profiles": [
+            WorkflowValidationProfile::V1,
+            WorkflowValidationProfile::V1_1,
+            WorkflowValidationProfile::V1_2
+        ]
+    }))
+    .map_err(|error| StoreError::InvariantViolation(error.to_string()))
+}
+
+fn validate_local_bindingless(
+    bytes: &[u8],
+    definition: &Definition,
+    retained_manifest: Option<&[u8]>,
+) -> Result<PreparedValidation, StoreError> {
+    let manifest = empty_local_profiles_manifest()?;
+    if retained_manifest.is_some_and(|retained| retained != manifest.as_slice()) {
+        return Err(StoreError::EvidenceUnavailable(
+            "Le catalogue retenu ne correspond pas aux dépendances du workflow".to_owned(),
+        ));
+    }
+    let profile = report_profile(definition.profile());
+    match compile_local_bindingless_workflow(bytes) {
+        Ok(compiled) => Ok(PreparedValidation {
+            catalogue_manifest_jcs: manifest,
+            outcome: ValidationOutcome::Valid(compiled.into()),
+        }),
+        Err(LocalWorkflowCompileError::LocalReference(diag)) => {
+            let (code, node_id) = match &diag.problem {
+                LocalReferenceProblem::DuplicateNode(id) => {
+                    ("DuplicateNode", id.as_str().to_owned())
+                }
+                LocalReferenceProblem::UnknownBinding(id) => {
+                    ("UnknownBinding", id.as_str().to_owned())
+                }
+                LocalReferenceProblem::UnknownNode { node_id, .. } => {
+                    ("UnknownNode", node_id.clone())
+                }
+            };
+            let related = (!node_id.is_empty()).then(|| vec![node_id]);
+            Ok(PreparedValidation {
+                catalogue_manifest_jcs: manifest,
+                outcome: ValidationOutcome::Invalid {
+                    profile: Some(profile),
+                    diagnostic: error_diagnostic(
+                        code,
+                        diag.pointer,
+                        format_local_compile_problem(&diag.problem).to_owned(),
+                        related,
+                    ),
+                },
+            })
+        }
+        Err(LocalWorkflowCompileError::ResultVisibility(diag)) => {
+            let (code, message) = format_visibility_problem(&diag.problem);
+            Ok(PreparedValidation {
+                catalogue_manifest_jcs: manifest,
+                outcome: ValidationOutcome::Invalid {
+                    profile: Some(profile),
+                    diagnostic: error_diagnostic(code, diag.pointer, message.to_owned(), None),
+                },
+            })
+        }
+        Err(LocalWorkflowCompileError::BoundOverflow { actual, limit }) => Ok(PreparedValidation {
+            catalogue_manifest_jcs: manifest,
+            outcome: ValidationOutcome::Invalid {
+                profile: Some(profile),
+                diagnostic: error_diagnostic(
+                    "BoundOverflow",
+                    "/budget/max_step_activations".to_owned(),
+                    format!(
+                        "La borne statique d'activations ({actual}) dépasse le plafond ({limit})."
+                    ),
+                    None,
+                ),
+            },
+        }),
+        Err(LocalWorkflowCompileError::Automation(AutomationError::ModelCallsForbidden {
+            caller,
+            ..
+        })) => Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::ModelCallsForbidden,
+            message: format!("Appel modèle interdit dans `{caller}` sous model_policy=forbidden"),
+        }),
+        Err(LocalWorkflowCompileError::Automation(err)) => {
+            Err(capability_unavailable(&err.to_string()))
+        }
+        Err(err) => Err(capability_unavailable(&err.to_string())),
+    }
 }
 
 fn validate_syntax(
@@ -405,7 +546,7 @@ fn validate_with_catalogue(
                 .ok_or_else(unavailable)?;
             return Ok(PreparedValidation {
                 catalogue_manifest_jcs: manifest_override.unwrap_or(catalogue_manifest_jcs),
-                outcome: ValidationOutcome::Valid(compiled),
+                outcome: ValidationOutcome::Valid(compiled.into()),
             });
         }
         Err(_) => {

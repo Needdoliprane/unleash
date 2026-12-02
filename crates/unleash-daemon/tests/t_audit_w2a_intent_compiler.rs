@@ -2,7 +2,7 @@
 //! Tests d'intégration IPC de bout en bout pour `FUN-005` / `F006` (`REQ-COMP-*`) :
 //! compilation déterministe d'intentions NL vers des brouillons de workflows structurés,
 //! détection d'ambiguïtés avec blocage de publication aveugle, refus fail-closed sur politique
-//! modèle restrictive et provenance inspectable sur vrai daemon + SQLite.
+//! modèle restrictive et provenance inspectable sur vrai daemon + `SQLite`.
 
 #![expect(
     clippy::expect_used,
@@ -26,9 +26,7 @@ use unleash_protocol::dto::SearchEventsResponse;
 use unleash_protocol::dto::workflows_auto::{
     ListWorkflowsResponse, WorkflowSimulationProjection, WorkflowSimulationStatus,
 };
-use unleash_protocol::workflow_validation::{
-    WorkflowValidationProfile, WorkflowValidationStatus,
-};
+use unleash_protocol::workflow_validation::{WorkflowValidationProfile, WorkflowValidationStatus};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventEnvelope, IpcError,
     ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RunPage,
@@ -166,14 +164,13 @@ async fn create_project(
     assert_eq!(rcpt.state, ReceiptState::Completed);
 }
 
-async fn revise_project_settings(
+async fn set_project_model_policy(
     client: &mut UnleashClient,
     auth: AuthorityGeneration,
     seq: &IdGen,
     pid: ProjectId,
     expected_revision: Revision,
-    name: &str,
-    settings_json: Value,
+    model_policy_version: Value,
 ) -> Revision {
     let rcpt = client
         .send_command(&cmd_env(
@@ -182,20 +179,19 @@ async fn revise_project_settings(
             Some(pid),
             pid.as_uuid(),
             expected_revision,
-            "ReviseProject",
+            "SetSettings",
             json!({
-                "name": name,
-                "description": "politique modèle w2a",
-                "weight": 2,
-                "primary_root_path": null,
-                "sources": [],
-                "repositories": [],
-                "settings_json": settings_json
+                "scope_kind": "project",
+                "scope_id": pid.to_string(),
+                "patch": {
+                    "confirm_retention_shortening": false,
+                    "model_policy_version": model_policy_version
+                }
             }),
         ))
         .await
-        .expect("ReviseProject réussi");
-    assert_eq!(rcpt.state, ReceiptState::Completed);
+        .expect("SetSettings model_policy_version réussi");
+    assert_eq!(rcpt.state, ReceiptState::Accepted);
     rcpt.new_revision
 }
 
@@ -300,7 +296,10 @@ async fn normalize_validate_simulate_publish(
     assert_eq!(report.status, WorkflowValidationStatus::Valid);
     assert!(report.diagnostics.is_empty());
     let digest = report.normalized_digest.expect("normalized_digest présent");
-    assert_eq!(report.workflow_profile, Some(WorkflowValidationProfile::V1_2));
+    assert_eq!(
+        report.workflow_profile,
+        Some(WorkflowValidationProfile::V1_2)
+    );
 
     let sim_rcpt = client
         .send_command(&cmd_env(
@@ -451,8 +450,14 @@ async fn t_audit_w2a_codex_reproducer_distinct_dags_validate_and_publish() {
     let open_q1 = string_array_field(&ev1.payload, "open_questions");
     let assumptions2 = string_array_field(&ev2.payload, "assumptions");
     let open_q2 = string_array_field(&ev2.payload, "open_questions");
-    assert!(open_q1.is_empty(), "intention factures claire : {open_q1:?}");
-    assert!(open_q2.is_empty(), "intention tableaux claire : {open_q2:?}");
+    assert!(
+        open_q1.is_empty(),
+        "intention factures claire : {open_q1:?}"
+    );
+    assert!(
+        open_q2.is_empty(),
+        "intention tableaux claire : {open_q2:?}"
+    );
     let expected_d1 = Sha256Digest::from_bytes("Classer des factures par date".as_bytes());
     let expected_d2 = Sha256Digest::from_bytes("Compter les lignes de chaque tableau".as_bytes());
     assert!(
@@ -521,7 +526,10 @@ async fn t_audit_w2a_codex_reproducer_distinct_dags_validate_and_publish() {
     assert_eq!(after_pub.items.len(), 2);
 
     drop(client);
-    daemon.shutdown_graceful("w2a codex done").await.expect("stop");
+    daemon
+        .shutdown_graceful("w2a codex done")
+        .await
+        .expect("stop");
 }
 
 #[tokio::test]
@@ -610,7 +618,10 @@ async fn t_audit_w2a_diverse_fr_en_intents_produce_distinct_valid_dags() {
     assert_ne!(bodies.first(), bodies.get(2));
 
     drop(client);
-    daemon.shutdown_graceful("w2a diverse done").await.expect("stop");
+    daemon
+        .shutdown_graceful("w2a diverse done")
+        .await
+        .expect("stop");
 }
 
 #[tokio::test]
@@ -829,13 +840,13 @@ async fn t_audit_w2a_ambiguous_intent_persists_open_questions_and_blocks_blind_p
         ))
         .await
         .expect("SaveWorkflowDraft après clarification");
-    let report2_id = Uuid::from_u128(0xAA03_0902);
+    let clarified_report_id = Uuid::from_u128(0xAA03_0902);
     client
         .send_command(&cmd_env(
             auth,
             &seq,
             Some(pid),
-            report2_id,
+            clarified_report_id,
             Revision::INITIAL,
             "ValidateWorkflowDraft",
             json!({
@@ -846,13 +857,13 @@ async fn t_audit_w2a_ambiguous_intent_persists_open_questions_and_blocks_blind_p
         ))
         .await
         .expect("ValidateWorkflowDraft clarifié");
-    let report2: WorkflowValidationProjection = decode_query(
+    let clarified_report: WorkflowValidationProjection = decode_query(
         client
             .query(&qry_env(
                 &seq,
                 Some(pid),
                 "GetWorkflowValidation",
-                json!({ "validation_report_id": report2_id }),
+                json!({ "validation_report_id": clarified_report_id }),
             ))
             .await
             .expect("GetWorkflowValidation clarifié"),
@@ -868,8 +879,10 @@ async fn t_audit_w2a_ambiguous_intent_persists_open_questions_and_blocks_blind_p
             json!({
                 "draft_id": target_draft,
                 "draft_revision": saved.new_revision,
-                "validation_report_id": report2_id,
-                "normalized_digest": report2.normalized_digest.expect("digest clarifié"),
+                "validation_report_id": clarified_report_id,
+                "normalized_digest": clarified_report
+                    .normalized_digest
+                    .expect("digest clarifié"),
                 "workflow_id": "wf.ambig.donnees",
                 "expected_previous_version": 0
             }),
@@ -879,7 +892,10 @@ async fn t_audit_w2a_ambiguous_intent_persists_open_questions_and_blocks_blind_p
     assert_eq!(pub_ok.state, ReceiptState::Completed);
 
     drop(client);
-    daemon.shutdown_graceful("w2a ambig done").await.expect("stop");
+    daemon
+        .shutdown_graceful("w2a ambig done")
+        .await
+        .expect("stop");
 }
 
 #[tokio::test]
@@ -893,9 +909,32 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
     create_project(&mut client, auth, &seq, pid, "Audit W2A Policy").await;
 
     // 1. Configurer un vrai profil distant (`approved_remote`) et un vrai profil local (`local_only`).
+    let import_id = Uuid::from_u128(0xAA04_04FF);
     let secret_id = Uuid::from_u128(0xAA04_0500);
     let remote_profile_id = Uuid::from_u128(0xAA04_0501);
     let local_profile_id = Uuid::from_u128(0xAA04_0502);
+
+    client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            import_id,
+            Revision::INITIAL,
+            "BeginSecretImport",
+            json!({
+                "namespace": "provider",
+                "purpose": "api_key",
+                "secret_kind": "bearer_token",
+                "target_kind": "provider_profile",
+                "target_id": remote_profile_id.to_string(),
+                "scope_kind": "project",
+                "scope_id": pid.to_string(),
+                "client_kind": "cli"
+            }),
+        ))
+        .await
+        .expect("BeginSecretImport réussi");
 
     client
         .send_command(&cmd_env(
@@ -1026,17 +1065,51 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
         .expect("profile_version_ref local")
         .to_owned();
 
-    // 2. Politique projet `model_policy = forbidden` : toute synthèse distante refusée fail-closed sans brouillon persisté.
-    let mut rev = revise_project_settings(
+    let local_profile_doc = client
+        .query(&qry_env(
+            &seq,
+            Some(pid),
+            "GetProviderProfile",
+            json!({ "profile_id": local_profile_id, "profile_version": 1 }),
+        ))
+        .await
+        .expect("GetProviderProfile local réussi")
+        .result;
+    let local_digest = local_profile_doc
+        .get("configuration_digest")
+        .and_then(Value::as_str)
+        .expect("configuration_digest local")
+        .to_owned();
+    let local_profile_entry = json!({
+        "profile_id": local_profile_id,
+        "profile_version": 1,
+        "digest": local_digest
+    });
+
+    // 2. Politique projet `model_policy = forbidden` (`max_llm_calls = 0`) via SetSettings :
+    // toute synthèse distante refusée fail-closed sans brouillon persisté.
+    let mut rev = set_project_model_policy(
         &mut client,
         auth,
         &seq,
         pid,
-        Revision::new(1),
-        "Audit W2A Policy",
-        json!({ "model_policy": "forbidden" }),
+        Revision::INITIAL,
+        json!({
+            "operation": "publish",
+            "policy_id": "policy.w2a.forbidden",
+            "allowed_profiles": [local_profile_entry],
+            "allowed_capabilities": [],
+            "fallback_profiles": [],
+            "limits": {
+                "max_llm_calls": 0,
+                "max_output_tokens": 0,
+                "max_cost_microusd": 0,
+                "max_duration_seconds": 60
+            }
+        }),
     )
     .await;
+    assert_eq!(rev, Revision::new(1));
 
     let refused_forbidden_configured = DraftId::from_u128(0xAA04_1001);
     let err1 = remote_err(
@@ -1115,15 +1188,39 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
         .expect("profil local_only accepté en mode local déterministe");
     assert_eq!(local_ok.state, ReceiptState::Completed);
 
-    // 3. Politique projet `local_only = true` : un profil distant est refusé `DataLocalityViolation`.
-    rev = revise_project_settings(
+    // 3. Politique projet `local_only` (seul le profil `local_only` autorisé) : un profil distant est refusé `DataLocalityViolation`.
+    rev = set_project_model_policy(
         &mut client,
         auth,
         &seq,
         pid,
         rev,
-        "Audit W2A Policy",
-        json!({ "local_only": true }),
+        json!({
+            "operation": "revoke",
+            "policy_id": "policy.w2a.forbidden",
+            "version": 1
+        }),
+    )
+    .await;
+    rev = set_project_model_policy(
+        &mut client,
+        auth,
+        &seq,
+        pid,
+        rev,
+        json!({
+            "operation": "publish",
+            "policy_id": "policy.w2a.local_only",
+            "allowed_profiles": [local_profile_entry],
+            "allowed_capabilities": ["text"],
+            "fallback_profiles": [],
+            "limits": {
+                "max_llm_calls": 10,
+                "max_output_tokens": 4096,
+                "max_cost_microusd": 100_000,
+                "max_duration_seconds": 60
+            }
+        }),
     )
     .await;
     assert_eq!(rev, Revision::new(3));
@@ -1161,8 +1258,48 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
     );
     assert_eq!(missing_locality.code, ErrorCode::NotFoundOrHidden);
 
+    // 4. Projet sans restriction globale + `budget_micros = 0` avec profil distant :
+    // refusé fail-closed sans repli silencieux vers la compilation locale.
+    rev = set_project_model_policy(
+        &mut client,
+        auth,
+        &seq,
+        pid,
+        rev,
+        json!({
+            "operation": "revoke",
+            "policy_id": "policy.w2a.local_only",
+            "version": 1
+        }),
+    )
+    .await;
+    assert_eq!(rev, Revision::new(4));
+    let refused_zero_budget = DraftId::from_u128(0xAA04_1005);
+    let err4 = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                refused_zero_budget.as_uuid(),
+                Revision::INITIAL,
+                "DraftWorkflowFromIntent",
+                json!({
+                    "intent_text": "Classer des factures par date",
+                    "provider_profile_ref": remote_ref,
+                    "budget_micros": 0
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(err4.code, ErrorCode::CapabilityDenied);
+    assert_eq!(err4.reason_code, Some(ReasonCode::ModelCallsForbidden));
+
     drop(client);
-    daemon.shutdown_graceful("w2a policy done").await.expect("stop");
+    daemon
+        .shutdown_graceful("w2a policy done")
+        .await
+        .expect("stop");
 }
 
 #[tokio::test]
@@ -1247,7 +1384,10 @@ async fn t_audit_w2a_no_implicit_execution_idempotency_and_cross_client_readback
 
     drop(client_a);
     drop(client_b);
-    daemon.shutdown_graceful("w2a restart check").await.expect("stop");
+    daemon
+        .shutdown_graceful("w2a restart check")
+        .await
+        .expect("stop");
     drop(daemon);
 
     // Vérification SQLite directe (0 versions publiées, 0 runs) + relecture après redémarrage daemon.
@@ -1275,6 +1415,193 @@ async fn t_audit_w2a_no_implicit_execution_idempotency_and_cross_client_readback
     drop(client_after);
     restarted
         .shutdown_graceful("w2a idem done")
+        .await
+        .expect("stop");
+}
+
+#[tokio::test]
+async fn t_audit_w2a_fail_closed_validation_rejects_unqualified_action_and_cross_branch_read() {
+    let data = local_test_dir("w2a-valneg-data").expect("dir data");
+    let rdv = local_test_dir("w2a-valneg-rdv").expect("dir rdv");
+    let (daemon, mut client) = start_daemon(data.path(), rdv.path()).await;
+    let auth = client.hello().authority_generation;
+    let seq = IdGen::new(1);
+    let pid = ProjectId::from_u128(0xAA06_0001);
+    create_project(&mut client, auth, &seq, pid, "Audit W2A Validation Guards").await;
+
+    // 1. Action hors catalogue local fermé sous model_policy=forbidden -> CapabilityUnavailable.
+    let bad_op_draft = DraftId::from_u128(0xAA06_0101);
+    let bad_op_doc = json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "wf.neg.badop",
+        "version": 1,
+        "name": "Action non qualifiée",
+        "description": "Doit être refusé fail-closed",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 60,
+            "max_step_activations": 2,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": {
+            "id": "bad_op",
+            "kind": "action",
+            "operation": { "id": "untrusted.network.fetch", "version": 1 },
+            "contract_profile": { "id": "contract.bad", "version": 1 },
+            "scope_key": "workspace.net",
+            "inputs": {},
+            "timeout_seconds": 10,
+            "max_attempts": 1,
+            "retry_policy": "never"
+        },
+        "completion": { "success_when": { "op": "exists", "path": "/results/bad_op" } }
+    });
+    client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            bad_op_draft.as_uuid(),
+            Revision::INITIAL,
+            "CreateWorkflowDraft",
+            json!({ "source": { "kind": "text", "text": bad_op_doc.to_string() } }),
+        ))
+        .await
+        .expect("CreateWorkflowDraft bad_op");
+    let bad_op_err = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                Uuid::from_u128(0xAA06_0901),
+                Revision::INITIAL,
+                "ValidateWorkflowDraft",
+                json!({
+                    "draft_id": bad_op_draft,
+                    "draft_revision": 1,
+                    "catalogue_snapshot_ref": null
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(bad_op_err.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        bad_op_err.reason_code,
+        Some(ReasonCode::CapabilityUnavailable)
+    );
+
+    // 2. Lecture parallèle inter-branches -> rapport Invalid avec diagnostic CrossBranchRead.
+    let cross_draft = DraftId::from_u128(0xAA06_0102);
+    let cross_doc = json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "wf.neg.cross",
+        "version": 1,
+        "name": "Lecture croisée parallèle",
+        "description": "Doit échouer à la passe visibilité",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 60,
+            "max_step_activations": 5,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 2
+        },
+        "body": {
+            "id": "par",
+            "kind": "parallel",
+            "join": "all",
+            "branches": [
+                {
+                    "id": "b1",
+                    "kind": "action",
+                    "operation": { "id": "demo.data.observe", "version": 1 },
+                    "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+                    "scope_key": "workspace.data",
+                    "inputs": {},
+                    "timeout_seconds": 10,
+                    "max_attempts": 1,
+                    "retry_policy": "read_only"
+                },
+                {
+                    "id": "b2",
+                    "kind": "action",
+                    "operation": { "id": "demo.data.render", "version": 1 },
+                    "contract_profile": { "id": "demo.contract.render", "version": 1 },
+                    "scope_key": "workspace.data",
+                    "inputs": {
+                        "leak": { "source": "path", "path": "/results/b1/outputs" }
+                    },
+                    "timeout_seconds": 10,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                }
+            ]
+        },
+        "completion": { "success_when": { "op": "exists", "path": "/results/par" } }
+    });
+    client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            cross_draft.as_uuid(),
+            Revision::INITIAL,
+            "CreateWorkflowDraft",
+            json!({ "source": { "kind": "text", "text": cross_doc.to_string() } }),
+        ))
+        .await
+        .expect("CreateWorkflowDraft cross");
+    let cross_report_id = Uuid::from_u128(0xAA06_0902);
+    client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            cross_report_id,
+            Revision::INITIAL,
+            "ValidateWorkflowDraft",
+            json!({
+                "draft_id": cross_draft,
+                "draft_revision": 1,
+                "catalogue_snapshot_ref": null
+            }),
+        ))
+        .await
+        .expect("ValidateWorkflowDraft produit diagnostic Invalid");
+    let cross_report: WorkflowValidationProjection = decode_query(
+        client
+            .query(&qry_env(
+                &seq,
+                Some(pid),
+                "GetWorkflowValidation",
+                json!({ "validation_report_id": cross_report_id }),
+            ))
+            .await
+            .expect("GetWorkflowValidation cross"),
+    );
+    assert_eq!(cross_report.status, WorkflowValidationStatus::Invalid);
+    assert!(cross_report.normalized_digest.is_none());
+    assert!(
+        cross_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CrossBranchRead"),
+        "diagnostic CrossBranchRead attendu : {:?}",
+        cross_report.diagnostics
+    );
+
+    drop(client);
+    daemon
+        .shutdown_graceful("w2a valneg done")
         .await
         .expect("stop");
 }

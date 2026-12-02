@@ -18,6 +18,7 @@ pub mod ast;
 pub mod compiler;
 pub mod contract;
 pub mod engine;
+pub mod intent_compiler;
 pub mod orchestration;
 pub mod profile;
 pub mod templates;
