@@ -2049,7 +2049,7 @@ fn verify_automation_workflow_bounds(
     let required = compute_json_node_activations(body, Some(row_count))?;
     if required > max_step_activations {
         return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::BoundExceeded),
+            reason: Some(ReasonCode::ContractRejected),
             message: format!(
                 "required activations ({required}) exceed budget.max_step_activations ({max_step_activations})"
             ),
@@ -2139,7 +2139,7 @@ fn compute_json_node_activations(node: &Value, row_count: Option<u64>) -> Result
                 Some(n) => {
                     if n > max_items {
                         return Err(StoreError::ContractViolation {
-                            reason: Some(ReasonCode::BoundExceeded),
+                            reason: Some(ReasonCode::ContractRejected),
                             message: format!(
                                 "data revision row count ({n}) exceeds for_each.max_items ({max_items})"
                             ),
@@ -2171,7 +2171,7 @@ fn compute_json_node_activations(node: &Value, row_count: Option<u64>) -> Result
     };
     if bound > 100_000 {
         return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::BoundExceeded),
+            reason: Some(ReasonCode::ContractRejected),
             message: format!("computed workflow activation bound ({bound}) exceeds 100_000"),
         });
     }

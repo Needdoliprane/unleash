@@ -12,9 +12,7 @@ use unleash_domain::{
     ReplayWorkerId, ReservationId, Revision, RunEvent, RunId, Sha256Digest, StepId, TimestampMs,
     WaitReason, transition_run,
 };
-use unleash_protocol::{
-    EventCausationKind, EventCursor, Sensitivity, canonical_sha256, canonicalize_to_vec,
-};
+use unleash_protocol::{EventCursor, canonical_sha256, canonicalize_to_vec};
 use uuid::Uuid;
 
 use crate::admission::{
@@ -22,15 +20,13 @@ use crate::admission::{
     ExecutionCheckpointObservation,
 };
 use crate::budgets::tx_release_capacity_reservation_verified;
-use crate::commands::{
-    ensure_scope_not_frozen_tx, parse_run_state, read_daemon_state_conn, read_daemon_state_tx,
-};
+use crate::commands::{parse_run_state, read_daemon_state_conn, read_daemon_state_tx};
 use crate::leases::{FenceAssertion, tx_release_lease, tx_validate_lease_fence};
 use crate::objects::{
     read_verified_object_bytes_conn, tx_prepare_object, tx_publish_owned_reference,
     verify_object_file_before_publish, write_prepared_object_bytes_to_disk,
 };
-use crate::policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx};
+use crate::policies_secrets::SubjectKind;
 use crate::workflow_run_plan::{definition_model_policy, parse_hash};
 use crate::workflow_run_projection::ForEachCursorProjection;
 use crate::{
@@ -753,7 +749,7 @@ fn stage_replay_evidence_object(
     };
     if !handle.already_live && handle.is_physical_writer {
         if let Err(err) = (|| -> Result<(), StoreError> {
-            write_prepared_object_bytes_to_disk(cfg, &handle.relative_path, &payload_bytes)?;
+            write_prepared_object_bytes_to_disk(cfg, &handle, &payload_bytes)?;
             verify_object_file_before_publish(cfg, &handle.relative_path, handle.object_hash)
         })() {
             let _ = store.release_pin(&handle.pin_id);
@@ -2606,7 +2602,7 @@ fn append_internal_event(
             now.as_i64(),
             payload_str,
             payload_hash,
-            Sensitivity::Project.as_str(),
+            "project",
         ],
     )?;
     let seq_i64 = tx.last_insert_rowid();
