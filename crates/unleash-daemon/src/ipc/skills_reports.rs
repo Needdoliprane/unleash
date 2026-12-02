@@ -8777,15 +8777,15 @@ fn validate_f008_observation_doc_conn(
         message: msg,
     };
     let check_action_match = |doc_action: &str, kind_label: &str| {
-        if action_id.map(|a| a.to_string()).as_deref() != Some(doc_action) {
+        if action_id.map(|a| a.to_string()).as_deref() == Some(doc_action) {
+            Ok(())
+        } else {
             Err(StoreError::ContractViolation {
                 reason: Some(ReasonCode::EvidenceExecutionMismatch),
                 message: format!(
                     "action_id absent ou divergent de {kind_label} dans RecordObservation"
                 ),
             })
-        } else {
-            Ok(())
         }
     };
     match doc.get("schema_version").and_then(Value::as_str) {
@@ -8994,13 +8994,19 @@ fn is_f008_schema_doc(doc: &Value) -> bool {
     )
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum UnknownJudgmentPolicy {
+    #[default]
+    Block,
+    AllowViolated,
+}
+
 #[derive(Default)]
 struct ResolvedTruthSpec {
     has_truth_rules: bool,
     has_unresolved_required_rules: bool,
-    requires_execution_rule: bool,
     requires_claim_rule: bool,
-    allow_violated_on_unknown: bool,
+    unknown_policy: UnknownJudgmentPolicy,
     predicates: Vec<PredicateRef>,
 }
 
@@ -9009,18 +9015,11 @@ fn record_validated_rule_into_spec(rule: &ValidatedContractRule, spec: &mut Reso
         spec.has_truth_rules = true;
     }
     match &rule.parameters {
-        RuleParameters::TestExecutionMatches { .. } => {
-            spec.requires_execution_rule = true;
-        }
         RuleParameters::ClaimPredicateMatches { predicate_ref, .. } => {
             spec.requires_claim_rule = true;
             if !spec.predicates.contains(predicate_ref) {
                 spec.predicates.push(*predicate_ref);
             }
-        }
-        RuleParameters::ObservedProcessExit { .. }
-        | RuleParameters::TestObservationMatches { .. } => {
-            spec.requires_execution_rule = true;
         }
         RuleParameters::ClaimEvidenceLinks { .. } => {
             spec.requires_claim_rule = true;
@@ -9031,7 +9030,7 @@ fn record_validated_rule_into_spec(rule: &ValidatedContractRule, spec: &mut Reso
         && rule.severity == RuleSeverity::Required
         && rule.on_unknown == OnUnknown::Fail
     {
-        spec.allow_violated_on_unknown = true;
+        spec.unknown_policy = UnknownJudgmentPolicy::AllowViolated;
     }
 }
 
@@ -9039,16 +9038,12 @@ fn parse_registry_cas_json_strict(
     conn: &Connection,
     artifacts_dir: &Path,
     hash_str: &str,
-) -> Result<Option<Value>, StoreError> {
-    let Ok(digest) = hash_str.parse::<Sha256Digest>() else {
-        return Ok(None);
-    };
-    let Ok(bytes) = read_verified_cas_bytes_conn(conn, artifacts_dir, digest) else {
-        return Ok(None);
-    };
-    Ok(std::str::from_utf8(&bytes)
+) -> Option<Value> {
+    let digest = hash_str.parse::<Sha256Digest>().ok()?;
+    let bytes = read_verified_cas_bytes_conn(conn, artifacts_dir, digest).ok()?;
+    std::str::from_utf8(&bytes)
         .ok()
-        .and_then(|text| parse_json_value_strict(text).ok()))
+        .and_then(|text| parse_json_value_strict(text).ok())
 }
 
 fn resolve_run_entry_skill_contract_conn(
@@ -9075,8 +9070,7 @@ fn resolve_run_entry_skill_contract_conn(
     let Some((role_hash_str, run_project_id)) = row_opt else {
         return Ok(None);
     };
-    let Some(role_val) = parse_registry_cas_json_strict(conn, artifacts_dir, &role_hash_str)?
-    else {
+    let Some(role_val) = parse_registry_cas_json_strict(conn, artifacts_dir, &role_hash_str) else {
         return Ok(None);
     };
     let Some(entry_skill_obj) = role_val.get("entry_skill") else {
@@ -9141,7 +9135,7 @@ fn resolve_run_entry_skill_contract_conn(
     let Some(skill_hash_str) = skill_hash_opt else {
         return Ok(None);
     };
-    let Some(skill_val) = parse_registry_cas_json_strict(conn, artifacts_dir, &skill_hash_str)?
+    let Some(skill_val) = parse_registry_cas_json_strict(conn, artifacts_dir, &skill_hash_str)
     else {
         return Ok(None);
     };
@@ -9186,7 +9180,7 @@ fn collect_profile_rule_map_conn(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     for (kind, hash_str) in rows {
-        let Some(doc) = parse_registry_cas_json_strict(conn, artifacts_dir, &hash_str)? else {
+        let Some(doc) = parse_registry_cas_json_strict(conn, artifacts_dir, &hash_str) else {
             continue;
         };
         let contract_val = if kind == "skill" {
@@ -10059,7 +10053,7 @@ fn evaluate_judgment_truth_if_active_conn(
     enforce_judgment_verdict_against_truth(
         payload.verdict,
         overall_status,
-        spec.allow_violated_on_unknown,
+        spec.unknown_policy == UnknownJudgmentPolicy::AllowViolated,
         &priorities,
     )?;
 

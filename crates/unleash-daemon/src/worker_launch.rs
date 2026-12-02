@@ -2356,7 +2356,7 @@ fn decode_run_observation_item(
                 });
             }
             Err(err) => {
-                projection_errors.push(format!("observation brute {ev_id} invalide : {err}"))
+                projection_errors.push(format!("observation brute {ev_id} invalide : {err}"));
             }
         },
         _ => {}
@@ -3074,7 +3074,7 @@ mod w2c_contract_unit_tests {
     #[test]
     fn t_worker_launch_rejects_inline_claim_and_corrupt_projection() {
         let mut loaded = LoadedRunTruthEvidence {
-            bindings_by_slot: Default::default(),
+            bindings_by_slot: BTreeMap::default(),
             observations: Vec::new(),
             claims: vec![LoadedClaimItem {
                 evidence_id: String::from("ev-bad"),
@@ -3787,43 +3787,10 @@ mod w2c_contract_unit_tests {
             (if include_obs { Some(obs_ev) } else { None }, claim_ev)
         }
 
-        pub(super) fn run_one_truth_sequence_case(
-            rt: &tokio::runtime::Runtime,
-            idx: u8,
-            passed: bool,
-            include_obs: bool,
-            asserted_val: bool,
-            expected_run_state: RunState,
-        ) {
-            let label = format!("w2c-real-truth-{idx}");
-            let (_dir, store, adm, _) = setup_truth_native_admission(&label, true, "block");
-            let (prep, hdr, _) = prepare_frame(&store, adm).unwrap();
-            let pending = spawn_paused_shell_pending_worker(prep, hdr).unwrap();
-            let preparation = pending.preparation().clone();
-            let wire_ver = pending.ready().wire_version;
-            let obs_id = pending.process_observation();
-            let project = workflow_run::RUN;
-            let proj_id: unleash_domain::ProjectId = store
-                .read_snapshot(|conn, _| {
-                    let s: String = conn.query_row(
-                        "SELECT m.project_id FROM workflow_runs wr JOIN missions m ON m.mission_id = wr.mission_id WHERE wr.run_id = ?1",
-                        [project.to_string()],
-                        |r| r.get(0),
-                    )?;
-                    Ok(s.parse::<unleash_domain::ProjectId>()?)
-                })
-                .unwrap();
-
-            let seals = prepare_pre_dispatch_expectations(&store, &preparation).unwrap();
-            assert_eq!(seals.len(), 1);
-            let start = store
-                .commit_invocation_worker_running_and_seal(
-                    preparation.clone(),
-                    obs_id.clone(),
-                    seals,
-                    build_pre_dispatch_sealed_binding,
-                )
-                .unwrap();
+        fn verify_pre_dispatch_seal_events(
+            store: &UnleashStore,
+            start: unleash_protocol::EventCursor,
+        ) -> SealedExecutionBinding {
             let ReadEventsOutcome::Events { events, .. } = store
                 .read_events(start.stream_id, start.sequence, 16, None)
                 .unwrap()
@@ -3852,6 +3819,90 @@ mod w2c_contract_unit_tests {
                 })
                 .unwrap();
             assert!(!in_actions);
+            binding
+        }
+
+        fn verify_final_truth_events(
+            store: &UnleashStore,
+            start: unleash_protocol::EventCursor,
+            proj_id: unleash_domain::ProjectId,
+            expected_run_state: RunState,
+        ) {
+            let snap = store
+                .get_run_snapshot(workflow_run::RUN, proj_id, None)
+                .unwrap();
+            assert_eq!(snap.value.state, expected_run_state.to_string());
+            let ReadEventsOutcome::Events {
+                events: all_evs, ..
+            } = store
+                .read_events(start.stream_id, start.sequence, 32, None)
+                .unwrap()
+            else {
+                panic!("events finaux attendus");
+            };
+            assert!(all_evs.iter().any(|e| e.event_type == "ContractEvaluated"));
+            let judg_ev = all_evs
+                .iter()
+                .find(|e| e.event_type == "ContractualJudgmentRecorded")
+                .expect("ContractualJudgmentRecorded attendu");
+            let j_id = judg_ev.aggregate_id.to_string();
+            let stored_snap: Option<String> = store
+                .read_snapshot(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT snapshot_ref FROM evidence WHERE evidence_id = ?1",
+                        [&j_id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert!(
+                stored_snap
+                    .as_deref()
+                    .is_none_or(|s| !s.starts_with("hash:")),
+                "evidence.snapshot_ref ne doit jamais contenir un pseudo hash:..."
+            );
+            if expected_run_state == RunState::Succeeded {
+                assert_eq!(stored_snap.as_deref(), Some("snap-w2c-real-1"));
+            }
+        }
+
+        pub(super) fn run_one_truth_sequence_case(
+            rt: &tokio::runtime::Runtime,
+            idx: u8,
+            passed: bool,
+            include_obs: bool,
+            asserted_val: bool,
+            expected_run_state: RunState,
+        ) {
+            let label = format!("w2c-real-truth-{idx}");
+            let (_dir, store, adm, _) = setup_truth_native_admission(&label, true, "block");
+            let (prep, hdr, _) = prepare_frame(&store, adm).unwrap();
+            let pending = spawn_paused_shell_pending_worker(prep, hdr).unwrap();
+            let preparation = pending.preparation().clone();
+            let wire_ver = pending.ready().wire_version;
+            let obs_id = pending.process_observation();
+            let proj_id: unleash_domain::ProjectId = store
+                .read_snapshot(|conn, _| {
+                    let s: String = conn.query_row(
+                        "SELECT m.project_id FROM workflow_runs wr JOIN missions m ON m.mission_id = wr.mission_id WHERE wr.run_id = ?1",
+                        [workflow_run::RUN.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    Ok(s.parse::<unleash_domain::ProjectId>()?)
+                })
+                .unwrap();
+
+            let seals = prepare_pre_dispatch_expectations(&store, &preparation).unwrap();
+            assert_eq!(seals.len(), 1);
+            let start = store
+                .commit_invocation_worker_running_and_seal(
+                    preparation.clone(),
+                    obs_id.clone(),
+                    seals,
+                    build_pre_dispatch_sealed_binding,
+                )
+                .unwrap();
+            let binding = verify_pre_dispatch_seal_events(&store, start);
 
             let (obs_opt, claim_ev_id) =
                 seed_truth_evidence_for_run(&store, &binding, passed, include_obs, asserted_val);
@@ -3891,41 +3942,7 @@ mod w2c_contract_unit_tests {
             let worker = running_worker_from_pending(pending, start, &store, None);
             rt.block_on(worker.close_with_outcome(OutputCollection::CompletedSequence(completion)))
                 .unwrap();
-
-            let snap = store.get_run_snapshot(project, proj_id, None).unwrap();
-            assert_eq!(snap.value.state, expected_run_state.to_string());
-            let ReadEventsOutcome::Events {
-                events: all_evs, ..
-            } = store
-                .read_events(start.stream_id, start.sequence, 32, None)
-                .unwrap()
-            else {
-                panic!("events finaux attendus");
-            };
-            assert!(all_evs.iter().any(|e| e.event_type == "ContractEvaluated"));
-            let judg_ev = all_evs
-                .iter()
-                .find(|e| e.event_type == "ContractualJudgmentRecorded")
-                .expect("ContractualJudgmentRecorded attendu");
-            let j_id = judg_ev.aggregate_id.to_string();
-            let stored_snap: Option<String> = store
-                .read_snapshot(|conn, _| {
-                    Ok(conn.query_row(
-                        "SELECT snapshot_ref FROM evidence WHERE evidence_id = ?1",
-                        [&j_id],
-                        |r| r.get(0),
-                    )?)
-                })
-                .unwrap();
-            assert!(
-                stored_snap
-                    .as_deref()
-                    .is_none_or(|s| !s.starts_with("hash:")),
-                "evidence.snapshot_ref ne doit jamais contenir un pseudo hash:..."
-            );
-            if expected_run_state == RunState::Succeeded {
-                assert_eq!(stored_snap.as_deref(), Some("snap-w2c-real-1"));
-            }
+            verify_final_truth_events(&store, start, proj_id, expected_run_state);
             Arc::into_inner(store).unwrap().shutdown().unwrap();
         }
     }
