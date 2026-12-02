@@ -37,6 +37,7 @@ pub mod integration_publication;
 mod invocation_projection;
 pub mod knowledge_index;
 pub mod leases;
+pub mod mechanical_replay;
 mod mission_scope;
 mod model_policy_versions;
 mod model_selection_bindings;
@@ -141,6 +142,12 @@ pub use integration_preparation::{
 };
 pub use invocation_projection::{InvocationAttemptProjection, InvocationProjection};
 pub use leases::{AcquireLeaseRequest, FenceAssertion, LeaseState, ResourceLeaseRecord};
+pub use mechanical_replay::{
+    ActiveMechanicalReservation, BeginMechanicalActionOutcome, BeginMechanicalActionRequest,
+    FinishMechanicalAfterBatchRequest, FinishMechanicalItemActionRequest, ItemCursorAdvance,
+    MechanicalAutomationInputs, MechanicalReplayState, MechanicalReplayWorkerRow,
+    REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL, ReplayActionRecord,
+};
 pub use mission_scope::PreparedMissionScope;
 pub use model_policy_versions::{
     ModelPolicyId, ModelPolicyLimits, ModelPolicyRevocation, ModelPolicyVersion,
@@ -266,7 +273,10 @@ pub use workflow_draft::derived::{DerivedWorkflowDraftProjection, PreparedDerive
 pub use workflow_late_binding::{LateSlotBindingCommit, LateSlotBindingRequest};
 pub use workflow_publication::PreparedWorkflowPublication;
 pub use workflow_run_creation::PreparedRunPublication;
-pub use workflow_run_projection::WorkflowRunProjection;
+pub use workflow_run_projection::{
+    AutomationRunMetadataProjection, ForEachCursorProjection, ReplayActionProjection,
+    ReplayWorkerProjection, WorkflowRunProjection,
+};
 pub use workflow_run_start::{PreparedRunStart, WorkflowEntryContract, WorkflowEntryRulePass};
 pub use workflow_validation_registry::{
     RegistryEntryKey, RegistryVersionKey, WorkflowValidationRegistryEntry,

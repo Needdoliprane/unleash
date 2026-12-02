@@ -762,37 +762,8 @@ pub(crate) fn prepare_tx(
     for subject in [&principal, actor.as_str()] {
         ensure_subject_not_blocked_tx(tx, SubjectKind::Actor, subject, project)?;
     }
-    let profile = profile(tx, &preparation.profile_version_ref)?;
-    if preparation.locality == DataLocality::LocalOnly
-        && profile.declared_locality != DataLocality::LocalOnly
-    {
-        return Err(invalid("profil distant incompatible avec local_only"));
-    }
-    if profile.declared_locality == DataLocality::LocalOnly
-        && preparation.limits.max_cost_usd_micros.as_u64() != 0
-    {
-        return Err(invalid("coût local qualifié doit être explicite et nul"));
-    }
-    verify_objects(tx, preparation)?;
-    let deadline = now
-        .as_i64()
-        .checked_add(integer(preparation.limits.timeout_ms)?)
-        .ok_or_else(|| invalid("deadline probe hors plage"))?;
-    let deadline = deadline.min(grant.expires_at_ms.as_i64());
-    ensure_remote_pricing_valid(tx, preparation, &profile, deadline)?;
-    if profile.declared_locality == DataLocality::ApprovedRemote {
-        let worst_case = remote_probe_worst_case_micros(tx, preparation)?;
-        if worst_case > preparation.limits.max_cost_usd_micros {
-            return Err(StoreError::InvalidArgument {
-                reason: Some(ReasonCode::BudgetExhausted),
-                message: format!(
-                    "borne maximale calculée ({} micro-USD) supérieure à l'enveloppe demandée ({} micro-USD)",
-                    worst_case.as_u64(),
-                    preparation.limits.max_cost_usd_micros.as_u64()
-                ),
-            });
-        }
-    }
+    let (profile, deadline) =
+        validate_probe_profile_and_budget_tx(tx, preparation, now, grant.expires_at_ms)?;
     let scope: i64 = if let Some(project) = project {
         tx.query_row(
             "SELECT revision FROM projects WHERE project_id=?1 AND state='active'",
@@ -852,6 +823,46 @@ pub(crate) fn prepare_tx(
     tx.execute("INSERT INTO provider_probe_contexts(probe_id,receipt_id,actor_id,principal_id,project_id,profile_version_ref,authority_generation,daemon_epoch,action_id,model_call_id,manifest_id,preparation_digest,context_digest,context_json,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![probe.to_string(),receipt.to_string(),actor.as_str(),principal,project.map(|id|id.to_string()),preparation.profile_version_ref,daemon.authority_generation.to_string(),integer(daemon.daemon_epoch.as_u64())?,context.action_id.to_string(),context.model_call_id.to_string(),context.manifest_id.to_string(),canonical_sha256(preparation)?.to_string(),digest.to_string(),serde_json::to_string(&context)?,now.as_i64()])?;
     events.push(EventAppendSpec{event_type:"ProviderProbePrepared".to_owned(),aggregate_type:AggregateKind::ProviderProbe,aggregate_id:probe.as_uuid(),aggregate_revision:Revision::new(1),project_id:project,correlation_id:probe.as_uuid(),causation_kind:EventCausationKind::Command,causation_id:None,payload:json!({"probe_id":probe,"action_id":context.action_id,"model_call_id":context.model_call_id,"context_digest":digest}).as_object().cloned().ok_or_else(||invalid("événement probe invalide"))?,sensitivity:Sensitivity::Restricted,outbox_destinations:vec!["clients".to_owned(),"harness".to_owned()]});
     Ok(Revision::new(1))
+}
+
+fn validate_probe_profile_and_budget_tx(
+    tx: &Transaction<'_>,
+    preparation: &ProviderProbePreparation,
+    now: TimestampMs,
+    grant_expires_at_ms: TimestampMs,
+) -> Result<(ProbeProfileSnapshot, i64), StoreError> {
+    let profile = profile(tx, &preparation.profile_version_ref)?;
+    if preparation.locality == DataLocality::LocalOnly
+        && profile.declared_locality != DataLocality::LocalOnly
+    {
+        return Err(invalid("profil distant incompatible avec local_only"));
+    }
+    if profile.declared_locality == DataLocality::LocalOnly
+        && preparation.limits.max_cost_usd_micros.as_u64() != 0
+    {
+        return Err(invalid("coût local qualifié doit être explicite et nul"));
+    }
+    verify_objects(tx, preparation)?;
+    let deadline = now
+        .as_i64()
+        .checked_add(integer(preparation.limits.timeout_ms)?)
+        .ok_or_else(|| invalid("deadline probe hors plage"))?;
+    let deadline = deadline.min(grant_expires_at_ms.as_i64());
+    ensure_remote_pricing_valid(tx, preparation, &profile, deadline)?;
+    if profile.declared_locality == DataLocality::ApprovedRemote {
+        let worst_case = remote_probe_worst_case_micros(tx, preparation)?;
+        if worst_case > preparation.limits.max_cost_usd_micros {
+            return Err(StoreError::InvalidArgument {
+                reason: Some(ReasonCode::BudgetExhausted),
+                message: format!(
+                    "borne maximale calculée ({} micro-USD) supérieure à l'enveloppe demandée ({} micro-USD)",
+                    worst_case.as_u64(),
+                    preparation.limits.max_cost_usd_micros.as_u64()
+                ),
+            });
+        }
+    }
+    Ok((profile, deadline))
 }
 
 pub(crate) fn read_context(

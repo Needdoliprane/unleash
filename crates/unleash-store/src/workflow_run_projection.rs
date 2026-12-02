@@ -18,6 +18,89 @@ use uuid::Uuid;
 
 use crate::{DaemonStateRow, StoreConfig, StoreError, commands, workflow_run_plan};
 
+/// Durable automation binding metadata associated with an operational run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AutomationRunMetadataProjection {
+    /// Pinned automation version identifier.
+    pub automation_version_id: String,
+    /// Pinned data revision identifier.
+    pub data_revision_id: String,
+    /// Execution mode (`replay` or `supervised`).
+    pub automation_mode: String,
+    /// Engaged model policy (`forbidden` or `allowed_bounded`).
+    pub model_policy: String,
+    /// Pinned driver manifest digest.
+    pub driver_manifest_hash: Sha256Digest,
+}
+
+/// Durable `for_each` cursor state for a mechanical replay step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForEachCursorProjection {
+    /// Step instance owning the cursor.
+    pub step_id: String,
+    /// Digest of the pinned input collection.
+    pub data_digest: String,
+    /// Total item count in the collection.
+    pub item_count: i64,
+    /// Zero-based index of the next pending item.
+    pub next_index: i64,
+    /// Zero-based index starting the active batch.
+    pub batch_start: i64,
+    /// Cursor phase (`body` or `after_batch`).
+    pub phase: String,
+    /// Optional immutable batch item results artifact reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_results_ref: Option<String>,
+    /// Durable cursor revision.
+    pub revision: i64,
+}
+
+/// Durable replay worker projection attached to a mechanical run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplayWorkerProjection {
+    /// Replay worker identity.
+    pub replay_worker_id: String,
+    /// Step instance assigned to this worker.
+    pub step_id: String,
+    /// Number of admission attempts / resumes on this worker.
+    pub attempt_ordinal: i64,
+    /// Authority generation of the last activation.
+    pub authority_generation: String,
+    /// Daemon epoch of the last activation.
+    pub daemon_epoch: i64,
+    /// Last monotonic lease fence acquired by this worker.
+    pub fence: i64,
+    /// Durable lifecycle state.
+    pub state: String,
+    /// Optional durable wait reason when paused/checkpointed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<String>,
+    /// Durable worker revision.
+    pub revision: i64,
+}
+
+/// Durable mechanical replay action recorded on a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplayActionProjection {
+    /// Action identity.
+    pub action_id: String,
+    /// Step identity.
+    pub step_id: String,
+    /// Owning replay worker identity.
+    pub replay_worker_id: String,
+    /// Operation / action type identifier.
+    pub action_type: String,
+    /// Idempotency barrier key for duplicate-effect prevention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_idempotency_key: Option<String>,
+    /// Durable action state (`dispatching`, `observed_success`, `outcome_unknown`, etc.).
+    pub state: String,
+    /// Lease fence under which this action executed.
+    pub fence: i64,
+    /// Action revision.
+    pub revision: i64,
+}
+
 /// Durable run coordinates and immutable preparation, read in one snapshot.
 #[derive(Debug, Serialize)]
 pub struct WorkflowRunProjection {
@@ -41,6 +124,18 @@ pub struct WorkflowRunProjection {
     pub purpose: String,
     /// Retained plan from the preparation writer, when present on the run.
     pub plan: Option<Value>,
+    /// Pinned automation run metadata when the run originates from an automation version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation: Option<AutomationRunMetadataProjection>,
+    /// Durable `for_each` iteration cursors when active on the run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub for_each_cursors: Vec<ForEachCursorProjection>,
+    /// Replay workers attached to the run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replay_workers: Vec<ReplayWorkerProjection>,
+    /// Replay actions recorded for the run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replay_actions: Vec<ReplayActionProjection>,
 }
 
 pub(crate) fn get_run_conn(
@@ -98,6 +193,98 @@ pub(crate) fn get_run_conn(
             bundle_hash: effective_bundle_hash,
         },
     )?;
+    let run_str = run.to_string();
+    let automation = conn
+        .query_row(
+            "SELECT automation_version_id, data_revision_id, automation_mode, model_policy, driver_manifest_hash
+             FROM automation_runs WHERE run_id = ?1",
+            [&run_str],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .map(
+            |(
+                automation_version_id,
+                data_revision_id,
+                automation_mode,
+                model_policy,
+                driver_hash,
+            )| {
+                Ok::<_, StoreError>(AutomationRunMetadataProjection {
+                    automation_version_id,
+                    data_revision_id,
+                    automation_mode,
+                    model_policy,
+                    driver_manifest_hash: workflow_run_plan::parse_hash(&driver_hash)?,
+                })
+            },
+        )
+        .transpose()?;
+    let mut cursor_stmt = conn.prepare(
+        "SELECT step_id, data_digest, item_count, next_index, batch_start, phase, item_results_ref, revision
+         FROM for_each_cursors WHERE run_id = ?1 ORDER BY rowid",
+    )?;
+    let for_each_cursors = cursor_stmt
+        .query_map([&run_str], |row| {
+            Ok(ForEachCursorProjection {
+                step_id: row.get(0)?,
+                data_digest: row.get(1)?,
+                item_count: row.get(2)?,
+                next_index: row.get(3)?,
+                batch_start: row.get(4)?,
+                phase: row.get(5)?,
+                item_results_ref: row.get(6)?,
+                revision: row.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut rw_stmt = conn.prepare(
+        "SELECT replay_worker_id, step_id, attempt_ordinal, authority_generation, daemon_epoch,
+                fence, state, wait_reason, revision
+         FROM replay_workers WHERE run_id = ?1 ORDER BY rowid",
+    )?;
+    let replay_workers = rw_stmt
+        .query_map([&run_str], |row| {
+            Ok(ReplayWorkerProjection {
+                replay_worker_id: row.get(0)?,
+                step_id: row.get(1)?,
+                attempt_ordinal: row.get(2)?,
+                authority_generation: row.get(3)?,
+                daemon_epoch: row.get(4)?,
+                fence: row.get(5)?,
+                state: row.get(6)?,
+                wait_reason: row.get(7)?,
+                revision: row.get(8)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut act_stmt = conn.prepare(
+        "SELECT action_id, COALESCE(step_id, ''), COALESCE(replay_worker_id, ''), action_type,
+                provider_idempotency_key, state, fence, revision
+         FROM actions WHERE run_id = ?1 AND origin_kind = 'replay' ORDER BY rowid",
+    )?;
+    let replay_actions = act_stmt
+        .query_map([&run_str], |row| {
+            Ok(ReplayActionProjection {
+                action_id: row.get(0)?,
+                step_id: row.get(1)?,
+                replay_worker_id: row.get(2)?,
+                action_type: row.get(3)?,
+                provider_idempotency_key: row.get(4)?,
+                state: row.get(5)?,
+                fence: row.get(6)?,
+                revision: row.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(WorkflowRunProjection {
         run_id: run,
         project_id: project,
@@ -109,6 +296,10 @@ pub(crate) fn get_run_conn(
         revision,
         purpose,
         plan,
+        automation,
+        for_each_cursors,
+        replay_workers,
+        replay_actions,
     })
 }
 

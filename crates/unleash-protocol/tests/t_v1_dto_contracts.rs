@@ -2622,4 +2622,21 @@ fn normative_dossier_examples_and_gui_tui_payloads_deserialize_strictly() {
         tui_reconcile.outcome,
         Some(ReconcileActionOutcome::ObservationUnavailable)
     );
+
+    // 11. CreateRunSource::AutomationVersion (AUTO-01)
+    let auto_run = CreateRunPayload {
+        mission_id: mid,
+        source: CreateRunSource::AutomationVersion {
+            id: String::from("av-demo-1"),
+            version: 1,
+            digest: sample_digest(),
+            automation_mode: AutomationMode::Replay,
+            data_revision_ref: String::from("dr-demo-1"),
+        },
+        purpose: CreateRunPurpose::Operational,
+        predecessor_run_id: None,
+        selection_reason: String::from("Déclenchement replay mécanique"),
+        scope_ref: sample_digest(),
+    };
+    assert_roundtrip_and_reject_unknown(&auto_run);
 }

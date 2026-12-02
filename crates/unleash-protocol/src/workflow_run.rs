@@ -27,6 +27,19 @@ pub enum CreateRunSource {
         /// Digest of the published definition.
         digest: Sha256Digest,
     },
+    /// An exact published automation version, paired with its mode and data revision.
+    AutomationVersion {
+        /// Published automation identifier (`automation_version_id` or registry `entry_id`).
+        id: String,
+        /// Exact published version number.
+        version: u32,
+        /// Canonical SHA-256 content digest of the published automation version.
+        digest: Sha256Digest,
+        /// Selected execution mode (`replay` or `supervised`).
+        automation_mode: crate::dto::workflows_auto::AutomationMode,
+        /// Immutable `AutomationDataRevision` identifier pinned for this run.
+        data_revision_ref: String,
+    },
 }
 
 /// Purpose of the exposed operational preparation route.

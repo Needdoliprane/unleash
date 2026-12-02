@@ -175,6 +175,56 @@ pub trait ReplayActionPort {
         step_id: &str,
         batch: &BatchSummary,
     ) -> Result<(), AutomationError>;
+
+    /// Contrôle coopératif d'interruption avant une activation (pause ou arrêt en cours).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si le pilote doit interrompre et checkpointer l'exécution.
+    fn checkpoint_poll(&mut self) -> Result<(), AutomationError> {
+        Ok(())
+    }
+
+    /// Variante d'exécution d'élément recevant la clé d'effet logique calculée par l'AST.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si le port échoue à observer ou exécuter l'élément.
+    fn execute_item_with_key(
+        &mut self,
+        step_id: &str,
+        index: usize,
+        item: &Value,
+        scope_key: &str,
+        _effect_key: &str,
+    ) -> Result<ActionInvocationOutcome, AutomationError> {
+        self.execute_item(step_id, index, item, scope_key)
+    }
+
+    /// Variante d'exécution de `after_batch` recevant la clé d'effet logique calculée par l'AST.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si l'action de lot échoue.
+    fn execute_batch_hook_with_key(
+        &mut self,
+        step_id: &str,
+        batch: &BatchSummary,
+        _effect_key: &str,
+    ) -> Result<(), AutomationError> {
+        self.execute_batch_hook(step_id, batch)
+    }
+
+    /// Notifie le port qu'un élément complet du `for_each` a réussi son sous-arbre `body`.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si la persistance du curseur échoue.
+    fn on_for_each_item_completed(
+        &mut self,
+        _loop_id: &str,
+        _item_index: usize,
+        _batch_size: usize,
+        _has_after_batch: bool,
+    ) -> Result<(), AutomationError> {
+        Ok(())
+    }
 }
 
 /// Registre des barrières d'effets logiques empêchant tout retry aveugle sur `OutcomeUnknown`
@@ -665,10 +715,46 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
             reason: "l'itération for_each exige le profil unleash.workflow.v1.2".to_owned(),
         });
     }
+    if !contains_for_each(definition.body()) {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "le workflow de replay doit contenir au moins un nœud for_each".to_owned(),
+        });
+    }
+    execute_mechanical_replay_with_capabilities(
+        definition,
+        items,
+        budget,
+        action_port,
+        gate,
+        effect_barrier,
+        capabilities,
+    )
+}
+
+/// Exécute une procédure mécanique (`v1.1` ou `v1.2`) avec ou sans nœud `for_each`,
+/// sous `ModelPolicy::Forbidden`, barrière `EffectBarrierRegistry` et capacités qualifiées.
+///
+/// # Errors
+/// Retourne [`AutomationError`] si le mode/politique diverge, si une opération manque du registre
+/// `capabilities` (fail-closed) ou si une borne/contrat échoue.
+pub fn execute_mechanical_replay_with_capabilities<A: ReplayActionPort, P: ModelCallPort>(
+    definition: &Definition,
+    items: &[Value],
+    budget: &ReplayExecutionBudget,
+    action_port: &mut A,
+    gate: &mut ModelDispatchGate<'_, P>,
+    effect_barrier: &mut EffectBarrierRegistry,
+    capabilities: &[OperationCapability],
+) -> Result<ForEachExecutionResult, AutomationError> {
+    if !matches!(definition.profile(), Profile::V1_1 | Profile::V1_2) {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "le replay mécanique exige le profil unleash.workflow.v1.1 ou v1.2".to_owned(),
+        });
+    }
     if gate.policy() != ModelPolicy::Forbidden || gate.mode() != ExecutionMode::DeterministicReplay
     {
         return Err(AutomationError::ModePolicyMismatch {
-            reason: "execute_for_each_replay exige un gate forbidden en mode replay".to_owned(),
+            reason: "execute_mechanical_replay exige un gate forbidden en mode replay".to_owned(),
         });
     }
     let max_template_items_usize = usize::try_from(MAX_TEMPLATE_ITEMS).unwrap_or(10_000);
@@ -689,12 +775,6 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
         });
     }
     validate_workflow_for_mode(definition, ExecutionMode::DeterministicReplay, capabilities)?;
-
-    if !contains_for_each(definition.body()) {
-        return Err(AutomationError::ModePolicyMismatch {
-            reason: "le workflow de replay doit contenir au moins un nœud for_each".to_owned(),
-        });
-    }
 
     let step_limit = budget
         .max_steps
@@ -957,6 +1037,35 @@ impl ExecutionFrame {
     }
 }
 
+struct ForEachBatchContext<'a> {
+    loop_id: &'a str,
+    fe: &'a ForEachNode,
+    parent_nested_suffix: &'a str,
+    batch_idx: usize,
+    batch_size: usize,
+    total_batches: usize,
+    is_top_level: bool,
+    baseline_results: &'a BTreeMap<String, Value>,
+}
+
+fn prepare_for_each_item_meta(
+    loop_items: &[Value],
+) -> Result<Vec<(Sha256Digest, usize)>, AutomationError> {
+    let mut item_occurrences: BTreeMap<Sha256Digest, usize> = BTreeMap::new();
+    let mut item_meta = Vec::with_capacity(loop_items.len());
+    for item in loop_items {
+        let item_digest = canonical_jcs_digest(item)?;
+        let occ = {
+            let entry = item_occurrences.entry(item_digest).or_insert(0);
+            let cur = *entry;
+            *entry += 1;
+            cur
+        };
+        item_meta.push((item_digest, occ));
+    }
+    Ok(item_meta)
+}
+
 struct ReplayAstContext<'a, A: ReplayActionPort> {
     workflow_id: &'a str,
     top_items: &'a [Value],
@@ -1023,7 +1132,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 }
                 resolve_json_pointer(res_val, rest)
             }
-            (Root::Facts, _) | _ => None,
+            _ => None,
         };
         base.map_or(ProjectionRead::Absent, ProjectionRead::Present)
     }
@@ -1161,11 +1270,10 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         self.account_step()?;
         let max_iter = repeat.max_iterations().get();
         let baseline_results = self.results.clone();
-        let mut last_out = Value::Null;
         for iter in 0..max_iter {
             self.results = baseline_results.clone();
             let iter_frame = frame.with_repeat_iter(iter);
-            last_out = self.execute_node(repeat.body(), &iter_frame)?;
+            let last_out = self.execute_node(repeat.body(), &iter_frame)?;
             match evaluate_guard(repeat.until(), &|path| self.read_projection(path)) {
                 Ok(GuardTruth::True) => {
                     let out = serde_json::json!({
@@ -1275,19 +1383,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             } => format!("@after:{}{nested_suffix}", summary.item_results_digest),
         };
 
-        let mut item_occurrences: BTreeMap<Sha256Digest, usize> = BTreeMap::new();
-        let mut item_meta = Vec::with_capacity(loop_items.len());
-        for item in &loop_items {
-            let item_digest = canonical_jcs_digest(item)?;
-            let occ = {
-                let entry = item_occurrences.entry(item_digest).or_insert(0);
-                let cur = *entry;
-                *entry += 1;
-                cur
-            };
-            item_meta.push((item_digest, occ));
-        }
-
+        let item_meta = prepare_for_each_item_meta(&loop_items)?;
         let batch_size = usize::try_from(fe.batch_size().get()).unwrap_or(1);
         let total_batches = loop_items.len().div_ceil(batch_size);
         let mut loop_completed = 0_usize;
@@ -1298,70 +1394,18 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
             .zip(item_meta.chunks(batch_size))
             .enumerate()
         {
-            let start_index = batch_idx * batch_size;
-            let end_exclusive = start_index + chunk.len();
-            let mut batch_digests = Vec::with_capacity(chunk.len());
-
-            for (offset, (item, (item_digest, occ))) in
-                chunk.iter().zip(meta_chunk.iter()).enumerate()
-            {
-                let item_index = start_index + offset;
-                self.results = baseline_results.clone();
-                let _ = self.item_scopes.insert(
-                    loop_id.to_owned(),
-                    serde_json::json!({
-                        "index": item_index,
-                        "value": item,
-                        "item_digest": item_digest.as_prefixed_str(),
-                    }),
-                );
-                let item_frame = ExecutionFrame::Item {
-                    item_index,
-                    item: item.clone(),
-                    item_digest: *item_digest,
-                    occurrence: *occ,
-                    nested_suffix: parent_nested_suffix.clone(),
-                };
-                let step_res = self.execute_node(fe.body(), &item_frame);
-                let _ = self.item_scopes.remove(loop_id);
-                step_res?;
-                loop_completed += 1;
-                if is_top_level {
-                    self.total_completed = self.total_completed.saturating_add(1);
-                }
-                batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
-            }
-
-            let summary = BatchSummary {
-                start_index,
-                end_exclusive,
-                completed_count: chunk.len(),
-                is_last: batch_idx + 1 == total_batches,
-                item_results_digest: canonical_jcs_digest(&batch_digests)?,
+            let ctx = ForEachBatchContext {
+                loop_id,
+                fe,
+                parent_nested_suffix: &parent_nested_suffix,
+                batch_idx,
+                batch_size,
+                total_batches,
+                is_top_level,
+                baseline_results: &baseline_results,
             };
-            if let Some(after_node) = fe.after_batch() {
-                self.results = baseline_results.clone();
-                // À `after_batch`, `value/index` ne sont plus visibles ; seule `/items/<loop_id>/batch` est visible.
-                let _ = self.item_scopes.insert(
-                    loop_id.to_owned(),
-                    serde_json::json!({
-                        "batch": {
-                            "start_index": summary.start_index,
-                            "end_exclusive": summary.end_exclusive,
-                            "completed_count": summary.completed_count,
-                            "is_last": summary.is_last,
-                        }
-                    }),
-                );
-                let after_frame = ExecutionFrame::AfterBatch {
-                    summary: summary.clone(),
-                    is_composite_after: !matches!(after_node.kind(), NodeKind::Action(_)),
-                    nested_suffix: parent_nested_suffix.clone(),
-                };
-                let after_res = self.execute_node(after_node, &after_frame);
-                let _ = self.item_scopes.remove(loop_id);
-                after_res?;
-            }
+            let summary = self.execute_for_each_batch(&ctx, chunk, meta_chunk)?;
+            loop_completed += chunk.len();
             if is_top_level || !self.is_root_for_each {
                 self.batches.push(summary);
             }
@@ -1383,6 +1427,84 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
         });
         let _ = self.results.insert(loop_id.to_owned(), val.clone());
         Ok(val)
+    }
+
+    fn execute_for_each_batch(
+        &mut self,
+        ctx: &ForEachBatchContext<'_>,
+        chunk: &[Value],
+        meta_chunk: &[(Sha256Digest, usize)],
+    ) -> Result<BatchSummary, AutomationError> {
+        let start_index = ctx.batch_idx * ctx.batch_size;
+        let end_exclusive = start_index + chunk.len();
+        let mut batch_digests = Vec::with_capacity(chunk.len());
+
+        for (offset, (item, (item_digest, occ))) in chunk.iter().zip(meta_chunk.iter()).enumerate()
+        {
+            let item_index = start_index + offset;
+            self.action_port.checkpoint_poll()?;
+            self.results = ctx.baseline_results.clone();
+            let _ = self.item_scopes.insert(
+                ctx.loop_id.to_owned(),
+                serde_json::json!({
+                    "index": item_index,
+                    "value": item,
+                    "item_digest": item_digest.as_prefixed_str(),
+                }),
+            );
+            let item_frame = ExecutionFrame::Item {
+                item_index,
+                item: item.clone(),
+                item_digest: *item_digest,
+                occurrence: *occ,
+                nested_suffix: ctx.parent_nested_suffix.to_owned(),
+            };
+            let step_res = self.execute_node(ctx.fe.body(), &item_frame);
+            let _ = self.item_scopes.remove(ctx.loop_id);
+            step_res?;
+            self.action_port.on_for_each_item_completed(
+                ctx.loop_id,
+                item_index,
+                ctx.batch_size,
+                ctx.fe.after_batch().is_some(),
+            )?;
+            if ctx.is_top_level {
+                self.total_completed = self.total_completed.saturating_add(1);
+            }
+            batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
+        }
+
+        let summary = BatchSummary {
+            start_index,
+            end_exclusive,
+            completed_count: chunk.len(),
+            is_last: ctx.batch_idx + 1 == ctx.total_batches,
+            item_results_digest: canonical_jcs_digest(&batch_digests)?,
+        };
+        if let Some(after_node) = ctx.fe.after_batch() {
+            self.action_port.checkpoint_poll()?;
+            self.results = ctx.baseline_results.clone();
+            let _ = self.item_scopes.insert(
+                ctx.loop_id.to_owned(),
+                serde_json::json!({
+                    "batch": {
+                        "start_index": summary.start_index,
+                        "end_exclusive": summary.end_exclusive,
+                        "completed_count": summary.completed_count,
+                        "is_last": summary.is_last,
+                    }
+                }),
+            );
+            let after_frame = ExecutionFrame::AfterBatch {
+                summary: summary.clone(),
+                is_composite_after: !matches!(after_node.kind(), NodeKind::Action(_)),
+                nested_suffix: ctx.parent_nested_suffix.to_owned(),
+            };
+            let after_res = self.execute_node(after_node, &after_frame);
+            let _ = self.item_scopes.remove(ctx.loop_id);
+            after_res?;
+        }
+        Ok(summary)
     }
 
     fn execute_action_node(
@@ -1435,7 +1557,10 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                 ..
             } => {
                 let _ = is_composite_after;
-                match self.action_port.execute_batch_hook(leaf_id, summary) {
+                match self
+                    .action_port
+                    .execute_batch_hook_with_key(leaf_id, summary, &key)
+                {
                     Ok(()) => {
                         self.effect_barrier.mark_succeeded(key);
                         let out = serde_json::json!({
@@ -1497,7 +1622,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
     ) -> Result<Value, AutomationError> {
         let outcome = self
             .action_port
-            .execute_item(leaf_id, item_index, item, scope_key)?;
+            .execute_item_with_key(leaf_id, item_index, item, scope_key, key)?;
 
         // R1 : évaluer EffectStatus::Unknown puis mutation_count > 0 AVANT validate_target_observation.
         if let EffectStatus::Unknown { effect_key } = outcome.effect {

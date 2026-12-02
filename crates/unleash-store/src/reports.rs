@@ -1527,6 +1527,58 @@ fn compute_costs_section_conn(
     )?;
     let unbacked_calls_u64 = u64::try_from(unbacked_calls.unwrap_or(0)).unwrap_or(0);
 
+    let (
+        total_reservations,
+        total_settled_count,
+        total_settled_micros,
+        total_held_count,
+        total_held_micros,
+        total_unknown_res,
+        by_currency,
+    ) = summarize_currency_cost_rows(currency_rows);
+
+    let unknown_total = total_unknown_res.saturating_add(unbacked_calls_u64);
+    if total_reservations == 0 && model_calls_count == 0 {
+        return Ok(json!({
+            "status": "complete",
+            "coverage": "none_recorded",
+            "reported_micros": Value::Null,
+            "reserved_micros": Value::Null,
+            "unknown_count": 0,
+            "model_calls_count": 0,
+            "by_currency": [],
+        }));
+    }
+
+    let (status, coverage) = if unknown_total > 0 {
+        ("partial", "partial")
+    } else {
+        ("complete", "complete")
+    };
+    Ok(json!({
+        "status": status,
+        "coverage": coverage,
+        "reported_micros": if total_settled_count > 0 { Value::from(total_settled_micros) } else { Value::Null },
+        "reserved_micros": if total_held_count > 0 { Value::from(total_held_micros) } else { Value::Null },
+        "unknown_count": unknown_total,
+        "model_calls_count": model_calls_count,
+        "by_currency": by_currency,
+    }))
+}
+
+type CurrencyRow = (
+    String,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
+fn summarize_currency_cost_rows(
+    currency_rows: Vec<CurrencyRow>,
+) -> (i64, i64, i64, i64, i64, u64, Vec<Value>) {
     let mut total_reservations = 0_i64;
     let mut total_settled_count = 0_i64;
     let mut total_settled_micros = 0_i64;
@@ -1556,33 +1608,15 @@ fn compute_costs_section_conn(
         }));
     }
 
-    let unknown_total = total_unknown_res.saturating_add(unbacked_calls_u64);
-    if total_reservations == 0 && model_calls_count == 0 {
-        return Ok(json!({
-            "status": "complete",
-            "coverage": "none_recorded",
-            "reported_micros": Value::Null,
-            "reserved_micros": Value::Null,
-            "unknown_count": 0,
-            "model_calls_count": 0,
-            "by_currency": [],
-        }));
-    }
-
-    let (status, coverage) = if unknown_total > 0 {
-        ("partial", "partial")
-    } else {
-        ("complete", "complete")
-    };
-    Ok(json!({
-        "status": status,
-        "coverage": coverage,
-        "reported_micros": if total_settled_count > 0 { Value::from(total_settled_micros) } else { Value::Null },
-        "reserved_micros": if total_held_count > 0 { Value::from(total_held_micros) } else { Value::Null },
-        "unknown_count": unknown_total,
-        "model_calls_count": model_calls_count,
-        "by_currency": by_currency,
-    }))
+    (
+        total_reservations,
+        total_settled_count,
+        total_settled_micros,
+        total_held_count,
+        total_held_micros,
+        total_unknown_res,
+        by_currency,
+    )
 }
 
 fn capture_report_snapshot_conn(
@@ -1658,39 +1692,15 @@ fn capture_report_snapshot_conn(
         |r| r.get(0),
     )?;
 
-    let mut section_map = serde_json::Map::new();
-    let mut all_sections_complete = true;
-    for section in &req.sections {
-        let val = match section.as_str() {
-            "evidence" => json!({
-                "status": if missing_sources.is_empty() { "complete" } else { "partial" },
-                "observations_count": obs_count,
-                "claims_count": claim_count,
-                "judgments_count": judgment_count,
-                "missing_count": missing_sources.len(),
-            }),
-            "uncertainties" => json!({
-                "status": "complete",
-                "blocking_alerts_count": blocking_alerts,
-                "unknown_actions_count": unknown_actions_count,
-                "missing_sources_count": missing_sources.len(),
-            }),
-            "outcome" => compute_outcome_section_conn(conn, proj.as_deref(), req)?,
-            "deliverables" => compute_deliverables_section_conn(conn, proj.as_deref(), req)?,
-            "discovery" => compute_discovery_section_conn(conn, proj.as_deref(), req)?,
-            "costs" => compute_costs_section_conn(conn, proj.as_deref(), req)?,
-            _ => json!({
-                "section": section,
-                "status": "partial",
-                "reason": "uncomputed_section",
-                "captured_at_sequence": as_of_sequence,
-            }),
-        };
-        if val.get("status").and_then(Value::as_str) != Some("complete") {
-            all_sections_complete = false;
-        }
-        section_map.insert(section.clone(), val);
-    }
+    let (section_map, all_sections_complete) = build_report_sections_conn(
+        conn,
+        proj.as_deref(),
+        req,
+        as_of_sequence,
+        (obs_count, claim_count, judgment_count),
+        (blocking_alerts, unknown_actions_count),
+        &missing_sources,
+    )?;
     let overall_status = if missing_sources.is_empty() && all_sections_complete {
         "complete"
     } else {
@@ -1709,14 +1719,95 @@ fn capture_report_snapshot_conn(
         "missing_sources": missing_sources,
     });
 
-    let rendered_bytes = match req.format {
-        ReportFormat::Json => unleash_protocol::canonicalize_to_vec(&payload_value)?,
+    let rendered_bytes = render_report_payload_bytes(
+        report_id,
+        req,
+        overall_status,
+        daemon.stream_id,
+        as_of_sequence,
+        (obs_count, claim_count, judgment_count),
+        &section_map,
+        &payload_value,
+    )?;
+
+    Ok(CapturedReportData {
+        as_of_stream_id: daemon.stream_id,
+        as_of_sequence,
+        access_policy_revision,
+        missing_sources,
+        rendered_bytes,
+    })
+}
+
+fn build_report_sections_conn(
+    conn: &Connection,
+    proj: Option<&str>,
+    req: &CreateReportSnapshotRequest,
+    as_of_sequence: Sequence,
+    counts: (i64, i64, i64),
+    uncertainties: (i64, i64),
+    missing_sources: &[MissingSourceEntry],
+) -> Result<(serde_json::Map<String, Value>, bool), StoreError> {
+    let (obs_count, claim_count, judgment_count) = counts;
+    let (blocking_alerts, unknown_actions_count) = uncertainties;
+    let mut section_map = serde_json::Map::new();
+    let mut all_sections_complete = true;
+    for section in &req.sections {
+        let val = match section.as_str() {
+            "evidence" => json!({
+                "status": if missing_sources.is_empty() { "complete" } else { "partial" },
+                "observations_count": obs_count,
+                "claims_count": claim_count,
+                "judgments_count": judgment_count,
+                "missing_count": missing_sources.len(),
+            }),
+            "uncertainties" => json!({
+                "status": "complete",
+                "blocking_alerts_count": blocking_alerts,
+                "unknown_actions_count": unknown_actions_count,
+                "missing_sources_count": missing_sources.len(),
+            }),
+            "outcome" => compute_outcome_section_conn(conn, proj, req)?,
+            "deliverables" => compute_deliverables_section_conn(conn, proj, req)?,
+            "discovery" => compute_discovery_section_conn(conn, proj, req)?,
+            "costs" => compute_costs_section_conn(conn, proj, req)?,
+            _ => json!({
+                "section": section,
+                "status": "partial",
+                "reason": "uncomputed_section",
+                "captured_at_sequence": as_of_sequence,
+            }),
+        };
+        if val.get("status").and_then(Value::as_str) != Some("complete") {
+            all_sections_complete = false;
+        }
+        section_map.insert(section.clone(), val);
+    }
+    Ok((section_map, all_sections_complete))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Rendu JSON/Markdown/HTML isolé depuis le snapshot capturé"
+)]
+fn render_report_payload_bytes(
+    report_id: Uuid,
+    req: &CreateReportSnapshotRequest,
+    overall_status: &str,
+    stream_id: unleash_domain::StreamId,
+    as_of_sequence: Sequence,
+    counts: (i64, i64, i64),
+    section_map: &serde_json::Map<String, Value>,
+    payload_value: &Value,
+) -> Result<Vec<u8>, StoreError> {
+    let (obs_count, claim_count, judgment_count) = counts;
+    match req.format {
+        ReportFormat::Json => Ok(unleash_protocol::canonicalize_to_vec(payload_value)?),
         ReportFormat::Markdown => {
             let mut md = format!(
-                "# Rapport {report_id}\n\n- Statut : `{overall_status}`\n- Sujet : `{}` `{}`\n- Stream : `{}` @ `{}`\n- Observations : {obs_count}\n- Claims : {claim_count}\n- Jugements : {judgment_count}\n",
+                "# Rapport {report_id}\n\n- Statut : `{overall_status}`\n- Sujet : `{}` `{}`\n- Stream : `{stream_id}` @ `{}`\n- Observations : {obs_count}\n- Claims : {claim_count}\n- Jugements : {judgment_count}\n",
                 req.subject_kind,
                 req.subject_id,
-                daemon.stream_id,
                 as_of_sequence.as_u64()
             );
             for sec in &req.sections {
@@ -1726,7 +1817,7 @@ fn capture_report_snapshot_conn(
                     .unwrap_or_default();
                 let _ = write!(md, "\n## {sec}\n\n```json\n{sec_pretty}\n```\n");
             }
-            md.into_bytes()
+            Ok(md.into_bytes())
         }
         ReportFormat::Html => {
             let mut html = format!(
@@ -1748,17 +1839,9 @@ fn capture_report_snapshot_conn(
                 );
             }
             html.push_str("</body></html>");
-            html.into_bytes()
+            Ok(html.into_bytes())
         }
-    };
-
-    Ok(CapturedReportData {
-        as_of_stream_id: daemon.stream_id,
-        as_of_sequence,
-        access_policy_revision,
-        missing_sources,
-        rendered_bytes,
-    })
+    }
 }
 
 #[expect(

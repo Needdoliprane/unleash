@@ -12,7 +12,8 @@ use unleash_domain::{
     MissionId, ModelPolicy, ProjectId, Revision, Sha256Digest, skill::is_supported_skill_format,
 };
 use unleash_protocol::{
-    MAX_FRAME_BYTES, ProtocolError, ReasonCode, canonical_sha256, from_json_str_strict,
+    MAX_FRAME_BYTES, ProtocolError, ReasonCode, canonical_sha256,
+    dto::workflows_auto::AutomationMode, from_json_str_strict,
 };
 use uuid::Uuid;
 
@@ -202,6 +203,44 @@ pub(crate) enum EntrySkillCheck {
     DeferToPrimarySkill,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunAutomationPlan {
+    pub automation_version_id: String,
+    pub data_revision_id: String,
+    pub automation_mode: String,
+    pub model_policy: String,
+    pub driver_manifest_hash: Sha256Digest,
+    pub contract_manifest_hash: Sha256Digest,
+    pub data_content_hash: Sha256Digest,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedAutomationRun {
+    pub automation_version_id: String,
+    pub data_revision_id: String,
+    pub automation_mode: String,
+    pub model_policy: String,
+    pub workflow_version_id: String,
+    pub driver_manifest_hash: Sha256Digest,
+    pub contract_manifest_hash: Sha256Digest,
+    pub data_content_hash: Sha256Digest,
+}
+
+impl ResolvedAutomationRun {
+    fn to_plan(&self) -> RunAutomationPlan {
+        RunAutomationPlan {
+            automation_version_id: self.automation_version_id.clone(),
+            data_revision_id: self.data_revision_id.clone(),
+            automation_mode: self.automation_mode.clone(),
+            model_policy: self.model_policy.clone(),
+            driver_manifest_hash: self.driver_manifest_hash,
+            contract_manifest_hash: self.contract_manifest_hash,
+            data_content_hash: self.data_content_hash,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunPlan {
@@ -213,6 +252,8 @@ pub(crate) struct RunPlan {
     pub scope_manifest_hash: Sha256Digest,
     scopes: BTreeMap<String, ExecutionScope>,
     bindings: BTreeMap<String, RunBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<RunAutomationPlan>,
 }
 
 pub(crate) struct PlanSource<'a> {
@@ -222,6 +263,7 @@ pub(crate) struct PlanSource<'a> {
     pub workflow_version_id: &'a str,
     pub scope_manifest_hash: Sha256Digest,
     pub publication: Option<&'a RunPublicationProvenance>,
+    pub automation: Option<&'a ResolvedAutomationRun>,
 }
 
 pub(crate) fn resolve(
@@ -300,6 +342,7 @@ pub(crate) fn resolve(
         scope_manifest_hash: source.scope_manifest_hash,
         scopes: scopes.scopes,
         bindings,
+        automation: source.automation.map(ResolvedAutomationRun::to_plan),
     })
 }
 
@@ -518,6 +561,181 @@ pub(crate) fn verify_workflow_version_identity(
         return Err(StoreError::EvidenceUnavailable(
             "workflow source identity and digest differ".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Résolution fermée d'une source AutomationVersion publiée et de sa révision de données"
+)]
+pub(crate) fn resolve_automation_version(
+    conn: &Connection,
+    config: &StoreConfig,
+    project: ProjectId,
+    id: &str,
+    version: u32,
+    digest: Sha256Digest,
+    mode: AutomationMode,
+    data_revision_ref: &str,
+) -> Result<ResolvedAutomationRun, StoreError> {
+    if id.trim().is_empty() || version == 0 || data_revision_ref.trim().is_empty() {
+        return Err(invalid(
+            "automation source requires an exact identity, version, and data_revision_ref",
+        ));
+    }
+    let mode_str = match mode {
+        AutomationMode::Replay => "replay",
+        AutomationMode::Supervised => "supervised",
+        _ => return Err(invalid("unsupported automation mode")),
+    };
+    let mut stmt = conn.prepare(
+        "SELECT av.automation_version_id, rv.publication_state
+         FROM automation_versions av
+         JOIN registry_versions rv ON rv.registry_version_id = av.registry_version_id
+         WHERE rv.entry_kind = 'automation'
+           AND (av.automation_version_id = ?1 OR rv.entry_id = ?1)
+           AND rv.version = ?2
+           AND av.content_hash = ?3
+           AND ((rv.scope_kind = 'global' AND rv.scope_owner_key = 'global')
+                OR (rv.scope_kind = 'project' AND rv.scope_owner_key = ?4))
+         LIMIT 2",
+    )?;
+    let mut rows = stmt.query(params![
+        id,
+        version,
+        digest.as_prefixed_str(),
+        project.to_string(),
+    ])?;
+    let unavailable = || {
+        StoreError::EvidenceUnavailable(
+            "exact published automation version unavailable or ambiguous".to_owned(),
+        )
+    };
+    let Some(first) = rows.next()? else {
+        return Err(unavailable());
+    };
+    let automation_version_id: String = first.get(0)?;
+    let publication_state: String = first.get(1)?;
+    if rows.next()?.is_some() {
+        return Err(unavailable());
+    }
+    match publication_state.as_str() {
+        "published" => {}
+        "revoked" => {
+            return Err(StoreError::CapabilityDenied {
+                reason: ReasonCode::DefinitionRevoked,
+                message: format!("automation version '{automation_version_id}' is revoked"),
+            });
+        }
+        _ => return Err(unavailable()),
+    }
+    require_live_object_record(conn, digest)?;
+
+    let mode_row: Option<(String, String, String, String)> = conn
+        .query_row(
+            "SELECT workflow_version_id, model_policy, driver_manifest_hash, contract_manifest_hash
+             FROM automation_version_modes
+             WHERE automation_version_id = ?1 AND automation_mode = ?2",
+            params![automation_version_id, mode_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((workflow_version_id, model_policy, driver_hash_str, contract_hash_str)) = mode_row
+    else {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::AutomationModePolicyMismatch),
+            message: format!(
+                "automation_mode '{mode_str}' is not published for version '{automation_version_id}'"
+            ),
+        });
+    };
+    let expected_policy = if mode_str == "replay" {
+        "forbidden"
+    } else {
+        "allowed_bounded"
+    };
+    if model_policy != expected_policy {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::AutomationModePolicyMismatch),
+            message: "mode/model_policy mismatch on published automation mode".to_owned(),
+        });
+    }
+    let driver_manifest_hash = parse_hash(&driver_hash_str)?;
+    let contract_manifest_hash = parse_hash(&contract_hash_str)?;
+    require_live_object_record(conn, driver_manifest_hash)?;
+    require_live_object_record(conn, contract_manifest_hash)?;
+    let wf_content_hash = workflow_hash(conn, &workflow_version_id, false)?;
+
+    let dr_row: Option<(String, String, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT sb.project_id, adr.content_hash, adr.row_count, adr.validation_report_id
+             FROM automation_data_revisions adr
+             JOIN source_bindings sb ON sb.source_binding_id = adr.source_binding_id
+             WHERE adr.data_revision_id = ?1",
+            [data_revision_ref],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((dr_proj, dr_hash_str, row_count_i64, rep_id_opt)) = dr_row else {
+        return Err(StoreError::NotFound(format!(
+            "révision de données introuvable : '{data_revision_ref}'"
+        )));
+    };
+    if dr_proj != project.to_string() {
+        return Err(StoreError::NotFound(format!(
+            "révision de données introuvable dans le projet : '{data_revision_ref}'"
+        )));
+    }
+    let data_content_hash = parse_hash(&dr_hash_str)?;
+    require_live_object_record(conn, data_content_hash)?;
+    let row_count = u64::try_from(row_count_i64).map_err(|_| {
+        StoreError::InvariantViolation("negative data_revision row_count".to_owned())
+    })?;
+    if let Some(ref rep_id) = rep_id_opt {
+        let rep_result: Option<String> = conn
+            .query_row(
+                "SELECT result FROM evaluation_reports WHERE evaluation_report_id = ?1",
+                [rep_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if rep_result.as_deref() == Some("failed") {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: format!(
+                    "data revision '{data_revision_ref}' failed validation report '{rep_id}'"
+                ),
+            });
+        }
+    }
+
+    let workflow: Value = read_document(conn, config, wf_content_hash)?;
+    verify_automation_workflow_bounds(&workflow, mode_str, row_count)?;
+
+    Ok(ResolvedAutomationRun {
+        automation_version_id,
+        data_revision_id: data_revision_ref.to_owned(),
+        automation_mode: mode_str.to_owned(),
+        model_policy,
+        workflow_version_id,
+        driver_manifest_hash,
+        contract_manifest_hash,
+        data_content_hash,
+    })
+}
+
+fn require_live_object_record(conn: &Connection, hash: Sha256Digest) -> Result<(), StoreError> {
+    let live: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM object_records WHERE object_hash = ?1 AND state = 'live')",
+        [hash.to_string()],
+        |r| r.get(0),
+    )?;
+    if !live {
+        return Err(StoreError::EvidenceUnavailable(format!(
+            "referenced object {} is not live",
+            hash.as_prefixed_str()
+        )));
     }
     Ok(())
 }
@@ -1235,6 +1453,53 @@ impl RunPlan {
         for (version, hash) in self.registry_versions() {
             require_registry_version(conn, version, hash, allow_deprecated)?;
         }
+        if let Some(auto) = &self.automation {
+            let pub_state: Option<String> = conn
+                .query_row(
+                    "SELECT rv.publication_state
+                     FROM automation_versions av
+                     JOIN registry_versions rv ON rv.registry_version_id = av.registry_version_id
+                     JOIN automation_version_modes avm ON avm.automation_version_id = av.automation_version_id
+                     WHERE av.automation_version_id = ?1
+                       AND avm.automation_mode = ?2
+                       AND avm.workflow_version_id = ?3
+                       AND avm.model_policy = ?4
+                       AND avm.driver_manifest_hash = ?5
+                       AND avm.contract_manifest_hash = ?6",
+                    params![
+                        auto.automation_version_id,
+                        auto.automation_mode,
+                        self.workflow_version_id,
+                        auto.model_policy,
+                        auto.driver_manifest_hash.as_prefixed_str(),
+                        auto.contract_manifest_hash.as_prefixed_str(),
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let valid_state = match pub_state.as_deref() {
+                Some("published") => true,
+                Some("deprecated") => allow_deprecated,
+                Some("revoked") => {
+                    return Err(StoreError::CapabilityDenied {
+                        reason: ReasonCode::DefinitionRevoked,
+                        message: format!(
+                            "automation version '{}' was revoked before start",
+                            auto.automation_version_id
+                        ),
+                    });
+                }
+                _ => false,
+            };
+            if !valid_state {
+                return Err(StoreError::EvidenceUnavailable(
+                    "automation version or mode changed before run admission".to_owned(),
+                ));
+            }
+            require_live_object_record(conn, auto.driver_manifest_hash)?;
+            require_live_object_record(conn, auto.contract_manifest_hash)?;
+            require_live_object_record(conn, auto.data_content_hash)?;
+        }
         Ok(())
     }
 }
@@ -1251,11 +1516,21 @@ pub(crate) struct RunEntry {
 #[derive(Debug, Clone)]
 pub(crate) enum RunEntryKind {
     Task(EntryTask),
+    MechanicalReplay(EntryMechanicalReplay),
     Fail {
         node_id: String,
         code: String,
         message: String,
     },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EntryMechanicalReplay {
+    pub node_id: String,
+    pub data_digest: Sha256Digest,
+    pub item_count: u64,
+    pub has_for_each: bool,
+    pub scope_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1488,11 +1763,25 @@ impl RunPlan {
         .map_err(|_| invalid("invalid retained run budget"))?;
         let root_failure = workflow.pointer("/body/kind").and_then(Value::as_str) == Some("fail");
         let profile = workflow.get("schema_version").and_then(Value::as_str);
-        let allows_zero_agents = root_failure
+        let body = workflow
+            .get("body")
+            .ok_or_else(|| invalid("missing workflow body"))?;
+        let mechanical_zero_agents = matches!(
+            profile,
+            Some("unleash.workflow.v1.1" | "unleash.workflow.v1.2")
+        ) && !root_failure
+            && matches!(
+                definition_model_policy(&workflow),
+                Ok(ModelPolicy::Forbidden)
+            )
+            && !ast_contains_task_node(body)
+            && has_zero_model_budget(&workflow);
+        let allows_zero_agents = (root_failure
             && matches!(
                 profile,
                 Some("unleash.workflow.v1.1" | "unleash.workflow.v1.2")
-            );
+            ))
+            || mechanical_zero_agents;
         if !(1..=2_592_000).contains(&budget.duration_seconds)
             || !(1..=100_000).contains(&budget.step_activations)
             || budget.agent_executions > 50
@@ -1500,9 +1789,6 @@ impl RunPlan {
         {
             return Err(invalid("the retained budget cannot admit an initial task"));
         }
-        let body = workflow
-            .get("body")
-            .ok_or_else(|| invalid("missing workflow body"))?;
         let (kind, activations) = if root_failure {
             if !matches!(
                 profile,
@@ -1511,6 +1797,9 @@ impl RunPlan {
                 return Err(invalid("unsupported workflow definition"));
             }
             (entry_failure(body)?, 1)
+        } else if mechanical_zero_agents {
+            let entry = self.entry_mechanical_replay(conn, run_id, &workflow, body)?;
+            (RunEntryKind::MechanicalReplay(entry), 1)
         } else {
             let (node_id, activations) = entry_task_path(body)?;
             let task = self.entry_task(
@@ -1616,6 +1905,277 @@ impl RunPlan {
             )),
         }
     }
+
+    fn entry_mechanical_replay(
+        &self,
+        conn: &Connection,
+        run_id: unleash_domain::RunId,
+        workflow: &Value,
+        body: &Value,
+    ) -> Result<EntryMechanicalReplay, StoreError> {
+        let node_id = body
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| invalid("missing mechanical entry node identity"))?
+            .to_owned();
+        let has_for_each = contains_json_for_each(body);
+        let auto_data: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT adr.content_hash, adr.row_count
+                 FROM automation_runs ar
+                 JOIN automation_data_revisions adr ON adr.data_revision_id = ar.data_revision_id
+                 WHERE ar.run_id = ?1",
+                [run_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (data_digest, item_count) = match auto_data {
+            Some((hash_str, count_i64)) => {
+                let count = u64::try_from(count_i64).map_err(|_| {
+                    StoreError::InvariantViolation("negative data_revision row_count".to_owned())
+                })?;
+                let mode = self
+                    .automation
+                    .as_ref()
+                    .map_or("replay", |a| a.automation_mode.as_str());
+                verify_automation_workflow_bounds(workflow, mode, count)?;
+                (parse_hash(&hash_str)?, count)
+            }
+            None => (self.definition_hash, 0_u64),
+        };
+        let scope_key = first_action_scope_key(body)
+            .and_then(|key| self.scopes.get(key))
+            .map(|scope| scope.scope_id.clone());
+        Ok(EntryMechanicalReplay {
+            node_id,
+            data_digest,
+            item_count,
+            has_for_each,
+            scope_key,
+        })
+    }
+}
+
+fn ast_contains_task_node(root: &Value) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.get("kind").and_then(Value::as_str) == Some("task") {
+            return true;
+        }
+        push_workflow_children(&mut pending, node);
+    }
+    false
+}
+
+fn contains_json_for_each(root: &Value) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.get("kind").and_then(Value::as_str) == Some("for_each") {
+            return true;
+        }
+        push_workflow_children(&mut pending, node);
+    }
+    false
+}
+
+fn first_action_scope_key(root: &Value) -> Option<&str> {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.get("kind").and_then(Value::as_str) == Some("action") {
+            return node.get("scope_key").and_then(Value::as_str);
+        }
+        push_workflow_children(&mut pending, node);
+    }
+    None
+}
+
+fn has_zero_model_budget(workflow: &Value) -> bool {
+    let Some(budget) = workflow.get("budget") else {
+        return false;
+    };
+    let field = |name: &str| budget.get(name).and_then(Value::as_u64);
+    matches!(
+        (
+            field("max_llm_calls"),
+            field("max_output_tokens"),
+            field("max_cost_microusd")
+        ),
+        (Some(0), Some(0), Some(0))
+    )
+}
+
+fn verify_automation_workflow_bounds(
+    workflow: &Value,
+    mode_str: &str,
+    row_count: u64,
+) -> Result<(), StoreError> {
+    if !matches!(
+        workflow.get("schema_version").and_then(Value::as_str),
+        Some("unleash.workflow.v1.1" | "unleash.workflow.v1.2")
+    ) {
+        return Err(invalid("automation workflow requires v1.1 or v1.2"));
+    }
+    let body = workflow
+        .get("body")
+        .ok_or_else(|| invalid("missing workflow body"))?;
+    let policy = definition_model_policy(workflow)?;
+    let max_step_activations = workflow
+        .pointer("/budget/max_step_activations")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("missing budget.max_step_activations"))?;
+    let max_agent_execs = workflow
+        .pointer("/budget/max_agent_executions")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if mode_str == "replay" {
+        if policy != ModelPolicy::Forbidden
+            || ast_contains_task_node(body)
+            || !has_zero_model_budget(workflow)
+            || max_agent_execs != 0
+        {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::AutomationModePolicyMismatch),
+                message: "replay automation requires model_policy=forbidden, 0 agent tasks, and zero model budget".to_owned(),
+            });
+        }
+    } else if policy != ModelPolicy::AllowedBounded {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::AutomationModePolicyMismatch),
+            message: "supervised automation requires model_policy=allowed_bounded".to_owned(),
+        });
+    }
+
+    let required = compute_json_node_activations(body, Some(row_count))?;
+    if required > max_step_activations {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::BoundExceeded),
+            message: format!(
+                "required activations ({required}) exceed budget.max_step_activations ({max_step_activations})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn compute_json_node_activations(node: &Value, row_count: Option<u64>) -> Result<u64, StoreError> {
+    let kind = node
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("workflow node missing kind"))?;
+    let bound = match kind {
+        "action" | "task" => node
+            .get("max_attempts")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1),
+        "fail" => 1,
+        "sequence" => {
+            let mut total = 1_u64;
+            for child in node
+                .get("steps")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                total = total.saturating_add(compute_json_node_activations(child, row_count)?);
+            }
+            total
+        }
+        "parallel" => {
+            let mut total = 1_u64;
+            for branch in node
+                .get("branches")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                total = total.saturating_add(compute_json_node_activations(branch, row_count)?);
+            }
+            total
+        }
+        "choice" => {
+            let mut branch_max = node
+                .get("otherwise")
+                .map(|n| compute_json_node_activations(n, row_count))
+                .transpose()?
+                .unwrap_or(0);
+            for case in node
+                .get("cases")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(then_node) = case.get("then") {
+                    branch_max =
+                        branch_max.max(compute_json_node_activations(then_node, row_count)?);
+                }
+            }
+            1_u64.saturating_add(branch_max)
+        }
+        "repeat" => {
+            let iters = node
+                .get("max_iterations")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| invalid("repeat missing max_iterations"))?;
+            let body_cost = node
+                .get("body")
+                .map(|b| compute_json_node_activations(b, row_count))
+                .transpose()?
+                .unwrap_or(0);
+            1_u64.saturating_add(iters.saturating_mul(body_cost))
+        }
+        "for_each" => {
+            let max_items = node
+                .get("max_items")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| invalid("for_each missing max_items"))?;
+            let batch_size = node
+                .get("batch_size")
+                .and_then(Value::as_u64)
+                .filter(|&b| b > 0)
+                .ok_or_else(|| invalid("for_each missing valid batch_size"))?;
+            let effective_n = match row_count {
+                Some(n) => {
+                    if n > max_items {
+                        return Err(StoreError::ContractViolation {
+                            reason: Some(ReasonCode::BoundExceeded),
+                            message: format!(
+                                "data revision row count ({n}) exceeds for_each.max_items ({max_items})"
+                            ),
+                        });
+                    }
+                    n
+                }
+                None => max_items,
+            };
+            let body_cost = node
+                .get("body")
+                .map(|b| compute_json_node_activations(b, None))
+                .transpose()?
+                .unwrap_or(0);
+            let after_cost = match node.get("after_batch") {
+                Some(after) => compute_json_node_activations(after, None)?,
+                None => 0,
+            };
+            let batches = if effective_n == 0 {
+                0
+            } else {
+                effective_n.div_ceil(batch_size)
+            };
+            1_u64
+                .saturating_add(effective_n.saturating_mul(body_cost))
+                .saturating_add(batches.saturating_mul(after_cost))
+        }
+        _ => return Err(invalid("unsupported workflow node kind")),
+    };
+    if bound > 100_000 {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::BoundExceeded),
+            message: format!("computed workflow activation bound ({bound}) exceeds 100_000"),
+        });
+    }
+    Ok(bound)
 }
 
 fn evaluate_entry_contract(

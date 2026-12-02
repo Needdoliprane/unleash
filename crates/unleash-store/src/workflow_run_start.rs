@@ -3,8 +3,8 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use unleash_domain::{
-    DaemonEpoch, DaemonMode, Revision, RunEvent, RunId, Sha256Digest, StepId, TaskId, TimestampMs,
-    transition_run,
+    DaemonEpoch, DaemonMode, ReplayWorkerId, Revision, RunEvent, RunId, Sha256Digest, StepId,
+    TaskId, TimestampMs, transition_run,
 };
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, EventCausationKind, ReceiptState, Sensitivity,
@@ -22,8 +22,8 @@ use crate::{
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx, require_human_decider},
     workflow_activation::{insert_ready_task, node_activated_event},
     workflow_run_plan::{
-        self, EntryContractVerdict, EntryTask, RunEntry, RunEntryKind, RunManifestTarget, RunPlan,
-        invalid, require_agent_task_allowed,
+        self, EntryContractVerdict, EntryMechanicalReplay, EntryTask, RunEntry, RunEntryKind,
+        RunManifestTarget, RunPlan, invalid, require_agent_task_allowed,
     },
 };
 
@@ -389,6 +389,7 @@ pub(crate) fn commit_tx(
     }
     let scope = match &prepared.entry.kind {
         RunEntryKind::Task(task) => Some(task.scope.scope_id.as_str()),
+        RunEntryKind::MechanicalReplay(mech) => mech.scope_key.as_deref(),
         RunEntryKind::Fail { .. } => None,
     };
     ensure_scope_not_frozen_tx(tx, Some(project), scope, Some(id))?;
@@ -406,13 +407,12 @@ pub(crate) fn commit_tx(
         verdict.revalidate_pin(tx, project)?;
     }
     prepared.plan.revalidate_late_bindings(tx, config, id)?;
-    record_start(tx, config, now, envelope, prepared, events)
+    record_start(tx, (config, daemon, now), envelope, prepared, events)
 }
 
 fn record_start(
     tx: &Transaction<'_>,
-    config: &StoreConfig,
-    now: TimestampMs,
+    (config, daemon, now): (&StoreConfig, &DaemonStateRow, TimestampMs),
     envelope: &CommandEnvelope,
     start: &PreparedRunStart,
     events: &mut Vec<EventAppendSpec>,
@@ -444,6 +444,7 @@ fn record_start(
             require_agent_task_allowed(task.model_policy, &task.node_id)?;
             (running, None)
         }
+        RunEntryKind::MechanicalReplay(_) => (running, None),
         RunEntryKind::Fail { .. } => (
             transition_run(
                 running,
@@ -493,6 +494,15 @@ fn record_start(
             }
             record_first_task(tx, (config, now), envelope, start, task, revision, due)?
         }
+        RunEntryKind::MechanicalReplay(mech) => record_mechanical_start(
+            tx,
+            (config, daemon, now),
+            envelope,
+            start,
+            mech,
+            revision,
+            due,
+        )?,
         RunEntryKind::Fail {
             node_id,
             code,
@@ -511,6 +521,82 @@ fn record_start(
     };
     events.push(next_event);
     Ok(revision)
+}
+
+fn record_mechanical_start(
+    tx: &Transaction<'_>,
+    (config, daemon, now): (&StoreConfig, &DaemonStateRow, TimestampMs),
+    envelope: &CommandEnvelope,
+    start: &PreparedRunStart,
+    mech: &EntryMechanicalReplay,
+    revision: Revision,
+    due: i64,
+) -> Result<EventAppendSpec, StoreError> {
+    let run = &start.run;
+    let id = RunId::from_uuid(envelope.aggregate_id);
+    let step_id = StepId::from_uuid(config.id_generator.new_uuid());
+    let replay_worker_id = ReplayWorkerId::from_uuid(config.id_generator.new_uuid());
+    let run_str = id.to_string();
+    let step_str = step_id.to_string();
+    let worker_str = replay_worker_id.to_string();
+    tx.execute(
+        "INSERT INTO step_instances
+          (step_id,run_id,iteration_id,definition_node_id,iteration_vector,step_attempt,state,revision)
+         VALUES (?1,?2,NULL,?3,'[]',1,'ready',1)",
+        params![step_str, run_str, mech.node_id],
+    )?;
+    if mech.has_for_each {
+        let item_count = i64::try_from(mech.item_count).map_err(|_| {
+            StoreError::InvariantViolation("for_each item_count exceeds SQLite range".to_owned())
+        })?;
+        tx.execute(
+            "INSERT INTO for_each_cursors
+              (step_id,run_id,data_digest,item_count,next_index,batch_start,phase,item_results_ref,revision)
+             VALUES (?1,?2,?3,?4,0,0,'body',NULL,1)",
+            params![
+                step_str,
+                run_str,
+                mech.data_digest.as_prefixed_str(),
+                item_count
+            ],
+        )?;
+    }
+    let epoch_i64 = i64::try_from(daemon.daemon_epoch.as_u64()).map_err(|_| {
+        StoreError::InvariantViolation("daemon_epoch exceeds SQLite range".to_owned())
+    })?;
+    tx.execute(
+        "INSERT INTO replay_workers
+          (replay_worker_id,run_id,step_id,attempt_ordinal,authority_generation,daemon_epoch,
+           fence,state,admission_class,revision,queued_at_ms)
+         VALUES (?1,?2,?3,1,?4,?5,0,'queued','work',1,?6)",
+        params![
+            worker_str,
+            run_str,
+            step_str,
+            daemon.authority_generation.to_string(),
+            epoch_i64,
+            now.as_i64(),
+        ],
+    )?;
+    arm_timer(tx, config, id, None, "run_deadline", due)?;
+    arm_timer(tx, config, id, Some(step_id), "step_timeout", due)?;
+    run_event(
+        "NodeActivated",
+        envelope,
+        revision,
+        json!({
+            "run_id": id,
+            "workflow_version_id": run.version,
+            "definition_hash": run.definition,
+            "definition_node_id": mech.node_id,
+            "step_id": step_id,
+            "replay_worker_id": replay_worker_id,
+            "iteration_vector": [],
+            "step_attempt": 1,
+            "state": "ready",
+            "mode": "mechanical_replay",
+        }),
+    )
 }
 
 fn entry_contract_event(

@@ -11,40 +11,55 @@
     reason = "Suite d'intégration E2E exerçant les opérations IPC réelles sur démon Unleash"
 )]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
-use rusqlite::params;
+use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tempfile::TempDir;
-use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_client::{ClientConfig, ClientError, CommandCorrelationQueue, UnleashClient};
 use unleash_daemon::{
     AuthVerifierPort, AuthenticatedSession, Capability, DaemonConfig, DaemonHandle,
     DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
 };
 use unleash_domain::{
-    ActionId, ActorId, CommandId, DiscoveryReceiptId, EvidenceId, GoalId, MissionId, ProjectId,
-    RequestId, Revision, RunId, Sha256Digest, WorktreeId,
+    ActionId, ActorId, AgentId, AgentLevel, CommandId, DaemonMode, DiscoveryReceiptId, EvidenceId,
+    GoalId, InvocationId, MissionId, ProjectId, RequestId, Revision, RunId, Sha256Digest,
+    WorktreeId,
 };
-use unleash_platform::effective_uid;
+use unleash_harness::engine::automation::canonical_jcs_digest;
+use unleash_harness::engine::automation::csv::{CsvParseProfile, import_csv_revision};
+use unleash_platform::{current_boot_identity, effective_uid};
+use unleash_protocol::dto::workflows_auto::{
+    AutomationEvaluationProjection, AutomationEvaluationState, AutomationMode,
+    AutomationVersionProjection,
+};
 use unleash_protocol::dto::{
-    GetWorkspaceDiffResponse, ListReportsResponse, ReportSnapshotProjection,
+    GetOverviewResponse, GetWorkspaceDiffResponse, ListReportsResponse, ReportSnapshotProjection,
     SearchKnowledgeResponse, WorkspaceProjection, WorkspaceState,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, HelloRequest, ProtocolVersion, QueryEnvelope,
+    ClientKind, CommandEnvelope, DraftId, ErrorCode, HelloRequest, ProtocolVersion, QueryEnvelope,
     QueryResponse, ReceiptState, canonicalize_to_vec,
 };
 use unleash_store::{
+    AdmissionDecision, AdmissionOutcome, BeginMechanicalActionOutcome,
+    BeginMechanicalActionRequest, CallerAuthority, CallerRole, ExecutionPoolParams,
+    FinishMechanicalAfterBatchRequest, FinishMechanicalItemActionRequest, ItemCursorAdvance,
     PrepareObjectRequest, PublishObjectReferenceRequest, StoreConfig, UnleashStore,
-    WriteCriticality,
+    WriteCriticality, budgets::BudgetReservationRequest,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
+
+#[allow(dead_code, reason = "Fixture partagée")]
+#[path = "../../unleash-store/tests/support/workflow_run.rs"]
+mod wf_fixture;
 
 struct ScopedVerifier {
     allowed_project: ProjectId,
@@ -1257,4 +1272,1507 @@ async fn t_git01_and_git03_unicode_diff_pagination_and_real_worktree_retire() {
 
     drop(cli);
     handle.shutdown_graceful("fin git01-03").await.unwrap();
+}
+
+// ============================================================================
+// BATCH 4B : AUTO-01 (replay mécanique zéro agent E2E + reprise/fence), AUTO-03, FUN-007
+// ============================================================================
+
+async fn upload_csv_revision(
+    cli: &mut UnleashClient,
+    project_id: ProjectId,
+    seq: u128,
+    csv_bytes: &[u8],
+    parser_profile: &str,
+) -> String {
+    let cid = CommandId::from_u128(0xA400_0000 + seq);
+    let env = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(seq),
+        command_id: cid,
+        authority_generation: cli.hello().authority_generation,
+        actor_ref: None,
+        project_id: Some(project_id),
+        aggregate_id: cid.as_uuid(),
+        expected_revision: Revision::INITIAL,
+        command_type: String::from("ImportAutomationData"),
+        payload: serde_json::from_value(json!({
+            "source": {
+                "kind": "client_upload",
+                "byte_length": csv_bytes.len(),
+                "sha256": Sha256Digest::from_bytes(csv_bytes),
+            },
+            "parser_profile": parser_profile,
+        }))
+        .unwrap(),
+    };
+    let mut queue = CommandCorrelationQueue::in_memory();
+    queue.enqueue(env, 100).unwrap();
+    let (_, rcpt) = cli
+        .upload_and_submit(
+            &mut queue,
+            cid,
+            RequestId::from_u128(seq + 100_000),
+            csv_bytes,
+            101,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rcpt.state, ReceiptState::Completed);
+    rcpt.result_ref
+        .unwrap()
+        .strip_prefix("automation-data:")
+        .unwrap()
+        .to_owned()
+}
+
+async fn publish_replay_rows_automation(
+    cli: &mut UnleashClient,
+    project_id: ProjectId,
+    dr_id: &str,
+    max_items: u32,
+    batch_size: u32,
+    seed: u128,
+) -> (String, Sha256Digest) {
+    let intent = cli
+        .send_command(&cmd_env(
+            cli,
+            seed + 1,
+            Some(project_id),
+            Uuid::from_u128(seed + 10_001),
+            Revision::INITIAL,
+            "DeclareWorkIntent",
+            json!({
+                "category": "technical_resource",
+                "objective": "AUTO-01 mechanical replay qualification",
+                "mission_id": null,
+                "constraints": [],
+                "deadline_at": null
+            }),
+        ))
+        .await
+        .unwrap();
+    let disc = cli
+        .send_command(&cmd_env(
+            cli,
+            seed + 2,
+            Some(project_id),
+            Uuid::from_u128(seed + 10_002),
+            Revision::INITIAL,
+            "DiscoverResources",
+            json!({
+                "intent_id": intent.aggregate_id,
+                "intent_revision": intent.new_revision,
+                "resource_kinds": ["technical_resource"],
+                "query": "auto01 replay",
+                "scope": {
+                    "project_id": project_id,
+                    "repo_ids": [],
+                    "source_binding_ids": [],
+                    "registry_scopes": ["project"]
+                },
+                "consumer_context_ref": null,
+                "include_unmerged": false,
+                "required_freshness": "current",
+                "limit": 20
+            }),
+        ))
+        .await
+        .unwrap();
+    let disc_id = disc
+        .result_ref
+        .unwrap()
+        .strip_prefix("discovery-receipt:")
+        .unwrap()
+        .to_owned();
+
+    let draft_uuid = Uuid::from_u128(seed + 20_001);
+    let draft_id = draft_uuid.to_string();
+    let content = json!({
+        "template_id": "template.replay-rows",
+        "parameters": {
+            "procedure_id": "fixture.observe-row",
+            "procedure_version": 1,
+            "data_source": "data/rows.csv",
+            "target_scope": "implementation",
+            "max_items": max_items,
+            "batch_size": batch_size
+        }
+    })
+    .to_string();
+    cli.send_command(&cmd_env(
+        cli,
+        seed + 3,
+        Some(project_id),
+        draft_uuid,
+        Revision::INITIAL,
+        "CreateAutomationDraft",
+        json!({
+            "entry_id": "fixture.rows-replay",
+            "origin_kind": "manual",
+            "discovery_receipt_id": disc_id,
+            "supported_modes": ["replay"],
+            "content": content
+        }),
+    ))
+    .await
+    .unwrap();
+    let val_rcpt = cli
+        .send_command(&cmd_env(
+            cli,
+            seed + 4,
+            Some(project_id),
+            draft_uuid,
+            Revision::new(1),
+            "ValidateAutomationDraft",
+            json!({ "draft_id": draft_id, "draft_revision": 1 }),
+        ))
+        .await
+        .unwrap();
+    let vr_id = val_rcpt
+        .result_ref
+        .unwrap()
+        .strip_prefix("evaluation-report:")
+        .unwrap()
+        .to_owned();
+
+    let eval_rcpt = cli
+        .send_command(&cmd_env(
+            cli,
+            seed + 5,
+            Some(project_id),
+            draft_uuid,
+            Revision::new(2),
+            "EvaluateAutomationDraft",
+            json!({
+                "draft_id": draft_id,
+                "template_id": "template.replay-rows",
+                "draft_revision": 2,
+                "data_revision_id": dr_id,
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "target_ref": "fixture://rows-replay",
+                "dry_run": true,
+                "explicit_real_target_confirmed": false,
+                "oracles": ["schema", "bounds", "dry_run", "data_revision"],
+                "budget_micros": 0,
+                "seed": 1
+            }),
+        ))
+        .await
+        .unwrap();
+    let eval_id = eval_rcpt
+        .result_ref
+        .unwrap()
+        .strip_prefix("automation-evaluation:")
+        .unwrap()
+        .to_owned();
+
+    let pub_rcpt = cli
+        .send_command(&cmd_env(
+            cli,
+            seed + 6,
+            Some(project_id),
+            draft_uuid,
+            Revision::new(2),
+            "PublishAutomationVersion",
+            json!({
+                "draft_id": draft_id,
+                "draft_revision": 2,
+                "validation_report_id": vr_id,
+                "evaluation_id": eval_id,
+                "expected_previous_version": 0,
+                "release_notes": "AUTO-01 release"
+            }),
+        ))
+        .await
+        .unwrap();
+    let av_id = pub_rcpt
+        .result_ref
+        .unwrap()
+        .strip_prefix("automation-version:")
+        .unwrap()
+        .to_owned();
+    let av_proj: AutomationVersionProjection = serde_json::from_value(
+        cli.query(&query_env(
+            seed + 7,
+            Some(project_id),
+            "GetAutomationVersion",
+            json!({ "automation_version_id": av_id }),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    (av_id, av_proj.content_hash)
+}
+
+#[derive(Deserialize)]
+struct TestRunProjectionView {
+    state: String,
+    automation: Option<Value>,
+    #[serde(default)]
+    for_each_cursors: Vec<TestCursorView>,
+    #[serde(default)]
+    replay_workers: Vec<TestReplayWorkerView>,
+    #[serde(default)]
+    replay_actions: Vec<TestReplayActionView>,
+}
+
+#[derive(Deserialize)]
+struct TestCursorView {
+    item_count: i64,
+    next_index: i64,
+    batch_start: i64,
+    phase: String,
+}
+
+#[derive(Deserialize)]
+struct TestReplayWorkerView {
+    attempt_ordinal: i64,
+    fence: i64,
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct TestReplayActionView {
+    state: String,
+    provider_idempotency_key: Option<String>,
+}
+
+async fn poll_run_until_state(
+    cli: &mut UnleashClient,
+    project_id: ProjectId,
+    run_id: RunId,
+    target_state: &str,
+    base_seq: u128,
+) -> TestRunProjectionView {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let mut s = base_seq;
+        loop {
+            s += 1;
+            let proj: TestRunProjectionView = serde_json::from_value(
+                cli.query(&query_env(
+                    s,
+                    Some(project_id),
+                    "GetRun",
+                    json!({ "run_id": run_id }),
+                ))
+                .await
+                .unwrap()
+                .result,
+            )
+            .unwrap();
+            if proj.state == target_state {
+                return proj;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for run {run_id} state={target_state}"))
+}
+
+#[tokio::test]
+async fn t_auto01_publish_import_create_run_start_and_execute_two_rows_via_ipc() {
+    let proj = ProjectId::from_u128(0xA101_0001);
+    let bench = AuditBench::new("auto01-e2e-full", proj);
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, vec![]).await;
+
+    cli.send_command(&cmd_env(
+        &cli,
+        1,
+        Some(proj),
+        proj.as_uuid(),
+        Revision::INITIAL,
+        "CreateProject",
+        json!({"name": "AUTO-01 Project", "weight": 1}),
+    ))
+    .await
+    .unwrap();
+
+    let dr_id = upload_csv_revision(
+        &mut cli,
+        proj,
+        10,
+        b"id,val\nr1,alpha\nr2,beta\n",
+        "rfc4180",
+    )
+    .await;
+    let (av_id, av_digest) =
+        publish_replay_rows_automation(&mut cli, proj, &dr_id, 5, 1, 100).await;
+
+    let mission_id = MissionId::from_u128(0xA101_2001);
+    let mandate = cli
+        .send_command(&cmd_env(
+            &cli,
+            300,
+            Some(proj),
+            mission_id.as_uuid(),
+            Revision::INITIAL,
+            "AssignMission",
+            json!({
+                "completion_policy": "mechanical",
+                "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+            }),
+        ))
+        .await
+        .unwrap();
+    let scope_ref = mandate
+        .result_ref
+        .unwrap()
+        .strip_prefix("mission-scope:")
+        .unwrap()
+        .to_owned();
+
+    let run_id = RunId::from_u128(0xA101_3001);
+    let create_rcpt = cli
+        .send_command(&cmd_env(
+            &cli,
+            301,
+            Some(proj),
+            run_id.as_uuid(),
+            Revision::INITIAL,
+            "CreateRun",
+            json!({
+                "mission_id": mission_id,
+                "scope_ref": scope_ref,
+                "source": {
+                    "kind": "automation_version",
+                    "id": av_id,
+                    "version": 1,
+                    "digest": av_digest,
+                    "automation_mode": "replay",
+                    "data_revision_ref": dr_id
+                },
+                "purpose": "operational",
+                "selection_reason": "AUTO-01 E2E full 2-row replay"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(create_rcpt.state, ReceiptState::Completed);
+
+    let start_rcpt = cli
+        .send_command(&cmd_env(
+            &cli,
+            302,
+            Some(proj),
+            run_id.as_uuid(),
+            Revision::new(1),
+            "StartRun",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(start_rcpt.state, ReceiptState::Completed);
+
+    let final_proj = poll_run_until_state(&mut cli, proj, run_id, "succeeded", 400).await;
+    assert_eq!(
+        final_proj
+            .automation
+            .as_ref()
+            .and_then(|a| a.get("model_policy"))
+            .and_then(Value::as_str),
+        Some("forbidden")
+    );
+    assert_eq!(final_proj.for_each_cursors.len(), 1);
+    assert_eq!(final_proj.for_each_cursors[0].item_count, 2);
+    assert_eq!(final_proj.for_each_cursors[0].next_index, 2);
+    assert_eq!(final_proj.for_each_cursors[0].batch_start, 2);
+    assert_eq!(final_proj.for_each_cursors[0].phase, "body");
+    assert_eq!(final_proj.replay_workers.len(), 1);
+    assert_eq!(final_proj.replay_workers[0].state, "ended");
+    assert_eq!(final_proj.replay_workers[0].attempt_ordinal, 1);
+    assert!(final_proj.replay_workers[0].fence >= 1);
+    assert_eq!(final_proj.replay_actions.len(), 4);
+    assert!(
+        final_proj
+            .replay_actions
+            .iter()
+            .all(|a| a.state == "observed_success")
+    );
+
+    let ov: GetOverviewResponse = serde_json::from_value(
+        cli.query(&query_env(999, None, "GetOverview", json!({})))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(
+        ov.active_slots, 0,
+        "global pool seat released after completion"
+    );
+
+    drop(cli);
+    handle.shutdown_graceful("auto01 e2e done").await.unwrap();
+
+    let ro = Connection::open_with_flags(
+        bench.data.path().join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let inv_cnt: i64 = ro
+        .query_row(
+            "SELECT COUNT(*) FROM invocations WHERE run_id = ?1",
+            [run_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mc_cnt: i64 = ro
+        .query_row(
+            "SELECT COUNT(*) FROM model_calls mc JOIN actions a ON a.action_id = mc.action_id WHERE a.run_id = ?1",
+            [run_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(inv_cnt, 0, "zero agent invocations under mechanical replay");
+    assert_eq!(mc_cnt, 0, "zero model calls under model_policy=forbidden");
+}
+
+#[tokio::test]
+async fn t_auto01_interrupt_after_row_zero_and_resume_across_restart_renewed_fence_no_duplicate() {
+    let proj = ProjectId::from_u128(0xA102_0001);
+    let bench = AuditBench::new("auto01-crash-resume", proj);
+    let handle_1 = bench.start().await;
+    let mut cli_1 = bench.connect(&handle_1, vec![]).await;
+    let auth_1 = cli_1.hello().authority_generation;
+
+    cli_1
+        .send_command(&cmd_env(
+            &cli_1,
+            1,
+            Some(proj),
+            proj.as_uuid(),
+            Revision::INITIAL,
+            "CreateProject",
+            json!({"name": "AUTO-01 Resume Project", "weight": 1}),
+        ))
+        .await
+        .unwrap();
+
+    let csv_bytes = b"id,val\nr1,alpha\nr2,beta\n";
+    let dr_id = upload_csv_revision(&mut cli_1, proj, 10, csv_bytes, "rfc4180").await;
+    let (av_id, av_digest) =
+        publish_replay_rows_automation(&mut cli_1, proj, &dr_id, 5, 1, 100).await;
+
+    let mission_id = MissionId::from_u128(0xA102_2001);
+    let mandate = cli_1
+        .send_command(&cmd_env(
+            &cli_1,
+            300,
+            Some(proj),
+            mission_id.as_uuid(),
+            Revision::INITIAL,
+            "AssignMission",
+            json!({
+                "completion_policy": "mechanical",
+                "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+            }),
+        ))
+        .await
+        .unwrap();
+    let scope_ref = mandate
+        .result_ref
+        .unwrap()
+        .strip_prefix("mission-scope:")
+        .unwrap()
+        .to_owned();
+
+    let run_id = RunId::from_u128(0xA102_3001);
+    cli_1
+        .send_command(&cmd_env(
+            &cli_1,
+            301,
+            Some(proj),
+            run_id.as_uuid(),
+            Revision::INITIAL,
+            "CreateRun",
+            json!({
+                "mission_id": mission_id,
+                "scope_ref": scope_ref,
+                "source": {
+                    "kind": "automation_version",
+                    "id": av_id,
+                    "version": 1,
+                    "digest": av_digest,
+                    "automation_mode": "replay",
+                    "data_revision_ref": dr_id
+                },
+                "purpose": "operational",
+                "selection_reason": "AUTO-01 crash after row 0"
+            }),
+        ))
+        .await
+        .unwrap();
+    drop(cli_1);
+    handle_1
+        .shutdown_graceful("prep crash simulation")
+        .await
+        .unwrap();
+
+    // Simule l'exécution partielle au sein du démon 1 (row 0 + batch 0 confirmés sous fence_1) suivie d'un arrêt brutal.
+    let csv_rev =
+        import_csv_revision(csv_bytes, &CsvParseProfile::default(), None, 1, None).unwrap();
+    let item_0_val =
+        json!({ "row_id": csv_rev.rows[0].row_id, "cells": csv_rev.rows[0].raw_cells });
+    let item_0_digest = canonical_jcs_digest(&item_0_val).unwrap();
+    let row_0_key = format!("fixture.rows-replay:observe-row:{item_0_digest}:0");
+    let batch_0_digest = canonical_jcs_digest(&vec![
+        canonical_jcs_digest(&(0_usize, &item_0_val)).unwrap(),
+    ])
+    .unwrap();
+    let batch_0_key = format!("fixture.rows-replay:record-batch:batch:{batch_0_digest}");
+
+    let cfg_store = bench.store_config();
+    let fence_1 = tokio::task::spawn_blocking(move || {
+        let mut cfg = cfg_store;
+        current_boot_identity()
+            .unwrap()
+            .as_str()
+            .clone_into(&mut cfg.boot_identity);
+        let store = UnleashStore::open(cfg).unwrap();
+        let caller = CallerAuthority {
+            actor_id: ActorId::new(format!("uid:{}", effective_uid())).unwrap(),
+            role: CallerRole::HumanOperator,
+        };
+        let mut start_env = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(401),
+            command_id: CommandId::from_u128(401),
+            authority_generation: auth_1,
+            actor_ref: None,
+            project_id: Some(proj),
+            aggregate_id: run_id.as_uuid(),
+            expected_revision: Revision::new(1),
+            command_type: "StartRun".to_owned(),
+            payload: Map::new(),
+        };
+        start_env.actor_ref = Some(caller.actor_id.to_string());
+        store
+            .start_prepared_workflow_run(start_env, caller)
+            .unwrap();
+
+        let state = store.inspect_mechanical_replay_state(run_id).unwrap();
+        let worker_id = state.worker.replay_worker_id;
+        let step_id = state.step_id;
+        let pool = store.global_execution_pool_id().unwrap();
+        store
+            .observe_replay_worker_eligibility(worker_id)
+            .unwrap()
+            .unwrap();
+        let snap = store.execution_admission_snapshot(pool).unwrap();
+        let mut deltas = BTreeMap::new();
+        deltas.insert(proj, 0);
+        let (AdmissionOutcome::Admitted(commit_1), ()) = store
+            .commit_execution_admission_with_report(pool, snap.token, |_| {
+                Ok((
+                    AdmissionDecision::Admit {
+                        unit: unleash_store::AdmissionUnit::Replay(worker_id),
+                        deficit_deltas: deltas,
+                        consecutive_controls: 0,
+                        budgets: Vec::<BudgetReservationRequest>::new(),
+                    },
+                    (),
+                ))
+            })
+            .unwrap()
+        else {
+            panic!("admission 1 attendue");
+        };
+        let fence_1 = commit_1.lease.fence;
+        store
+            .start_mechanical_replay_worker(
+                worker_id,
+                commit_1.reservation_id,
+                commit_1.lease.lease_id,
+                fence_1,
+            )
+            .unwrap();
+
+        let BeginMechanicalActionOutcome::Dispatched { action_id: a0, .. } = store
+            .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                run_id,
+                step_id,
+                replay_worker_id: worker_id,
+                lease_id: commit_1.lease.lease_id,
+                fence: fence_1,
+                action_type: "fixture.observe-row".to_owned(),
+                scope_key: "implementation".to_owned(),
+                provider_idempotency_key: row_0_key,
+                payload_hash: Sha256Digest::from_bytes(b"row0"),
+            })
+            .unwrap()
+        else {
+            panic!("row 0 expected Dispatched");
+        };
+        store
+            .finish_mechanical_item_action(FinishMechanicalItemActionRequest {
+                action_id: a0,
+                replay_worker_id: worker_id,
+                lease_id: commit_1.lease.lease_id,
+                fence: fence_1,
+                outcome_state: "observed_success".to_owned(),
+                advance_item: Some(ItemCursorAdvance {
+                    item_index: 0,
+                    batch_size: 1,
+                    has_after_batch: true,
+                    item_results_ref: None,
+                }),
+            })
+            .unwrap();
+        let BeginMechanicalActionOutcome::Dispatched { action_id: ab0, .. } = store
+            .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                run_id,
+                step_id,
+                replay_worker_id: worker_id,
+                lease_id: commit_1.lease.lease_id,
+                fence: fence_1,
+                action_type: "fixture.record-batch".to_owned(),
+                scope_key: "implementation".to_owned(),
+                provider_idempotency_key: batch_0_key,
+                payload_hash: Sha256Digest::from_bytes(b"batch0"),
+            })
+            .unwrap()
+        else {
+            panic!("batch 0 expected Dispatched");
+        };
+        store
+            .finish_mechanical_after_batch_action(FinishMechanicalAfterBatchRequest {
+                action_id: ab0,
+                step_id,
+                replay_worker_id: worker_id,
+                lease_id: commit_1.lease.lease_id,
+                fence: fence_1,
+                outcome_state: "observed_success".to_owned(),
+                end_exclusive: 1,
+            })
+            .unwrap();
+        // Laisse délibérément worker en 'running' + bail actif (coupure brutale avant row 1).
+        store.shutdown().unwrap();
+        fence_1
+    })
+    .await
+    .unwrap();
+
+    // Démarre Démon 2 (nouvelle époque daemon !) SANS aucune commande StartRun / ResumeRun :
+    // la reprise + réveil automatique doit reprendre à l'index 1 avec fence_2 > fence_1 sans dupliquer row 0!
+    let handle_2 = bench.start().await;
+    let mut cli_2 = bench.connect(&handle_2, vec![]).await;
+    let final_proj = poll_run_until_state(&mut cli_2, proj, run_id, "succeeded", 500).await;
+
+    assert_eq!(final_proj.for_each_cursors[0].next_index, 2);
+    assert_eq!(final_proj.for_each_cursors[0].batch_start, 2);
+    assert_eq!(final_proj.replay_workers[0].state, "ended");
+    assert_eq!(final_proj.replay_workers[0].attempt_ordinal, 2);
+    assert!(
+        final_proj.replay_workers[0].fence > i64::try_from(fence_1.as_u64()).unwrap(),
+        "new fence ({}) must strictly exceed old fence ({fence_1})",
+        final_proj.replay_workers[0].fence
+    );
+    assert_eq!(
+        final_proj.replay_actions.len(),
+        4,
+        "row 0 and batch 0 MUST NOT duplicate across recovery: {:?}",
+        final_proj
+            .replay_actions
+            .iter()
+            .map(|a| &a.provider_idempotency_key)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        final_proj
+            .replay_actions
+            .iter()
+            .all(|a| a.state == "observed_success")
+    );
+
+    drop(cli_2);
+    handle_2
+        .shutdown_graceful("auto01 recovery done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn t_auto01_synthetic_workflow_version_for_each_zero_agents_starts_cleanly() {
+    let proj = ProjectId::from_u128(0xA103_0001);
+    let bench = AuditBench::new("auto01-synthetic-wf", proj);
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, vec![]).await;
+
+    cli.send_command(&cmd_env(
+        &cli,
+        1,
+        Some(proj),
+        proj.as_uuid(),
+        Revision::INITIAL,
+        "CreateProject",
+        json!({"name": "AUTO-01 WF Synthetic", "weight": 1}),
+    ))
+    .await
+    .unwrap();
+
+    let draft_id = DraftId::from_u128(0xA103_1001);
+    let wf_doc = json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "fixture.synthetic-for-each",
+        "version": 1,
+        "name": "Synthetic zero-agent replay",
+        "description": "Reproduit la fixture for_each zero-agent auditée.",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 86400,
+            "max_step_activations": 10,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": {
+            "id": "rows",
+            "kind": "for_each",
+            "items": { "source": "path", "path": "/input/rows" },
+            "max_items": 2,
+            "batch_size": 1,
+            "body": {
+                "id": "observe-row",
+                "kind": "action",
+                "operation": { "id": "fixture.observe-row", "version": 1 },
+                "contract_profile": { "id": "fixture.observation", "version": 1 },
+                "scope_key": "implementation",
+                "inputs": {},
+                "timeout_seconds": 30,
+                "max_attempts": 1,
+                "retry_policy": "never"
+            }
+        },
+        "completion": {
+            "success_when": { "op": "exists", "path": "/results/rows/outputs" }
+        }
+    });
+    cli.send_command(&cmd_env(
+        &cli,
+        10,
+        Some(proj),
+        draft_id.as_uuid(),
+        Revision::INITIAL,
+        "CreateWorkflowDraft",
+        json!({ "source": { "kind": "text", "text": serde_json::to_string_pretty(&wf_doc).unwrap() } }),
+    ))
+    .await
+    .unwrap();
+
+    let val_id = Uuid::from_u128(0xA103_1002);
+    cli.send_command(&cmd_env(
+        &cli,
+        11,
+        Some(proj),
+        val_id,
+        Revision::INITIAL,
+        "ValidateWorkflowDraft",
+        json!({ "draft_id": draft_id, "draft_revision": 1, "catalogue_snapshot_ref": null }),
+    ))
+    .await
+    .unwrap();
+    let val_res = cli
+        .query(&query_env(
+            12,
+            Some(proj),
+            "GetWorkflowValidation",
+            json!({ "validation_report_id": val_id }),
+        ))
+        .await
+        .unwrap();
+    let wf_digest: Sha256Digest =
+        serde_json::from_value(val_res.result["normalized_digest"].clone()).unwrap();
+
+    cli.send_command(&cmd_env(
+        &cli,
+        13,
+        Some(proj),
+        draft_id.as_uuid(),
+        Revision::new(1),
+        "PublishWorkflowVersion",
+        json!({
+            "draft_id": draft_id,
+            "draft_revision": 1,
+            "validation_report_id": val_id,
+            "normalized_digest": wf_digest,
+            "workflow_id": "fixture.synthetic-for-each",
+            "expected_previous_version": 0
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let mission_id = MissionId::from_u128(0xA103_2001);
+    let mandate = cli
+        .send_command(&cmd_env(
+            &cli,
+            20,
+            Some(proj),
+            mission_id.as_uuid(),
+            Revision::INITIAL,
+            "AssignMission",
+            json!({
+                "completion_policy": "mechanical",
+                "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+            }),
+        ))
+        .await
+        .unwrap();
+    let scope_ref = mandate
+        .result_ref
+        .unwrap()
+        .strip_prefix("mission-scope:")
+        .unwrap()
+        .to_owned();
+
+    let run_id = RunId::from_u128(0xA103_3001);
+    cli.send_command(&cmd_env(
+        &cli,
+        21,
+        Some(proj),
+        run_id.as_uuid(),
+        Revision::INITIAL,
+        "CreateRun",
+        json!({
+            "mission_id": mission_id,
+            "scope_ref": scope_ref,
+            "source": {
+                "kind": "workflow_version",
+                "id": "fixture.synthetic-for-each",
+                "version": 1,
+                "digest": wf_digest
+            },
+            "purpose": "operational",
+            "selection_reason": "AUTO-01 synthetic workflow check"
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let start_rcpt = cli
+        .send_command(&cmd_env(
+            &cli,
+            22,
+            Some(proj),
+            run_id.as_uuid(),
+            Revision::new(1),
+            "StartRun",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(start_rcpt.state, ReceiptState::Completed);
+
+    let done = poll_run_until_state(&mut cli, proj, run_id, "succeeded", 100).await;
+    assert_eq!(done.for_each_cursors.len(), 1);
+    assert_eq!(done.replay_workers.len(), 1);
+    assert_eq!(done.replay_workers[0].state, "ended");
+
+    drop(cli);
+    handle
+        .shutdown_graceful("auto01 synthetic done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn t_auto03_semicolon_vs_comma_dry_run_ipc_parity() {
+    let proj = ProjectId::from_u128(0xA104_0001);
+    let bench = AuditBench::new("auto03-semicolon-ipc", proj);
+    let handle = bench.start().await;
+    let mut cli = bench.connect(&handle, vec![]).await;
+
+    cli.send_command(&cmd_env(
+        &cli,
+        1,
+        Some(proj),
+        proj.as_uuid(),
+        Revision::INITIAL,
+        "CreateProject",
+        json!({"name": "AUTO-03 Parity", "weight": 1}),
+    ))
+    .await
+    .unwrap();
+
+    let comma_2 = upload_csv_revision(&mut cli, proj, 10, b"id,v\n1,a\n2,b\n", "csv_comma").await;
+    let semi_2 =
+        upload_csv_revision(&mut cli, proj, 11, b"id;v\n1;a\n2;b\n", "csv_semicolon").await;
+    let semi_3 = upload_csv_revision(
+        &mut cli,
+        proj,
+        12,
+        b"id;v\n1;a\n2;b\n3;c\n",
+        "csv_semicolon",
+    )
+    .await;
+    let semi_4 = upload_csv_revision(
+        &mut cli,
+        proj,
+        13,
+        b"id;v\n1;a\n2;b\n3;c\n4;d\n",
+        "csv_semicolon",
+    )
+    .await;
+
+    let intent = cli
+        .send_command(&cmd_env(
+            &cli,
+            20,
+            Some(proj),
+            Uuid::from_u128(0xA104_1001),
+            Revision::INITIAL,
+            "DeclareWorkIntent",
+            json!({
+                "category": "technical_resource",
+                "objective": "AUTO-03 semicolon parity",
+                "mission_id": null,
+                "constraints": [],
+                "deadline_at": null
+            }),
+        ))
+        .await
+        .unwrap();
+    let disc = cli
+        .send_command(&cmd_env(
+            &cli,
+            21,
+            Some(proj),
+            Uuid::from_u128(0xA104_1002),
+            Revision::INITIAL,
+            "DiscoverResources",
+            json!({
+                "intent_id": intent.aggregate_id,
+                "intent_revision": intent.new_revision,
+                "resource_kinds": ["technical_resource"],
+                "query": "auto03",
+                "scope": {
+                    "project_id": proj,
+                    "repo_ids": [],
+                    "source_binding_ids": [],
+                    "registry_scopes": ["project"]
+                },
+                "consumer_context_ref": null,
+                "include_unmerged": false,
+                "required_freshness": "current",
+                "limit": 20
+            }),
+        ))
+        .await
+        .unwrap();
+    let disc_id = disc
+        .result_ref
+        .unwrap()
+        .strip_prefix("discovery-receipt:")
+        .unwrap()
+        .to_owned();
+
+    let draft_uuid = Uuid::from_u128(0xA104_2001);
+    let draft_id = draft_uuid.to_string();
+    let content = json!({
+        "template_id": "template.replay-rows",
+        "parameters": {
+            "procedure_id": "fixture.observe-row",
+            "procedure_version": 1,
+            "data_source": "data/rows.csv",
+            "target_scope": "implementation",
+            "max_items": 3,
+            "batch_size": 2
+        }
+    })
+    .to_string();
+    cli.send_command(&cmd_env(
+        &cli,
+        22,
+        Some(proj),
+        draft_uuid,
+        Revision::INITIAL,
+        "CreateAutomationDraft",
+        json!({
+            "entry_id": "fixture.auto03-parity",
+            "origin_kind": "manual",
+            "discovery_receipt_id": disc_id,
+            "supported_modes": ["replay"],
+            "content": content
+        }),
+    ))
+    .await
+    .unwrap();
+    cli.send_command(&cmd_env(
+        &cli,
+        23,
+        Some(proj),
+        draft_uuid,
+        Revision::new(1),
+        "ValidateAutomationDraft",
+        json!({ "draft_id": draft_id, "draft_revision": 1 }),
+    ))
+    .await
+    .unwrap();
+
+    for (idx, (dr, expect_pass)) in [
+        (comma_2.as_str(), true),
+        (semi_2.as_str(), true),
+        (semi_3.as_str(), true),
+        (semi_4.as_str(), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = 100 + u128::try_from(idx).unwrap() * 2;
+        let eval_rcpt = cli
+            .send_command(&cmd_env(
+                &cli,
+                seq,
+                Some(proj),
+                draft_uuid,
+                Revision::new(2),
+                "EvaluateAutomationDraft",
+                json!({
+                    "draft_id": draft_id,
+                    "template_id": "template.replay-rows",
+                    "draft_revision": 2,
+                    "data_revision_id": dr,
+                    "automation_mode": "replay",
+                    "model_policy": "forbidden",
+                    "target": "fixture",
+                    "target_ref": "fixture://auto03",
+                    "dry_run": true,
+                    "explicit_real_target_confirmed": false,
+                    "oracles": ["schema", "bounds", "dry_run", "data_revision"],
+                    "budget_micros": 0,
+                    "seed": 1
+                }),
+            ))
+            .await
+            .unwrap();
+        let eval_id = eval_rcpt
+            .result_ref
+            .unwrap()
+            .strip_prefix("automation-evaluation:")
+            .unwrap()
+            .to_owned();
+        let eval_proj: AutomationEvaluationProjection = serde_json::from_value(
+            cli.query(&query_env(
+                seq + 1,
+                Some(proj),
+                "GetAutomationEvaluation",
+                json!({ "evaluation_id": eval_id }),
+            ))
+            .await
+            .unwrap()
+            .result,
+        )
+        .unwrap();
+        let expected_state = if expect_pass {
+            AutomationEvaluationState::Passed
+        } else {
+            AutomationEvaluationState::Failed
+        };
+        assert_eq!(
+            eval_proj.state, expected_state,
+            "AUTO-03 mismatch for dr={dr}"
+        );
+        assert_eq!(eval_proj.automation_mode, AutomationMode::Replay);
+    }
+
+    drop(cli);
+    handle.shutdown_graceful("auto03 done").await.unwrap();
+}
+
+#[tokio::test]
+async fn t_fun007_live_daemon_eof_holds_slot_reconciling_and_rejects_resume() {
+    #[derive(Deserialize)]
+    struct InvView {
+        state: String,
+        revision: u64,
+        attempts: Vec<Value>,
+    }
+
+    let dir = local_test_dir("fun007-ext-e2e").unwrap();
+    let data = dir.path().join("data");
+    let rdv = dir.path().join("rdv");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&rdv).unwrap();
+    std::fs::set_permissions(&rdv, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let py = ["/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .unwrap();
+    let marker = dir.path().join("w1.started");
+    let worker_script = dir.path().join("eof_w1.py");
+    let script_body = format!(
+        r#"#!{py}
+import hashlib, json, os, struct, sys
+def read_frame():
+    h = sys.stdin.buffer.read(4)
+    if not h or len(h) < 4: return None
+    (n,) = struct.unpack(">I", h)
+    b = sys.stdin.buffer.read(n)
+    return None if len(b) < n else json.loads(b.decode("utf-8"))
+def write_frame(o):
+    d = json.dumps(o, separators=(",", ":")).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack(">I", len(d)) + d)
+    sys.stdout.buffer.flush()
+def cd(o):
+    return "sha256:" + hashlib.sha256(json.dumps(o, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+b = read_frame()
+if b is None: sys.exit(0)
+wv, bd, pid = b["wire_version"], b["binding"], os.getpid()
+write_frame({{"wire_version": wv, "kind": "ready", "pid": pid, "binding": bd}})
+p = read_frame()
+if p is None: sys.exit(0)
+a = {{"wire_version": wv, "kind": "activated", "pid": pid, "binding": bd}}
+if "workflow_task" in p: a["workflow_task_digest"] = cd(p["workflow_task"])
+if "entry_skill" in p: a["entry_skill_pin_digest"] = cd(p["entry_skill"]["pin"])
+write_frame(a)
+open({marker:?}, "w").write(str(pid))
+sys.stdout.buffer.close()
+sys.exit(0)
+"#,
+        py = py.display(),
+        marker = marker.to_string_lossy().as_ref()
+    );
+    std::fs::write(&worker_script, script_body).unwrap();
+    std::fs::set_permissions(&worker_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let data_seed = data.clone();
+    let (project_id, def_digest) = tokio::task::spawn_blocking(move || {
+        let mut cfg = StoreConfig::new(&data_seed);
+        cfg.owner_uid = effective_uid();
+        current_boot_identity()
+            .unwrap()
+            .as_str()
+            .clone_into(&mut cfg.boot_identity);
+        let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
+        let (f, _, _) = wf_fixture::prepare_with_role(
+            cfg,
+            actor,
+            AgentLevel::N,
+            |_, _, _| {},
+            |role| *role.pointer_mut("/scope_policy/worktree_required").unwrap() = json!(false),
+        );
+        let ids = Arc::clone(&f.store.config().id_generator);
+        f.store
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+                unleash_store::ensure_global_execution_pool_tx(tx, ids.as_ref())
+            })
+            .unwrap();
+        let pool = f.store.global_execution_pool_id().unwrap();
+        f.store
+            .configure_execution_pool(ExecutionPoolParams {
+                pool_id: pool,
+                requested_limit: 1,
+                ..ExecutionPoolParams::default()
+            })
+            .unwrap();
+        let digest: String = f
+            .store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT content_hash FROM workflow_versions WHERE workflow_version_id = ?1",
+                    [wf_fixture::PUBLISHED],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        let proj = f
+            .envelope(
+                21,
+                wf_fixture::RUN.as_uuid(),
+                Revision::INITIAL,
+                "CreateRun",
+            )
+            .project_id
+            .unwrap();
+        f.store.shutdown().unwrap();
+        (proj, digest)
+    })
+    .await
+    .unwrap();
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rdv),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon started expected");
+    };
+    handle.wait_ready().await.unwrap();
+    let mut cli = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "fun007-ext",
+    ))
+    .await
+    .unwrap();
+
+    let pid_prof = Uuid::from_u128(0xF770_0001);
+    cli.send_command(&cmd_env(
+        &cli,
+        10,
+        Some(project_id),
+        pid_prof,
+        Revision::INITIAL,
+        "SetProviderProfile",
+        json!({
+            "provider_kind": "lmstudio",
+            "dialect": { "kind": "openai_chat_completions", "version": 1 },
+            "endpoint": "http://127.0.0.1:9/v1",
+            "model": "workflow-fixture-local-1",
+            "locality": "local_only",
+            "server_management": "user_managed",
+            "auth": { "kind": "none" },
+            "pricing": { "kind": "none_local" },
+            "limits": {
+                "max_inflight": 1, "connect_timeout_ms": 2000, "queue_timeout_ms": 1000,
+                "load_timeout_ms": 180_000, "first_token_timeout_ms": 60_000,
+                "generation_timeout_ms": 300_000
+            },
+            "declared_capabilities": ["text"]
+        }),
+    ))
+    .await
+    .unwrap();
+    let prof_q = cli
+        .query(&query_env(
+            11,
+            Some(project_id),
+            "GetProviderProfile",
+            json!({ "profile_id": pid_prof, "profile_version": 1 }),
+        ))
+        .await
+        .unwrap()
+        .result;
+    let pref = json!({
+        "profile_id": pid_prof,
+        "profile_version": 1,
+        "digest": prof_q["configuration_digest"],
+    });
+    let scope = json!({ "kind": "project", "owner_id": project_id });
+    cli.send_command(&cmd_env(
+        &cli,
+        12,
+        Some(project_id),
+        project_id.as_uuid(),
+        Revision::INITIAL,
+        "SetSettings",
+        json!({
+            "scope_kind": "project",
+            "scope_id": project_id,
+            "patch": {
+                "model_selection_binding": {
+                    "operation": "upsert",
+                    "configuration_scope": scope,
+                    "skill_ref": { "skill_id": "skill.fixture", "skill_version": 1, "skill_scope": scope },
+                    "preferred_profile_ref": pref,
+                },
+                "model_policy_version": {
+                    "operation": "publish",
+                    "policy_id": "policy.fixture",
+                    "allowed_profiles": [pref],
+                    "allowed_capabilities": ["text"],
+                    "fallback_profiles": [],
+                    "limits": { "max_llm_calls": 0, "max_output_tokens": 0, "max_cost_microusd": 0, "max_duration_seconds": 60 },
+                }
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let mut invs = Vec::new();
+    for idx in 0_u128..2 {
+        let mid = MissionId::from_u128(0xF770_1000 + idx);
+        let rid = RunId::from_u128(0xF770_2000 + idx);
+        let aid = AgentId::from_u128(0xF770_3000 + idx);
+        let base = 100 + idx * 10;
+        let mandate = cli
+            .send_command(&cmd_env(
+                &cli,
+                base,
+                Some(project_id),
+                mid.as_uuid(),
+                Revision::INITIAL,
+                "AssignMission",
+                json!({
+                    "completion_policy": "mechanical",
+                    "scopes": { "implementation": { "kind": "project", "revision": 1 } }
+                }),
+            ))
+            .await
+            .unwrap();
+        let sref = mandate
+            .result_ref
+            .unwrap()
+            .strip_prefix("mission-scope:")
+            .unwrap()
+            .to_owned();
+        cli.send_command(&cmd_env(
+            &cli,
+            base + 1,
+            Some(project_id),
+            rid.as_uuid(),
+            Revision::INITIAL,
+            "CreateRun",
+            json!({
+                "mission_id": mid,
+                "scope_ref": sref,
+                "source": { "kind": "workflow_version", "id": "workflow.merge-only", "version": 1, "digest": def_digest },
+                "purpose": "operational",
+                "selection_reason": "fun007 ext"
+            }),
+        ))
+        .await
+        .unwrap();
+        cli.send_command(&cmd_env(
+            &cli,
+            base + 2,
+            Some(project_id),
+            rid.as_uuid(),
+            Revision::new(1),
+            "StartRun",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+        let db_p = data.join("unleash-authority.db");
+        let task_id: Uuid = tokio::task::spawn_blocking(move || {
+            let ro = Connection::open_with_flags(db_p, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let s: String = ro
+                .query_row(
+                    "SELECT task_id FROM tasks WHERE run_id = ?1 LIMIT 1",
+                    [rid.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            s.parse::<Uuid>().unwrap()
+        })
+        .await
+        .unwrap();
+        cli.send_command(&cmd_env(
+            &cli,
+            base + 3,
+            Some(project_id),
+            aid.as_uuid(),
+            Revision::INITIAL,
+            "CreateAgent",
+            json!({ "mission_id": mid, "mission_revision": mandate.new_revision, "task_id": task_id, "task_revision": 1 }),
+        ))
+        .await
+        .unwrap();
+        let ar = cli
+            .send_command(&cmd_env(
+                &cli,
+                base + 4,
+                Some(project_id),
+                task_id,
+                Revision::new(1),
+                "AssignTask",
+                json!({ "agent_id": aid }),
+            ))
+            .await
+            .unwrap();
+        invs.push(
+            ar.result_ref
+                .unwrap()
+                .strip_prefix("invocation:")
+                .unwrap()
+                .parse::<InvocationId>()
+                .unwrap(),
+        );
+    }
+
+    assert!(handle.select_packaged_worker(worker_script));
+    let inv1 = invs[0];
+    let inv2 = invs[1];
+
+    let inv1_rec: InvView = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut s = 500_u128;
+        loop {
+            s += 1;
+            let v: InvView = serde_json::from_value(
+                cli.query(&query_env(
+                    s,
+                    Some(project_id),
+                    "GetInvocation",
+                    json!({"invocation_id": inv1}),
+                ))
+                .await
+                .unwrap()
+                .result,
+            )
+            .unwrap();
+            if v.state == "reconciling" {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(inv1_rec.attempts.len(), 1);
+    assert!(marker.exists());
+
+    // Tentative de ResumeRecoveredInvocation sur inv1 tant que reconciling doit être refusée!
+    let premature_resume = cli
+        .send_command(&cmd_env(
+            &cli,
+            800,
+            Some(project_id),
+            inv1.as_uuid(),
+            Revision::new(inv1_rec.revision),
+            "ResumeRecoveredInvocation",
+            json!({
+                "invocation_id": inv1,
+                "budget_verified": true,
+                "reason": "must fail while reconciling holds slot"
+            }),
+        ))
+        .await;
+    assert!(
+        premature_resume.is_err(),
+        "FUN-007: ResumeRecoveredInvocation must fail while worker is reconciling"
+    );
+
+    let inv2_q: InvView = serde_json::from_value(
+        cli.query(&query_env(
+            801,
+            Some(project_id),
+            "GetInvocation",
+            json!({"invocation_id": inv2}),
+        ))
+        .await
+        .unwrap()
+        .result,
+    )
+    .unwrap();
+    assert_eq!(inv2_q.state, "queued");
+    assert!(inv2_q.attempts.is_empty());
+
+    let ov: GetOverviewResponse = serde_json::from_value(
+        cli.query(&query_env(802, None, "GetOverview", json!({})))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert_eq!(ov.mode, DaemonMode::Ready);
+    assert_eq!(ov.active_slots, 1);
+
+    drop(cli);
+    handle.shutdown_graceful("fun007 ext done").await.unwrap();
 }

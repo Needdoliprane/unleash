@@ -524,7 +524,10 @@ fn t_f006_010_published_version_draft_preserves_origin_bytes_and_receipt_after_r
     let mut old_source = source.clone();
     let CreateRunSource::WorkflowVersion {
         digest: old_hash, ..
-    } = &mut old_source;
+    } = &mut old_source
+    else {
+        panic!("expected workflow_version source");
+    };
     *old_hash = unscoped_digest;
     unscoped.payload = serde_json::from_value(json!({"source": old_source})).unwrap();
     let missing = store
@@ -622,7 +625,9 @@ fn t_f006_010_version_visibility_accepts_deprecated_source() {
     let (store, command, caller, source) = version_visibility_fixture(dir.path(), "deprecated");
     let project = command.project_id.unwrap();
     let scope = HashSet::from([project]);
-    let CreateRunSource::WorkflowVersion { digest, .. } = &source;
+    let CreateRunSource::WorkflowVersion { digest, .. } = &source else {
+        panic!("expected workflow_version source");
+    };
     let bytes = store.read_verified_object_bytes(*digest).unwrap();
 
     let created = store

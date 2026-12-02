@@ -115,6 +115,33 @@ pub(crate) fn schedule_remote_generation(
     Ok((admitted, decision))
 }
 
+/// Admet un worker mécanique de replay sans modèle dans le pool global partagé (5/50).
+///
+/// L'unité garde son rang dans la file : si un autre candidat prioritaire ou de contrôle
+/// doit passer avant elle (ou si le pool est plein), retourne `Ok((None, decision))`.
+///
+/// # Errors
+/// Refuse une snapshot expirée ou une incohérence du writer d'admission.
+pub(crate) fn schedule_replay_worker(
+    store: &UnleashStore,
+    replay_worker_id: unleash_domain::ReplayWorkerId,
+) -> Result<(Option<unleash_store::AdmissionCommit>, Decision), StoreError> {
+    let unit = AdmissionUnit::Replay(replay_worker_id);
+    let pool = store.global_execution_pool_id()?;
+    let token = store.execution_admission_snapshot(pool)?.token;
+    let (outcome, decision) =
+        store.commit_execution_admission_with_report(pool, token, move |snapshot| {
+            let mut inputs = ExecutionSchedulingInputs::default();
+            inputs.budgets.insert(unit, Vec::new());
+            decision_for_executor(snapshot, &mut inputs, |selected| selected == unit)
+        })?;
+    let admitted = match outcome {
+        AdmissionOutcome::Admitted(commit) => Some(*commit),
+        AdmissionOutcome::Unchanged => None,
+    };
+    Ok((admitted, decision))
+}
+
 pub(crate) fn schedule_invocation_execution(
     store: &UnleashStore,
     pool: PoolId,
