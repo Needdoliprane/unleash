@@ -62,9 +62,9 @@ use uuid::Uuid;
 
 use crate::auth::AuthenticatedSession;
 use crate::connector_runtime::{
-    AccountVerificationVerdict, PkceCallbackTaskParams, VerificationAccountInput,
-    resolve_pkce_oauth_setup, run_pkce_callback_task, runtime_for_state,
-    to_oauth_authorization_config,
+    AccountVerificationVerdict, PkceCallbackTaskParams, ResolvedSecretRefIdentity,
+    VerificationAccountInput, resolve_pkce_oauth_setup, resolve_secret_ref_connection,
+    run_pkce_callback_task, runtime_for_state, to_oauth_authorization_config,
 };
 use crate::error::store_error_to_ipc_error;
 
@@ -604,9 +604,143 @@ async fn cmd_connect_account(
     }
 }
 
+enum SecretRefConnectPrep {
+    Replayed(CommandReceipt),
+    Proceed {
+        store_provider: StoreProviderKind,
+        client_profile: StoreClientProfile,
+        target_account_id: String,
+        secret_ref_id: String,
+        opaque_secret_ref: String,
+        existing_account: Option<StoreAccountRecord>,
+    },
+}
+
+fn validate_secret_ref_target_sql(
+    conn: &Connection,
+    cmd: &CommandEnvelope,
+    connection_id: &str,
+    target_account_id: &str,
+    store_provider: StoreProviderKind,
+    secret_ref_id: &str,
+    require_explicit_account: bool,
+) -> Result<(Option<ConnectorConnectionRecord>, Option<StoreAccountRecord>), StoreError> {
+    let existing_conn = read_connection_sql(conn, connection_id)?;
+    if let Some(ref conn_row) = existing_conn {
+        if !matches!(
+            conn_row.state,
+            ConnectorConnectionState::Pending | ConnectorConnectionState::UserActionRequired
+        ) {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::TerminalImmutable),
+                message: String::from("connexion déjà dans un état terminal"),
+            });
+        }
+        if let Some(ref bound) = conn_row.connector_account_id
+            && bound != target_account_id
+        {
+            return Err(StoreError::CapabilityDenied {
+                reason: ReasonCode::AccountIdentityMismatch,
+                message: String::from("la connexion cible un autre compte connecteur"),
+            });
+        }
+    }
+
+    let existing_account = read_connector_account_sql(conn, target_account_id)?;
+    if require_explicit_account && existing_account.is_none() {
+        return Err(StoreError::NotFound(String::from(
+            "compte connecteur introuvable",
+        )));
+    }
+    if let Some(ref existing) = existing_account
+        && existing.provider_kind != store_provider
+    {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::AccountIdentityMismatch,
+            message: String::from("fournisseur différent du compte connecteur enregistré"),
+        });
+    }
+    let current_rev = existing_account
+        .as_ref()
+        .map_or(Revision::INITIAL, |a| a.revision);
+    if current_rev != cmd.expected_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision: current_rev,
+            expected_revision: cmd.expected_revision,
+            command_id: Some(cmd.command_id),
+        });
+    }
+    ensure_bound_secret_ref_tx(conn, secret_ref_id, target_account_id)?;
+    Ok((existing_conn, existing_account))
+}
+
+fn prepare_secret_ref_connect_conn(
+    conn: &Connection,
+    actor_id: &ActorId,
+    cmd: &CommandEnvelope,
+    wire_digest: Sha256Digest,
+    payload: &ConnectAccountPayload,
+) -> Result<SecretRefConnectPrep, StoreError> {
+    let store_provider = wire_to_store_provider(payload.provider)?;
+    let client_profile = resolve_client_profile(payload)?;
+    if client_profile == StoreClientProfile::BringYourOwn
+        && payload
+            .profile_ref
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty())
+    {
+        return Err(StoreError::InvalidArgument {
+            reason: Some(ReasonCode::InvalidRuleParameters),
+            message: String::from("client_profile=bring_your_own exige un profile_ref non vide"),
+        });
+    }
+    let daemon = check_daemon_guard_conn(conn, cmd, &[])?;
+    if let Some(replay) =
+        check_direct_replay_tx(conn, actor_id, cmd, wire_digest, daemon.authority_generation)?
+    {
+        return Ok(SecretRefConnectPrep::Replayed(replay.receipt));
+    }
+
+    let connection_id = format!("conn-{}", cmd.aggregate_id);
+    let secret_ref_id = payload
+        .secret_ref_id
+        .as_deref()
+        .ok_or_else(|| StoreError::InvalidArgument {
+            reason: None,
+            message: String::from("secret_ref_id absent"),
+        })?
+        .to_owned();
+    let target_account_id = payload
+        .account_id
+        .clone()
+        .unwrap_or_else(|| cmd.aggregate_id.to_string());
+    let (_, existing_account) = validate_secret_ref_target_sql(
+        conn,
+        cmd,
+        &connection_id,
+        &target_account_id,
+        store_provider,
+        &secret_ref_id,
+        payload.account_id.is_some(),
+    )?;
+    let opaque_secret_ref: String = conn.query_row(
+        "SELECT opaque_secret_ref FROM secret_references WHERE secret_ref_id = ?1",
+        [&secret_ref_id],
+        |r| r.get(0),
+    )?;
+    Ok(SecretRefConnectPrep::Proceed {
+        store_provider,
+        client_profile,
+        target_account_id,
+        secret_ref_id,
+        opaque_secret_ref,
+        existing_account,
+    })
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "Liaison atomique ConnectAccount par SecretRef en 1 transaction writer"
+    reason = "Liaison atomique ConnectAccount par SecretRef en 1 transaction writer après vérification distante"
 )]
 async fn cmd_connect_account_secret_ref(
     state: &Arc<DaemonRuntimeState>,
@@ -615,6 +749,86 @@ async fn cmd_connect_account_secret_ref(
     payload: ConnectAccountPayload,
 ) -> Result<CommandReceipt, IpcError> {
     let wire_digest = compute_wire_digest(cmd)?;
+    let prep = {
+        let store = Arc::clone(&state.store);
+        let actor_id = session.actor_id.clone();
+        let cmd_clone = cmd.clone();
+        let payload_ref = payload.clone();
+        tokio::task::spawn_blocking(move || {
+            store.read_snapshot(|conn, _| {
+                prepare_secret_ref_connect_conn(
+                    conn,
+                    &actor_id,
+                    &cmd_clone,
+                    wire_digest,
+                    &payload_ref,
+                )
+            })
+        })
+        .await
+        .map_err(|_| {
+            internal_ipc_error(
+                "ConnectAccount prévalidation interrompue",
+                Some(cmd.command_id),
+            )
+        })?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?
+    };
+
+    let (
+        store_provider,
+        client_profile,
+        target_account_id,
+        secret_ref_id,
+        opaque_secret_ref,
+        existing_preflight,
+    ) = match prep {
+        SecretRefConnectPrep::Replayed(r) => return Ok(r),
+        SecretRefConnectPrep::Proceed {
+            store_provider,
+            client_profile,
+            target_account_id,
+            secret_ref_id,
+            opaque_secret_ref,
+            existing_account,
+        } => (
+            store_provider,
+            client_profile,
+            target_account_id,
+            secret_ref_id,
+            opaque_secret_ref,
+            existing_account,
+        ),
+    };
+
+    // Résolution KeyringPort + attribution distante HORS verrou SQLite (FUN-006, SEC-004).
+    let registry = runtime_for_state(state);
+    let resolved_opt: Option<ResolvedSecretRefIdentity> = resolve_secret_ref_connection(
+        &registry,
+        state.provider_transport.keyring.as_ref(),
+        store_provider,
+        &target_account_id,
+        &opaque_secret_ref,
+        &payload.requested_scopes,
+    )
+    .await
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cmd.command_id)))?;
+
+    if let (Some(existing), Some(resolved)) = (&existing_preflight, &resolved_opt)
+        && (resolved.principal_binding != existing.principal_binding
+            || resolved.binding_digest != existing.binding_digest)
+    {
+        return Err(store_error_to_ipc_error(
+            &StoreError::CapabilityDenied {
+                reason: ReasonCode::AccountIdentityMismatch,
+                message: String::from(
+                    "identité distante divergente du compte connecteur existant",
+                ),
+            },
+            Some(cmd.command_id),
+        ));
+    }
+
     let store = Arc::clone(&state.store);
     let cmd_clone = cmd.clone();
     let actor_id = session.actor_id.clone();
@@ -622,22 +836,6 @@ async fn cmd_connect_account_secret_ref(
     let client_kind = session.client_kind;
 
     let (receipt, newly_committed) = tokio::task::spawn_blocking(move || {
-        let store_provider = wire_to_store_provider(payload.provider)?;
-        let client_profile = resolve_client_profile(&payload)?;
-        if client_profile == StoreClientProfile::BringYourOwn
-            && payload
-                .profile_ref
-                .as_deref()
-                .is_none_or(|p| p.trim().is_empty())
-        {
-            return Err(StoreError::InvalidArgument {
-                reason: Some(ReasonCode::InvalidRuleParameters),
-                message: String::from(
-                    "client_profile=bring_your_own exige un profile_ref non vide",
-                ),
-            });
-        }
-
         let id_gen = Arc::clone(&store.config().id_generator);
         let consumer_ver = store.config().consumer_version.clone();
         let retention_days = store.config().default_receipt_retention_days;
@@ -656,58 +854,19 @@ async fn cmd_connect_account_secret_ref(
             }
             ensure_active_user_principal_tx(tx, client_kind, &actor_ref, &actor_id, now)?;
 
-            let existing_conn = read_connection_sql(tx, &connection_id)?;
-            if let Some(ref conn_row) = existing_conn
-                && !matches!(
-                    conn_row.state,
-                    ConnectorConnectionState::Pending
-                        | ConnectorConnectionState::UserActionRequired
-                )
-            {
-                return Err(StoreError::ContractViolation {
-                    reason: Some(ReasonCode::TerminalImmutable),
-                    message: String::from("connexion déjà dans un état terminal"),
-                });
-            }
+            let (existing_conn, existing_account) = validate_secret_ref_target_sql(
+                tx,
+                &cmd_clone,
+                &connection_id,
+                &target_account_id,
+                store_provider,
+                &secret_ref_id,
+                payload.account_id.is_some(),
+            )?;
 
-            let secret_ref_id = payload.secret_ref_id.as_deref().ok_or_else(|| {
-                StoreError::InvalidArgument {
-                    reason: None,
-                    message: String::from("secret_ref_id absent"),
-                }
-            })?;
-            let target_account_id = payload
-                .account_id
-                .clone()
-                .unwrap_or_else(|| cmd_clone.aggregate_id.to_string());
-            let existing_account = read_connector_account_sql(tx, &target_account_id)?;
-            if payload.account_id.is_some() && existing_account.is_none() {
-                return Err(StoreError::NotFound(String::from(
-                    "compte connecteur introuvable",
-                )));
-            }
-            if let Some(ref conn_row) = existing_conn
-                && let Some(ref bound) = conn_row.connector_account_id
-                && bound != &target_account_id
-            {
-                return Err(StoreError::CapabilityDenied {
-                    reason: ReasonCode::AccountIdentityMismatch,
-                    message: String::from("la connexion cible un autre compte connecteur"),
-                });
-            }
-            let current_rev = existing_account
-                .as_ref()
-                .map_or(Revision::INITIAL, |a| a.revision);
-            if current_rev != cmd_clone.expected_revision {
-                return Err(StoreError::RevisionConflict {
-                    current_revision: current_rev,
-                    expected_revision: cmd_clone.expected_revision,
-                    command_id: Some(cmd_clone.command_id),
-                });
-            }
-            ensure_bound_secret_ref_tx(tx, secret_ref_id, &target_account_id)?;
-
-            let consented_scopes = if payload.requested_scopes.is_empty() {
+            let consented_scopes = if let Some(ref resolved) = resolved_opt {
+                resolved.consented_scopes.clone()
+            } else if payload.requested_scopes.is_empty() {
                 vec![String::from("read:metadata"), String::from("read:content")]
             } else {
                 payload.requested_scopes.clone()
@@ -724,6 +883,17 @@ async fn cmd_connect_account_secret_ref(
                             reason: ReasonCode::AccountIdentityMismatch,
                             message: String::from(
                                 "fournisseur différent du compte connecteur enregistré",
+                            ),
+                        });
+                    }
+                    if let Some(ref resolved) = resolved_opt
+                        && (resolved.principal_binding != existing.principal_binding
+                            || resolved.binding_digest != existing.binding_digest)
+                    {
+                        return Err(StoreError::CapabilityDenied {
+                            reason: ReasonCode::AccountIdentityMismatch,
+                            message: String::from(
+                                "identité distante divergente du compte connecteur existant",
                             ),
                         });
                     }
@@ -764,14 +934,20 @@ async fn cmd_connect_account_secret_ref(
                         existing.binding_digest.clone(),
                     )
                 } else {
-                    let binding = default_secret_principal_binding(
-                        store_provider,
-                        &target_account_id,
-                        secret_ref_id,
-                    );
-                    let digest_str = binding
-                        .compute_binding_digest(store_provider)?
-                        .as_prefixed_str();
+                    let (binding, digest_str) = match resolved_opt {
+                        Some(resolved) => (resolved.principal_binding, resolved.binding_digest),
+                        None => {
+                            let binding = default_secret_principal_binding(
+                                store_provider,
+                                &target_account_id,
+                                &secret_ref_id,
+                            );
+                            let digest_str = binding
+                                .compute_binding_digest(store_provider)?
+                                .as_prefixed_str();
+                            (binding, digest_str)
+                        }
+                    };
                     let next_rev = Revision::new(1);
                     tx.execute(
                         "INSERT INTO connector_accounts(

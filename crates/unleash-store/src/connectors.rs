@@ -2830,14 +2830,13 @@ fn apply_attributed_active_proof_tx(
             ),
         });
     }
-    let sec_id =
-        current
-            .secret_ref_id
-            .as_deref()
-            .ok_or_else(|| StoreError::CapabilityDenied {
-                reason: ReasonCode::ConnectorAuthRequired,
-                message: String::from("référence de secret absente pour activer le compte"),
-            })?;
+    let sec_id = current
+        .secret_ref_id
+        .as_deref()
+        .ok_or_else(|| StoreError::CapabilityDenied {
+            reason: ReasonCode::ConnectorAuthRequired,
+            message: String::from("référence de secret absente pour activer le compte"),
+        })?;
     ensure_active_secret_reference_tx(tx, sec_id)?;
 
     let computed_digest = verif
@@ -2846,28 +2845,11 @@ fn apply_attributed_active_proof_tx(
     if computed_digest != verif.binding_digest {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::ContractRejected),
-            message: String::from(
-                "binding_digest attribué incohérent avec la liaison observée",
-            ),
+            message: String::from("binding_digest attribué incohérent avec la liaison observée"),
         });
     }
     let computed_str = computed_digest.as_prefixed_str();
-    let is_placeholder = current
-        .principal_binding
-        .principal_issuer
-        .starts_with("local-secret:");
-    if is_placeholder {
-        if current.state == ConnectorAccountState::IdentityMismatch {
-            return Err(StoreError::CapabilityDenied {
-                reason: ReasonCode::AccountIdentityMismatch,
-                message: String::from(
-                    "compte déjà en divergence d'identité : reconnexion explicite requise",
-                ),
-            });
-        }
-        current.principal_binding = verif.observed_binding.clone();
-        current.binding_digest = computed_str;
-    } else if verif.observed_binding != current.principal_binding
+    if verif.observed_binding != current.principal_binding
         || computed_str != current.binding_digest
     {
         return Err(StoreError::CapabilityDenied {
@@ -2906,22 +2888,12 @@ fn tx_test_connector_account_attributed(
     let scopes_json = serde_json::to_string(&current.consented_scopes)?;
     tx.execute(
         "UPDATE connector_accounts
-            SET principal_issuer = ?1,
-                principal_subject_type = ?2,
-                principal_subject_id = ?3,
-                tenant_or_workspace_id = ?4,
-                binding_digest = ?5,
-                consented_scopes_json = ?6,
-                state = ?7,
-                revision = ?8,
-                updated_at_ms = ?9
-          WHERE connector_account_id = ?10",
+            SET consented_scopes_json = ?1,
+                state = ?2,
+                revision = ?3,
+                updated_at_ms = ?4
+          WHERE connector_account_id = ?5",
         params![
-            current.principal_binding.principal_issuer,
-            current.principal_binding.principal_subject_type.as_str(),
-            current.principal_binding.principal_subject_id,
-            current.principal_binding.tenant_or_workspace_id,
-            current.binding_digest,
             scopes_json,
             next_state.as_str(),
             rev_to_i64(next_rev)?,
@@ -5320,7 +5292,6 @@ fn invalid_arg(message: impl Into<String>) -> StoreError {
 #[cfg(test)]
 mod tests {
     #![expect(
-        clippy::unwrap_used,
         clippy::too_many_lines,
         reason = "Tests unitaires transactionnels store F013 (FUN-006, SEC-004)"
     )]

@@ -1830,11 +1830,6 @@ fn validate_oidc_audience(
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        reason = "Tests unitaires OAuth PKCE / JWKS / scope verification"
-    )]
-
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};

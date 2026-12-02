@@ -570,7 +570,14 @@ fn resolve_pkce_client_config(
     byo_map: &BTreeMap<String, ConnectorOAuthClientConfig>,
     requested_profile: StoreClientProfile,
     requested_profile_ref: Option<&str>,
-) -> Result<(StoreClientProfile, Option<String>, ConnectorOAuthClientConfig), StoreError> {
+) -> Result<
+    (
+        StoreClientProfile,
+        Option<String>,
+        ConnectorOAuthClientConfig,
+    ),
+    StoreError,
+> {
     let fallback_ref = config.default_byo_profile_ref.as_deref().unwrap_or("");
     match requested_profile {
         StoreClientProfile::OvptOfficial => {
@@ -1593,18 +1600,7 @@ fn evaluate_observed_against_account(
     let Ok((_, observed_binding, computed_digest)) = to_store_binding(&obs.binding) else {
         return degraded_unverified_or_mismatch(acc.state, "échec de canonisation d'identité");
     };
-    let is_placeholder = acc
-        .principal_binding
-        .principal_issuer
-        .starts_with("local-secret:");
-    if is_placeholder {
-        if acc.state == StoreAccountState::IdentityMismatch {
-            return verdict_only(
-                ConnectorAccountTestOutcome::IdentityMismatch,
-                "compte en divergence d'identité avant liaison",
-            );
-        }
-    } else if observed_binding != acc.principal_binding
+    if observed_binding != acc.principal_binding
         || computed_digest.as_prefixed_str() != acc.binding_digest
     {
         return verdict_only(
@@ -1834,12 +1830,8 @@ async fn refresh_and_rotate(
                 "échec canonisation identité au rafraîchissement",
             ));
         };
-        if !acc
-            .principal_binding
-            .principal_issuer
-            .starts_with("local-secret:")
-            && (observed_binding != acc.principal_binding
-                || digest.as_prefixed_str() != acc.binding_digest)
+        if observed_binding != acc.principal_binding
+            || digest.as_prefixed_str() != acc.binding_digest
         {
             return Err(verdict_only(
                 ConnectorAccountTestOutcome::IdentityMismatch,
@@ -1935,17 +1927,83 @@ async fn probe_google_or_onedrive(
     }
 }
 
-async fn verify_notion_account(
-    input: &VerificationAccountInput,
+/// Identité attribuée et scopes observés lors d'une connexion `ConnectAccount` par `SecretRef`.
+pub(crate) struct ResolvedSecretRefIdentity {
+    pub(crate) principal_binding: StorePrincipalBinding,
+    pub(crate) binding_digest: String,
+    pub(crate) consented_scopes: Vec<String>,
+}
+
+fn keyring_error_to_connect_store_err(err: &KeyringError) -> StoreError {
+    match err {
+        KeyringError::Locked => StoreError::CapabilityDenied {
+            reason: unleash_protocol::ReasonCode::SecretStoreLocked,
+            message: String::from("coffre de secrets OS verrouillé"),
+        },
+        KeyringError::AccessDenied { .. } => StoreError::CapabilityDenied {
+            reason: unleash_protocol::ReasonCode::SecretAccessDenied,
+            message: String::from("accès refusé au coffre de secrets OS"),
+        },
+        KeyringError::NotFound => StoreError::CapabilityDenied {
+            reason: unleash_protocol::ReasonCode::ConnectorAuthRequired,
+            message: String::from("secret introuvable dans le coffre de secrets OS"),
+        },
+        _ => StoreError::CapabilityDenied {
+            reason: unleash_protocol::ReasonCode::ConnectorAccessUnverified,
+            message: String::from("coffre de secrets OS indisponible"),
+        },
+    }
+}
+
+fn connector_probe_err_to_store_err(err: &ConnectorError) -> StoreError {
+    match err {
+        ConnectorError::AccessRevoked { reason } => StoreError::CapabilityDenied {
+            reason: unleash_protocol::ReasonCode::ConnectorAccessRevoked,
+            message: reason.clone(),
+        },
+        ConnectorError::Unauthorized { reason } => StoreError::CapabilityDenied {
+            reason: unleash_protocol::ReasonCode::ConnectorAuthRequired,
+            message: reason.clone(),
+        },
+        ConnectorError::AccountIdentityMismatch { expected, observed } => {
+            StoreError::CapabilityDenied {
+                reason: unleash_protocol::ReasonCode::AccountIdentityMismatch,
+                message: format!("divergence identité attendue={expected} observée={observed}"),
+            }
+        }
+        other => StoreError::CapabilityDenied {
+            reason: unleash_protocol::ReasonCode::ConnectorAccessUnverified,
+            message: other.to_string(),
+        },
+    }
+}
+
+fn load_connect_secret(
+    keyring: &dyn KeyringPort,
+    opaque_secret_ref: &str,
+    empty_msg: &str,
+) -> Result<ConnectorSecret, StoreError> {
+    let secret_ref = SecretRef::new(opaque_secret_ref).map_err(|_| StoreError::CapabilityDenied {
+        reason: unleash_protocol::ReasonCode::ConnectorAuthRequired,
+        message: String::from("référence opaque de secret invalide"),
+    })?;
+    let secret = load_connector_secret_from_keyring(keyring, &secret_ref)
+        .map_err(|e| keyring_error_to_connect_store_err(&e))?;
+    if secret.is_empty() {
+        return Err(StoreError::CapabilityDenied {
+            reason: unleash_protocol::ReasonCode::ConnectorAuthRequired,
+            message: empty_msg.to_owned(),
+        });
+    }
+    Ok(secret)
+}
+
+async fn probe_notion_account_raw(
+    notion_cfg: &NotionConnectorEndpointConfig,
+    account_id: &str,
     bearer_secret: ConnectorSecret,
-) -> AccountVerificationVerdict {
-    let acc = &input.account;
-    let notion_cfg = &input.runtime.config.notion;
-    let required_scopes: Vec<String> = if acc.consented_scopes.is_empty() {
-        vec!["read_content".to_owned()]
-    } else {
-        acc.consented_scopes.clone()
-    };
+    required_scopes: &[String],
+) -> Result<ProviderAccountObservation, ConnectorError> {
     let conn_cfg = ConnectorConfig {
         base_url: notion_cfg.api_base_url.clone(),
         upload_base_url: None,
@@ -1954,22 +2012,134 @@ async fn verify_notion_account(
         clock: Arc::new(SystemConnectorClock),
         notion_version: notion_cfg.notion_version.clone(),
     };
-    let connector = match NotionConnector::new(conn_cfg) {
-        Ok(c) => c,
-        Err(err) => return map_connector_verify_error(acc.state, &err),
-    };
-    let grant = match ConnectorGrant::new(
-        &acc.connector_account_id,
+    let grant = ConnectorGrant::new(
+        account_id,
         ConnectorProvider::Notion,
         required_scopes.iter().cloned().collect(),
         std::collections::BTreeSet::new(),
         true,
         bearer_secret,
-    ) {
-        Ok(g) => g,
-        Err(err) => return map_connector_verify_error(acc.state, &err),
+    )?;
+    NotionConnector::new(conn_cfg)?
+        .verify_account(&grant, required_scopes)
+        .await
+}
+
+fn mcp_observation_to_store_binding(
+    obs: unleash_connectors::McpProbeObservation,
+) -> Result<(StorePrincipalBinding, Sha256Digest, Vec<String>, String), StoreError> {
+    let subject_type = match obs.subject_type {
+        unleash_connectors::PrincipalSubjectType::User => StoreSubjectType::User,
+        unleash_connectors::PrincipalSubjectType::Integration => StoreSubjectType::Integration,
+        unleash_connectors::PrincipalSubjectType::Service => StoreSubjectType::Service,
     };
-    match connector.verify_account(&grant, &required_scopes).await {
+    let observed_binding = StorePrincipalBinding {
+        principal_issuer: obs.issuer,
+        principal_subject_type: subject_type,
+        principal_subject_id: obs.subject_id,
+        tenant_or_workspace_id: obs.tenant_or_workspace_id,
+    };
+    let digest = observed_binding.compute_binding_digest(StoreProviderKind::Mcp)?;
+    Ok((observed_binding, digest, obs.observed_scopes, obs.proof_summary))
+}
+
+/// Résout l'identité attribuée distante pour `ConnectAccount(secret_ref_id)` hors verrou SQLite.
+///
+/// Retourne `Ok(None)` uniquement pour `Mcp` lorsque aucune sonde HTTP `mcp_probe` n'est
+/// configurée ; pour `Notion`, exige toujours un secret actif dans [`KeyringPort`] et une
+/// observation réelle de `GET /v1/users/me`.
+pub(crate) async fn resolve_secret_ref_connection(
+    runtime: &ConnectorRuntimeRegistry,
+    keyring: &dyn KeyringPort,
+    provider: StoreProviderKind,
+    account_id: &str,
+    opaque_secret_ref: &str,
+    requested_scopes: &[String],
+) -> Result<Option<ResolvedSecretRefIdentity>, StoreError> {
+    match provider {
+        StoreProviderKind::GoogleDrive | StoreProviderKind::MicrosoftGraph => {
+            Err(invalid_rule_err(
+                "Google Drive et Microsoft Graph exigent le flux OAuth PKCE (pkce=true)",
+            ))
+        }
+        StoreProviderKind::Notion => {
+            let bearer = load_connect_secret(
+                keyring,
+                opaque_secret_ref,
+                "secret Notion vide dans le coffre OS",
+            )?;
+            let required_scopes = if requested_scopes.is_empty() {
+                vec![String::from("read_content")]
+            } else {
+                requested_scopes.to_vec()
+            };
+            let obs = probe_notion_account_raw(
+                &runtime.config.notion,
+                account_id,
+                bearer,
+                &required_scopes,
+            )
+            .await
+            .map_err(|e| connector_probe_err_to_store_err(&e))?;
+            let (_, binding, digest) = to_store_binding(&obs.binding)?;
+            Ok(Some(ResolvedSecretRefIdentity {
+                principal_binding: binding,
+                binding_digest: digest.as_prefixed_str(),
+                consented_scopes: obs.observed_scopes,
+            }))
+        }
+        StoreProviderKind::Mcp => {
+            let Some(ref probe_cfg) = runtime.config.mcp_probe else {
+                return Ok(None);
+            };
+            let bearer = load_connect_secret(
+                keyring,
+                opaque_secret_ref,
+                "secret MCP vide dans le coffre OS",
+            )?;
+            let required_scopes = if requested_scopes.is_empty() {
+                vec![String::from("read:metadata")]
+            } else {
+                requested_scopes.to_vec()
+            };
+            let now_ms = SystemConnectorClock.now_ms();
+            let obs = verify_mcp_account_probe(
+                probe_cfg,
+                account_id,
+                &bearer,
+                &required_scopes,
+                now_ms,
+            )
+            .await
+            .map_err(|e| connector_probe_err_to_store_err(&e))?;
+            let (binding, digest, observed_scopes, _) = mcp_observation_to_store_binding(obs)?;
+            Ok(Some(ResolvedSecretRefIdentity {
+                principal_binding: binding,
+                binding_digest: digest.as_prefixed_str(),
+                consented_scopes: observed_scopes,
+            }))
+        }
+    }
+}
+
+async fn verify_notion_account(
+    input: &VerificationAccountInput,
+    bearer_secret: ConnectorSecret,
+) -> AccountVerificationVerdict {
+    let acc = &input.account;
+    let required_scopes: Vec<String> = if acc.consented_scopes.is_empty() {
+        vec!["read_content".to_owned()]
+    } else {
+        acc.consented_scopes.clone()
+    };
+    match probe_notion_account_raw(
+        &input.runtime.config.notion,
+        &acc.connector_account_id,
+        bearer_secret,
+        &required_scopes,
+    )
+    .await
+    {
         Ok(obs) => evaluate_observed_against_account(acc, obs),
         Err(err) => map_connector_verify_error(acc.state, &err),
     }
@@ -2002,37 +2172,12 @@ async fn verify_mcp_account(
     .await
     {
         Ok(obs) => {
-            let subject_type = match obs.subject_type {
-                unleash_connectors::PrincipalSubjectType::User => StoreSubjectType::User,
-                unleash_connectors::PrincipalSubjectType::Integration => {
-                    StoreSubjectType::Integration
-                }
-                unleash_connectors::PrincipalSubjectType::Service => StoreSubjectType::Service,
+            let Ok((observed_binding, digest, observed_scopes, proof_summary)) =
+                mcp_observation_to_store_binding(obs)
+            else {
+                return degraded_unverified_or_mismatch(acc.state, "échec canonisation liaison MCP");
             };
-            let observed_binding = StorePrincipalBinding {
-                principal_issuer: obs.issuer,
-                principal_subject_type: subject_type,
-                principal_subject_id: obs.subject_id,
-                tenant_or_workspace_id: obs.tenant_or_workspace_id,
-            };
-            let Ok(digest) = observed_binding.compute_binding_digest(StoreProviderKind::Mcp) else {
-                return degraded_unverified_or_mismatch(
-                    acc.state,
-                    "échec canonisation liaison MCP",
-                );
-            };
-            let is_placeholder = acc
-                .principal_binding
-                .principal_issuer
-                .starts_with("local-secret:");
-            if is_placeholder {
-                if acc.state == StoreAccountState::IdentityMismatch {
-                    return verdict_only(
-                        ConnectorAccountTestOutcome::IdentityMismatch,
-                        "compte MCP déjà en divergence d'identité",
-                    );
-                }
-            } else if observed_binding != acc.principal_binding
+            if observed_binding != acc.principal_binding
                 || digest.as_prefixed_str() != acc.binding_digest
             {
                 return verdict_only(
@@ -2045,8 +2190,8 @@ async fn verify_mcp_account(
                 verification: Some(AttributedAccountVerification {
                     observed_binding,
                     binding_digest: digest,
-                    observed_scopes: obs.observed_scopes,
-                    identity_proof: obs.proof_summary,
+                    observed_scopes,
+                    identity_proof: proof_summary,
                 }),
                 detail: None,
             }

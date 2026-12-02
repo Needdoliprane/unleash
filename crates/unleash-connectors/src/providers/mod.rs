@@ -983,11 +983,6 @@ pub async fn verify_mcp_account_probe(
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        reason = "Tests unitaires sonde d'attribution MCP (SEC-004)"
-    )]
-
     use super::*;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

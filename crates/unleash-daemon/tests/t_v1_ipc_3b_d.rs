@@ -5736,19 +5736,7 @@ async fn t_3b_d_07_delta_fixes_regression_coverage() {
         Some(ReasonCode::TerminalImmutable)
     );
 
-    // ---- 6. M2 & M3 Connecteurs : ConnectAccount -> seed resource -> Assign* non-oracle -> RefreshResource & TestConnectorAccount replay ----
-    cli.send_command(&cmd_env(
-        &cli,
-        0x7250,
-        None,
-        acc_uuid,
-        Revision::INITIAL,
-        "ConnectAccount",
-        json!({"provider": "mcp", "auth_mode": "secret_ref", "secret_ref_id": sec_id}),
-    ))
-    .await
-    .unwrap();
-
+    // ---- 6. M2 & M3 Connecteurs : compte MCP attribué + seed resource -> Assign* non-oracle -> RefreshResource & TestConnectorAccount replay ----
     drop(harness);
     drop(scoped_a);
     drop(cli);
@@ -5762,7 +5750,17 @@ async fn t_3b_d_07_delta_fixes_regression_coverage() {
         let mut sc = cfg;
         sc.owner_uid = effective_uid();
         let acc_ref = acc_id.clone();
+        let sec_ref = sec_id.clone();
         let res_ref = res_a_id.clone();
+        let binding_digest = unleash_protocol::canonical_sha256(&json!({
+            "provider_kind": "mcp",
+            "principal_issuer": "https://mcp.example.local",
+            "principal_subject_type": "service",
+            "principal_subject_id": "mcp-d7-svc",
+            "tenant_or_workspace_id": "ws-d7",
+        }))
+        .unwrap()
+        .as_prefixed_str();
         tokio::task::spawn_blocking(move || {
             let store = UnleashStore::open(sc).unwrap();
             let h = stage_cas_object(&store, b"# Delta7 M2", "text/markdown", "snap", "s-d7");
@@ -5775,6 +5773,15 @@ async fn t_3b_d_07_delta_fixes_regression_coverage() {
                                 updated_at_ms = ?2
                           WHERE candidate_id = ?1",
                         rusqlite::params![cand_rec_uuid.to_string(), now.as_i64()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO connector_accounts(
+                            connector_account_id, provider_kind, client_profile, profile_ref,
+                            principal_issuer, principal_subject_type, principal_subject_id,
+                            tenant_or_workspace_id, binding_digest, auth_generation, secret_ref_id,
+                            consented_scopes_json, state, revision, created_at_ms, updated_at_ms
+                         ) VALUES(?1, 'mcp', 'internal_token', NULL, 'https://mcp.example.local', 'service', 'mcp-d7-svc', 'ws-d7', ?2, 1, ?3, '[\"read:metadata\",\"read:content\"]', 'active', 1, ?4, ?4)",
+                        rusqlite::params![acc_ref, binding_digest, sec_ref, now.as_i64()],
                     )?;
                     tx.execute(
                         "INSERT INTO connector_resources(

@@ -28,8 +28,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Connection, params};
+use secrecy::SecretString;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use unleash_client::{
     ClientConfig, ClientError, CommandCorrelationQueue, EventStreamReader, RunPageRequest,
     UnleashClient,
@@ -37,15 +40,15 @@ use unleash_client::{
 use unleash_connectors::{EndpointSecurityPolicy, HttpTimeouts};
 use unleash_daemon::{
     AuthVerifierPort, AuthenticatedSession, Capability, ConnectorOAuthClientConfig,
-    ConnectorRuntimeConfig, DaemonConfig, DaemonHandle, DaemonStartOutcome, PeerUidAuthVerifier,
-    UnleashDaemon,
+    ConnectorRuntimeConfig, DaemonConfig, DaemonHandle, DaemonStartOutcome,
+    NotionConnectorEndpointConfig, PeerUidAuthVerifier, UnleashDaemon,
 };
 use unleash_domain::{
     ActionId, ActorId, AgentId, AgentLevel, AgentState, AuthorityGeneration, BackupId, CommandId,
     DaemonMode, DraftId, EvidenceId, GoalId, GoalState, InvocationId, MissionId, MissionState,
-    ModelPolicy, ProjectId, RequestId, Revision, RunId, Sequence, Sha256Digest,
+    ModelPolicy, ProjectId, RequestId, Revision, RunId, SecretRef, Sequence, Sha256Digest,
 };
-use unleash_platform::{PeerCredentials, effective_uid};
+use unleash_platform::{KeyringPort, LocalSecureKeyring, PeerCredentials, effective_uid};
 use unleash_protocol::dto::workflows_auto::{
     AutomationDataRevisionProjection, AutomationDraftOrigin, AutomationDraftProjection,
     AutomationDraftState, AutomationEvaluationProjection, AutomationEvaluationState,
@@ -2039,6 +2042,44 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
         .unwrap();
     }
 
+    let notion_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let notion_port = notion_listener.local_addr().unwrap().port();
+    let notion_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = notion_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = serde_json::to_vec(&json!({
+                    "object": "user",
+                    "id": "bot-e2e-notion",
+                    "type": "bot",
+                    "bot": { "workspace_id": "ws-e2e", "workspace_name": "Workspace E2E" },
+                    "scopes": ["read_content"]
+                }))
+                .unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let e2e_keyring = Arc::new(LocalSecureKeyring::new());
+    e2e_keyring
+        .store(
+            &SecretRef::new("keychain://ovpt/e2e/notion").unwrap(),
+            SecretString::new("tok-e2e-notion".into()),
+        )
+        .unwrap();
+
+    std::fs::set_permissions(rdv.path(), PermissionsExt::from_mode(0o700)).unwrap();
     let connector_runtime = ConnectorRuntimeConfig {
         official_google: Some(ConnectorOAuthClientConfig {
             client_id: "ovpt-e2e-google-client".to_owned(),
@@ -2053,6 +2094,12 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
             security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
             timeouts: HttpTimeouts::default(),
         }),
+        notion: NotionConnectorEndpointConfig {
+            api_base_url: format!("http://127.0.0.1:{notion_port}/notion/v1"),
+            notion_version: "2022-06-28".to_owned(),
+            security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
+            timeouts: HttpTimeouts::default(),
+        },
         ..ConnectorRuntimeConfig::default()
     };
     let cfg = DaemonConfig {
@@ -2061,7 +2108,8 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
         auth_verifier: Arc::new(AcceptanceAuthVerifier {
             scoped_project: proj_a,
         }),
-        connector_runtime,
+        provider_keyring: Arc::clone(&e2e_keyring) as Arc<dyn KeyringPort>,
+        connector_runtime: connector_runtime.clone(),
         ..DaemonConfig::default()
     };
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
@@ -2175,7 +2223,21 @@ async fn e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore() {
         .unwrap();
     }
 
-    let handle = start_daemon(data.path(), rdv.path(), proj_a).await;
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        auth_verifier: Arc::new(AcceptanceAuthVerifier {
+            scoped_project: proj_a,
+        }),
+        provider_keyring: e2e_keyring,
+        connector_runtime,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("Le daemon doit démarrer en mode Started");
+    };
+    notion_task.abort();
     let mut cli = connect_client(&handle, ClientKind::Cli, vec![]).await;
     let auth = cli.hello().authority_generation;
 

@@ -1244,7 +1244,7 @@ async fn audit_fun006_google_and_onedrive_real_pkce_e2e_restart_and_secret_hygie
         .filter_map(|r| parse_query_params(&format!("?{}", r.body)).remove("code_verifier"))
         .collect();
     assert_eq!(captured_verifiers.len(), 1);
-    let verifier_secret = &captured_verifiers[0];
+    let verifier_secret = captured_verifiers[0].clone();
 
     drop(cli);
     handle
@@ -1779,10 +1779,10 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
             "notion",
             "internal_token",
             None,
-            "local-secret:notion",
+            "https://api.notion.com",
             "integration",
-            "placeholder-n",
-            None,
+            "bot-notion-alice-1",
+            Some("ws-notion-1"),
             r#"["read_content"]"#,
             "access_unverified",
             "sec-d-n",
@@ -1793,10 +1793,10 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
             "mcp",
             "internal_token",
             None,
-            "local-secret:mcp",
-            "integration",
-            "placeholder-m",
-            None,
+            "https://mcp.example.internal",
+            "service",
+            "svc-mcp-docs-1",
+            Some("ws-mcp-1"),
             r#"["read:metadata","read:content"]"#,
             "access_unverified",
             "sec-d-m",
@@ -2209,7 +2209,8 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     drop(cli);
     handle.shutdown_graceful("sec004 done").await.unwrap();
 
-    // UnavailableOsKeyring + unconfigured mcp_probe never promote Mcp from local secret_references!
+    // UnavailableOsKeyring + unconfigured mcp_probe never promote Mcp from local secret_references,
+    // and ConnectAccount(notion) fails closed when keyring is unavailable!
     let data_unavail = local_test_dir("w2d-unavail-dat").unwrap();
     let rdv_unavail = local_test_dir("w2d-unavail-rdv").unwrap();
     let h_u = start_daemon_with_cfg(
@@ -2228,12 +2229,14 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
     let mcp_u = Uuid::from_u128(0xD200_0001);
+    let notion_u = Uuid::from_u128(0xD200_0002);
     drop(cli_u);
     h_u.shutdown_graceful("seed unavail").await.unwrap();
 
     let mut sc_u = StoreConfig::new(data_unavail.path());
     sc_u.owner_uid = effective_uid();
     let acc_u_str = mcp_u.to_string();
+    let notion_u_str = notion_u.to_string();
     tokio::task::spawn_blocking(move || {
         let store = UnleashStore::open(sc_u).unwrap();
         store
@@ -2242,6 +2245,11 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
                     "INSERT INTO secret_references(secret_ref_id,opaque_secret_ref,namespace,purpose,secret_kind,target_kind,target_id,scope_kind,scope_id,backend_kind,status,revision,created_at_ms,updated_at_ms)
                      VALUES('sec-u-mcp','sec-u-mcp','connectors','connector_auth','api_token','connector',?1,'user','default','local_keyring','active',1,?2,?2)",
                     rusqlite::params![acc_u_str, now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO secret_references(secret_ref_id,opaque_secret_ref,namespace,purpose,secret_kind,target_kind,target_id,scope_kind,scope_id,backend_kind,status,revision,created_at_ms,updated_at_ms)
+                     VALUES('sec-u-notion','sec-u-notion','connectors','connector_auth','api_token','connector',?1,'user','default','local_keyring','active',1,?2,?2)",
+                    rusqlite::params![notion_u_str, now.as_i64()],
                 )?;
                 Ok(())
             })
@@ -2266,6 +2274,23 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     ))
     .await
     .unwrap();
+    assert_ipc_error(
+        cli_u
+            .send_command(&cmd_env(
+                &cli_u,
+                0xD200,
+                notion_u,
+                Revision::INITIAL,
+                "ConnectAccount",
+                json!({
+                    "provider": "notion",
+                    "auth_mode": "secret_ref",
+                    "secret_ref_id": "sec-u-notion"
+                }),
+            ))
+            .await,
+        ErrorCode::CapabilityDenied,
+    );
     cli_u
         .send_command(&cmd_env(
             &cli_u,
