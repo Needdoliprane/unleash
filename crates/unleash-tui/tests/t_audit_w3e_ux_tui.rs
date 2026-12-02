@@ -833,6 +833,240 @@ fn v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume() {
         "cold resume validé sans preview doit atteindre Étape 4/5 :\n{cold_step4}"
     );
 
+    // Explicit 'p' -> Étape 5/5, puis explicit 't' (`ValidateGuidedSetup`) efface `server_preview_hash` et ne déclenche JAMAIS `GetSetupPreview` automatiquement
+    handle_terminal_event(&mut cold, key(KeyCode::Char('p')), transport);
+    let _ = drain(&mut cmd_rx);
+    apply_backend_update_with_transport(
+        &mut cold,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetSetupPreview,
+            result: json!({
+                "draft_id": cold_id.to_string(),
+                "template_id": "template.reconcile-csv",
+                "preview_digest": ALT_DIGEST,
+                "source_mode": "replay",
+                "steps": ["Créer plan", "Préparer replay"],
+                "owner_ref": "user:local",
+                "agents_required": false,
+                "selected_sources": ["cold_a.csv", "cold_b.csv"],
+                "missing_permissions": [],
+                "unknown_or_stale_items": []
+            }),
+            watermark: Some(cursor(22)),
+        },
+        transport,
+    );
+    assert_eq!(
+        cold.spaces
+            .overview_meta
+            .guided_draft
+            .as_ref()
+            .and_then(|d| d.server_preview_hash.as_deref()),
+        Some(ALT_DIGEST)
+    );
+    handle_terminal_event(&mut cold, key(KeyCode::Char('t')), transport);
+    handle_terminal_event(&mut cold, key(KeyCode::Char('y')), transport);
+    let reval_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(reval_env.command_type, "ValidateGuidedSetup");
+    let reval_id = Uuid::from_u128(0xABCD_C01E);
+    apply_backend_update_with_transport(
+        &mut cold,
+        receipt_with_state(
+            reval_env.command_id,
+            cold_id,
+            4,
+            23,
+            ReceiptState::Completed,
+            Some(format!("guided-validation:{reval_id}")),
+        ),
+        transport,
+    );
+    let after_reval_receipt = drain(&mut cmd_rx);
+    assert!(
+        after_reval_receipt.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::GetGuidedSetupValidation,
+                ..
+            }
+        )),
+        "ValidateGuidedSetup complété doit relire GetGuidedSetupValidation : {after_reval_receipt:?}"
+    );
+    assert!(
+        cold.spaces
+            .overview_meta
+            .guided_draft
+            .as_ref()
+            .unwrap()
+            .server_preview_hash
+            .is_none(),
+        "ValidateGuidedSetup complété doit effacer server_preview_hash"
+    );
+    apply_backend_update_with_transport(
+        &mut cold,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetGuidedSetupValidation,
+            result: json!({
+                "validation_id": reval_id.to_string(),
+                "draft_id": cold_id.to_string(),
+                "draft_revision": 4,
+                "content_hash": ALT_DIGEST,
+                "template_version_id": "template.reconcile-csv@1",
+                "status": "valid",
+                "diagnostics": [],
+                "missing_prerequisites": []
+            }),
+            watermark: Some(cursor(24)),
+        },
+        transport,
+    );
+    let cmds_after_reval_query = drain(&mut cmd_rx);
+    assert!(
+        !cmds_after_reval_query.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::GetSetupPreview,
+                ..
+            }
+        )),
+        "un ValidateGuidedSetup explicite ('t') ne doit JAMAIS auto-émettre GetSetupPreview : {cmds_after_reval_query:?}"
+    );
+    assert!(
+        cold.spaces
+            .overview_meta
+            .guided_draft
+            .as_ref()
+            .unwrap()
+            .preview
+            .is_none()
+    );
+
+    // Cold-resume Q-20 avec `validation_receipt_id` ET `preview_hash` -> GetGuidedSetupValidation -> auto-GetSetupPreview -> Étape 5/5
+    let mut cold_prev = connected_state(TerminalCapabilities::default());
+    let _ = drain(&mut cmd_rx);
+    let cold_prev_id = Uuid::from_u128(0xFEED_C02D);
+    let cold_prev_val_id = Uuid::from_u128(0xABCD_C02D);
+    apply_backend_update_with_transport(
+        &mut cold_prev,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetOverview,
+            result: json!({
+                "mode": "ready",
+                "active_slots": 0,
+                "configured_limit": 5,
+                "tasks": [],
+                "alerts": [],
+                "guided_setup_drafts": [{
+                    "draft_id": cold_prev_id.to_string(),
+                    "name": "Brouillon froid prévisualisé",
+                    "project_id": Uuid::from_u128(PROJECT_A).to_string(),
+                    "template_version_id": "template.reconcile-csv@1",
+                    "state": "draft",
+                    "revision": 6,
+                    "saved_at_ms": 400
+                }]
+            }),
+            watermark: Some(cursor(25)),
+        },
+        transport,
+    );
+    handle_terminal_event(&mut cold_prev, key(KeyCode::Char('g')), transport);
+    handle_terminal_event(&mut cold_prev, key(KeyCode::Tab), transport);
+    handle_terminal_event(&mut cold_prev, key(KeyCode::Enter), transport);
+    let _ = drain(&mut cmd_rx);
+    apply_backend_update_with_transport(
+        &mut cold_prev,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetGuidedSetupDraft,
+            result: json!({
+                "draft_id": cold_prev_id.to_string(),
+                "name": "Brouillon froid prévisualisé",
+                "project_id": Uuid::from_u128(PROJECT_A).to_string(),
+                "template_version_id": "template.reconcile-csv@1",
+                "content_hash": ALT_DIGEST,
+                "state": "draft",
+                "revision": 6,
+                "validation_receipt_id": ReceiptId::from_u128(0x8888_2222).to_string(),
+                "preview_hash": ALT_DIGEST,
+                "goal": "Objectif prévisualisé froid",
+                "sources": ["cold_prev_a.csv", "cold_prev_b.csv"],
+                "completion_criteria": ["Aperçu restauré"]
+            }),
+            watermark: Some(cursor(26)),
+        },
+        transport,
+    );
+    let cold_prev_after_draft = drain(&mut cmd_rx);
+    assert!(
+        cold_prev_after_draft.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::GetGuidedSetupValidation,
+                payload,
+                ..
+            } if payload.get("draft_id").and_then(Value::as_str) == Some(&cold_prev_id.to_string())
+                && payload.get("draft_revision").and_then(Value::as_u64) == Some(6)
+        )),
+        "cold resume avec preview_hash doit d'abord interroger GetGuidedSetupValidation : {cold_prev_after_draft:?}"
+    );
+    apply_backend_update_with_transport(
+        &mut cold_prev,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetGuidedSetupValidation,
+            result: json!({
+                "validation_id": cold_prev_val_id.to_string(),
+                "draft_id": cold_prev_id.to_string(),
+                "draft_revision": 6,
+                "content_hash": ALT_DIGEST,
+                "template_version_id": "template.reconcile-csv@1",
+                "status": "valid",
+                "diagnostics": [],
+                "missing_prerequisites": []
+            }),
+            watermark: Some(cursor(27)),
+        },
+        transport,
+    );
+    let cold_prev_after_val = drain(&mut cmd_rx);
+    assert!(
+        cold_prev_after_val.iter().any(|c| matches!(
+            c,
+            BackendCommand::Query {
+                operation: OperationName::GetSetupPreview,
+                payload,
+                ..
+            } if payload.get("draft_id").and_then(Value::as_str) == Some(&cold_prev_id.to_string())
+                && payload.get("draft_revision").and_then(Value::as_u64) == Some(6)
+        )),
+        "cold resume validé avec preview_hash serveur doit auto-interroger GetSetupPreview : {cold_prev_after_val:?}"
+    );
+    apply_backend_update_with_transport(
+        &mut cold_prev,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetSetupPreview,
+            result: json!({
+                "draft_id": cold_prev_id.to_string(),
+                "template_id": "template.reconcile-csv",
+                "preview_digest": ALT_DIGEST,
+                "source_mode": "replay",
+                "steps": ["Créer plan", "Préparer replay"],
+                "owner_ref": "user:local",
+                "agents_required": false,
+                "selected_sources": ["cold_prev_a.csv", "cold_prev_b.csv"],
+                "missing_permissions": [],
+                "unknown_or_stale_items": []
+            }),
+            watermark: Some(cursor(28)),
+        },
+        transport,
+    );
+    render_once(&mut term80, &mut cold_prev).unwrap();
+    let cold_step5 = buffer_text(&term80);
+    assert!(
+        cold_step5.contains("Étape 5/5") && cold_step5.contains("Appliquer la préparation"),
+        "cold resume validé avec preview_hash doit atteindre Étape 5/5 :\n{cold_step5}"
+    );
+
     // StaleFence sur ValidateGuidedSetup invalide aussi la vérification précédente
     handle_terminal_event(&mut cold, key(KeyCode::Char('t')), transport);
     handle_terminal_event(&mut cold, key(KeyCode::Char('y')), transport);
@@ -1698,7 +1932,152 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
             .value,
         "policy.local.fallback.v1"
     );
-    handle_terminal_event(&mut state, key(KeyCode::Esc), transport);
+    assert_eq!(
+        guard_drawer
+            .fields
+            .iter()
+            .find(|f| f.key == "transport")
+            .unwrap()
+            .value,
+        "https_tls"
+    );
+
+    // 1) Soumission en `guard_optional` : fallback_policy_ref présent, transport != none, mapping approval_v1
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let guard_opt_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(guard_opt_env.command_type, "ConfigureGuard");
+    let guard_opt_cfg = guard_opt_env.payload["config"].as_object().unwrap();
+    assert_eq!(guard_opt_cfg["guard_mode"], json!("guard_optional"));
+    assert_eq!(guard_opt_cfg["transport"], json!("https_tls"));
+    assert_eq!(
+        guard_opt_cfg["fallback_policy_ref"],
+        json!("policy.local.fallback.v1")
+    );
+    assert_eq!(
+        guard_opt_cfg["guard_mapping_profile"],
+        json!("unleash.guard_mapping.approval_v1")
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        receipt_with_state(
+            guard_opt_env.command_id,
+            guard_opt_env.aggregate_id,
+            1,
+            46,
+            ReceiptState::Completed,
+            None,
+        ),
+        transport,
+    );
+    let _ = drain(&mut cmd_rx);
+
+    // 2) Passage `guard_optional -> guard_required` : fallback_policy_ref vidé à `""` et `null` sur le fil
+    handle_terminal_event(&mut state, key(KeyCode::Char('G')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char(' ')), transport);
+    let guard_req_drawer = state.command_drawer.as_ref().unwrap();
+    assert_eq!(
+        guard_req_drawer
+            .fields
+            .iter()
+            .find(|f| f.key == "guard_mode")
+            .unwrap()
+            .value,
+        "guard_required"
+    );
+    assert_eq!(
+        guard_req_drawer
+            .fields
+            .iter()
+            .find(|f| f.key == "fallback_policy_ref")
+            .unwrap()
+            .value,
+        ""
+    );
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let guard_req_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(guard_req_env.command_type, "ConfigureGuard");
+    let guard_req_cfg = guard_req_env.payload["config"].as_object().unwrap();
+    assert_eq!(guard_req_cfg["guard_mode"], json!("guard_required"));
+    assert_eq!(guard_req_cfg["transport"], json!("https_tls"));
+    assert_eq!(guard_req_cfg["fallback_policy_ref"], Value::Null);
+    assert_eq!(
+        guard_req_cfg["guard_mapping_profile"],
+        json!("unleash.guard_mapping.approval_v1")
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        receipt_with_state(
+            guard_req_env.command_id,
+            guard_req_env.aggregate_id,
+            1,
+            47,
+            ReceiptState::Completed,
+            None,
+        ),
+        transport,
+    );
+    let _ = drain(&mut cmd_rx);
+
+    // 3) Cycle `guard_optional -> guard_required -> broker_only` : tous les champs externes à `null` + `none` + `none_accepted`
+    handle_terminal_event(&mut state, key(KeyCode::Char('G')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char(' ')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char(' ')), transport);
+    let guard_broker_drawer = state.command_drawer.as_ref().unwrap();
+    assert_eq!(
+        guard_broker_drawer
+            .fields
+            .iter()
+            .find(|f| f.key == "guard_mode")
+            .unwrap()
+            .value,
+        "broker_only"
+    );
+    assert_eq!(
+        guard_broker_drawer
+            .fields
+            .iter()
+            .find(|f| f.key == "transport")
+            .unwrap()
+            .value,
+        "none"
+    );
+    assert_eq!(
+        guard_broker_drawer
+            .fields
+            .iter()
+            .find(|f| f.key == "guard_mapping_profile")
+            .unwrap()
+            .value,
+        "none_accepted"
+    );
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let guard_broker_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(guard_broker_env.command_type, "ConfigureGuard");
+    let guard_broker_cfg = guard_broker_env.payload["config"].as_object().unwrap();
+    assert_eq!(guard_broker_cfg["guard_mode"], json!("broker_only"));
+    assert_eq!(guard_broker_cfg["transport"], json!("none"));
+    assert_eq!(guard_broker_cfg["endpoint"], Value::Null);
+    assert_eq!(guard_broker_cfg["secret_ref_id"], Value::Null);
+    assert_eq!(guard_broker_cfg["fallback_policy_ref"], Value::Null);
+    assert_eq!(
+        guard_broker_cfg["guard_mapping_profile"],
+        json!("none_accepted")
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        receipt_with_state(
+            guard_broker_env.command_id,
+            guard_broker_env.aggregate_id,
+            1,
+            48,
+            ReceiptState::Completed,
+            None,
+        ),
+        transport,
+    );
 
     // S-03 : Connecteurs champs canoniques (`status`, `consented_scopes`, `ovpt_official`) + ListConnectorAccounts `project_id: None` + oauth_pkce vs secret_ref
     let _ = drain(&mut cmd_rx);
@@ -1853,6 +2232,77 @@ fn v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_e
         Some("sec-notion-01")
     );
     assert!(notion_env.payload.get("pkce").is_none());
+    apply_backend_update_with_transport(
+        &mut state,
+        receipt_with_state(
+            notion_env.command_id,
+            notion_env.aggregate_id,
+            1,
+            49,
+            ReceiptState::Completed,
+            None,
+        ),
+        transport,
+    );
+    let _ = drain(&mut cmd_rx);
+
+    // ConnectAccount via Ctrl+P alors qu'un compte OAuth actif existant (revision=2) est sélectionné -> agg frais + ExpectedRevision(0)
+    handle_terminal_event(&mut state, key(KeyCode::Up), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Up), transport);
+    assert_eq!(state.spaces.settings.selected_connector, 0);
+    handle_terminal_event(&mut state, ctrl('p'), transport);
+    type_str(&mut state, "ConnectAccount", transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    let pkce_palette_drawer = state
+        .command_drawer
+        .as_ref()
+        .expect("formulaire ConnectAccount ouvert via palette");
+    assert_eq!(
+        pkce_palette_drawer.target_operation(),
+        Some(OperationName::ConnectAccount)
+    );
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Char('y')), transport);
+    let palette_pkce_env = next_sent_command(&mut cmd_rx);
+    assert_eq!(palette_pkce_env.command_type, "ConnectAccount");
+    assert_ne!(palette_pkce_env.aggregate_id, acc_id);
+    assert!(!palette_pkce_env.aggregate_id.is_nil());
+    assert_eq!(palette_pkce_env.expected_revision, Revision::INITIAL);
+    assert_eq!(
+        palette_pkce_env
+            .payload
+            .get("auth_mode")
+            .and_then(Value::as_str),
+        Some("oauth_pkce")
+    );
+    assert_eq!(
+        palette_pkce_env
+            .payload
+            .get("pkce")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        palette_pkce_env
+            .payload
+            .get("client_profile")
+            .and_then(Value::as_str),
+        Some("ovpt_official")
+    );
+    assert!(palette_pkce_env.payload.get("secret_ref_id").is_none());
+    apply_backend_update_with_transport(
+        &mut state,
+        receipt_with_state(
+            palette_pkce_env.command_id,
+            palette_pkce_env.aggregate_id,
+            1,
+            50,
+            ReceiptState::Completed,
+            None,
+        ),
+        transport,
+    );
+    let _ = drain(&mut cmd_rx);
 
     // S-04a : Conservation sélection Activity/Processes lors du refresh
     let term_1 = Uuid::from_u128(0xEE01_0001);

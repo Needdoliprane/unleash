@@ -1294,7 +1294,9 @@ fn sync_guard_dependent_fields(drawer: &mut CommandFormState, mode: &str) {
         match f.key {
             "guard_mapping_profile" => {
                 if mode == "broker_only" {
-                    f.set_hydrated_value(String::from("none_accepted"));
+                    f.value = String::from("none_accepted");
+                    f.cursor = f.value.chars().count();
+                    f.edited_by_user = false;
                 } else if !f.edited_by_user
                     || matches!(f.value.trim(), "" | "none_accepted" | "unverified")
                 {
@@ -1308,12 +1310,27 @@ fn sync_guard_dependent_fields(drawer: &mut CommandFormState, mode: &str) {
                         f.value = String::from("policy.local.fallback.v1");
                         f.cursor = f.value.chars().count();
                     }
-                } else if mode == "broker_only" {
-                    f.set_hydrated_value(String::new());
+                } else {
+                    f.value.clear();
+                    f.cursor = 0;
+                    f.edited_by_user = false;
                 }
             }
-            "transport" if mode == "broker_only" => {
-                f.set_hydrated_value(String::from("none"));
+            "transport" => {
+                if mode == "broker_only" {
+                    f.value = String::from("none");
+                    f.cursor = 4;
+                    f.edited_by_user = false;
+                } else if f.value.trim() == "none" {
+                    f.value = String::from("https_tls");
+                    f.cursor = 9;
+                    f.edited_by_user = false;
+                }
+            }
+            "endpoint" | "secret_ref_id" if mode == "broker_only" => {
+                f.value.clear();
+                f.cursor = 0;
+                f.edited_by_user = false;
             }
             _ => {}
         }
@@ -4839,84 +4856,13 @@ fn spec_connectors(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
         .get(state.spaces.settings.selected_connector);
     let fresh = crate::backend::fresh_uuid();
 
-    Some(match op {
-        OperationName::ConnectAccount => {
-            let provider = conn.map_or("google_drive", |c| match c.provider.as_str() {
-                "onedrive" => "microsoft_graph",
-                other => other,
-            });
-            let extras =
-                conn.and_then(|c| state.spaces.settings.connector_extras.get(&c.account_id));
-            let is_secret_ref = provider == "notion"
-                || conn
-                    .is_some_and(|c| canonical_connector_auth_mode(&c.auth_mode) == "secret_ref")
-                || extras.and_then(|e| e.secret_ref_id.as_ref()).is_some();
-            let default_auth = if is_secret_ref {
-                "secret_ref"
-            } else {
-                "oauth_pkce"
-            };
-            let default_profile_ref = extras.and_then(|e| e.profile_ref.as_deref()).unwrap_or("");
-            let default_client_profile = canonical_connector_client_profile(
-                extras.and_then(|e| e.client_profile.as_deref()),
-                (!default_profile_ref.is_empty()).then_some(default_profile_ref),
-                is_secret_ref,
-            );
-            let default_secret_ref = extras
-                .and_then(|e| e.secret_ref_id.as_deref())
-                .unwrap_or("");
-            CommandSpec {
-                summary: "Initier la connexion OAuth PKCE ou SecretRef d'un connecteur",
-                project_id: state.spaces.overview.selected_project,
-                aggregate_id: conn
-                    .and_then(|c| c.account_id.parse::<Uuid>().ok())
-                    .unwrap_or(fresh),
-                expected_revision: conn.map_or(Revision::INITIAL, |c| c.revision),
-                requires_confirmation: true,
-                fields: vec![
-                    enum_f(
-                        "provider",
-                        "Fournisseur",
-                        provider,
-                        &["google_drive", "microsoft_graph", "notion", "mcp"],
-                        "Fournisseur",
-                    ),
-                    enum_f(
-                        "auth_mode",
-                        "Mode auth",
-                        default_auth,
-                        &["oauth_pkce", "secret_ref"],
-                        "oauth_pkce ou secret_ref",
-                    ),
-                    enum_f(
-                        "client_profile",
-                        "Profil client",
-                        default_client_profile,
-                        &["ovpt_official", "bring_your_own", "internal_token"],
-                        "ovpt_official | bring_your_own | internal_token",
-                    ),
-                    txt(
-                        "profile_ref",
-                        "Réf profil (BYO)",
-                        default_profile_ref,
-                        false,
-                        "Requis si bring_your_own",
-                    ),
-                    txt(
-                        "secret_ref_id",
-                        "ID SecretRef",
-                        default_secret_ref,
-                        false,
-                        "Requis si auth_mode=secret_ref",
-                    ),
-                ],
-            }
-        }
+    match op {
+        OperationName::ConnectAccount => Some(spec_connect_account(state, conn, fresh)),
         OperationName::CancelAccountConnection
         | OperationName::DisconnectAccount
         | OperationName::TestConnectorAccount => {
             let cid = conn.map_or("acc-default", |c| c.account_id.as_str());
-            CommandSpec {
+            Some(CommandSpec {
                 summary: "Gérer ou tester la connexion du compte connecteur sélectionné",
                 project_id: state.spaces.overview.selected_project,
                 aggregate_id: cid.parse::<Uuid>().unwrap_or_else(|_| fallback_uuid_a()),
@@ -4926,10 +4872,92 @@ fn spec_connectors(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
                     txt("account_id", "ID compte", cid, true, "Identifiant compte"),
                     txt("reason", "Motif", "Action connecteur TUI", false, "Motif"),
                 ],
-            }
+            })
         }
-        _ => return None,
-    })
+        _ => None,
+    }
+}
+
+fn spec_connect_account(
+    state: &TuiState,
+    conn: Option<&crate::spaces::settings::ConnectorView>,
+    fresh: Uuid,
+) -> CommandSpec {
+    let provider = conn.map_or("google_drive", |c| match c.provider.as_str() {
+        "onedrive" => "microsoft_graph",
+        other => other,
+    });
+    let extras = conn.and_then(|c| state.spaces.settings.connector_extras.get(&c.account_id));
+    let is_secret_ref = provider == "notion"
+        || conn.is_some_and(|c| canonical_connector_auth_mode(&c.auth_mode) == "secret_ref")
+        || extras.and_then(|e| e.secret_ref_id.as_ref()).is_some();
+    let default_auth = if is_secret_ref {
+        "secret_ref"
+    } else {
+        "oauth_pkce"
+    };
+    let default_profile_ref = extras.and_then(|e| e.profile_ref.as_deref()).unwrap_or("");
+    let default_client_profile = canonical_connector_client_profile(
+        extras.and_then(|e| e.client_profile.as_deref()),
+        (!default_profile_ref.is_empty()).then_some(default_profile_ref),
+        is_secret_ref,
+    );
+    let default_secret_ref = extras
+        .and_then(|e| e.secret_ref_id.as_deref())
+        .unwrap_or("");
+    let (aggregate_id, expected_revision) = if is_secret_ref {
+        (
+            conn.and_then(|c| c.account_id.parse::<Uuid>().ok())
+                .unwrap_or(fresh),
+            conn.map_or(Revision::INITIAL, |c| c.revision),
+        )
+    } else {
+        (fresh, Revision::INITIAL)
+    };
+    CommandSpec {
+        summary: "Initier la connexion OAuth PKCE ou SecretRef d'un connecteur",
+        project_id: state.spaces.overview.selected_project,
+        aggregate_id,
+        expected_revision,
+        requires_confirmation: true,
+        fields: vec![
+            enum_f(
+                "provider",
+                "Fournisseur",
+                provider,
+                &["google_drive", "microsoft_graph", "notion", "mcp"],
+                "Fournisseur",
+            ),
+            enum_f(
+                "auth_mode",
+                "Mode auth",
+                default_auth,
+                &["oauth_pkce", "secret_ref"],
+                "oauth_pkce ou secret_ref",
+            ),
+            enum_f(
+                "client_profile",
+                "Profil client",
+                default_client_profile,
+                &["ovpt_official", "bring_your_own", "internal_token"],
+                "ovpt_official | bring_your_own | internal_token",
+            ),
+            txt(
+                "profile_ref",
+                "Réf profil (BYO)",
+                default_profile_ref,
+                false,
+                "Requis si bring_your_own",
+            ),
+            txt(
+                "secret_ref_id",
+                "ID SecretRef",
+                default_secret_ref,
+                false,
+                "Requis si auth_mode=secret_ref",
+            ),
+        ],
+    }
 }
 
 fn spec_providers(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
@@ -5129,6 +5157,11 @@ fn spec_configure_guard(state: &TuiState, lineage: Uuid) -> CommandSpec {
     } else {
         ""
     };
+    let default_transport = if cur_mode == "broker_only" {
+        "none"
+    } else {
+        "https_tls"
+    };
     CommandSpec {
         summary: "Configurer AI-Guard (mode, transport, endpoint, SecretRef et mapping)",
         project_id: None,
@@ -5146,7 +5179,7 @@ fn spec_configure_guard(state: &TuiState, lineage: Uuid) -> CommandSpec {
             enum_f(
                 "transport",
                 "Transport",
-                "none",
+                default_transport,
                 &["none", "https_tls", "https_mtls"],
                 "none | https_tls | https_mtls",
             ),
@@ -5708,7 +5741,13 @@ fn build_command_envelope_parts(
         || payload_terminal_acquire(op, &map, &mut aggregate_id, project_id, &mut payload)
         || payload_terminal_stop_reconcile(op, &map, &mut aggregate_id, &mut payload)
         || payload_terminal_lease_io(op, &map, &mut aggregate_id, &mut payload)
-        || payload_connectors(op, &map, &mut aggregate_id, &mut payload)
+        || payload_connectors(
+            op,
+            &map,
+            &mut aggregate_id,
+            &mut expected_revision,
+            &mut payload,
+        )
         || payload_providers(op, &map, &mut aggregate_id, &mut payload)
         || payload_policy_and_settings(pool, op, &map, &mut payload)
         || payload_secrets(op, &map, &mut aggregate_id, &mut payload)
@@ -7165,6 +7204,7 @@ fn payload_connectors(
     op: OperationName,
     map: &BTreeMap<&'static str, String>,
     aggregate_id: &mut Uuid,
+    expected_revision: &mut Revision,
     payload: &mut Map<String, Value>,
 ) -> bool {
     match op {
@@ -7195,7 +7235,17 @@ fn payload_connectors(
                 if let Some(sr) = secret_ref {
                     payload.insert(String::from("secret_ref_id"), Value::String(sr));
                 }
+                if *expected_revision > Revision::INITIAL {
+                    payload.insert(
+                        String::from("account_id"),
+                        Value::String(aggregate_id.to_string()),
+                    );
+                }
             } else {
+                if *expected_revision > Revision::INITIAL {
+                    *aggregate_id = crate::backend::fresh_uuid();
+                    *expected_revision = Revision::INITIAL;
+                }
                 let client_profile = canonical_connector_client_profile(
                     opt_str(map, "client_profile").as_deref(),
                     profile_ref.as_deref(),
@@ -7332,37 +7382,7 @@ fn payload_policy_and_settings(
             );
         }
         OperationName::ConfigureGuard => {
-            let guard_mode = str_or(map, "guard_mode", "broker_only");
-            let fallback_policy_ref = if guard_mode == "guard_optional" {
-                opt_str(map, "fallback_policy_ref")
-                    .or_else(|| Some(String::from("policy.local.fallback.v1")))
-            } else {
-                opt_str(map, "fallback_policy_ref")
-            };
-            let raw_mapping = str_or(map, "guard_mapping_profile", "none_accepted");
-            let guard_mapping_profile = if guard_mode != "broker_only"
-                && matches!(raw_mapping.as_str(), "none_accepted" | "unverified")
-            {
-                String::from("unleash.guard_mapping.approval_v1")
-            } else {
-                raw_mapping
-            };
-            payload.insert(
-                String::from("config"),
-                json!({
-                    "config_id": "default",
-                    "guard_mode": guard_mode,
-                    "endpoint": opt_str(map, "endpoint"),
-                    "transport": str_or(map, "transport", "none"),
-                    "secret_ref_id": opt_str(map, "secret_ref_id"),
-                    "evaluate_timeout_ms": 2000,
-                    "health_check_interval_s": 30,
-                    "decision_cache_max_age_s": 300,
-                    "fallback_policy_ref": fallback_policy_ref,
-                    "guard_mapping_profile": guard_mapping_profile,
-                    "reason": str_or(map, "reason", "Configuration AI-Guard TUI")
-                }),
-            );
+            payload.insert(String::from("config"), build_configure_guard_config(map));
         }
         OperationName::SetSettings => {
             payload.insert(
@@ -7391,6 +7411,58 @@ fn payload_policy_and_settings(
         _ => return false,
     }
     true
+}
+
+fn build_configure_guard_config(map: &BTreeMap<&'static str, String>) -> Value {
+    let guard_mode = str_or(map, "guard_mode", "broker_only");
+    let is_broker = guard_mode == "broker_only";
+    let transport = if is_broker {
+        String::from("none")
+    } else {
+        let raw = str_or(map, "transport", "https_tls");
+        if raw == "none" {
+            String::from("https_tls")
+        } else {
+            raw
+        }
+    };
+    let endpoint = if is_broker {
+        None
+    } else {
+        opt_str(map, "endpoint")
+    };
+    let secret_ref_id = if is_broker {
+        None
+    } else {
+        opt_str(map, "secret_ref_id")
+    };
+    let fallback_policy_ref = if guard_mode == "guard_optional" {
+        opt_str(map, "fallback_policy_ref")
+            .or_else(|| Some(String::from("policy.local.fallback.v1")))
+    } else {
+        None
+    };
+    let raw_mapping = str_or(map, "guard_mapping_profile", "none_accepted");
+    let guard_mapping_profile = if is_broker {
+        String::from("none_accepted")
+    } else if matches!(raw_mapping.as_str(), "none_accepted" | "unverified") {
+        String::from("unleash.guard_mapping.approval_v1")
+    } else {
+        raw_mapping
+    };
+    json!({
+        "config_id": "default",
+        "guard_mode": guard_mode,
+        "endpoint": endpoint,
+        "transport": transport,
+        "secret_ref_id": secret_ref_id,
+        "evaluate_timeout_ms": 2000,
+        "health_check_interval_s": 30,
+        "decision_cache_max_age_s": 300,
+        "fallback_policy_ref": fallback_policy_ref,
+        "guard_mapping_profile": guard_mapping_profile,
+        "reason": str_or(map, "reason", "Configuration AI-Guard TUI")
+    })
 }
 
 fn payload_secrets(
@@ -7674,6 +7746,7 @@ fn sync_guided_after_completed(
             if let Some(draft) = state.spaces.overview_meta.guided_draft.as_mut() {
                 draft.expected_revision = rev;
                 draft.preview_digest = None;
+                draft.server_preview_hash = None;
                 draft.preview = None;
                 draft.validation_status = None;
                 draft.validation_errors.clear();
@@ -7802,6 +7875,10 @@ fn emit_refresh_queries(
             q.insert(
                 String::from("draft_id"),
                 Value::String(aggregate_id.to_string()),
+            );
+            q.insert(
+                String::from("draft_revision"),
+                Value::from(new_revision.as_u64()),
             );
             let _ = request_query(
                 transport,

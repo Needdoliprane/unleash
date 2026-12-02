@@ -1055,7 +1055,9 @@ impl OverviewMetaState {
         }
         draft.validation_errors = errors;
         // Important : `GetGuidedSetupValidation` ne crée JAMAIS un `preview` à lui seul ;
-        // on ne conserve un aperçu existant que si son digest coïncide toujours.
+        // on ne conserve un aperçu existant que si son digest coïncide toujours, et on ne
+        // consomme `server_preview_hash` que lors d'une reprise froide (`GetGuidedSetupDraft`).
+        let resume_preview_hash = draft.server_preview_hash.take();
         let resp_preview_dig = result
             .get("preview_digest")
             .and_then(Value::as_str)
@@ -1063,11 +1065,12 @@ impl OverviewMetaState {
         let preview_matches = draft.preview.as_ref().is_some_and(|p| {
             resp_preview_dig
                 .as_deref()
-                .or(draft.server_preview_hash.as_deref())
+                .or(resume_preview_hash.as_deref())
                 .is_some_and(|expected| expected == p.preview_digest)
         });
         if preview_matches {
             draft.preview_digest = draft.preview.as_ref().map(|p| p.preview_digest.clone());
+            draft.server_preview_hash = draft.preview_digest.clone();
         } else {
             draft.preview_digest = None;
             draft.preview = None;
@@ -1075,7 +1078,7 @@ impl OverviewMetaState {
         if status.as_deref() == Some("valid") {
             draft.last_error = None;
             if draft.preview.is_none()
-                && draft.server_preview_hash.is_some()
+                && resume_preview_hash.is_some()
                 && let Some(did) = draft.draft_id
             {
                 let mut q = Map::new();
@@ -1180,6 +1183,7 @@ fn apply_completed_guided_receipt(
         request_guided_draft_read(transport, proj, did);
     } else if op == OperationName::ValidateGuidedSetup.as_str() {
         draft.preview_digest = None;
+        draft.server_preview_hash = None;
         draft.preview = None;
         draft.validation_status = None;
         draft.validation_errors.clear();
