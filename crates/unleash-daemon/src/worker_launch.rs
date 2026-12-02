@@ -4073,7 +4073,10 @@ mod w2c_contract_unit_tests {
             let label = format!("w2c-real-truth-{idx}");
             let (_dir, store, adm, _) = setup_truth_native_admission(&label, true, "block");
             let (prep, hdr, _) = prepare_frame(&store, adm).unwrap();
-            let pending = spawn_paused_shell_pending_worker(prep, hdr).unwrap();
+            let pending = {
+                let _guard = rt.enter();
+                spawn_paused_shell_pending_worker(prep, hdr).unwrap()
+            };
             let preparation = pending.preparation().clone();
             let wire_ver = pending.ready().wire_version;
             let obs_id = pending.process_observation();
@@ -4153,7 +4156,10 @@ mod w2c_contract_unit_tests {
         let (_dir_m, store_missing, adm_missing, _) =
             w2c_seq_helpers::setup_truth_native_admission("w2c-real-missing", false, "block");
         let (prep_m, hdr_m, _) = prepare_frame(&store_missing, adm_missing).unwrap();
-        let pending_m = spawn_paused_shell_pending_worker(prep_m, hdr_m).unwrap();
+        let pending_m = {
+            let _guard = rt.enter();
+            spawn_paused_shell_pending_worker(prep_m, hdr_m).unwrap()
+        };
         let inv_m = pending_m.preparation().invocation_id;
         let act_err = rt
             .block_on(pending_m.activate(Arc::clone(&store_missing)))
