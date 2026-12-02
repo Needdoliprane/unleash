@@ -1533,6 +1533,11 @@ fn tx_recover_or_requeue_worker(
             AdmissionUnit::Replay(worker_id),
             Revision::new(u64::try_from(worker_rev).unwrap_or(0)),
         )?;
+        tx.execute(
+            "UPDATE step_instances SET state = 'ready', revision = revision + 1
+             WHERE step_id = ?1 AND state = 'running'",
+            [&step_str],
+        )?;
         return Ok(Some(worker_id));
     }
 

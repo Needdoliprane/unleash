@@ -1976,7 +1976,7 @@ fn t_f012_r02_remote_probe_provider_refusal_after_claim_releases_budget_and_plac
     assert_eq!(probe_state(&bench.store, probe), ("ended".to_owned(), None));
     assert_eq!(
         resources(&bench.store, probe),
-        Resources::released_without_dispatch()
+        Resources::ended("released", None)
     );
     let acct = bench.store.budget_account(GLOBAL).unwrap();
     assert_eq!(

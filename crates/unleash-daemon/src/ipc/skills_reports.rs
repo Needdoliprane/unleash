@@ -16625,5 +16625,8 @@ mod delta_tests {
         assert_eq!(state3, "outcome_unknown");
         assert_eq!(rec3.as_deref(), Some("observation_unavailable"));
         assert_eq!(lease3, "held");
+        tokio::task::spawn_blocking(move || drop(store))
+            .await
+            .unwrap();
     }
 }

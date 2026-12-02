@@ -1805,20 +1805,20 @@ sys.exit(0)
         ) -> ReservationId {
             let (res_id, lease_id, boot_identity): (ReservationId, LeaseId, String) = store
                 .read_snapshot(|conn, _| {
-                    let (res_s, att_s): (String, String) = conn.query_row(
-                        "SELECT c.reservation_id, o.attempt_id
+                    let res_s: String = conn.query_row(
+                        "SELECT c.reservation_id
                          FROM capacity_reservations c
                          JOIN execution_reservation_owners o ON o.reservation_id = c.reservation_id
                          WHERE o.invocation_id = ?1 AND c.state IN ('held', 'reconciling')
                          ORDER BY c.created_at_ms DESC LIMIT 1",
                         [inv_id.to_string()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| r.get(0),
                     )?;
                     let lease_s: String = conn.query_row(
                         "SELECT lease_id FROM resource_leases
-                         WHERE owner_id = ?1 AND state != 'released'
+                         WHERE owner_type = 'agent_invocation' AND owner_id = ?1 AND state != 'released'
                          ORDER BY rowid DESC LIMIT 1",
-                        [&att_s],
+                        [inv_id.to_string()],
                         |r| r.get(0),
                     )?;
                     let boot: String = conn.query_row(
@@ -2043,6 +2043,8 @@ sys.exit(0)
             assert_eq!(ov.mode, DaemonMode::Ready);
             assert_eq!(ov.active_slots, 1);
 
+            drop(store);
+            drop(runtime);
             drop(cli);
             let report = handle
                 .shutdown_graceful("fun007 live wake ok")

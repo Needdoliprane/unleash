@@ -409,18 +409,23 @@ async fn t_d009_01_02_search_knowledge_coverage_limitations_and_individual_proof
         .await
         .unwrap();
     {
-        let store = UnleashStore::open(bench.store_config()).unwrap();
-        store
-            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-                tx.execute(
-                    "INSERT INTO registry_entries(entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
-                     VALUES('skill', 'project', ?1, 'skill.audit_unverified_symbol', 'active', 1)",
-                    [proj_a.to_string()],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        store.shutdown().unwrap();
+        let store_cfg = bench.store_config();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(store_cfg).unwrap();
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                    tx.execute(
+                        "INSERT INTO registry_entries(entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
+                         VALUES('skill', 'project', ?1, 'skill.audit_unverified_symbol', 'active', 1)",
+                        [proj_a.to_string()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     let handle = bench.start().await;
@@ -548,175 +553,180 @@ async fn t_d016_01_02_03_report_sections_export_read_artifact_and_mission_isolat
     let act_m2 = ActionId::from_u128(0xD016_4002);
 
     {
-        let store = UnleashStore::open(bench.store_config()).unwrap();
-        let owner = format!("uid:{}", effective_uid());
-        let _ = store.register_principal(&owner, "user", &owner);
+        let store_cfg = bench.store_config();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(store_cfg).unwrap();
+            let owner = format!("uid:{}", effective_uid());
+            let _ = store.register_principal(&owner, "user", &owner);
 
-        let wf_bytes =
-            canonicalize_to_vec(&json!({"schema_version": "unleash.workflow.v1"})).unwrap();
-        let wf_hash = stage_cas_object(
-            &store,
-            &wf_bytes,
-            "application/json",
-            "project",
-            &proj_a.to_string(),
-        );
-        let ev1_hash = stage_cas_object(
-            &store,
-            b"{\"mission\":1,\"ok\":true}",
-            "application/json",
-            "project",
-            &proj_a.to_string(),
-        );
-        let ev2_hash = stage_cas_object(
-            &store,
-            b"{\"mission\":2,\"ok\":true}",
-            "application/json",
-            "project",
-            &proj_a.to_string(),
-        );
+            let wf_bytes =
+                canonicalize_to_vec(&json!({"schema_version": "unleash.workflow.v1"})).unwrap();
+            let wf_hash = stage_cas_object(
+                &store,
+                &wf_bytes,
+                "application/json",
+                "project",
+                &proj_a.to_string(),
+            );
+            let ev1_hash = stage_cas_object(
+                &store,
+                b"{\"mission\":1,\"ok\":true}",
+                "application/json",
+                "project",
+                &proj_a.to_string(),
+            );
+            let ev2_hash = stage_cas_object(
+                &store,
+                b"{\"mission\":2,\"ok\":true}",
+                "application/json",
+                "project",
+                &proj_a.to_string(),
+            );
 
-        let disc_bytes = canonicalize_to_vec(&json!({"receipt": "d016"})).unwrap();
-        let disc_hash = stage_cas_object(
-            &store,
-            &disc_bytes,
-            "application/json",
-            "project",
-            &proj_a.to_string(),
-        );
-        let disc_id = DiscoveryReceiptId::from_u128(0xD016_5001);
+            let disc_bytes = canonicalize_to_vec(&json!({"receipt": "d016"})).unwrap();
+            let disc_hash = stage_cas_object(
+                &store,
+                &disc_bytes,
+                "application/json",
+                "project",
+                &proj_a.to_string(),
+            );
+            let disc_id = DiscoveryReceiptId::from_u128(0xD016_5001);
 
-        store
-            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-                let ts = now.as_i64();
-                let auth_s = auth_gen.to_string();
-                let trig_id = Uuid::from_u128(0xD016_6001).to_string();
-                let stream_id: String = tx.query_row(
-                    "SELECT stream_id FROM daemon_state WHERE singleton = 1",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let goal_id = GoalId::from_u128(0xD016_1000).to_string();
-                let sess_id = Uuid::from_u128(0xD016_7001).to_string();
-                let man_id = Uuid::from_u128(0xD016_7002).to_string();
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    let ts = now.as_i64();
+                    let auth_s = auth_gen.to_string();
+                    let trig_id = Uuid::from_u128(0xD016_6001).to_string();
+                    let stream_id: String = tx.query_row(
+                        "SELECT stream_id FROM daemon_state WHERE singleton = 1",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let goal_id = GoalId::from_u128(0xD016_1000).to_string();
+                    let sess_id = Uuid::from_u128(0xD016_7001).to_string();
+                    let man_id = Uuid::from_u128(0xD016_7002).to_string();
 
-                tx.execute(
-                    "INSERT INTO workflow_versions(workflow_version_id, schema_version, visibility, content_hash, created_at_ms, publication_project_id)
-                     VALUES('wfv-d016', 1, 'published', ?1, ?2, ?3)",
-                    params![wf_hash.as_prefixed_str(), ts, proj_a.to_string()],
-                )?;
-                tx.execute(
-                    "INSERT INTO effective_bundles(bundle_hash, schema_version, role_version_id, workflow_version_id, requested_model_profile_version_id, allowed_model_policy_hash, initial_context_manifest_id, scope_id, scope_revision, content_object_hash)
-                     VALUES(?1, 1, 'role:d016:v1', 'wfv-d016', 'prof:d016', ?1, ?2, ?3, 1, ?1)",
-                    params![wf_hash.as_prefixed_str(), man_id, proj_a.to_string()],
-                )?;
-                tx.execute(
-                    "INSERT INTO goals(goal_id, project_id, owner_kind, owner_user_id, owner_agent_id, owner_epoch, completion_policy, state, definition_ref, revision, created_at_ms)
-                     VALUES(?1, ?2, 'user', ?3, NULL, 0, 'human', 'active', 'goal:d016', 1, ?4)",
-                    params![goal_id, proj_a.to_string(), owner, ts],
-                )?;
-
-                for (mid, rid) in [(mission_1, run_1), (mission_2, run_2)] {
                     tx.execute(
-                        "INSERT INTO missions(mission_id, goal_id, project_id, owner_kind, owner_user_id, owner_agent_id, completion_policy, leader_agent_id, worktree_id, state, revision)
-                         VALUES(?1, ?2, ?3, 'user', ?4, NULL, 'human', NULL, NULL, 'active', 1)",
-                        params![mid.to_string(), goal_id, proj_a.to_string(), owner],
+                        "INSERT INTO workflow_versions(workflow_version_id, schema_version, visibility, content_hash, created_at_ms, publication_project_id)
+                         VALUES('wfv-d016', 1, 'published', ?1, ?2, ?3)",
+                        params![wf_hash.as_prefixed_str(), ts, proj_a.to_string()],
                     )?;
                     tx.execute(
-                        "INSERT INTO workflow_runs(run_id, mission_id, workflow_version_id, selection_reason, effective_bundle_hash, state, revision, started_at_ms)
-                         VALUES(?1, ?2, 'wfv-d016', 'd016-test', ?3, 'succeeded', 1, ?4)",
-                        params![rid.to_string(), mid.to_string(), wf_hash.as_prefixed_str(), ts],
+                        "INSERT INTO effective_bundles(bundle_hash, schema_version, role_version_id, workflow_version_id, requested_model_profile_version_id, allowed_model_policy_hash, initial_context_manifest_id, scope_id, scope_revision, content_object_hash)
+                         VALUES(?1, 1, 'role:d016:v1', 'wfv-d016', 'prof:d016', ?1, ?2, ?3, 1, ?1)",
+                        params![wf_hash.as_prefixed_str(), man_id, proj_a.to_string()],
                     )?;
-                }
-
-                for (aid, mid, rid) in [(act_m1, mission_1, run_1), (act_m2, mission_2, run_2)] {
                     tx.execute(
-                        "INSERT INTO actions(
-                            action_id, origin_kind, control_principal_id, run_id, step_id,
-                            invocation_id, attempt_id, replay_worker_id, action_type, payload_hash,
-                            authorization_ref, policy_revision, resource_lease_id, authority_generation,
-                            daemon_epoch, fence, state, reconcile_strategy, provider_idempotency_key,
-                            revision, created_at_ms, project_id, subject_kind, subject_id, updated_at_ms
-                         ) VALUES(
-                            ?1, 'control_plane', ?2, ?3, NULL,
-                            NULL, NULL, NULL, 'DeliverableOp', ?4,
-                            NULL, 0, NULL, ?5,
-                            1, 1, 'observed_success', 'read_only_retryable', NULL,
-                            1, ?6, ?7, 'mission', ?8, ?6
-                         )",
-                        params![
-                            aid.to_string(),
-                            owner,
-                            rid.to_string(),
-                            wf_hash.as_prefixed_str(),
-                            auth_s,
-                            ts,
-                            proj_a.to_string(),
-                            mid.to_string(),
-                        ],
+                        "INSERT INTO goals(goal_id, project_id, owner_kind, owner_user_id, owner_agent_id, owner_epoch, completion_policy, state, definition_ref, revision, created_at_ms)
+                         VALUES(?1, ?2, 'user', ?3, NULL, 0, 'human', 'active', 'goal:d016', 1, ?4)",
+                        params![goal_id, proj_a.to_string(), owner, ts],
                     )?;
-                }
 
-                for (eid, aid, rid, h) in [
-                    (ev_m1, act_m1, run_1, ev1_hash),
-                    (ev_m2, act_m2, run_2, ev2_hash),
-                ] {
+                    for (mid, rid) in [(mission_1, run_1), (mission_2, run_2)] {
+                        tx.execute(
+                            "INSERT INTO missions(mission_id, goal_id, project_id, owner_kind, owner_user_id, owner_agent_id, completion_policy, leader_agent_id, worktree_id, state, revision)
+                             VALUES(?1, ?2, ?3, 'user', ?4, NULL, 'human', NULL, NULL, 'active', 1)",
+                            params![mid.to_string(), goal_id, proj_a.to_string(), owner],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO workflow_runs(run_id, mission_id, workflow_version_id, selection_reason, effective_bundle_hash, state, revision, started_at_ms)
+                             VALUES(?1, ?2, 'wfv-d016', 'd016-test', ?3, 'succeeded', 1, ?4)",
+                            params![rid.to_string(), mid.to_string(), wf_hash.as_prefixed_str(), ts],
+                        )?;
+                    }
+
+                    for (aid, mid, rid) in [(act_m1, mission_1, run_1), (act_m2, mission_2, run_2)] {
+                        tx.execute(
+                            "INSERT INTO actions(
+                                action_id, origin_kind, control_principal_id, run_id, step_id,
+                                invocation_id, attempt_id, replay_worker_id, action_type, payload_hash,
+                                authorization_ref, policy_revision, resource_lease_id, authority_generation,
+                                daemon_epoch, fence, state, reconcile_strategy, provider_idempotency_key,
+                                revision, created_at_ms, project_id, subject_kind, subject_id, updated_at_ms
+                             ) VALUES(
+                                ?1, 'control_plane', ?2, ?3, NULL,
+                                NULL, NULL, NULL, 'DeliverableOp', ?4,
+                                NULL, 0, NULL, ?5,
+                                1, 1, 'observed_success', 'read_only_retryable', NULL,
+                                1, ?6, ?7, 'mission', ?8, ?6
+                             )",
+                            params![
+                                aid.to_string(),
+                                owner,
+                                rid.to_string(),
+                                wf_hash.as_prefixed_str(),
+                                auth_s,
+                                ts,
+                                proj_a.to_string(),
+                                mid.to_string(),
+                            ],
+                        )?;
+                    }
+
+                    for (eid, aid, rid, h) in [
+                        (ev_m1, act_m1, run_1, ev1_hash),
+                        (ev_m2, act_m2, run_2, ev2_hash),
+                    ] {
+                        tx.execute(
+                            "INSERT INTO evidence(evidence_id, kind, action_id, run_id, snapshot_ref, object_hash, producer_id, observed_at_ms, schema_version, supersedes_id, availability)
+                             VALUES(?1, 'observation', ?2, ?3, 'snap-d016', ?4, ?5, ?6, 1, NULL, 'available')",
+                            params![
+                                eid.to_string(),
+                                aid.to_string(),
+                                rid.to_string(),
+                                h.as_prefixed_str(),
+                                owner,
+                                ts
+                            ],
+                        )?;
+                    }
+
+                    // Discovery use sur act_m1
                     tx.execute(
-                        "INSERT INTO evidence(evidence_id, kind, action_id, run_id, snapshot_ref, object_hash, producer_id, observed_at_ms, schema_version, supersedes_id, availability)
-                         VALUES(?1, 'observation', ?2, ?3, 'snap-d016', ?4, ?5, ?6, 1, NULL, 'available')",
-                        params![
-                            eid.to_string(),
-                            aid.to_string(),
-                            rid.to_string(),
-                            h.as_prefixed_str(),
-                            owner,
-                            ts
-                        ],
+                        "INSERT INTO discovery_receipts(discovery_receipt_id, authority_generation, decision, content_hash, created_at_ms)
+                         VALUES(?1, ?2, 'proceed', ?3, ?4)",
+                        params![disc_id.to_string(), auth_s, disc_hash.as_prefixed_str(), ts],
                     )?;
-                }
+                    let rec_cmd_id = Uuid::from_u128(0xD016_7100).to_string();
+                    let rec_rcpt_id = Uuid::from_u128(0xD016_7101).to_string();
+                    tx.execute(
+                        "INSERT INTO command_receipts(actor_id, command_id, authority_generation, receipt_id, request_id, command_type, command_digest, aggregate_id, state, response_state, response_json, response_retained_until_ms, committed_at_ms)
+                         VALUES(?1, ?2, ?3, ?4, ?2, 'AttachDiscoveryReceipt', ?5, ?2, 'completed', 'full', '{}', ?6, ?7)",
+                        params![owner, rec_cmd_id, auth_s, rec_rcpt_id, wf_hash.as_prefixed_str(), ts + 86_400_000, ts],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO discovery_uses(use_id, discovery_receipt_id, project_id, use_kind, predecessor_use_id, action_id, target_kind, target_id, target_version, target_digest, before_cursor_json, after_cursor_json, command_receipt_id, recorded_at_ms)
+                         VALUES('use-m1', ?1, ?2, 'authorization', NULL, ?3, 'mission', ?4, NULL, NULL, NULL, NULL, ?5, ?6)",
+                        params![disc_id.to_string(), proj_a.to_string(), act_m1.to_string(), mission_1.to_string(), rec_rcpt_id, ts],
+                    )?;
 
-                // Discovery use sur act_m1
-                tx.execute(
-                    "INSERT INTO discovery_receipts(discovery_receipt_id, authority_generation, decision, content_hash, created_at_ms)
-                     VALUES(?1, ?2, 'proceed', ?3, ?4)",
-                    params![disc_id.to_string(), auth_s, disc_hash.as_prefixed_str(), ts],
-                )?;
-                let rec_cmd_id = Uuid::from_u128(0xD016_7100).to_string();
-                let rec_rcpt_id = Uuid::from_u128(0xD016_7101).to_string();
-                tx.execute(
-                    "INSERT INTO command_receipts(actor_id, command_id, authority_generation, receipt_id, request_id, command_type, command_digest, aggregate_id, state, response_state, response_json, response_retained_until_ms, committed_at_ms)
-                     VALUES(?1, ?2, ?3, ?4, ?2, 'AttachDiscoveryReceipt', ?5, ?2, 'completed', 'full', '{}', ?6, ?7)",
-                    params![owner, rec_cmd_id, auth_s, rec_rcpt_id, wf_hash.as_prefixed_str(), ts + 86_400_000, ts],
-                )?;
-                tx.execute(
-                    "INSERT INTO discovery_uses(use_id, discovery_receipt_id, project_id, use_kind, predecessor_use_id, action_id, target_kind, target_id, target_version, target_digest, before_cursor_json, after_cursor_json, command_receipt_id, recorded_at_ms)
-                     VALUES('use-m1', ?1, ?2, 'authorization', NULL, ?3, 'mission', ?4, NULL, NULL, NULL, NULL, ?5, ?6)",
-                    params![disc_id.to_string(), proj_a.to_string(), act_m1.to_string(), mission_1.to_string(), rec_rcpt_id, ts],
-                )?;
+                    // Compte budget + réservation `settled` (12500 µUSD) sur M1 et `unknown` sur M2
+                    tx.execute(
+                        "INSERT INTO budget_accounts(account_id, scope_type, scope_id, currency, limit_micros, spent_micros, reserved_micros, revision)
+                         VALUES('acct-d016', 'project', ?1, 'USD', 1000000, 12500, 1000, 1)",
+                        [proj_a.to_string()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO budget_reservations(reservation_id, account_id, action_id, reserved_micros, settled_micros, state, pricing_version, max_request_hash)
+                         VALUES('res-m1', 'acct-d016', ?1, 20000, 12500, 'settled', 'v1', ?2)",
+                        params![act_m1.to_string(), wf_hash.as_prefixed_str()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO budget_reservations(reservation_id, account_id, action_id, reserved_micros, settled_micros, state, pricing_version, max_request_hash)
+                         VALUES('res-m2', 'acct-d016', ?1, 5000, NULL, 'unknown', 'v1', ?2)",
+                        params![act_m2.to_string(), wf_hash.as_prefixed_str()],
+                    )?;
 
-                // Compte budget + réservation `settled` (12500 µUSD) sur M1 et `unknown` sur M2
-                tx.execute(
-                    "INSERT INTO budget_accounts(account_id, scope_type, scope_id, currency, limit_micros, spent_micros, reserved_micros, revision)
-                     VALUES('acct-d016', 'project', ?1, 'USD', 1000000, 12500, 1000, 1)",
-                    [proj_a.to_string()],
-                )?;
-                tx.execute(
-                    "INSERT INTO budget_reservations(reservation_id, account_id, action_id, reserved_micros, settled_micros, state, pricing_version, max_request_hash)
-                     VALUES('res-m1', 'acct-d016', ?1, 20000, 12500, 'settled', 'v1', ?2)",
-                    params![act_m1.to_string(), wf_hash.as_prefixed_str()],
-                )?;
-                tx.execute(
-                    "INSERT INTO budget_reservations(reservation_id, account_id, action_id, reserved_micros, settled_micros, state, pricing_version, max_request_hash)
-                     VALUES('res-m2', 'acct-d016', ?1, 5000, NULL, 'unknown', 'v1', ?2)",
-                    params![act_m2.to_string(), wf_hash.as_prefixed_str()],
-                )?;
-
-                // Lier les variables inutilisées au compilateur sqlite pour garder l'insertion clean
-                let _ = (&trig_id, &stream_id, &sess_id);
-                Ok(())
-            })
-            .unwrap();
-        store.shutdown().unwrap();
+                    // Lier les variables inutilisées au compilateur sqlite pour garder l'insertion clean
+                    let _ = (&trig_id, &stream_id, &sess_id);
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     let handle = bench.start().await;
@@ -1138,34 +1148,41 @@ async fn t_git01_and_git03_unicode_diff_pagination_and_real_worktree_retire() {
     let wt_canon_sql = wt_canon.clone();
 
     {
-        let store = UnleashStore::open(bench.store_config()).unwrap();
-        let repos_json = serde_json::to_string(&json!([{
-            "repo_id": "repo-main",
-            "root_path": repo_canon.to_string_lossy(),
-            "default_branch": "main"
-        }]))
-        .unwrap();
-        store
-            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-                let ts = now.as_i64();
-                tx.execute(
-                    "UPDATE projects SET repositories_json = ?1 WHERE project_id = ?2",
-                    params![repos_json, proj.to_string()],
-                )?;
-                tx.execute(
-                    "INSERT INTO worktrees(worktree_id, project_id, repo_id, canonical_path, state, revision, created_at_ms)
-                     VALUES(?1, ?2, 'repo-main', ?3, 'active', 1, ?4)",
-                    params![wt_id.to_string(), proj.to_string(), wt_canon_sql.to_string_lossy().as_ref(), ts],
-                )?;
-                tx.execute(
-                    "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms)
-                     VALUES('ws-git03', ?1, 'git_worktree', ?2, ?3, NULL, 'active', 1, ?4, ?4)",
-                    params![proj.to_string(), wt_id.to_string(), wt_canon_sql.to_string_lossy().as_ref(), ts],
-                )?;
-                Ok(())
-            })
+        let store_cfg = bench.store_config();
+        let repo_canon_sql = repo_canon.clone();
+        let wt_canon_inner = wt_canon_sql.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(store_cfg).unwrap();
+            let repos_json = serde_json::to_string(&json!([{
+                "repo_id": "repo-main",
+                "root_path": repo_canon_sql.to_string_lossy(),
+                "default_branch": "main"
+            }]))
             .unwrap();
-        store.shutdown().unwrap();
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    let ts = now.as_i64();
+                    tx.execute(
+                        "UPDATE projects SET repositories_json = ?1 WHERE project_id = ?2",
+                        params![repos_json, proj.to_string()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO worktrees(worktree_id, project_id, repo_id, canonical_path, state, revision, created_at_ms)
+                         VALUES(?1, ?2, 'repo-main', ?3, 'active', 1, ?4)",
+                        params![wt_id.to_string(), proj.to_string(), wt_canon_inner.to_string_lossy().as_ref(), ts],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms)
+                         VALUES('ws-git03', ?1, 'git_worktree', ?2, ?3, NULL, 'active', 1, ?4, ?4)",
+                        params![proj.to_string(), wt_id.to_string(), wt_canon_inner.to_string_lossy().as_ref(), ts],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     let handle = bench.start().await;
