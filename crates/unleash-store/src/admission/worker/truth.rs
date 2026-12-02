@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use unleash_domain::{
-    ActionId, AuthorityGeneration, ProjectId, Revision, RunId, Sequence, Sha256Digest, TimestampMs,
+    ActionId, AuthorityGeneration, ProjectId, RunId, Sequence, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     EventCursor, MAX_FRAME_BYTES, ReasonCode, canonical_sha256, canonicalize_to_vec,
@@ -174,8 +174,9 @@ impl UnleashStore {
         let inv_id = preparation.invocation_id;
         let attempt_id = preparation.attempt_id;
         let attempt_str = attempt_id.to_string();
+        let prepared_rev = preparation.prepared_revision.as_u64();
         let run_prep = if task.native_sequence_definition().is_some() {
-            preparation.clone()
+            preparation
         } else {
             preparation.without_workflow_task()
         };
@@ -206,7 +207,6 @@ impl UnleashStore {
                 .map(str::parse::<ProjectId>)
                 .transpose()?;
             let stream_str = daemon.stream_id.to_string();
-            let prepared_rev = preparation.prepared_revision.as_u64();
             for entry in &staged {
                 let item_input = json!({
                     "slot": entry.slot,
@@ -340,6 +340,7 @@ impl UnleashStore {
             for (ev_id, hash_str, ev_stream, ev_seq) in obs_rows {
                 let doc = match hash_str
                     .parse::<Sha256Digest>()
+                    .map_err(StoreError::from)
                     .and_then(|d| read_cas_json_strict(conn, &config, d))
                 {
                     Ok(doc) => doc,
@@ -389,6 +390,7 @@ impl UnleashStore {
             for (ev_id, hash_str) in claim_rows {
                 match hash_str
                     .parse::<Sha256Digest>()
+                    .map_err(StoreError::from)
                     .and_then(|d| read_cas_json_strict(conn, &config, d))
                 {
                     Ok(doc) => claims.push(json!({
