@@ -128,7 +128,7 @@ impl ContractBench {
 
     async fn setup_with_predicate(prefix: &str, catalog_version: u64, predicate_id: &str) -> Self {
         let pred = predicate_id.to_owned();
-        Self::setup_with(prefix, move |skill, profile, _| {
+        Self::setup_with(prefix, move |skill, profile| {
             let tests_rule = json!({
                 "id": "tests-required",
                 "validator": "test_execution_matches",
@@ -189,7 +189,7 @@ impl ContractBench {
 
     async fn setup_with(
         prefix: &str,
-        customize_entry: impl FnOnce(&mut Value, &mut Value, ProjectId) + Send + 'static,
+        customize_entry: impl FnOnce(&mut Value, &mut Value) + Send + 'static,
     ) -> Self {
         let data = local_test_dir(&format!("{prefix}-dat")).unwrap();
         let rdv = local_test_dir(&format!("{prefix}-rdv")).unwrap();
@@ -204,22 +204,18 @@ impl ContractBench {
 
         let (project, contract_digest) = tokio::task::spawn_blocking(move || {
             let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
-            let mut project_for_entry = ProjectId::from_u128(1);
             let (fixture, create_run_cmd, caller) = workflow_run::prepare_with_entry_documents(
                 cfg,
                 actor.clone(),
                 AgentLevel::N,
                 |wf, scope, project| {
-                    project_for_entry = project;
                     *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
                         "scope_id": project.to_string(),
                         "scope_revision": 1
                     });
                     *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(10);
                 },
-                move |skill, profile| {
-                    customize_entry(skill, profile, project_for_entry);
-                },
+                customize_entry,
             );
             let project = create_run_cmd.project_id.unwrap();
             let contract_digest: Sha256Digest = fixture
@@ -1823,10 +1819,11 @@ async fn t_audit_w2c_06_unknown_truncated_go_stream_xxe_junit_and_qualitative_cl
     let xxe_xml = r#"<?xml version="1.0"?>
 <!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
 <testsuite tests="1"><testcase name="&xxe;"/></testsuite>"#;
+    let xxe_cmd = ContractBench::command_spec("parser.junit-xml", 0x11);
     let xxe_doc = raw_test_obs_doc(
         "obs-xxe",
         &binding,
-        &expectation.command,
+        &xxe_cmd,
         ProcessState::Exited,
         Some(0),
         "parser.junit-xml",
@@ -2045,7 +2042,7 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
     //    `action_id` absent ou divergent (`EvidenceExecutionMismatch`),
     //    `raw.parser_ref != observed_command.parser_ref` (`EvidenceProjectionInvalid`).
     // 7) Observation sans curseur `ObservationRecorded` sur le stream actif -> `StaleEvidence`.
-    let bench = ContractBench::setup_with("w2c-strict-profile", |skill, profile, _| {
+    let bench = ContractBench::setup_with("w2c-strict-profile", |skill, profile| {
         let tests_rule = json!({
             "id": "tests-required",
             "validator": "test_execution_matches",
@@ -2500,7 +2497,7 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
         .unwrap();
 
     // Sous-banc 3 : profil à `required_rules` inconnue (fail closed) + observation sans curseur -> `StaleEvidence`
-    let bench_unres = ContractBench::setup_with("w2c-unresolved-prof", |skill, profile, _| {
+    let bench_unres = ContractBench::setup_with("w2c-unresolved-prof", |skill, profile| {
         let bogus_hash = Sha256Digest::from_bytes(b"unknown-required-rule").hex();
         let input_schema = skill.get("input_schema").unwrap().clone();
         let output_schema = skill.get("output_schema").unwrap().clone();
