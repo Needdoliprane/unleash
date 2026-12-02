@@ -927,6 +927,53 @@ impl ActionBroker {
         journal: Arc<dyn BrokerJournalPort>,
         snapshot: InitialEffectivePolicy,
     ) -> Result<Self, ActionBrokerError> {
+        // This constructor has no qualified GuardPort. Never silently replace
+        // Required/Optional by BrokerOnly, nor authorize their fallback here.
+        if !matches!(&snapshot.guard_mode, GuardMode::BrokerOnly) {
+            return Err(ActionBrokerError::GuardUnavailable {
+                reason: "Initial Guard policy requires a qualified port".into(),
+            });
+        }
+        Self::new_with_policy_snapshot_and_guard(
+            clock,
+            monotonic_clock,
+            sleep_port,
+            ids,
+            isolation_probe,
+            obligation_checker,
+            fallback_policy,
+            config,
+            journal,
+            snapshot,
+            None,
+            GuardMappingProfile::NoneAccepted,
+        )
+    }
+
+    /// Constructs a new broker bound to one durable effective policy snapshot
+    /// together with its qualified external [`GuardPort`] and [`GuardMappingProfile`].
+    /// No admin mutation or revision increment is synthesized.
+    /// # Errors
+    /// Rejects a mismatched fence, empty fallback policy ref, or missing [`GuardPort`]
+    /// when `snapshot.guard_mode` is `GuardRequired`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit constructor injection of existing ports, durable policy snapshot, and qualified GuardPort"
+    )]
+    pub fn new_with_policy_snapshot_and_guard(
+        clock: Arc<dyn ClockPort>,
+        monotonic_clock: Arc<dyn MonotonicClockPort>,
+        sleep_port: Arc<dyn SleepPort>,
+        ids: Arc<dyn IdGeneratorPort>,
+        isolation_probe: Arc<dyn IsolationProbePort>,
+        obligation_checker: Arc<dyn ObligationCapabilityPort>,
+        fallback_policy: Arc<dyn FallbackPolicyPort>,
+        config: BrokerConfig,
+        journal: Arc<dyn BrokerJournalPort>,
+        snapshot: InitialEffectivePolicy,
+        guard_port: Option<Arc<dyn GuardPort>>,
+        mapping_profile: GuardMappingProfile,
+    ) -> Result<Self, ActionBrokerError> {
         if config.current_fence != snapshot.lineage_fence {
             return Err(ActionBrokerError::StaleFence {
                 reason: "Initial policy belongs to a different authority incarnation".into(),
@@ -934,12 +981,24 @@ impl ActionBroker {
                     != snapshot.lineage_fence.authority_generation,
             });
         }
-        // This constructor has no qualified GuardPort. Never silently replace
-        // Required/Optional by BrokerOnly, nor authorize their fallback here.
-        if !matches!(&snapshot.guard_mode, GuardMode::BrokerOnly) {
-            return Err(ActionBrokerError::GuardUnavailable {
-                reason: "Initial Guard policy requires a qualified port".into(),
-            });
+        match &snapshot.guard_mode {
+            GuardMode::BrokerOnly => {}
+            GuardMode::GuardRequired => {
+                if guard_port.is_none() {
+                    return Err(ActionBrokerError::GuardUnavailable {
+                        reason: "Initial GuardRequired policy requires a qualified port".into(),
+                    });
+                }
+            }
+            GuardMode::GuardOptional {
+                fallback_policy_ref,
+            } => {
+                if fallback_policy_ref.trim().is_empty() {
+                    return Err(ActionBrokerError::InvalidArgument {
+                        reason: "GuardOptional requires a non-empty fallback_policy_ref".into(),
+                    });
+                }
+            }
         }
         let broker = Self::new(
             clock,
@@ -970,9 +1029,116 @@ impl ActionBroker {
                 .scope_revisions
                 .insert(snapshot.project_id, snapshot.scope_revision);
             state.guard_mode = snapshot.guard_mode.clone();
+            state.guard_health = if guard_port.is_some() {
+                GuardHealthStatus::Unavailable
+            } else {
+                GuardHealthStatus::Disconnected
+            };
+            state.guard_port = guard_port;
+            state.mapping_profile = mapping_profile;
             state.initial_policy = Some(snapshot);
         }
         Ok(broker)
+    }
+
+    /// Reconstructs an authorized in-memory action record from an already-committed durable
+    /// human approval (`ResolveActionApproval`) so [`Self::execute_authorized`] can dispatch
+    /// once with full fence, scope, policy, TOCTOU, and isolation revalidation.
+    /// # Errors
+    /// Rejects stale lineage/policy/scope, blocked subjects, unverified paths, missing isolation,
+    /// or empty approval resolution identifiers.
+    pub fn resume_human_approved_action(
+        &self,
+        evaluation: AuthorizationEvaluation,
+        intent: ActionIntent,
+        authority: &EffectiveAuthority,
+        resolution_id: &str,
+    ) -> Result<AuthorizationDecision, ActionBrokerError> {
+        let resolution_trimmed = resolution_id.trim();
+        if resolution_trimmed.is_empty() {
+            return Err(ActionBrokerError::InvalidArgument {
+                reason: "Human approval resolution_id cannot be empty".into(),
+            });
+        }
+        let decision_ref = GuardDecisionRef::new(format!("approval:{resolution_trimmed}"))?;
+        let now_utc = self.clock.now_ms();
+        let mut st = self.lock_state();
+        if let Some(snapshot) = &st.initial_policy {
+            validate_initial_policy_intent(snapshot, &intent)?;
+        }
+        let policy = intent
+            .project_id
+            .and_then(|pid| st.project_policies.get(&pid))
+            .unwrap_or(&st.global_policy);
+        if intent.lineage_fence != st.current_fence
+            || intent.policy_revision != policy.revision
+            || (policy.isolation_mode == IsolationMode::Strict
+                && intent.isolation_requirements.mode != IsolationMode::Strict)
+        {
+            return Err(ActionBrokerError::PolicyDenied {
+                reason: "Intent lineage/policy/isolation is stale or weaker than broker policy"
+                    .into(),
+                limiting_authorities: vec!["broker_policy".into()],
+            });
+        }
+        let subject_refs = intent.subject.matching_subject_refs();
+        check_subject_governance_locked(&st.subjects, &subject_refs)?;
+        let verified_paths = authority.check_intent(&intent, now_utc)?;
+        verify_isolation_requirements(
+            &intent.isolation_requirements,
+            self.isolation_probe.as_ref(),
+        )?;
+
+        let action_id = intent.action_id;
+        if st.actions.contains_key(&action_id) {
+            return Err(ActionBrokerError::ContractViolation {
+                reason: "Approved action is already registered in this broker instance".into(),
+                terminal_immutable: false,
+            });
+        }
+
+        let decision = AuthorizationDecision {
+            evaluation_id: evaluation.evaluation_id,
+            source_evaluation_id: None,
+            action_id,
+            decision_ref,
+            policy_revision: intent.policy_revision,
+            scope_revision: intent.scope_revision,
+            payload_digest: intent.payload_digest,
+            expiry: None,
+            applied_obligations: Vec::new(),
+            fallback_policy_ref: None,
+            from_cache: false,
+            executor: ExecutorKind::Unleash,
+        };
+        let profile_id = st.mapping_profile.profile_id().to_owned();
+        let guard_revision = st.guard_revision;
+        let cache_generation = st.cache_generation;
+        st.actions.insert(
+            action_id,
+            ActionRecord {
+                evaluation,
+                intent,
+                state: ActionState::Authorized,
+                revision: Revision::new(3),
+                decision: Some(decision.clone()),
+                pending_approval_scope: None,
+                verified_paths,
+                dispatches: Vec::new(),
+                enforcement_refs: Vec::new(),
+                committed_at_ms: None,
+                denial_or_unknown_reason: None,
+                mapping_profile_id: profile_id,
+                guard_revision,
+                cache_generation,
+                journal_authorization_pending: false,
+                observation_in_progress: false,
+                observation_revision: Revision::INITIAL,
+                pending_observation: None,
+                pending_approval: None,
+            },
+        );
+        Ok(decision)
     }
 
     /// Creates an explicitly non-durable broker for local tests and examples only.

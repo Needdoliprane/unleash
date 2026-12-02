@@ -9,12 +9,12 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 use unleash_action_broker::{
-    ActionBroker, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent,
-    ActionProvenance, ActionSubject, AuthorityLayer, AuthorizationDecision, AuthorizationOutcome,
-    BoxFuture, BrokerConfig, EffectsClass, GuardMode, HostIsolationProbe, InitialEffectivePolicy,
-    IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
-    PlatformKeyringSecretStore, ResolvedSecret, ScopeKind, StrictNoneAcceptedObligationChecker,
-    SystemClockAndTimer, compute_effective_authority,
+    ActionBroker, ActionBrokerError, ActionExecutionFailure, ActionExecutionResult,
+    ActionExecutorPort, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
+    AuthorizationDecision, AuthorizationEvaluation, AuthorizationOutcome, BoxFuture,
+    EffectiveAuthority, EffectsClass, HostIsolationProbe, IsolationMode, IsolationRequirements,
+    NormalizedResourceRef, PlatformKeyringSecretStore, ResolvedSecret, ScopeKind,
+    compute_effective_authority,
 };
 use unleash_domain::{
     BackupId, DaemonMode, DataLocality, DispatchId, ModelPolicy, ReconcileStrategy, TimestampMs,
@@ -24,7 +24,7 @@ use unleash_protocol::{EventEnvelope, canonical_sha256};
 use unleash_store::store::ScheduledBackupDeferralReason;
 use unleash_store::{
     BackupBlockReason, BackupRequestRecord, BackupRetentionTier, ExecuteReservedBackupRequest,
-    GuardPolicyMode, PolicyIsolationMode, PrepareBackupRequest, REQUEST_BACKUP_VERB, StoreError,
+    PolicyIsolationMode, PrepareBackupRequest, REQUEST_BACKUP_VERB, StoreError,
     policies_secrets::engaged_policy_digest,
 };
 
@@ -446,15 +446,10 @@ impl ActionExecutorPort for BackupExecutor {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Construction complète de l'autorité, de l'intention et du broker réservé"
-)]
-async fn run(
-    state: Arc<DaemonRuntimeState>,
-    record: BackupRequestRecord,
-    activity: Arc<BrokerActivityGuard>,
-) -> Result<(), ()> {
+fn backup_authority_and_intent(
+    state: &DaemonRuntimeState,
+    record: &BackupRequestRecord,
+) -> Result<(EffectiveAuthority, ActionIntent), ()> {
     if record.authority_generation != state.authority_generation
         || record.lineage_fence.epoch != state.daemon_epoch
         || record.destination_dir
@@ -464,48 +459,6 @@ async fn run(
                 .backups_dir
                 .join(record.backup_id.to_string())
         || canonical_sha256(&record.action_payload()).map_err(|_| ())? != record.payload_digest
-    {
-        return Err(());
-    }
-    let store = Arc::clone(&state.store);
-    let read_activity = Arc::clone(&activity);
-    let policy = tokio::task::spawn_blocking(move || {
-        let _activity = read_activity;
-        store.read_policy_summary_snapshot(None)
-    })
-    .await
-    .map_err(|_| ())?
-    .map_err(|_| ())?
-    .value;
-    if policy.effective_isolation_mode != PolicyIsolationMode::Standard {
-        block_before_dispatch(
-            &state,
-            &record,
-            &activity,
-            BackupBlockReason::IsolationProfileUnavailable,
-        )
-        .await;
-        return Err(());
-    }
-    if policy
-        .guard_config
-        .as_ref()
-        .is_some_and(|guard| guard.guard_mode != GuardPolicyMode::BrokerOnly)
-    {
-        block_before_dispatch(
-            &state,
-            &record,
-            &activity,
-            BackupBlockReason::GuardProfileUnavailable,
-        )
-        .await;
-        return Err(());
-    }
-    if policy
-        .global_policy
-        .as_ref()
-        .map_or(unleash_domain::Revision::INITIAL, |policy| policy.revision)
-        != record.policy_revision
     {
         return Err(());
     }
@@ -560,41 +513,135 @@ async fn run(
         secret_refs: Vec::new(),
         provenance: ActionProvenance::EngineInternal,
     };
-    let timer = Arc::new(SystemClockAndTimer::new());
-    // Le courtier réservé est lié à la politique engagée par la demande (REQ-SEC-007) :
-    // construit à la révision initiale, il répond `PolicyDenied` dès qu'une politique, même
-    // standard, est posée.
-    let broker = ActionBroker::new_with_policy_snapshot(
-        state.store.config().clock.clone(),
-        timer.clone(),
-        timer,
-        state.store.config().id_generator.clone(),
-        Arc::new(HostIsolationProbe),
-        Arc::new(StrictNoneAcceptedObligationChecker),
-        Arc::new(LocalAuthorityFallbackPolicy::default()),
-        BrokerConfig {
-            current_fence: record.lineage_fence,
-            evaluate_timeout: Duration::from_millis(2_000),
-            health_check_interval: Duration::from_secs(30),
-            cache_max_entries: 1,
-            cache_ttl: Duration::ZERO,
-            canaries_to_redact: Vec::new(),
-        },
-        Arc::new(SqliteBrokerJournal::new(&state)),
-        InitialEffectivePolicy {
+    Ok((authority, intent))
+}
+
+async fn prepare_backup_broker(
+    state: &Arc<DaemonRuntimeState>,
+    record: &BackupRequestRecord,
+    activity: &Arc<BrokerActivityGuard>,
+) -> Result<(ActionBroker, EffectiveAuthority, ActionIntent), ()> {
+    let (authority, intent) = backup_authority_and_intent(state, record)?;
+    let store = Arc::clone(&state.store);
+    let read_activity = Arc::clone(activity);
+    let policy = tokio::task::spawn_blocking(move || {
+        let _activity = read_activity;
+        store.read_policy_summary_snapshot(None)
+    })
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())?
+    .value;
+    if policy.effective_isolation_mode != PolicyIsolationMode::Standard {
+        block_before_dispatch(
+            state,
+            record,
+            activity,
+            BackupBlockReason::IsolationProfileUnavailable,
+        )
+        .await;
+        return Err(());
+    }
+    if policy
+        .global_policy
+        .as_ref()
+        .map_or(unleash_domain::Revision::INITIAL, |policy| policy.revision)
+        != record.policy_revision
+    {
+        return Err(());
+    }
+    let policy_digest = engaged_policy_digest(&policy).map_err(|_| ())?;
+    let broker = match crate::guard_runtime::build_action_broker_for_executor(
+        crate::guard_runtime::ExecutorBrokerSpec {
+            state,
             project_id: None,
             policy_revision: record.policy_revision,
             scope_revision: record.scope_revision,
-            policy_digest: engaged_policy_digest(&policy).map_err(|_| ())?,
+            policy_digest,
             isolation_mode: IsolationMode::Standard,
-            guard_mode: GuardMode::BrokerOnly,
-            lineage_fence: record.lineage_fence,
+            fence: record.lineage_fence,
+            guard_config: policy.guard_config.as_ref(),
+            isolation_probe: Arc::new(HostIsolationProbe),
+            journal: Arc::new(SqliteBrokerJournal::new(state)),
+            canaries_to_redact: Vec::new(),
+            allow_async_approval: true,
         },
     )
-    .map_err(|_| ())?;
+    .await
+    {
+        Ok(broker) => broker,
+        Err(
+            ActionBrokerError::GuardUnavailable { .. }
+            | ActionBrokerError::GuardProtocolUnsupported { .. },
+        ) => {
+            block_before_dispatch(
+                state,
+                record,
+                activity,
+                BackupBlockReason::GuardProfileUnavailable,
+            )
+            .await;
+            return Err(());
+        }
+        Err(_) => return Err(()),
+    };
+    Ok((broker, authority, intent))
+}
+
+async fn execute_backup_authorized(
+    state: Arc<DaemonRuntimeState>,
+    record: BackupRequestRecord,
+    activity: Arc<BrokerActivityGuard>,
+    broker: ActionBroker,
+    authority: EffectiveAuthority,
+    decision: AuthorizationDecision,
+) -> Result<(), ()> {
+    let action_id = record.action_id;
+    let fence = record.lineage_fence;
+    let executor = BackupExecutor {
+        store: Arc::clone(&state.store),
+        record,
+        activity,
+    };
+    let secrets = PlatformKeyringSecretStore::new(Arc::new(UnavailableOsKeyring::new(
+        "Références secrètes interdites pour sauvegarde",
+    )));
+    broker
+        .execute_authorized(
+            action_id,
+            &decision.decision_ref,
+            fence,
+            &authority,
+            &executor,
+            &secrets,
+        )
+        .await
+        .map_err(|_| ())?;
+    Ok(())
+}
+
+async fn run(
+    state: Arc<DaemonRuntimeState>,
+    record: BackupRequestRecord,
+    activity: Arc<BrokerActivityGuard>,
+) -> Result<(), ()> {
+    let (broker, authority, intent) = prepare_backup_broker(&state, &record, &activity).await?;
     let decision = match broker.authorize_action(intent, &authority).await {
         Ok(AuthorizationOutcome::Authorized(decision)) => decision,
         Ok(AuthorizationOutcome::ApprovalRequired { .. }) => return Err(()),
+        Err(
+            ActionBrokerError::GuardUnavailable { .. }
+            | ActionBrokerError::GuardProtocolUnsupported { .. },
+        ) => {
+            block_before_dispatch(
+                &state,
+                &record,
+                &activity,
+                BackupBlockReason::GuardProfileUnavailable,
+            )
+            .await;
+            return Err(());
+        }
         Err(_) => {
             // Le writer refuse ce blocage si aucun refus terminal n'est engagé,
             // notamment si l'issue de l'append est seulement incertaine.
@@ -608,24 +655,49 @@ async fn run(
             return Err(());
         }
     };
-    let executor = BackupExecutor {
-        store: Arc::clone(&state.store),
-        record: record.clone(),
-        activity,
+    execute_backup_authorized(state, record, activity, broker, authority, decision).await
+}
+
+/// Resumes a claimed backup request immediately after `ResolveActionApproval` commits approval.
+pub(crate) async fn resume_approved(
+    state: Arc<DaemonRuntimeState>,
+    backup_id: BackupId,
+    correlation: crate::guard_runtime::ApprovedActionCorrelation,
+    activity: Arc<BrokerActivityGuard>,
+) {
+    let store = Arc::clone(&state.store);
+    let read_activity = Arc::clone(&activity);
+    let inspected = tokio::task::spawn_blocking(move || {
+        let _activity = read_activity;
+        store.inspect_backup_request_snapshot(backup_id)
+    })
+    .await;
+    let Ok(Ok(snapshot)) = inspected else {
+        return;
     };
-    let secrets = PlatformKeyringSecretStore::new(Arc::new(UnavailableOsKeyring::new(
-        "Références secrètes interdites pour sauvegarde",
-    )));
-    broker
-        .execute_authorized(
-            record.action_id,
-            &decision.decision_ref,
-            record.lineage_fence,
-            &authority,
-            &executor,
-            &secrets,
-        )
-        .await
-        .map_err(|_| ())?;
-    Ok(())
+    let Some(record) = snapshot.value else {
+        return;
+    };
+    if record.state != unleash_store::BackupRequestState::Claimed
+        || record.dispatch_id.is_some()
+        || record.action_state != Some(unleash_domain::ActionState::Authorized)
+    {
+        return;
+    }
+    let Ok((broker, authority, intent)) = prepare_backup_broker(&state, &record, &activity).await
+    else {
+        return;
+    };
+    let Ok(decision) = broker.resume_human_approved_action(
+        AuthorizationEvaluation {
+            evaluation_id: correlation.evaluation,
+            previous_evaluation_id: correlation.previous_evaluation,
+        },
+        intent,
+        &authority,
+        &correlation.resolution_id,
+    ) else {
+        return;
+    };
+    let _ = execute_backup_authorized(state, record, activity, broker, authority, decision).await;
 }

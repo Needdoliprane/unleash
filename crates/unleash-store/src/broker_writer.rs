@@ -9,8 +9,8 @@ use crate::commands::{
     DaemonStateRow, ensure_scope_not_frozen_tx, read_daemon_state_conn, read_daemon_state_tx,
 };
 use crate::policies_secrets::{
-    GuardPolicyMode, PolicyIsolationMode, SubjectKind, ensure_subject_not_blocked_tx,
-    read_policy_summary_conn,
+    GuardPolicyMode, GuardTransport, PolicyIsolationMode, SubjectKind,
+    ensure_subject_not_blocked_tx, read_policy_summary_conn,
 };
 use crate::{StoreConfig, StoreCutpoint, StoreError};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -1194,12 +1194,18 @@ fn commit_phase_tx_inner(
                 }
                 BrokerAuthorizationOutcome::ApprovalRequired {
                     action_id,
+                    approval_scope,
                     decision_ref,
                     ..
                 } => {
                     if *action_id != action || decision_ref.is_empty() {
                         return Err(invalid("attente approbation divergente"));
                     }
+                    tx.execute(
+                        "UPDATE actions SET approval_scope = ?2 WHERE action_id = ?1",
+                        params![action.to_string(), approval_scope.to_string()],
+                    )
+                    .map_err(StoreError::from_rusqlite)?;
                     (
                         ActionState::ApprovalRequired,
                         "approval_required",
@@ -1271,11 +1277,7 @@ fn commit_phase_tx_inner(
             validate_decision(&intent, request.evaluation, now, decision)?;
             let encoded:String=tx.query_row("SELECT phase_json FROM broker_phase_records WHERE action_id=?1 AND evaluation_id=?2 AND phase_key='authorization'",params![action.to_string(),request.evaluation.evaluation_id.to_string()],|r|r.get(0)).map_err(StoreError::from_rusqlite)?;
             let persisted: Value = serde_json::from_str(&encoded)?;
-            if persisted.pointer("/phase/outcome/decision")
-                != Some(&serde_json::to_value(decision)?)
-            {
-                return Err(invalid("décision dispatch différente du résultat durable"));
-            }
+            verify_authorization_record_matches_decision_tx(tx, &intent, decision, &persisted)?;
             if let Some(service_launch) = service_launch {
                 service_launch.validate_dispatch_executor(tx, &intent, decision)?;
             } else if let Some(generation) = managed_generation {
@@ -1583,14 +1585,7 @@ fn validate_executor_policy(
     {
         return Err(invalid("confinement demandé non qualifié"));
     }
-    if intent.manifest.get("effects_class") != Some(&json!("local_read"))
-        && policy
-            .guard_config
-            .as_ref()
-            .is_some_and(|g| g.guard_mode != GuardPolicyMode::BrokerOnly)
-    {
-        return Err(invalid("évaluation Guard externe non qualifiée"));
-    }
+    validate_guard_for_executor_dispatch(intent, &policy, decision)?;
     if !secrets_bound_by_marker && intent.manifest.get("secret_refs") != Some(&json!([])) {
         return Err(invalid(
             "résolution références secrètes non qualifiée pour exécuteur",
@@ -1739,15 +1734,167 @@ pub(crate) fn validate_recorded_dispatch_binding_tx(
         || authorized.get("evaluation") != Some(&serde_json::to_value(evaluation)?)
         || authorized.pointer("/phase/intent_digest")
             != Some(&serde_json::to_value(intent.intent_digest)?)
-        || authorized.pointer("/phase/outcome/decision") != Some(&serde_json::to_value(&decision)?)
     {
         return Err(invalid(
             "décision du dispatch différente de l'autorisation durable",
         ));
     }
+    verify_authorization_record_matches_decision_tx(tx, intent, &decision, &authorized)?;
     let expected =
         normalized_dispatch_request_hash(intent, evaluation, &decision, dispatch, fence)?;
     require_normalized_dispatch_hash(tx, intent.action_id, dispatch, expected)
+}
+
+fn verify_authorization_record_matches_decision_tx(
+    tx: &Transaction<'_>,
+    intent: &BrokerIntent,
+    decision: &BrokerAuthorizationDecision,
+    persisted: &Value,
+) -> Result<(), StoreError> {
+    if persisted.pointer("/phase/outcome/decision") == Some(&serde_json::to_value(decision)?) {
+        return Ok(());
+    }
+    if persisted.pointer("/phase/outcome/outcome") == Some(&json!("approval_required")) {
+        let Some(persisted_scope) = persisted
+            .pointer("/phase/outcome/approval_scope")
+            .and_then(Value::as_str)
+        else {
+            return Err(invalid("décision dispatch différente du résultat durable"));
+        };
+        let Some(persisted_action) = persisted
+            .pointer("/phase/outcome/action_id")
+            .and_then(Value::as_str)
+        else {
+            return Err(invalid("décision dispatch différente du résultat durable"));
+        };
+        if persisted_action != intent.action_id.to_string()
+            || decision.action_id != intent.action_id
+            || decision.payload_digest != intent.payload_digest
+            || decision.scope_revision != intent.scope_revision
+            || decision.policy_revision != intent.policy_revision
+            || !decision.applied_obligations.is_empty()
+            || decision.fallback_policy_ref.is_some()
+            || decision.executor != BrokerExecutor::Unleash
+            || decision.from_cache
+            || decision.source_evaluation_id.is_some()
+            || decision.expiry.is_some()
+        {
+            return Err(invalid("décision dispatch différente du résultat durable"));
+        }
+        let approved: Option<(String, String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT r.resolution_id, r.approval_scope, r.payload_digest, a.authorization_ref
+                 FROM approval_resolutions r
+                 JOIN actions a ON a.action_id = r.action_id
+                 JOIN command_receipts c ON c.receipt_id = r.command_receipt_id
+                 WHERE r.action_id = ?1
+                   AND r.decision = 'approve'
+                   AND c.command_type = 'ResolveActionApproval'
+                   AND c.state = 'completed'
+                 ORDER BY r.action_revision_after DESC LIMIT 1",
+                [intent.action_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(StoreError::from_rusqlite)?;
+        if let Some((resolution_id, approval_scope, payload_digest, auth_ref)) = approved
+            && approval_scope == persisted_scope
+            && payload_digest == intent.payload_digest.as_prefixed_str()
+            && auth_ref.as_deref() == Some(resolution_id.as_str())
+            && decision.decision_ref == format!("approval:{resolution_id}")
+        {
+            return Ok(());
+        }
+    }
+    Err(invalid("décision dispatch différente du résultat durable"))
+}
+
+const PREAUTHORIZED_FALLBACK_REF: &str = "policy.local.fallback.v1";
+
+pub(crate) fn validate_external_guard_config_qualified(
+    guard: &crate::GuardConfigRecord,
+) -> Result<(), StoreError> {
+    if guard.guard_mode == GuardPolicyMode::BrokerOnly {
+        return Ok(());
+    }
+    let supported_profile = matches!(
+        guard.guard_mapping_profile.as_str(),
+        "none_accepted"
+            | "unleash.guard_mapping.none_accepted.v1"
+            | "unleash.guard_mapping.approval_v1"
+    );
+    let supported_transport = matches!(
+        guard.transport,
+        GuardTransport::HttpsTls | GuardTransport::HttpsMtls
+    );
+    if !supported_transport
+        || guard
+            .endpoint
+            .as_deref()
+            .is_none_or(|ep| ep.trim().is_empty())
+        || !supported_profile
+    {
+        return Err(invalid("évaluation Guard externe non qualifiée"));
+    }
+    match guard.guard_mode {
+        GuardPolicyMode::BrokerOnly => Ok(()),
+        GuardPolicyMode::GuardRequired => {
+            if guard.fallback_policy_ref.is_some() {
+                return Err(invalid(
+                    "fallback_policy_ref interdit en mode guard_required",
+                ));
+            }
+            Ok(())
+        }
+        GuardPolicyMode::GuardOptional => {
+            if guard.fallback_policy_ref.as_deref() != Some(PREAUTHORIZED_FALLBACK_REF) {
+                return Err(invalid("politique de repli Guard non préautorisée"));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn validate_guard_for_executor_dispatch(
+    intent: &BrokerIntent,
+    policy: &crate::PolicySummary,
+    decision: &BrokerAuthorizationDecision,
+) -> Result<(), StoreError> {
+    let Some(guard) = policy.guard_config.as_ref() else {
+        if decision.fallback_policy_ref.is_some() {
+            return Err(invalid("repli Guard interdit sans mode guard_optional"));
+        }
+        return Ok(());
+    };
+    if intent.manifest.get("effects_class") == Some(&json!("local_read"))
+        || guard.guard_mode == GuardPolicyMode::BrokerOnly
+    {
+        if decision.fallback_policy_ref.is_some() {
+            return Err(invalid(
+                "repli Guard interdit en mode broker_only/local_read",
+            ));
+        }
+        return Ok(());
+    }
+    validate_external_guard_config_qualified(guard)?;
+    match guard.guard_mode {
+        GuardPolicyMode::BrokerOnly => Ok(()),
+        GuardPolicyMode::GuardRequired => {
+            if decision.fallback_policy_ref.is_some() {
+                return Err(invalid("repli Guard interdit en mode guard_required"));
+            }
+            Ok(())
+        }
+        GuardPolicyMode::GuardOptional => {
+            if let Some(ref fb) = decision.fallback_policy_ref
+                && (fb != PREAUTHORIZED_FALLBACK_REF
+                    || guard.fallback_policy_ref.as_deref() != Some(fb.as_str()))
+            {
+                return Err(invalid("politique de repli Guard non préautorisée"));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[expect(

@@ -44,7 +44,9 @@ use unleash_gui::{
     PlatformSecretPromptReader, apply_release_update, check_release_update,
     complete_native_secret_import, configure_builder, current_platform_triple,
 };
-use unleash_platform::{KeyringPort, LocalSecureKeyring, ScriptedSecretPrompt};
+use unleash_platform::{
+    KeyringPort, LocalSecureKeyring, ScriptedSecretPrompt, UnavailableOsKeyring,
+};
 use unleash_testkit::local_test_dir;
 use unleash_update::{
     DetachedSignature, MANIFEST_SCHEMA_VERSION, RELEASE_MANIFEST_SIGNATURE_DOMAIN, ReleaseChannel,
@@ -471,7 +473,17 @@ async fn t_m7_gui_native_secret_import_persists_in_keyring_zero_canary_leakage_a
         let scripted_default = ScriptedSecretPrompt::new();
         scripted_default.push_secret(CANARY);
         let default_state = GuiAppState::new(None)
-            .with_secret_reader(Arc::new(PlatformSecretPromptReader::new(scripted_default)));
+            .with_secret_reader(Arc::new(PlatformSecretPromptReader::new(scripted_default)))
+            .with_secret_keyring(Arc::new(UnavailableOsKeyring::new(
+                "Trousseau OS par défaut indisponible (EXT-DIST)",
+            )));
+        default_state
+            .register_secret_import_session(
+                "sis-default-fail-closed",
+                "sec-fail-closed",
+                "BeginSecretImport:default",
+            )
+            .expect("register test session");
         let app = build_test_app(default_state);
         let main_win = app.get_webview_window("main").unwrap_or_else(|| {
             tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
@@ -614,6 +626,21 @@ async fn t_m7_gui_native_secret_import_persists_in_keyring_zero_canary_leakage_a
     let state = GuiAppState::new(None)
         .with_secret_reader(Arc::new(PlatformSecretPromptReader::new(scripted_ipc)))
         .with_secret_keyring(Arc::clone(&ipc_keyring) as Arc<dyn KeyringPort>);
+    for (sid, sref, purpose) in [
+        ("sis-ipc-001", "sec-ipc-001", "BeginSecretImport:ipc"),
+        (
+            "sis-ipc-locked",
+            "sec-ipc-locked",
+            "BeginSecretImport:locked",
+        ),
+        ("sis-ipc-002", "sec-ipc-002", "BeginSecretImport:ipc"),
+        ("sis-ipc-003", "sec-ipc-003", "BeginSecretImport:ipc"),
+        ("sis-ipc-004", "sec-ipc-004", "BeginSecretImport:ipc"),
+    ] {
+        state
+            .register_secret_import_session(sid, sref, purpose)
+            .expect("enregistrement session import de test");
+    }
     assert!(
         !format!("{state:?}").contains(CANARY),
         "GuiAppState::Debug ne doit jamais révéler le coffre"

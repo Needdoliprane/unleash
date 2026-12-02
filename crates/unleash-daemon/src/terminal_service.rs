@@ -5,11 +5,9 @@ use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use unleash_action_broker::{
     ActionBroker, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
-    AuthorizationOutcome, BrokerConfig, EffectiveAuthority, EffectsClass, GuardMode,
-    HostIsolationProbe, InitialEffectivePolicy, IsolationMode as BrokerIsolationMode,
-    IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
-    PlatformKeyringSecretStore, ScopeKind, StrictNoneAcceptedObligationChecker,
-    SystemClockAndTimer, compute_effective_authority,
+    AuthorizationDecision, AuthorizationEvaluation, AuthorizationOutcome, EffectiveAuthority,
+    EffectsClass, HostIsolationProbe, IsolationMode as BrokerIsolationMode, IsolationRequirements,
+    NormalizedResourceRef, PlatformKeyringSecretStore, ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{DataLocality, Fence, LineageFence, ModelPolicy, ReconcileStrategy};
 use unleash_process_host::{
@@ -36,7 +34,9 @@ mod release;
 #[path = "terminal_renewal.rs"]
 mod renewal;
 pub(crate) use input::{decode as decode_input, prepare as prepare_input, start as start_input};
-pub(crate) use renewal::{prepare_resize, start_resize};
+pub(crate) use renewal::{
+    prepare_resize, resume_approved as resume_approved_renewal, start_resize,
+};
 
 pub(crate) use release::{
     prepare as prepare_release, reconcile as reconcile_release, start as start_release,
@@ -305,44 +305,105 @@ async fn run_allocation(
     activity: Arc<crate::broker_activity::BrokerActivityGuard>,
     control_secrets: Arc<dyn ControlSecretSource>,
 ) -> Result<(), ()> {
+    let terminal_id = record.context.terminal_id;
     let c = &record.context;
     let unleash_store::TerminalAllocationScope::ProjectConfiguration { project_id, .. } =
         c.preparation.scope;
     if c.authority_generation != state.authority_generation || c.daemon_epoch != state.daemon_epoch
     {
+        crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal_id);
         return Err(());
     }
     let store = state.store.clone();
-    let policy =
+    let Ok(Ok(snap)) =
         tokio::task::spawn_blocking(move || store.read_policy_summary_snapshot(Some(project_id)))
             .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?
-            .value;
-    if policy.effective_isolation_mode != unleash_store::PolicyIsolationMode::Standard
-        || policy
-            .guard_config
-            .as_ref()
-            .is_some_and(|g| g.guard_mode != unleash_store::GuardPolicyMode::BrokerOnly)
-    {
+    else {
+        crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal_id);
+        return Err(());
+    };
+    let policy = snap.value;
+    if policy.effective_isolation_mode != unleash_store::PolicyIsolationMode::Standard {
+        crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal_id);
         return Err(());
     }
-    let AllocationAuthorization {
+    let Ok(AllocationAuthorization {
         authority,
         fence,
         intent,
-    } = allocation_authorization(&record)?;
+    }) = allocation_authorization(&record)
+    else {
+        crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal_id);
+        return Err(());
+    };
     let slot: ObservationSlot = Arc::new(std::sync::Mutex::new(None));
-    let broker = allocation_broker(&state, &record, slot.clone(), fence)?;
+    let Ok(broker) = allocation_broker(
+        &state,
+        &record,
+        slot.clone(),
+        fence,
+        policy.guard_config.as_ref(),
+    )
+    .await
+    else {
+        crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal_id);
+        return Err(());
+    };
     let decision = match broker
         .authorize_action(intent, &authority)
         .await
-        .map_err(|error| {tracing::warn!(terminal_stage="authorization",code=%error.error_code(),reason=?error.reason_code());})?
-    {
-        AuthorizationOutcome::Authorized(d) => d,
-        AuthorizationOutcome::ApprovalRequired { .. } => return Err(()),
+        .map_err(|error| {
+            tracing::warn!(
+                terminal_stage = "authorization",
+                code = %error.error_code(),
+                reason = ?error.reason_code()
+            );
+        }) {
+        Ok(AuthorizationOutcome::Authorized(d)) => d,
+        Ok(AuthorizationOutcome::ApprovalRequired { .. }) => {
+            // Preserve raw volatile launch arguments while human approval is pending.
+            return Err(());
+        }
+        Err(()) => {
+            crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal_id);
+            return Err(());
+        }
     };
-    let action = c.action_id;
+    let res = execute_allocation_authorized(
+        Arc::clone(&state),
+        record,
+        activity,
+        control_secrets,
+        broker,
+        authority,
+        fence,
+        decision,
+        slot,
+    )
+    .await;
+    if res.is_err() {
+        // Consume/clear any unconsumed raw args; live spawned hosts clean up canaries on release/shutdown.
+        let _ = crate::guard_runtime::take_raw_terminal_arguments(&state, terminal_id);
+    }
+    res
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared post-authorization execution path for direct allow and ResolveActionApproval resume"
+)]
+async fn execute_allocation_authorized(
+    state: Arc<DaemonRuntimeState>,
+    record: unleash_store::TerminalAllocationRecord,
+    activity: Arc<crate::broker_activity::BrokerActivityGuard>,
+    control_secrets: Arc<dyn ControlSecretSource>,
+    broker: ActionBroker,
+    authority: EffectiveAuthority,
+    fence: LineageFence,
+    decision: AuthorizationDecision,
+    slot: ObservationSlot,
+) -> Result<(), ()> {
+    let action = record.context.action_id;
     let executor = TerminalExecutor {
         state: state.clone(),
         record,
@@ -353,7 +414,7 @@ async fn run_allocation(
     let secrets = PlatformKeyringSecretStore::new(Arc::new(
         unleash_platform::UnavailableOsKeyring::new("No terminal secrets in this qualified path"),
     ));
-    let receipt=broker
+    let receipt = broker
         .execute_authorized(
             action,
             &decision.decision_ref,
@@ -363,11 +424,108 @@ async fn run_allocation(
             &secrets,
         )
         .await
-        .map_err(|error| {tracing::warn!(terminal_stage="execution_or_observation",code=%error.error_code(),reason=?error.reason_code());})?;
+        .map_err(|error| {
+            tracing::warn!(
+                terminal_stage = "execution_or_observation",
+                code = %error.error_code(),
+                reason = ?error.reason_code()
+            );
+        })?;
     if receipt.state != unleash_domain::ActionState::ObservedSuccess {
         return Err(());
     }
     Ok(())
+}
+
+/// Resumes an awaiting terminal allocation once `ResolveActionApproval` commits approval.
+pub(crate) async fn resume_approved(
+    state: Arc<DaemonRuntimeState>,
+    terminal: unleash_domain::TerminalId,
+    correlation: crate::guard_runtime::ApprovedActionCorrelation,
+    activity: Arc<crate::broker_activity::BrokerActivityGuard>,
+) {
+    let store = Arc::clone(&state.store);
+    let read_activity = Arc::clone(&activity);
+    let inspected = tokio::task::spawn_blocking(move || {
+        let _activity = read_activity;
+        store.inspect_terminal_allocation_snapshot(terminal)
+    })
+    .await;
+    let Ok(Ok(snapshot)) = inspected else {
+        return;
+    };
+    let Some(record) = snapshot.value else {
+        return;
+    };
+    if record.state != unleash_store::TerminalAllocationState::Allocated
+        || record.dispatch_id.is_some()
+        || record.action_state != Some(unleash_domain::ActionState::Authorized)
+    {
+        return;
+    }
+    let unleash_store::TerminalAllocationScope::ProjectConfiguration { project_id, .. } =
+        record.context.preparation.scope;
+    let store = Arc::clone(&state.store);
+    let policy =
+        tokio::task::spawn_blocking(move || store.read_policy_summary_snapshot(Some(project_id)))
+            .await;
+    let Ok(Ok(policy_snap)) = policy else {
+        return;
+    };
+    let policy = policy_snap.value;
+    if policy.effective_isolation_mode != unleash_store::PolicyIsolationMode::Standard {
+        return;
+    }
+    let Ok(AllocationAuthorization {
+        authority,
+        fence,
+        intent,
+    }) = allocation_authorization(&record)
+    else {
+        return;
+    };
+    let slot: ObservationSlot = Arc::new(std::sync::Mutex::new(None));
+    let Ok(broker) = allocation_broker(
+        &state,
+        &record,
+        Arc::clone(&slot),
+        fence,
+        policy.guard_config.as_ref(),
+    )
+    .await
+    else {
+        crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal);
+        return;
+    };
+    let Ok(decision) = broker.resume_human_approved_action(
+        AuthorizationEvaluation {
+            evaluation_id: correlation.evaluation,
+            previous_evaluation_id: correlation.previous_evaluation,
+        },
+        intent,
+        &authority,
+        &correlation.resolution_id,
+    ) else {
+        crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal);
+        return;
+    };
+    if execute_allocation_authorized(
+        Arc::clone(&state),
+        record,
+        activity,
+        Arc::new(SystemControlSecretSource),
+        broker,
+        authority,
+        fence,
+        decision,
+        slot,
+    )
+    .await
+    .is_err()
+    {
+        let _ = crate::guard_runtime::take_raw_terminal_arguments(&state, terminal);
+        tracing::warn!("Approved terminal acquisition did not complete cleanly; inspect recovery");
+    }
 }
 
 struct AllocationAuthorization {
@@ -439,50 +597,37 @@ fn allocation_authorization(
     })
 }
 
-fn allocation_broker(
+async fn allocation_broker(
     state: &Arc<DaemonRuntimeState>,
     record: &unleash_store::TerminalAllocationRecord,
     slot: ObservationSlot,
     fence: LineageFence,
+    guard_config: Option<&unleash_store::GuardConfigRecord>,
 ) -> Result<ActionBroker, ()> {
     let c = &record.context;
     let unleash_store::TerminalAllocationScope::ProjectConfiguration {
         project_id,
         revision,
     } = c.preparation.scope;
-    let timer = Arc::new(SystemClockAndTimer::new());
-    // Le courtier du lancement est lié à la politique engagée par l'allocation (REQ-SEC-007) :
-    // construit à la révision initiale, il répond `PolicyDenied` dès qu'une politique, même
-    // standard, est posée.
-    ActionBroker::new_with_policy_snapshot(
-        state.store.config().clock.clone(),
-        timer.clone(),
-        timer,
-        state.store.config().id_generator.clone(),
-        Arc::new(HostIsolationProbe),
-        Arc::new(StrictNoneAcceptedObligationChecker),
-        Arc::new(LocalAuthorityFallbackPolicy::default()),
-        BrokerConfig {
-            current_fence: fence,
-            evaluate_timeout: std::time::Duration::from_secs(2),
-            health_check_interval: std::time::Duration::from_secs(30),
-            cache_max_entries: 1,
-            cache_ttl: std::time::Duration::ZERO,
-            canaries_to_redact: vec![],
-        },
-        Arc::new(
-            crate::broker_journal::SqliteBrokerJournal::with_terminal_observation(state, slot),
-        ),
-        InitialEffectivePolicy {
+    crate::guard_runtime::build_action_broker_for_executor(
+        crate::guard_runtime::ExecutorBrokerSpec {
+            state,
             project_id: Some(project_id),
             policy_revision: c.policy_revision,
             scope_revision: revision,
             policy_digest: c.security_policy_digest,
             isolation_mode: BrokerIsolationMode::Standard,
-            guard_mode: GuardMode::BrokerOnly,
-            lineage_fence: fence,
+            fence,
+            guard_config,
+            isolation_probe: Arc::new(HostIsolationProbe),
+            journal: Arc::new(
+                crate::broker_journal::SqliteBrokerJournal::with_terminal_observation(state, slot),
+            ),
+            canaries_to_redact: crate::guard_runtime::terminal_canary_secrets(state),
+            allow_async_approval: true,
         },
     )
+    .await
     .map_err(|_| ())
 }
 
@@ -663,7 +808,16 @@ fn launch_host_and_observe(
     dispatch: unleash_domain::DispatchId,
     launch: &HostLaunch,
 ) -> Result<unleash_store::terminal_allocations::TerminalLaunchObservation, TerminalError> {
-    let expected_host = spawn_registered_host(state, launch)?;
+    let expected_host = match spawn_registered_host(state, launch) {
+        Ok(host) => host,
+        Err(error) => {
+            crate::guard_runtime::cleanup_terminal_session_secrets(
+                state,
+                record.context.terminal_id,
+            );
+            return Err(error);
+        }
+    };
     let observation = observe_spawned_host(state, record, dispatch, launch, &expected_host)?;
     publish_launch_observation(state, &observation)?;
     Ok(observation)
@@ -722,6 +876,20 @@ fn resolve_launch_permit(
     Ok(profile)
 }
 
+struct CanaryPreSpawnGuard<'a> {
+    state: &'a DaemonRuntimeState,
+    terminal_id: unleash_domain::TerminalId,
+    armed: bool,
+}
+
+impl Drop for CanaryPreSpawnGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            crate::guard_runtime::cleanup_terminal_session_secrets(self.state, self.terminal_id);
+        }
+    }
+}
+
 fn prepare_host_launch(
     state: &Arc<DaemonRuntimeState>,
     record: &unleash_store::TerminalAllocationRecord,
@@ -730,6 +898,11 @@ fn prepare_host_launch(
 ) -> Result<HostLaunch, TerminalError> {
     let c = &record.context;
     let process = &c.preparation.process_spec;
+    let mut pre_spawn_guard = CanaryPreSpawnGuard {
+        state: state.as_ref(),
+        terminal_id: c.terminal_id,
+        armed: true,
+    };
     let base = state.store.config().data_root.join("process-hosts");
     unleash_platform::ensure_private_rendezvous_dir(&base)?;
     let runtime = base.join(c.host_id.to_string());
@@ -737,6 +910,31 @@ fn prepare_host_launch(
     let runtime = runtime.canonicalize()?;
     let secret_path = runtime.join(CONTROL_SECRET_FILENAME);
     store_control_secret(&secret_path, &secret)?;
+    let canary_strings = crate::guard_runtime::active_terminal_canary_strings(state);
+    let canaries_secret_path = if canary_strings.is_empty() {
+        None
+    } else {
+        let path = runtime.join(unleash_process_host::CANARY_SECRETS_FILENAME);
+        let refs: Vec<&str> = canary_strings.iter().map(String::as_str).collect();
+        unleash_process_host::store_canary_secrets(&path, &refs)?;
+        crate::guard_runtime::register_canary_file(state, c.terminal_id, path.clone());
+        Some(path)
+    };
+    let launch_arguments =
+        match crate::guard_runtime::take_raw_terminal_arguments(state, c.terminal_id) {
+            Some(args) => args,
+            None if process
+                .arguments
+                .iter()
+                .any(|arg| arg.contains("[REDACTED]")) =>
+            {
+                return Err(
+                    "raw terminal arguments unavailable after CLI argument redaction (fail-closed)"
+                        .into(),
+                );
+            }
+            None => process.arguments.clone(),
+        };
     let effective = explicit_environment_v1(&profile.variables, &runtime.join("child-tmp"))?;
     let expected = effective_environment_digest_v1(&effective)?;
     let spec = HostBootstrapSpec {
@@ -758,7 +956,7 @@ fn prepare_host_launch(
         worktree_id: None,
         cwd: process.cwd_canonical.clone().into(),
         program: process.program.clone(),
-        arguments: process.arguments.clone(),
+        arguments: launch_arguments,
         explicit_env: profile.variables,
         resource_kind: ResourceKind::Pty {
             rows: process.rows,
@@ -768,13 +966,14 @@ fn prepare_host_launch(
         strict_spec: None,
         isolation_profile_kind: None,
         control_secret_path: secret_path.clone(),
-        canaries_secret_path: None,
+        canaries_secret_path,
         max_segment_bytes: 65536,
         max_total_log_bytes: 1_048_576,
         max_volatile_bytes: 65536,
     };
     let bootstrap = runtime.join("bootstrap.json");
     unleash_platform::write_private_file_atomic(&bootstrap, &serde_json::to_vec(&spec)?)?;
+    pre_spawn_guard.armed = false;
     Ok(HostLaunch {
         spec,
         secret,
@@ -1095,17 +1294,179 @@ struct NewTerminalPayload {
     readiness: ProcessReadiness,
 }
 
+fn resolve_terminal_cwd_and_program(
+    primary_root_path: Option<String>,
+    requested_cwd: &str,
+    program_path: &str,
+) -> Result<String, unleash_store::StoreError> {
+    let invalid = || unleash_store::StoreError::InvalidArgument {
+        reason: None,
+        message: "Terminal request or configuration invalid".into(),
+    };
+    let root = std::path::PathBuf::from(primary_root_path.ok_or_else(invalid)?);
+    let relative = std::path::Path::new(requested_cwd);
+    if relative.as_os_str().is_empty()
+        || relative.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(invalid());
+    }
+    let canonical_root = root.canonicalize().map_err(|_| invalid())?;
+    let cwd = root.join(relative).canonicalize().map_err(|_| invalid())?;
+    if root != canonical_root
+        || !cwd.starts_with(&canonical_root)
+        || cwd != root.join(relative)
+        || !cwd.is_dir()
+    {
+        return Err(invalid());
+    }
+    let program = std::path::Path::new(program_path);
+    let metadata = std::fs::metadata(program).map_err(|_| invalid())?;
+    if !program.is_absolute()
+        || !metadata.is_file()
+        || metadata.permissions().mode() & 0o111 == 0
+        || metadata.permissions().mode() & 0o6000 != 0
+    {
+        return Err(invalid());
+    }
+    cwd.to_str().ok_or_else(invalid).map(str::to_owned)
+}
+
+fn ensure_daemon_ready_for_terminal(
+    store: &unleash_store::UnleashStore,
+) -> Result<(), unleash_store::StoreError> {
+    let invalid = || unleash_store::StoreError::InvalidArgument {
+        reason: None,
+        message: "Terminal request or configuration invalid".into(),
+    };
+    if store
+        .config()
+        .clock_uncertain
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(invalid());
+    }
+    let daemon_ready = store.read_snapshot(|conn, _| {
+        use rusqlite::OptionalExtension;
+        let mode: Option<String> = conn
+            .query_row(
+                "SELECT mode FROM daemon_state WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(mode.as_deref() == Some("ready"))
+    })?;
+    if !daemon_ready {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn prepare_new_terminal_allocation_blocking(
+    store: &unleash_store::UnleashStore,
+    terminal: unleash_domain::TerminalId,
+    project: unleash_domain::ProjectId,
+    actor: &unleash_domain::ActorId,
+    envelope: &CommandEnvelope,
+) -> Result<(bool, unleash_store::TerminalAllocationPreparation), unleash_store::StoreError> {
+    use unleash_store::TerminalAllocationPreparation;
+    use unleash_store::terminal_allocations::{
+        NormalizedTerminalProcessSpec, TerminalAllocationScope, TerminalEnvironmentRef,
+    };
+    let invalid = || unleash_store::StoreError::InvalidArgument {
+        reason: None,
+        message: "Terminal request or configuration invalid".into(),
+    };
+    if store
+        .inspect_command_receipt(actor, envelope.command_id)
+        .is_ok()
+    {
+        return store
+            .inspect_terminal_allocation_snapshot(terminal)?
+            .value
+            .map(|r| (true, r.context.preparation))
+            .ok_or_else(invalid);
+    }
+    ensure_daemon_ready_for_terminal(store)?;
+    let raw: NewTerminalPayload =
+        serde_json::from_value(serde_json::Value::Object(envelope.payload.clone()))
+            .map_err(|_| invalid())?;
+    if raw.invocation_id.is_some()
+        || raw.worktree_id.is_some()
+        || raw.reuse_policy != "reuse_compatible"
+        || raw.scope_id != project.to_string()
+        || raw.readiness.kind != "process_started"
+        || raw.arguments.len() > 128
+        || raw.arguments.iter().map(String::len).sum::<usize>() > 65536
+        || raw.arguments.iter().any(|a| a.contains('\0'))
+    {
+        return Err(invalid());
+    }
+    let configured = store.terminal_runtime_settings()?;
+    let environment = configured
+        .profiles
+        .iter()
+        .find(|p| p.profile_id == raw.environment_profile_id)
+        .ok_or_else(invalid)?;
+    let scope = store.get_project(project)?;
+    if scope.revision != raw.scope_revision {
+        return Err(invalid());
+    }
+    let mission_revision = store.read_snapshot(|conn, _| {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
+            "SELECT m.revision FROM missions m JOIN principals p ON p.principal_id=m.owner_user_id WHERE m.mission_id=?1 AND m.project_id=?2 AND m.owner_kind='user' AND m.state IN ('ready','active') AND p.actor_id=?3 AND p.principal_kind='user' AND p.state='active'",
+            rusqlite::params![raw.mission_id.to_string(), project.to_string(), actor.as_str()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .ok_or_else(invalid)
+    })?;
+    let cwd_canonical =
+        resolve_terminal_cwd_and_program(scope.primary_root_path, &raw.cwd, &raw.program)?;
+    Ok((
+        false,
+        TerminalAllocationPreparation {
+            mission_id: raw.mission_id,
+            mission_revision: unleash_domain::Revision::new(
+                u64::try_from(mission_revision).map_err(|_| invalid())?,
+            ),
+            scope: TerminalAllocationScope::ProjectConfiguration {
+                project_id: project,
+                revision: scope.revision,
+            },
+            purpose_key: raw.purpose_key,
+            process_spec: NormalizedTerminalProcessSpec {
+                program: raw.program,
+                arguments: raw.arguments,
+                requested_cwd: raw.cwd,
+                cwd_canonical,
+                environment: TerminalEnvironmentRef {
+                    profile_id: environment.profile_id.clone(),
+                    version: environment.version,
+                    digest: environment.digest()?,
+                },
+                rows: raw.pty.rows,
+                cols: raw.pty.cols,
+                readiness_timeout_ms: raw.readiness.timeout_ms,
+            },
+            auxiliary: configured.pools(),
+            lease_ttl_ms: configured.lease_ttl_ms,
+        },
+    ))
+}
+
 pub(crate) async fn prepare_acquisition(
     state: &Arc<DaemonRuntimeState>,
     session: &crate::auth::AuthenticatedSession,
     command: CommandEnvelope,
 ) -> Result<unleash_store::CommitCommandRequest, IpcError> {
-    use unleash_store::terminal_allocations::{
-        NormalizedTerminalProcessSpec, TerminalAllocationScope, TerminalEnvironmentRef,
-    };
-    use unleash_store::{
-        CallerAuthority, CallerRole, CommandMutation, TerminalAllocationPreparation,
-    };
+    use unleash_store::{CallerAuthority, CallerRole, CommandMutation};
     let bad = || {
         IpcError::new(
             ErrorCode::InvalidArgument,
@@ -1134,36 +1495,23 @@ pub(crate) async fn prepare_acquisition(
     let store = state.store.clone();
     let actor = session.actor_id.clone();
     let envelope = command.clone();
-    let preparation=tokio::task::spawn_blocking(move||->Result<TerminalAllocationPreparation,unleash_store::StoreError> {
-        let invalid=||unleash_store::StoreError::InvalidArgument {reason:None,message:"Terminal request or configuration invalid".into()};
-        if store.inspect_command_receipt(&actor,envelope.command_id).is_ok() {
-            return store.inspect_terminal_allocation_snapshot(terminal)?.value.map(|r|r.context.preparation).ok_or_else(invalid);
-        }
-        let raw:NewTerminalPayload=serde_json::from_value(serde_json::Value::Object(envelope.payload.clone())).map_err(|_|invalid())?;
-        if raw.invocation_id.is_some() || raw.worktree_id.is_some() || raw.reuse_policy!="reuse_compatible"
-            || raw.scope_id!=project.to_string() || raw.readiness.kind!="process_started"
-            || raw.arguments.len()>128 || raw.arguments.iter().map(String::len).sum::<usize>()>65536
-            || raw.arguments.iter().any(|a|a.contains('\0')) {return Err(invalid());}
-        let configured=store.terminal_runtime_settings()?;
-        let environment=configured.profiles.iter().find(|p|p.profile_id==raw.environment_profile_id).ok_or_else(invalid)?;
-        let scope=store.get_project(project)?;
-        if scope.revision!=raw.scope_revision {return Err(invalid());}
-        let mission_revision=store.read_snapshot(|conn,_| {
-            use rusqlite::OptionalExtension;
-            conn.query_row("SELECT m.revision FROM missions m JOIN principals p ON p.principal_id=m.owner_user_id WHERE m.mission_id=?1 AND m.project_id=?2 AND m.owner_kind='user' AND m.state IN ('ready','active') AND p.actor_id=?3 AND p.principal_kind='user' AND p.state='active'",rusqlite::params![raw.mission_id.to_string(),project.to_string(),actor.as_str()],|r|r.get::<_,i64>(0)).optional()?.ok_or_else(invalid)
-        })?;
-        let root=std::path::PathBuf::from(scope.primary_root_path.ok_or_else(invalid)?);
-        let relative=std::path::Path::new(&raw.cwd);
-        if relative.as_os_str().is_empty() || relative.components().any(|c|!matches!(c,std::path::Component::Normal(_)|std::path::Component::CurDir)) {return Err(invalid());}
-        let canonical_root=root.canonicalize().map_err(|_|invalid())?;
-        let cwd=root.join(relative).canonicalize().map_err(|_|invalid())?;
-        if root!=canonical_root || !cwd.starts_with(&canonical_root) || cwd!=root.join(relative) || !cwd.is_dir() {return Err(invalid());}
-        let program=std::path::Path::new(&raw.program);
-        let metadata=std::fs::metadata(program).map_err(|_|invalid())?;
-        if !program.is_absolute() || !metadata.is_file() || metadata.permissions().mode()&0o111==0 || metadata.permissions().mode()&0o6000!=0 {return Err(invalid());}
-        Ok(TerminalAllocationPreparation {mission_id:raw.mission_id,mission_revision:unleash_domain::Revision::new(u64::try_from(mission_revision).map_err(|_|invalid())?),scope:TerminalAllocationScope::ProjectConfiguration {project_id:project,revision:scope.revision},purpose_key:raw.purpose_key,
-            process_spec:NormalizedTerminalProcessSpec {program:raw.program,arguments:raw.arguments,requested_cwd:raw.cwd,cwd_canonical:cwd.to_str().ok_or_else(invalid)?.into(),environment:TerminalEnvironmentRef {profile_id:environment.profile_id.clone(),version:environment.version,digest:environment.digest()?},rows:raw.pty.rows,cols:raw.pty.cols,readiness_timeout_ms:raw.readiness.timeout_ms},auxiliary:configured.pools(),lease_ttl_ms:configured.lease_ttl_ms})
-    }).await.map_err(|_|bad())?.map_err(|e|crate::error::store_error_to_ipc_error(&e,Some(command.command_id)))?;
+    let (is_replay, preparation) = tokio::task::spawn_blocking(move || {
+        prepare_new_terminal_allocation_blocking(&store, terminal, project, &actor, &envelope)
+    })
+    .await
+    .map_err(|_| bad())?
+    .map_err(|e| crate::error::store_error_to_ipc_error(&e, Some(command.command_id)))?;
+    if !is_replay {
+        let canaries = crate::guard_runtime::active_terminal_canary_strings(state);
+        unleash_store::terminal_allocations::register_ephemeral_arg_redaction_canaries(
+            terminal, canaries,
+        );
+        crate::guard_runtime::store_raw_terminal_arguments(
+            state,
+            terminal,
+            preparation.process_spec.arguments.clone(),
+        );
+    }
     Ok(unleash_store::CommitCommandRequest {
         actor_id: session.actor_id.clone(),
         envelope: command,

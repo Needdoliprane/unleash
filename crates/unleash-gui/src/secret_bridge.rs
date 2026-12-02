@@ -16,7 +16,8 @@
 //! garantissant qu'aucun état `Completed` factice n'est jamais renvoyé sans persistance réelle.
 
 use core::fmt;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -75,7 +76,7 @@ impl NativeSecretImportSpec {
     ///
     /// # Errors
     /// Retourne [`GuiError::InvalidInput`] si un champ est vide, dépasse son plafond, contient
-    /// des caractères de contrôle ou si `max_bytes` sort de `1..=65536`.
+    /// des caractères de contrôle, une traversée de chemin (`..`) ou un secret brut.
     pub fn validate(&self) -> Result<(SecretPromptRequest, SecretRef), GuiError> {
         validate_bounded_text(
             &self.import_session_id,
@@ -83,19 +84,23 @@ impl NativeSecretImportSpec {
             MAX_SECRET_IDENTIFIER_BYTES,
             true,
         )?;
+        validate_safe_secret_identifier(&self.import_session_id, "import_session_id")?;
         validate_bounded_text(
             &self.secret_ref_id,
             "secret_ref_id",
             MAX_SECRET_IDENTIFIER_BYTES,
             true,
         )?;
+        validate_safe_secret_identifier(&self.secret_ref_id, "secret_ref_id")?;
         validate_bounded_text(
             &self.prompt_label,
             "prompt_label",
             MAX_SECRET_PROMPT_LABEL_BYTES,
             false,
         )?;
+        reject_embedded_raw_secret(&self.prompt_label, "prompt_label")?;
         validate_bounded_text(&self.purpose, "purpose", MAX_SECRET_PURPOSE_BYTES, false)?;
+        reject_embedded_raw_secret(&self.purpose, "purpose")?;
 
         let secret_ref =
             SecretRef::new(self.secret_ref_id.clone()).map_err(|err| GuiError::InvalidInput {
@@ -138,6 +143,237 @@ fn validate_bounded_text(
         });
     }
     Ok(())
+}
+
+pub(crate) fn validate_safe_secret_identifier(value: &str, field: &str) -> Result<(), GuiError> {
+    if value.chars().any(char::is_whitespace)
+        || value.contains("..")
+        || value.contains(['"', '\'', '\\'])
+    {
+        return Err(GuiError::InvalidInput {
+            detail: format!(
+                "{field} invalide (espaces, guillemets, backslash et séquences '..' interdits)"
+            ),
+        });
+    }
+    reject_embedded_raw_secret(value, field)
+}
+
+fn reject_embedded_raw_secret(value: &str, field: &str) -> Result<(), GuiError> {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let has_known_prefix = trimmed.starts_with("sk-")
+        || trimmed.starts_with("sk_live_")
+        || trimmed.starts_with("sk_test_")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("gho_")
+        || trimmed.starts_with("github_pat_")
+        || trimmed.starts_with("xoxb-")
+        || trimmed.starts_with("xoxp-")
+        || trimmed.starts_with("AIza")
+        || trimmed.starts_with("AKIA")
+        || trimmed.starts_with("ASIA")
+        || trimmed.starts_with("eyJ")
+        || lower.starts_with("bearer ")
+        || lower.starts_with("basic ");
+    let has_url_creds = trimmed.contains("://")
+        && trimmed
+            .split("://")
+            .nth(1)
+            .and_then(|after| after.split('/').next())
+            .is_some_and(|auth| auth.contains('@'));
+    let has_kv_secret = [
+        "token=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "api_key=",
+        "apikey=",
+        "authorization:",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if has_known_prefix
+        || has_url_creds
+        || has_kv_secret
+        || trimmed.to_ascii_uppercase().contains("-----BEGIN ")
+    {
+        return Err(GuiError::InvalidInput {
+            detail: format!("{field} refusé : motif de secret brut détecté"),
+        });
+    }
+    Ok(())
+}
+
+const MAX_TRACKED_IMPORT_SESSIONS: usize = 256;
+const MAX_COMPLETED_IMPORT_TOMBSTONES: usize = 16_384;
+
+#[derive(Debug, Default, Clone)]
+struct BoundImportSession {
+    bound_secret_ref_id: Option<String>,
+    expected_purpose: Option<String>,
+    in_flight: bool,
+}
+
+/// Registre borné côté hôte liant `import_session_id` à son `secret_ref_id` et son `purpose`,
+/// refusant toute session inconnue et empêchant tout rejeu d'une session déjà complétée (`REQ-SEC-003`).
+#[derive(Debug, Default)]
+pub(crate) struct SecretImportSessionRegistry {
+    sessions: BTreeMap<String, BoundImportSession>,
+    completed_sessions: BTreeSet<String>,
+}
+
+impl SecretImportSessionRegistry {
+    fn register_session_internal(
+        &mut self,
+        import_session_id: &str,
+        secret_ref_id: &str,
+        expected_purpose: Option<&str>,
+    ) -> Result<(), GuiError> {
+        validate_bounded_text(
+            import_session_id,
+            "import_session_id",
+            MAX_SECRET_IDENTIFIER_BYTES,
+            true,
+        )?;
+        validate_safe_secret_identifier(import_session_id, "import_session_id")?;
+        validate_bounded_text(
+            secret_ref_id,
+            "secret_ref_id",
+            MAX_SECRET_IDENTIFIER_BYTES,
+            true,
+        )?;
+        validate_safe_secret_identifier(secret_ref_id, "secret_ref_id")?;
+        if let Some(purpose) = expected_purpose {
+            validate_bounded_text(purpose, "purpose", MAX_SECRET_PURPOSE_BYTES, false)?;
+            reject_embedded_raw_secret(purpose, "purpose")?;
+        }
+
+        if self.completed_sessions.contains(import_session_id) {
+            return Err(GuiError::InvalidInput {
+                detail: String::from("Session d'import secrète déjà terminée : rejeu refusé"),
+            });
+        }
+
+        if !self.sessions.contains_key(import_session_id)
+            && (self.sessions.len() >= MAX_TRACKED_IMPORT_SESSIONS
+                || self.completed_sessions.len() >= MAX_COMPLETED_IMPORT_TOMBSTONES)
+        {
+            return Err(GuiError::InvalidInput {
+                detail: String::from("Capacité maximale de sessions d'import secrètes atteinte"),
+            });
+        }
+
+        let entry = self
+            .sessions
+            .entry(import_session_id.to_owned())
+            .or_default();
+        if let Some(existing) = &entry.bound_secret_ref_id
+            && existing != secret_ref_id
+        {
+            return Err(GuiError::InvalidInput {
+                detail: String::from("import_session_id déjà lié à un autre secret_ref_id"),
+            });
+        }
+        if let Some(purpose) = expected_purpose {
+            if let Some(existing) = &entry.expected_purpose
+                && existing != purpose
+            {
+                return Err(GuiError::InvalidInput {
+                    detail: String::from("purpose discordant pour import_session_id"),
+                });
+            }
+            entry.expected_purpose = Some(purpose.to_owned());
+        }
+        entry.bound_secret_ref_id = Some(secret_ref_id.to_owned());
+        Ok(())
+    }
+
+    pub(crate) fn register_binding(
+        &mut self,
+        import_session_id: &str,
+        secret_ref_id: &str,
+    ) -> Result<(), GuiError> {
+        self.register_session_internal(import_session_id, secret_ref_id, None)
+    }
+
+    pub(crate) fn register_begin_session(
+        &mut self,
+        import_session_id: &str,
+        secret_ref_id: &str,
+        expected_purpose: &str,
+    ) -> Result<(), GuiError> {
+        self.register_session_internal(import_session_id, secret_ref_id, Some(expected_purpose))
+    }
+
+    fn preflight_and_claim(&mut self, spec: &NativeSecretImportSpec) -> Result<(), GuiError> {
+        let _ = spec.validate()?;
+        if self.completed_sessions.contains(&spec.import_session_id) {
+            return Err(GuiError::InvalidInput {
+                detail: String::from("import_session_id déjà consommé : rejeu refusé"),
+            });
+        }
+        let Some(entry) = self.sessions.get_mut(&spec.import_session_id) else {
+            return Err(GuiError::InvalidInput {
+                detail: String::from(
+                    "import_session_id inconnu ou non enregistré par BeginSecretImport",
+                ),
+            });
+        };
+        if entry.in_flight {
+            return Err(GuiError::InvalidInput {
+                detail: String::from("Capture déjà en cours pour cet import_session_id"),
+            });
+        }
+        let Some(expected_ref) = &entry.bound_secret_ref_id else {
+            return Err(GuiError::InvalidInput {
+                detail: String::from(
+                    "import_session_id dépourvu de secret_ref_id lié par BeginSecretImport",
+                ),
+            });
+        };
+        if expected_ref != &spec.secret_ref_id {
+            return Err(GuiError::InvalidInput {
+                detail: String::from(
+                    "secret_ref_id divergent de la liaison BeginSecretImport de la session",
+                ),
+            });
+        }
+        if let Some(expected_purpose) = &entry.expected_purpose
+            && expected_purpose != &spec.purpose
+        {
+            return Err(GuiError::InvalidInput {
+                detail: String::from(
+                    "purpose divergent de la session BeginSecretImport enregistrée",
+                ),
+            });
+        }
+        entry.in_flight = true;
+        Ok(())
+    }
+
+    fn release_claim(&mut self, import_session_id: &str, state: Option<NativeSecretImportState>) {
+        if state == Some(NativeSecretImportState::Completed) {
+            self.sessions.remove(import_session_id);
+            self.completed_sessions.insert(import_session_id.to_owned());
+        } else if let Some(entry) = self.sessions.get_mut(import_session_id) {
+            entry.in_flight = false;
+        }
+    }
+}
+
+struct ClaimGuard {
+    registry: Arc<Mutex<SecretImportSessionRegistry>>,
+    session_id: String,
+    final_state: Option<NativeSecretImportState>,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.lock() {
+            guard.release_claim(&self.session_id, self.final_state);
+        }
+    }
 }
 
 /// État final non secret retourné à la `WebView` après exécution du pont natif.
@@ -408,10 +644,23 @@ pub async fn gui_complete_native_secret_import(
     state: tauri::State<'_, GuiAppState>,
     input: NativeSecretImportSpec,
 ) -> Result<NativeSecretImportOutcome, GuiError> {
+    let _ = input.validate()?;
+    let registry = state.secret_import_sessions();
+    {
+        let mut reg_guard = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg_guard.preflight_and_claim(&input)?;
+    }
+    let mut claim_guard = ClaimGuard {
+        registry,
+        session_id: input.import_session_id.clone(),
+        final_state: None,
+    };
     let reader = state.secret_reader();
     let keyring = state.secret_keyring();
     let prompt_lock = state.secret_prompt_lock();
-    tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         let _guard = prompt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -420,5 +669,7 @@ pub async fn gui_complete_native_secret_import(
     .await
     .map_err(|err| GuiError::SecretImport {
         detail: format!("tâche native de capture interrompue : {err}"),
-    })?
+    })??;
+    claim_guard.final_state = Some(outcome.state);
+    Ok(outcome)
 }

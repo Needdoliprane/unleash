@@ -8,10 +8,9 @@ use std::{
 use unleash_action_broker::{
     ActionBroker, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent,
     ActionProvenance, ActionSubject, AuthorityLayer, AuthorizationDecision, AuthorizationOutcome,
-    BoxFuture, BrokerConfig, EffectiveAuthority, EffectsClass, GuardMode, HostIsolationProbe,
-    InitialEffectivePolicy, IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy,
-    NormalizedResourceRef, PlatformKeyringSecretStore, ResolvedSecret, ScopeKind,
-    StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
+    BoxFuture, EffectiveAuthority, EffectsClass, HostIsolationProbe, IsolationMode,
+    IsolationRequirements, NormalizedResourceRef, PlatformKeyringSecretStore, ResolvedSecret,
+    ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{
     ActorId, CommandId, DataLocality, DispatchId, Fence, LineageFence, ModelPolicy,
@@ -289,6 +288,42 @@ async fn run(
     activity: Arc<crate::broker_activity::BrokerActivityGuard>,
     control_secrets: Arc<dyn super::ControlSecretSource>,
 ) -> Result<(), ()> {
+    let action = record.context.action_id;
+    let digest = record.context_digest;
+    let outcome = run_once(
+        Arc::clone(&state),
+        record,
+        Arc::clone(&activity),
+        control_secrets,
+    )
+    .await;
+    if outcome.is_err() {
+        let store = Arc::clone(&state.store);
+        let cursor = tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            store.dispose_undispatched_terminal_release(action, digest)
+        })
+        .await;
+        if let Ok(Ok(Some(cursor))) = cursor {
+            crate::ipc::publish_committed_events_ordered(
+                &state,
+                cursor.stream_id,
+                cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+        }
+    }
+    outcome
+}
+
+async fn run_once(
+    state: Arc<DaemonRuntimeState>,
+    record: TerminalReleaseRecord,
+    activity: Arc<crate::broker_activity::BrokerActivityGuard>,
+    control_secrets: Arc<dyn super::ControlSecretSource>,
+) -> Result<(), ()> {
     let c = &record.context;
     if c.authority_generation != state.authority_generation || c.daemon_epoch != state.daemon_epoch
     {
@@ -296,24 +331,28 @@ async fn run(
     }
     let store = Arc::clone(&state.store);
     let project = c.project_id;
+    let terminal_id = c.terminal_id;
     let policy =
         tokio::task::spawn_blocking(move || store.read_policy_summary_snapshot(Some(project)))
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?
             .value;
-    if policy.effective_isolation_mode != unleash_store::PolicyIsolationMode::Standard
-        || policy
-            .guard_config
-            .as_ref()
-            .is_some_and(|guard| guard.guard_mode != unleash_store::GuardPolicyMode::BrokerOnly)
-    {
+    if policy.effective_isolation_mode != unleash_store::PolicyIsolationMode::Standard {
         return Err(());
     }
     let authority = authority(c);
     let fence = LineageFence::new(c.authority_generation, c.daemon_epoch, Fence::new(0));
     let slot = Arc::new(Mutex::new(None));
-    let (broker, intent) = build_broker(&state, &record, &slot, &authority, fence)?;
+    let (broker, intent) = build_broker(
+        &state,
+        &record,
+        &slot,
+        &authority,
+        fence,
+        policy.guard_config.as_ref(),
+    )
+    .await?;
     let AuthorizationOutcome::Authorized(decision) = broker
         .authorize_action(intent, &authority)
         .await
@@ -346,15 +385,17 @@ async fn run(
     if receipt.state != unleash_domain::ActionState::ObservedSuccess {
         return Err(());
     }
+    crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal_id);
     Ok(())
 }
 
-fn build_broker(
+async fn build_broker(
     state: &Arc<DaemonRuntimeState>,
     record: &TerminalReleaseRecord,
     slot: &Slot,
     authority: &EffectiveAuthority,
     fence: LineageFence,
+    guard_config: Option<&unleash_store::GuardConfigRecord>,
 ) -> Result<(ActionBroker, ActionIntent), ()> {
     let c = &record.context;
     let project = c.project_id;
@@ -379,39 +420,28 @@ fn build_broker(
         secret_refs: vec![],
         provenance: ActionProvenance::EngineInternal,
     };
-    let timer = Arc::new(SystemClockAndTimer::new());
-    let broker = ActionBroker::new_with_policy_snapshot(
-        Arc::clone(&state.store.config().clock),
-        timer.clone(),
-        timer,
-        Arc::clone(&state.store.config().id_generator),
-        Arc::new(HostIsolationProbe),
-        Arc::new(StrictNoneAcceptedObligationChecker),
-        Arc::new(LocalAuthorityFallbackPolicy::default()),
-        BrokerConfig {
-            current_fence: fence,
-            evaluate_timeout: std::time::Duration::from_secs(2),
-            health_check_interval: std::time::Duration::from_secs(30),
-            cache_max_entries: 1,
-            cache_ttl: std::time::Duration::ZERO,
-            canaries_to_redact: vec![],
-        },
-        Arc::new(
-            crate::broker_journal::SqliteBrokerJournal::with_terminal_release_observation(
-                state,
-                Arc::clone(slot),
-            ),
-        ),
-        InitialEffectivePolicy {
+    let broker = crate::guard_runtime::build_action_broker_for_executor(
+        crate::guard_runtime::ExecutorBrokerSpec {
+            state,
             project_id: Some(project),
             policy_revision: c.policy_revision,
             scope_revision: c.scope_revision,
             policy_digest: c.security_policy_digest,
             isolation_mode: IsolationMode::Standard,
-            guard_mode: GuardMode::BrokerOnly,
-            lineage_fence: fence,
+            fence,
+            guard_config,
+            isolation_probe: Arc::new(HostIsolationProbe),
+            journal: Arc::new(
+                crate::broker_journal::SqliteBrokerJournal::with_terminal_release_observation(
+                    state,
+                    Arc::clone(slot),
+                ),
+            ),
+            canaries_to_redact: crate::guard_runtime::terminal_canary_secrets(state),
+            allow_async_approval: false,
         },
     )
+    .await
     .map_err(|_| ())?;
     Ok((broker, intent))
 }

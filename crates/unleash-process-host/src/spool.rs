@@ -2,11 +2,13 @@
 //! Spool de logs borné par segments avec redaction de secrets canaris, watermark durable vs
 //! octets volatils, empreintes SHA-256 et gaps explicites (`REQ-TERM-008`, `F011`).
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::thread::ThreadId;
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -89,10 +91,13 @@ impl SecretRedactor {
                 continue;
             }
             canaries.push(raw.to_vec());
-            if raw.contains(&b'\n') && !raw.windows(2).any(|w| w == b"\r\n") {
+            let has_lone_lf = raw.iter().enumerate().any(|(idx, &b)| {
+                b == b'\n' && (idx == 0 || raw.get(idx.saturating_sub(1)) != Some(&b'\r'))
+            });
+            if has_lone_lf {
                 let mut crlf = Vec::with_capacity(raw.len().saturating_add(8));
-                for &b in raw {
-                    if b == b'\n' {
+                for (idx, &b) in raw.iter().enumerate() {
+                    if b == b'\n' && (idx == 0 || raw.get(idx.saturating_sub(1)) != Some(&b'\r')) {
                         crlf.push(b'\r');
                     }
                     crlf.push(b);
@@ -116,6 +121,16 @@ impl SecretRedactor {
     #[must_use]
     pub const fn redaction_count(&self) -> u64 {
         self.redaction_count
+    }
+
+    /// Construit un clone vierge conservant uniquement les motifs canaris compilés.
+    fn clone_template(&self) -> Self {
+        Self {
+            canaries: self.canaries.clone(),
+            holdback: Vec::new(),
+            max_canary_len: self.max_canary_len,
+            redaction_count: 0,
+        }
     }
 
     /// Filtre un fragment d'octets entrant et retourne les octets sûrs immédiatement exposables.
@@ -296,7 +311,8 @@ struct SpoolInner {
     spool_dir: PathBuf,
     index_path: PathBuf,
     config: SpoolConfig,
-    redactor: SecretRedactor,
+    redactor_template: SecretRedactor,
+    stream_redactors: HashMap<ThreadId, SecretRedactor>,
     index: SpoolIndex,
     volatile_tail: Vec<u8>,
 }
@@ -372,7 +388,8 @@ impl LogSpool {
                 spool_dir: dir,
                 index_path,
                 config,
-                redactor: SecretRedactor::new(canaries),
+                redactor_template: SecretRedactor::new(canaries),
+                stream_redactors: HashMap::new(),
                 index,
                 volatile_tail: Vec::new(),
             }),
@@ -406,16 +423,33 @@ impl LogSpool {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let redacted = guard.redactor.push_chunk(raw_bytes);
-        guard.index.redaction_count = guard.redactor.redaction_count();
+        let tid = std::thread::current().id();
+        let (redacted, delta) = {
+            let inner = &mut *guard;
+            let template = &inner.redactor_template;
+            let redactor = inner
+                .stream_redactors
+                .entry(tid)
+                .or_insert_with(|| template.clone_template());
+            let before = redactor.redaction_count();
+            let redacted = redactor.push_chunk(raw_bytes);
+            let delta = redactor.redaction_count().saturating_sub(before);
+            (redacted, delta)
+        };
+        guard.index.redaction_count = guard.index.redaction_count.saturating_add(delta);
         if !redacted.is_empty() {
             guard.volatile_tail.extend_from_slice(&redacted);
         }
         seal_full_segments_locked(&mut guard)
     }
 
-    /// Vide le tampon de retenue du redacteur (en fin de flux) et synchronise durablement
-    /// tous les octets en attente sur disque (`fsync`).
+    /// Vide le tampon de retenue du redacteur du flux appelant uniquement et synchronise
+    /// durablement les octets en attente sur disque (`fsync`).
+    ///
+    /// Ne vide JAMAIS les tampons de retenue des autres threads lecteurs afin qu'un `EOF` (y compris
+    /// sur un flux `stdout` de 0 octet) ne libère pas prématurément un préfixe canari retenu sur
+    /// `stderr` (ou inversement). Pour le drainage final après jonction de tous les threads
+    /// lecteurs, utiliser [`Self::flush_all_and_sync_durable`].
     ///
     /// # Errors
     /// Retourne [`ProcessHostError`] si le scellement ou `sync_all` échoue.
@@ -424,10 +458,27 @@ impl LogSpool {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let flushed = guard.redactor.flush();
-        guard.index.redaction_count = guard.redactor.redaction_count();
-        if !flushed.is_empty() {
-            guard.volatile_tail.extend_from_slice(&flushed);
+        let tid = std::thread::current().id();
+        if let Some(redactor) = guard.stream_redactors.remove(&tid) {
+            flush_single_redactor_locked(&mut guard, redactor);
+        }
+        seal_all_pending_locked(&mut guard)?;
+        Ok(guard.index.durable_watermark_offset)
+    }
+
+    /// Vide tous les tampons de retenue restants après jonction de tous les threads lecteurs et
+    /// synchronise durablement sur disque (`fsync`).
+    ///
+    /// # Errors
+    /// Retourne [`ProcessHostError`] si le scellement ou `sync_all` échoue.
+    pub fn flush_all_and_sync_durable(&self) -> Result<u64, ProcessHostError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = std::mem::take(&mut guard.stream_redactors);
+        for (_tid, redactor) in remaining {
+            flush_single_redactor_locked(&mut guard, redactor);
         }
         seal_all_pending_locked(&mut guard)?;
         Ok(guard.index.durable_watermark_offset)
@@ -583,6 +634,22 @@ impl LogSpool {
             }
         }
         Ok(index)
+    }
+}
+
+impl Drop for LogSpool {
+    fn drop(&mut self) {
+        let _ = self.flush_all_and_sync_durable();
+    }
+}
+
+fn flush_single_redactor_locked(guard: &mut SpoolInner, mut redactor: SecretRedactor) {
+    let before = redactor.redaction_count();
+    let flushed = redactor.flush();
+    let delta = redactor.redaction_count().saturating_sub(before);
+    guard.index.redaction_count = guard.index.redaction_count.saturating_add(delta);
+    if !flushed.is_empty() {
+        guard.volatile_tail.extend_from_slice(&flushed);
     }
 }
 
@@ -821,5 +888,144 @@ mod tests {
             proptest::prop_assert!(text.contains("[REDACTED]"));
             proptest::prop_assert!(redactor.redaction_count() >= 1);
         }
+    }
+
+    #[test]
+    fn spool_isolates_concurrent_stdout_and_stderr_redactors_and_independent_eofs() {
+        let dir = local_test_dir("ph-spool-dual-stream").unwrap();
+        let spool_dir = dir.path().join("spool");
+        let cfg = SpoolConfig {
+            max_segment_bytes: 256,
+            max_total_bytes: 4096,
+            max_volatile_bytes: 256,
+        };
+        let canary = "CANARY_DUAL_STREAM_SECRET_999";
+        let spool = std::sync::Arc::new(
+            LogSpool::open(&spool_dir, cfg, &[SecretString::from(canary.to_owned())]).unwrap(),
+        );
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let sp_out = std::sync::Arc::clone(&spool);
+        let bar_out = std::sync::Arc::clone(&barrier);
+        let t_out = std::thread::spawn(move || {
+            sp_out.append_raw_chunk(b"out-prefix:").unwrap();
+            sp_out.append_raw_chunk(b"CANARY_DUAL_").unwrap();
+            bar_out.wait();
+            // Stdout sends a normal line then reaches EOF while stderr still holds a partial canary!
+            sp_out.append_raw_chunk(b"ok\n").unwrap();
+            sp_out.flush_and_sync_durable().unwrap();
+        });
+
+        let sp_err = std::sync::Arc::clone(&spool);
+        let bar_err = std::sync::Arc::clone(&barrier);
+        let t_err = std::thread::spawn(move || {
+            sp_err.append_raw_chunk(b"err-start:CANARY_DUAL_").unwrap();
+            bar_err.wait();
+            // Let stdout interleave + flush first; stderr completes its canary byte-by-byte afterwards
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            for &b in b"STREAM_SECRET_999:tail\n" {
+                sp_err.append_raw_chunk(&[b]).unwrap();
+            }
+            sp_err.flush_and_sync_durable().unwrap();
+        });
+
+        t_out.join().unwrap();
+        t_err.join().unwrap();
+        spool.flush_all_and_sync_durable().unwrap();
+
+        let read = spool.read_log(0, 8192, false).unwrap();
+        let bytes: Vec<u8> = read
+            .segments
+            .into_iter()
+            .flat_map(|s| s.bytes.into_iter())
+            .collect();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains(canary),
+            "dual-stream spool leaked complete canary: {text}"
+        );
+        assert!(
+            !text.contains("CANARY_DUAL_STREAM"),
+            "dual-stream spool leaked partial canary holdback on premature flush: {text}"
+        );
+        assert!(text.contains("[REDACTED]:tail"));
+    }
+
+    #[test]
+    fn spool_zero_byte_stdout_eof_does_not_flush_stderr_holdback() {
+        let dir = local_test_dir("ph-spool-zero-stdout").unwrap();
+        let spool_dir = dir.path().join("spool");
+        let cfg = SpoolConfig {
+            max_segment_bytes: 256,
+            max_total_bytes: 4096,
+            max_volatile_bytes: 256,
+        };
+        let canary = "CANARY_ZERO_BYTE_STDOUT_EOF_999";
+        let spool = std::sync::Arc::new(
+            LogSpool::open(&spool_dir, cfg, &[SecretString::from(canary.to_owned())]).unwrap(),
+        );
+
+        let bar = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bar_err_done = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        let sp_err = std::sync::Arc::clone(&spool);
+        let b_err = std::sync::Arc::clone(&bar);
+        let b_err_done = std::sync::Arc::clone(&bar_err_done);
+        let t_err = std::thread::spawn(move || {
+            // Write prefix of canary on stderr so stderr holds back "CANARY_ZERO_BYTE_"
+            sp_err.append_raw_chunk(b"err:CANARY_ZERO_BYTE_").unwrap();
+            b_err.wait();
+            // Wait until zero-byte stdout thread has hit EOF and flushed on its thread!
+            b_err_done.wait();
+            sp_err.append_raw_chunk(b"STDOUT_EOF_999:end\n").unwrap();
+            sp_err.flush_and_sync_durable().unwrap();
+        });
+
+        let sp_out = std::sync::Arc::clone(&spool);
+        let b_out = std::sync::Arc::clone(&bar);
+        let t_out = std::thread::spawn(move || {
+            b_out.wait();
+            // Zero bytes ever written on stdout before EOF! Must NOT flush stderr holdback!
+            sp_out.flush_and_sync_durable().unwrap();
+        });
+
+        t_out.join().unwrap();
+        // Verify BEFORE stderr completes that partial canary holdback has NOT been leaked!
+        let mid_read = spool.read_log(0, 8192, false).unwrap();
+        let mid_bytes: Vec<u8> = mid_read
+            .segments
+            .into_iter()
+            .flat_map(|s| s.bytes.into_iter())
+            .collect();
+        let mid_text = String::from_utf8_lossy(&mid_bytes);
+        assert!(
+            !mid_text.contains("CANARY_ZERO_BYTE_"),
+            "zero-byte stdout EOF prematurely flushed stderr holdback: {mid_text}"
+        );
+        assert_eq!(mid_text, "err:");
+
+        bar_err_done.wait();
+        t_err.join().unwrap();
+        spool.flush_all_and_sync_durable().unwrap();
+
+        let final_read = spool.read_log(0, 8192, false).unwrap();
+        let final_bytes: Vec<u8> = final_read
+            .segments
+            .into_iter()
+            .flat_map(|s| s.bytes.into_iter())
+            .collect();
+        let final_text = String::from_utf8_lossy(&final_bytes);
+        assert!(!final_text.contains("CANARY_ZERO_BYTE_"));
+        assert!(!final_text.contains("STDOUT_EOF_999"));
+        assert_eq!(final_text, "err:[REDACTED]:end\n");
+    }
+
+    #[test]
+    fn redactor_normalizes_lone_lf_mixed_with_crlf_under_pty_onlcr() {
+        let canary = SecretString::from("hdr\r\nmid\nfoot".to_owned());
+        let mut redactor = SecretRedactor::new(&[canary]);
+        let mut out = redactor.push_chunk(b"pty hdr\r\nmid\r\nfoot done");
+        out.extend_from_slice(&redactor.flush());
+        assert_eq!(String::from_utf8_lossy(&out), "pty [REDACTED] done");
     }
 }

@@ -21,8 +21,7 @@ use crate::{
     AggregateKind, BrokerAuthorizationDecision, BrokerCause, BrokerEvaluation, BrokerExecutor,
     BrokerIntent, BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest, CallerAuthority,
     CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow, EventAppendSpec,
-    GuardPolicyMode, GuardTransport, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
-    WriteCriticality,
+    StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
     commands::{classify_command_replay, ensure_scope_not_frozen_tx, read_daemon_state_conn},
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx, require_security_admin},
 };
@@ -551,20 +550,12 @@ impl ServiceLaunchPhaseAccess {
     ) -> Result<(), StoreError> {
         self.validate_intent(intent)?;
         let policy = crate::policies_secrets::read_policy_summary_conn(tx, intent.project_id)?;
-        let external_guard = policy.guard_config.is_some_and(|guard| {
-            guard.guard_mode != GuardPolicyMode::BrokerOnly
-                || guard.endpoint.is_some()
-                || guard.transport != GuardTransport::None
-                || guard.secret_ref_id.is_some()
-                || guard.fallback_policy_ref.is_some()
-        });
-        if decision.executor != BrokerExecutor::Unleash
-            || !decision.applied_obligations.is_empty()
-            || decision.fallback_policy_ref.is_some()
-            || external_guard
+        if decision.executor != BrokerExecutor::Unleash || !decision.applied_obligations.is_empty()
         {
             return Err(invalid("service launch executor profile is not qualified"));
         }
+        crate::broker_writer::validate_guard_for_executor_dispatch(intent, &policy, decision)
+            .map_err(|_| invalid("service launch executor profile is not qualified"))?;
         Ok(())
     }
 }

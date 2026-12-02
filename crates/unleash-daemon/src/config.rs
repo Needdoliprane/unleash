@@ -124,8 +124,13 @@ pub struct DaemonConfig {
     /// fixent. Le produit valide les fournisseurs distants avec le magasin de la plateforme.
     pub provider_fixture_tls_roots: Vec<Vec<u8>>,
     /// Coffre des secrets fournisseurs ; le courtier seul le résout, au dispatch autorisé.
-    /// Le défaut refuse tout accès tant qu'un coffre OS n'est pas qualifié (REQ-SEC-003).
+    /// Le défaut refuse tout accès tant qu'un coffre OS n'est pas qualifié (`REQ-SEC-003`).
     pub provider_keyring: Arc<dyn unleash_platform::KeyringPort>,
+    /// Autorise `http://` sur loopback explicite pour l'adaptateur AI-Guard
+    /// (tests d'intégration locaux uniquement ; défaut `false`, HTTPS exigé sinon).
+    pub allow_loopback_http_guard: bool,
+    /// Secrets canaris additionnels à expurger des journaux terminal et à transmettre via `canaries.secret` (`SEC-001`).
+    pub terminal_canary_secrets: Vec<unleash_platform::keyring::SecretString>,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -167,6 +172,8 @@ impl Default for DaemonConfig {
             provider_keyring: Arc::new(unleash_platform::UnavailableOsKeyring::new(
                 "Coffre fournisseur du daemon non qualifié",
             )),
+            allow_loopback_http_guard: false,
+            terminal_canary_secrets: Vec::new(),
         }
     }
 }

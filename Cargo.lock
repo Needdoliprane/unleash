@@ -6214,6 +6214,7 @@ dependencies = [
  "unleash-cli",
  "unleash-client",
  "unleash-domain",
+ "unleash-guard-adapter",
  "unleash-gui",
  "unleash-harness",
  "unleash-model-router",

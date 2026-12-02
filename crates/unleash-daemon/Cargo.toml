@@ -29,6 +29,7 @@ unleash-scheduler.workspace = true
 unleash-agent-worker.workspace = true
 unleash-browser.workspace = true
 unleash-action-broker.workspace = true
+unleash-guard-adapter.workspace = true
 unleash-process-host.workspace = true
 rusqlite.workspace = true
 tokio = { workspace = true, features = ["process"] }

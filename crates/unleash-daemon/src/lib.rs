@@ -41,6 +41,7 @@ pub mod executors;
 mod git_inspector;
 #[cfg(test)]
 mod git_ref_adoption;
+mod guard_runtime;
 pub mod ipc;
 mod managed_workers;
 mod prepare_integration_service;

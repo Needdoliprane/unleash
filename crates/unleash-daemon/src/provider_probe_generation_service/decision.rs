@@ -8,25 +8,19 @@ use super::{GenerationActivity, GenerationRoute, GenerationTransport};
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use unleash_action_broker::guard_port::{
-    DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS,
-};
 use unleash_action_broker::journal::PendingAuthorization;
 use unleash_action_broker::{
-    ActionBroker, ActionBrokerError, ActionIntent, AuthorityLayer, AuthorizationDecision,
-    AuthorizationEvaluation, AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry,
-    BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, GuardMode,
-    HostIsolationProbe, InitialEffectivePolicy, IsolationMode, LocalAuthorityFallbackPolicy,
-    NONE_ACCEPTED_PROFILE_ID, NormalizedResourceRef, ObservationCause, PlatformKeyringSecretStore,
-    ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
+    ActionBrokerError, ActionIntent, AuthorityLayer, AuthorizationDecision,
+    AuthorizationEvaluation, AuthorizationOutcome, BoxFuture, BrokerJournalEntry,
+    BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, HostIsolationProbe,
+    IsolationMode, NormalizedResourceRef, ObservationCause, PlatformKeyringSecretStore, ScopeKind,
     compute_effective_authority,
 };
 #[cfg(test)]
 use unleash_action_broker::{
     ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ResolvedSecret,
 };
-use unleash_domain::{ActionId, ActionState, AuthorizationEvaluationId, Revision, Sha256Digest};
+use unleash_domain::{ActionId, ActionState, Revision, Sha256Digest};
 use unleash_model_router::{
     connect_transport::OwnedLoopbackPeer,
     ollama::OllamaOutcome,
@@ -47,10 +41,10 @@ use unleash_protocol::provider_probe::{
 use unleash_protocol::{CommandEnvelope, EventCursor, canonical_sha256};
 use unleash_store::{
     AdmissionCommit, BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest,
-    CallerAuthority, GuardPolicyMode, GuardTransport, ManagedGenerationAdmission,
-    ManagedGenerationAuthorizing, ManagedGenerationDispatchPermit, ManagedGenerationObservation,
-    PROVIDER_PROBE_VERB, PolicyIsolationMode, RemoteGenerationAdmission,
-    RemoteGenerationPreDispatchRefusalReason, StoreError, UnleashStore,
+    CallerAuthority, GuardConfigRecord, ManagedGenerationAdmission, ManagedGenerationAuthorizing,
+    ManagedGenerationDispatchPermit, ManagedGenerationObservation, PROVIDER_PROBE_VERB,
+    PolicyIsolationMode, RemoteGenerationAdmission, RemoteGenerationPreDispatchRefusalReason,
+    StoreError, UnleashStore,
 };
 use uuid::Uuid;
 
@@ -69,11 +63,6 @@ pub(super) enum GenerationDecisionError {
     Transport(#[from] OllamaChatError),
     #[error(transparent)]
     Probe(#[from] ProbeTransportError),
-    #[error("generation action {action_id} awaits approval (evaluation {evaluation_id})")]
-    ApprovalRequired {
-        action_id: ActionId,
-        evaluation_id: AuthorizationEvaluationId,
-    },
 }
 
 /// Admission retenue par l'exécuteur, avec la méthode de placement de la sonde.
@@ -169,9 +158,7 @@ pub(super) async fn continue_staged_generation(
     };
     let outcome =
         authorize_and_execute(state, activity.clone(), Arc::clone(&writer), transport).await;
-    if let Err(error) = &outcome
-        && !matches!(error, GenerationDecisionError::ApprovalRequired { .. })
-    {
+    if let Err(error) = &outcome {
         dispose_remote_writer_pre_dispatch(state, &activity, &writer, error).await;
     }
     outcome
@@ -271,8 +258,8 @@ async fn authorize_and_execute(
         }
         .into());
     }
-    let policy = initial_policy(original)?;
-    let authority = effective_authority(original, &intent, policy.isolation_mode)?;
+    let (isolation_mode, policy_digest, guard_config) = generation_policy_snapshot(original);
+    let authority = effective_authority(original, &intent, isolation_mode)?;
     let evaluation = original.evaluation();
     let journal = Arc::new(GenerationDecisionJournal {
         state: Arc::clone(state),
@@ -287,40 +274,34 @@ async fn authorize_and_execute(
         },
     });
     let store = &state.store;
-    let timer = Arc::new(SystemClockAndTimer::new());
-    let broker = ActionBroker::new_with_policy_snapshot(
-        Arc::clone(&store.config().clock),
-        timer.clone(),
-        timer,
-        Arc::clone(&store.config().id_generator),
-        Arc::new(HostIsolationProbe),
-        Arc::new(StrictNoneAcceptedObligationChecker),
-        Arc::new(LocalAuthorityFallbackPolicy::default()),
-        BrokerConfig {
-            current_fence: fence,
-            evaluate_timeout: Duration::from_millis(DEFAULT_EVALUATE_TIMEOUT_MS),
-            health_check_interval: Duration::from_millis(DEFAULT_HEALTH_CHECK_INTERVAL_MS),
-            cache_max_entries: 1,
-            cache_ttl: Duration::ZERO,
-            canaries_to_redact: vec![],
+    let broker = crate::guard_runtime::build_action_broker_for_executor(
+        crate::guard_runtime::ExecutorBrokerSpec {
+            state,
+            project_id: intent.project_id,
+            policy_revision: intent.policy_revision,
+            scope_revision: intent.scope_revision,
+            policy_digest,
+            isolation_mode,
+            fence,
+            guard_config,
+            isolation_probe: Arc::new(HostIsolationProbe),
+            journal,
+            canaries_to_redact: Vec::new(),
+            allow_async_approval: false,
         },
-        journal,
-        policy,
-    )?;
+    )
+    .await?;
     let decision = match broker.authorize_action(intent, &authority).await? {
         AuthorizationOutcome::Authorized(decision) => {
             writer.mark_authorized();
             decision
         }
-        AuthorizationOutcome::ApprovalRequired {
-            action_id,
-            evaluation_id,
-            ..
-        } => {
-            return Err(GenerationDecisionError::ApprovalRequired {
-                action_id,
-                evaluation_id,
-            });
+        AuthorizationOutcome::ApprovalRequired { .. } => {
+            return Err(ActionBrokerError::GuardApprovalUnsupported {
+                reason: "La génération de sonde ne prend pas en charge l'approbation asynchrone"
+                    .into(),
+            }
+            .into());
         }
     };
     // Pour une sonde managée, un échec générique laisse l'admission tenue pour réconciliation ;
@@ -531,35 +512,19 @@ async fn publish_cursor(state: &DaemonRuntimeState, cursor: EventCursor) {
         .await;
 }
 
-fn initial_policy(
+fn generation_policy_snapshot(
     original: &ManagedGenerationAuthorizing,
-) -> Result<InitialEffectivePolicy, ActionBrokerError> {
+) -> (IsolationMode, Sha256Digest, Option<&GuardConfigRecord>) {
     let policy = original.policy();
-    let intent = original.intent();
-    if let Some(guard) = &policy.guard_config
-        && (guard.guard_mode != GuardPolicyMode::BrokerOnly
-            || guard.endpoint.is_some()
-            || guard.transport != GuardTransport::None
-            || guard.secret_ref_id.is_some()
-            || guard.fallback_policy_ref.is_some()
-            || guard.guard_mapping_profile != NONE_ACCEPTED_PROFILE_ID)
-    {
-        return Err(ActionBrokerError::GuardUnavailable {
-            reason: "Managed generation requires a qualified Guard port".into(),
-        });
-    }
-    Ok(InitialEffectivePolicy {
-        project_id: intent.project_id,
-        policy_revision: intent.policy_revision,
-        scope_revision: intent.scope_revision,
-        policy_digest: original.probe().context.security_policy_digest,
-        isolation_mode: match policy.effective_isolation_mode {
-            PolicyIsolationMode::Standard => IsolationMode::Standard,
-            PolicyIsolationMode::Strict => IsolationMode::Strict,
-        },
-        guard_mode: GuardMode::BrokerOnly,
-        lineage_fence: intent.lineage_fence,
-    })
+    let isolation_mode = match policy.effective_isolation_mode {
+        PolicyIsolationMode::Standard => IsolationMode::Standard,
+        PolicyIsolationMode::Strict => IsolationMode::Strict,
+    };
+    (
+        isolation_mode,
+        original.probe().context.security_policy_digest,
+        policy.guard_config.as_ref(),
+    )
 }
 
 fn effective_authority(

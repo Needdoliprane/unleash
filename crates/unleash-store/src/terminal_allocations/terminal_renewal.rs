@@ -318,11 +318,9 @@ pub(super) fn validate_policy_for_held_control(
             "the held terminal cannot enforce strict isolation for this operation",
         ));
     }
-    if summary
-        .guard_config
-        .as_ref()
-        .is_some_and(|guard| guard.guard_mode != crate::GuardPolicyMode::BrokerOnly)
-    {
+    if summary.guard_config.as_ref().is_some_and(|guard| {
+        crate::broker_writer::validate_external_guard_config_qualified(guard).is_err()
+    }) {
         return Err(denied(
             ReasonCode::GuardUnavailable,
             "no qualified Guard port for this held terminal operation",
@@ -555,6 +553,17 @@ impl UnleashStore {
             Ok(crate::SnapshotProjection {value,cursor:unleash_protocol::EventCursor::new(d.stream_id,
                 unleash_domain::Sequence::new(u64::try_from(high).map_err(|_|invalid("terminal renewal watermark invalid"))?))})
         })
+    }
+
+    /// Inspect one accepted renewal or resize intention by `action_id`, never dispatching it.
+    ///
+    /// # Errors
+    /// Returns storage or integrity errors; absent intentions return `Ok(None)`.
+    pub fn inspect_terminal_renewal_action(
+        &self,
+        action: ActionId,
+    ) -> Result<Option<TerminalRenewalRecord>, StoreError> {
+        self.read_snapshot(|conn, _| read_renewal_conn(conn, action))
     }
 }
 
