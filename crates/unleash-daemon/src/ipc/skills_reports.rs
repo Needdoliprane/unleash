@@ -10790,7 +10790,7 @@ fn collect_unsatisfied_truth_requirements(
     spec: &ResolvedTruthSpec,
     verdict: JudgmentVerdict,
     all_claims_empty: bool,
-    satisfied_preds: &BTreeSet<ExactRef>,
+    satisfied_preds: &[PredicateRef],
     acc: &mut TruthScoreAccum,
 ) {
     for req_pred in &spec.predicates {
