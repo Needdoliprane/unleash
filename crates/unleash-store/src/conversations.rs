@@ -858,7 +858,7 @@ impl UnleashStore {
         let command_digest = compute_request_command_digest("ReviseGoal", &req)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
-            tx_revise_goal(tx, &config, now_ms, req, command_digest, policy)
+            tx_revise_goal(tx, &config, now_ms, &req, command_digest, policy)
         })
     }
 
@@ -1410,7 +1410,7 @@ fn tx_revise_goal(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now_ms: TimestampMs,
-    req: ReviseGoalRequest,
+    req: &ReviseGoalRequest,
     command_digest: Sha256Digest,
     policy: &dyn crate::decisions::DecisionProgressPolicyPort,
 ) -> Result<ReviseGoalResult, StoreError> {
