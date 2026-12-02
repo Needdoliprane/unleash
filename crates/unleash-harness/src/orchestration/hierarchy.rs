@@ -893,22 +893,32 @@ mod tests {
         let reparent_under_n1 = check(&HierarchyMutation::ReparentAgent {
             agent: &n0_proj,
             new_parent_id: id(200),
-            ancestor_chain: &[n1_proj.clone(), n2_proj, n2_global],
+            ancestor_chain: &[n1_proj, n2_proj.clone(), n2_global.clone()],
             descendant_max_depth: 0,
             child_levels: &[],
         })
         .unwrap();
         assert_eq!(reparent_under_n1.depth, 3);
 
+        let project_n2_under_global = check(&HierarchyMutation::ReparentAgent {
+            agent: &n2_proj,
+            new_parent_id: id(1),
+            ancestor_chain: &[n2_global],
+            descendant_max_depth: 2,
+            child_levels: &[AgentLevel::NPlus1],
+        })
+        .unwrap();
+        assert_eq!(project_n2_under_global.depth, 1);
+
         // Two project-scoped N+2 agents stacked directly remains forbidden.
         let n2_other_proj = node(101, AgentLevel::NPlus2, None, Some(proj));
         let n1_under_stacked = node(201, AgentLevel::NPlus1, Some(101), Some(proj));
         let stacked = check(&HierarchyMutation::ReparentAgent {
-            agent: &n1_proj,
+            agent: &n2_proj,
             new_parent_id: id(101),
             ancestor_chain: &[n2_other_proj],
-            descendant_max_depth: 1,
-            child_levels: &[AgentLevel::N],
+            descendant_max_depth: 0,
+            child_levels: &[],
         });
         assert!(matches!(
             stacked,
