@@ -11,6 +11,8 @@
     reason = "Tests d'intégration F019 : fixtures et assertions explicites"
 )]
 
+use std::fmt::Write;
+
 use jsonschema::Draft;
 use serde_json::{Value, json};
 use unleash_domain::{ModelPolicy, ReconcileOutcome, Sha256Digest};
@@ -3288,7 +3290,7 @@ fn action_json(id: &str, op: &str, scope: &str) -> Value {
     })
 }
 
-fn replay_v1_2_workflow(wf_id: &str, max_steps: u64, body: Value, completion_path: &str) -> Value {
+fn replay_v1_2_workflow(wf_id: &str, max_steps: u64, body: &Value, completion_path: &str) -> Value {
     json!({
         "schema_version": "unleash.workflow.v1.2",
         "workflow_id": wf_id,
@@ -3327,7 +3329,7 @@ fn t_auto02_for_each_composite_ast_and_nested_wrappers() {
     let seq_doc = replay_v1_2_workflow(
         "fixture.auto02-seq",
         50,
-        json!({
+        &json!({
             "id": "rows",
             "kind": "for_each",
             "items": { "source": "path", "path": "/input/rows" },
@@ -3445,7 +3447,7 @@ fn t_auto02_for_each_composite_ast_and_nested_wrappers() {
     let choice_par_doc = replay_v1_2_workflow(
         "fixture.auto02-choice-par",
         50,
-        json!({
+        &json!({
             "id": "rows",
             "kind": "for_each",
             "items": { "source": "path", "path": "/input/rows" },
@@ -3503,7 +3505,7 @@ fn t_auto02_for_each_composite_ast_and_nested_wrappers() {
     let wrapped_doc = replay_v1_2_workflow(
         "fixture.auto02-wrapped",
         50,
-        json!({
+        &json!({
             "id": "outer-seq",
             "kind": "sequence",
             "steps": [
@@ -3548,7 +3550,7 @@ fn t_auto02_for_each_composite_ast_and_nested_wrappers() {
     let nested_fe_doc = replay_v1_2_workflow(
         "fixture.auto02-nested-fe",
         100,
-        json!({
+        &json!({
             "id": "outer-loop",
             "kind": "for_each",
             "items": { "source": "path", "path": "/input/rows" },
@@ -3597,8 +3599,8 @@ fn t_auto03_semicolon_and_comma_replay_rows_produce_identical_dry_run_and_bounds
         let mut comma_csv = String::from("row_id,sku\n");
         let mut semi_csv = String::from("row_id;sku\n");
         for i in 0..count {
-            comma_csv.push_str(&format!("r{i},SKU-{i}\n"));
-            semi_csv.push_str(&format!("r{i};SKU-{i}\n"));
+            let _ = writeln!(comma_csv, "r{i},SKU-{i}");
+            let _ = writeln!(semi_csv, "r{i};SKU-{i}");
         }
 
         let comma_report = evaluate_automation_for_publication(&AutomationEvaluationRequest {
