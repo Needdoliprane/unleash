@@ -34,15 +34,14 @@ pub use bootstrap::{
 pub use client::AifmHttpClient;
 pub use config::{
     AifmBootstrapConfig, DEFAULT_MIN_FREE_BYTES, DaemonBootstrapCoordinates,
-    InstallationTrustConfig, LoadedTrustMaterial, MissionCoordinates,
-    ValidatedAifmBootstrapConfig,
+    InstallationTrustConfig, LoadedTrustMaterial, MissionCoordinates, ValidatedAifmBootstrapConfig,
 };
 pub use error::BootstrapError;
 pub use wire::{
-    AppliedWorkflowReport, ManifestMission, ManifestWorkflow, MAX_MANIFEST_BYTES,
-    MAX_RECEIPT_BYTES, MAX_REQUEST_BYTES, MAX_WORKFLOW_BYTES, SCHEMA_ACK_READ_REQUEST_V1,
+    AppliedWorkflowReport, MAX_MANIFEST_BYTES, MAX_RECEIPT_BYTES, MAX_REQUEST_BYTES,
+    MAX_WORKFLOW_BYTES, ManifestMission, ManifestWorkflow, SCHEMA_ACK_READ_REQUEST_V1,
     SCHEMA_ACK_RECEIPT_V1, SCHEMA_ACK_REQUEST_V1, SCHEMA_ERROR_V1, SCHEMA_MANIFEST_V1,
-    SCHEMA_MISSION_REQUEST_V1, ServerVerifiedReceipt, VerifiedAssignment,
-    VerifiedWorkloadIdentity, WorkerAcknowledgementReadRequest, WorkerAcknowledgementReceipt,
-    WorkerAcknowledgementRequest, WorkerMissionError, WorkerMissionManifest, WorkerMissionRequest,
+    SCHEMA_MISSION_REQUEST_V1, ServerVerifiedReceipt, VerifiedAssignment, VerifiedWorkloadIdentity,
+    WorkerAcknowledgementReadRequest, WorkerAcknowledgementReceipt, WorkerAcknowledgementRequest,
+    WorkerMissionError, WorkerMissionManifest, WorkerMissionRequest,
 };

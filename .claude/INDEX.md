@@ -189,6 +189,12 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 
 ## examples
 
+- [examples/aifm-worker-acknowledgement-read.json](examples/aifm-worker-acknowledgement-read.json)
+- [examples/aifm-worker-acknowledgement-request.json](examples/aifm-worker-acknowledgement-request.json)
+- [examples/aifm-worker-acknowledgement.json](examples/aifm-worker-acknowledgement.json)
+- [examples/aifm-worker-mission-error.json](examples/aifm-worker-mission-error.json)
+- [examples/aifm-worker-mission-request.json](examples/aifm-worker-mission-request.json)
+- [examples/aifm-worker-mission.json](examples/aifm-worker-mission.json)
 - [examples/automation-observation.json](examples/automation-observation.json)
 - [examples/automation-reconciliation-workflow.json](examples/automation-reconciliation-workflow.json)
 - [examples/automation-rows-workflow.json](examples/automation-rows-workflow.json)

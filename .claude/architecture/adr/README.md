@@ -41,7 +41,7 @@ Une supersession conserve l’ADR ancien et pointe vers le nouveau. Toutes les q
 
 ## Proposition du 2 décembre 2026
 
-- [ADR-24](ADR-24-aifm-worker-pull.md) fixe le bootstrap opt-in des workers éphémères depuis AIFM C12 sans dépendance obligatoire et sans démarrage métier préalable.
+- [ADR-24](ADR-24-aifm-worker-pull.md) fixe le bootstrap opt-in des workers éphémères depuis AIFM C12 sans dépendance obligatoire (produit autonome par défaut), la séparation stricte entre configuration de confiance et contenu de mission, l'épinglage `abc@7`/`abc@8` et zéro démarrage métier préalable.
 
 ## Décisions R6
 

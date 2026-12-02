@@ -24,9 +24,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::BootstrapError;
-use crate::wire::{
-    parse_canonical_uuid, parse_prefixed_sha256, validate_git_revision_40,
-};
+use crate::wire::{parse_canonical_uuid, parse_prefixed_sha256, validate_git_revision_40};
 
 /// Seuil minimal par défaut d'espace disque libre exigé sur `data_root` (`1 GiB`).
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 1_073_741_824;
@@ -247,7 +245,30 @@ impl AifmBootstrapConfig {
     ///
     /// # Errors
     /// Retourne [`BootstrapError`] dès la première violation de sécurité ou précondition locale.
-    pub fn validate_and_load(&self) -> Result<(ValidatedAifmBootstrapConfig, LoadedTrustMaterial), BootstrapError> {
+    pub fn validate_and_load(
+        &self,
+    ) -> Result<(ValidatedAifmBootstrapConfig, LoadedTrustMaterial), BootstrapError> {
+        let trust = self.validate_trust_config()?;
+        let min_free_bytes = self.validate_local_coordinates()?;
+        let material = self.load_trust_material()?;
+
+        let validated = ValidatedAifmBootstrapConfig {
+            trust,
+            mission: MissionCoordinates {
+                mission_id: self.mission_id,
+                attempt_id: self.attempt_id,
+            },
+            daemon: DaemonBootstrapCoordinates {
+                rendezvous_dir: self.rendezvous_dir.clone(),
+                data_root: self.data_root.clone(),
+                state_file_path: self.state_file_path.clone(),
+                min_free_bytes,
+            },
+        };
+        Ok((validated, material))
+    }
+
+    fn validate_trust_config(&self) -> Result<InstallationTrustConfig, BootstrapError> {
         if let Some(ref version) = self.schema_version
             && version != SCHEMA_BOOTSTRAP_CONFIG_V1
         {
@@ -293,8 +314,24 @@ impl AifmBootstrapConfig {
                     reason: format!("expected_image_digest invalide : {err}"),
                 }
             })?;
-        let unleash_revision = resolve_and_validate_unleash_revision(self.unleash_revision.as_deref())?;
+        let unleash_revision =
+            resolve_and_validate_unleash_revision(self.unleash_revision.as_deref())?;
 
+        Ok(InstallationTrustConfig {
+            base_origin,
+            allowed_bootstrap_origins: allowlist,
+            server_ca_pem_path: self.server_ca_pem_path.clone(),
+            client_cert_pem_path: self.client_cert_pem_path.clone(),
+            client_key_pem_path: self.client_key_pem_path.clone(),
+            bearer_token_path: self.bearer_token_path.clone(),
+            expected_installation_id: self.expected_installation_id,
+            expected_policy_digest,
+            expected_image_digest,
+            unleash_revision,
+        })
+    }
+
+    fn validate_local_coordinates(&self) -> Result<u64, BootstrapError> {
         for path in [
             &self.server_ca_pem_path,
             &self.client_cert_pem_path,
@@ -320,7 +357,10 @@ impl AifmBootstrapConfig {
 
         qualify_data_root(&self.data_root, min_free_bytes)?;
         validate_rendezvous_dir(&self.rendezvous_dir)?;
+        Ok(min_free_bytes)
+    }
 
+    fn load_trust_material(&self) -> Result<LoadedTrustMaterial, BootstrapError> {
         let server_ca_pem =
             read_bounded_bytes_file(&self.server_ca_pem_path, MAX_PEM_FILE_BYTES, "read_ca_pem")?;
         let cert_pem = Zeroizing::new(read_bounded_bytes_file(
@@ -340,36 +380,11 @@ impl AifmBootstrapConfig {
             None => None,
         };
 
-        let validated = ValidatedAifmBootstrapConfig {
-            trust: InstallationTrustConfig {
-                base_origin,
-                allowed_bootstrap_origins: allowlist,
-                server_ca_pem_path: self.server_ca_pem_path.clone(),
-                client_cert_pem_path: self.client_cert_pem_path.clone(),
-                client_key_pem_path: self.client_key_pem_path.clone(),
-                bearer_token_path: self.bearer_token_path.clone(),
-                expected_installation_id: self.expected_installation_id,
-                expected_policy_digest,
-                expected_image_digest,
-                unleash_revision,
-            },
-            mission: MissionCoordinates {
-                mission_id: self.mission_id,
-                attempt_id: self.attempt_id,
-            },
-            daemon: DaemonBootstrapCoordinates {
-                rendezvous_dir: self.rendezvous_dir.clone(),
-                data_root: self.data_root.clone(),
-                state_file_path: self.state_file_path.clone(),
-                min_free_bytes,
-            },
-        };
-        let material = LoadedTrustMaterial {
+        Ok(LoadedTrustMaterial {
             server_ca_pem,
             client_identity_pem,
             bearer_token,
-        };
-        Ok((validated, material))
+        })
     }
 }
 
@@ -378,7 +393,10 @@ impl AifmBootstrapConfig {
 /// # Errors
 /// Retourne [`BootstrapError::ConfigValidation`] pour toute URL non HTTPS, opaque ou contenant
 /// des composants hors `https://host[:port]`.
-pub fn normalize_strict_https_origin(raw: &str, field_name: &str) -> Result<String, BootstrapError> {
+pub fn normalize_strict_https_origin(
+    raw: &str,
+    field_name: &str,
+) -> Result<String, BootstrapError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BootstrapError::ConfigValidation {
@@ -406,14 +424,14 @@ pub fn normalize_strict_https_origin(raw: &str, field_name: &str) -> Result<Stri
     }
     if parsed.path() != "/" {
         return Err(BootstrapError::ConfigValidation {
-            reason: format!(
-                "{field_name} doit être une origine nue sans chemin ({redacted})"
-            ),
+            reason: format!("{field_name} doit être une origine nue sans chemin ({redacted})"),
         });
     }
-    let host = parsed.host_str().ok_or_else(|| BootstrapError::ConfigValidation {
-        reason: format!("{field_name} sans hôte valide ({redacted})"),
-    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| BootstrapError::ConfigValidation {
+            reason: format!("{field_name} sans hôte valide ({redacted})"),
+        })?;
     let origin = match parsed.port() {
         Some(port) => format!("https://{host}:{port}"),
         None => format!("https://{host}"),
@@ -484,13 +502,14 @@ fn qualify_data_root(data_root: &Path, min_free_bytes: u64) -> Result<(), Bootst
         })?;
     drop(probe);
 
-    let stat = rustix::fs::statvfs(data_root).map_err(|err| BootstrapError::DataRootUnavailable {
-        path: data_root.display().to_string(),
-        reason: format!(
-            "statvfs échoué : {}",
-            std::io::Error::from_raw_os_error(err.raw_os_error())
-        ),
-    })?;
+    let stat =
+        rustix::fs::statvfs(data_root).map_err(|err| BootstrapError::DataRootUnavailable {
+            path: data_root.display().to_string(),
+            reason: format!(
+                "statvfs échoué : {}",
+                std::io::Error::from_raw_os_error(err.raw_os_error())
+            ),
+        })?;
     let block_size = if stat.f_frsize > 0 {
         stat.f_frsize
     } else {
@@ -542,7 +561,9 @@ fn read_bounded_bytes_file(
         source,
     })?;
     let mut buf = Vec::new();
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
     file.take(limit)
         .read_to_end(&mut buf)
         .map_err(|source| BootstrapError::Io {
@@ -580,7 +601,10 @@ fn read_bearer_token_file(path: &Path) -> Result<Zeroizing<String>, BootstrapErr
     })?;
     if !meta.is_file() {
         return Err(BootstrapError::ConfigValidation {
-            reason: format!("bearer_token_path '{}' n'est pas un fichier", path.display()),
+            reason: format!(
+                "bearer_token_path '{}' n'est pas un fichier",
+                path.display()
+            ),
         });
     }
     let file = File::open(path).map_err(|source| BootstrapError::Io {
@@ -598,11 +622,11 @@ fn read_bearer_token_file(path: &Path) -> Result<Zeroizing<String>, BootstrapErr
             source,
         })?;
     let owned_bytes = std::mem::take(&mut *raw_bytes);
-    let raw_str = Zeroizing::new(
-        String::from_utf8(owned_bytes).map_err(|_| BootstrapError::ConfigValidation {
+    let raw_str = Zeroizing::new(String::from_utf8(owned_bytes).map_err(|_| {
+        BootstrapError::ConfigValidation {
             reason: format!("jeton porteur dans '{}' non UTF-8", path.display()),
-        })?,
-    );
+        }
+    })?);
     let trimmed = raw_str.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty()
         || trimmed.len() > MAX_BEARER_TOKEN_BYTES
@@ -626,10 +650,6 @@ where
     parse_canonical_uuid(&raw).map_err(serde::de::Error::custom)
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "Signature imposée par #[serde(serialize_with)] pour Uuid"
-)]
 fn serialize_uuid_canonical<S>(uuid: &Uuid, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -647,7 +667,7 @@ mod tests {
         let ca = dir.join("ca.crt");
         let cert = dir.join("client.crt");
         let key = dir.join("client.key");
-        let tok = dir.join("token");
+        let tok = dir.join("secret-bearer-file.txt");
         let rdv = dir.join("rdv");
         let data = dir.join("data");
         std::fs::create_dir_all(&rdv).unwrap();
@@ -690,8 +710,10 @@ mod tests {
         cfg.base_url = String::from("https://user:topsecret@127.0.0.1:8443/?secret=1");
         let cfg_dbg = format!("{cfg:?}");
         assert!(!cfg_dbg.contains("topsecret"));
+        assert!(!cfg_dbg.contains("secret=1"));
         assert!(!cfg_dbg.contains("client.key"));
-        assert!(!cfg_dbg.contains("token"));
+        assert!(!cfg_dbg.contains("secret-bearer-file.txt"));
+        assert!(cfg_dbg.contains("<REDACTED_PATH>"));
 
         let ok_cfg = sample_config(dir.path());
         let (_validated, material) = ok_cfg.validate_and_load().unwrap();

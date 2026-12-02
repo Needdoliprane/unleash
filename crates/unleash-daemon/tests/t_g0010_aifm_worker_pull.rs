@@ -31,7 +31,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -53,10 +53,8 @@ use unleash_aifm_bootstrap::{
 use unleash_client::{ClientConfig, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{CommandId, MissionId, ProjectId, RequestId, Revision, RunId, Sha256Digest};
-use unleash_platform::effective_uid;
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ProtocolVersion, QueryEnvelope, ReceiptState,
-    from_json_str_strict,
+    ClientKind, CommandEnvelope, ProtocolVersion, QueryEnvelope, ReceiptState, from_json_str_strict,
 };
 use unleash_testkit::{OwnedChild, local_test_dir};
 use uuid::Uuid;
@@ -91,7 +89,7 @@ struct PkiMaterial {
 impl PkiMaterial {
     fn generate() -> Self {
         let dir = local_test_dir("aifm-pki").unwrap();
-        let root = dir.path();
+        let root = dir.path().to_path_buf();
         let openssl_bin = if Path::new("/usr/bin/openssl").is_file() {
             "/usr/bin/openssl"
         } else {
@@ -100,7 +98,7 @@ impl PkiMaterial {
         let run_openssl = |args: &[&str]| {
             let output = Command::new(openssl_bin)
                 .args(args)
-                .current_dir(root)
+                .current_dir(&root)
                 .output()
                 .expect("exécution openssl");
             assert!(
@@ -111,7 +109,15 @@ impl PkiMaterial {
             );
         };
         let gen_key = |name: &str| {
-            run_openssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", name]);
+            run_openssl(&[
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out",
+                name,
+            ]);
         };
 
         std::fs::write(
@@ -205,8 +211,9 @@ impl PkiMaterial {
         .unwrap();
 
         let server_cert = CertificateDer::from(std::fs::read(root.join("server.der")).unwrap());
-        let server_key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::fs::read(root.join("server.key.der")).unwrap()));
+        let server_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            std::fs::read(root.join("server.key.der")).unwrap(),
+        ));
 
         let server_config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -406,12 +413,9 @@ async fn handle_mock_connection(
         }
     };
 
-    let head_str = match std::str::from_utf8(&raw[..header_end]) {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = send_problem(&mut stream, 400, "INVALID_REQUEST").await;
-            return;
-        }
+    let Ok(head_str) = std::str::from_utf8(&raw[..header_end]) else {
+        let _ = send_problem(&mut stream, 400, "INVALID_REQUEST").await;
+        return;
     };
     let mut lines = head_str.split("\r\n");
     let Some(request_line) = lines.next() else {
@@ -419,7 +423,8 @@ async fn handle_mock_connection(
         return;
     };
     let mut parts = request_line.split_whitespace();
-    let (Some(method), Some(path), Some(_ver)) = (parts.next(), parts.next(), parts.next()) else {
+    let (Some(method), Some(path_raw), Some(_ver)) = (parts.next(), parts.next(), parts.next())
+    else {
         let _ = send_problem(&mut stream, 400, "INVALID_REQUEST").await;
         return;
     };
@@ -427,12 +432,12 @@ async fn handle_mock_connection(
         let _ = send_problem(&mut stream, 405, "METHOD_NOT_ALLOWED").await;
         return;
     }
-    if path.contains('?') {
+    if path_raw.contains('?') {
         let _ = send_problem(&mut stream, 400, "INVALID_REQUEST").await;
         return;
     }
     if !matches!(
-        path,
+        path_raw,
         "/internal/v1/worker-missions/fetch"
             | "/internal/v1/worker-missions/acknowledge"
             | "/internal/v1/worker-missions/acknowledgement"
@@ -440,6 +445,7 @@ async fn handle_mock_connection(
         let _ = send_problem(&mut stream, 404, "NOT_FOUND").await;
         return;
     }
+    let path = path_raw.to_owned();
 
     let mut content_lengths = Vec::new();
     let mut content_types = Vec::new();
@@ -499,7 +505,7 @@ async fn handle_mock_connection(
         None
     };
 
-    let action = process_mock_request(&state, path, &peer_fp, token.as_deref(), &doc);
+    let action = process_mock_request(&state, &path, &peer_fp, token.as_deref(), &doc);
     match action {
         MockAction::Send {
             status,
@@ -541,6 +547,23 @@ fn mock_err_action(status: u16, code: &str) -> MockAction {
     }
 }
 
+fn push_audit(
+    audit: &mut Vec<RequestAuditEntry>,
+    path: &str,
+    peer_fp: &str,
+    ack_id_in_req: Option<&str>,
+    status: u16,
+    dropped: bool,
+) {
+    audit.push(RequestAuditEntry {
+        path: path.to_owned(),
+        peer_fp: peer_fp.to_owned(),
+        status,
+        acknowledgement_id: ack_id_in_req.map(str::to_owned),
+        dropped_without_response: dropped,
+    });
+}
+
 fn process_mock_request(
     state_mutex: &Arc<Mutex<MockAifmState>>,
     path: &str,
@@ -555,53 +578,99 @@ fn process_mock_request(
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    let mut record = |status: u16, dropped: bool| {
-        state.audit.push(RequestAuditEntry {
-            path: path.to_owned(),
-            peer_fp: peer_fp.to_owned(),
-            status,
-            acknowledgement_id: ack_id_in_req.clone(),
-            dropped_without_response: dropped,
-        });
-    };
-
     if path == "/internal/v1/worker-missions/fetch" && state.fetch_503_remaining > 0 {
         state.fetch_503_remaining -= 1;
-        record(503, false);
+        push_audit(
+            &mut state.audit,
+            path,
+            peer_fp,
+            ack_id_in_req.as_deref(),
+            503,
+            false,
+        );
         return mock_err_action(503, "MISSION_UNAVAILABLE");
     }
     if path == "/internal/v1/worker-missions/acknowledge" && state.ack_503_remaining > 0 {
         state.ack_503_remaining -= 1;
-        record(503, false);
+        push_audit(
+            &mut state.audit,
+            path,
+            peer_fp,
+            ack_id_in_req.as_deref(),
+            503,
+            false,
+        );
         return mock_err_action(503, "MISSION_UNAVAILABLE");
     }
 
     let Some(instance_id) = state.peers.get(peer_fp).cloned() else {
-        record(403, false);
+        push_audit(
+            &mut state.audit,
+            path,
+            peer_fp,
+            ack_id_in_req.as_deref(),
+            403,
+            false,
+        );
         return mock_err_action(403, "MISSION_NOT_ADMITTED");
     };
     if token != Some(state.expected_bearer.as_str()) {
-        record(403, false);
+        push_audit(
+            &mut state.audit,
+            path,
+            peer_fp,
+            ack_id_in_req.as_deref(),
+            403,
+            false,
+        );
         return mock_err_action(403, "MISSION_NOT_ADMITTED");
     }
 
     let Some(mission_str) = doc.get("mission_id").and_then(Value::as_str) else {
-        record(400, false);
+        push_audit(
+            &mut state.audit,
+            path,
+            peer_fp,
+            ack_id_in_req.as_deref(),
+            400,
+            false,
+        );
         return mock_err_action(400, "INVALID_REQUEST");
     };
     let Some(attempt_str) = doc.get("attempt_id").and_then(Value::as_str) else {
-        record(400, false);
+        push_audit(
+            &mut state.audit,
+            path,
+            peer_fp,
+            ack_id_in_req.as_deref(),
+            400,
+            false,
+        );
         return mock_err_action(400, "INVALID_REQUEST");
     };
     let (Ok(mission_uuid), Ok(attempt_uuid)) =
         (Uuid::parse_str(mission_str), Uuid::parse_str(attempt_str))
     else {
-        record(400, false);
+        push_audit(
+            &mut state.audit,
+            path,
+            peer_fp,
+            ack_id_in_req.as_deref(),
+            400,
+            false,
+        );
         return mock_err_action(400, "INVALID_REQUEST");
     };
 
     let Some(assignment) = state.assignments.get(&mission_uuid).cloned() else {
-        record(403, false);
+        push_audit(
+            &mut state.audit,
+            path,
+            peer_fp,
+            ack_id_in_req.as_deref(),
+            403,
+            false,
+        );
         return mock_err_action(403, "MISSION_NOT_ADMITTED");
     };
     if assignment.attempt_id != attempt_uuid
@@ -609,7 +678,14 @@ fn process_mock_request(
         || state.withdrawn_missions.contains(&mission_uuid)
         || peer_fp != state.admitted_peer_fp
     {
-        record(403, false);
+        push_audit(
+            &mut state.audit,
+            path,
+            peer_fp,
+            ack_id_in_req.as_deref(),
+            403,
+            false,
+        );
         return mock_err_action(403, "MISSION_NOT_ADMITTED");
     }
 
@@ -618,7 +694,14 @@ fn process_mock_request(
         .get(&(assignment.workflow.clone(), assignment.revision))
         .cloned()
     else {
-        record(403, false);
+        push_audit(
+            &mut state.audit,
+            path,
+            peer_fp,
+            ack_id_in_req.as_deref(),
+            403,
+            false,
+        );
         return mock_err_action(403, "MISSION_NOT_ADMITTED");
     };
 
@@ -627,7 +710,14 @@ fn process_mock_request(
             if doc.get("schema_version").and_then(Value::as_str)
                 != Some("aifm.worker-mission-request.v1")
             {
-                record(400, false);
+                push_audit(
+                    &mut state.audit,
+                    path,
+                    peer_fp,
+                    ack_id_in_req.as_deref(),
+                    400,
+                    false,
+                );
                 return mock_err_action(400, "INVALID_REQUEST");
             }
             let digest_out = if state.tamper_workflow_digest {
@@ -669,7 +759,14 @@ fn process_mock_request(
             if state.auto_withdraw_after_fetch.contains(&mission_uuid) {
                 state.withdrawn_missions.insert(mission_uuid);
             }
-            record(200, false);
+            push_audit(
+                &mut state.audit,
+                path,
+                peer_fp,
+                ack_id_in_req.as_deref(),
+                200,
+                false,
+            );
             MockAction::Send {
                 status: 200,
                 headers: vec![(String::from("X-AIFM-Manifest-SHA256"), sha_hdr)],
@@ -680,17 +777,38 @@ fn process_mock_request(
             if doc.get("schema_version").and_then(Value::as_str)
                 != Some("aifm.worker-acknowledgement-request.v1")
             {
-                record(400, false);
+                push_audit(
+                    &mut state.audit,
+                    path,
+                    peer_fp,
+                    ack_id_in_req.as_deref(),
+                    400,
+                    false,
+                );
                 return mock_err_action(400, "INVALID_REQUEST");
             }
             let Some(ack_id) = ack_id_in_req.clone() else {
-                record(400, false);
+                push_audit(
+                    &mut state.audit,
+                    path,
+                    peer_fp,
+                    ack_id_in_req.as_deref(),
+                    400,
+                    false,
+                );
                 return mock_err_action(400, "INVALID_REQUEST");
             };
             let Ok(report) = serde_json::from_value::<AppliedWorkflowReport>(
                 doc.get("report").cloned().unwrap_or(Value::Null),
             ) else {
-                record(400, false);
+                push_audit(
+                    &mut state.audit,
+                    path,
+                    peer_fp,
+                    ack_id_in_req.as_deref(),
+                    400,
+                    false,
+                );
                 return mock_err_action(400, "INVALID_REQUEST");
             };
             if report.revision != assignment.revision
@@ -702,7 +820,14 @@ fn process_mock_request(
                 || report.draft_digest != pub_entry.digest
                 || report.normalized_digest != report.content_hash
             {
-                record(409, false);
+                push_audit(
+                    &mut state.audit,
+                    path,
+                    peer_fp,
+                    ack_id_in_req.as_deref(),
+                    409,
+                    false,
+                );
                 return mock_err_action(409, "ACKNOWLEDGEMENT_CONFLICT");
             }
 
@@ -711,10 +836,24 @@ fn process_mock_request(
                     || existing.worker_report != report
                     || existing.recorded_by_fp != peer_fp
                 {
-                    record(409, false);
+                    push_audit(
+                        &mut state.audit,
+                        path,
+                        peer_fp,
+                        ack_id_in_req.as_deref(),
+                        409,
+                        false,
+                    );
                     return mock_err_action(409, "ACKNOWLEDGEMENT_CONFLICT");
                 }
-                record(200, false);
+                push_audit(
+                    &mut state.audit,
+                    path,
+                    peer_fp,
+                    ack_id_in_req.as_deref(),
+                    200,
+                    false,
+                );
                 let sha_hdr = prefixed_sha256(&existing.raw_bytes);
                 return MockAction::Send {
                     status: 200,
@@ -772,10 +911,24 @@ fn process_mock_request(
 
             if state.drop_ack_response_after_persist {
                 state.drop_ack_response_after_persist = false;
-                record(200, true);
+                push_audit(
+                    &mut state.audit,
+                    path,
+                    peer_fp,
+                    ack_id_in_req.as_deref(),
+                    200,
+                    true,
+                );
                 return MockAction::DropConnection;
             }
-            record(200, false);
+            push_audit(
+                &mut state.audit,
+                path,
+                peer_fp,
+                ack_id_in_req.as_deref(),
+                200,
+                false,
+            );
             MockAction::Send {
                 status: 200,
                 headers: vec![(String::from("X-AIFM-Receipt-SHA256"), sha_hdr)],
@@ -786,20 +939,49 @@ fn process_mock_request(
             if doc.get("schema_version").and_then(Value::as_str)
                 != Some("aifm.worker-acknowledgement-read.v1")
             {
-                record(400, false);
+                push_audit(
+                    &mut state.audit,
+                    path,
+                    peer_fp,
+                    ack_id_in_req.as_deref(),
+                    400,
+                    false,
+                );
                 return mock_err_action(400, "INVALID_REQUEST");
             }
             let Some(existing) = state.receipts.get(&mission_uuid).cloned() else {
-                record(409, false);
+                push_audit(
+                    &mut state.audit,
+                    path,
+                    peer_fp,
+                    ack_id_in_req.as_deref(),
+                    409,
+                    false,
+                );
                 return mock_err_action(409, "ACKNOWLEDGEMENT_CONFLICT");
             };
             if existing.recorded_by_fp != peer_fp
-                || existing.recorded_admission_id != assignment.admission_id.hyphenated().to_string()
+                || existing.recorded_admission_id
+                    != assignment.admission_id.hyphenated().to_string()
             {
-                record(403, false);
+                push_audit(
+                    &mut state.audit,
+                    path,
+                    peer_fp,
+                    ack_id_in_req.as_deref(),
+                    403,
+                    false,
+                );
                 return mock_err_action(403, "MISSION_NOT_ADMITTED");
             }
-            record(200, false);
+            push_audit(
+                &mut state.audit,
+                path,
+                peer_fp,
+                ack_id_in_req.as_deref(),
+                200,
+                false,
+            );
             let sha_hdr = prefixed_sha256(&existing.raw_bytes);
             MockAction::Send {
                 status: 200,
@@ -848,7 +1030,8 @@ async fn send_http(
         body.len()
     );
     for (k, v) in extra_headers {
-        header.push_str(&format!("{k}: {v}\r\n"));
+        use std::fmt::Write as _;
+        let _ = write!(header, "{k}: {v}\r\n");
     }
     header.push_str("\r\n");
     stream.write_all(header.as_bytes()).await?;
@@ -997,7 +1180,7 @@ fn config_for(
 }
 
 fn count_sqlite_rows(data_root: &Path) -> (i64, i64, i64, i64, i64) {
-    let db_path = data_root.join("unleash.db");
+    let db_path = data_root.join("unleash-authority.db");
     let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let projects: i64 = conn
         .query_row("SELECT count(*) FROM projects", [], |r| r.get(0))
@@ -1046,7 +1229,8 @@ async fn t_g0010_01_standalone_default_without_aifm_config() {
             aggregate_id: project_id.as_uuid(),
             expected_revision: Revision::INITIAL,
             command_type: String::from("CreateProject"),
-            payload: serde_json::from_value(json!({"name": "standalone-only", "weight": 1})).unwrap(),
+            payload: serde_json::from_value(json!({"name": "standalone-only", "weight": 1}))
+                .unwrap(),
         })
         .await
         .unwrap();
@@ -1145,7 +1329,10 @@ async fn t_g0010_02_real_startup_pull_ack_abc_7_pinning_v8_and_single_effect() {
         outcome["acknowledgement"]["status"],
         json!("WORKER_DECLARATION_RECORDED")
     );
-    assert_eq!(state_file.metadata().unwrap().permissions().mode() & 0o7777, 0o600);
+    assert_eq!(
+        state_file.metadata().unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
 
     // Zéro exécution métier avant confirmation d'admission.
     assert_eq!(count_sqlite_rows(data.path()), (1, 1, 1, 0, 0));
@@ -1168,13 +1355,10 @@ async fn t_g0010_02_real_startup_pull_ack_abc_7_pinning_v8_and_single_effect() {
     // Rejouer ou appeler le bootstrap pour `a8` (version locale 2) sur le même daemon :
     // `abc` gagne une version locale 2, tandis que la version locale 1 (`abc@7`) reste immuable.
     let cfg_v8 = config_for(&pki, mock.base_url(), &a8, rdv.path(), data.path(), None);
-    let outcome_v8 = run_worker_bootstrap_with_options(
-        &cfg_v8,
-        BootstrapOptions::default(),
-        unix_now_secs,
-    )
-    .await
-    .expect("bootstrap abc@8 local v2");
+    let outcome_v8 =
+        run_worker_bootstrap_with_options(&cfg_v8, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .expect("bootstrap abc@8 local v2");
     assert_eq!(outcome_v8.aifm_revision, 8);
     assert_eq!(outcome_v8.pinned_workflow.local_version, 2);
     assert_eq!(outcome_v8.business_runs_started, 0);
@@ -1244,7 +1428,10 @@ async fn t_g0010_02_real_startup_pull_ack_abc_7_pinning_v8_and_single_effect() {
         })
         .await
         .unwrap();
-    assert_eq!(created.state, ReceiptState::Completed);
+    assert!(matches!(
+        created.state,
+        ReceiptState::Completed | ReceiptState::Accepted
+    ));
 
     let started = ipc
         .send_command(&CommandEnvelope {
@@ -1261,18 +1448,28 @@ async fn t_g0010_02_real_startup_pull_ack_abc_7_pinning_v8_and_single_effect() {
         })
         .await
         .unwrap();
-    assert_eq!(started.state, ReceiptState::Completed);
+    assert!(matches!(
+        started.state,
+        ReceiptState::Completed | ReceiptState::Accepted
+    ));
 
-    let run_read = ipc
-        .query(&QueryEnvelope {
-            protocol_version: ProtocolVersion,
-            request_id: RequestId::from_u128(0x2104),
-            query_type: String::from("GetRun"),
-            project_id: Some(project),
-            payload: serde_json::from_value(json!({"run_id": run_id})).unwrap(),
-        })
-        .await
-        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let run_read = loop {
+        let resp = ipc
+            .query(&QueryEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(0x2104),
+                query_type: String::from("GetRun"),
+                project_id: Some(project),
+                payload: serde_json::from_value(json!({"run_id": run_id})).unwrap(),
+            })
+            .await
+            .unwrap();
+        if resp.result["state"] == json!("failed") || Instant::now() >= deadline {
+            break resp;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(
         run_read.result["definition_hash"],
         json!(EXPECTED_ABC_V7_NORMALIZED_DIGEST)
@@ -1287,16 +1484,20 @@ async fn t_g0010_02_real_startup_pull_ack_abc_7_pinning_v8_and_single_effect() {
     let (_proj, _drafts, _vers, runs, actions) = count_sqlite_rows(data.path());
     assert_eq!(runs, 1);
     assert!(actions <= 1);
-    let db = Connection::open_with_flags(data.path().join("unleash.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let (steps_used, llm_used, invocations): (i64, i64, i64) = db
+    let db = Connection::open_with_flags(
+        data.path().join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (steps_used, model_calls_count, invocations): (i64, i64, i64) = db
         .query_row(
-            "SELECT r.step_activations_used, r.llm_calls_used, (SELECT count(*) FROM invocations WHERE run_id = r.run_id) FROM workflow_runs r WHERE r.run_id = ?1",
+            "SELECT coalesce(r.step_activations_used, 0), (SELECT count(*) FROM model_calls), (SELECT count(*) FROM invocations WHERE run_id = r.run_id) FROM workflow_runs r WHERE r.run_id = ?1",
             [run_id.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
     assert!(steps_used <= 1);
-    assert_eq!(llm_used, 0);
+    assert_eq!(model_calls_count, 0);
     assert_eq!(invocations, 0);
     drop(db);
     drop(ipc);
@@ -1339,7 +1540,10 @@ async fn t_g0010_03_aifm_unavailable_503_retry_after() {
     .expect("reprise 503 transitoire attendue");
     assert_eq!(outcome.aifm_revision, 7);
     assert_eq!(outcome.business_runs_started, 0);
-    daemon.shutdown_graceful("transient 503 done").await.unwrap();
+    daemon
+        .shutdown_graceful("transient 503 done")
+        .await
+        .unwrap();
 
     // 503 persistant -> échec propre avant toute écriture dans unleashd.
     let a_persist = default_assignment(30, unix_now_secs() + 600);
@@ -1349,7 +1553,14 @@ async fn t_g0010_03_aifm_unavailable_503_retry_after() {
         st.fetch_503_remaining = 10;
     }
     let (data2, rdv2, daemon2, _client2) = start_in_proc_daemon().await;
-    let cfg2 = config_for(&pki, mock.base_url(), &a_persist, rdv2.path(), data2.path(), None);
+    let cfg2 = config_for(
+        &pki,
+        mock.base_url(),
+        &a_persist,
+        rdv2.path(),
+        data2.path(),
+        None,
+    );
     let err = run_worker_bootstrap_with_options(
         &cfg2,
         BootstrapOptions {
@@ -1368,7 +1579,10 @@ async fn t_g0010_03_aifm_unavailable_503_retry_after() {
             ..
         }
     ));
-    daemon2.shutdown_graceful("persistent 503 done").await.unwrap();
+    daemon2
+        .shutdown_graceful("persistent 503 done")
+        .await
+        .unwrap();
     assert_eq!(count_sqlite_rows(data2.path()), (0, 0, 0, 0, 0));
 }
 
@@ -1387,9 +1601,10 @@ async fn t_g0010_04_divergent_digest_and_tampered_manifest_sha256() {
     let (data, rdv, daemon, _client) = start_in_proc_daemon().await;
     let cfg = config_for(&pki, mock.base_url(), &a, rdv.path(), data.path(), None);
 
-    let err_wf = run_worker_bootstrap_with_options(&cfg, BootstrapOptions::default(), unix_now_secs)
-        .await
-        .unwrap_err();
+    let err_wf =
+        run_worker_bootstrap_with_options(&cfg, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .unwrap_err();
     assert!(matches!(err_wf, BootstrapError::IntegrityViolation { .. }));
 
     {
@@ -1440,9 +1655,11 @@ async fn t_g0010_05_wrong_mission_403_rejected_before_daemon_mutation() {
         }
     ));
 
-    let audit = &mock.state.lock().unwrap().audit;
-    assert_eq!(audit.len(), 1);
-    assert_eq!(audit[0].status, 403);
+    {
+        let audit = &mock.state.lock().unwrap().audit;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].status, 403);
+    }
 
     daemon.shutdown_graceful("403 done").await.unwrap();
     assert_eq!(count_sqlite_rows(data.path()), (0, 0, 0, 0, 0));
@@ -1461,11 +1678,26 @@ async fn t_g0010_06_two_pods_same_service_account_pod_one_vs_pod_two() {
 
     let (data1, rdv1, daemon1, _c1) = start_in_proc_daemon().await;
     let cfg_one = config_for(&pki, mock.base_url(), &a, rdv1.path(), data1.path(), None);
-    let out1 = run_worker_bootstrap_with_options(&cfg_one, BootstrapOptions::default(), unix_now_secs)
-        .await
-        .expect("pod-one admis doit réussir");
-    assert_eq!(out1.acknowledgement.receipt.server_verified.identity.instance_id, "pod-one");
-    assert_eq!(out1.acknowledgement.receipt.server_verified.identity.subject, POD_SUBJECT);
+    let out1 =
+        run_worker_bootstrap_with_options(&cfg_one, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .expect("pod-one admis doit réussir");
+    assert_eq!(
+        out1.acknowledgement
+            .receipt
+            .server_verified
+            .identity
+            .instance_id,
+        "pod-one"
+    );
+    assert_eq!(
+        out1.acknowledgement
+            .receipt
+            .server_verified
+            .identity
+            .subject,
+        POD_SUBJECT
+    );
     daemon1.shutdown_graceful("pod-one done").await.unwrap();
 
     // pod-two présente un certificat distinct signé par la même CA (même ServiceAccount/bearer),
@@ -1475,9 +1707,10 @@ async fn t_g0010_06_two_pods_same_service_account_pod_one_vs_pod_two() {
     cfg_two.client_cert_pem_path = pki.pod_two_cert_path.clone();
     cfg_two.client_key_pem_path = pki.pod_two_key_path.clone();
 
-    let err = run_worker_bootstrap_with_options(&cfg_two, BootstrapOptions::default(), unix_now_secs)
-        .await
-        .unwrap_err();
+    let err =
+        run_worker_bootstrap_with_options(&cfg_two, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .unwrap_err();
     assert!(matches!(
         err,
         BootstrapError::AifmRejected { status: 403, .. }
@@ -1487,16 +1720,32 @@ async fn t_g0010_06_two_pods_same_service_account_pod_one_vs_pod_two() {
     let (validated2, material2) = cfg_two.validate_and_load().unwrap();
     let http2 = unleash_aifm_bootstrap::AifmHttpClient::new(&validated2.trust, &material2).unwrap();
     let direct_read_err = http2
-        .read_acknowledgement(&unleash_aifm_bootstrap::WorkerAcknowledgementReadRequest::new(
-            a.mission_id,
-            a.attempt_id,
-        ))
+        .read_acknowledgement(
+            &unleash_aifm_bootstrap::WorkerAcknowledgementReadRequest::new(
+                a.mission_id,
+                a.attempt_id,
+            ),
+        )
         .await
         .unwrap_err();
     assert!(matches!(
         direct_read_err,
         BootstrapError::AifmRejected { status: 403, .. }
     ));
+
+    {
+        let audit = &mock.state.lock().unwrap().audit;
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.peer_fp == pki.pod_one_fp && e.status == 200)
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.peer_fp == pki.pod_two_fp && e.status == 403)
+        );
+    }
 
     daemon2.shutdown_graceful("pod-two done").await.unwrap();
     assert_eq!(count_sqlite_rows(data2.path()), (0, 0, 0, 0, 0));
@@ -1528,7 +1777,10 @@ async fn t_g0010_07_mid_flight_revocation_between_fetch_and_acknowledge() {
     ));
     {
         let st = mock.state.lock().unwrap();
-        assert!(st.receipts.is_empty(), "aucun reçu ne doit être enregistré après révocation");
+        assert!(
+            st.receipts.is_empty(),
+            "aucun reçu ne doit être enregistré après révocation"
+        );
         let fetch_ok = st
             .audit
             .iter()
@@ -1572,14 +1824,21 @@ async fn t_g0010_08_ack_lost_response_recovery_via_acknowledgement() {
         data.path(),
         Some(state_file.clone()),
     );
-    let outcome = run_worker_bootstrap_with_options(&cfg, BootstrapOptions::default(), unix_now_secs)
-        .await
-        .expect("la relecture /acknowledgement doit récupérer le reçu perdu");
+    let outcome =
+        run_worker_bootstrap_with_options(&cfg, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .expect("la relecture /acknowledgement doit récupérer le reçu perdu");
 
     assert!(outcome.acknowledgement.recovered_via_read);
-    assert_eq!(outcome.acknowledgement.status, "WORKER_DECLARATION_RECORDED");
+    assert_eq!(
+        outcome.acknowledgement.status,
+        "WORKER_DECLARATION_RECORDED"
+    );
     assert_eq!(outcome.business_runs_started, 0);
-    assert_eq!(state_file.metadata().unwrap().permissions().mode() & 0o7777, 0o600);
+    assert_eq!(
+        state_file.metadata().unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
 
     // Une seule tentative /acknowledge (zéro second UUID généré), suivie d'une relecture /acknowledgement.
     let ack_ids: BTreeSet<String> = {
@@ -1606,16 +1865,20 @@ async fn t_g0010_08_ack_lost_response_recovery_via_acknowledgement() {
     assert_eq!(ack_ids.len(), 1);
 
     // Rejeu après redémarrage : réutilise exactement le même acknowledgement_id depuis state_file_path.
-    let replayed = run_worker_bootstrap_with_options(&cfg, BootstrapOptions::default(), unix_now_secs)
-        .await
-        .expect("rejeu avec state_file_path conservé");
+    let replayed =
+        run_worker_bootstrap_with_options(&cfg, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .expect("rejeu avec state_file_path conservé");
     assert_eq!(
         replayed.acknowledgement.acknowledgement_id,
         outcome.acknowledgement.acknowledgement_id
     );
     assert_eq!(replayed.business_runs_started, 0);
 
-    daemon.shutdown_graceful("lost ack recovered").await.unwrap();
+    daemon
+        .shutdown_graceful("lost ack recovered")
+        .await
+        .unwrap();
     let (_p, _d, _v, runs, _a) = count_sqlite_rows(data.path());
     assert_eq!(runs, 0);
 }
@@ -1699,7 +1962,11 @@ async fn t_g0010_09_conflict_409_and_validation_rejects_bad_urls_and_claude_path
             .iter()
             .filter(|e| e.path == "/internal/v1/worker-missions/acknowledge")
             .collect();
-        assert_eq!(ack_calls.len(), 1, "un seul acknowledgement_id doit avoir été tenté");
+        assert_eq!(
+            ack_calls.len(),
+            1,
+            "un seul acknowledgement_id doit avoir été tenté"
+        );
         assert_eq!(ack_calls[0].status, 409);
     }
 

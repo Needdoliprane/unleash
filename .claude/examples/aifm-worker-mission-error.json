@@ -1,0 +1,5 @@
+{
+  "schema_version": "aifm.worker-mission-error.v1",
+  "code": "MISSION_NOT_ADMITTED",
+  "retryable": false
+}

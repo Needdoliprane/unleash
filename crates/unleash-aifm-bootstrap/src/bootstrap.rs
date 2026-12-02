@@ -319,9 +319,9 @@ pub async fn run_worker_bootstrap_with_options(
         workflow_version_id: applied.workflow_version_id.hyphenated().to_string(),
         version: applied.local_version,
         visibility: String::from("published"),
-        draft_digest: applied.raw_digest.as_prefixed_str().to_owned(),
-        normalized_digest: applied.normalized_digest.as_prefixed_str().to_owned(),
-        content_hash: applied.normalized_digest.as_prefixed_str().to_owned(),
+        draft_digest: applied.raw_digest.as_prefixed_str().clone(),
+        normalized_digest: applied.normalized_digest.as_prefixed_str().clone(),
+        content_hash: applied.normalized_digest.as_prefixed_str().clone(),
         validation_report_id: applied.validation_report_id.hyphenated().to_string(),
         publication_project_id: applied.project_id.as_uuid().hyphenated().to_string(),
     };
@@ -418,9 +418,10 @@ pub async fn run_worker_bootstrap_with_options(
 fn extract_daemon_identity(ipc: &UnleashClient) -> Result<DaemonBootstrapIdentity, BootstrapError> {
     let hello = ipc.hello();
     let epoch_u64 = hello.daemon_epoch.as_u64();
-    let daemon_epoch = i64::try_from(epoch_u64).map_err(|_| BootstrapError::IntegrityViolation {
-        reason: format!("daemon_epoch {epoch_u64} hors plage i64"),
-    })?;
+    let daemon_epoch =
+        i64::try_from(epoch_u64).map_err(|_| BootstrapError::IntegrityViolation {
+            reason: format!("daemon_epoch {epoch_u64} hors plage i64"),
+        })?;
     if daemon_epoch < 1 {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!("daemon_epoch invalide ({daemon_epoch} < 1)"),
@@ -570,10 +571,11 @@ fn extract_and_verify_workflow_version(
     workflow_text_utf8: &str,
     expected_workflow_id: &str,
 ) -> Result<u32, BootstrapError> {
-    let parsed: Value =
-        from_json_str_strict(workflow_text_utf8).map_err(|err| BootstrapError::IntegrityViolation {
+    let parsed: Value = from_json_str_strict(workflow_text_utf8).map_err(|err| {
+        BootstrapError::IntegrityViolation {
             reason: format!("définition JSON du workflow décodée invalide : {err}"),
-        })?;
+        }
+    })?;
     let doc_wf_id = parsed
         .get("workflow_id")
         .and_then(Value::as_str)
@@ -593,9 +595,10 @@ fn extract_and_verify_workflow_version(
         .ok_or_else(|| BootstrapError::IntegrityViolation {
             reason: String::from("champ version absent ou non entier positif dans le workflow"),
         })?;
-    let version_u32 = u32::try_from(version_u64).map_err(|_| BootstrapError::IntegrityViolation {
-        reason: format!("version du workflow {version_u64} hors plage u32"),
-    })?;
+    let version_u32 =
+        u32::try_from(version_u64).map_err(|_| BootstrapError::IntegrityViolation {
+            reason: format!("version du workflow {version_u64} hors plage u32"),
+        })?;
     if version_u32 < 1 {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("version du workflow doit être >= 1"),
@@ -644,7 +647,10 @@ async fn apply_and_reread_workflow(
     .await?;
 
     // 3a. CreateWorkflowDraft + GetWorkflowDraft readback
-    let draft_id = DraftId::from_uuid(derive_uuid("workflow-draft", &[m_bytes, a_bytes, adm_bytes]));
+    let draft_id = DraftId::from_uuid(derive_uuid(
+        "workflow-draft",
+        &[m_bytes, a_bytes, adm_bytes],
+    ));
     let create_draft_cmd = CommandEnvelope {
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_uuid(derive_uuid(
@@ -806,13 +812,14 @@ async fn apply_and_reread_workflow(
         .as_deref()
         .and_then(|r| r.strip_prefix("workflow-version:"))
         .ok_or_else(|| BootstrapError::IntegrityViolation {
-            reason: String::from("result_ref workflow-version:<uuid> absent du reçu de publication"),
+            reason: String::from(
+                "result_ref workflow-version:<uuid> absent du reçu de publication",
+            ),
         })?;
-    let workflow_version_id = parse_canonical_uuid(raw_wvid).map_err(|reason| {
-        BootstrapError::IntegrityViolation {
+    let workflow_version_id =
+        parse_canonical_uuid(raw_wvid).map_err(|reason| BootstrapError::IntegrityViolation {
             reason: format!("workflow_version_id du reçu invalide : {reason}"),
-        }
-    })?;
+        })?;
 
     let ver_query = QueryEnvelope {
         protocol_version: ProtocolVersion,
@@ -872,7 +879,11 @@ async fn ensure_project_exists(
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_uuid(derive_uuid(
             "req-get-project",
-            &[project_id.as_uuid().as_bytes(), mission_bytes, attempt_bytes],
+            &[
+                project_id.as_uuid().as_bytes(),
+                mission_bytes,
+                attempt_bytes,
+            ],
         )),
         query_type: String::from("GetProject"),
         project_id: Some(project_id),
@@ -888,7 +899,11 @@ async fn ensure_project_exists(
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_uuid(derive_uuid(
             "req-create-project",
-            &[project_id.as_uuid().as_bytes(), mission_bytes, attempt_bytes],
+            &[
+                project_id.as_uuid().as_bytes(),
+                mission_bytes,
+                attempt_bytes,
+            ],
         )),
         command_id: CommandId::from_uuid(derive_uuid(
             "cmd-create-project",
@@ -1047,9 +1062,7 @@ fn verify_acknowledgement_receipt(
     let expected_assignment = VerifiedAssignment::from_manifest(&manifest.mission);
     if receipt.server_verified.assignment != expected_assignment {
         return Err(BootstrapError::IntegrityViolation {
-            reason: String::from(
-                "server_verified.assignment divergent du manifeste attribué",
-            ),
+            reason: String::from("server_verified.assignment divergent du manifeste attribué"),
         });
     }
     if receipt.server_verified.admission_id != manifest.admission_id {
@@ -1064,14 +1077,12 @@ fn verify_acknowledgement_receipt(
     }
     if receipt.server_verified.identity.tenant_id != manifest.mission.tenant_id
         || receipt.server_verified.identity.installation_id
-            != cfg
-                .trust
-                .expected_installation_id
-                .hyphenated()
-                .to_string()
+            != cfg.trust.expected_installation_id.hyphenated().to_string()
     {
         return Err(BootstrapError::IntegrityViolation {
-            reason: String::from("server_verified.identity divergent du tenant ou de l'installation"),
+            reason: String::from(
+                "server_verified.identity divergent du tenant ou de l'installation",
+            ),
         });
     }
     if receipt.worker_report != *sent_report {
@@ -1092,12 +1103,11 @@ fn load_existing_state(
         return Ok(None);
     };
     enforce_mode_0600(path)?;
-    let parsed: PersistedBootstrapState = from_json_str_strict(&content).map_err(|err| {
-        BootstrapError::StatePersistence {
+    let parsed: PersistedBootstrapState =
+        from_json_str_strict(&content).map_err(|err| BootstrapError::StatePersistence {
             path: path.display().to_string(),
             reason: format!("JSON d'état de reprise corrompu : {err}"),
-        }
-    })?;
+        })?;
     if parsed.schema_version != SCHEMA_BOOTSTRAP_STATE_V1 {
         return Err(BootstrapError::StatePersistence {
             path: path.display().to_string(),
@@ -1237,13 +1247,25 @@ mod tests {
         let a = Uuid::from_u128(0x2222);
         let adm = Uuid::from_u128(0x3333);
 
-        let one = derive_uuid("acknowledgement-id", &[m.as_bytes(), a.as_bytes(), adm.as_bytes()]);
-        let two = derive_uuid("acknowledgement-id", &[m.as_bytes(), a.as_bytes(), adm.as_bytes()]);
-        let other = derive_uuid("workflow-draft", &[m.as_bytes(), a.as_bytes(), adm.as_bytes()]);
+        let one = derive_uuid(
+            "acknowledgement-id",
+            &[m.as_bytes(), a.as_bytes(), adm.as_bytes()],
+        );
+        let two = derive_uuid(
+            "acknowledgement-id",
+            &[m.as_bytes(), a.as_bytes(), adm.as_bytes()],
+        );
+        let other = derive_uuid(
+            "workflow-draft",
+            &[m.as_bytes(), a.as_bytes(), adm.as_bytes()],
+        );
 
         assert_eq!(one, two);
         assert_ne!(one, other);
-        assert_eq!(parse_canonical_uuid(&one.hyphenated().to_string()).unwrap(), one);
+        assert_eq!(
+            parse_canonical_uuid(&one.hyphenated().to_string()).unwrap(),
+            one
+        );
     }
 
     #[test]
@@ -1251,6 +1273,9 @@ mod tests {
         let ok = r#"{"workflow_id":"abc","version":1}"#;
         assert_eq!(extract_and_verify_workflow_version(ok, "abc").unwrap(), 1);
         assert!(extract_and_verify_workflow_version(ok, "other").is_err());
-        assert!(extract_and_verify_workflow_version(r#"{"workflow_id":"abc","version":0}"#, "abc").is_err());
+        assert!(
+            extract_and_verify_workflow_version(r#"{"workflow_id":"abc","version":0}"#, "abc")
+                .is_err()
+        );
     }
 }

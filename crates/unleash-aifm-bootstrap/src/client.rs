@@ -13,9 +13,8 @@ use crate::error::BootstrapError;
 use crate::wire::{
     HEADER_MANIFEST_SHA256, HEADER_RECEIPT_SHA256, MAX_MANIFEST_BYTES, MAX_RECEIPT_BYTES,
     MAX_REQUEST_BYTES, WorkerAcknowledgementReadRequest, WorkerAcknowledgementReceipt,
-    WorkerAcknowledgementRequest, WorkerMissionManifest, WorkerMissionRequest,
-    decode_error_strict, decode_manifest_strict, decode_receipt_strict, encode_bounded_request,
-    verify_sha256_header,
+    WorkerAcknowledgementRequest, WorkerMissionManifest, WorkerMissionRequest, decode_error_strict,
+    decode_manifest_strict, decode_receipt_strict, encode_bounded_request, verify_sha256_header,
 };
 
 const FETCH_PATH: &str = "/internal/v1/worker-missions/fetch";
@@ -276,13 +275,16 @@ impl AifmHttpClient {
             let auth_header = Zeroizing::new(format!("Bearer {}", token.as_str()));
             builder = builder.header(AUTHORIZATION, auth_header.as_str());
         }
-        let mut response = builder.body(body_bytes).send().await.map_err(|err| {
-            BootstrapError::HttpTransport {
-                operation,
-                timed_out: !err.is_connect(),
-                reason: sanitize_reqwest_error(&err, &self.base_origin),
-            }
-        })?;
+        let mut response =
+            builder
+                .body(body_bytes)
+                .send()
+                .await
+                .map_err(|err| BootstrapError::HttpTransport {
+                    operation,
+                    timed_out: !err.is_connect(),
+                    reason: sanitize_reqwest_error(&err, &self.base_origin),
+                })?;
 
         let status = response.status();
         let headers = response.headers().clone();
@@ -294,8 +296,7 @@ impl AifmHttpClient {
             return Ok(EndpointOutcome::Ok(raw));
         }
 
-        let err_bytes =
-            read_bounded_response(&mut response, MAX_REQUEST_BYTES, operation).await?;
+        let err_bytes = read_bounded_response(&mut response, MAX_REQUEST_BYTES, operation).await?;
         let parsed_err = decode_error_strict(&err_bytes).ok();
         let retry_after_secs = parse_retry_after(&headers);
         let code = parsed_err
@@ -355,9 +356,7 @@ async fn read_bounded_response(
     {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(BootstrapError::IntegrityViolation {
-                reason: format!(
-                    "réponse '{operation}' dépasse le plafond de {max_bytes} octets"
-                ),
+                reason: format!("réponse '{operation}' dépasse le plafond de {max_bytes} octets"),
             });
         }
         out.extend_from_slice(&chunk);
@@ -383,9 +382,11 @@ fn collect_header_values<'a>(
 ) -> Result<Vec<&'a str>, BootstrapError> {
     let mut out = Vec::new();
     for value in headers.get_all(header_name) {
-        let text = value.to_str().map_err(|_| BootstrapError::IntegrityViolation {
-            reason: format!("en-tête {header_name} non ASCII"),
-        })?;
+        let text = value
+            .to_str()
+            .map_err(|_| BootstrapError::IntegrityViolation {
+                reason: format!("en-tête {header_name} non ASCII"),
+            })?;
         out.push(text);
     }
     Ok(out)

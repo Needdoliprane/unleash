@@ -166,7 +166,9 @@ impl WorkerMissionManifest {
     /// # Errors
     /// Retourne [`BootstrapError::IntegrityViolation`] si le Base64 est invalide, vide, dépasse
     /// `1 MiB`, n'est pas de l'UTF-8 valide ou si son SHA-256 diffère de `workflow.digest`.
-    pub fn decode_and_verify_workflow_utf8(&self) -> Result<(String, Sha256Digest), BootstrapError> {
+    pub fn decode_and_verify_workflow_utf8(
+        &self,
+    ) -> Result<(String, Sha256Digest), BootstrapError> {
         if self.schema_version != SCHEMA_MANIFEST_V1 {
             return Err(BootstrapError::IntegrityViolation {
                 reason: format!(
@@ -208,9 +210,10 @@ impl WorkerMissionManifest {
                 ),
             });
         }
-        let text = String::from_utf8(raw_bytes).map_err(|err| BootstrapError::IntegrityViolation {
-            reason: format!("octets du workflow non UTF-8 : {err}"),
-        })?;
+        let text =
+            String::from_utf8(raw_bytes).map_err(|err| BootstrapError::IntegrityViolation {
+                reason: format!("octets du workflow non UTF-8 : {err}"),
+            })?;
         Ok((text, computed))
     }
 }
@@ -408,7 +411,7 @@ impl VerifiedAssignment {
 pub struct VerifiedWorkloadIdentity {
     /// Émetteur du jeton / de l'identité workload.
     pub issuer: String,
-    /// Sujet authentifié (ex. ServiceAccount).
+    /// Sujet authentifié (ex. `ServiceAccount`).
     pub subject: String,
     /// UUID du tenant associé.
     #[serde(deserialize_with = "deserialize_canonical_uuid")]
@@ -474,10 +477,9 @@ pub struct WorkerMissionError {
 /// # Errors
 /// Retourne [`BootstrapError::IntegrityViolation`] si la sérialisation échoue ou dépasse `4 KiB`.
 pub fn encode_bounded_request<T: Serialize>(value: &T) -> Result<Vec<u8>, BootstrapError> {
-    let encoded =
-        serde_json::to_vec(value).map_err(|err| BootstrapError::IntegrityViolation {
-            reason: format!("sérialisation requête JSON impossible : {err}"),
-        })?;
+    let encoded = serde_json::to_vec(value).map_err(|err| BootstrapError::IntegrityViolation {
+        reason: format!("sérialisation requête JSON impossible : {err}"),
+    })?;
     if encoded.is_empty() || encoded.len() > MAX_REQUEST_BYTES {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(
@@ -628,7 +630,8 @@ pub fn validate_workflow_name(raw: &str) -> Result<(), &'static str> {
     if raw.len() > 128 || !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return Err("nom de workflow hors grammaire [a-z0-9][a-z0-9._-]{0,127}");
     }
-    if !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    if !bytes
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err("nom de workflow hors grammaire [a-z0-9][a-z0-9._-]{0,127}");
     }
@@ -651,9 +654,10 @@ where
             ),
         });
     }
-    let text = std::str::from_utf8(raw_bytes).map_err(|err| BootstrapError::IntegrityViolation {
-        reason: format!("corps {label} non UTF-8 : {err}"),
-    })?;
+    let text =
+        std::str::from_utf8(raw_bytes).map_err(|err| BootstrapError::IntegrityViolation {
+            reason: format!("corps {label} non UTF-8 : {err}"),
+        })?;
     from_json_str_strict(text).map_err(|err| BootstrapError::IntegrityViolation {
         reason: format!("décodage strict du {label} échoué : {err}"),
     })
@@ -790,7 +794,7 @@ mod tests {
                 "installation_id": "00000004-abcd-4abc-8123-000000000001",
                 "policy_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "image_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "expires_at": 1893456000
+                "expires_at": 1_893_456_000
             },
             "workflow": {
                 "name": "abc",

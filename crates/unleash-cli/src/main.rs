@@ -202,24 +202,24 @@ fn bootstrap_error_exit(error: &BootstrapError) -> CliExit {
     match error {
         BootstrapError::ConfigValidation { .. }
         | BootstrapError::InsufficientStorage { .. }
-        | BootstrapError::TlsConfiguration { .. } => CliExit::Usage,
+        | BootstrapError::TlsConfiguration { .. }
+        | BootstrapError::AifmRejected {
+            status: 400 | 404 | 405 | 413 | 415,
+            ..
+        } => CliExit::Usage,
         BootstrapError::DataRootUnavailable { .. }
-        | BootstrapError::AifmUnavailable { .. } => CliExit::Unavailable,
+        | BootstrapError::AifmUnavailable { .. }
+        | BootstrapError::HttpTransport {
+            timed_out: false, ..
+        } => CliExit::Unavailable,
         BootstrapError::Platform(platform) => platform_error_exit(platform),
         BootstrapError::Client(client) => client_error_exit(client, false),
         BootstrapError::HttpTransport {
             timed_out: true, ..
         } => CliExit::Unknown,
-        BootstrapError::HttpTransport {
-            timed_out: false, ..
-        } => CliExit::Unavailable,
         BootstrapError::AifmRejected {
             status: 401 | 403, ..
         } => CliExit::Denied,
-        BootstrapError::AifmRejected {
-            status: 400 | 404 | 405 | 413 | 415,
-            ..
-        } => CliExit::Usage,
         BootstrapError::AifmRejected { .. }
         | BootstrapError::IntegrityViolation { .. }
         | BootstrapError::DaemonCommandRejected { .. } => CliExit::BusinessFailure,
@@ -331,9 +331,10 @@ fn error_json(error: &CliError) -> Value {
         _ => json!({ "error": error.to_string() }),
     };
     let client_error = match error {
-        CliError::Client(source) => Some(source),
+        CliError::Client(source) | CliError::Bootstrap(BootstrapError::Client(source)) => {
+            Some(source)
+        }
         CliError::DevSeed(dev_seed) => dev_seed.client_error(),
-        CliError::Bootstrap(BootstrapError::Client(source)) => Some(source),
         CliError::BackupReceiptMissing { source, .. }
         | CliError::TerminalReceiptMissing { source, .. }
         | CliError::ConfigurationReceiptMissing { source, .. } => Some(source.as_ref()),

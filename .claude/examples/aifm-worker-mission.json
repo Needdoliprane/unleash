@@ -1,0 +1,25 @@
+{
+  "schema_version": "aifm.worker-mission.v1",
+  "mission": {
+    "mission_id": "11111111-1111-4111-8111-111111111111",
+    "tenant_id": "00000001-abcd-4abc-8123-000000000001",
+    "project_id": "00000002-abcd-4abc-8123-000000000001",
+    "run_id": "00000003-abcd-4abc-8123-000000000001",
+    "attempt_id": "22222222-2222-4222-8222-222222222222",
+    "generation": 1,
+    "workflow": "abc",
+    "revision": 7,
+    "installation_id": "00000004-abcd-4abc-8123-000000000001",
+    "policy_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "image_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expires_at": 1893456000
+  },
+  "workflow": {
+    "name": "abc",
+    "revision": 7,
+    "digest": "sha256:47b8b4ac6ba49097d669aaa4856c7ca886422b8797260c3da623cf1411b47e73",
+    "content_base64": "ewogICJzY2hlbWFfdmVyc2lvbiI6ICJ1bmxlYXNoLndvcmtmbG93LnYxLjEiLAogICJ3b3JrZmxvd19pZCI6ICJhYmMiLAogICJ2ZXJzaW9uIjogMSwKICAibmFtZSI6ICJGaXh0dXJlIGFiYyIsCiAgImRlc2NyaXB0aW9uIjogIkRlZmluaXRpb24gbG9jYWxlIHNhbnMgZXhlY3V0aW9uIiwKICAibW9kZWxfcG9saWN5IjogImZvcmJpZGRlbiIsCiAgImJpbmRpbmdzIjoge30sCiAgImJ1ZGdldCI6IHsKICAgICJtYXhfZHVyYXRpb25fc2Vjb25kcyI6IDYwLAogICAgIm1heF9zdGVwX2FjdGl2YXRpb25zIjogMSwKICAgICJtYXhfbGxtX2NhbGxzIjogMCwKICAgICJtYXhfb3V0cHV0X3Rva2VucyI6IDAsCiAgICAibWF4X2Nvc3RfbWljcm91c2QiOiAwLAogICAgIm1heF9hZ2VudF9leGVjdXRpb25zIjogMCwKICAgICJtYXhfY29uY3VycmVudF9hY3Rpb25fZXhlY3V0aW9ucyI6IDAKICB9LAogICJib2R5IjogewogICAgImlkIjogInJvb3QiLAogICAgImtpbmQiOiAiZmFpbCIsCiAgICAiY29kZSI6ICJGSVhUVVJFX0ZBSUwiLAogICAgIm1lc3NhZ2UiOiAiRmluIGxvY2FsZSBkZSBmaXh0dXJlIgogIH0sCiAgImNvbXBsZXRpb24iOiB7CiAgICAic3VjY2Vzc193aGVuIjogewogICAgICAib3AiOiAiZXhpc3RzIiwKICAgICAgInBhdGgiOiAiL3Jlc3VsdHMvcm9vdC9zdGF0dXMiCiAgICB9CiAgfQp9",
+    "published_by": "00000008-abcd-4abc-8123-000000000001"
+  },
+  "admission_id": "44444444-4444-4444-8444-444444444444"
+}
