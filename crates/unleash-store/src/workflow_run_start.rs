@@ -524,7 +524,7 @@ fn persist_started_run_row(
         i64,
         Option<i64>,
     ),
-    (max_step_activations, step_activations_used): (u64, u64),
+    (max_step_activations, step_activations_used): (u32, u32),
 ) -> Result<(), StoreError> {
     tx.execute(
         "UPDATE workflow_runs

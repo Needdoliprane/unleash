@@ -148,14 +148,14 @@ pub(super) async fn exchange(
         decoder.push(&chunk).map_err(|_| ExchangeFailure::Unknown)?;
         received.extend_from_slice(&chunk);
     }
-    let decoded = decoder.finish()?;
+    let outcome = decoder.finish()?;
     Ok(Exchanged {
         body_digest: Sha256Digest::from_bytes(&received),
-        outcome_digest: decoded.outcome_digest,
-        terminal_kind: decoded.terminal_kind,
-        reported_model: decoded.reported_model,
-        usage: decoded.usage,
-        usage_incoherent: decoded.usage_incoherent,
+        outcome_digest: outcome.outcome_digest,
+        terminal_kind: outcome.terminal_kind,
+        reported_model: outcome.reported_model,
+        usage: outcome.usage,
+        usage_incoherent: outcome.usage_incoherent,
     })
 }
 

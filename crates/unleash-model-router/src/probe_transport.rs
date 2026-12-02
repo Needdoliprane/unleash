@@ -476,6 +476,49 @@ impl ProbeExecutor<'_> {
         credential.set_sensitive(true);
         Some(credential)
     }
+
+    fn record_exchange_failure(
+        &self,
+        dispatch_id: DispatchId,
+        failure: ExchangeFailure,
+    ) -> ActionExecutionFailure {
+        let unknown = || ActionExecutionFailure::OutcomeUnknown {
+            dispatch_id,
+            reason: REMOTE_PROBE_OUTCOME_UNKNOWN.into(),
+        };
+        match failure {
+            ExchangeFailure::Refused { status, refusal } => {
+                let Ok(mut slot) = self.refusal.lock() else {
+                    return unknown();
+                };
+                *slot = Some(RefusedByProvider {
+                    action_id: self.action,
+                    dispatch_id,
+                    status,
+                    refusal,
+                });
+                ActionExecutionFailure::ConfirmedFailureNoEffect {
+                    dispatch_id,
+                    reason: refusal.reason().into(),
+                }
+            }
+            ExchangeFailure::RateLimited { retry_after } => {
+                let Ok(mut slot) = self.rate_limit.lock() else {
+                    return unknown();
+                };
+                *slot = Some(RateLimited {
+                    action_id: self.action,
+                    dispatch_id,
+                    retry_after,
+                });
+                ActionExecutionFailure::OutcomeUnknown {
+                    dispatch_id,
+                    reason: REMOTE_PROBE_RATE_LIMITED_UNMAPPED.into(),
+                }
+            }
+            ExchangeFailure::Unknown => unknown(),
+        }
+    }
 }
 
 impl ActionExecutorPort for ProbeExecutor<'_> {
@@ -524,7 +567,14 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
             }
             let credential = self.credential(secret).ok_or_else(denied)?;
             let remaining_ms = self.remaining_ms(intent, decision).ok_or_else(unknown)?;
-            let exchanged = match exchange(
+            let Exchanged {
+                body_digest,
+                outcome_digest,
+                terminal_kind,
+                reported_model,
+                usage,
+                usage_incoherent,
+            } = exchange(
                 FrozenExchange {
                     url: &self.request.url,
                     dialect: self.request.dialect,
@@ -537,41 +587,7 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
                 &self.roots,
             )
             .await
-            {
-                Ok(exchanged) => exchanged,
-                Err(ExchangeFailure::Refused { status, refusal }) => {
-                    *self.refusal.lock().map_err(|_| unknown())? = Some(RefusedByProvider {
-                        action_id: self.action,
-                        dispatch_id,
-                        status,
-                        refusal,
-                    });
-                    return Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
-                        dispatch_id,
-                        reason: refusal.reason().into(),
-                    });
-                }
-                Err(ExchangeFailure::RateLimited { retry_after }) => {
-                    *self.rate_limit.lock().map_err(|_| unknown())? = Some(RateLimited {
-                        action_id: self.action,
-                        dispatch_id,
-                        retry_after,
-                    });
-                    return Err(ActionExecutionFailure::OutcomeUnknown {
-                        dispatch_id,
-                        reason: REMOTE_PROBE_RATE_LIMITED_UNMAPPED.into(),
-                    });
-                }
-                Err(ExchangeFailure::Unknown) => return Err(unknown()),
-            };
-            let Exchanged {
-                body_digest,
-                outcome_digest,
-                terminal_kind,
-                reported_model,
-                usage,
-                usage_incoherent,
-            } = exchanged;
+            .map_err(|failure| self.record_exchange_failure(dispatch_id, failure))?;
             *self.divergence.lock().map_err(|_| unknown())? =
                 ModelDivergence::between(&self.request.model, reported_model.as_deref());
             let observation = ProbeObservation {
@@ -587,12 +603,10 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
                 observed_at_ms: self.clock.now_ms(),
             };
             // L'observation est adoptée par le propriétaire du marqueur avant le succès publié.
-            self.port.persist(&observation).await.map_err(|_| {
-                ActionExecutionFailure::OutcomeUnknown {
-                    dispatch_id,
-                    reason: REMOTE_PROBE_OUTCOME_UNKNOWN.into(),
-                }
-            })?;
+            self.port
+                .persist(&observation)
+                .await
+                .map_err(|_| unknown())?;
             Ok(ActionExecutionResult {
                 dispatch_id,
                 provider_request_id: None,
