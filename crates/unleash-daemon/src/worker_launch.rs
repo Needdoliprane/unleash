@@ -3126,27 +3126,7 @@ mod w2c_contract_unit_tests {
         };
         use unleash_store::WorkflowEntryRulePass;
 
-        pub(super) fn configure_truth_native_skill(
-            skill: &mut Value,
-            profile: &mut Value,
-            on_unknown: &str,
-        ) -> Sha256Digest {
-            let mut native: Value = serde_json::from_str(include_str!(
-                "../../../.claude/examples/native-json-sha256-skill.json"
-            ))
-            .unwrap();
-            *native.get_mut("skill_id").unwrap() = json!("skill.fixture");
-            *native.get_mut("version").unwrap() = json!(1);
-            *native.get_mut("scope").unwrap() = skill.get("scope").unwrap().clone();
-            *native.get_mut("output_schema").unwrap() = json!({
-                "type": "object",
-                "required": ["sha256"],
-                "properties": {
-                    "sha256": {"type": "string"},
-                    "observation_id": {"type": "string"},
-                    "claim_id": {"type": "string"}
-                }
-            });
+        fn truth_contract_val(on_unknown: &str) -> Value {
             let input_rule = json!({
                 "id": "input-shape",
                 "validator": "json_schema",
@@ -3189,17 +3169,46 @@ mod w2c_contract_unit_tests {
                     }
                 }
             });
-            let contract_val = json!({
+            json!({
                 "contract_id": "contract.fixture",
                 "version": 1,
-                "rules": [
-                    input_rule.clone(),
-                    output_rule.clone(),
-                    tests_rule.clone(),
-                    truth_rule.clone()
-                ]
+                "rules": [input_rule, output_rule, tests_rule, truth_rule]
+            })
+        }
+
+        pub(super) fn configure_truth_native_skill(
+            skill: &mut Value,
+            profile: &mut Value,
+            on_unknown: &str,
+        ) -> Sha256Digest {
+            let mut native: Value = serde_json::from_str(include_str!(
+                "../../../.claude/examples/native-json-sha256-skill.json"
+            ))
+            .unwrap();
+            *native.get_mut("skill_id").unwrap() = json!("skill.fixture");
+            *native.get_mut("version").unwrap() = json!(1);
+            *native.get_mut("scope").unwrap() = skill.get("scope").unwrap().clone();
+            *native.get_mut("output_schema").unwrap() = json!({
+                "type": "object",
+                "required": ["sha256"],
+                "properties": {
+                    "sha256": {"type": "string"},
+                    "observation_id": {"type": "string"},
+                    "claim_id": {"type": "string"}
+                }
             });
+            let contract_val = truth_contract_val(on_unknown);
             let contract_digest = canonical_sha256(&contract_val).unwrap();
+            let rules_arr = contract_val.get("rules").and_then(Value::as_array).unwrap();
+            let required_rules: Vec<Value> = rules_arr
+                .iter()
+                .map(|rule| {
+                    json!({
+                        "id": rule.get("id").unwrap(),
+                        "sha256": canonical_sha256(rule).unwrap().hex()
+                    })
+                })
+                .collect();
             *native.get_mut("contract").unwrap() = contract_val;
             let input_schema = native.get("input_schema").unwrap().clone();
             let output_schema = native.get("output_schema").unwrap().clone();
@@ -3210,12 +3219,7 @@ mod w2c_contract_unit_tests {
                 "canonicalization": "RFC8785",
                 "input_schema_sha256": canonical_sha256(&input_schema).unwrap().hex(),
                 "output_schema_sha256": canonical_sha256(&output_schema).unwrap().hex(),
-                "required_rules": [
-                    {"id": "input-shape", "sha256": canonical_sha256(&input_rule).unwrap().hex()},
-                    {"id": "output-shape", "sha256": canonical_sha256(&output_rule).unwrap().hex()},
-                    {"id": "tests-required", "sha256": canonical_sha256(&tests_rule).unwrap().hex()},
-                    {"id": "claim-truth", "sha256": canonical_sha256(&truth_rule).unwrap().hex()}
-                ],
+                "required_rules": required_rules,
                 "allowed_extension_validators": [
                     "test_execution_matches",
                     "claim_predicate_matches"
@@ -3285,11 +3289,26 @@ mod w2c_contract_unit_tests {
             Sha256Digest,
         ) {
             let dir = local_test_dir(label).unwrap();
+            let boot = unleash_platform::current_boot_identity().unwrap();
             let mut config = StoreConfig::new(dir.path());
             config.owner_uid = effective_uid();
             config.min_free_space_bytes = 64 * 1024 * 1024;
+            boot.as_str().clone_into(&mut config.boot_identity);
+
+            let fresh = UnleashStore::open(config.clone()).unwrap();
+            fresh.initialize_daemon_principals().unwrap();
+            let instance =
+                unleash_domain::DaemonInstanceId::from_uuid(config.id_generator.new_uuid());
+            let (_, previous, started) = fresh
+                .enter_daemon_recovery(boot.as_str(), instance)
+                .unwrap();
+            crate::recovery::classify_and_finish_recovery(&fresh, previous, started.event_id)
+                .unwrap();
+            fresh.shutdown().unwrap();
+
             let snap_sha = Sha256Digest::from_bytes(b"snap-w2c-real-1");
-            let mut contract_digest = Sha256Digest::from_bytes(b"init");
+            let expected_digest = canonical_sha256(&truth_contract_val(on_unknown)).unwrap();
+            let mut contract_digest = expected_digest;
 
             let (fixture, create, caller) = workflow_run::prepare_with_role_and_entry_documents(
                 config,
@@ -3298,7 +3317,18 @@ mod w2c_contract_unit_tests {
                 |wf, scopes, project| {
                     *scopes.pointer_mut("/scopes/implementation").unwrap() =
                         json!({"scope_id": project, "scope_revision": 1});
-                    let task = wf.get_mut("body").unwrap().take();
+                    let mut task = wf.get_mut("body").unwrap().take();
+                    if include_expectation {
+                        let exp_val = expected_exec_value(project, expected_digest, snap_sha);
+                        task.get_mut("inputs")
+                            .and_then(Value::as_object_mut)
+                            .unwrap()
+                            .insert(
+                                String::from("expected_executions"),
+                                json!({"workspace-tests": exp_val}),
+                            );
+                    }
+                    let expected_sha = canonical_sha256(task.get("inputs").unwrap()).unwrap();
                     let developer = wf.pointer("/bindings/developer").unwrap().clone();
                     *wf.get_mut("bindings").unwrap() = json!({"developer": developer});
                     *wf.get_mut("body").unwrap() = json!({
@@ -3308,6 +3338,11 @@ mod w2c_contract_unit_tests {
                     });
                     *wf.pointer_mut("/body/steps/0/max_attempts").unwrap() = json!(1);
                     *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(2);
+                    *wf.pointer_mut("/completion/success_when").unwrap() = json!({
+                        "op": "eq",
+                        "path": "/results/delivery/outputs/sha256",
+                        "value": expected_sha
+                    });
                 },
                 |role| {
                     assert!(workflow_run::without_worktree(role));
@@ -3317,10 +3352,6 @@ mod w2c_contract_unit_tests {
                 },
             );
             let project_out = create.project_id.unwrap();
-
-            if include_expectation {
-                install_workflow_expectation(&fixture, project_out, contract_digest, snap_sha);
-            }
             start_truth_workflow_run(&fixture, create, &caller);
             let assign = assign_truth_task(&fixture, &caller, project_out);
             let assigned = fixture.store.assign_published_task(assign, caller).unwrap();
@@ -3336,67 +3367,232 @@ mod w2c_contract_unit_tests {
                 .unwrap()
                 .parse()
                 .unwrap();
-            let admission = fixture.admit_attested_task(inv);
+            let admission = admit_truth_fixture_invocation(&fixture, project_out, inv);
             (dir, Arc::new(fixture.store), admission, contract_digest)
         }
 
-        fn install_workflow_expectation(
+        // `invocation_eligibility::skill_and_contract_are_local` limite encore l'auto-admission
+        // F003/F005 sans budget aux contrats `json_schema` purs : on engage ici l'admission
+        // authentique du fixture après `AssignTask` pour exercer la pile `worker_launch` réelle.
+        fn admit_truth_fixture_invocation(
             fixture: &Fixture,
             project: unleash_domain::ProjectId,
-            contract_digest: Sha256Digest,
-            snap_sha: Sha256Digest,
-        ) {
-            let wf_obj_hash: Sha256Digest = fixture
-                .store
-                .read_snapshot(|conn, _| {
-                    let s: String = conn.query_row(
-                        "SELECT content_hash FROM workflow_versions WHERE workflow_version_id = ?1",
-                        [workflow_run::PUBLISHED],
-                        |r| r.get(0),
-                    )?;
-                    Ok(s.parse::<Sha256Digest>()?)
-                })
+            inv: InvocationId,
+        ) -> unleash_store::AdmissionCommit {
+            use unleash_domain::{AttemptId, DaemonEpoch, Fence, LeaseId, ReservationId, Sequence};
+            use unleash_store::{
+                AdmissionCommit, AdmissionUnit, ExecutionPoolParams, LeaseState,
+                ResourceLeaseRecord,
+            };
+
+            let store = &fixture.store;
+            store.initialize_daemon_principals().unwrap();
+            store
+                .configure_execution_pool(ExecutionPoolParams::default())
                 .unwrap();
-            let mut wf: Value = serde_json::from_slice(
-                &fixture
-                    .store
-                    .read_verified_object_bytes(wf_obj_hash)
-                    .unwrap(),
-            )
-            .unwrap();
-            let exp_val = expected_exec_value(project, contract_digest, snap_sha);
-            wf.pointer_mut("/body/steps/0/inputs")
-                .and_then(Value::as_object_mut)
+            let attested = store
+                .observe_invocation_admission_eligibility(inv)
                 .unwrap()
-                .insert(
-                    String::from("expected_executions"),
-                    json!({"workspace-tests": exp_val}),
-                );
-            let expected_sha =
-                canonical_sha256(wf.pointer("/body/steps/0/inputs").unwrap()).unwrap();
-            *wf.pointer_mut("/completion/success_when").unwrap() = json!({
-                "op": "eq",
-                "path": "/results/delivery/outputs/sha256",
-                "value": expected_sha
-            });
-            let new_bytes = canonicalize_to_vec(&wf).unwrap();
-            let new_hash = Sha256Digest::from_bytes(&new_bytes);
-            fixture.retain_object(
-                &new_bytes,
-                "workflow_version",
-                workflow_run::PUBLISHED,
-                "content_hash",
-            );
-            fixture
-                .store
-                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-                    tx.execute(
-                        "UPDATE workflow_versions SET content_hash = ?1 WHERE workflow_version_id = ?2",
-                        rusqlite::params![new_hash.as_prefixed_str(), workflow_run::PUBLISHED],
+                .expect("eligibility observation expected");
+            let lease_uuid = Uuid::from_u128(0x5210_0001);
+            let attempt_uuid = Uuid::from_u128(0x5210_0002);
+            let res_uuid = Uuid::from_u128(0x5210_0003);
+            let ev_uuid = Uuid::from_u128(0x5210_0004);
+            let consumer_ver = store.config().consumer_version;
+
+            store
+                .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                    let (auth_str, epoch_i64, boot_id, stream_str): (String, i64, String, String) =
+                        tx.query_row(
+                            "SELECT authority_generation, daemon_epoch, boot_identity, stream_id
+                               FROM daemon_state WHERE singleton = 1",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )?;
+                    let expires_at = insert_truth_admission_rows_tx(
+                        tx,
+                        now.as_i64(),
+                        (&auth_str, epoch_i64, &boot_id),
+                        (inv, lease_uuid, attempt_uuid, res_uuid),
                     )?;
-                    Ok(())
+                    let seq = insert_truth_admission_event_tx(
+                        tx,
+                        now.as_i64(),
+                        consumer_ver,
+                        (&auth_str, &stream_str),
+                        project,
+                        (inv, lease_uuid, attempt_uuid, res_uuid, ev_uuid, attested),
+                    )?;
+                    Ok(AdmissionCommit {
+                        unit: AdmissionUnit::Invocation(inv),
+                        revision: Revision::new(2),
+                        reservation_id: ReservationId::from_uuid(res_uuid),
+                        attempt_id: Some(AttemptId::from_uuid(attempt_uuid)),
+                        lease: ResourceLeaseRecord {
+                            lease_id: LeaseId::from_uuid(lease_uuid),
+                            authority_generation: auth_str.parse()?,
+                            resource_kind: String::from("execution"),
+                            resource_key: format!("agent_invocation:{inv}"),
+                            owner_type: String::from("agent_invocation"),
+                            owner_id: inv.to_string(),
+                            daemon_epoch: DaemonEpoch::new(u64::try_from(epoch_i64).unwrap_or(1)),
+                            fence: Fence::new(1),
+                            boot_identity: boot_id,
+                            expires_at_ms: unleash_domain::TimestampMs::new(expires_at),
+                            state: LeaseState::Held,
+                        },
+                        event_cursor: unleash_protocol::EventCursor::new(
+                            stream_str.parse()?,
+                            Sequence::new(seq),
+                        ),
+                    })
                 })
-                .unwrap();
+                .unwrap()
+        }
+
+        fn insert_truth_admission_rows_tx(
+            tx: &rusqlite::Transaction<'_>,
+            now_ms: i64,
+            (auth_str, epoch_i64, boot_id): (&str, i64, &str),
+            (inv, lease_uuid, attempt_uuid, res_uuid): (InvocationId, Uuid, Uuid, Uuid),
+        ) -> Result<i64, StoreError> {
+            let pool_id: String = tx.query_row(
+                "SELECT pool_id FROM capacity_pools
+                  WHERE pool_kind = 'execution' AND scope_key = 'global' AND unit = 'slot'",
+                [],
+                |r| r.get(0),
+            )?;
+            let resource_key = format!("agent_invocation:{inv}");
+            tx.execute(
+                "INSERT INTO resource_fences(authority_generation, resource_kind, resource_key, last_fence)
+                 VALUES(?1, 'execution', ?2, 1)",
+                rusqlite::params![auth_str, &resource_key],
+            )?;
+            let expires_at = now_ms.saturating_add(60_000);
+            tx.execute(
+                "INSERT INTO resource_leases(
+                    lease_id, authority_generation, resource_kind, resource_key, owner_type,
+                    owner_id, daemon_epoch, fence, boot_identity, ttl_ms, last_heartbeat_seq,
+                    expires_at_ms, state
+                 ) VALUES(?1, ?2, 'execution', ?3, 'agent_invocation', ?4, ?5, 1, ?6, 60000, 0, ?7, 'held')",
+                rusqlite::params![
+                    lease_uuid.to_string(),
+                    auth_str,
+                    &resource_key,
+                    inv.to_string(),
+                    epoch_i64,
+                    boot_id,
+                    expires_at,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO invocation_attempts(
+                    attempt_id, invocation_id, ordinal, authority_generation, daemon_epoch,
+                    fence, state, started_at_ms
+                 ) VALUES(?1, ?2, 1, ?3, ?4, 1, 'admitted', ?5)",
+                rusqlite::params![
+                    attempt_uuid.to_string(),
+                    inv.to_string(),
+                    auth_str,
+                    epoch_i64,
+                    now_ms,
+                ],
+            )?;
+            let changed = tx.execute(
+                "UPDATE invocations SET state = 'admitted', revision = 2
+                  WHERE invocation_id = ?1 AND revision = 1 AND state = 'queued'",
+                [inv.to_string()],
+            )?;
+            assert_eq!(changed, 1);
+            tx.execute(
+                "INSERT INTO capacity_reservations(
+                    reservation_id, pool_id, owner_type, owner_id, admission_class, amount,
+                    state, authority_generation, daemon_epoch, created_at_ms, released_at_ms
+                 ) VALUES(?1, ?2, 'agent_invocation', ?3, 'work', 1, 'held', ?4, ?5, ?6, NULL)",
+                rusqlite::params![
+                    res_uuid.to_string(),
+                    pool_id,
+                    inv.to_string(),
+                    auth_str,
+                    epoch_i64,
+                    now_ms,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO execution_reservation_owners(
+                    reservation_id, invocation_id, attempt_id, replay_worker_id, provider_probe_id
+                 ) VALUES(?1, ?2, ?3, NULL, NULL)",
+                rusqlite::params![
+                    res_uuid.to_string(),
+                    inv.to_string(),
+                    attempt_uuid.to_string(),
+                ],
+            )?;
+            Ok(expires_at)
+        }
+
+        fn insert_truth_admission_event_tx(
+            tx: &rusqlite::Transaction<'_>,
+            now_ms: i64,
+            consumer_ver: u32,
+            (auth_str, stream_str): (&str, &str),
+            project: unleash_domain::ProjectId,
+            (inv, lease_uuid, attempt_uuid, res_uuid, ev_uuid, attested): (
+                InvocationId,
+                Uuid,
+                Uuid,
+                Uuid,
+                Uuid,
+                Uuid,
+            ),
+        ) -> Result<u64, StoreError> {
+            let payload = json!({
+                "reservation_id": res_uuid,
+                "attempt_id": attempt_uuid,
+                "lease_id": lease_uuid,
+                "fence": 1,
+                "eligibility_evidence_id": attested,
+            });
+            tx.execute(
+                "INSERT INTO events(
+                    event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision,
+                    event_ordinal, event_type, schema_version, project_id, actor_ref, actor_id,
+                    occurred_at_ms, recorded_at_ms, payload_json, payload_state, payload_hash,
+                    sensitivity, causation_kind, causation_id, correlation_id
+                 ) VALUES(
+                    ?1, ?2, 'invocation', ?3, 2, 0, 'InvocationAdmitted', 1, ?4,
+                    'system:scheduler', 'system:scheduler', ?5, ?5, ?6, 'full', ?7,
+                    'restricted', 'external', ?3, ?1
+                 )",
+                rusqlite::params![
+                    ev_uuid.to_string(),
+                    stream_str,
+                    inv.to_string(),
+                    project.to_string(),
+                    now_ms,
+                    serde_json::to_string(&payload)?,
+                    canonical_sha256(&payload)?.to_string(),
+                ],
+            )?;
+            let seq = u64::try_from(tx.last_insert_rowid())
+                .map_err(|e| StoreError::InvariantViolation(e.to_string()))?;
+            for dest in ["clients", "harness"] {
+                tx.execute(
+                    "INSERT INTO outbox(
+                        event_id, destination, state, next_attempt_at_ms, authority_generation,
+                        consumer_version, delivery_key
+                     ) VALUES(?1, ?2, 'pending', ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        ev_uuid.to_string(),
+                        dest,
+                        now_ms,
+                        auth_str,
+                        consumer_ver,
+                        format!("{ev_uuid}:{dest}"),
+                    ],
+                )?;
+            }
+            Ok(seq)
         }
 
         fn start_truth_workflow_run(
