@@ -201,7 +201,7 @@ fn query_env(
 fn assert_query_error(res: Result<QueryResponse, ClientError>, expected: ErrorCode) {
     match res.unwrap_err() {
         ClientError::Remote(err) => {
-            assert_eq!(err.code, expected, "erreur IPC inattendue: {err:?}")
+            assert_eq!(err.code, expected, "erreur IPC inattendue: {err:?}");
         }
         other => panic!("attendu ClientError::Remote({expected:?}), reçu {other:?}"),
     }
@@ -286,7 +286,7 @@ async fn read_export_via_ipc(
     chunk_limit: usize,
 ) -> (Vec<u8>, Value) {
     let mut offset = 0_u64;
-    let mut req_seq = 0xAA00_0000_u128 + offset as u128;
+    let mut req_seq = 0xAA00_0000_u128 + u128::from(offset);
     let mut assembled = Vec::new();
     loop {
         req_seq += 1;
