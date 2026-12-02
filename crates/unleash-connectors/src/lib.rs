@@ -28,9 +28,10 @@ pub use oauth::{
     DEFAULT_AUTH_SESSION_TTL_MS, LoopbackCallbackListener, LoopbackHost, OAuthAuthorizationCode,
     OAuthAuthorizationConfig, OAuthTokenSet, OidcJwkSet, OidcPublicKey, OidcValidationConfig,
     PkceAuthorizationSession, ValidatedOidcIdentity, build_authorization_url,
-    exchange_authorization_code, generate_pkce_session, refresh_access_token,
-    resolve_effective_client_profile, validate_loopback_redirect_uri, validate_oidc_id_token,
-    verify_oauth_callback,
+    check_required_scopes, exchange_authorization_code, fetch_oidc_jwks, generate_pkce_session,
+    generate_pkce_session_with_ttl, oauth_error_from_callback_url, parse_scope_list,
+    refresh_access_token, resolve_effective_client_profile, validate_loopback_redirect_uri,
+    validate_oidc_id_token, validate_oidc_refresh_id_token, verify_oauth_callback,
 };
 pub use policy::{
     ABSOLUTE_MAX_DOCUMENT_BYTES, DEFAULT_MAX_DOCUMENT_BYTES, EndpointSecurityPolicy,
@@ -38,13 +39,14 @@ pub use policy::{
     evaluate_external_tool_claim, redact_url, validate_remote_id, validate_write_request,
 };
 pub use providers::{
-    BoxFuture, ConnectorConfig, DocumentConnector, GoogleDriveConnector, NotionConnector,
-    OneDriveConnector, SystemConnectorClock,
+    BoxFuture, ConnectorConfig, DocumentConnector, GoogleDriveConnector, McpAccountProbeConfig,
+    NotionConnector, OidcIdentityProbeInput, OneDriveConnector, SystemConnectorClock,
+    verify_mcp_account_probe,
 };
 pub use types::{
     CaptureConsistency, ClientProfile, ConnectorCapability, ConnectorError, ConnectorGrant,
     ConnectorProvider, ConnectorSecret, DocumentChangesPage, DocumentListPage, DocumentMetadata,
     DocumentPayload, DocumentProvenance, DocumentTargetRequest, ListChangesRequest,
-    ListDocumentsRequest, PrincipalSubjectType, ProviderPrincipalBinding, ReadDocumentRequest,
-    WriteDocumentRequest, WriteDocumentResult,
+    ListDocumentsRequest, McpAccountObservation, PrincipalSubjectType, ProviderAccountObservation,
+    ProviderPrincipalBinding, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
 };

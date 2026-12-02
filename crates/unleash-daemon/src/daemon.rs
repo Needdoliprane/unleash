@@ -1017,6 +1017,7 @@ impl UnleashDaemon {
             tls_pinned = state.provider_transport.tls_roots.is_pinned(),
             "Adaptateurs des sondes de génération distantes"
         );
+        crate::connector_runtime::register_runtime(&state, &config.connector_runtime);
 
         if let Some(executable) = config.invocation_worker_executable {
             if !crate::scheduler_wakeup::launchable(&executable) {
@@ -1611,6 +1612,11 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                     break;
                 };
                 state.mark_draining();
+                crate::connector_runtime::shutdown_runtime(
+                    state.daemon_instance_id,
+                    state.authority_generation,
+                )
+                .await;
                 let _ = params.backup_stop_tx.send(true);
                 if let Some(recovery_handle) = recovery_opt.take()
                     && let Err(error) = recovery_handle.await
@@ -1780,6 +1786,11 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
         }
         if let Some(state) = &resources.state {
             state.mark_draining();
+            crate::connector_runtime::shutdown_runtime(
+                state.daemon_instance_id,
+                state.authority_generation,
+            )
+            .await;
             state.broker_activity.close_and_wait().await;
             if !state.invocation_workers.close_and_wait().await {
                 std::future::pending::<()>().await;

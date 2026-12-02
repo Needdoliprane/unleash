@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Adaptateur `Google Drive` API v3 (`REQ-DOC-001`..`011`).
 
+use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use unleash_domain::{Sha256Digest, TimestampMs};
 
+use crate::oauth::check_required_scopes;
+use crate::policy::check_grant_liveness;
 use crate::providers::{
-    BoxFuture, ConnectorConfig, DocumentConnector, ValidatedConnectorBase, WriteDispatch,
-    WriteResultParams, build_payload, build_provenance, build_write_result, ensure_item_in_root,
-    filter_items_in_root, is_item_in_root, is_supported_content_mime, resolve_download_consistency,
-    url_without_query, validate_text_payload_utf8, verify_expected_revision,
+    BoxFuture, ConnectorConfig, DocumentConnector, OidcIdentityProbeInput, ScopedEvidenceInputs,
+    ValidatedConnectorBase, WriteDispatch, WriteResultParams, build_payload, build_provenance,
+    build_write_result, combine_observed_scopes, ensure_item_in_root, filter_items_in_root,
+    is_item_in_root, is_supported_content_mime, resolve_download_consistency, url_without_query,
+    validate_text_payload_utf8, verify_expected_revision,
 };
 use crate::types::{
     ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider, DocumentChangesPage,
     DocumentListPage, DocumentMetadata, DocumentPayload, DocumentTargetRequest, ListChangesRequest,
-    ListDocumentsRequest, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
+    ListDocumentsRequest, PrincipalSubjectType, ProviderAccountObservation,
+    ProviderPrincipalBinding, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
 };
 
 const DRIVE_LIST_FIELDS: &str = "nextPageToken,files(id,name,mimeType,parents,modifiedTime,size,version,headRevisionId,webViewLink,driveId)";
@@ -35,6 +40,106 @@ impl GoogleDriveConnector {
     pub fn new(config: ConnectorConfig) -> Result<Self, ConnectorError> {
         let base = ValidatedConnectorBase::new(ConnectorProvider::GoogleDrive, config)?;
         Ok(Self { base })
+    }
+
+    /// Vérifie activement le compte Google Drive auprès de `/about` et d'une source d'identité
+    /// `OIDC` attribuée (`userinfo` et/ou `id_token` vérifié) ainsi que la couverture complète des
+    /// `required_scopes` (`SEC-004`, `R6`).
+    ///
+    /// # Errors
+    /// Retourne [`ConnectorError`] (`Unauthorized`, `AccessRevoked`, `AccessUnverified`,
+    /// `ScopeDenied`, `AccountIdentityMismatch`, `TransportUnavailable`, `ContractViolation`).
+    ///
+    /// # Sûreté à l'annulation
+    /// Lectures HTTP `GET` idempotentes sans effet externe.
+    pub async fn verify_account(
+        &self,
+        grant: &ConnectorGrant,
+        required_scopes: &[String],
+        oidc_probe: &OidcIdentityProbeInput,
+    ) -> Result<ProviderAccountObservation, ConnectorError> {
+        check_grant_liveness(
+            grant,
+            ConnectorProvider::GoogleDrive,
+            self.base.clock.now_ms(),
+        )?;
+
+        let mut about_url = self.base.endpoint_url(false, "about")?;
+        about_url
+            .query_pairs_mut()
+            .append_pair("fields", "user(permissionId,emailAddress,displayName)");
+        let (about, about_headers): (RawDriveAbout, HeaderMap) = self
+            .base
+            .get_json_with_headers(grant, about_url, &[], "about", false)
+            .await?;
+
+        let (binding, ui_scopes_vec, ui_scope_str, ui_headers): (
+            ProviderPrincipalBinding,
+            Option<Vec<String>>,
+            Option<String>,
+            Option<HeaderMap>,
+        ) = if let Some(userinfo_url_raw) = oidc_probe.userinfo_endpoint.as_deref() {
+            let userinfo_url = self.base.security_policy.validate_url(userinfo_url_raw)?;
+            let (ui, ui_headers): (RawDriveUserInfo, HeaderMap) = self
+                .base
+                .get_json_with_headers(grant, userinfo_url, &[], "userinfo", false)
+                .await?;
+            let sub = ui
+                .sub
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ConnectorError::ContractViolation {
+                    reason: "claim Google userinfo 'sub' absent ou vide".to_owned(),
+                })?;
+            let issuer = ui
+                .iss
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| oidc_probe.expected_issuer.clone())
+                .or_else(|| {
+                    oidc_probe
+                        .verified_oidc_identity
+                        .as_ref()
+                        .map(|id| id.issuer.clone())
+                })
+                .unwrap_or_else(|| "https://accounts.google.com".to_owned());
+            let ui_binding = ProviderPrincipalBinding::new(
+                ConnectorProvider::GoogleDrive,
+                issuer,
+                PrincipalSubjectType::User,
+                sub,
+                None,
+            )?;
+            if let Some(ref verified) = oidc_probe.verified_oidc_identity {
+                verified.binding.verify_matches(&ui_binding)?;
+            }
+            (ui_binding, ui.scopes, ui.scope, Some(ui_headers))
+        } else if let Some(ref verified) = oidc_probe.verified_oidc_identity {
+            (verified.binding.clone(), None, None, None)
+        } else {
+            return Err(ConnectorError::AccessUnverified {
+                reason: "aucune source d'identité OIDC vérifiable (userinfo ou id_token) pour Google Drive".to_owned(),
+            });
+        };
+
+        let _ = &about.user;
+        let raw_scopes = combine_observed_scopes(ScopedEvidenceInputs {
+            primary_vec: ui_scopes_vec,
+            primary_str: ui_scope_str,
+            primary_headers: ui_headers.as_ref(),
+            api_vec: about.scopes,
+            api_str: about.scope,
+            api_headers: &about_headers,
+            token_fallback: &oidc_probe.token_observed_scopes,
+        });
+        let observed_scopes =
+            check_required_scopes(ConnectorProvider::GoogleDrive, required_scopes, &raw_scopes)?;
+        let digest = binding.binding_digest.as_prefixed_str();
+        Ok(ProviderAccountObservation {
+            binding,
+            observed_scopes,
+            proof_summary: format!("google_drive:about+oidc:{digest}"),
+        })
     }
 
     fn normalize_file(
@@ -563,4 +668,19 @@ struct RawDriveWriteResponse {
     version: Option<String>,
     head_revision_id: Option<String>,
     web_view_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawDriveAbout {
+    user: Option<serde_json::Value>,
+    scopes: Option<Vec<String>>,
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawDriveUserInfo {
+    sub: Option<String>,
+    iss: Option<String>,
+    scopes: Option<Vec<String>>,
+    scope: Option<String>,
 }

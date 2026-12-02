@@ -1,28 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Trait commun [`DocumentConnector`], helpers partagés et adaptateurs des trois services F013.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue};
+use serde::Deserialize;
 use unleash_domain::{ClockPort, Sha256Digest, TimestampMs};
 use url::Url;
 
 use crate::http::{
     MAX_METADATA_RESPONSE_BYTES, RequestMode, apply_bearer_auth, build_client, execute_validated,
-    sanitize_source_uri,
+    execute_validated_tagged, sanitize_source_uri,
 };
+use crate::oauth::{ValidatedOidcIdentity, parse_scope_list};
 use crate::policy::{
     ABSOLUTE_MAX_DOCUMENT_BYTES, EndpointSecurityPolicy, HttpTimeouts, authorize_grant_operation,
     validate_remote_id, validate_write_request,
 };
 use crate::types::{
     CaptureConsistency, ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider,
-    DocumentChangesPage, DocumentListPage, DocumentMetadata, DocumentPayload, DocumentProvenance,
-    DocumentTargetRequest, ListChangesRequest, ListDocumentsRequest, ReadDocumentRequest,
-    WriteDocumentRequest, WriteDocumentResult,
+    ConnectorSecret, DocumentChangesPage, DocumentListPage, DocumentMetadata, DocumentPayload,
+    DocumentProvenance, DocumentTargetRequest, ListChangesRequest, ListDocumentsRequest,
+    McpAccountObservation, PrincipalSubjectType, ReadDocumentRequest, WriteDocumentRequest,
+    WriteDocumentResult,
 };
 
 pub mod google_drive;
@@ -266,6 +270,19 @@ impl ValidatedConnectorBase {
         resource_hint: &str,
         allow_cursor_400: bool,
     ) -> Result<T, ConnectorError> {
+        self.get_json_with_headers(grant, url, extra_headers, resource_hint, allow_cursor_400)
+            .await
+            .map(|(parsed, _)| parsed)
+    }
+
+    pub(crate) async fn get_json_with_headers<T: serde::de::DeserializeOwned>(
+        &self,
+        grant: &ConnectorGrant,
+        url: Url,
+        extra_headers: &[(HeaderName, HeaderValue)],
+        resource_hint: &str,
+        allow_cursor_400: bool,
+    ) -> Result<(T, HeaderMap), ConnectorError> {
         let mut builder = apply_bearer_auth(self.client.get(url), grant.access_token());
         for (name, value) in extra_headers {
             builder = builder.header(name, value);
@@ -275,7 +292,7 @@ impl ValidatedConnectorBase {
             .map_err(|_| ConnectorError::InvalidConfiguration {
                 reason: "impossible de construire la requête HTTP GET".to_owned(),
             })?;
-        let (body, _, _) = execute_validated(
+        let (body, _, headers) = execute_validated(
             &self.client,
             req,
             RequestMode::Read { allow_cursor_400 },
@@ -286,9 +303,11 @@ impl ValidatedConnectorBase {
             self.clock.now_ms(),
         )
         .await?;
-        serde_json::from_slice(&body).map_err(|_| ConnectorError::ContractViolation {
-            reason: format!("réponse JSON {} invalide", self.provider),
-        })
+        let parsed =
+            serde_json::from_slice(&body).map_err(|_| ConnectorError::ContractViolation {
+                reason: format!("réponse JSON {} invalide", self.provider),
+            })?;
+        Ok((parsed, headers))
     }
 
     pub(crate) async fn post_json<T: serde::de::DeserializeOwned>(
@@ -745,5 +764,334 @@ pub(crate) fn build_payload(
         provenance,
         content,
         partial_capture_warnings,
+    }
+}
+
+/// Entrées optionnelles d'attribution OIDC fournies à `verify_account` pour `GoogleDrive` et
+/// `OneDrive` (`SEC-004`, `R6`).
+#[derive(Debug, Clone, Default)]
+pub struct OidcIdentityProbeInput {
+    /// Identité OIDC déjà vérifiée cryptographiquement lors du même échange ou rafraîchissement.
+    pub verified_oidc_identity: Option<ValidatedOidcIdentity>,
+    /// URL optionnelle du point d'accès `userinfo` pour vérifier l'identité active du jeton.
+    pub userinfo_endpoint: Option<String>,
+    /// Émetteur OIDC explicite attendu lorsque `userinfo` ne le retourne pas ou doit être borné.
+    pub expected_issuer: Option<String>,
+    /// Scopes récemment retournés par le serveur OAuth `/token` lors de l'échange ou du refresh.
+    pub token_observed_scopes: Vec<String>,
+}
+
+/// Configuration HTTP d'une sonde d'attribution d'identité/scopes pour un serveur MCP (`SEC-004`).
+#[derive(Debug, Clone)]
+pub struct McpAccountProbeConfig {
+    /// URL complète de l'endpoint HTTP retournant l'identité attribuée et les scopes MCP.
+    pub probe_url: String,
+    /// Politique de sécurité réseau (`StrictHttps` en production, `LoopbackHttpForTest` en test).
+    pub security_policy: EndpointSecurityPolicy,
+    /// Délais HTTP bornés.
+    pub timeouts: HttpTimeouts,
+}
+
+#[derive(Deserialize)]
+struct RawMcpProbeResponse {
+    issuer: Option<String>,
+    subject_type: Option<String>,
+    subject_id: Option<String>,
+    tenant_or_workspace_id: Option<String>,
+    scopes: Option<Vec<String>>,
+    scope: Option<String>,
+}
+
+/// Extrait les scopes d'un en-tête `x-oauth-scopes` s'il est explicitement présent.
+pub(crate) fn extract_oauth_scopes_header(headers: &HeaderMap) -> Option<Vec<String>> {
+    let raw = headers.get("x-oauth-scopes")?.to_str().ok()?;
+    Some(parse_scope_list(raw))
+}
+
+/// Sélectionne de manière uniforme la liste de scopes observés (sans repli silencieux lorsqu'un
+/// endpoint distant renvoie explicitement un champ `scopes: []` ou `scope: ""`).
+pub(crate) fn resolve_explicit_or_fallback_scopes(
+    primary_vec: Option<Vec<String>>,
+    primary_str: Option<String>,
+    header_scopes: Option<Vec<String>>,
+    fallback: &[String],
+) -> Vec<String> {
+    if let Some(items) = primary_vec {
+        return items
+            .into_iter()
+            .flat_map(|item| parse_scope_list(&item))
+            .collect();
+    }
+    if let Some(raw) = primary_str {
+        return parse_scope_list(&raw);
+    }
+    if let Some(header_list) = header_scopes {
+        return header_list;
+    }
+    fallback
+        .iter()
+        .flat_map(|item| parse_scope_list(item))
+        .collect()
+}
+
+/// Préfère les scopes explicitement déclarés par un point d'accès primaire (p. ex. `/userinfo`),
+/// sinon ceux du point d'accès API (`/about` ou `/me`), sinon les scopes observés sur `/token`.
+pub(crate) struct ScopedEvidenceInputs<'a> {
+    pub(crate) primary_vec: Option<Vec<String>>,
+    pub(crate) primary_str: Option<String>,
+    pub(crate) primary_headers: Option<&'a HeaderMap>,
+    pub(crate) api_vec: Option<Vec<String>>,
+    pub(crate) api_str: Option<String>,
+    pub(crate) api_headers: &'a HeaderMap,
+    pub(crate) token_fallback: &'a [String],
+}
+
+pub(crate) fn combine_observed_scopes(inputs: ScopedEvidenceInputs<'_>) -> Vec<String> {
+    let primary_header = inputs.primary_headers.and_then(extract_oauth_scopes_header);
+    if inputs.primary_vec.is_some() || inputs.primary_str.is_some() || primary_header.is_some() {
+        return resolve_explicit_or_fallback_scopes(
+            inputs.primary_vec,
+            inputs.primary_str,
+            primary_header,
+            &[],
+        );
+    }
+    resolve_explicit_or_fallback_scopes(
+        inputs.api_vec,
+        inputs.api_str,
+        extract_oauth_scopes_header(inputs.api_headers),
+        inputs.token_fallback,
+    )
+}
+
+/// Interroge la sonde HTTP configurée pour un connecteur MCP et vérifie que l'identité attribuée
+/// ainsi que les scopes observés couvrent intégralement `required_scopes` (`SEC-004`).
+///
+/// # Errors
+/// Retourne [`ConnectorError`] (`InvalidConfiguration`, `ScopeDenied`, `Unauthorized`,
+/// `AccessRevoked`, `AccessUnverified`, `TransportUnavailable` ou `ContractViolation`).
+///
+/// # Sûreté à l'annulation
+/// Lecture HTTP `GET` idempotente sans effet externe.
+pub async fn verify_mcp_account_probe(
+    config: &McpAccountProbeConfig,
+    account_id: &str,
+    access_token: &ConnectorSecret,
+    required_scopes: &[String],
+    now_ms: TimestampMs,
+) -> Result<McpAccountObservation, ConnectorError> {
+    if account_id.trim().is_empty() {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "account_id MCP ne peut pas être vide".to_owned(),
+        });
+    }
+    if access_token.is_empty() {
+        return Err(ConnectorError::Unauthorized {
+            reason: "jeton d'accès MCP absent ou vide".to_owned(),
+        });
+    }
+    let validated_url = config.security_policy.validate_url(&config.probe_url)?;
+    let clean_fallback = url_without_query(&validated_url);
+    let default_issuer = sanitize_source_uri(None, &clean_fallback, config.security_policy);
+    let client = build_client(config.security_policy, config.timeouts)?;
+    let req = apply_bearer_auth(client.get(validated_url), access_token)
+        .build()
+        .map_err(|_| ConnectorError::InvalidConfiguration {
+            reason: "impossible de construire la requête de sonde MCP".to_owned(),
+        })?;
+    let (body, _, headers) = execute_validated_tagged(
+        &client,
+        req,
+        RequestMode::Read {
+            allow_cursor_400: false,
+        },
+        None,
+        "mcp",
+        "mcp_account_probe",
+        None,
+        MAX_METADATA_RESPONSE_BYTES,
+        now_ms,
+    )
+    .await?;
+
+    let raw: RawMcpProbeResponse =
+        serde_json::from_slice(&body).map_err(|_| ConnectorError::ContractViolation {
+            reason: "réponse JSON de sonde MCP invalide".to_owned(),
+        })?;
+    let subject_id = raw
+        .subject_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ConnectorError::ContractViolation {
+            reason: "subject_id absent de la réponse de sonde MCP".to_owned(),
+        })?;
+    let issuer = raw
+        .issuer
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_issuer);
+    let subject_type = match raw.subject_type.as_deref() {
+        Some("user") => PrincipalSubjectType::User,
+        Some("integration") => PrincipalSubjectType::Integration,
+        Some("service") | None => PrincipalSubjectType::Service,
+        Some(other) => {
+            return Err(ConnectorError::ContractViolation {
+                reason: format!("subject_type MCP invalide : {other}"),
+            });
+        }
+    };
+    let observed_scopes = resolve_explicit_or_fallback_scopes(
+        raw.scopes,
+        raw.scope,
+        extract_oauth_scopes_header(&headers),
+        &[],
+    );
+    if observed_scopes.is_empty() {
+        return Err(ConnectorError::ScopeDenied {
+            reason: "aucun scope observé par la sonde MCP".to_owned(),
+        });
+    }
+    let observed_set: BTreeSet<&str> = observed_scopes.iter().map(String::as_str).collect();
+    let non_empty_req: Vec<&str> = required_scopes
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty_req.is_empty() {
+        return Err(ConnectorError::ScopeDenied {
+            reason: "au moins un scope requis pour vérifier le compte MCP".to_owned(),
+        });
+    }
+    for req_scope in non_empty_req {
+        if !observed_set.contains(req_scope) {
+            return Err(ConnectorError::ScopeDenied {
+                reason: format!("scope requis '{req_scope}' absent de la sonde MCP"),
+            });
+        }
+    }
+
+    Ok(McpAccountObservation {
+        issuer,
+        subject_type,
+        subject_id,
+        tenant_or_workspace_id: raw.tenant_or_workspace_id.filter(|s| !s.trim().is_empty()),
+        observed_scopes,
+        proof_summary: format!("mcp_probe:{account_id}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_one_shot_http(status: &'static str, body: serde_json::Value) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/probe");
+        let payload = serde_json::to_vec(&body).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&payload).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn mcp_probe_attributes_identity_and_enforces_scopes_and_errors() {
+        let ok_url = spawn_one_shot_http(
+            "200 OK",
+            json!({
+                "issuer": "https://mcp.example.internal",
+                "subject_type": "service",
+                "subject_id": "svc-docs-1",
+                "tenant_or_workspace_id": "ws-alpha",
+                "scopes": ["read:metadata", "read:content"]
+            }),
+        )
+        .await;
+        let cfg = McpAccountProbeConfig {
+            probe_url: ok_url,
+            security_policy: EndpointSecurityPolicy::LoopbackHttpForTest,
+            timeouts: HttpTimeouts::default(),
+        };
+        let obs = verify_mcp_account_probe(
+            &cfg,
+            "acc-mcp-1",
+            &ConnectorSecret::new("tok-mcp-1"),
+            &["read:metadata".to_owned(), "read:content".to_owned()],
+            TimestampMs::new(1_760_000_000_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(obs.issuer, "https://mcp.example.internal");
+        assert_eq!(obs.subject_id, "svc-docs-1");
+        assert_eq!(obs.observed_scopes, vec!["read:metadata", "read:content"]);
+
+        let insuff_url = spawn_one_shot_http(
+            "200 OK",
+            json!({
+                "subject_type": "service",
+                "subject_id": "svc-docs-1",
+                "scopes": ["read:metadata"]
+            }),
+        )
+        .await;
+        let err = verify_mcp_account_probe(
+            &McpAccountProbeConfig {
+                probe_url: insuff_url,
+                ..cfg.clone()
+            },
+            "acc-mcp-1",
+            &ConnectorSecret::new("tok-mcp-1"),
+            &["read:metadata".to_owned(), "read:content".to_owned()],
+            TimestampMs::new(1_760_000_000_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ConnectorError::ScopeDenied { .. }));
+
+        let unauth_url = spawn_one_shot_http("401 Unauthorized", json!({"error": "invalid"})).await;
+        let err_401 = verify_mcp_account_probe(
+            &McpAccountProbeConfig {
+                probe_url: unauth_url,
+                ..cfg.clone()
+            },
+            "acc-mcp-1",
+            &ConnectorSecret::new("tok-mcp-1"),
+            &["read:metadata".to_owned()],
+            TimestampMs::new(1_760_000_000_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_401, ConnectorError::Unauthorized { .. }));
+
+        let revoked_url =
+            spawn_one_shot_http("403 Forbidden", json!({"code": "access_revoked"})).await;
+        let err_403 = verify_mcp_account_probe(
+            &McpAccountProbeConfig {
+                probe_url: revoked_url,
+                ..cfg
+            },
+            "acc-mcp-1",
+            &ConnectorSecret::new("tok-mcp-1"),
+            &["read:metadata".to_owned()],
+            TimestampMs::new(1_760_000_000_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_403, ConnectorError::AccessRevoked { .. }));
     }
 }

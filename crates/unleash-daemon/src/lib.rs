@@ -32,6 +32,7 @@ mod broker_activity;
 )]
 mod broker_journal;
 pub mod config;
+pub mod connector_runtime;
 pub mod daemon;
 pub mod diagnostic;
 mod discovery_receipt_service;
@@ -66,6 +67,11 @@ pub mod worktree_inventory;
 
 pub use auth::{AuthVerifierPort, AuthenticatedSession, Capability, PeerUidAuthVerifier};
 pub use config::{DaemonConfig, PostCommitAction, PostCommitHook, StorageBackend, StoreOverrides};
+pub use connector_runtime::{
+    AccountVerificationVerdict, ConnectorOAuthClientConfig, ConnectorRuntimeConfig,
+    ConnectorVerificationPort, DefaultConnectorVerificationPort, NotionConnectorEndpointConfig,
+    VerificationAccountInput,
+};
 pub use daemon::{DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 pub use error::DaemonError;
 pub use executors::{

@@ -3,23 +3,26 @@
 
 use std::collections::BTreeSet;
 
-use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use unleash_domain::{Sha256Digest, TimestampMs};
 use url::Url;
 
+use crate::oauth::{check_required_scopes, parse_scope_list};
 use crate::policy::check_grant_liveness;
 use crate::providers::{
     BoxFuture, ConnectorConfig, DocumentConnector, ValidatedConnectorBase, WriteDispatch,
     WriteResultParams, build_payload, build_provenance, build_write_result, ensure_item_in_root,
-    filter_items_in_root, is_item_in_root, url_without_query, verify_expected_revision,
+    extract_oauth_scopes_header, filter_items_in_root, is_item_in_root,
+    resolve_explicit_or_fallback_scopes, url_without_query, verify_expected_revision,
 };
 use crate::types::{
     CaptureConsistency, ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider,
     DocumentChangesPage, DocumentListPage, DocumentMetadata, DocumentPayload,
     DocumentTargetRequest, ListChangesRequest, ListDocumentsRequest, PrincipalSubjectType,
-    ProviderPrincipalBinding, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
+    ProviderAccountObservation, ProviderPrincipalBinding, ReadDocumentRequest,
+    WriteDocumentRequest, WriteDocumentResult,
 };
 
 const MAX_BLOCK_PAGES: usize = 64;
@@ -75,23 +78,79 @@ impl NotionConnector {
         &self,
         grant: &ConnectorGrant,
     ) -> Result<ProviderPrincipalBinding, ConnectorError> {
+        let (binding, _) = self.probe_users_me(grant).await?;
+        Ok(binding)
+    }
+
+    /// Vérifie activement l'identité du bot Notion (`GET /users/me`) et les scopes effectifs
+    /// par rapport à `required_scopes` pour `TestConnectorAccount` (`SEC-004`, `AC-F013-008`, `R6`).
+    ///
+    /// # Errors
+    /// Retourne [`ConnectorError`] (`Unauthorized`, `AccessRevoked`, `AccessUnverified`,
+    /// `ScopeDenied`, `TransportUnavailable` ou `ContractViolation`).
+    ///
+    /// # Sûreté à l'annulation
+    /// Lecture HTTP `GET` idempotente sans effet externe.
+    pub async fn verify_account(
+        &self,
+        grant: &ConnectorGrant,
+        required_scopes: &[String],
+    ) -> Result<ProviderAccountObservation, ConnectorError> {
+        let (binding, raw_scopes) = self.probe_users_me(grant).await?;
+        let observed_scopes =
+            check_required_scopes(ConnectorProvider::Notion, required_scopes, &raw_scopes)?;
+        let digest = binding.binding_digest.as_prefixed_str();
+        Ok(ProviderAccountObservation {
+            binding,
+            observed_scopes,
+            proof_summary: format!("notion:users/me:{digest}"),
+        })
+    }
+
+    async fn probe_users_me(
+        &self,
+        grant: &ConnectorGrant,
+    ) -> Result<(ProviderPrincipalBinding, Vec<String>), ConnectorError> {
         check_grant_liveness(grant, ConnectorProvider::Notion, self.base.clock.now_ms())?;
         let headers = self.version_headers()?;
         let url = self.base.endpoint_url(false, "users/me")?;
-        let user: RawNotionUser = self
+        let (user, resp_headers): (RawNotionUser, HeaderMap) = self
             .base
-            .get_json(grant, url, &headers, "users/me", false)
+            .get_json_with_headers(grant, url, &headers, "users/me", false)
             .await?;
-        let workspace = user.bot.and_then(|bot| bot.workspace_name);
+        if let Some(kind) = user.user_type.as_deref()
+            && kind != "bot"
+        {
+            return Err(ConnectorError::ContractViolation {
+                reason: format!("principal Notion attendu 'bot', observé '{kind}'"),
+            });
+        }
+        let bot_scopes_vec = user.bot.as_ref().and_then(|b| b.scopes.clone());
+        let bot_scope_str = user.bot.as_ref().and_then(|b| b.scope.clone());
+        let workspace = user
+            .bot
+            .and_then(|bot| bot.workspace_name.or(bot.workspace_id));
         let clean_base = url_without_query(&self.base.base_url);
         let issuer = self.base.redact_uri(None, &clean_base);
-        ProviderPrincipalBinding::new(
+        let binding = ProviderPrincipalBinding::new(
             ConnectorProvider::Notion,
             issuer,
             PrincipalSubjectType::Integration,
             user.id,
             workspace,
-        )
+        )?;
+
+        let fallback = [String::from("read_content")];
+        let header_scopes = extract_oauth_scopes_header(&resp_headers);
+        let observed_scopes =
+            if user.scopes.is_some() || user.scope.is_some() || header_scopes.is_some() {
+                resolve_explicit_or_fallback_scopes(user.scopes, user.scope, header_scopes, &[])
+            } else if bot_scopes_vec.is_some() || bot_scope_str.is_some() {
+                resolve_explicit_or_fallback_scopes(bot_scopes_vec, bot_scope_str, None, &[])
+            } else {
+                fallback.iter().flat_map(|s| parse_scope_list(s)).collect()
+            };
+        Ok((binding, observed_scopes))
     }
 
     fn normalize_page(
@@ -666,12 +725,19 @@ fn render_notion_block(block: &RawNotionBlock, warnings: &mut Vec<String>) -> St
 #[derive(Deserialize)]
 struct RawNotionUser {
     id: String,
+    #[serde(rename = "type")]
+    user_type: Option<String>,
     bot: Option<RawNotionBot>,
+    scopes: Option<Vec<String>>,
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct RawNotionBot {
     workspace_name: Option<String>,
+    workspace_id: Option<String>,
+    scopes: Option<Vec<String>>,
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
