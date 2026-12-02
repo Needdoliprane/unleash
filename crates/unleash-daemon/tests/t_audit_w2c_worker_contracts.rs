@@ -3483,10 +3483,11 @@ async fn t_audit_w2c_09_closes_omitted_run_anchor_cross_run_mix_and_mixed_on_unk
                         schema_version, content_hash, publication_state, author_principal_id,
                         discovery_receipt_id, evaluation_report_id, published_at_ms
                      ) VALUES('strict-block-v1', 'contract', 'project', ?1, 'contract.strict-block', 1,
-                              1, ?2, 'published', 'system:fixture', ?3, ?4, ?5)",
+                              1, ?2, 'published', ?3, ?4, ?5, ?6)",
                     rusqlite::params![
                         proj_leak.to_string(),
                         digest.to_string(),
+                        HARNESS_SERVICE_PRINCIPAL,
                         disc_id,
                         eval_id,
                         now.as_i64()
