@@ -235,6 +235,7 @@ impl Drop for SchedulerLoopGuard {
 struct PreparedTurn {
     turn: Option<ScheduledTurn>,
     retry_needed: bool,
+    wakeup_cursor: Option<unleash_protocol::EventCursor>,
 }
 
 struct TurnOutcome {
@@ -436,7 +437,7 @@ async fn fetch_prepared_turn(
     task: &SchedulerTask,
     activity: &Arc<BrokerActivityGuard>,
     retry_needed: &mut bool,
-) -> Option<ScheduledTurn> {
+) -> (Option<ScheduledTurn>, Option<unleash_protocol::EventCursor>) {
     let store = Arc::clone(&task.store);
     let guard = Arc::clone(activity);
     let broker = Arc::clone(&task.activity);
@@ -448,7 +449,7 @@ async fn fetch_prepared_turn(
     match prepared {
         Ok(Ok(prepared)) => {
             *retry_needed |= prepared.retry_needed;
-            prepared.turn
+            (prepared.turn, prepared.wakeup_cursor)
         }
         Ok(Err(error)) => {
             if is_retryable_observation_error(&error) {
@@ -460,14 +461,27 @@ async fn fetch_prepared_turn(
                 retry_needed = *retry_needed,
                 "Préparation du tour automatique refusée"
             );
-            None
+            (None, None)
         }
         Err(error) => {
             *retry_needed = true;
             tracing::warn!(%error, "Préparation du tour automatique interrompue");
-            None
+            (None, None)
         }
     }
+}
+
+async fn publish_latest_store_cursor(task: &SchedulerTask, cursor: unleash_protocol::EventCursor) {
+    crate::ipc::publish_committed_events_ordered_with(
+        &task.store,
+        &task.subscriptions,
+        &task.last_published_seq,
+        cursor.stream_id,
+        cursor.sequence.as_u64(),
+        1,
+        &[],
+    )
+    .await;
 }
 
 async fn execute_turn_loop(
@@ -483,7 +497,12 @@ async fn execute_turn_loop(
         if !task.accepting() {
             break;
         }
-        let Some(prepared) = fetch_prepared_turn(task, &activity, &mut retry_needed).await else {
+        let (prepared_opt, wakeup_cursor) =
+            fetch_prepared_turn(task, &activity, &mut retry_needed).await;
+        if let Some(cursor) = wakeup_cursor {
+            publish_latest_store_cursor(task, cursor).await;
+        }
+        let Some(prepared) = prepared_opt else {
             break;
         };
         let candidats: Vec<_> = prepared
@@ -518,7 +537,17 @@ async fn execute_turn_loop(
                     "Tour automatique : worker démarré"
                 );
             }
-            Ok(InvocationWorkerStep::Deferred(_)) => break,
+            Ok(InvocationWorkerStep::Deferred(_)) => {
+                // Une tentative de réservation contrôle peut avoir émis `DecisionStalled`
+                // tout en retournant `AdmissionOutcome::Unchanged`.
+                let latest_store = Arc::clone(&task.store);
+                if let Ok(Ok(cursor)) =
+                    tokio::task::spawn_blocking(move || latest_store.latest_event_cursor()).await
+                {
+                    publish_latest_store_cursor(task, cursor).await;
+                }
+                break;
+            }
             Err(WorkerLaunchError::Admission(StoreError::RevisionConflict { .. })) => {
                 stale += 1;
             }
@@ -582,6 +611,7 @@ fn prepare_turn(
     store: &UnleashStore,
     activity: &BrokerActivity,
 ) -> Result<PreparedTurn, StoreError> {
+    let wakeup_batch = store.consume_pending_manager_wakeups()?;
     let pool = store.global_execution_pool_id()?;
     let before = store.execution_admission_snapshot(pool)?;
     let mut renewed = false;
@@ -597,7 +627,22 @@ fn prepare_turn(
         }
         match store.observe_invocation_admission_eligibility(invocation) {
             Ok(Some(_)) => renewed = true,
-            Ok(None) => {}
+            Ok(None) => match store.observe_manager_wakeup_eligibility(invocation) {
+                Ok(Some(_)) => renewed = true,
+                Ok(None) => {}
+                Err(error) => {
+                    if is_retryable_observation_error(&error) {
+                        retry_needed = true;
+                    }
+                    tracing::debug!(
+                        %invocation,
+                        code = %error.error_code(),
+                        reason = ?error.reason_code(),
+                        retry_needed,
+                        "Observation d'un réveil manager en attente impossible"
+                    );
+                }
+            },
             Err(error) => {
                 if is_retryable_observation_error(&error) {
                     retry_needed = true;
@@ -612,11 +657,13 @@ fn prepare_turn(
             }
         }
     }
-    let assignments = store.queued_task_assignments()?;
+    let mut assignments = store.queued_task_assignments()?;
+    assignments.extend(store.queued_manager_wakeup_invocations()?);
     if assignments.is_empty() {
         return Ok(PreparedTurn {
             turn: None,
             retry_needed,
+            wakeup_cursor: wakeup_batch.latest_event_cursor,
         });
     }
     let snapshot = if renewed {
@@ -638,6 +685,7 @@ fn prepare_turn(
             inputs,
         }),
         retry_needed,
+        wakeup_cursor: wakeup_batch.latest_event_cursor,
     })
 }
 

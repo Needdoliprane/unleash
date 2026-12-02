@@ -69,6 +69,10 @@ impl UnleashStore {
         mut envelope: CommandEnvelope,
         caller: CallerAuthority,
     ) -> Result<CommitOutcome, StoreError> {
+        if crate::decisions::looks_like_direct_delegation_payload(&envelope.payload) {
+            let coords = crate::decisions::parse_direct_delegation_payload(&envelope.payload)?;
+            return self.create_agent_direct_delegation(envelope, caller, coords, |_| Ok(()));
+        }
         envelope
             .actor_ref
             .get_or_insert_with(|| caller.actor_id.to_string());

@@ -533,6 +533,34 @@ impl crate::UnleashStore {
             .collect::<Result<BTreeSet<InvocationId>, StoreError>>()
         })
     }
+
+    /// Invocations de réveil des managers (`N+1`/`N+2`) mises en file durablement via
+    /// [`crate::UnleashStore::consume_pending_manager_wakeups`].
+    ///
+    /// Exclut explicitement les invocations synthétiques hors chaîne (`InvocationQueued`).
+    ///
+    /// # Errors
+    /// Retourne l'erreur du lecteur ou une identité d'invocation illisible.
+    pub fn queued_manager_wakeup_invocations(&self) -> Result<BTreeSet<InvocationId>, StoreError> {
+        self.read_snapshot(|db, _| {
+            let mut statement = db.prepare(
+                "SELECT i.invocation_id
+                   FROM invocations i
+                   JOIN events e ON e.event_id = i.trigger_event_id
+                  WHERE i.state='queued'
+                    AND i.wait_reason IS NULL
+                    AND i.admission_class='control'
+                    AND e.event_type='ManagerWakeupQueued'",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.map(|row| {
+                row?.parse().map_err(|_| {
+                    StoreError::InvariantViolation("identité d'invocation illisible".to_owned())
+                })
+            })
+            .collect::<Result<BTreeSet<InvocationId>, StoreError>>()
+        })
+    }
 }
 
 /// Projection interne réutilisée dans une lecture et dans le writer.
@@ -1102,6 +1130,20 @@ where
     } else {
         now
     };
+    if let AdmissionUnit::Invocation(inv_id) = unit
+        && candidate.class == AdmissionClass::Control
+        && let Some(crate::decisions::DecisionChainReservationOutcome::Stalled(_)) =
+            crate::decisions::reserve_decision_chain_turn_tx(tx, config, now, inv_id)?
+    {
+        tx.execute(
+            "UPDATE invocations
+                SET wait_reason = 'waiting_owner',
+                    revision = revision + 1
+              WHERE invocation_id = ?1 AND state = 'queued'",
+            [inv_id.to_string()],
+        )?;
+        return Ok((AdmissionOutcome::Unchanged, report));
+    }
     let lease = tx_acquire_lease(
         tx,
         &LeaseLineageCtx {

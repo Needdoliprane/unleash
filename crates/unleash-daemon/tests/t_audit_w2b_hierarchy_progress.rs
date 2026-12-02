@@ -1,4 +1,4 @@
-//! W2B Audit Tests — FUN-011 (F004 Direct N+2 Delegation) & FUN-012 (Decision Chain 8-Turn Bound / DecisionStalled).
+//! W2B Audit Tests — FUN-011 (F004 Direct N+2 Delegation) & FUN-012 (Decision Chain 8-Turn Bound / `DecisionStalled`).
 //!
 //! Couvre `REQ-ORCH-001`, `REQ-ORCH-002`, `REQ-ORCH-004`, `REQ-ORCH-005`, `REQ-ORCH-006`,
 //! `T-F004-001`, `T-F004-002`, `T-F004-006`, `ADR-12` et `INV-012`.
@@ -6,7 +6,6 @@
     clippy::unwrap_used,
     clippy::panic,
     clippy::too_many_lines,
-    clippy::indexing_slicing,
     reason = "Suite d'intégration réelle sur socket UDS et SQLite WAL avec fixtures déterministes"
 )]
 
@@ -34,8 +33,11 @@ use unleash_protocol::dto::{
     ListInvocationsResponse, SearchEventsQuery,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, HelloRequest, IpcError, ProtocolVersion,
-    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState,
+    ClientKind, CommandEnvelope, ErrorCode, HelloRequest, IpcError, ProtocolVersion, QueryEnvelope,
+    QueryResponse, ReasonCode, ReceiptState,
+};
+use unleash_store::decisions::{
+    DecisionChainProgressKind, DecisionChainTurnOutcomeRequest, MANAGER_DECISION_CATEGORY,
 };
 use unleash_store::{
     AggregateKind, CommandMutation, CommitCommandRequest, PrepareObjectRequest,
@@ -184,7 +186,7 @@ sys.exit(0)
 }
 
 struct AuditDaemon {
-    _rdv_guard: TempDir,
+    rdv_guard: TempDir,
     rdv_path: PathBuf,
     data_guard: TempDir,
     daemon: Option<DaemonHandle>,
@@ -228,7 +230,7 @@ impl AuditDaemon {
         let auth = admin.hello().authority_generation;
         drop(admin);
         Self {
-            _rdv_guard: rdv,
+            rdv_guard: rdv,
             rdv_path,
             data_guard: data,
             daemon: Some(daemon),
@@ -243,7 +245,10 @@ impl AuditDaemon {
         F: FnOnce(&UnleashStore) + Send + 'static,
     {
         if let Some(daemon) = self.daemon.take() {
-            daemon.shutdown_graceful("w2b-restart-mutate").await.unwrap();
+            daemon
+                .shutdown_graceful("w2b-restart-mutate")
+                .await
+                .unwrap();
         }
         let path = self.data_guard.path().to_path_buf();
         tokio::task::spawn_blocking(move || {
@@ -274,7 +279,7 @@ impl AuditDaemon {
         let auth = admin.hello().authority_generation;
         drop(admin);
         Self {
-            _rdv_guard: self._rdv_guard,
+            rdv_guard: self.rdv_guard,
             rdv_path: self.rdv_path,
             data_guard: self.data_guard,
             daemon: Some(daemon),
@@ -321,17 +326,22 @@ impl AuditDaemon {
             aggregate_id,
             expected_revision: Revision::new(expected_revision),
             command_type: command_type.to_owned(),
-            payload: payload.as_object().unwrap().clone(),
+            payload: serde_json::from_value(payload).unwrap(),
         }
     }
 
-    fn query(&self, query_type: &str, project_id: Option<ProjectId>, payload: Value) -> QueryEnvelope {
+    fn query(
+        &self,
+        query_type: &str,
+        project_id: Option<ProjectId>,
+        payload: Value,
+    ) -> QueryEnvelope {
         QueryEnvelope {
             protocol_version: ProtocolVersion,
             request_id: RequestId::from_u128(self.next_id()),
             query_type: query_type.to_owned(),
             project_id,
-            payload: payload.as_object().unwrap().clone(),
+            payload: serde_json::from_value(payload).unwrap(),
         }
     }
 
@@ -344,7 +354,7 @@ impl AuditDaemon {
 
 fn open_ro(root: &Path) -> Connection {
     Connection::open_with_flags(
-        root.join("unleash.sqlite"),
+        StoreConfig::new(root).db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap()
@@ -354,9 +364,7 @@ fn decode_query<T: serde::de::DeserializeOwned>(resp: QueryResponse) -> T {
     serde_json::from_value(resp.result).unwrap()
 }
 
-fn expect_remote_error(
-    res: Result<unleash_protocol::CommandReceipt, ClientError>,
-) -> IpcError {
+fn expect_remote_error(res: Result<unleash_protocol::CommandReceipt, ClientError>) -> IpcError {
     match res {
         Err(ClientError::Remote(err)) => err,
         other => panic!("expected remote IPC error, got {other:?}"),
@@ -406,11 +414,46 @@ fn seed_hierarchy_store(root: &Path) {
     }
 
     for (idx, agent_id, level, parent, creator, project_id) in [
-        (3_u128, N2_AGENT, AgentLevel::NPlus2, None, None, Some(PROJECT_A)),
-        (4_u128, N1_AGENT, AgentLevel::NPlus1, Some(N2_AGENT), Some(N2_AGENT), Some(PROJECT_A)),
-        (5_u128, N0_EXISTING, AgentLevel::N, Some(N1_AGENT), Some(N1_AGENT), Some(PROJECT_A)),
-        (6_u128, N1_OTHER, AgentLevel::NPlus1, Some(N2_AGENT), Some(N2_AGENT), Some(PROJECT_A)),
-        (7_u128, N1_PROJECT_B, AgentLevel::NPlus1, None, None, Some(PROJECT_B)),
+        (
+            3_u128,
+            N2_AGENT,
+            AgentLevel::NPlus2,
+            None,
+            None,
+            Some(PROJECT_A),
+        ),
+        (
+            4_u128,
+            N1_AGENT,
+            AgentLevel::NPlus1,
+            Some(N2_AGENT),
+            Some(N2_AGENT),
+            Some(PROJECT_A),
+        ),
+        (
+            5_u128,
+            N0_EXISTING,
+            AgentLevel::N,
+            Some(N1_AGENT),
+            Some(N1_AGENT),
+            Some(PROJECT_A),
+        ),
+        (
+            6_u128,
+            N1_OTHER,
+            AgentLevel::NPlus1,
+            Some(N2_AGENT),
+            Some(N2_AGENT),
+            Some(PROJECT_A),
+        ),
+        (
+            7_u128,
+            N1_PROJECT_B,
+            AgentLevel::NPlus1,
+            None,
+            None,
+            Some(PROJECT_B),
+        ),
     ] {
         store
             .commit_command(CommitCommandRequest {
@@ -573,7 +616,9 @@ fn seed_hierarchy_store(root: &Path) {
             owner_id: EV_AVAIL.to_string(),
         })
         .unwrap();
-    store.write_prepared_object_bytes(&handle_a, bytes_a).unwrap();
+    store
+        .write_prepared_object_bytes(&handle_a, bytes_a)
+        .unwrap();
     store
         .publish_object_reference(PublishObjectReferenceRequest {
             object_hash: hash_a,
@@ -596,7 +641,9 @@ fn seed_hierarchy_store(root: &Path) {
             owner_id: EV_FOREIGN.to_string(),
         })
         .unwrap();
-    store.write_prepared_object_bytes(&handle_b, bytes_b).unwrap();
+    store
+        .write_prepared_object_bytes(&handle_b, bytes_b)
+        .unwrap();
     store
         .publish_object_reference(PublishObjectReferenceRequest {
             object_hash: hash_b,
@@ -652,7 +699,7 @@ async fn fun_011_direct_n2_delegation_creates_dormant_agent_and_enforces_atomic_
     let mut scoped_client = daemon.connect(ClientKind::Tui, "tui-scoped-a").await;
 
     let delegated_n_id = AgentId::from_u128(0x72b0_9001);
-    let delegated_n1_id = AgentId::from_u128(0x72b0_9002);
+    let delegated_lead_id = AgentId::from_u128(0x72b0_9002);
 
     // 1. Positive case: N+2 delegates a specialized N agent directly on MISSION_AGENT_OWNED.
     let mut create_cmd = daemon.cmd(
@@ -729,11 +776,7 @@ async fn fun_011_direct_n2_delegation_creates_dormant_agent_and_enforces_atomic_
 
     let list_agents: ListAgentsResponse = decode_query(
         scoped_client
-            .query(&daemon.query(
-                "ListAgents",
-                Some(PROJECT_A),
-                json!({ "project_id": PROJECT_A, "page_size": 50 }),
-            ))
+            .query(&daemon.query("ListAgents", Some(PROJECT_A), json!({ "page_size": 50 })))
             .await
             .unwrap(),
     );
@@ -779,7 +822,7 @@ async fn fun_011_direct_n2_delegation_creates_dormant_agent_and_enforces_atomic_
         .send_command(&daemon.cmd(
             "CreateAgent",
             Some(PROJECT_A),
-            delegated_n1_id.as_uuid(),
+            delegated_lead_id.as_uuid(),
             0,
             json!({
                 "level": "N+1",
@@ -1073,7 +1116,11 @@ async fn fun_012_eight_turn_no_progress_bound_stalls_on_ninth_and_survives_resta
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let inv = found_inv.expect("SendHumanMessage + scheduler_wakeup must link scheduled_invocation_id on turns 1..=8");
+            let Some(inv) = found_inv else {
+                panic!(
+                    "SendHumanMessage + scheduler_wakeup must link scheduled_invocation_id on turns 1..=8"
+                );
+            };
             scheduled_invs.push((inv, recipient));
 
             let expected_workers = turn_num;
@@ -1091,25 +1138,28 @@ async fn fun_012_eight_turn_no_progress_bound_stalls_on_ninth_and_survives_resta
         // Settle the 2 control turns without admissible progress via store restart mutation.
         daemon = daemon
             .restart_with_store_mutation(move |store| {
-                // Verify decision_chains reserved both turns before finalizing!
+                // Verify decision_chains reserved both turns, then record non-progress turn outcomes.
                 for (inv_id, _agent) in &scheduled_invs {
-                    store
-                        .execute_in_writer_tx(WriteCriticality::Normal, {
-                            let inv = inv_id.to_string();
-                            move |tx, now| {
-                                // Clean up reservation/lease/invocation so next turn can run cleanly.
-                                // When FUN-012 decisions.rs API is ready, this calls record_decision_chain_turn_outcome.
-                                let _ = (tx, now, inv);
-                                Ok(())
-                            }
+                    let rec = store
+                        .record_decision_chain_turn_outcome(DecisionChainTurnOutcomeRequest {
+                            subject_kind: "mission".to_owned(),
+                            subject_id: MISSION_HUMAN_LEADER_N1.to_string(),
+                            category: MANAGER_DECISION_CATEGORY.to_owned(),
+                            project_id: Some(PROJECT_A),
+                            invocation_id: *inv_id,
+                            cost_micros: 1_250,
+                            progress_event_id: None,
+                            progress_kind: None,
+                            finalize_invocation_as_completed: true,
                         })
                         .unwrap();
+                    assert_eq!(rec.state, "open");
                 }
             })
             .await;
     }
 
-    // Verify `decision_chains` tracked all 8 non-progress turns across N+1/N+2 alternation.
+    // Verify `decision_chains` tracked all 8 non-progress turns and cumulative cost across N+1/N+2 alternation.
     {
         let conn = open_ro(daemon.data_root());
         let (state, consecutive, cumulative): (String, i64, i64) = conn
@@ -1122,6 +1172,8 @@ async fn fun_012_eight_turn_no_progress_bound_stalls_on_ninth_and_survives_resta
         assert_eq!(state, "open");
         assert_eq!(consecutive, 8);
         assert_eq!(cumulative, 8);
+        let chain_rec = open_store_readonly_check(&conn, MISSION_HUMAN_LEADER_N1);
+        assert_eq!(chain_rec, 10_000);
     }
 
     assert!(
@@ -1172,20 +1224,28 @@ async fn fun_012_eight_turn_no_progress_bound_stalls_on_ninth_and_survives_resta
     assert!(!msg9.needs_processing);
 
     let stalled_events = admin
-        .query(&daemon.query(
-            "SearchEvents",
-            Some(PROJECT_A),
-            serde_json::to_value(SearchEventsQuery {
-                event_type: Some("DecisionStalled".to_owned()),
-                ..Default::default()
-            })
-            .unwrap(),
-        ))
+        .query(
+            &daemon.query(
+                "SearchEvents",
+                Some(PROJECT_A),
+                serde_json::to_value(SearchEventsQuery {
+                    event_type: Some("DecisionStalled".to_owned()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        )
         .await
         .unwrap()
         .result;
-    let items = stalled_events.get("items").and_then(Value::as_array).unwrap();
-    assert!(!items.is_empty(), "DecisionStalled event expected: {stalled_events}");
+    let items = stalled_events
+        .get("items")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(
+        !items.is_empty(),
+        "DecisionStalled event expected: {stalled_events}"
+    );
 
     let alerts = admin
         .query(&daemon.query(
@@ -1205,7 +1265,10 @@ async fn fun_012_eight_turn_no_progress_bound_stalls_on_ninth_and_survives_resta
         "blocking alert with NO_PROGRESS_LIMIT expected: {alerts}"
     );
 
-    let worker_starts = std::fs::read_to_string(&worker_log).unwrap().lines().count();
+    let worker_starts = std::fs::read_to_string(&worker_log)
+        .unwrap()
+        .lines()
+        .count();
     assert_eq!(worker_starts, 8);
 
     // Restart daemon cleanly & check durability across restart!
@@ -1213,15 +1276,17 @@ async fn fun_012_eight_turn_no_progress_bound_stalls_on_ninth_and_survives_resta
     let daemon = daemon.restart().await;
     let mut reader = daemon.connect(ClientKind::Gui, "post-restart-reader").await;
     let stalled_after = reader
-        .query(&daemon.query(
-            "SearchEvents",
-            Some(PROJECT_A),
-            serde_json::to_value(SearchEventsQuery {
-                event_type: Some("DecisionStalled".to_owned()),
-                ..Default::default()
-            })
-            .unwrap(),
-        ))
+        .query(
+            &daemon.query(
+                "SearchEvents",
+                Some(PROJECT_A),
+                serde_json::to_value(SearchEventsQuery {
+                    event_type: Some("DecisionStalled".to_owned()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        )
         .await
         .unwrap()
         .result;
@@ -1282,5 +1347,597 @@ async fn fun_012_eight_turn_no_progress_bound_stalls_on_ninth_and_survives_resta
     assert!(!msg10.needs_processing);
 
     drop(reader);
+    daemon.shutdown().await;
+}
+
+fn open_store_readonly_check(conn: &Connection, mission_id: MissionId) -> u64 {
+    conn.query_row(
+        "SELECT COALESCE(
+            (SELECT CAST(json_extract(e.payload_json, '$.cumulative_cost_micros') AS INTEGER)
+               FROM events e
+               JOIN decision_chains dc ON dc.decision_chain_id = e.aggregate_id
+              WHERE e.aggregate_type = 'decision_chain'
+                AND dc.subject_kind = 'mission'
+                AND dc.subject_id = ?1
+                AND json_extract(e.payload_json, '$.cumulative_cost_micros') IS NOT NULL
+              ORDER BY e.sequence DESC
+              LIMIT 1),
+            0
+         )",
+        [mission_id.to_string()],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+    .cast_unsigned()
+}
+
+async fn run_one_wakeup_turn_and_settle(
+    daemon: AuditDaemon,
+    (worker_script, worker_log): (&Path, &Path),
+    conv_id: Uuid,
+    rev_cursor: &mut u64,
+    recipient: AgentId,
+    expected_worker_count: usize,
+    progress: Option<(Uuid, DecisionChainProgressKind)>,
+) -> AuditDaemon {
+    assert!(
+        daemon
+            .daemon
+            .as_ref()
+            .unwrap()
+            .select_packaged_worker(worker_script.to_path_buf())
+    );
+    let mut admin = daemon.connect(ClientKind::Cli, "audit-cli").await;
+    let rec = admin
+        .send_command(&daemon.cmd(
+            "SendHumanMessage",
+            Some(PROJECT_A),
+            conv_id,
+            *rev_cursor,
+            json!({
+                "conversation_id": conv_id.to_string(),
+                "mission_id": MISSION_HUMAN_LEADER_N1,
+                "recipient_agent_id": recipient,
+                "audience": "direct",
+                "body": format!("Turn rev {}", *rev_cursor)
+            }),
+        ))
+        .await
+        .unwrap();
+    *rev_cursor += 1;
+    let msg_id = rec
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("message:")
+        .unwrap()
+        .to_owned();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut found_inv: Option<InvocationId> = None;
+    while tokio::time::Instant::now() < deadline {
+        let msg: ConversationMessageProjection = decode_query(
+            admin
+                .query(&daemon.query(
+                    "GetMessage",
+                    Some(PROJECT_A),
+                    json!({ "message_id": msg_id }),
+                ))
+                .await
+                .unwrap(),
+        );
+        if let Some(inv) = msg.scheduled_invocation_id {
+            found_inv = Some(inv);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let Some(inv) = found_inv else {
+        panic!("expected scheduled_invocation_id");
+    };
+
+    let w_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < w_deadline {
+        if let Ok(raw) = std::fs::read_to_string(worker_log)
+            && raw.lines().count() >= expected_worker_count
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(admin);
+
+    daemon
+        .restart_with_store_mutation(move |store| {
+            let (progress_event_id, progress_kind) = match progress {
+                Some((ev, kind)) => (Some(ev), Some(kind)),
+                None => (None, None),
+            };
+            store
+                .record_decision_chain_turn_outcome(DecisionChainTurnOutcomeRequest {
+                    subject_kind: "mission".to_owned(),
+                    subject_id: MISSION_HUMAN_LEADER_N1.to_string(),
+                    category: MANAGER_DECISION_CATEGORY.to_owned(),
+                    project_id: Some(PROJECT_A),
+                    invocation_id: inv,
+                    cost_micros: 1_250,
+                    progress_event_id,
+                    progress_kind,
+                    finalize_invocation_as_completed: true,
+                })
+                .unwrap();
+        })
+        .await
+}
+
+// FUN-012 / ADR-12: non-admissible never resets, admissible re-arms consecutive_turns without zeroing cumulative cost,
+// and ReviseMission re-arms stalled chains cleanly while preserving cumulative counters.
+#[tokio::test]
+async fn fun_012_admissible_progress_and_human_revision_rearm_without_resetting_cumulative_cost() {
+    let script_dir = local_test_dir("w2b-ctrl-rearm").unwrap();
+    let worker_script = script_dir.path().join("ctrl_worker.py");
+    let worker_log = script_dir.path().join("worker_starts.log");
+    write_control_worker_script(&worker_script, &worker_log);
+    let _pid_guard = PidCleanupGuard {
+        marker_file: worker_log.clone(),
+    };
+
+    let mut daemon = AuditDaemon::start().await;
+    let conv_id = Uuid::from_u128(0x72b0_c101);
+    let mut rev_cursor = 0_u64;
+    let mut workers_seen = 0_usize;
+
+    // 3 non-progress turns -> consecutive = 3, cumulative = 3, cost = 3_750
+    for _ in 0..3 {
+        workers_seen += 1;
+        daemon = run_one_wakeup_turn_and_settle(
+            daemon,
+            (&worker_script, &worker_log),
+            conv_id,
+            &mut rev_cursor,
+            N1_AGENT,
+            workers_seen,
+            None,
+        )
+        .await;
+    }
+
+    // Turn 4 with NonAdmissible progress -> MUST NOT reset consecutive_turns!
+    workers_seen += 1;
+    daemon = run_one_wakeup_turn_and_settle(
+        daemon,
+        (&worker_script, &worker_log),
+        conv_id,
+        &mut rev_cursor,
+        N2_AGENT,
+        workers_seen,
+        Some((
+            Uuid::from_u128(0x72b0_e001),
+            DecisionChainProgressKind::NonAdmissible,
+        )),
+    )
+    .await;
+    {
+        let conn = open_ro(daemon.data_root());
+        let (consec, cum): (i64, i64) = conn
+            .query_row(
+                "SELECT consecutive_turns, cumulative_turns FROM decision_chains WHERE subject_kind='mission' AND subject_id=?1",
+                [MISSION_HUMAN_LEADER_N1.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(consec, 4);
+        assert_eq!(cum, 4);
+    }
+
+    // Turn 5 with admissible StepTransitionWithEvidence -> consecutive = 0, cumulative = 5, cost = 6_250!
+    workers_seen += 1;
+    daemon = run_one_wakeup_turn_and_settle(
+        daemon,
+        (&worker_script, &worker_log),
+        conv_id,
+        &mut rev_cursor,
+        N1_AGENT,
+        workers_seen,
+        Some((
+            Uuid::from_u128(0x72b0_e002),
+            DecisionChainProgressKind::StepTransitionWithEvidence,
+        )),
+    )
+    .await;
+    {
+        let conn = open_ro(daemon.data_root());
+        let (consec, cum): (i64, i64) = conn
+            .query_row(
+                "SELECT consecutive_turns, cumulative_turns FROM decision_chains WHERE subject_kind='mission' AND subject_id=?1",
+                [MISSION_HUMAN_LEADER_N1.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(consec, 0);
+        assert_eq!(cum, 5);
+        assert_eq!(
+            open_store_readonly_check(&conn, MISSION_HUMAN_LEADER_N1),
+            6_250
+        );
+    }
+
+    // 8 more non-progress turns reach the limit -> stall on next turn.
+    for idx in 0..8 {
+        workers_seen += 1;
+        let rec = if idx % 2 == 0 { N2_AGENT } else { N1_AGENT };
+        daemon = run_one_wakeup_turn_and_settle(
+            daemon,
+            (&worker_script, &worker_log),
+            conv_id,
+            &mut rev_cursor,
+            rec,
+            workers_seen,
+            None,
+        )
+        .await;
+    }
+
+    assert!(
+        daemon
+            .daemon
+            .as_ref()
+            .unwrap()
+            .select_packaged_worker(worker_script.clone())
+    );
+    let mut admin = daemon.connect(ClientKind::Cli, "audit-cli").await;
+    let stalled_rec = admin
+        .send_command(&daemon.cmd(
+            "SendHumanMessage",
+            Some(PROJECT_A),
+            conv_id,
+            rev_cursor,
+            json!({
+                "conversation_id": conv_id.to_string(),
+                "mission_id": MISSION_HUMAN_LEADER_N1,
+                "recipient_agent_id": N1_AGENT,
+                "audience": "direct",
+                "body": "Must stall after re-armed 8 turns"
+            }),
+        ))
+        .await
+        .unwrap();
+    rev_cursor += 1;
+    let stalled_msg_id = stalled_rec
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("message:")
+        .unwrap();
+    let stalled_msg: ConversationMessageProjection = decode_query(
+        admin
+            .query(&daemon.query(
+                "GetMessage",
+                Some(PROJECT_A),
+                json!({ "message_id": stalled_msg_id }),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(stalled_msg.scheduled_invocation_id, None);
+    assert!(!stalled_msg.needs_processing);
+
+    // Human intervenes via ReviseMission -> re-arms chain to open, resolves alert, preserves cumulative_turns=13 & cost=16_250.
+    let revise_rec = admin
+        .send_command(&daemon.cmd(
+            "ReviseMission",
+            Some(PROJECT_A),
+            MISSION_HUMAN_LEADER_N1.as_uuid(),
+            1,
+            json!({
+                "completion_policy": "human",
+                "reason": "Clarify acceptance scope and unblock manager decision chain"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(revise_rec.state, ReceiptState::Completed);
+
+    {
+        let conn = open_ro(daemon.data_root());
+        let (state, consec, cum): (String, i64, i64) = conn
+            .query_row(
+                "SELECT state, consecutive_turns, cumulative_turns FROM decision_chains WHERE subject_kind='mission' AND subject_id=?1",
+                [MISSION_HUMAN_LEADER_N1.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "open");
+        assert_eq!(consec, 0);
+        assert_eq!(cum, 13);
+        assert_eq!(
+            open_store_readonly_check(&conn, MISSION_HUMAN_LEADER_N1),
+            16_250
+        );
+    }
+
+    let alerts_after = admin
+        .query(&daemon.query(
+            "ListAlerts",
+            Some(PROJECT_A),
+            json!({ "blocking_only": true }),
+        ))
+        .await
+        .unwrap()
+        .result;
+    let blocking_after = alerts_after
+        .get("items")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .any(|a| {
+            a.get("reason_code").and_then(Value::as_str) == Some("NO_PROGRESS_LIMIT")
+                && a.get("blocking") == Some(&Value::Bool(true))
+        });
+    assert!(
+        !blocking_after,
+        "blocking NO_PROGRESS_LIMIT alert must resolve after ReviseMission: {alerts_after}"
+    );
+
+    // Post-rearm SendHumanMessage + wakeup runs normally (turn 14)!
+    drop(admin);
+    workers_seen += 1;
+    daemon = run_one_wakeup_turn_and_settle(
+        daemon,
+        (&worker_script, &worker_log),
+        conv_id,
+        &mut rev_cursor,
+        N1_AGENT,
+        workers_seen,
+        None,
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(&worker_log)
+            .unwrap()
+            .lines()
+            .count(),
+        14
+    );
+    daemon.shutdown().await;
+}
+
+// INV-012: Manager wakeup invocations MUST compete inside the same 5-slot global execution pool
+// (never creating a hidden 6th slot) and proceed cleanly once a slot frees.
+#[tokio::test]
+async fn fun_012_manager_wakeup_respects_global_five_slot_admission_cap_inv_012() {
+    let script_dir = local_test_dir("w2b-ctrl-inv012").unwrap();
+    let worker_script = script_dir.path().join("ctrl_worker.py");
+    let worker_log = script_dir.path().join("worker_starts.log");
+    write_control_worker_script(&worker_script, &worker_log);
+    let _pid_guard = PidCleanupGuard {
+        marker_file: worker_log.clone(),
+    };
+
+    let mut daemon = AuditDaemon::start().await;
+    // Saturate all 5 global execution pool slots before sending SendHumanMessage.
+    daemon = daemon
+        .restart_with_store_mutation(|store| {
+            let pool = store.global_execution_pool_id().unwrap();
+            let data: Vec<Vec<u8>> = (1..=5)
+                .map(|i| format!(r#"{{"slot":{i}}}"#).into_bytes())
+                .collect();
+            let mut digests = Vec::new();
+            for (idx, bytes) in data.iter().enumerate() {
+                let hash = Sha256Digest::from_bytes(bytes);
+                let owner_id = format!("slot-fixture-{idx}");
+                let handle = store
+                    .prepare_object(PrepareObjectRequest {
+                        object_hash: hash,
+                        byte_length: bytes.len() as u64,
+                        media_type: "application/json".to_owned(),
+                        owner_kind: "evidence".to_owned(),
+                        owner_id: owner_id.clone(),
+                    })
+                    .unwrap();
+                store.write_prepared_object_bytes(&handle, bytes).unwrap();
+                store
+                    .publish_object_reference(PublishObjectReferenceRequest {
+                        object_hash: hash,
+                        pin_id: handle.pin_id,
+                        object_generation: handle.object_generation,
+                        owner_kind: "evidence".to_owned(),
+                        owner_id,
+                        source_field: "bundle".to_owned(),
+                    })
+                    .unwrap();
+                digests.push(hash.as_prefixed_str());
+            }
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    let at = now.as_i64();
+                    let proj = PROJECT_A.to_string();
+                    let actor = "system:slot-bench";
+                    tx.execute(
+                        "INSERT OR IGNORE INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                         VALUES(?1, 'system', ?1, 'active', ?2)",
+                        params![actor, at],
+                    )?;
+                    for (idx, digest) in digests.into_iter().enumerate() {
+                        let slot_id = Uuid::from_u128(0x72b0_f000 + idx as u128 + 1).to_string();
+                        tx.execute(
+                            "INSERT INTO agents(agent_id,level,project_id,state,revision)
+                             VALUES(?1,'N',?2,'eligible',0)",
+                            params![slot_id, proj],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO sessions(session_id,agent_id,revision,state,created_at_ms)
+                             VALUES(?1,?1,0,'open',?2)",
+                            params![slot_id, at],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO context_manifests(manifest_id,session_id,base_session_revision,
+                                content_hash,schema_version,created_at_ms) VALUES(?1,?1,0,?2,1,?3)",
+                            params![slot_id, digest, at],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO effective_bundles(bundle_hash,schema_version,role_version_id,
+                                requested_model_profile_version_id,allowed_model_policy_hash,
+                                initial_context_manifest_id,scope_id,scope_revision,content_object_hash)
+                             VALUES(?2,1,'fixture-role','fixture-profile',?2,?1,'capacity-fixture',0,?2)",
+                            params![slot_id, digest],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,
+                                event_ordinal,event_type,schema_version,project_id,actor_ref,actor_id,
+                                occurred_at_ms,recorded_at_ms,payload_json,payload_state,payload_hash,sensitivity,
+                                causation_kind,causation_id,correlation_id)
+                             SELECT ?1,stream_id,'invocation',?1,1,0,'InvocationQueued',1,?2,?3,?3,?4,?4,
+                                '{}','full',?5,'restricted','external',?1,?1 FROM daemon_state WHERE singleton=1",
+                            params![slot_id, proj, actor, at, digest],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO invocations(invocation_id,agent_id,session_id,trigger_event_id,
+                                effective_bundle_hash,context_manifest_id,state,admission_class,revision,created_at_ms)
+                             VALUES(?1,?1,?1,?1,?2,?1,'admitted','work',1,?3)",
+                            params![slot_id, digest, at],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO capacity_reservations(reservation_id,pool_id,owner_type,owner_id,
+                                admission_class,amount,state,authority_generation,daemon_epoch,created_at_ms)
+                             SELECT ?1,?2,'agent_invocation',?1,'work',1,'held',authority_generation,daemon_epoch,?3
+                             FROM daemon_state WHERE singleton=1",
+                            params![slot_id, pool.to_string(), at],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO execution_reservation_owners(reservation_id,invocation_id) VALUES(?1,?1)",
+                            [slot_id],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .await;
+
+    assert!(
+        daemon
+            .daemon
+            .as_ref()
+            .unwrap()
+            .select_packaged_worker(worker_script.clone())
+    );
+    let mut admin = daemon.connect(ClientKind::Cli, "audit-cli").await;
+    let conv_id = Uuid::from_u128(0x72b0_c201);
+    let rec = admin
+        .send_command(&daemon.cmd(
+            "SendHumanMessage",
+            Some(PROJECT_A),
+            conv_id,
+            0,
+            json!({
+                "conversation_id": conv_id.to_string(),
+                "mission_id": MISSION_HUMAN_LEADER_N1,
+                "recipient_agent_id": N1_AGENT,
+                "audience": "direct",
+                "body": "Wakeup while 5/5 slots held"
+            }),
+        ))
+        .await
+        .unwrap();
+    let msg_id = rec
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("message:")
+        .unwrap()
+        .to_owned();
+
+    // Wait for wakeup consumption to link scheduled_invocation_id while admission remains queued at 5/5!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut queued_inv: Option<InvocationId> = None;
+    while tokio::time::Instant::now() < deadline {
+        let msg: ConversationMessageProjection = decode_query(
+            admin
+                .query(&daemon.query(
+                    "GetMessage",
+                    Some(PROJECT_A),
+                    json!({ "message_id": msg_id }),
+                ))
+                .await
+                .unwrap(),
+        );
+        if let Some(inv) = msg.scheduled_invocation_id {
+            queued_inv = Some(inv);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let Some(queued_inv) = queued_inv else {
+        panic!("SendHumanMessage must enqueue queued manager wakeup");
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // INV-012 check: held reservations MUST stay <= 5, wakeup stays queued, 0 workers spawned!
+    {
+        let conn = open_ro(daemon.data_root());
+        let held_slots: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(amount), 0) FROM capacity_reservations WHERE state IN ('held', 'reconciling')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held_slots, 5);
+        let inv_state: String = conn
+            .query_row(
+                "SELECT state FROM invocations WHERE invocation_id = ?1",
+                [queued_inv.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inv_state, "queued");
+    }
+    assert!(!worker_log.exists());
+    drop(admin);
+
+    // Release slot 1 and verify the waiting manager wakeup gets admitted cleanly without breaching 5 slots!
+    daemon = daemon
+        .restart_with_store_mutation(|store| {
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, |tx, now| {
+                    let slot_1 = Uuid::from_u128(0x72b0_f001).to_string();
+                    tx.execute(
+                        "UPDATE capacity_reservations SET state = 'released', released_at_ms = ?1 WHERE reservation_id = ?2",
+                        params![now.as_i64(), slot_1],
+                    )?;
+                    tx.execute(
+                        "UPDATE invocations SET state = 'completed', terminal_at_ms = ?1 WHERE invocation_id = ?2",
+                        params![now.as_i64(), slot_1],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .await;
+
+    assert!(
+        daemon
+            .daemon
+            .as_ref()
+            .unwrap()
+            .select_packaged_worker(worker_script.clone())
+    );
+    let w_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < w_deadline {
+        if let Ok(raw) = std::fs::read_to_string(&worker_log)
+            && !raw.lines().collect::<Vec<_>>().is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&worker_log)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     daemon.shutdown().await;
 }
