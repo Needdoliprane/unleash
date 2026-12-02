@@ -3398,7 +3398,7 @@ mod w2c_contract_unit_tests {
             let attempt_uuid = Uuid::from_u128(0x5210_0002);
             let res_uuid = Uuid::from_u128(0x5210_0003);
             let ev_uuid = Uuid::from_u128(0x5210_0004);
-            let consumer_ver = store.config().consumer_version;
+            let consumer_ver = store.config().consumer_version.clone();
 
             store
                 .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
@@ -3418,7 +3418,7 @@ mod w2c_contract_unit_tests {
                     let seq = insert_truth_admission_event_tx(
                         tx,
                         now.as_i64(),
-                        consumer_ver,
+                        &consumer_ver,
                         (&auth_str, &stream_str),
                         project,
                         (inv, lease_uuid, attempt_uuid, res_uuid, ev_uuid, attested),
@@ -3534,7 +3534,7 @@ mod w2c_contract_unit_tests {
         fn insert_truth_admission_event_tx(
             tx: &rusqlite::Transaction<'_>,
             now_ms: i64,
-            consumer_ver: u32,
+            consumer_ver: &str,
             (auth_str, stream_str): (&str, &str),
             project: unleash_domain::ProjectId,
             (inv, lease_uuid, attempt_uuid, res_uuid, ev_uuid, attested): (
