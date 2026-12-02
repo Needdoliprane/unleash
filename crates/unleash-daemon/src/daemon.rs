@@ -1040,19 +1040,22 @@ impl UnleashDaemon {
         let backup_wake = Arc::new(tokio::sync::Notify::new());
         let backup_eval_lock = Arc::new(AsyncMutex::new(()));
         let (backup_stop_tx, backup_stop_rx) = watch::channel(false);
+        let (backup_start_tx, backup_start_rx) = tokio::sync::oneshot::channel();
         let backup_scheduler_handle = crate::backup_service::spawn_periodic_scheduler(
             Arc::downgrade(&state),
             Arc::clone(&backup_wake),
             Arc::clone(&backup_eval_lock),
             backup_stop_rx,
+            backup_start_rx,
         );
 
         let started_event_id = started_ev.event_id;
         let has_recovery_gate = config.recovery_gate.is_some();
+        let mut backup_start_tx = Some(backup_start_tx);
         let recovery_handle = config.recovery_gate.map(|gate| {
             let state_for_rec = Arc::clone(&state);
             let ready_tx_gate = ready_tx.clone();
-            let wake_gate = Arc::clone(&backup_wake);
+            let start_tx_gate = backup_start_tx.take();
             tokio::spawn(async move {
                 let mut drain_rx = state_for_rec.subscribe_drain_started();
                 let cancelled_early = tokio::select! {
@@ -1068,8 +1071,10 @@ impl UnleashDaemon {
                     return;
                 }
                 let res = finish_recovery_step(&state_for_rec, prev_mode, started_event_id).await;
-                if res.is_ok() {
-                    wake_gate.notify_one();
+                if res.is_ok()
+                    && let Some(tx) = start_tx_gate
+                {
+                    let _ = tx.send(Some(Duration::ZERO));
                 }
                 drop(state_for_rec);
                 let _ = ready_tx_gate.send(Some(res.map_err(|e| e.to_string())));
@@ -1116,13 +1121,18 @@ impl UnleashDaemon {
             let res = finish_recovery_step(&state, prev_mode, started_event_id).await;
             match res {
                 Ok(()) => {
-                    if let Err(err) = crate::backup_service::evaluate_scheduled_backup_tick(
+                    let initial_outcome = crate::backup_service::evaluate_scheduled_backup_tick(
                         &state,
                         &backup_eval_lock,
                     )
-                    .await
-                    {
+                    .await;
+                    let initial_sleep =
+                        crate::backup_service::compute_scheduler_sleep(&state, &initial_outcome);
+                    if let Err(err) = initial_outcome {
                         tracing::warn!(%err, "Vérification initiale sauvegarde planifiée en échec");
+                    }
+                    if let Some(tx) = backup_start_tx {
+                        let _ = tx.send(initial_sleep);
                     }
                     let _ = ready_tx.send(Some(Ok(())));
                     Ok(DaemonStartOutcome::Started(handle))

@@ -481,10 +481,10 @@ fn inspect_os_store_mount(canonical_existing: &Path) -> Result<StoreMountInfo, S
         && !is_rejected_store_fs_name(&norm)
         && matches!(norm.as_str(), "apfs" | "hfs" | "zfs" | "tmpfs" | "ufs");
     let detail = (!accepted).then(|| {
-        if !mnt_local {
-            String::from("indicateur MNT_LOCAL absent")
-        } else {
+        if mnt_local {
             String::from("système de fichiers réseau, FUSE ou non qualifié")
+        } else {
+            String::from("indicateur MNT_LOCAL absent")
         }
     });
     Ok(StoreMountInfo {

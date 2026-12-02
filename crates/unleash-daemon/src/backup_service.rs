@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 use unleash_action_broker::{
     ActionBroker, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent,
     ActionProvenance, ActionSubject, AuthorityLayer, AuthorizationDecision, AuthorizationOutcome,
@@ -69,13 +69,70 @@ pub enum ScheduledBackupTickOutcome {
     },
 }
 
+pub(crate) fn compute_scheduler_sleep(
+    state: &DaemonRuntimeState,
+    outcome: &Result<ScheduledBackupTickOutcome, StoreError>,
+) -> Option<Duration> {
+    match outcome {
+        Ok(ScheduledBackupTickOutcome::NotDue { next_due_at_ms }) => {
+            let now_ms = state.store.config().clock.now_ms().as_i64();
+            let rem_ms = next_due_at_ms.saturating_sub(now_ms);
+            if rem_ms <= 0 {
+                Some(MIN_SCHEDULER_SLEEP)
+            } else {
+                let clamped = u64::try_from(rem_ms).unwrap_or(u64::MAX);
+                Some(
+                    Duration::from_millis(clamped)
+                        .clamp(MIN_SCHEDULER_SLEEP, MAX_IDLE_POLL_INTERVAL),
+                )
+            }
+        }
+        Ok(ScheduledBackupTickOutcome::Executed { .. }) => Some(MAX_IDLE_POLL_INTERVAL),
+        Ok(ScheduledBackupTickOutcome::Deferred { .. }) => Some(DEFERRED_RETRY_INTERVAL),
+        Ok(ScheduledBackupTickOutcome::SkippedMode(DaemonMode::Recovering)) => {
+            Some(RECOVERING_WAIT_INTERVAL)
+        }
+        Ok(ScheduledBackupTickOutcome::SkippedMode(_)) => None,
+        Err(error) => {
+            tracing::warn!(%error, "Évaluation sauvegarde automatique périodique en échec");
+            Some(DEFERRED_RETRY_INTERVAL)
+        }
+    }
+}
+
 pub(crate) fn spawn_periodic_scheduler(
     weak_state: Weak<DaemonRuntimeState>,
     wake: Arc<Notify>,
     eval_lock: Arc<AsyncMutex<()>>,
     mut stop_rx: watch::Receiver<bool>,
+    start_rx: oneshot::Receiver<Option<Duration>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let initial_sleep = tokio::select! {
+            biased;
+            res = stop_rx.wait_for(|&stopped| stopped) => {
+                let _ = res;
+                return;
+            }
+            res = start_rx => match res {
+                Ok(sleep_opt) => sleep_opt,
+                Err(_) => return,
+            },
+        };
+        let Some(first_sleep) = initial_sleep else {
+            return;
+        };
+        if !first_sleep.is_zero() {
+            tokio::select! {
+                biased;
+                res = stop_rx.wait_for(|&stopped| stopped) => {
+                    let _ = res;
+                    return;
+                }
+                () = wake.notified() => {}
+                () = tokio::time::sleep(first_sleep) => {}
+            }
+        }
         loop {
             if *stop_rx.borrow() {
                 break;
@@ -84,28 +141,8 @@ pub(crate) fn spawn_periodic_scheduler(
                 break;
             };
             let outcome = evaluate_scheduled_backup_tick(&state, &eval_lock).await;
-            let sleep_dur = match outcome {
-                Ok(ScheduledBackupTickOutcome::NotDue { next_due_at_ms }) => {
-                    let now_ms = state.store.config().clock.now_ms().as_i64();
-                    let rem_ms = next_due_at_ms.saturating_sub(now_ms);
-                    if rem_ms <= 0 {
-                        MIN_SCHEDULER_SLEEP
-                    } else {
-                        let clamped = u64::try_from(rem_ms).unwrap_or(u64::MAX);
-                        Duration::from_millis(clamped)
-                            .clamp(MIN_SCHEDULER_SLEEP, MAX_IDLE_POLL_INTERVAL)
-                    }
-                }
-                Ok(ScheduledBackupTickOutcome::Executed { .. }) => MIN_SCHEDULER_SLEEP,
-                Ok(ScheduledBackupTickOutcome::Deferred { .. }) => DEFERRED_RETRY_INTERVAL,
-                Ok(ScheduledBackupTickOutcome::SkippedMode(DaemonMode::Recovering)) => {
-                    RECOVERING_WAIT_INTERVAL
-                }
-                Ok(ScheduledBackupTickOutcome::SkippedMode(_)) => break,
-                Err(error) => {
-                    tracing::warn!(%error, "Évaluation sauvegarde automatique périodique en échec");
-                    DEFERRED_RETRY_INTERVAL
-                }
+            let Some(sleep_dur) = compute_scheduler_sleep(&state, &outcome) else {
+                break;
             };
             drop(state);
 
