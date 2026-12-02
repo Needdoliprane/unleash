@@ -31,9 +31,7 @@ use unleash_daemon::{
     ConnectorRuntimeConfig, DaemonConfig, DaemonHandle, DaemonStartOutcome,
     NotionConnectorEndpointConfig, PeerUidAuthVerifier, UnleashDaemon,
 };
-use unleash_domain::{
-    ActorId, CommandId, ProjectId, RequestId, Revision, SecretRef, Sha256Digest,
-};
+use unleash_domain::{ActorId, CommandId, ProjectId, RequestId, Revision, SecretRef, Sha256Digest};
 use unleash_platform::{
     KeyringPort, LocalSecureKeyring, PeerCredentials, UnavailableOsKeyring, effective_uid,
 };
@@ -81,8 +79,7 @@ impl AuthVerifierPort for ScopeTestAuthVerifier {
 }
 
 fn base64url_no_pad(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
     let mut chunks = bytes.chunks_exact(3);
     for chunk in &mut chunks {
@@ -514,7 +511,11 @@ fn route_mock_provider(
         let form = parse_query_params(&format!("?{}", req.body));
         let grant_type = form.get("grant_type").map(String::as_str).unwrap_or("");
         let is_google = path.starts_with("/google/");
-        let expected_client = if is_google { &st.google_aud } else { &st.ms_aud };
+        let expected_client = if is_google {
+            &st.google_aud
+        } else {
+            &st.ms_aud
+        };
         if form.get("client_id").map(String::as_str) != Some(expected_client.as_str()) {
             return (
                 400,
@@ -526,7 +527,10 @@ fn route_mock_provider(
             let code = form.get("code").cloned().unwrap_or_default();
             let verifier = form.get("code_verifier").cloned().unwrap_or_default();
             if verifier.len() < 43 {
-                return (400, json!({"error": "invalid_grant", "detail": "short verifier"}));
+                return (
+                    400,
+                    json!({"error": "invalid_grant", "detail": "short verifier"}),
+                );
             }
             if let Some(expected_challenge) = st.expected_code_challenges.get(&code) {
                 let digest = Sha256Digest::from_bytes(verifier.as_bytes());
@@ -738,7 +742,10 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<CapturedHt
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"))??;
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof",
+            ));
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -810,9 +817,8 @@ async fn write_json_response(
 
 async fn http_get_loopback(port: u16, target: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let req = format!(
-        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
@@ -892,15 +898,27 @@ async fn start_daemon_with_cfg(
     handle
 }
 
-async fn get_connection(client: &mut UnleashClient, id: &str, req_id: u128) -> AccountConnectionProjection {
+async fn get_connection(
+    client: &mut UnleashClient,
+    id: &str,
+    req_id: u128,
+) -> AccountConnectionProjection {
     let resp = client
-        .query(&query_env(req_id, "GetAccountConnection", json!({ "connection_id": id })))
+        .query(&query_env(
+            req_id,
+            "GetAccountConnection",
+            json!({ "connection_id": id }),
+        ))
         .await
         .unwrap();
     serde_json::from_value(resp.result).unwrap()
 }
 
-async fn get_account(client: &mut UnleashClient, id: &str, req_id: u128) -> ConnectorAccountProjection {
+async fn get_account(
+    client: &mut UnleashClient,
+    id: &str,
+    req_id: u128,
+) -> ConnectorAccountProjection {
     let resp = client
         .query(&query_env(
             req_id,
@@ -979,7 +997,10 @@ async fn audit_fun006_unconfigured_oauth_clients_and_non_pkce_providers_fail_clo
         .await,
         ErrorCode::InvalidArgument,
     );
-    assert_eq!(err_google.reason_code, Some(ReasonCode::InvalidRuleParameters));
+    assert_eq!(
+        err_google.reason_code,
+        Some(ReasonCode::InvalidRuleParameters)
+    );
 
     // Unconfigured BYO profile -> fail closed
     assert_ipc_error(
@@ -1112,7 +1133,10 @@ async fn audit_fun006_google_and_onedrive_real_pkce_e2e_restart_and_secret_hygie
         q.get("client_id").map(String::as_str),
         Some("ovpt-test-google-client")
     );
-    assert_eq!(q.get("code_challenge_method").map(String::as_str), Some("S256"));
+    assert_eq!(
+        q.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
     assert_eq!(q.get("access_type").map(String::as_str), Some("offline"));
     assert!(!consent_url.contains("code_verifier"));
     let redirect_uri = q.get("redirect_uri").unwrap();
@@ -1142,10 +1166,18 @@ async fn audit_fun006_google_and_onedrive_real_pkce_e2e_restart_and_secret_hygie
     assert_eq!(st_ok, 200);
     assert!(!body_ok.contains("<script"));
 
-    let done_conn =
-        poll_connection_until(&mut cli, &conn_id, AccountConnectionState::Connected, 0xB200).await;
+    let done_conn = poll_connection_until(
+        &mut cli,
+        &conn_id,
+        AccountConnectionState::Connected,
+        0xB200,
+    )
+    .await;
     let g_acc_id = g_agg.to_string();
-    assert_eq!(done_conn.connector_account_id.as_deref(), Some(g_acc_id.as_str()));
+    assert_eq!(
+        done_conn.connector_account_id.as_deref(),
+        Some(g_acc_id.as_str())
+    );
 
     let g_acc = get_account(&mut cli, &g_acc_id, 0xB300).await;
     assert_eq!(g_acc.status, ConnectorAccountState::Active);
@@ -1192,7 +1224,13 @@ async fn audit_fun006_google_and_onedrive_real_pkce_e2e_restart_and_secret_hygie
     )
     .await;
     assert_eq!(ms_st, 200);
-    poll_connection_until(&mut cli, &ms_conn_id, AccountConnectionState::Connected, 0xB410).await;
+    poll_connection_until(
+        &mut cli,
+        &ms_conn_id,
+        AccountConnectionState::Connected,
+        0xB410,
+    )
+    .await;
     let ms_acc = get_account(&mut cli, &ms_agg.to_string(), 0xB450).await;
     assert_eq!(ms_acc.status, ConnectorAccountState::Active);
     assert_eq!(ms_acc.principal_subject_id, "ms-oid-77");
@@ -1209,7 +1247,10 @@ async fn audit_fun006_google_and_onedrive_real_pkce_e2e_restart_and_secret_hygie
     let verifier_secret = &captured_verifiers[0];
 
     drop(cli);
-    handle.shutdown_graceful("verify sqlite & restart").await.unwrap();
+    handle
+        .shutdown_graceful("verify sqlite & restart")
+        .await
+        .unwrap();
 
     // 3. Audit SQLite for ZERO plaintext secret persistence and verify keyring has refresh_token
     let mut cfg = StoreConfig::new(data.path());
@@ -1286,7 +1327,9 @@ async fn audit_fun006_google_and_onedrive_real_pkce_e2e_restart_and_secret_hygie
         .unwrap();
     assert_eq!(test_r.new_revision, Revision::new(2));
     assert_eq!(
-        get_account(&mut cli2, &g_agg.to_string(), 0xB501).await.status,
+        get_account(&mut cli2, &g_agg.to_string(), 0xB501)
+            .await
+            .status,
         ConnectorAccountState::Active
     );
     // Rotated refresh token stored into KeyringPort before usage
@@ -1307,7 +1350,10 @@ async fn audit_fun006_google_and_onedrive_real_pkce_e2e_restart_and_secret_hygie
     assert!(keyring.load(&SecretRef::new(&opaque_ref).unwrap()).is_err());
 
     drop(cli2);
-    handle2.shutdown_graceful("e2e pkce finished").await.unwrap();
+    handle2
+        .shutdown_graceful("e2e pkce finished")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1376,7 +1422,9 @@ async fn audit_fun006_cancel_abort_expiry_denied_and_identity_mismatch_on_reconn
     .await
     .unwrap();
     assert!(
-        TcpStream::connect(("127.0.0.1", port_cancel)).await.is_err(),
+        TcpStream::connect(("127.0.0.1", port_cancel))
+            .await
+            .is_err(),
         "loopback port must be closed immediately on CancelAccountConnection"
     );
 
@@ -1410,10 +1458,17 @@ async fn audit_fun006_cancel_abort_expiry_denied_and_identity_mismatch_on_reconn
     )
     .await;
     assert_eq!(st_denied, 400);
-    let failed_conn =
-        poll_connection_until(&mut cli, &conn_denied_id, AccountConnectionState::Failed, 0xC210)
-            .await;
-    assert_eq!(failed_conn.failure_reason_code.as_deref(), Some("access_denied"));
+    let failed_conn = poll_connection_until(
+        &mut cli,
+        &conn_denied_id,
+        AccountConnectionState::Failed,
+        0xC210,
+    )
+    .await;
+    assert_eq!(
+        failed_conn.failure_reason_code.as_deref(),
+        Some("access_denied")
+    );
 
     // C. IdentityMismatch on reconnect preserves original binding/secret and pauses watches
     let acc_agg = Uuid::from_u128(0xC100_0003);
@@ -1441,11 +1496,20 @@ async fn audit_fun006_cancel_abort_expiry_denied_and_identity_mismatch_on_reconn
     mock.record_expected_challenge("nonce:code-c3-orig", q1.get("nonce").unwrap());
     let (st1, _) = http_get_loopback(
         port1,
-        &format!("/callback?code=code-c3-orig&state={}", q1.get("state").unwrap()),
+        &format!(
+            "/callback?code=code-c3-orig&state={}",
+            q1.get("state").unwrap()
+        ),
     )
     .await;
     assert_eq!(st1, 200);
-    poll_connection_until(&mut cli, &conn1_id, AccountConnectionState::Connected, 0xC310).await;
+    poll_connection_until(
+        &mut cli,
+        &conn1_id,
+        AccountConnectionState::Connected,
+        0xC310,
+    )
+    .await;
     let orig_acc = get_account(&mut cli, &acc_id, 0xC320).await;
     assert_eq!(orig_acc.principal_subject_id, "google-sub-alice-01");
 
@@ -1497,13 +1561,20 @@ async fn audit_fun006_cancel_abort_expiry_denied_and_identity_mismatch_on_reconn
     mock.record_expected_challenge("nonce:code-c3-recon", q2.get("nonce").unwrap());
     let (st2, _) = http_get_loopback(
         port2,
-        &format!("/callback?code=code-c3-recon&state={}", q2.get("state").unwrap()),
+        &format!(
+            "/callback?code=code-c3-recon&state={}",
+            q2.get("state").unwrap()
+        ),
     )
     .await;
     assert_eq!(st2, 200);
-    let failed_recon =
-        poll_connection_until(&mut cli, &recon_conn_id, AccountConnectionState::Failed, 0xC350)
-            .await;
+    let failed_recon = poll_connection_until(
+        &mut cli,
+        &recon_conn_id,
+        AccountConnectionState::Failed,
+        0xC350,
+    )
+    .await;
     assert_eq!(
         failed_recon.failure_reason_code.as_deref(),
         Some("account_identity_mismatch")
@@ -1569,7 +1640,10 @@ async fn audit_fun006_cancel_abort_expiry_denied_and_identity_mismatch_on_reconn
     .unwrap();
     assert_eq!(watch_state, "paused");
     assert_eq!(
-        keyring.load(&SecretRef::new(&orig_opaque).unwrap()).unwrap().expose_secret(),
+        keyring
+            .load(&SecretRef::new(&orig_opaque).unwrap())
+            .unwrap()
+            .expose_secret(),
         "rt-google-secret-init-1"
     );
 
@@ -1619,8 +1693,13 @@ async fn audit_fun006_cancel_abort_expiry_denied_and_identity_mismatch_on_reconn
             .get("redirect_uri")
             .unwrap(),
     );
-    poll_connection_until(&mut cli_exp, &conn_exp_id, AccountConnectionState::Expired, 0xC510)
-        .await;
+    poll_connection_until(
+        &mut cli_exp,
+        &conn_exp_id,
+        AccountConnectionState::Expired,
+        0xC510,
+    )
+    .await;
     assert!(TcpStream::connect(("127.0.0.1", port_exp)).await.is_err());
 
     drop(cli_exp);
@@ -1804,7 +1883,10 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
         ("keychain://ovpt/test/sec-d-mm", "tok-mm-sec004"),
     ] {
         keyring
-            .store(&SecretRef::new(opaque).unwrap(), SecretString::new(val.into()))
+            .store(
+                &SecretRef::new(opaque).unwrap(),
+                SecretString::new(val.into()),
+            )
             .unwrap();
     }
 
@@ -1824,8 +1906,12 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
     let mut scoped_a = UnleashClient::connect(
-        ClientConfig::new(handle.socket_path().to_path_buf(), ClientKind::Cli, "w2d-sec004")
-            .with_capabilities(vec!["scope:a".to_owned()]),
+        ClientConfig::new(
+            handle.socket_path().to_path_buf(),
+            ClientKind::Cli,
+            "w2d-sec004",
+        )
+        .with_capabilities(vec!["scope:a".to_owned()]),
     )
     .await
     .unwrap();
@@ -1857,7 +1943,9 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
     assert_eq!(
-        get_account(&mut cli, &n_acc.to_string(), 0xD003).await.status,
+        get_account(&mut cli, &n_acc.to_string(), 0xD003)
+            .await
+            .status,
         ConnectorAccountState::AuthRequired
     );
 
@@ -1885,7 +1973,9 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
     assert_eq!(
-        get_account(&mut cli, &n_acc.to_string(), 0xD005).await.status,
+        get_account(&mut cli, &n_acc.to_string(), 0xD005)
+            .await
+            .status,
         ConnectorAccountState::AccessUnverified
     );
 
@@ -1907,14 +1997,17 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
     assert_eq!(
-        get_account(&mut cli, &m_mis.to_string(), 0xD007).await.status,
+        get_account(&mut cli, &m_mis.to_string(), 0xD007)
+            .await
+            .status,
         ConnectorAccountState::IdentityMismatch
     );
 
     // 3. Google Drive with downgraded scopes (drive.metadata.readonly < drive.readonly) stays AccessUnverified
     {
         let mut st = mock.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.google_scope = "openid https://www.googleapis.com/auth/drive.metadata.readonly".to_owned();
+        st.google_scope =
+            "openid https://www.googleapis.com/auth/drive.metadata.readonly".to_owned();
         st.about_override = Some(EndpointResponse::Json(
             200,
             json!({
@@ -1934,7 +2027,9 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
     assert_eq!(
-        get_account(&mut cli, &g_acc.to_string(), 0xD009).await.status,
+        get_account(&mut cli, &g_acc.to_string(), 0xD009)
+            .await
+            .status,
         ConnectorAccountState::AccessUnverified
     );
 
@@ -1951,7 +2046,9 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
     assert_eq!(
-        get_account(&mut cli, &g_acc.to_string(), 0xD011).await.status,
+        get_account(&mut cli, &g_acc.to_string(), 0xD011)
+            .await
+            .status,
         ConnectorAccountState::AuthRequired
     );
     keyring.unlock();
@@ -1972,7 +2069,9 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
     assert_eq!(
-        get_account(&mut cli, &ms_acc.to_string(), 0xD013).await.status,
+        get_account(&mut cli, &ms_acc.to_string(), 0xD013)
+            .await
+            .status,
         ConnectorAccountState::IdentityMismatch
     );
 
@@ -1998,7 +2097,9 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     );
     let r_g_ok = cli.send_command(&g_test_cmd).await.unwrap();
     assert_eq!(
-        get_account(&mut cli, &g_acc.to_string(), 0xD021).await.status,
+        get_account(&mut cli, &g_acc.to_string(), 0xD021)
+            .await
+            .status,
         ConnectorAccountState::Active
     );
 
@@ -2055,7 +2156,9 @@ async fn audit_sec004_no_local_secretref_promotion_and_attributed_revalidation_a
     .await
     .unwrap();
     assert_eq!(
-        get_account(&mut cli, &n_acc.to_string(), 0xD031).await.status,
+        get_account(&mut cli, &n_acc.to_string(), 0xD031)
+            .await
+            .status,
         ConnectorAccountState::AccessRevoked
     );
 

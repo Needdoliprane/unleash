@@ -564,43 +564,17 @@ fn connector_err_to_config_store_err(err: &ConnectorError) -> StoreError {
     invalid_rule_err(err.to_string())
 }
 
-/// Résout et valide strictement la configuration OAuth PKCE (aucun repli fictif client vide/port 0).
-pub(crate) fn resolve_pkce_oauth_setup(
+fn resolve_pkce_client_config(
     config: &ConnectorRuntimeConfig,
-    provider: StoreProviderKind,
+    official_opt: Option<&ConnectorOAuthClientConfig>,
+    byo_map: &BTreeMap<String, ConnectorOAuthClientConfig>,
     requested_profile: StoreClientProfile,
     requested_profile_ref: Option<&str>,
-    requested_scopes: &[String],
-) -> Result<ResolvedOAuthSetup, StoreError> {
-    let (connectors_provider, official_opt, byo_map) = match provider {
-        StoreProviderKind::GoogleDrive => (
-            ConnectorProvider::GoogleDrive,
-            &config.official_google,
-            &config.byo_google,
-        ),
-        StoreProviderKind::MicrosoftGraph => (
-            ConnectorProvider::OneDrive,
-            &config.official_microsoft,
-            &config.byo_microsoft,
-        ),
-        StoreProviderKind::Notion | StoreProviderKind::Mcp => {
-            return Err(invalid_rule_err(
-                "ce fournisseur n'utilise pas OAuth PKCE (utiliser secret_ref_id)",
-            ));
-        }
-    };
-
-    if requested_scopes.is_empty() || requested_scopes.iter().any(|s| s.trim().is_empty()) {
-        return Err(invalid_rule_err(
-            "ConnectAccount PKCE exige au moins un scope non vide dans requested_scopes",
-        ));
-    }
-
+) -> Result<(StoreClientProfile, Option<String>, ConnectorOAuthClientConfig), StoreError> {
     let fallback_ref = config.default_byo_profile_ref.as_deref().unwrap_or("");
-    let (resolved_profile, effective_profile_ref, client_cfg) = match requested_profile {
+    match requested_profile {
         StoreClientProfile::OvptOfficial => {
             let official_id = official_opt
-                .as_ref()
                 .map(|c| c.client_id.as_str())
                 .filter(|s| !s.trim().is_empty());
             let fallback_byo_cfg = official_id.is_none().then(|| {
@@ -624,17 +598,17 @@ pub(crate) fn resolve_pkce_oauth_setup(
             match effective {
                 ClientProfile::OvptOfficial => {
                     let mut cfg = official_opt
-                        .clone()
+                        .cloned()
                         .ok_or_else(|| invalid_rule_err("profil client OAuth officiel absent"))?;
                     cfg.client_id = resolved_client_id;
-                    (StoreClientProfile::OvptOfficial, None, cfg)
+                    Ok((StoreClientProfile::OvptOfficial, None, cfg))
                 }
                 ClientProfile::BringYourOwn { profile_ref } => {
                     let mut cfg = byo_map.get(&profile_ref).cloned().ok_or_else(|| {
                         invalid_rule_err("profil client bring_your_own introuvable")
                     })?;
                     cfg.client_id = resolved_client_id;
-                    (StoreClientProfile::BringYourOwn, Some(profile_ref), cfg)
+                    Ok((StoreClientProfile::BringYourOwn, Some(profile_ref), cfg))
                 }
             }
         }
@@ -659,18 +633,57 @@ pub(crate) fn resolve_pkce_oauth_setup(
             .map_err(|err| connector_err_to_config_store_err(&err))?;
             let mut cfg = byo_cfg;
             cfg.client_id = resolved_client_id;
-            (
+            Ok((
                 StoreClientProfile::BringYourOwn,
                 Some(profile_ref.to_owned()),
                 cfg,
-            )
+            ))
         }
-        StoreClientProfile::InternalToken => {
+        StoreClientProfile::InternalToken => Err(invalid_rule_err(
+            "internal_token est incompatible avec OAuth PKCE",
+        )),
+    }
+}
+
+/// Résout et valide strictement la configuration OAuth PKCE (aucun repli fictif client vide/port 0).
+pub(crate) fn resolve_pkce_oauth_setup(
+    config: &ConnectorRuntimeConfig,
+    provider: StoreProviderKind,
+    requested_profile: StoreClientProfile,
+    requested_profile_ref: Option<&str>,
+    requested_scopes: &[String],
+) -> Result<ResolvedOAuthSetup, StoreError> {
+    let (connectors_provider, official_opt, byo_map) = match provider {
+        StoreProviderKind::GoogleDrive => (
+            ConnectorProvider::GoogleDrive,
+            config.official_google.as_ref(),
+            &config.byo_google,
+        ),
+        StoreProviderKind::MicrosoftGraph => (
+            ConnectorProvider::OneDrive,
+            config.official_microsoft.as_ref(),
+            &config.byo_microsoft,
+        ),
+        StoreProviderKind::Notion | StoreProviderKind::Mcp => {
             return Err(invalid_rule_err(
-                "internal_token est incompatible avec OAuth PKCE",
+                "ce fournisseur n'utilise pas OAuth PKCE (utiliser secret_ref_id)",
             ));
         }
     };
+
+    if requested_scopes.is_empty() || requested_scopes.iter().any(|s| s.trim().is_empty()) {
+        return Err(invalid_rule_err(
+            "ConnectAccount PKCE exige au moins un scope non vide dans requested_scopes",
+        ));
+    }
+
+    let (resolved_profile, effective_profile_ref, client_cfg) = resolve_pkce_client_config(
+        config,
+        official_opt,
+        byo_map,
+        requested_profile,
+        requested_profile_ref,
+    )?;
 
     validate_oauth_client_endpoints(&client_cfg)?;
 
@@ -815,10 +828,6 @@ pub(crate) struct PkceCallbackTaskParams {
 }
 
 /// Exécute la boucle asynchrone d'attente callback loopback -> échange PKCE -> OIDC -> keyring -> SQLite.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Chaîne séquentielle atomique PKCE callback -> validation OIDC/scopes -> Keyring -> SQLite avec nettoyage garanti"
-)]
 pub(crate) async fn run_pkce_callback_task(params: PkceCallbackTaskParams) {
     let PkceCallbackTaskParams {
         state: weak_state,
@@ -1660,44 +1669,17 @@ fn resolve_client_for_verification(
     Some((provider, client))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Vérification OAuth : cache mémoire / refresh avec rotation keyring atomique / sonde API + OIDC"
-)]
-async fn verify_oauth_provider_account(
+async fn run_oauth_probe_with_refresh_retry(
     input: &VerificationAccountInput,
+    provider: ConnectorProvider,
+    client_cfg: &ConnectorOAuthClientConfig,
+    oauth_cfg: &OAuthAuthorizationConfig,
     secret_ref: &SecretRef,
-    refresh_secret: ConnectorSecret,
+    refresh_secret: &ConnectorSecret,
+    required_scopes: &[String],
 ) -> AccountVerificationVerdict {
     let acc = &input.account;
-    let Some((provider, client_cfg)) = resolve_client_for_verification(&input.runtime.config, acc)
-    else {
-        return degraded_unverified_or_mismatch(
-            acc.state,
-            "configuration client OAuth absente pour revalider le compte",
-        );
-    };
-
     let now_ms = SystemConnectorClock.now_ms();
-    let required_scopes: Vec<String> = if acc.consented_scopes.is_empty() {
-        vec![match provider {
-            ConnectorProvider::GoogleDrive => "drive.readonly".to_owned(),
-            ConnectorProvider::OneDrive => "Files.Read".to_owned(),
-            ConnectorProvider::Notion => "read_content".to_owned(),
-        }]
-    } else {
-        acc.consented_scopes.clone()
-    };
-
-    let oauth_cfg = to_oauth_authorization_config(
-        provider,
-        acc.client_profile,
-        acc.profile_ref.as_deref(),
-        &client_cfg,
-        "",
-        required_scopes.clone(),
-    );
-
     let mut used_cache = false;
     let (mut access_token, mut token_scopes, mut oidc_identity) = match input
         .runtime
@@ -1711,9 +1693,9 @@ async fn verify_oauth_provider_account(
             match refresh_and_rotate(
                 input,
                 secret_ref,
-                &refresh_secret,
-                &oauth_cfg,
-                &client_cfg,
+                refresh_secret,
+                oauth_cfg,
+                client_cfg,
                 now_ms,
             )
             .await
@@ -1727,10 +1709,10 @@ async fn verify_oauth_provider_account(
     for attempt in 0..2 {
         let probe_res = probe_google_or_onedrive(
             provider,
-            &client_cfg,
+            client_cfg,
             &acc.connector_account_id,
             &access_token,
-            &required_scopes,
+            required_scopes,
             OidcIdentityProbeInput {
                 verified_oidc_identity: oidc_identity.clone(),
                 userinfo_endpoint: client_cfg.userinfo_endpoint.clone(),
@@ -1750,9 +1732,9 @@ async fn verify_oauth_provider_account(
                 match refresh_and_rotate(
                     input,
                     secret_ref,
-                    &refresh_secret,
-                    &oauth_cfg,
-                    &client_cfg,
+                    refresh_secret,
+                    oauth_cfg,
+                    client_cfg,
                     SystemConnectorClock.now_ms(),
                 )
                 .await
@@ -1770,6 +1752,51 @@ async fn verify_oauth_provider_account(
     }
 
     degraded_unverified_or_mismatch(acc.state, "vérification OAuth épuisée")
+}
+
+async fn verify_oauth_provider_account(
+    input: &VerificationAccountInput,
+    secret_ref: &SecretRef,
+    refresh_secret: ConnectorSecret,
+) -> AccountVerificationVerdict {
+    let acc = &input.account;
+    let Some((provider, client_cfg)) = resolve_client_for_verification(&input.runtime.config, acc)
+    else {
+        return degraded_unverified_or_mismatch(
+            acc.state,
+            "configuration client OAuth absente pour revalider le compte",
+        );
+    };
+
+    let required_scopes: Vec<String> = if acc.consented_scopes.is_empty() {
+        vec![match provider {
+            ConnectorProvider::GoogleDrive => "drive.readonly".to_owned(),
+            ConnectorProvider::OneDrive => "Files.Read".to_owned(),
+            ConnectorProvider::Notion => "read_content".to_owned(),
+        }]
+    } else {
+        acc.consented_scopes.clone()
+    };
+
+    let oauth_cfg = to_oauth_authorization_config(
+        provider,
+        acc.client_profile,
+        acc.profile_ref.as_deref(),
+        &client_cfg,
+        "",
+        required_scopes.clone(),
+    );
+
+    run_oauth_probe_with_refresh_retry(
+        input,
+        provider,
+        &client_cfg,
+        &oauth_cfg,
+        secret_ref,
+        &refresh_secret,
+        &required_scopes,
+    )
+    .await
 }
 
 async fn refresh_and_rotate(

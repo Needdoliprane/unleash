@@ -62,8 +62,9 @@ use uuid::Uuid;
 
 use crate::auth::AuthenticatedSession;
 use crate::connector_runtime::{
-    PkceCallbackTaskParams, VerificationAccountInput, resolve_pkce_oauth_setup,
-    run_pkce_callback_task, runtime_for_state, to_oauth_authorization_config,
+    AccountVerificationVerdict, PkceCallbackTaskParams, VerificationAccountInput,
+    resolve_pkce_oauth_setup, run_pkce_callback_task, runtime_for_state,
+    to_oauth_authorization_config,
 };
 use crate::error::store_error_to_ipc_error;
 
@@ -1075,7 +1076,7 @@ async fn cmd_connect_account_pkce(
                 ErrorCode::ResourceBusy,
                 None,
                 format!("Échec d'écoute loopback OAuth : {err}"),
-                RetryClass::RetryableAfterDelay,
+                RetryClass::AfterBackoff,
             )
             .with_command_id(cmd.command_id)
         })?;
@@ -1444,6 +1445,77 @@ async fn cmd_cancel_connection(
     Ok(receipt)
 }
 
+enum TestAccountPrep {
+    Replayed(CommandReceipt),
+    Verify {
+        account: StoreAccountRecord,
+        opaque_secret_ref: Option<String>,
+        secret_status: Option<String>,
+    },
+}
+
+fn prepare_test_account_conn(
+    conn: &Connection,
+    actor_id: &ActorId,
+    cmd: &CommandEnvelope,
+    account_id: &str,
+    payload: &TestConnectorAccountPayload,
+) -> Result<TestAccountPrep, StoreError> {
+    let daemon = check_daemon_guard_conn(conn, cmd, &[account_id])?;
+    if let Some(replayed) = check_test_account_replay_conn(
+        conn,
+        actor_id,
+        cmd,
+        account_id,
+        payload,
+        daemon.authority_generation,
+    )? {
+        return Ok(TestAccountPrep::Replayed(replayed));
+    }
+    let acc = read_connector_account_sql(conn, account_id)?
+        .ok_or_else(|| StoreError::NotFound(String::from("compte connecteur introuvable")))?;
+    if acc.state == StoreAccountState::Disconnected {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!(
+                "impossible de tester le compte déconnecté '{}'",
+                acc.connector_account_id
+            ),
+        });
+    }
+    if let Some(expected_provider) = payload.provider
+        && wire_to_store_provider(expected_provider)? != acc.provider_kind
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::AccountIdentityMismatch),
+            message: String::from("fournisseur différent du compte connecteur enregistré"),
+        });
+    }
+    if acc.revision != cmd.expected_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision: acc.revision,
+            expected_revision: cmd.expected_revision,
+            command_id: Some(cmd.command_id),
+        });
+    }
+    let (opaque_secret_ref, secret_status) = match acc.secret_ref_id.as_deref() {
+        Some(sec_id) => conn
+            .query_row(
+                "SELECT opaque_secret_ref, status FROM secret_references WHERE secret_ref_id = ?1",
+                [sec_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map_or((None, None), |(o, s)| (Some(o), Some(s))),
+        None => (None, None),
+    };
+    Ok(TestAccountPrep::Verify {
+        account: acc,
+        opaque_secret_ref,
+        secret_status,
+    })
+}
+
 async fn cmd_test_account(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -1474,15 +1546,6 @@ async fn cmd_test_account(
         ));
     }
 
-    enum TestPrep {
-        Replayed(CommandReceipt),
-        Verify {
-            account: StoreAccountRecord,
-            opaque_secret_ref: Option<String>,
-            secret_status: Option<String>,
-        },
-    }
-
     let prep = {
         let store = Arc::clone(&state.store);
         let actor_id = session.actor_id.clone();
@@ -1491,62 +1554,13 @@ async fn cmd_test_account(
         let payload_preflight = payload.clone();
         tokio::task::spawn_blocking(move || {
             store.read_snapshot(|conn, _| {
-                let daemon = check_daemon_guard_conn(conn, &cmd_clone, &[&account_id_preflight])?;
-                if let Some(replayed) = check_test_account_replay_conn(
+                prepare_test_account_conn(
                     conn,
                     &actor_id,
                     &cmd_clone,
                     &account_id_preflight,
                     &payload_preflight,
-                    daemon.authority_generation,
-                )? {
-                    return Ok(TestPrep::Replayed(replayed));
-                }
-                let acc = read_connector_account_sql(conn, &account_id_preflight)?.ok_or_else(|| {
-                    StoreError::NotFound(String::from("compte connecteur introuvable"))
-                })?;
-                if acc.state == StoreAccountState::Disconnected {
-                    return Err(StoreError::ContractViolation {
-                        reason: Some(ReasonCode::ContractRejected),
-                        message: format!(
-                            "impossible de tester le compte déconnecté '{}'",
-                            acc.connector_account_id
-                        ),
-                    });
-                }
-                if let Some(expected_provider) = payload_preflight.provider
-                    && wire_to_store_provider(expected_provider)? != acc.provider_kind
-                {
-                    return Err(StoreError::ContractViolation {
-                        reason: Some(ReasonCode::AccountIdentityMismatch),
-                        message: String::from(
-                            "fournisseur différent du compte connecteur enregistré",
-                        ),
-                    });
-                }
-                if acc.revision != cmd_clone.expected_revision {
-                    return Err(StoreError::RevisionConflict {
-                        current_revision: acc.revision,
-                        expected_revision: cmd_clone.expected_revision,
-                        command_id: Some(cmd_clone.command_id),
-                    });
-                }
-                let (opaque_secret_ref, secret_status) = match acc.secret_ref_id.as_deref() {
-                    Some(sec_id) => conn
-                        .query_row(
-                            "SELECT opaque_secret_ref, status FROM secret_references WHERE secret_ref_id = ?1",
-                            [sec_id],
-                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                        )
-                        .optional()?
-                        .map_or((None, None), |(o, s)| (Some(o), Some(s))),
-                    None => (None, None),
-                };
-                Ok(TestPrep::Verify {
-                    account: acc,
-                    opaque_secret_ref,
-                    secret_status,
-                })
+                )
             })
         })
         .await
@@ -1555,8 +1569,8 @@ async fn cmd_test_account(
     };
 
     let (account, opaque_secret_ref, secret_status) = match prep {
-        TestPrep::Replayed(r) => return Ok(r),
-        TestPrep::Verify {
+        TestAccountPrep::Replayed(r) => return Ok(r),
+        TestAccountPrep::Verify {
             account,
             opaque_secret_ref,
             secret_status,
@@ -1578,11 +1592,30 @@ async fn cmd_test_account(
         .verify_account(&verif_input)
         .await;
 
+    commit_test_account_verdict(
+        state,
+        &session.actor_id,
+        cmd,
+        account_id,
+        payload.auth_mode,
+        verdict,
+    )
+    .await
+}
+
+async fn commit_test_account_verdict(
+    state: &Arc<DaemonRuntimeState>,
+    actor_id: &ActorId,
+    cmd: &CommandEnvelope,
+    account_id: String,
+    auth_mode: Option<String>,
+    verdict: AccountVerificationVerdict,
+) -> Result<CommandReceipt, IpcError> {
     let store = Arc::clone(&state.store);
-    let actor_id = session.actor_id.clone();
+    let actor = actor_id.clone();
     let cmd_clone = cmd.clone();
     let (receipt, num_events) = tokio::task::spawn_blocking(move || {
-        let ctx = connector_ctx(&actor_id, &cmd_clone);
+        let ctx = connector_ctx(&actor, &cmd_clone);
         let res =
             store.test_connector_account_attributed(TestConnectorAccountAttributedRequest {
                 command: ctx,
@@ -1590,11 +1623,11 @@ async fn cmd_test_account(
                 expected_revision: cmd_clone.expected_revision,
                 outcome: verdict.outcome,
                 verification: verdict.verification,
-                auth_mode: payload.auth_mode,
+                auth_mode,
                 detail: verdict.detail,
             })?;
         let rid_str = res.receipt_id.to_string();
-        let receipt = read_committed_receipt_conn(&store, &actor_id, cmd_clone.command_id)?;
+        let receipt = read_committed_receipt_conn(&store, &actor, cmd_clone.command_id)?;
         let num_events = store.read_snapshot(|conn, _| {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM events WHERE command_receipt_id = ?1",

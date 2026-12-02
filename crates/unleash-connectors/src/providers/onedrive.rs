@@ -75,8 +75,8 @@ impl OneDriveConnector {
                 reason: "champ Microsoft Graph '/me.id' absent ou vide".to_owned(),
             });
         }
-        let graph_oid = me.oid.filter(|s| !s.trim().is_empty());
-        let graph_tid = me.tid.or(me.tenant_id).filter(|s| !s.trim().is_empty());
+        let me_object_id = me.oid.filter(|s| !s.trim().is_empty());
+        let me_tenant_id = me.tid.or(me.tenant_id).filter(|s| !s.trim().is_empty());
 
         let (binding, ui_scopes_vec, ui_scope_str, ui_headers): (
             ProviderPrincipalBinding,
@@ -94,14 +94,14 @@ impl OneDriveConnector {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or(graph_oid.as_deref())
+                .or(me_object_id.as_deref())
                 .or_else(|| ui.sub.as_deref().map(str::trim).filter(|s| !s.is_empty()))
                 .ok_or_else(|| ConnectorError::ContractViolation {
                     reason: "identifiant Microsoft OIDC ('oid'/'sub') absent de userinfo"
                         .to_owned(),
                 })?
                 .to_owned();
-            if oid != me_id && graph_oid.as_deref().is_none_or(|m| m != oid) {
+            if oid != me_id && me_object_id.as_deref().is_none_or(|m| m != oid) {
                 return Err(ConnectorError::AccountIdentityMismatch {
                     expected: me_id,
                     observed: oid,
@@ -110,7 +110,7 @@ impl OneDriveConnector {
             let tid = ui
                 .tid
                 .or(ui.tenant_id)
-                .or_else(|| graph_tid.clone())
+                .or_else(|| me_tenant_id.clone())
                 .or_else(|| {
                     oidc_probe
                         .verified_oidc_identity
@@ -141,7 +141,7 @@ impl OneDriveConnector {
             }
             (ui_binding, ui.scopes, ui.scope, Some(ui_headers))
         } else if let Some(ref verified) = oidc_probe.verified_oidc_identity {
-            let expected_subject = graph_oid.as_deref().unwrap_or(&me_id);
+            let expected_subject = me_object_id.as_deref().unwrap_or(&me_id);
             if expected_subject != verified.subject {
                 return Err(ConnectorError::AccountIdentityMismatch {
                     expected: verified.subject.clone(),
@@ -149,8 +149,8 @@ impl OneDriveConnector {
                 });
             }
             (verified.binding.clone(), None, None, None)
-        } else if let Some(tid) = graph_tid {
-            let subject_id = graph_oid.unwrap_or(me_id);
+        } else if let Some(tid) = me_tenant_id {
+            let subject_id = me_object_id.unwrap_or(me_id);
             let issuer = me
                 .iss
                 .map(|s| s.trim().to_owned())

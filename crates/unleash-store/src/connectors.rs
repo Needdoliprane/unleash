@@ -2806,6 +2806,79 @@ fn pause_active_watches_for_account_tx(
     Ok(last_seq)
 }
 
+fn apply_attributed_active_proof_tx(
+    tx: &Transaction<'_>,
+    current: &mut ConnectorAccountRecord,
+    verification: Option<&AttributedAccountVerification>,
+) -> Result<(), StoreError> {
+    let Some(verif) = verification else {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from(
+                "TestConnectorAccount Active exige une vérification distante attribuée",
+            ),
+        });
+    };
+    if verif.observed_scopes.is_empty()
+        || verif.observed_scopes.iter().any(|s| s.trim().is_empty())
+        || verif.identity_proof.trim().is_empty()
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from(
+                "scopes observés et preuve d'identité non vides requis pour activation",
+            ),
+        });
+    }
+    let sec_id =
+        current
+            .secret_ref_id
+            .as_deref()
+            .ok_or_else(|| StoreError::CapabilityDenied {
+                reason: ReasonCode::ConnectorAuthRequired,
+                message: String::from("référence de secret absente pour activer le compte"),
+            })?;
+    ensure_active_secret_reference_tx(tx, sec_id)?;
+
+    let computed_digest = verif
+        .observed_binding
+        .compute_binding_digest(current.provider_kind)?;
+    if computed_digest != verif.binding_digest {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from(
+                "binding_digest attribué incohérent avec la liaison observée",
+            ),
+        });
+    }
+    let computed_str = computed_digest.as_prefixed_str();
+    let is_placeholder = current
+        .principal_binding
+        .principal_issuer
+        .starts_with("local-secret:");
+    if is_placeholder {
+        if current.state == ConnectorAccountState::IdentityMismatch {
+            return Err(StoreError::CapabilityDenied {
+                reason: ReasonCode::AccountIdentityMismatch,
+                message: String::from(
+                    "compte déjà en divergence d'identité : reconnexion explicite requise",
+                ),
+            });
+        }
+        current.principal_binding = verif.observed_binding.clone();
+        current.binding_digest = computed_str;
+    } else if verif.observed_binding != current.principal_binding
+        || computed_str != current.binding_digest
+    {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::AccountIdentityMismatch,
+            message: String::from("identité distante divergente de la liaison enregistrée"),
+        });
+    }
+    current.consented_scopes.clone_from(&verif.observed_scopes);
+    Ok(())
+}
+
 fn tx_test_connector_account_attributed(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -2827,71 +2900,7 @@ fn tx_test_connector_account_attributed(
     let next_rev = current.revision.next();
 
     if req.outcome == ConnectorAccountTestOutcome::Active {
-        let Some(verif) = &req.verification else {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::ContractRejected),
-                message: String::from(
-                    "TestConnectorAccount Active exige une vérification distante attribuée",
-                ),
-            });
-        };
-        if verif.observed_scopes.is_empty()
-            || verif.observed_scopes.iter().any(|s| s.trim().is_empty())
-            || verif.identity_proof.trim().is_empty()
-        {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::ContractRejected),
-                message: String::from(
-                    "scopes observés et preuve d'identité non vides requis pour activation",
-                ),
-            });
-        }
-        let sec_id =
-            current
-                .secret_ref_id
-                .as_deref()
-                .ok_or_else(|| StoreError::CapabilityDenied {
-                    reason: ReasonCode::ConnectorAuthRequired,
-                    message: String::from("référence de secret absente pour activer le compte"),
-                })?;
-        ensure_active_secret_reference_tx(tx, sec_id)?;
-
-        let computed_digest = verif
-            .observed_binding
-            .compute_binding_digest(current.provider_kind)?;
-        if computed_digest != verif.binding_digest {
-            return Err(StoreError::ContractViolation {
-                reason: Some(ReasonCode::ContractRejected),
-                message: String::from(
-                    "binding_digest attribué incohérent avec la liaison observée",
-                ),
-            });
-        }
-        let computed_str = computed_digest.as_prefixed_str();
-        let is_placeholder = current
-            .principal_binding
-            .principal_issuer
-            .starts_with("local-secret:");
-        if is_placeholder {
-            if current.state == ConnectorAccountState::IdentityMismatch {
-                return Err(StoreError::CapabilityDenied {
-                    reason: ReasonCode::AccountIdentityMismatch,
-                    message: String::from(
-                        "compte déjà en divergence d'identité : reconnexion explicite requise",
-                    ),
-                });
-            }
-            current.principal_binding = verif.observed_binding.clone();
-            current.binding_digest.clone_from(&computed_str);
-        } else if verif.observed_binding != current.principal_binding
-            || computed_str != current.binding_digest
-        {
-            return Err(StoreError::CapabilityDenied {
-                reason: ReasonCode::AccountIdentityMismatch,
-                message: String::from("identité distante divergente de la liaison enregistrée"),
-            });
-        }
-        current.consented_scopes.clone_from(&verif.observed_scopes);
+        apply_attributed_active_proof_tx(tx, &mut current, req.verification.as_ref())?;
     }
 
     let scopes_json = serde_json::to_string(&current.consented_scopes)?;
