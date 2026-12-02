@@ -3930,15 +3930,9 @@ pub(crate) fn rearm_decision_chains_for_goal_revision_tx(
         .query_map([goal_id.to_string()], |r| r.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
     for mission_str in child_missions {
-        if let Some((_, mission_cursors)) = rearm_decision_chain_in_tx(
-            tx,
-            config,
-            now_ms,
-            "mission",
-            &mission_str,
-            rearm,
-            policy,
-        )? {
+        if let Some((_, mission_cursors)) =
+            rearm_decision_chain_in_tx(tx, config, now_ms, "mission", &mission_str, rearm, policy)?
+        {
             cursors.extend(mission_cursors);
         }
     }

@@ -69,8 +69,8 @@ use unleash_store::decisions::{
     ClosureCheckSnapshot, ClosureVerdict, CommandAdmissibleProgressRequest,
     DecisionChainProgressKind, DirectDelegationSnapshot, DomainDecisionKind, DomainDecisionRecord,
     HierarchyAgentSnapshot, ListDecisionsQuery as StoreListDecisionsQuery,
-    RecordGoalDecisionRequest, RecordMissionDecisionRequest,
-    looks_like_direct_delegation_payload, parse_direct_delegation_payload,
+    RecordGoalDecisionRequest, RecordMissionDecisionRequest, looks_like_direct_delegation_payload,
+    parse_direct_delegation_payload,
 };
 use unleash_store::guided_setup::{
     ApplyGuidedSetupRequest, CreateGuidedSetupDraftRequest, GuidedModelPolicy, GuidedSetupDocument,

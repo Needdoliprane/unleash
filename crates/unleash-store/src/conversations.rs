@@ -1502,7 +1502,10 @@ fn validate_and_apply_goal_revision_tx(
         });
     }
 
-    let next_def = req.definition_ref.as_deref().unwrap_or(&current.definition_ref);
+    let next_def = req
+        .definition_ref
+        .as_deref()
+        .unwrap_or(&current.definition_ref);
     if next_def.trim().is_empty() {
         return Err(StoreError::InvalidArgument {
             reason: None,
