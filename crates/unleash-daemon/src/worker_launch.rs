@@ -2779,7 +2779,7 @@ mod tests;
 #[cfg(test)]
 mod w2c_contract_unit_tests {
     use serde_json::{Value, json};
-    use std::sync::Arc;
+    use std::{collections::BTreeMap, sync::Arc};
     use unleash_domain::{ActorId, AgentLevel, InvocationId, Revision, RunState, Sha256Digest};
     use unleash_harness::contract::{AuthorityKind, ParseState, VerdictStatus};
     use unleash_platform::effective_uid;
