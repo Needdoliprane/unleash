@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { TerminalPanel } from "../components/TerminalPanel";
 import { M0_TERMINAL_INITIAL } from "../data/m0Fixtures";
+import { buildSendTerminalInputCommand } from "../ipc/terminalInput";
 import type { GuiQueryInput, TerminalProjection, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
 import { newUuid } from "../ipc/uuid";
@@ -55,6 +56,61 @@ type ReconcileOutcomeChoice =
 
 type HumanDispositionChoice =
   "" | "abandon_effect" | "accept_risk_retry" | "external_effect_confirmed_by_evidence";
+
+type KnownBackupRow = {
+  readonly backupId: string;
+  readonly occurredAt: string;
+};
+
+type BackupManifestView = {
+  readonly backupId: string;
+  readonly state: string;
+  readonly actionState: string;
+  readonly lineageStatus: string;
+  readonly manifestDigest: string | null;
+  readonly blockedReason: string | null;
+};
+
+function decodeKnownBackups(value: unknown): KnownBackupRow[] {
+  const rows = decodeRecordList(value, ["items", "events"]);
+  const byId = new Map<string, KnownBackupRow>();
+  for (const rec of rows) {
+    const evType = readString(rec, "event_type", "");
+    if (evType !== "BackupRequested" && evType !== "BackupValidated") {
+      continue;
+    }
+    const payload = asOptionalRecord(rec.payload);
+    const candidate =
+      (payload ? readOptionalString(payload, "backup_id") : null) ??
+      readOptionalString(rec, "aggregate_id");
+    if (!candidate || !isValidUuid(candidate)) {
+      continue;
+    }
+    if (!byId.has(candidate)) {
+      byId.set(candidate, {
+        backupId: candidate,
+        occurredAt: readString(rec, "occurred_at", ""),
+      });
+    }
+  }
+  return Array.from(byId.values());
+}
+
+function decodeBackupManifest(value: unknown): BackupManifestView {
+  const rec = asRecord(value);
+  const backupId = readOptionalString(rec, "backup_id");
+  if (!backupId) {
+    throw new Error("Manifeste de sauvegarde illisible");
+  }
+  return {
+    backupId,
+    state: readString(rec, "state", "unknown"),
+    actionState: readString(rec, "action_state", "unknown"),
+    lineageStatus: readString(rec, "lineage_status", "unknown"),
+    manifestDigest: readOptionalString(rec, "manifest_digest"),
+    blockedReason: readOptionalString(rec, "blocked_reason"),
+  };
+}
 
 function decodeProcesses(value: unknown): ProcessRow[] {
   return decodeRecordList(value, ["processes", "items"]).map((rec, idx) => {
@@ -165,6 +221,10 @@ export function TerminalsSpace({
   const [rows, setRows] = useState(24);
   const [cols, setCols] = useState(100);
   const [backupId, setBackupId] = useState<string | null>(null);
+  const [sessionBackupIds, setSessionBackupIds] = useState<string[]>([]);
+  const [manualBackupInput, setManualBackupInput] = useState("");
+  const [restoreConfirmTarget, setRestoreConfirmTarget] = useState<string | null>(null);
+  const ptyInputRef = useRef<HTMLInputElement | null>(null);
   const [reconcileOutcome, setReconcileOutcome] = useState<ReconcileOutcomeChoice>(
     "confirmed_failure_no_effect",
   );
@@ -188,6 +248,13 @@ export function TerminalsSpace({
     () => (daemonReady ? { project_id: null, payload: {} } : null),
     [daemonReady],
   );
+  const backupEventsReq = useMemo<GuiQueryInput | null>(
+    () =>
+      daemonReady
+        ? { project_id: null, payload: { event_type: "BackupRequested", page_size: 20 } }
+        : null,
+    [daemonReady],
+  );
 
   const processesRead = useIpcRead(
     transport,
@@ -201,6 +268,48 @@ export function TerminalsSpace({
     "InspectRecovery",
     recoveryReq,
     decodeRecovery,
+    attempt,
+  );
+  const knownBackupsRead = useIpcRead(
+    transport,
+    "SearchEvents",
+    backupEventsReq,
+    decodeKnownBackups,
+    attempt,
+  );
+
+  const knownBackups = useMemo<KnownBackupRow[]>(() => {
+    const discovered = knownBackupsRead.state === "ready" ? knownBackupsRead.data : [];
+    const seen = new Set(discovered.map((b) => b.backupId));
+    const extras: KnownBackupRow[] = sessionBackupIds
+      .filter((id) => !seen.has(id))
+      .map((id) => ({ backupId: id, occurredAt: "session" }));
+    return [...extras, ...discovered];
+  }, [knownBackupsRead, sessionBackupIds]);
+
+  const effectiveBackupId = useMemo(() => {
+    const manual = manualBackupInput.trim();
+    if (isValidUuid(manual)) {
+      return manual;
+    }
+    if (backupId && isValidUuid(backupId)) {
+      return backupId;
+    }
+    return knownBackups[0]?.backupId ?? null;
+  }, [backupId, knownBackups, manualBackupInput]);
+
+  const backupManifestReq = useMemo<GuiQueryInput | null>(
+    () =>
+      daemonReady && effectiveBackupId && isValidUuid(effectiveBackupId)
+        ? { project_id: null, payload: { backup_id: effectiveBackupId } }
+        : null,
+    [daemonReady, effectiveBackupId],
+  );
+  const backupManifestRead = useIpcRead(
+    transport,
+    "GetBackupManifest",
+    backupManifestReq,
+    decodeBackupManifest,
     attempt,
   );
 
@@ -240,6 +349,12 @@ export function TerminalsSpace({
   const cmd = useSpaceCommand(transport, (op, receipt) => {
     if (op === "RequestBackup" && receipt.aggregate_id) {
       setBackupId(receipt.aggregate_id);
+      setSessionBackupIds((prev) =>
+        prev.includes(receipt.aggregate_id) ? prev : [receipt.aggregate_id, ...prev],
+      );
+      setRestoreConfirmTarget(null);
+    } else if (op === "RestoreBackup") {
+      setRestoreConfirmTarget(null);
     }
     refresh();
   });
@@ -512,34 +627,36 @@ export function TerminalsSpace({
               className="space-inline-form space-mt-2"
               onSubmit={(event) => {
                 event.preventDefault();
-                if (
-                  !activeProject ||
-                  !selectedProcess?.terminalId ||
-                  !selectedProcess.leaseId ||
-                  !ptyInput.trim()
-                ) {
+                if (!selectedProcess) {
                   return;
                 }
-                const payloadBytes = Array.from(new TextEncoder().encode(`${ptyInput.trim()}\n`));
                 const sentSeq = effectiveInputSeq;
+                const built = buildSendTerminalInputCommand({
+                  projectId: activeProject,
+                  terminalId: selectedProcess.terminalId,
+                  processRunUuid: selectedProcess.processRunUuid,
+                  leaseId: selectedProcess.leaseId,
+                  fence: selectedProcess.fence,
+                  controlRevision: selectedProcess.controlRevision,
+                  inputSeq: sentSeq,
+                  inputText: ptyInput,
+                });
+                if (!built) {
+                  return;
+                }
                 void cmd
                   .submit("SendTerminalInput", {
-                    projectId: activeProject,
-                    aggregateId: selectedProcess.terminalId,
-                    expectedRevision: selectedProcess.controlRevision,
-                    payload: {
-                      terminal_id: selectedProcess.terminalId,
-                      process_run_uuid: selectedProcess.processRunUuid,
-                      lease_id: selectedProcess.leaseId,
-                      fence: selectedProcess.fence,
-                      input_seq: sentSeq,
-                      payload_bytes: payloadBytes,
-                    },
+                    projectId: built.project_id,
+                    aggregateId: built.aggregate_id,
+                    expectedRevision: built.expected_revision,
+                    payload: built.payload,
                   })
                   .then((ok) => {
                     if (ok) {
                       setPtyInput("");
                       setInputSeq(sentSeq + 1);
+                    } else {
+                      ptyInputRef.current?.focus();
                     }
                   });
               }}
@@ -549,6 +666,7 @@ export function TerminalsSpace({
                   Entrée contrôlée PTY (SendTerminalInput · seq={String(effectiveInputSeq)})
                 </span>
                 <input
+                  ref={ptyInputRef}
                   className="control-input mono"
                   data-testid="terminals-pty-input"
                   value={ptyInput}
@@ -563,7 +681,7 @@ export function TerminalsSpace({
                 className="control-button control-button-primary"
                 isDisabled={!canUseLease || !ptyInput.trim()}
               >
-                Transmettre au PTY
+                Envoyer au terminal
               </Button>
             </form>
           </section>
@@ -778,7 +896,88 @@ export function TerminalsSpace({
               La restauration passe le daemon en mode exclusif de reprise puis bascule sur une
               nouvelle lignée d&apos;autorité.
             </p>
-            <div className="space-actions">
+            <div className="space-form-grid">
+              <label className="space-field">
+                <span>Sauvegardes connues</span>
+                <select
+                  className="control-input mono"
+                  value={effectiveBackupId ?? ""}
+                  onChange={(e) => {
+                    const nextId = e.currentTarget.value;
+                    setManualBackupInput("");
+                    setBackupId(nextId || null);
+                    setRestoreConfirmTarget(null);
+                  }}
+                >
+                  <option value="">— Choisir une sauvegarde connue —</option>
+                  {knownBackups.map((item) => (
+                    <option key={item.backupId} value={item.backupId}>
+                      {item.backupId} ({item.occurredAt || "historique"})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-field">
+                <span>Ou saisir ID sauvegarde (UUID)</span>
+                <input
+                  className="control-input mono"
+                  value={manualBackupInput}
+                  placeholder="UUID de sauvegarde existante…"
+                  onChange={(e) => {
+                    setManualBackupInput(e.currentTarget.value);
+                    setRestoreConfirmTarget(null);
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="space-receipt-card space-mt-2" data-testid="selected-backup-summary">
+              {effectiveBackupId ? (
+                <>
+                  <div className="header-meta">
+                    <strong>Sauvegarde sélectionnée</strong>
+                    <span className="mono">{effectiveBackupId}</span>
+                    {backupManifestRead.state === "ready" ? (
+                      <>
+                        <span
+                          className={`badge ${
+                            backupManifestRead.data.state === "validated"
+                              ? "badge-success"
+                              : "badge-attention"
+                          }`}
+                        >
+                          {backupManifestRead.data.state}
+                        </span>
+                        <span className="badge mono">
+                          lignée={backupManifestRead.data.lineageStatus}
+                        </span>
+                      </>
+                    ) : backupManifestRead.state === "error" ? (
+                      <span className="badge badge-danger">Manifeste indisponible</span>
+                    ) : (
+                      <span className="badge">Lecture manifeste…</span>
+                    )}
+                  </div>
+                  {backupManifestRead.state === "ready" &&
+                  backupManifestRead.data.manifestDigest ? (
+                    <div className="mono space-muted space-mt-1">
+                      digest={backupManifestRead.data.manifestDigest}
+                    </div>
+                  ) : null}
+                  {backupManifestRead.state === "ready" && backupManifestRead.data.blockedReason ? (
+                    <div className="badge badge-danger space-mt-1">
+                      blocage : {backupManifestRead.data.blockedReason}
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <span className="space-muted">
+                  Aucune sauvegarde sélectionnée — créez ou choisissez une sauvegarde existante.
+                </span>
+              )}
+            </div>
+
+            <div className="space-actions space-mt-2">
               <Button
                 className="control-button"
                 onPress={() => {
@@ -794,16 +993,16 @@ export function TerminalsSpace({
               </Button>
               <Button
                 className="control-button"
-                isDisabled={!backupId}
+                isDisabled={!effectiveBackupId}
                 onPress={() => {
-                  if (!backupId) {
+                  if (!effectiveBackupId) {
                     return;
                   }
                   void cmd.submit("ValidateBackup", {
                     projectId: null,
-                    aggregateId: backupId,
-                    expectedRevision: 1,
-                    payload: {},
+                    aggregateId: effectiveBackupId,
+                    expectedRevision: 0,
+                    payload: { backup_id: effectiveBackupId },
                   });
                 }}
               >
@@ -811,22 +1010,69 @@ export function TerminalsSpace({
               </Button>
               <Button
                 className="control-button"
-                isDisabled={!backupId}
+                isDisabled={!effectiveBackupId}
                 onPress={() => {
-                  if (!backupId) {
+                  if (!effectiveBackupId) {
                     return;
                   }
-                  void cmd.submit("RestoreBackup", {
-                    projectId: null,
-                    aggregateId: backupId,
-                    expectedRevision: 1,
-                    payload: { confirm_exclusive_recovery: true },
-                  });
+                  setRestoreConfirmTarget(effectiveBackupId);
                 }}
               >
                 Restaurer sauvegarde
               </Button>
             </div>
+
+            {restoreConfirmTarget ? (
+              <div
+                className="space-warning-box space-mt-2"
+                role="region"
+                aria-label="Confirmation de restauration de sauvegarde"
+                data-testid="restore-backup-confirmation"
+              >
+                <div>
+                  <strong>Confirmation requise — restauration {restoreConfirmTarget}</strong>
+                  <p className="space-muted" style={{ margin: "4px 0 0 0" }}>
+                    État :{" "}
+                    {backupManifestRead.state === "ready"
+                      ? `${backupManifestRead.data.state} (${backupManifestRead.data.manifestDigest ?? "sans digest"})`
+                      : "validation recommandée avant restauration"}{" "}
+                    · Impact : passage exclusif en mode reprise et bascule sur une nouvelle lignée
+                    d&apos;autorité.
+                  </p>
+                </div>
+                <div className="header-meta">
+                  <Button
+                    className="control-button"
+                    onPress={() => {
+                      setRestoreConfirmTarget(null);
+                    }}
+                  >
+                    Annuler
+                  </Button>
+                  <Button
+                    className="control-button control-button-primary"
+                    onPress={() => {
+                      const expectedDigest =
+                        backupManifestRead.state === "ready"
+                          ? backupManifestRead.data.manifestDigest
+                          : null;
+                      void cmd.submit("RestoreBackup", {
+                        projectId: null,
+                        aggregateId: restoreConfirmTarget,
+                        expectedRevision: 0,
+                        payload: {
+                          backup_id: restoreConfirmTarget,
+                          confirm_exclusive_recovery: true,
+                          ...(expectedDigest ? { expected_manifest_digest: expectedDigest } : {}),
+                        },
+                      });
+                    }}
+                  >
+                    Confirmer la restauration
+                  </Button>
+                </div>
+              </div>
+            ) : null}
           </section>
         </div>
 
@@ -863,6 +1109,8 @@ export function TerminalsSpace({
                     worktree: selectedProcess.worktree,
                     leaseId: selectedProcess.leaseId,
                     fence: selectedProcess.fence,
+                    controlRevision: selectedProcess.controlRevision,
+                    nextInputSeq: effectiveInputSeq,
                     attached: selectedProcess.leaseId !== null,
                     initialLines:
                       logRead.state === "ready" && logRead.data.lines.length > 0
@@ -874,6 +1122,7 @@ export function TerminalsSpace({
                 : null
         }
         transport={transport}
+        showInput={false}
       />
     </section>
   );

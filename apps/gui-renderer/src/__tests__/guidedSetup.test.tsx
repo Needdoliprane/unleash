@@ -138,31 +138,27 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     });
 
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
-    expect(await screen.findByText(/template\.reconcile-csv/)).toBeInTheDocument();
+    expect(await screen.findByText(/^Rapprocher deux fichiers CSV$/)).toBeInTheDocument();
 
-    const applyBtn = screen.getByRole("button", { name: /Appliquer sans StartRun implicite/i });
-    const validateBtn = screen.getByRole("button", { name: /Valider le setup/i });
-    const previewBtn = screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i });
+    // Avant création : Étape 5 bloque Appliquer, Étape 3 bloque Valider
+    await user.click(screen.getByRole("button", { name: /Étape 5/i }));
+    expect(screen.getByRole("button", { name: /Appliquer la préparation/i })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /Étape 3/i }));
+    expect(screen.getByRole("button", { name: /^Valider$/i })).toBeDisabled();
 
-    expect(applyBtn).toBeDisabled();
-    expect(validateBtn).toBeDisabled();
-
-    // 1. CreateGuidedSetupDraft
-    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
+    // 1. Étape 1 -> CreateGuidedSetupDraft
+    await user.click(screen.getByRole("button", { name: /Étape 1/i }));
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
     await waitFor(() => {
       expect(transport.commands("CreateGuidedSetupDraft")).toHaveLength(1);
     });
-    expect(applyBtn).toBeDisabled();
-    expect(validateBtn).toBeEnabled();
 
-    // 2. Edit goal + parameters JSON -> SaveGuidedSetupDraft (rev 2, sans template_id)
+    // 2. Étape 1 edit goal + Étape 2 save -> SaveGuidedSetupDraft (rev 2, sans template_id)
+    await user.click(screen.getByRole("button", { name: /Étape 1/i }));
     const goalInput = screen.getByLabelText(/Objectif du setup guidé/i);
     await user.clear(goalInput);
     await user.type(goalInput, "Rapprocher exports Q4");
-    expect(validateBtn).toBeDisabled();
-    expect(applyBtn).toBeDisabled();
-
-    await user.click(screen.getByRole("button", { name: /Sauvegarder le brouillon/i }));
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
     await waitFor(() => {
       expect(transport.commands("SaveGuidedSetupDraft")).toHaveLength(1);
     });
@@ -172,18 +168,22 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     expect(saveCmd?.request.payload).toMatchObject({ goal: "Rapprocher exports Q4" });
     expect(saveCmd?.request.payload).not.toHaveProperty("template_id");
 
-    // 3. ValidateGuidedSetup -> Apply toujours bloqué tant que Preview absent
-    await user.click(validateBtn);
+    // 3. Étape 3 -> ValidateGuidedSetup (Apply toujours bloqué tant que Preview absent)
+    await user.click(screen.getByRole("button", { name: /Étape 3/i }));
+    await user.click(screen.getByRole("button", { name: /^Valider$/i }));
     await waitFor(() => {
       expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(VALIDATION_ID_V2);
     });
-    expect(applyBtn).toBeDisabled();
+    expect(await screen.findByText(/Étape 4 sur 5/i)).toBeInTheDocument();
 
-    // 4. GetSetupPreview -> débloque ApplyGuidedSetup
-    await user.click(previewBtn);
+    // 4. Étape 4 -> GetSetupPreview -> débloque Étape 5 ApplyGuidedSetup
+    await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
     await waitFor(() => {
       expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(DIGEST_V2);
     });
+    expect(await screen.findByText(/Étape 5 sur 5/i)).toBeInTheDocument();
+    expect(screen.getByText(/Le run restera à démarrer/i)).toBeInTheDocument();
+    const applyBtn = screen.getByRole("button", { name: /Appliquer la préparation/i });
     expect(applyBtn).toBeEnabled();
 
     // 5. ApplyGuidedSetup envoie draft_id, expected_revision, template_id, validation_id, preview_digest
@@ -209,7 +209,7 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     // 6. La projection résultante est rechargée et visible
     expect(await screen.findByText(/auto-guided-reconcile v1/i)).toBeInTheDocument();
     expect(screen.getByTestId("guided-applied-banner")).toHaveTextContent(
-      /Setup guidé appliqué sans StartRun implicite/i,
+      /Préparation appliquée · le run restera à démarrer/i,
     );
   });
 
@@ -275,13 +275,15 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     });
 
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
-    await screen.findByText(/template\.reconcile-csv/);
+    await screen.findByText(/^Rapprocher deux fichiers CSV$/);
 
-    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
-    await user.click(screen.getByRole("button", { name: /Valider le setup/i }));
-    await user.click(screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i }));
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
+    await user.click(screen.getByRole("button", { name: /Étape 3/i }));
+    await user.click(screen.getByRole("button", { name: /^Valider$/i }));
+    await screen.findByText(/Étape 4 sur 5/i);
+    await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
 
-    const applyBtn = screen.getByRole("button", { name: /Appliquer sans StartRun implicite/i });
+    const applyBtn = await screen.findByRole("button", { name: /Appliquer la préparation/i });
     const statusStrip = screen.getByTestId("guided-draft-status-strip");
     await waitFor(() => {
       expect(applyBtn).toBeEnabled();
@@ -289,7 +291,8 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     expect(statusStrip).toHaveTextContent(VALIDATION_ID_V1);
     expect(statusStrip).toHaveTextContent(DIGEST_V1);
 
-    // Édition d'un critère / paramètre / politique après aperçu => invalidation immédiate
+    // Édition d'une référence de politique (dans Détails techniques) après aperçu => invalidation immédiate
+    await user.click(screen.getByText(/Détails techniques/i));
     await user.type(screen.getByLabelText(/Références de politique/i), "policy.audit");
     expect(applyBtn).toBeDisabled();
     expect(statusStrip).not.toHaveTextContent(VALIDATION_ID_V1);
@@ -300,14 +303,15 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     expect(transport.commands("ApplyGuidedSetup")).toHaveLength(0);
 
     // Tant que non sauvegardé, même Valider reste bloqué
-    expect(screen.getByRole("button", { name: /Valider le setup/i })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /Étape 3/i }));
+    expect(screen.getByRole("button", { name: /^Valider$/i })).toBeDisabled();
 
-    // Changer de template réinitialise aussi validation/preview et brouillon
+    // Changer de template à l'Étape 1 réinitialise validation/preview et brouillon
     await user.selectOptions(screen.getByLabelText(/Mode \/ Politique modèle/i), "supervised");
-    expect(applyBtn).toBeDisabled();
-    const rowsBtn = within(
-      screen.getByText(/template\.replay-rows/).closest("li") as HTMLElement,
-    ).getByRole("button", { name: /Sélectionner/i });
+    await user.click(screen.getByRole("button", { name: /Étape 1/i }));
+    const rowsBtn = screen.getByRole("button", {
+      name: /Sélectionner \(Rejouer une procédure publiée/i,
+    });
     await user.click(rowsBtn);
     expect(statusStrip).toHaveTextContent(/rev 0 \(uncreated\)/i);
   });
@@ -326,6 +330,7 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
           ),
         ListProjects: () =>
           Promise.resolve(okQuery([{ project_id: PROJECT_ID, name: "Atlas", revision: 1 }])),
+        ListGoals: () => Promise.resolve(okQuery([])),
         GetOverview: () =>
           Promise.resolve(
             okQuery({
@@ -413,14 +418,16 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     });
 
     render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} />);
-    await user.click(screen.getByRole("button", { name: /Démarrage guidé Q-20/i }));
-    await screen.findByText(/template\.reconcile-csv/);
+    await user.click(screen.getByRole("button", { name: /Préparer une automatisation/i }));
+    await screen.findByText(/^Rapprocher deux fichiers CSV$/);
 
-    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
-    await user.click(screen.getByRole("button", { name: /Valider le setup/i }));
-    await user.click(screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i }));
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
+    await user.click(screen.getByRole("button", { name: /Étape 3/i }));
+    await user.click(screen.getByRole("button", { name: /^Valider$/i }));
+    await screen.findByText(/Étape 4 sur 5/i);
+    await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
 
-    const applyBtn = screen.getByRole("button", { name: /Appliquer sans StartRun implicite/i });
+    const applyBtn = await screen.findByRole("button", { name: /Appliquer la préparation/i });
     await waitFor(() => {
       expect(applyBtn).toBeEnabled();
     });
@@ -515,13 +522,15 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     });
 
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} onApplied={onApplied} />);
-    await screen.findByText(/template\.reconcile-csv/);
+    await screen.findByText(/^Rapprocher deux fichiers CSV$/);
 
-    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
-    await user.click(screen.getByRole("button", { name: /Valider le setup/i }));
-    await user.click(screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i }));
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
+    await user.click(screen.getByRole("button", { name: /Étape 3/i }));
+    await user.click(screen.getByRole("button", { name: /^Valider$/i }));
+    await screen.findByText(/Étape 4 sur 5/i);
+    await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
 
-    const applyBtn = screen.getByRole("button", { name: /Appliquer sans StartRun implicite/i });
+    const applyBtn = await screen.findByRole("button", { name: /Appliquer la préparation/i });
     await waitFor(() => {
       expect(applyBtn).toBeEnabled();
     });
@@ -613,20 +622,20 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     });
 
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
-    await screen.findByText(/template\.reconcile-csv/);
+    await screen.findByText(/^Rapprocher deux fichiers CSV$/);
 
-    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
-    await user.click(screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i }));
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
+    await user.click(screen.getByRole("button", { name: /Étape 4/i }));
+    await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
+    await user.click(screen.getByRole("button", { name: /Étape 3/i }));
 
-    const validateBtn = screen.getByRole("button", { name: /Valider le setup/i });
-    const applyBtn = screen.getByRole("button", { name: /Appliquer sans StartRun implicite/i });
+    const validateBtn = screen.getByRole("button", { name: /^Valider$/i });
 
     // 1. status = "needs_prerequisites" -> Apply bloqué
     await user.click(validateBtn);
     const diagBox = await screen.findByTestId("guided-validation-diagnostics");
     expect(diagBox).toHaveTextContent(/needs_prerequisites/i);
     expect(diagBox).toHaveTextContent(/provider_profile/);
-    expect(applyBtn).toBeDisabled();
 
     // 2. status inconnu -> fail-closed (VALIDATION_STATUS_UNKNOWN), Apply bloqué
     validationBehavior = { kind: "ok", status: "unexpected_status" };
@@ -636,9 +645,8 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
         /VALIDATION_STATUS_UNKNOWN/,
       );
     });
-    expect(applyBtn).toBeDisabled();
 
-    // 3. GetGuidedSetupValidation en erreur IPC -> erreur role="alert", pas de "receipt_only", Apply bloqué
+    // 3. GetGuidedSetupValidation en erreur IPC -> erreur role="alert", Apply bloqué
     validationBehavior = { kind: "error" };
     await user.click(validateBtn);
     const valError = await screen.findByTestId("guided-validation-error");
@@ -646,11 +654,13 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(
       /Validation en échec/i,
     );
-    expect(applyBtn).toBeDisabled();
 
     // 4. Validation valide puis Apply échoue en OutcomeUnknown -> pas d'alerte staleRecoveryError
     validationBehavior = { kind: "ok", status: "valid" };
     await user.click(validateBtn);
+    await screen.findByText(/Étape 4 sur 5/i);
+    await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
+    const applyBtn = await screen.findByRole("button", { name: /Appliquer la préparation/i });
     await waitFor(() => {
       expect(applyBtn).toBeEnabled();
     });

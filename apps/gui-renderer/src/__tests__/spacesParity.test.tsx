@@ -190,12 +190,12 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(tabs[1]).toHaveAttribute("aria-selected", "true");
     expect(tabs[1]).toHaveAttribute("tabindex", "0");
     expect(tabs[0]).toHaveAttribute("tabindex", "-1");
-    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "space-tab-agents");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "space-tab-workspaces");
 
     // La région aria-live de statut d'espace reste montée même hors Overview
     const liveStatus = screen.getByTestId("app-live-status");
     expect(liveStatus).toHaveAttribute("aria-live", "polite");
-    expect(liveStatus).toHaveTextContent(/Espace actif : Agents/i);
+    expect(liveStatus).toHaveTextContent(/Espace actif : Workspaces/i);
     expect(container.querySelectorAll('div[aria-labelledby]:not([role="tabpanel"])')).toHaveLength(
       0,
     );
@@ -328,7 +328,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     });
 
     // Ouverture du démarrage guidé dans Overview : pas de tiroir PAR "workflows" dupliqué
-    await user.click(screen.getByRole("button", { name: /Démarrage guidé Q-20/i }));
+    await user.click(screen.getByRole("button", { name: /Préparer une automatisation/i }));
     expect(screen.getAllByText(/Parité catalogue/i)).toHaveLength(1);
   });
 
@@ -595,22 +595,23 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     });
 
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
-    expect(await screen.findByText(/template\.reconcile-csv/)).toBeInTheDocument();
+    expect(await screen.findByText(/^Rapprocher deux fichiers CSV$/)).toBeInTheDocument();
     expect(screen.getByText(/Mode non qualifié : custom_unqualified/i)).toBeInTheDocument();
     expect(screen.getAllByText(/Workflow de développement/i).length).toBeGreaterThanOrEqual(2);
 
-    // GetSetupPreview affiche réellement sa projection dans un bloc aria-live="polite"
-    await user.click(screen.getByRole("button", { name: /Lire l'aperçu \(GetSetupPreview\)/i }));
-    const previewRegion = await screen.findByTestId("setup-preview-panel");
-    expect(previewRegion).toHaveAttribute("aria-live", "polite");
-    expect(previewRegion).toHaveTextContent(NORMALIZED_DIGEST);
-
-    // Prepare setup : ne dérive pas localement un mode hardcodé différent du template
-    await user.click(screen.getByRole("button", { name: /Préparer le setup guidé/i }));
+    // Étape 1 -> Enregistrer et continuer : ne dérive pas localement un mode différent du template
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
     expect(transport.commands("CreateGuidedSetupDraft")[0]?.request.payload).toMatchObject({
       template_id: "template.reconcile-csv",
       mode: "forbidden",
     });
+
+    // GetSetupPreview affiche réellement sa projection dans un bloc aria-live="polite"
+    await user.click(screen.getByRole("button", { name: /Étape 4/i }));
+    await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
+    const previewRegion = await screen.findByTestId("setup-preview-panel");
+    expect(previewRegion).toHaveAttribute("aria-live", "polite");
+    expect(previewRegion).toHaveTextContent(NORMALIZED_DIGEST);
 
     // En cible fixture : bouton dry-run actif
     const dryRunBtn = screen.getByRole("button", { name: "Lancer l'évaluation dry-run" });
@@ -963,7 +964,7 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     // OutcomeUnknown sur SendTerminalInput : zéro retry automatique + brouillon PTY préservé + payload binaire exact
     const ptyInput = screen.getByTestId("terminals-pty-input");
     await user.type(ptyInput, "cargo --version");
-    await user.click(screen.getByRole("button", { name: /Transmettre au PTY/i }));
+    await user.click(screen.getByRole("button", { name: /Envoyer au terminal/i }));
 
     await waitFor(() => {
       expect(screen.getByTestId("terminals-command-feedback")).toHaveTextContent(/OutcomeUnknown/i);

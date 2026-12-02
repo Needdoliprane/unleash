@@ -15,6 +15,8 @@ type DiffAndReportPanelProps = {
   reportAst: MarkdownDocumentAst | null;
   diffEmptyLabel?: string;
   reportEmptyLabel?: string;
+  diffBadgeLabel?: string | undefined;
+  diffSubtitle?: string | undefined;
   diffErrorLabel?: string | null;
   reportErrorLabel?: string | null;
 };
@@ -162,6 +164,8 @@ export function DiffAndReportPanel({
   reportAst,
   diffEmptyLabel = "Aucun diff d'espace de travail disponible.",
   reportEmptyLabel = "Aucun rapport généré par le daemon.",
+  diffBadgeLabel,
+  diffSubtitle,
   diffErrorLabel = null,
   reportErrorLabel = null,
 }: DiffAndReportPanelProps) {
@@ -214,12 +218,16 @@ export function DiffAndReportPanel({
               </p>
             ) : (
               <p className="mono" style={{ margin: "4px 0 0 0" }}>
-                Comparaison Git / worktree non chargée
+                {diffSubtitle ?? "Comparaison Git / worktree non chargée"}
               </p>
             )}
           </div>
           <span className="badge">
-            {diff ? "CodeMirror Merge (lecture seule)" : diffErrorLabel ? "Erreur" : "Indisponible"}
+            {diff
+              ? "CodeMirror Merge (lecture seule)"
+              : diffErrorLabel
+                ? "Erreur"
+                : (diffBadgeLabel ?? "Indisponible")}
           </span>
         </div>
         {diff ? (

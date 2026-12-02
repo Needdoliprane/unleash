@@ -12,8 +12,8 @@ import { OverviewSpace } from "../spaces/OverviewSpace";
 import { SettingsSpace } from "../spaces/SettingsSpace";
 import { TerminalsSpace } from "../spaces/TerminalsSpace";
 import { FixtureTransport } from "../test/fixtureTransport";
-import appCssRaw from "../styles/app.css?raw";
-import tokensCssRaw from "../styles/tokens.css?raw";
+import appCssRaw from "virtual:app-css";
+import tokensCssRaw from "virtual:tokens-css";
 
 const PROJECT_A_ID = "00000000-0000-4000-8000-000000000101";
 const PROJECT_B_ID = "00000000-0000-4000-8000-000000000102";
@@ -69,9 +69,7 @@ function relativeLuminance(hex: string): number {
   const g = Number.parseInt(normalized.slice(2, 4), 16);
   const b = Number.parseInt(normalized.slice(4, 6), 16);
   return (
-    0.2126 * hexToLinearChannel(r) +
-    0.7152 * hexToLinearChannel(g) +
-    0.0722 * hexToLinearChannel(b)
+    0.2126 * hexToLinearChannel(r) + 0.7152 * hexToLinearChannel(g) + 0.0722 * hexToLinearChannel(b)
   );
 }
 
@@ -83,7 +81,11 @@ function contrastRatio(hexA: string, hexB: string): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-function extractCssVar(block: string, varName: string, lookup: ReadonlyMap<string, string>): string {
+function extractCssVar(
+  block: string,
+  varName: string,
+  lookup: ReadonlyMap<string, string>,
+): string {
   const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const match = new RegExp(`${escaped}\\s*:\\s*([^;]+);`, "i").exec(block);
   if (!match?.[1]) {
@@ -145,10 +147,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       }),
     ).rejects.toThrow(/Service indisponible/i);
     await expect(
-      adapter.subscribeEvents(
-        { project_id: null, aggregate_id: null, batch_limit: 50 },
-        () => {},
-      ),
+      adapter.subscribeEvents({ project_id: null, aggregate_id: null, batch_limit: 50 }, () => {}),
     ).rejects.toThrow(/Service indisponible/i);
 
     const user = userEvent.setup();
@@ -302,7 +301,10 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     expect(homeSummary).not.toHaveTextContent(/Projets : 0/);
 
     // Le titre principal de mission ne doit pas être l'UUID brut
-    const missionHeading = screen.getByRole("heading", { level: 2, name: /Livrer la V1 qualifiée|Mission active/i });
+    const missionHeading = screen.getByRole("heading", {
+      level: 2,
+      name: /Livrer la V1 qualifiée|Mission active/i,
+    });
     expect(missionHeading.textContent).not.toContain(MISSION_ID);
 
     // Le diff valide vide s'affiche « Alpha · HEAD → WORKTREE · aucun changement »
@@ -371,7 +373,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
 
     const { unmount } = render(<TerminalsSpace transport={transport} />);
-    await screen.findByText(/\[pty\] prêt/);
+    await screen.findAllByText(/\[pty\] prêt/);
 
     // Un seul champ Envoyer au terminal dans Activity (aucun doublon TerminalPanel divergent)
     const inputs = screen.getAllByTestId("terminals-pty-input");
@@ -480,18 +482,15 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
 
     render(<TerminalsSpace transport={transport} />);
-    const backupSection = await screen.findByRole("region", { name: /Sauvegardes et restauration/i });
-    await waitFor(() => {
-      expect(within(backupSection).getByTestId("selected-backup-summary")).toHaveTextContent(
-        BACKUP_ID,
-      );
+    const backupSection = await screen.findByRole("region", {
+      name: /Sauvegardes et restauration/i,
     });
-    expect(within(backupSection).getByTestId("selected-backup-summary")).toHaveTextContent(
-      /Sauvegarde sélectionnée/i,
-    );
-    expect(within(backupSection).getByTestId("selected-backup-summary")).toHaveTextContent(
-      /validated/i,
-    );
+    await waitFor(() => {
+      const summary = within(backupSection).getByTestId("selected-backup-summary");
+      expect(summary).toHaveTextContent(BACKUP_ID);
+      expect(summary).toHaveTextContent(/Sauvegarde sélectionnée/i);
+      expect(summary).toHaveTextContent(/validated/i);
+    });
 
     await user.click(within(backupSection).getByRole("button", { name: /Valider sauvegarde/i }));
     await waitFor(() => {
@@ -572,11 +571,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     );
 
     expect(contrastRatio("#e2f471", "#171b07")).toBeGreaterThanOrEqual(14);
-    const lightCtrlBorder = extractCssVar(
-      lightBlock ?? "",
-      "--color-control-border",
-      lightVars,
-    );
+    const lightCtrlBorder = extractCssVar(lightBlock ?? "", "--color-control-border", lightVars);
     const lightBg = extractCssVar(lightBlock ?? "", "--color-background", lightVars);
     const lightSubtle = extractCssVar(lightBlock ?? "", "--color-surface-subtle", lightVars);
     expect(contrastRatio(lightCtrlBorder, lightBg)).toBeGreaterThanOrEqual(3);
@@ -767,7 +762,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(DIGEST_1);
   });
 
-  it("V1-07 : raccourcis numériques alignés TUI (2=Workspaces, 8=Activity, 0=Settings), ignorés dans les champs, et aria-orientation horizontal en largeur étroite", async () => {
+  it("V1-07 : raccourcis numériques alignés TUI (2=Workspaces, 8=Activity, 0=Settings), ignorés dans les champs, et aria-orientation horizontal en largeur étroite", () => {
     window.innerWidth = 390;
     const { container } = render(<App demoMode />);
 
@@ -783,21 +778,33 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
 
     // Raccourci 8 -> Activity
     fireEvent.keyDown(window, { key: "8" });
-    expect(screen.getByRole("tab", { name: /^Activity/u })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /^Activity/u })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
 
     // Raccourci 0 -> Settings
     fireEvent.keyDown(window, { key: "0" });
-    expect(screen.getByRole("tab", { name: /^Settings/u })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /^Settings/u })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
 
     // Raccourci 1 -> Overview
     fireEvent.keyDown(window, { key: "1" });
-    expect(screen.getByRole("tab", { name: /^Overview/u })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /^Overview/u })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
 
     // Dans un champ texte, taper "2" ne change pas d'onglet !
     const projectInput = screen.getByLabelText(/Nom du projet/i);
     projectInput.focus();
     fireEvent.keyDown(projectInput, { key: "2" });
-    expect(screen.getByRole("tab", { name: /^Overview/u })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /^Overview/u })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
 
     // Passage à 1440 px -> aria-orientation vertical
     act(() => {
@@ -897,7 +904,9 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       );
     });
     expect(editProjectInput).toHaveValue("Beta V2");
-    expect(screen.getByRole("button", { name: /Comparer à la révision relue/i })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Comparer à la révision relue/i }),
+    ).toBeInTheDocument();
 
     failConflict = false;
     await user.click(screen.getByRole("button", { name: /Enregistrer projet/i }));
@@ -1006,10 +1015,14 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     await user.click(screen.getByRole("button", { name: /AI-Guard & Isolation/i }));
 
     // Noms lisibles de projets avec UUID
-    expect(await screen.findByText(/Atlas \(00000000-0000-4000-8000-000000000101\)/)).toBeInTheDocument();
+    const atlasMatches = await screen.findAllByText(
+      /Atlas \(00000000-0000-4000-8000-000000000101\)/,
+    );
+    expect(atlasMatches.length).toBeGreaterThanOrEqual(1);
 
     // File d'approbations S-02
     const approvalRegion = screen.getByRole("region", { name: /File d'approbations/i });
+    expect(approvalRegion).toHaveTextContent(/Atlas \(00000000-0000-4000-8000-000000000101\)/);
     expect(approvalRegion).toHaveTextContent(/Publication externe vers Drive/i);
     await user.click(within(approvalRegion).getByRole("button", { name: /Examiner/i }));
     expect(approvalRegion).toHaveTextContent(DIGEST_1);
@@ -1060,12 +1073,18 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
         }),
         ListAssignments: okQuery({ items: [], next_cursor: null }),
         GetSecretReferenceStatus: okQuery({
-          items: [{ secret_ref_id: "sec-notion-1", namespace: "connector", status: "active", revision: 1 }],
+          items: [
+            {
+              secret_ref_id: "sec-notion-1",
+              namespace: "connector",
+              status: "active",
+              revision: 1,
+            },
+          ],
         }),
       },
       commands: {
-        ConnectAccount: ({ command_id, aggregate_id }) =>
-          okReceipt(command_id, aggregate_id, 1),
+        ConnectAccount: ({ command_id, aggregate_id }) => okReceipt(command_id, aggregate_id, 1),
       },
     });
 
@@ -1084,9 +1103,7 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     // Sélection Notion -> secret_ref sans pkce=true
     await user.selectOptions(screen.getByLabelText(/Fournisseur documentaire/i), "notion");
     await user.selectOptions(screen.getByLabelText(/Référence secret \(Notion\)/i), "sec-notion-1");
-    await user.click(
-      screen.getByRole("button", { name: /Connecter avec référence de secret/i }),
-    );
+    await user.click(screen.getByRole("button", { name: /Connecter avec référence de secret/i }));
     await waitFor(() => {
       expect(transport.commands("ConnectAccount")).toHaveLength(1);
     });

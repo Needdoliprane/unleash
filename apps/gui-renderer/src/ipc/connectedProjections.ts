@@ -523,10 +523,84 @@ export function decodeSearchEventsPage(value: unknown): SearchEventsPageProjecti
   };
 }
 
-export function decodeWorkspaceDiffDocument(
+export type ConnectedGoalSummary = {
+  readonly goalId: string;
+  readonly projectId: string;
+  readonly title: string;
+  readonly completionPolicy: string;
+  readonly state: string;
+  readonly definitionRef: string;
+  readonly revision: number;
+};
+
+const MISSION_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function decodeConnectedGoals(value: unknown): ConnectedGoalSummary[] {
+  return decodeItems(value, ["items", "goals"]).flatMap((rec) => {
+    const goalId = readOptStr(rec, "goal_id");
+    if (!goalId) {
+      return [];
+    }
+    return [
+      {
+        goalId,
+        projectId: readStr(rec, "project_id", ""),
+        title: readStr(rec, "title", goalId),
+        completionPolicy: readStr(rec, "completion_policy", "human"),
+        state: readStr(rec, "state", "active"),
+        definitionRef: readStr(rec, "definition_ref", ""),
+        revision: readNum(rec, "revision", 1),
+      },
+    ];
+  });
+}
+
+export function resolveMissionDisplayHeading(
+  mission: ConnectedMissionSummary,
+  projectName: string | null,
+  goals: readonly ConnectedGoalSummary[],
+): { readonly displayTitle: string; readonly isUuidTitle: boolean } {
+  const raw = mission.title.trim();
+  const isUuidLike = raw.length === 0 || raw === mission.missionId || MISSION_UUID_REGEX.test(raw);
+  if (!isUuidLike) {
+    return { displayTitle: raw, isUuidTitle: false };
+  }
+  const linkedGoal = mission.goalId
+    ? goals.find((g) => g.goalId === mission.goalId && !MISSION_UUID_REGEX.test(g.title.trim()))
+    : undefined;
+  if (linkedGoal) {
+    return { displayTitle: linkedGoal.title.trim(), isUuidTitle: true };
+  }
+  return {
+    displayTitle: projectName ? `Mission active — ${projectName}` : "Mission active",
+    isUuidTitle: true,
+  };
+}
+
+export type WorkspaceDiffOutcome =
+  | { readonly kind: "diff"; readonly diff: DiffDocument }
+  | {
+      readonly kind: "empty";
+      readonly baseRef: string;
+      readonly targetRef: string;
+      readonly emptyLabel: string;
+    };
+
+function normalizeDiffRef(raw: string): string {
+  if (raw.toLowerCase() === "worktree") {
+    return "WORKTREE";
+  }
+  if (raw.toLowerCase() === "head") {
+    return "HEAD";
+  }
+  return raw;
+}
+
+export function decodeWorkspaceDiffOutcome(
   value: unknown,
+  projectName?: string | null,
   fallbackPath = "workspace",
-): DiffDocument | null {
+): WorkspaceDiffOutcome {
   const obj = asRecord(value);
   const baseRef = readStr(obj, "base_ref", "HEAD");
   const targetRef = readStr(obj, "target_ref", "worktree");
@@ -558,7 +632,14 @@ export function decodeWorkspaceDiffDocument(
 
   const effectiveLines = linesRaw.length > 0 ? linesRaw : entryHunkLines;
   if (effectiveLines.length === 0 && entriesRaw.length === 0) {
-    return null;
+    const baseLabel = normalizeDiffRef(baseRef);
+    const targetLabel = normalizeDiffRef(targetRef);
+    return {
+      kind: "empty",
+      baseRef: baseLabel,
+      targetRef: targetLabel,
+      emptyLabel: `${projectName ? `${projectName} · ` : ""}${baseLabel} → ${targetLabel} · aucun changement`,
+    };
   }
 
   const originalLines: string[] = [];
@@ -592,14 +673,25 @@ export function decodeWorkspaceDiffDocument(
   }
 
   return {
-    title: truncated ? "Diff espace de travail (tronqué)" : "Diff espace de travail",
-    path: firstPath,
-    baseRevision: baseRef,
-    targetRevision: targetRef,
-    totalLines: effectiveLines.length > 0 ? effectiveLines.length : entriesRaw.length,
-    originalText: originalLines.join("\n"),
-    modifiedText: modifiedLines.join("\n"),
+    kind: "diff",
+    diff: {
+      title: truncated ? "Diff espace de travail (tronqué)" : "Diff espace de travail",
+      path: firstPath,
+      baseRevision: baseRef,
+      targetRevision: targetRef,
+      totalLines: effectiveLines.length > 0 ? effectiveLines.length : entriesRaw.length,
+      originalText: originalLines.join("\n"),
+      modifiedText: modifiedLines.join("\n"),
+    },
   };
+}
+
+export function decodeWorkspaceDiffDocument(
+  value: unknown,
+  fallbackPath = "workspace",
+): DiffDocument | null {
+  const outcome = decodeWorkspaceDiffOutcome(value, null, fallbackPath);
+  return outcome.kind === "diff" ? outcome.diff : null;
 }
 
 export type ReportSummaryProjection = {
@@ -742,6 +834,8 @@ export function decodeProcessTerminals(value: unknown): TerminalProjection[] {
     const worktree = readStr(rec, "worktree", readStr(rec, "cwd_canonical", "non renseigné"));
     const leaseId = readOptStr(rec, "lease_id");
     const fence = readNum(rec, "fence", readNum(rec, "resource_fence", 0));
+    const controlRevision = readNum(rec, "control_revision", readNum(rec, "revision", fence));
+    const nextInputSeq = readNum(rec, "next_input_seq", 1);
     const state = readStr(rec, "state", "unknown");
     return [
       {
@@ -751,6 +845,8 @@ export function decodeProcessTerminals(value: unknown): TerminalProjection[] {
         worktree,
         leaseId,
         fence,
+        controlRevision,
+        nextInputSeq,
         attached: leaseId !== null,
         initialLines: [
           `[unleash-pty] process_run_uuid=${processRunUuid} state=${state} lease=${leaseId ?? "aucun"} fence=${String(fence)}`,

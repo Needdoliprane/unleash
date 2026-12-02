@@ -75,11 +75,28 @@ export function decodeRecordList(
   throw new Error("Liste IPC illisible");
 }
 
+export type ProjectSourceItem = {
+  readonly kind: string;
+  readonly pathOrUri: string;
+  readonly label: string;
+  readonly readOnly: boolean;
+};
+
+export type ProjectRepoItem = {
+  readonly repoId: string;
+  readonly rootPath: string;
+  readonly defaultBranch: string | null;
+};
+
 export type ProjectSummaryItem = {
   readonly id: string;
   readonly name: string;
+  readonly description: string;
+  readonly weight: number;
+  readonly primaryRootPath: string | null;
+  readonly sources: readonly ProjectSourceItem[];
+  readonly repositories: readonly ProjectRepoItem[];
   readonly revision: number;
-  readonly repositories: ReadonlyArray<{ readonly repoId: string; readonly rootPath: string }>;
 };
 
 export function decodeProjectList(value: unknown): ProjectSummaryItem[] {
@@ -88,6 +105,21 @@ export function decodeProjectList(value: unknown): ProjectSummaryItem[] {
     if (!id) {
       return [];
     }
+    const rawSources = Array.isArray(rec.sources) ? rec.sources : [];
+    const sources = rawSources.flatMap((entry) => {
+      const s = asOptionalRecord(entry);
+      if (!s) {
+        return [];
+      }
+      return [
+        {
+          kind: readString(s, "kind", "directory"),
+          pathOrUri: readString(s, "path_or_uri", ""),
+          label: readString(s, "label", ""),
+          readOnly: s.read_only === true,
+        },
+      ];
+    });
     const rawRepos = Array.isArray(rec.repositories) ? rec.repositories : [];
     const repositories = rawRepos.flatMap((entry) => {
       const r = asOptionalRecord(entry);
@@ -98,16 +130,52 @@ export function decodeProjectList(value: unknown): ProjectSummaryItem[] {
       if (!repoId) {
         return [];
       }
-      return [{ repoId, rootPath: readString(r, "root_path", "") }];
+      return [
+        {
+          repoId,
+          rootPath: readString(r, "root_path", ""),
+          defaultBranch: readOptionalString(r, "default_branch"),
+        },
+      ];
     });
     return [
       {
         id,
         name: readString(rec, "name", id),
-        revision: readNumber(rec, "revision", 1),
+        description: readString(rec, "description", ""),
+        weight: readNumber(rec, "weight", 1),
+        primaryRootPath: readOptionalString(rec, "primary_root_path"),
+        sources,
         repositories,
+        revision: readNumber(rec, "revision", 1),
       },
     ];
+  });
+}
+
+export type SecretRefRow = {
+  readonly refId: string;
+  readonly aggregateId: string | null;
+  readonly namespace: string;
+  readonly status: string;
+  readonly revision: number;
+};
+
+export function decodeSecretRefs(value: unknown): SecretRefRow[] {
+  return decodeRecordList(value, ["references", "items"]).map((rec, idx) => {
+    const refId =
+      readOptionalString(rec, "secret_ref_id") ??
+      readOptionalString(rec, "ref_id") ??
+      `sec-${String(idx)}`;
+    return {
+      refId,
+      aggregateId: isValidUuid(refId)
+        ? refId
+        : (readOptionalString(rec, "target_id") ?? readOptionalString(rec, "secret_ref_id")),
+      namespace: readString(rec, "namespace", "default"),
+      status: readString(rec, "status", "active"),
+      revision: readNumber(rec, "revision", 1),
+    };
   });
 }
 
@@ -127,7 +195,7 @@ export function useProjectDirectory(
   const [selectedOverride, setSelectedOverride] = useState<string | null>(null);
 
   const projects = useMemo(
-    () => (projectsRead.state === "ready" ? projectsRead.data : []),
+    () => (projectsRead.state === "ready" ? projectsRead.data : (projectsRead.previousData ?? [])),
     [projectsRead],
   );
 
@@ -608,6 +676,10 @@ function defaultPayloadTemplate(operation: OperationName, projectId: string | nu
         null,
         2,
       );
+    case "ValidateBackup":
+      return JSON.stringify({ backup_id: "" }, null, 2);
+    case "RestoreBackup":
+      return JSON.stringify({ backup_id: "", confirm_exclusive_recovery: true }, null, 2);
     default:
       return "{}";
   }
