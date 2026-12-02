@@ -36,9 +36,8 @@ use unleash_daemon::{
     DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
 };
 use unleash_domain::{
-    ActionId, ActorId, AgentLevel, AttemptId, CommandId, DaemonEpoch, EvidenceId, Fence,
-    InvocationId, LeaseId, ProjectId, RequestId, ReservationId, Revision, RunId, Sequence,
-    Sha256Digest,
+    ActionId, ActorId, AgentLevel, CommandId, EvidenceId, InvocationId, ProjectId, RequestId,
+    Revision, RunId, Sequence, Sha256Digest, TaskId,
 };
 use unleash_harness::contract::{
     ActivationRef, AuthorityKind, AuthorityRef, CommandSpec, ExactRef, ExpectedTestExecution,
@@ -54,8 +53,9 @@ use unleash_protocol::{
     canonicalize_to_vec,
 };
 use unleash_store::{
-    AdmissionCommit, AdmissionUnit, CommitOutcome, ExecutionPoolParams, LeaseState,
-    ResourceLeaseRecord, StoreConfig, UnleashStore, WorkerProcessObservation, WriteCriticality,
+    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, ConfiguredProviderProfile,
+    PreparedTaskAssignment, ProviderProfileConfiguration, ProviderProfilePreparation, StoreConfig,
+    UnleashStore, WorkerProcessObservation, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -3064,7 +3064,11 @@ async fn t_audit_w2c_09_closes_omitted_run_anchor_cross_run_mix_and_mixed_on_unk
         )
         .await,
     );
-    assert_eq!(err_omit.reason_code, Some(ReasonCode::ClaimContradicted));
+    assert_eq!(
+        err_omit.reason_code,
+        Some(ReasonCode::ClaimContradicted),
+        "err_omit={err_omit:?}"
+    );
 
     // Enregistrer `violated` sans run_id/action_id et vérifier la dérivation de `effective_run` en CAS
     let viol_rcpt = send_unanchored_judgment(
@@ -3564,22 +3568,37 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
         tokio::task::spawn_blocking(move || {
             let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
             let mut contract_digest = Sha256Digest::from_bytes(b"init");
-            let (fixture, create_run_cmd, caller) = workflow_run::prepare_with_entry_documents(
-                cfg,
-                actor.clone(),
-                AgentLevel::N,
-                |wf, scope, proj| {
-                    *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
-                        "scope_id": proj.to_string(),
-                        "scope_revision": 1
-                    });
-                    *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(10);
-                },
-                |skill, profile| {
-                    configure_truth_rules_with_policies(skill, profile, "block", "block");
-                    contract_digest = canonical_sha256(skill.get("contract").unwrap()).unwrap();
-                },
-            );
+            let (fixture, create_run_cmd, caller) =
+                workflow_run::prepare_with_role_and_entry_documents(
+                    cfg,
+                    actor,
+                    AgentLevel::N,
+                    |wf, scope, proj| {
+                        let mut task = wf.get_mut("body").unwrap().take();
+                        *task.get_mut("max_attempts").unwrap() = json!(1);
+                        *task.get_mut("inputs").unwrap() = json!({
+                            "source_missions": ["fixture-source"],
+                            "target_ref": "refs/heads/fixture",
+                        });
+                        *wf.get_mut("body").unwrap() =
+                            json!({"id": "delivery", "kind": "sequence", "steps": [task]});
+                        *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(10);
+                        *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
+                            "scope_id": proj.to_string(),
+                            "scope_revision": 1
+                        });
+                    },
+                    |role| {
+                        assert!(
+                            workflow_run::without_worktree(role),
+                            "la fixture doit déclarer worktree_required=false pour attestation locale"
+                        );
+                    },
+                    |skill, profile| {
+                        configure_truth_rules_with_policies(skill, profile, "block", "block");
+                        contract_digest = canonical_sha256(profile).unwrap();
+                    },
+                );
             let project = create_run_cmd.project_id.unwrap();
             let prepared = fixture
                 .store
@@ -3596,10 +3615,183 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
                 .store
                 .start_prepared_workflow_run(start_cmd, caller.clone())
                 .unwrap();
-            let (assign_cmd, assign_caller, _) = fixture.prepared_assignment();
+
+            let (task_raw, step_raw, scope_id, trigger): (String, String, String, String) = fixture
+                .store
+                .read_snapshot(|db, _| {
+                    Ok(db.query_row(
+                        "SELECT t.task_id, t.step_id, t.scope_id, e.event_id
+                           FROM tasks t
+                           JOIN events e ON e.aggregate_id = t.run_id
+                            AND e.event_type = 'NodeActivated'
+                            AND json_extract(e.payload_json, '$.task_id') = t.task_id
+                          WHERE t.run_id = ?1",
+                        [RUN.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )?)
+                })
+                .unwrap();
+            let task_id: TaskId = task_raw.parse().unwrap();
+            let agent = Uuid::from_u128(0xB300_0020);
+            let mut create_agent = fixture.envelope(24, agent, Revision::INITIAL, "CreateAgent");
+            create_agent.payload = serde_json::from_value(json!({
+                "mission_id": fixture.mission,
+                "mission_revision": 1,
+                "task_id": task_id,
+                "task_revision": 1
+            }))
+            .unwrap();
+            fixture
+                .store
+                .create_agent_from_task(create_agent, caller.clone())
+                .unwrap();
+            let (assignment, session): (String, String) = fixture
+                .store
+                .read_snapshot(|db, _| {
+                    Ok(db.query_row(
+                        "SELECT a.assignment_id, s.session_id
+                           FROM mission_assignments a
+                           JOIN sessions s ON s.agent_id = a.agent_id
+                          WHERE a.mission_id = ?1 AND a.agent_id = ?2 AND a.role_version_id = 'role-v1'",
+                        [fixture.mission.to_string(), agent.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                })
+                .unwrap();
+            let profile_id = Uuid::from_u128(0xB300_0021);
+            let mut prof_env = fixture.envelope(25, profile_id, Revision::INITIAL, "SetProviderProfile");
+            prof_env.actor_ref = Some(caller.actor_id.to_string());
+            prof_env.payload = serde_json::from_value(json!({
+                "provider_kind": "lmstudio",
+                "dialect": {"kind": "openai_chat_completions", "version": 1},
+                "endpoint": "http://127.0.0.1:9/v1",
+                "model": "b3-seal-entry-fixture",
+                "locality": "local_only",
+                "server_management": "user_managed",
+                "auth": {"kind": "none"},
+                "pricing": {"kind": "none_local"},
+                "declared_capabilities": ["text"],
+                "limits": {
+                    "max_inflight": 1,
+                    "connect_timeout_ms": 2000,
+                    "queue_timeout_ms": 1000,
+                    "load_timeout_ms": 180_000,
+                    "first_token_timeout_ms": 60_000,
+                    "generation_timeout_ms": 300_000
+                }
+            }))
+            .unwrap();
+            let profile_cfg = ProviderProfileConfiguration {
+                schema_version: 1,
+                profile_id,
+                profile_version: 1,
+                project_id: prof_env.project_id,
+                payload: serde_json::from_value(Value::Object(prof_env.payload.clone())).unwrap(),
+                secret_binding: None,
+                catalog_binding: None,
+            };
+            let prof_bytes = canonicalize_to_vec(&profile_cfg).unwrap();
+            fixture.retain_object(
+                &prof_bytes,
+                "b3_seal_fixture",
+                &profile_id.to_string(),
+                "configuration",
+            );
+            fixture
+                .store
+                .commit_command(CommitCommandRequest {
+                    actor_id: caller.actor_id.clone(),
+                    envelope: prof_env,
+                    target_aggregate: AggregateKind::ProviderProfile,
+                    operation_id: None,
+                    receipt_state: ReceiptState::Completed,
+                    result_ref: None,
+                    retention_days_override: None,
+                    fence_assertion: None,
+                    mutation: CommandMutation::SetProviderProfile {
+                        caller: caller.clone(),
+                        preparation: Box::new(ProviderProfilePreparation {
+                            configuration: profile_cfg,
+                            content_object_hash: Sha256Digest::from_bytes(&prof_bytes),
+                        }),
+                    },
+                    events: vec![],
+                    capacity_reservations: vec![],
+                    budget_reservations: vec![],
+                })
+                .unwrap();
+            let profile: ConfiguredProviderProfile = fixture
+                .store
+                .resolve_provider_profile_snapshot(profile_id, 1)
+                .unwrap()
+                .value
+                .unwrap();
+            let policy = fixture.publish_role_policy(
+                &caller,
+                &profile,
+                &workflow_run::workflow_task::zero_call_limits(),
+                0xB300_0030,
+            );
+            let (context_plan, context) =
+                workflow_run::workflow_task::initial_context_fixture(&fixture.store, &session, &[]);
+            fixture
+                .store
+                .publish_initial_context(context_plan, &context, vec![])
+                .unwrap();
+            let mut assign_cmd =
+                fixture.envelope(26, task_id.as_uuid(), Revision::new(1), "AssignTask");
+            let bundle = json!({
+                "schema_version": 1,
+                "agent_id": agent,
+                "session_id": session,
+                "trigger_event_id": trigger,
+                "mission_id": fixture.mission,
+                "run_id": RUN,
+                "step_id": step_raw,
+                "task_id": task_raw,
+                "role_version_id": "role-v1",
+                "workflow_version_id": workflow_run::PUBLISHED,
+                "contract_version_ids": ["contract-v1"],
+                "requested_model_profile_version_id": profile.profile_version_ref,
+                "requested_model_profile_digest": profile.configuration_digest,
+                "allowed_model_policy_hash": canonical_sha256(&policy).unwrap(),
+                "limits": policy.get("limits").unwrap(),
+                "role_model_policy": policy.get("role_model_policy").unwrap(),
+                "effective_model_policy": policy,
+                "model_selection_binding": {
+                    "skill_ref": {
+                        "skill_id": "skill.fixture",
+                        "skill_version": 1,
+                        "skill_scope": {"kind": "project", "owner_id": project}
+                    }
+                },
+                "scope_id": scope_id,
+                "scope_revision": 1,
+                "initial_context_manifest_id": context_plan.manifest_id,
+            });
+            let prep_assign = PreparedTaskAssignment {
+                daemon_epoch: context_plan.daemon_epoch,
+                assignment_id: assignment.parse().unwrap(),
+                assignment_epoch: 1,
+                assignment_revision: Revision::new(1),
+                trigger_event_id: trigger.parse().unwrap(),
+                effective_bundle_hash: canonical_sha256(&bundle).unwrap(),
+                invocation_id: InvocationId::from_u128(0xB300_0040),
+            };
+            assign_cmd.actor_ref = Some(caller.actor_id.to_string());
+            assign_cmd.payload.insert("agent_id".to_owned(), json!(agent));
+            fixture
+                .store
+                .publish_effective_task_bundle(
+                    assign_cmd.clone(),
+                    caller.clone(),
+                    prep_assign,
+                    &bundle,
+                )
+                .unwrap();
             let assigned = fixture
                 .store
-                .assign_published_task(assign_cmd, assign_caller)
+                .assign_published_task(assign_cmd, caller.clone())
                 .unwrap();
             let CommitOutcome::Committed(_) = assigned else {
                 panic!("AssignTask commit attendu");
@@ -3613,7 +3805,6 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
                 .unwrap()
                 .parse()
                 .unwrap();
-            fixture.store.initialize_daemon_principals().unwrap();
             fixture
                 .store
                 .register_principal(
@@ -3622,153 +3813,11 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
                     HARNESS_SERVICE_PRINCIPAL,
                 )
                 .unwrap();
-            fixture
-                .store
-                .configure_execution_pool(ExecutionPoolParams::default())
-                .unwrap();
-            let attested = fixture
-                .store
-                .observe_invocation_admission_eligibility(inv_id)
-                .unwrap()
-                .unwrap();
-            let lease_uuid = Uuid::from_u128(0xB300_0001);
-            let attempt_uuid = Uuid::from_u128(0xB300_0002);
-            let res_uuid = Uuid::from_u128(0xB300_0003);
-            let ev_uuid = Uuid::from_u128(0xB300_0004);
+            let adm = fixture.admit_attested_task(inv_id);
             let consumer_ver = fixture.store.config().consumer_version.clone();
-            let adm = fixture
-                .store
-                .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
-                    let (auth_str, epoch_i64, boot_id, stream_str): (String, i64, String, String) = tx
-                        .query_row(
-                            "SELECT authority_generation, daemon_epoch, boot_identity, stream_id
-                               FROM daemon_state WHERE singleton = 1",
-                            [],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                        )?;
-                    let pool_id: String = tx.query_row(
-                        "SELECT pool_id FROM capacity_pools
-                          WHERE pool_kind = 'execution' AND scope_key = 'global' AND unit = 'slot'",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    let rkey = format!("agent_invocation:{inv_id}");
-                    tx.execute(
-                        "INSERT INTO resource_fences(authority_generation, resource_kind, resource_key, last_fence)
-                         VALUES(?1, 'execution', ?2, 1)",
-                        rusqlite::params![auth_str, &rkey],
-                    )?;
-                    let expires = now.as_i64().saturating_add(60_000);
-                    tx.execute(
-                        "INSERT INTO resource_leases(
-                            lease_id, authority_generation, resource_kind, resource_key, owner_type,
-                            owner_id, daemon_epoch, fence, boot_identity, ttl_ms, last_heartbeat_seq,
-                            expires_at_ms, state
-                         ) VALUES(?1, ?2, 'execution', ?3, 'agent_invocation', ?4, ?5, 1, ?6, 60000, 0, ?7, 'held')",
-                        rusqlite::params![
-                            lease_uuid.to_string(),
-                            auth_str,
-                            &rkey,
-                            inv_id.to_string(),
-                            epoch_i64,
-                            boot_id,
-                            expires,
-                        ],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO invocation_attempts(
-                            attempt_id, invocation_id, ordinal, authority_generation, daemon_epoch,
-                            fence, state, started_at_ms
-                         ) VALUES(?1, ?2, 1, ?3, ?4, 1, 'admitted', ?5)",
-                        rusqlite::params![
-                            attempt_uuid.to_string(),
-                            inv_id.to_string(),
-                            auth_str,
-                            epoch_i64,
-                            now.as_i64(),
-                        ],
-                    )?;
-                    tx.execute(
-                        "UPDATE invocations SET state = 'admitted', revision = 2
-                          WHERE invocation_id = ?1",
-                        [inv_id.to_string()],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO capacity_reservations(
-                            reservation_id, pool_id, owner_type, owner_id, admission_class, amount,
-                            state, authority_generation, daemon_epoch, created_at_ms, released_at_ms
-                         ) VALUES(?1, ?2, 'agent_invocation', ?3, 'work', 1, 'held', ?4, ?5, ?6, NULL)",
-                        rusqlite::params![
-                            res_uuid.to_string(),
-                            pool_id,
-                            inv_id.to_string(),
-                            auth_str,
-                            epoch_i64,
-                            now.as_i64(),
-                        ],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO execution_reservation_owners(
-                            reservation_id, invocation_id, attempt_id, replay_worker_id, provider_probe_id
-                         ) VALUES(?1, ?2, ?3, NULL, NULL)",
-                        rusqlite::params![res_uuid.to_string(), inv_id.to_string(), attempt_uuid.to_string()],
-                    )?;
-                    let ev_payload = json!({
-                        "reservation_id": res_uuid,
-                        "attempt_id": attempt_uuid,
-                        "lease_id": lease_uuid,
-                        "fence": 1,
-                        "eligibility_evidence_id": attested,
-                    });
-                    tx.execute(
-                        "INSERT INTO events(
-                            event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision,
-                            event_ordinal, event_type, schema_version, project_id, actor_ref, actor_id,
-                            occurred_at_ms, recorded_at_ms, payload_json, payload_state, payload_hash,
-                            sensitivity, causation_kind, causation_id, correlation_id
-                         ) VALUES(
-                            ?1, ?2, 'invocation', ?3, 2, 0, 'InvocationAdmitted', 1, ?4,
-                            'system:scheduler', 'system:scheduler', ?5, ?5, ?6, 'full', ?7,
-                            'restricted', 'external', ?3, ?1
-                         )",
-                        rusqlite::params![
-                            ev_uuid.to_string(),
-                            stream_str,
-                            inv_id.to_string(),
-                            project.to_string(),
-                            now.as_i64(),
-                            serde_json::to_string(&ev_payload)?,
-                            canonical_sha256(&ev_payload)?.to_string(),
-                        ],
-                    )?;
-                    let seq = u64::try_from(tx.last_insert_rowid()).unwrap();
-                    Ok(AdmissionCommit {
-                        unit: AdmissionUnit::Invocation(inv_id),
-                        revision: Revision::new(2),
-                        reservation_id: ReservationId::from_uuid(res_uuid),
-                        attempt_id: Some(AttemptId::from_uuid(attempt_uuid)),
-                        lease: ResourceLeaseRecord {
-                            lease_id: LeaseId::from_uuid(lease_uuid),
-                            authority_generation: auth_str.parse()?,
-                            resource_kind: String::from("execution"),
-                            resource_key: rkey,
-                            owner_type: String::from("agent_invocation"),
-                            owner_id: inv_id.to_string(),
-                            daemon_epoch: DaemonEpoch::new(u64::try_from(epoch_i64).unwrap_or(1)),
-                            fence: Fence::new(1),
-                            boot_identity: boot_id,
-                            expires_at_ms: unleash_domain::TimestampMs::new(expires),
-                            state: LeaseState::Held,
-                        },
-                        event_cursor: unleash_protocol::EventCursor::new(
-                            stream_str.parse()?,
-                            Sequence::new(seq),
-                        ),
-                    })
-                })
-                .unwrap();
 
             let (prep, _) = fixture.store.claim_invocation_worker(adm).unwrap();
+            let attempt_id_str = prep.attempt_id.to_string();
             let cmd_spec = ContractBench::command_spec("parser.junit-xml", 0x11);
             let exp_val = json!({
                 "schema_version": "unleash.expected-test-execution.v1",
@@ -3890,7 +3939,7 @@ async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readbac
                 sealed_binding,
                 bind_ev_id,
                 inv_id,
-                attempt_uuid,
+                attempt_id_str,
             )
         })
         .await
