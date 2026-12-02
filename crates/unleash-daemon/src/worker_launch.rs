@@ -1679,7 +1679,7 @@ fn resolve_pre_dispatch_seals_in_snapshot(
             "contract_ref": {
                 "id": validated.contract_id,
                 "version": validated.version,
-                "sha256": validated.digest,
+                "sha256": validated.digest.hex(),
             },
         }));
     }
