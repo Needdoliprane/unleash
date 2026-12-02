@@ -15,11 +15,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Number, Value, json};
 use thiserror::Error;
 use unleash_domain::Sha256Digest;
 
-use crate::ast::{DecodeError, Definition, ModelPolicy, decode};
+use crate::ast::{ActionInput, DecodeError, Definition, ModelPolicy, Node, NodeKind, decode};
 use crate::compiler::{
     CompilationBounds, LocalReferenceDiagnostic, LocalReferenceProblem, ResultVisibilityDiagnostic,
     ResultVisibilityProblem, validate_local_references, validate_result_visibility,
@@ -29,7 +29,7 @@ use crate::engine::automation::{
     OperationModelRequirement, builtin_replay_capabilities, validate_workflow_for_mode,
 };
 use crate::profile::Profile;
-use crate::templates::{MAX_WORKFLOW_ACTIVATIONS, compute_activation_bound};
+use crate::templates::compute_activation_bound;
 use crate::values::{Counter, Identifier};
 
 /// Opérations locales pures reconnues par le compilateur d'intentions (`version = 1`).
@@ -96,6 +96,63 @@ pub struct IntentContextRef {
     pub value: String,
 }
 
+/// Mode de synthèse réellement utilisé lors de la mise en brouillon depuis intention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentSynthesisMode {
+    /// Synthèse structurée purement déterministe et locale (zéro appel modèle).
+    DeterministicLocal,
+    /// Synthèse assistée par modèle autorisé puis validée strictement par le compilateur.
+    AuthorizedModel,
+}
+
+impl IntentSynthesisMode {
+    /// Représentation textuelle canonique du mode de synthèse.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeterministicLocal => "deterministic_local",
+            Self::AuthorizedModel => "authorized_model",
+        }
+    }
+}
+
+impl fmt::Display for IntentSynthesisMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Politique modèle effective inscrite dans un brouillon de workflow compilé.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveWorkflowModelPolicy {
+    /// Aucun appel modèle autorisé (`model_policy = forbidden`).
+    Forbidden,
+    /// Appels restreints aux profils strictement locaux sous budgets bornés.
+    LocalOnly,
+    /// Appels bornés vers un profil approuvé sous budgets explicites.
+    ApprovedRemote,
+}
+
+impl EffectiveWorkflowModelPolicy {
+    /// Représentation textuelle canonique de la politique effective.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forbidden => "forbidden",
+            Self::LocalOnly => "local_only",
+            Self::ApprovedRemote => "approved_remote",
+        }
+    }
+}
+
+impl fmt::Display for EffectiveWorkflowModelPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Provenance structurée et vérifiable produite lors de la mise en brouillon (`REQ-COMP-001`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,12 +161,12 @@ pub struct ContextProvenance {
     pub intent_digest: Sha256Digest,
     /// Empreinte SHA-256 de l'intention normalisée (minuscules, sans accents, espaces repliés).
     pub normalized_intent_digest: Sha256Digest,
-    /// Mode de synthèse réellement utilisé (`deterministic_local` ou `authorized_model`).
-    pub synthesis_mode: &'static str,
+    /// Mode de synthèse réellement utilisé.
+    pub synthesis_mode: IntentSynthesisMode,
     /// Profil fournisseur demandé si présent sur la requête.
     pub requested_profile_ref: Option<String>,
     /// Politique modèle effective inscrite dans le workflow compilé.
-    pub model_policy_effective: &'static str,
+    pub model_policy_effective: EffectiveWorkflowModelPolicy,
     /// Nombre réel d'appels modèle exécutés (`0` en compilation locale déterministe).
     pub model_calls_executed: u64,
     /// Plafond budgétaire déclaré en micro-USD si présent.
@@ -143,6 +200,8 @@ pub struct IntentCompilationRequest<'a> {
     pub provider_profile_ref: Option<&'a str>,
     /// Localité du profil fournisseur résolue par le store s'il existe.
     pub provider_locality: Option<IntentProfileLocality>,
+    /// Indique si le profil configuré demandé est autorisé par les politiques modèles actives.
+    pub requested_profile_allowed_by_policy: bool,
     /// Contrainte modèle effective du projet/scope.
     pub model_constraint: IntentModelConstraint,
     /// Plafond budgétaire optionnel en micro-USD.
@@ -240,6 +299,8 @@ pub struct CompiledLocalWorkflow {
     pub normalized_digest: Sha256Digest,
     /// Bornes statiques calculées et plafonds déclarés.
     pub bounds: CompilationBounds,
+    /// Identifiants d'opérations d'action requis par le graphe, triés et dédupliqués.
+    pub required_capabilities: Vec<String>,
 }
 
 /// Erreur détaillée lors de la compilation locale d'une définition `v1.1`/`v1.2` sans liaison.
@@ -261,6 +322,12 @@ pub enum LocalWorkflowCompileError {
     /// Incompatibilité avec le mode `DeterministicReplay` ou capacité non qualifiée.
     #[error(transparent)]
     Automation(#[from] AutomationError),
+    /// Erreur ou dépassement arithmétique lors du calcul de borne statique.
+    #[error("calcul de borne statique d'activations refusé : {detail}")]
+    BoundLimitExceeded {
+        /// Diagnostic exact issu du calculateur de borne statique.
+        detail: String,
+    },
     /// Borne statique d'activations dépassée ou supérieure au budget déclaré.
     #[error("borne statique {actual} hors du plafond autorisé {limit}")]
     BoundOverflow {
@@ -350,10 +417,9 @@ fn verify_local_bindingless_definition(
     let caps = intent_replay_capabilities();
     validate_workflow_for_mode(definition, ExecutionMode::DeterministicReplay, &caps)?;
 
-    let activation_upper_bound = compute_activation_bound(definition.body()).map_err(|_| {
-        LocalWorkflowCompileError::BoundOverflow {
-            actual: MAX_WORKFLOW_ACTIVATIONS.saturating_add(1),
-            limit: MAX_WORKFLOW_ACTIVATIONS,
+    let activation_upper_bound = compute_activation_bound(definition.body()).map_err(|err| {
+        LocalWorkflowCompileError::BoundLimitExceeded {
+            detail: err.to_string(),
         }
     })?;
     let max_step_activations = definition.budget().max_step_activations().get();
@@ -369,17 +435,13 @@ fn verify_local_bindingless_definition(
     let normalized_bytes = serde_jcs::to_vec(&value)
         .map_err(|err| LocalWorkflowCompileError::Canonicalization(err.to_string()))?;
     let normalized_def = decode(&normalized_bytes)?;
-    if normalized_def.profile() != definition.profile()
-        || normalized_def.workflow_id() != definition.workflow_id()
-        || normalized_def.version() != definition.version()
-        || normalized_def.body() != definition.body()
-        || normalized_def.success_when() != definition.success_when()
-    {
+    if !equivalent_definition(definition, &normalized_def) {
         return Err(LocalWorkflowCompileError::Canonicalization(
             "la canonisation JCS a modifié la définition décodée".to_owned(),
         ));
     }
     let normalized_digest = Sha256Digest::from_bytes(&normalized_bytes);
+    let required_capabilities = collect_sorted_required_capabilities(&normalized_def);
     let budget = definition.budget();
 
     Ok(CompiledLocalWorkflow {
@@ -394,7 +456,164 @@ fn verify_local_bindingless_definition(
                 .max_concurrent_action_executions()
                 .map_or(0, Counter::get),
         },
+        required_capabilities,
     })
+}
+
+fn collect_sorted_required_capabilities(definition: &Definition) -> Vec<String> {
+    let mut capabilities = BTreeSet::new();
+    for node in definition.body().walk() {
+        if let NodeKind::Action(action) = node.kind() {
+            let _ = capabilities.insert(action.operation().id.as_str().to_owned());
+        }
+    }
+    capabilities.into_iter().collect()
+}
+
+fn equivalent_definition(left: &Definition, right: &Definition) -> bool {
+    left.profile() == right.profile()
+        && left.workflow_id() == right.workflow_id()
+        && left.version() == right.version()
+        && left.name() == right.name()
+        && left.description() == right.description()
+        && left.model_policy() == right.model_policy()
+        && left.bindings().eq(right.bindings())
+        && left.budget() == right.budget()
+        && left.success_when() == right.success_when()
+        && equivalent_node(left.body(), right.body())
+}
+
+fn equivalent_node(left: &Node, right: &Node) -> bool {
+    left.id() == right.id()
+        && match (left.kind(), right.kind()) {
+            (NodeKind::Sequence(left), NodeKind::Sequence(right)) => {
+                let left = left.steps();
+                let right = right.steps();
+                left.len() == right.len() && left.zip(right).all(|(l, r)| equivalent_node(l, r))
+            }
+            (NodeKind::Parallel(left), NodeKind::Parallel(right)) => {
+                let left_branches = left.branches();
+                let right_branches = right.branches();
+                left.join() == right.join()
+                    && left.required_successes() == right.required_successes()
+                    && left_branches.len() == right_branches.len()
+                    && left_branches
+                        .zip(right_branches)
+                        .all(|(l, r)| equivalent_node(l, r))
+            }
+            (NodeKind::Choice(left), NodeKind::Choice(right)) => {
+                let left_cases = left.cases();
+                let right_cases = right.cases();
+                left_cases.len() == right_cases.len()
+                    && left_cases
+                        .zip(right_cases)
+                        .all(|(l, r)| l.when() == r.when() && equivalent_node(l.then(), r.then()))
+                    && equivalent_node(left.otherwise(), right.otherwise())
+            }
+            (NodeKind::Repeat(left), NodeKind::Repeat(right)) => {
+                left.until() == right.until()
+                    && left.max_iterations() == right.max_iterations()
+                    && equivalent_node(left.body(), right.body())
+            }
+            (NodeKind::ForEach(left), NodeKind::ForEach(right)) => {
+                left.items_path() == right.items_path()
+                    && left.max_items() == right.max_items()
+                    && left.batch_size() == right.batch_size()
+                    && equivalent_node(left.body(), right.body())
+                    && match (left.after_batch(), right.after_batch()) {
+                        (Some(l), Some(r)) => equivalent_node(l, r),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            (NodeKind::Action(left), NodeKind::Action(right)) => {
+                left.operation() == right.operation()
+                    && left.contract_profile() == right.contract_profile()
+                    && left.scope_key() == right.scope_key()
+                    && left.timeout_seconds() == right.timeout_seconds()
+                    && left.max_attempts() == right.max_attempts()
+                    && left.retry_policy() == right.retry_policy()
+                    && left.inputs().len() == right.inputs().len()
+                    && left.inputs().iter().all(|(key, value)| {
+                        right
+                            .inputs()
+                            .get(key)
+                            .is_some_and(|other| equivalent_action_input(value, other))
+                    })
+            }
+            (NodeKind::Task(left), NodeKind::Task(right)) => {
+                left.binding() == right.binding()
+                    && left.task_type() == right.task_type()
+                    && left.scope_key() == right.scope_key()
+                    && left.timeout_seconds() == right.timeout_seconds()
+                    && left.max_attempts() == right.max_attempts()
+                    && left.inputs().len() == right.inputs().len()
+                    && left.inputs().iter().all(|(key, value)| {
+                        right
+                            .inputs()
+                            .get(key)
+                            .is_some_and(|other| equivalent_literal(value, other))
+                    })
+            }
+            (NodeKind::Fail(left), NodeKind::Fail(right)) => left == right,
+            _ => false,
+        }
+}
+
+fn equivalent_action_input(left: &ActionInput, right: &ActionInput) -> bool {
+    match (left, right) {
+        (ActionInput::Path { path: l }, ActionInput::Path { path: r }) => l == r,
+        (ActionInput::Literal(l), ActionInput::Literal(r)) => equivalent_literal(l, r),
+        _ => false,
+    }
+}
+
+fn equivalent_literal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => {
+            left == right || same_integer_and_decimal(left, right)
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(l, r)| equivalent_literal(l, r))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|other| equivalent_literal(value, other))
+                })
+        }
+        _ => left == right,
+    }
+}
+
+fn same_integer_and_decimal(left: &Number, right: &Number) -> bool {
+    let (integer, decimal) = if left.is_f64() {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    if !decimal.is_f64() {
+        return false;
+    }
+    let Some(decimal) = decimal.as_f64().filter(|value| value.fract() == 0.0) else {
+        return false;
+    };
+    let integer = integer
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| integer.as_u64().map(i128::from));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Le flottant est entier et toute saturation i128 reste hors plage i64/u64"
+    )]
+    let decimal = decimal as i128;
+    integer == Some(decimal)
 }
 
 /// Compilateur déterministe local d'intentions (`model_policy = forbidden`, zéro appel modèle).
@@ -440,9 +659,9 @@ impl IntentSynthesisPort for StructuredIntentCompiler {
         let provenance = ContextProvenance {
             intent_digest: analysis.raw_digest,
             normalized_intent_digest: analysis.normalized_digest,
-            synthesis_mode: "deterministic_local",
+            synthesis_mode: IntentSynthesisMode::DeterministicLocal,
             requested_profile_ref: request.provider_profile_ref.map(ToOwned::to_owned),
-            model_policy_effective: "forbidden",
+            model_policy_effective: EffectiveWorkflowModelPolicy::Forbidden,
             model_calls_executed: 0,
             budget_microusd: request.budget_micros,
             consumed_context_refs,
@@ -456,12 +675,23 @@ impl IntentSynthesisPort for StructuredIntentCompiler {
             }
         };
 
+        let canonical_root: Value = serde_json::from_slice(&compiled.normalized_bytes)
+            .map_err(|err| IntentCompilerError::ValidationFailed(err.to_string()))?;
+        let body_value = canonical_root.get("body").ok_or_else(|| {
+            IntentCompilerError::ValidationFailed(
+                "champ `body` absent après normalisation".to_owned(),
+            )
+        })?;
+        let body_jcs_bytes = serde_jcs::to_vec(body_value)
+            .map_err(|err| IntentCompilerError::ValidationFailed(err.to_string()))?;
+        let body_digest = Sha256Digest::from_bytes(&body_jcs_bytes);
+
         let assumptions = build_assumptions(
             &provenance,
             request.model_constraint,
             &blueprint,
             status,
-            &compiled.normalized_digest,
+            &body_digest,
         );
 
         Ok(CompiledIntentDraft {
@@ -542,25 +772,47 @@ fn classify_profile(
     if remote_markers.iter().any(|m| lower.contains(m)) {
         return ProfileClassification::RemoteOrCloud;
     }
-    if lower.contains("local") && !lower.contains("remote") {
-        return ProfileClassification::DeterministicLocalPreset;
-    }
     ProfileClassification::UnknownUnverified
 }
 
 fn enforce_synthesis_policy(
     request: &IntentCompilationRequest<'_>,
 ) -> Result<(), IntentCompilerError> {
-    let Some(profile_ref) = request.provider_profile_ref.map(str::trim) else {
+    let Some(profile_ref) = request
+        .provider_profile_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(());
     };
-    if profile_ref.is_empty() {
-        return Ok(());
-    }
     let classification = classify_profile(profile_ref, request.provider_locality);
     match classification {
-        ProfileClassification::DeterministicLocalPreset
-        | ProfileClassification::LocalOnlyConfigured => Ok(()),
+        ProfileClassification::DeterministicLocalPreset => Ok(()),
+        ProfileClassification::LocalOnlyConfigured => {
+            if !request.requested_profile_allowed_by_policy {
+                return Err(IntentCompilerError::ModelPolicyForbidden {
+                    profile_ref: profile_ref.to_owned(),
+                    detail: "profil fournisseur local non autorisé par la politique modèle active"
+                        .to_owned(),
+                });
+            }
+            if request.model_constraint == IntentModelConstraint::Forbidden {
+                return Err(IntentCompilerError::ModelPolicyForbidden {
+                    profile_ref: profile_ref.to_owned(),
+                    detail:
+                        "politique `model_policy = forbidden` active sur le périmètre : profil LLM configuré refusé"
+                            .to_owned(),
+                });
+            }
+            if request.budget_micros == Some(0) {
+                return Err(IntentCompilerError::ModelPolicyForbidden {
+                    profile_ref: profile_ref.to_owned(),
+                    detail: "budget nul (`budget_micros = 0`) incompatible avec un profil LLM configuré"
+                        .to_owned(),
+                });
+            }
+            Ok(())
+        }
         ProfileClassification::RemoteOrCloud => match request.model_constraint {
             IntentModelConstraint::Forbidden => Err(IntentCompilerError::ModelPolicyForbidden {
                 profile_ref: profile_ref.to_owned(),
@@ -572,31 +824,56 @@ fn enforce_synthesis_policy(
                     .to_owned(),
             }),
             IntentModelConstraint::Unbounded => {
+                if !request.requested_profile_allowed_by_policy {
+                    return Err(IntentCompilerError::ModelPolicyForbidden {
+                        profile_ref: profile_ref.to_owned(),
+                        detail:
+                            "profil fournisseur distant non autorisé par la politique modèle active"
+                                .to_owned(),
+                    });
+                }
                 if request.budget_micros == Some(0) {
                     return Err(IntentCompilerError::ModelPolicyForbidden {
                         profile_ref: profile_ref.to_owned(),
-                        detail: "budget nul (`budget_micros = 0`) incompatible avec un profil modèle distant".to_owned(),
+                        detail:
+                            "budget nul (`budget_micros = 0`) incompatible avec un profil modèle distant"
+                                .to_owned(),
                     });
                 }
                 Err(IntentCompilerError::RemoteSynthesisUnavailable {
                     profile_ref: profile_ref.to_owned(),
-                    detail: "aucun routeur de synthèse distante activé ; utiliser `prof-local` ou un profil `local_only`".to_owned(),
+                    detail:
+                        "aucun routeur de synthèse distante activé ; omettre `provider_profile_ref` ou utiliser un preset déterministe"
+                            .to_owned(),
                 })
             }
         },
         ProfileClassification::UnknownUnverified => match request.model_constraint {
             IntentModelConstraint::Forbidden => Err(IntentCompilerError::ModelPolicyForbidden {
                 profile_ref: profile_ref.to_owned(),
-                detail: "profil non qualifié comme local déterministe refusé sous `model_policy = forbidden`".to_owned(),
+                detail:
+                    "profil non qualifié comme preset déterministe refusé sous `model_policy = forbidden`"
+                        .to_owned(),
             }),
             IntentModelConstraint::LocalOnly => Err(IntentCompilerError::DataLocalityViolation {
                 profile_ref: profile_ref.to_owned(),
-                detail: "profil non qualifié refusé sous politique `local_only`".to_owned(),
+                detail:
+                    "profil non qualifié sans localité vérifiée refusé sous politique `local_only`"
+                        .to_owned(),
             }),
             IntentModelConstraint::Unbounded => {
+                if request.budget_micros == Some(0) {
+                    return Err(IntentCompilerError::ModelPolicyForbidden {
+                        profile_ref: profile_ref.to_owned(),
+                        detail:
+                            "budget nul (`budget_micros = 0`) incompatible avec un profil non vérifié"
+                                .to_owned(),
+                    });
+                }
                 Err(IntentCompilerError::RemoteSynthesisUnavailable {
                     profile_ref: profile_ref.to_owned(),
-                    detail: "profil fournisseur inconnu sans preuve de localité déterministe".to_owned(),
+                    detail: "profil fournisseur inconnu sans preuve de localité déterministe"
+                        .to_owned(),
                 })
             }
         },
@@ -890,20 +1167,39 @@ fn detect_underspecified_intent(tokens: &[String], text: &str) -> Option<Clarity
         "confidential",
     ];
     let has_concrete_operation = has_any(tokens, CONCRETE_OPS);
-    let has_vague_phrase = text.contains("le necessaire")
+    let has_vague_filler = text.contains("le necessaire")
         || text.contains("ce qu il faut")
         || text.contains("whatever is needed")
         || text.contains("do the needful")
         || has_any(
             tokens,
             &[
-                "traite", "traiter", "gere", "gerer", "fais", "faire", "handle", "process",
-                "manage", "arrange",
+                "traite",
+                "traiter",
+                "gere",
+                "gerer",
+                "fais",
+                "faire",
+                "handle",
+                "process",
+                "manage",
+                "arrange",
+                "something",
+                "anything",
+                "stuff",
+                "things",
+                "somehow",
+                "truc",
+                "trucs",
+                "machin",
+                "choses",
+                "necessary",
+                "necessaire",
+                "needful",
             ],
         );
 
-    let too_brief = tokens.len() <= 2 && !has_any(tokens, &["workflow", "tui"]);
-    if !has_concrete_operation && (has_vague_phrase || too_brief) {
+    if !has_concrete_operation || has_vague_filler {
         return Some(ClarityOutcome::Ambiguous {
             reason: "underspecified_intent",
             questions: vec![
@@ -1716,7 +2012,7 @@ fn build_assumptions(
     constraint: IntentModelConstraint,
     blueprint: &WorkflowBlueprint,
     status: CompiledIntentStatus,
-    canonical_digest: &Sha256Digest,
+    body_digest: &Sha256Digest,
 ) -> Vec<String> {
     let mut assumptions = Vec::with_capacity(6 + provenance.consumed_context_refs.len());
     assumptions.push(format!(
@@ -1744,8 +2040,8 @@ fn build_assumptions(
     assumptions.push(blueprint.assumption_note.clone());
     if status == CompiledIntentStatus::NeedsClarification {
         assumptions.push(format!(
-            "unresolved_canonical_sha256:{}",
-            canonical_digest.as_prefixed_str()
+            "unresolved_body_sha256:{}",
+            body_digest.as_prefixed_str()
         ));
     }
     assumptions
@@ -1819,6 +2115,7 @@ mod tests {
                 intent_id: Some("test-intent"),
                 provider_profile_ref: None,
                 provider_locality: None,
+                requested_profile_allowed_by_policy: true,
                 model_constraint: IntentModelConstraint::Unbounded,
                 budget_micros: Some(0),
                 context_refs: vec![IntentContextRef {
@@ -1861,6 +2158,22 @@ mod tests {
                 .any(|a| a.contains(&invoices.provenance.intent_digest.as_prefixed_str()))
         );
         assert_eq!(invoices.provenance.model_calls_executed, 0);
+        let roundtrip: ContextProvenance = serde_json::from_value(
+            serde_json::to_value(&invoices.provenance).expect("serialize provenance"),
+        )
+        .expect("deserialize provenance");
+        assert_eq!(roundtrip, invoices.provenance);
+        let compiled_local = compile_local_bindingless_workflow(&invoices.normalized_bytes)
+            .expect("compilation locale");
+        assert_eq!(
+            compiled_local.required_capabilities,
+            vec![
+                "workflow.date.extract",
+                "workflow.input.acquire",
+                "workflow.output.verify",
+                "workflow.records.sort_by_date",
+            ]
+        );
     }
 
     #[test]
@@ -1869,6 +2182,8 @@ mod tests {
             "Fais le nécessaire sur mes données",
             "Traite mes fichiers",
             "Classe les factures par date et supprime tout",
+            "Do something with my files",
+            "Organize my stuff later",
         ] {
             let compiled = compile(intent, "wf.ambig.unit");
             assert_eq!(
@@ -1880,9 +2195,16 @@ mod tests {
                 !compiled.open_questions.is_empty(),
                 "questions ouvertes attendues pour `{intent}`"
             );
+            let body_jcs = serde_jcs::to_vec(
+                compiled
+                    .document
+                    .get("body")
+                    .expect("body dans document compilé"),
+            )
+            .expect("JCS body");
             let marker = format!(
-                "unresolved_canonical_sha256:{}",
-                compiled.normalized_digest.as_prefixed_str()
+                "unresolved_body_sha256:{}",
+                Sha256Digest::from_bytes(&body_jcs).as_prefixed_str()
             );
             assert!(compiled.assumptions.contains(&marker));
             assert_ne!(
@@ -1893,13 +2215,14 @@ mod tests {
     }
 
     #[test]
-    fn policy_enforces_fail_closed_refusal_for_remote_profiles() {
+    fn policy_enforces_fail_closed_refusal_for_remote_local_and_unverified_profiles() {
         let forbidden_req = IntentCompilationRequest {
             workflow_id: "wf.policy",
             intent_text: "Classer des factures par date",
             intent_id: None,
             provider_profile_ref: Some("openai-cloud-gpt"),
             provider_locality: Some(IntentProfileLocality::ApprovedRemote),
+            requested_profile_allowed_by_policy: true,
             model_constraint: IntentModelConstraint::Forbidden,
             budget_micros: Some(5_000),
             context_refs: Vec::new(),
@@ -1926,6 +2249,55 @@ mod tests {
             StructuredIntentCompiler.synthesize_draft(&unbounded_no_remote_port),
             Err(IntentCompilerError::RemoteSynthesisUnavailable { .. })
         ));
+
+        // Configured local_only LLM profile MUST fail closed under Forbidden or budget_micros = 0.
+        let local_llm_forbidden = IntentCompilationRequest {
+            workflow_id: "wf.policy",
+            intent_text: "Classer des factures par date",
+            intent_id: None,
+            provider_profile_ref: Some("prof-configured-ollama"),
+            provider_locality: Some(IntentProfileLocality::LocalOnly),
+            requested_profile_allowed_by_policy: true,
+            model_constraint: IntentModelConstraint::Forbidden,
+            budget_micros: Some(5_000),
+            context_refs: Vec::new(),
+        };
+        assert!(matches!(
+            StructuredIntentCompiler.synthesize_draft(&local_llm_forbidden),
+            Err(IntentCompilerError::ModelPolicyForbidden { .. })
+        ));
+        let local_llm_zero_budget = IntentCompilationRequest {
+            model_constraint: IntentModelConstraint::LocalOnly,
+            budget_micros: Some(0),
+            ..local_llm_forbidden.clone()
+        };
+        assert!(matches!(
+            StructuredIntentCompiler.synthesize_draft(&local_llm_zero_budget),
+            Err(IntentCompilerError::ModelPolicyForbidden { .. })
+        ));
+
+        // Heuristic bypass strings like "ollama-local" or "local-proxy" MUST fail closed.
+        for bad_local_alias in ["ollama-local", "local-vllm", "local-proxy"] {
+            let alias_forbidden = IntentCompilationRequest {
+                provider_profile_ref: Some(bad_local_alias),
+                provider_locality: None,
+                model_constraint: IntentModelConstraint::Forbidden,
+                budget_micros: Some(5_000),
+                ..local_llm_forbidden.clone()
+            };
+            assert!(matches!(
+                StructuredIntentCompiler.synthesize_draft(&alias_forbidden),
+                Err(IntentCompilerError::ModelPolicyForbidden { .. })
+            ));
+            let alias_local_only = IntentCompilationRequest {
+                model_constraint: IntentModelConstraint::LocalOnly,
+                ..alias_forbidden
+            };
+            assert!(matches!(
+                StructuredIntentCompiler.synthesize_draft(&alias_local_only),
+                Err(IntentCompilerError::DataLocalityViolation { .. })
+            ));
+        }
     }
 
     #[test]

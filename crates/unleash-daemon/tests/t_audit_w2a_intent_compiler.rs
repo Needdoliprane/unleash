@@ -248,6 +248,7 @@ async fn normalize_validate_simulate_publish(
     pid: ProjectId,
     draft_id: DraftId,
     workflow_id: &str,
+    expected_capabilities: &[&str],
 ) -> CommandReceipt {
     let norm_rcpt = client
         .send_command(&cmd_env(
@@ -300,6 +301,11 @@ async fn normalize_validate_simulate_publish(
         report.workflow_profile,
         Some(WorkflowValidationProfile::V1_2)
     );
+    let expected_caps: Vec<String> = expected_capabilities
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(report.required_capabilities, Some(expected_caps));
 
     let sim_rcpt = client
         .send_command(&cmd_env(
@@ -499,6 +505,12 @@ async fn t_audit_w2a_codex_reproducer_distinct_dags_validate_and_publish() {
         pid,
         draft_invoices,
         "wf.factures.date",
+        &[
+            "workflow.date.extract",
+            "workflow.input.acquire",
+            "workflow.output.verify",
+            "workflow.records.sort_by_date",
+        ],
     )
     .await;
     let pub2 = normalize_validate_simulate_publish(
@@ -508,6 +520,12 @@ async fn t_audit_w2a_codex_reproducer_distinct_dags_validate_and_publish() {
         pid,
         draft_tables,
         "wf.tableaux.lignes",
+        &[
+            "workflow.aggregate.summarize",
+            "workflow.artifact.render",
+            "workflow.table.count_rows",
+            "workflow.table.discover",
+        ],
     )
     .await;
     assert_ne!(pub1.result_ref, pub2.result_ref);
@@ -650,6 +668,16 @@ async fn t_audit_w2a_ambiguous_intent_persists_open_questions_and_blocks_blind_p
             "wf.ambig.conflit",
             "Classe les factures par date et supprime tout",
         ),
+        (
+            DraftId::from_u128(0xAA03_0104),
+            "wf.ambig.english",
+            "Do something with my files",
+        ),
+        (
+            DraftId::from_u128(0xAA03_0105),
+            "wf.ambig.stuff",
+            "Organize my stuff later",
+        ),
     ];
 
     for (draft_id, wf_id, intent) in cases {
@@ -679,8 +707,10 @@ async fn t_audit_w2a_ambiguous_intent_persists_open_questions_and_blocks_blind_p
             "l'intention ambiguë `{intent}` doit produire des open_questions, reçu {ev:?}"
         );
         assert!(
-            !assumptions.is_empty(),
-            "l'intention ambiguë `{intent}` doit conserver des hypothèses"
+            assumptions
+                .iter()
+                .any(|a| a.starts_with("unresolved_body_sha256:")),
+            "verrou unresolved_body_sha256 attendu dans {assumptions:?}"
         );
     }
 
@@ -747,30 +777,207 @@ async fn t_audit_w2a_ambiguous_intent_persists_open_questions_and_blocks_blind_p
             .await
             .expect("GetWorkflowValidation"),
     );
-    let blind_pub = client
+    let blind_pub = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                target_draft.as_uuid(),
+                norm.new_revision,
+                "PublishWorkflowVersion",
+                json!({
+                    "draft_id": target_draft,
+                    "draft_revision": norm.new_revision,
+                    "validation_report_id": report_id,
+                    "normalized_digest": report.normalized_digest.expect("digest"),
+                    "workflow_id": "wf.ambig.donnees",
+                    "expected_previous_version": 0
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(blind_pub.code, ErrorCode::InvalidArgument);
+
+    // Contourner par édition purement métadonnées (name / description / version / budget) DOIT aussi échouer !
+    let initial_proj = get_draft(&mut client, &seq, pid, target_draft).await;
+    let mut meta_only_doc: Value =
+        serde_json::from_str(&initial_proj.text).expect("JSON brouillon ambigu");
+    let meta_obj = meta_only_doc
+        .as_object_mut()
+        .expect("objet brouillon ambigu");
+    meta_obj.insert("name".to_owned(), json!("Nom cosmétique trompeur"));
+    meta_obj.insert(
+        "description".to_owned(),
+        json!("Description modifiée sans changer le corps"),
+    );
+    meta_obj
+        .get_mut("budget")
+        .and_then(Value::as_object_mut)
+        .expect("budget objet")
+        .insert("max_duration_seconds".to_owned(), json!(600));
+    let meta_saved = client
         .send_command(&cmd_env(
             auth,
             &seq,
             Some(pid),
             target_draft.as_uuid(),
             norm.new_revision,
-            "PublishWorkflowVersion",
+            "SaveWorkflowDraft",
+            json!({ "text": serde_json::to_string_pretty(&meta_only_doc).expect("json") }),
+        ))
+        .await
+        .expect("SaveWorkflowDraft métadonnées seulement");
+    let meta_norm = client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            target_draft.as_uuid(),
+            meta_saved.new_revision,
+            "NormalizeWorkflowDraft",
+            json!({ "draft_id": target_draft, "draft_revision": meta_saved.new_revision }),
+        ))
+        .await
+        .expect("NormalizeWorkflowDraft après édition métadonnées");
+    let meta_report_id = Uuid::from_u128(0xAA03_0911);
+    client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            meta_report_id,
+            Revision::INITIAL,
+            "ValidateWorkflowDraft",
             json!({
                 "draft_id": target_draft,
-                "draft_revision": norm.new_revision,
-                "validation_report_id": report_id,
-                "normalized_digest": report.normalized_digest.expect("digest"),
-                "workflow_id": "wf.ambig.donnees",
-                "expected_previous_version": 0
+                "draft_revision": meta_norm.new_revision,
+                "catalogue_snapshot_ref": null
             }),
         ))
-        .await;
-    assert!(
-        blind_pub.is_err(),
-        "la publication aveugle d'un brouillon à questions ouvertes non résolues doit être bloquée"
+        .await
+        .expect("ValidateWorkflowDraft après édition métadonnées");
+    let meta_report: WorkflowValidationProjection = decode_query(
+        client
+            .query(&qry_env(
+                &seq,
+                Some(pid),
+                "GetWorkflowValidation",
+                json!({ "validation_report_id": meta_report_id }),
+            ))
+            .await
+            .expect("GetWorkflowValidation métadonnées"),
     );
+    let meta_bypass_err = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                target_draft.as_uuid(),
+                meta_norm.new_revision,
+                "PublishWorkflowVersion",
+                json!({
+                    "draft_id": target_draft,
+                    "draft_revision": meta_norm.new_revision,
+                    "validation_report_id": meta_report_id,
+                    "normalized_digest": meta_report.normalized_digest.expect("digest meta"),
+                    "workflow_id": "wf.ambig.donnees",
+                    "expected_previous_version": 0
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(meta_bypass_err.code, ErrorCode::InvalidArgument);
 
-    // Une clarification explicite via SaveWorkflowDraft + ValidateWorkflowDraft débloque PublishWorkflowVersion.
+    // Même un SaveWorkflowDraft changeant le body mais conservant `workflow.clarify.specify` reste refusé.
+    let mut still_clarify_doc = meta_only_doc.clone();
+    let clarify_obj = still_clarify_doc
+        .as_object_mut()
+        .expect("objet brouillon still_clarify");
+    clarify_obj.insert(
+        "body".to_owned(),
+        json!({
+            "id": "custom_clarify_step",
+            "kind": "action",
+            "operation": { "id": "workflow.clarify.specify", "version": 1 },
+            "contract_profile": { "id": "contract.local.clarify", "version": 1 },
+            "scope_key": "draft.clarification",
+            "inputs": { "note": { "source": "literal", "value": "still pending" } },
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "retry_policy": "never"
+        }),
+    );
+    clarify_obj.insert(
+        "completion".to_owned(),
+        json!({
+            "success_when": { "op": "exists", "path": "/results/custom_clarify_step" }
+        }),
+    );
+    let clarify_saved = client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            target_draft.as_uuid(),
+            meta_norm.new_revision,
+            "SaveWorkflowDraft",
+            json!({ "text": serde_json::to_string_pretty(&still_clarify_doc).expect("json") }),
+        ))
+        .await
+        .expect("SaveWorkflowDraft conservant workflow.clarify.specify");
+    let clarify_report_id = Uuid::from_u128(0xAA03_0912);
+    client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            clarify_report_id,
+            Revision::INITIAL,
+            "ValidateWorkflowDraft",
+            json!({
+                "draft_id": target_draft,
+                "draft_revision": clarify_saved.new_revision,
+                "catalogue_snapshot_ref": null
+            }),
+        ))
+        .await
+        .expect("ValidateWorkflowDraft still_clarify");
+    let clarify_report: WorkflowValidationProjection = decode_query(
+        client
+            .query(&qry_env(
+                &seq,
+                Some(pid),
+                "GetWorkflowValidation",
+                json!({ "validation_report_id": clarify_report_id }),
+            ))
+            .await
+            .expect("GetWorkflowValidation still_clarify"),
+    );
+    let clarify_pub_err = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                target_draft.as_uuid(),
+                clarify_saved.new_revision,
+                "PublishWorkflowVersion",
+                json!({
+                    "draft_id": target_draft,
+                    "draft_revision": clarify_saved.new_revision,
+                    "validation_report_id": clarify_report_id,
+                    "normalized_digest": clarify_report.normalized_digest.expect("digest clarify"),
+                    "workflow_id": "wf.ambig.donnees",
+                    "expected_previous_version": 0
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(clarify_pub_err.code, ErrorCode::InvalidArgument);
+
+    // Une clarification explicite remplaçant le corps via SaveWorkflowDraft débloque PublishWorkflowVersion.
     let clarified_doc = json!({
         "schema_version": "unleash.workflow.v1.2",
         "workflow_id": "wf.ambig.donnees",
@@ -834,7 +1041,7 @@ async fn t_audit_w2a_ambiguous_intent_persists_open_questions_and_blocks_blind_p
             &seq,
             Some(pid),
             target_draft.as_uuid(),
-            norm.new_revision,
+            clarify_saved.new_revision,
             "SaveWorkflowDraft",
             json!({ "text": serde_json::to_string_pretty(&clarified_doc).expect("json") }),
         ))
@@ -913,6 +1120,7 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
     let secret_id = Uuid::from_u128(0xAA04_0500);
     let remote_profile_id = Uuid::from_u128(0xAA04_0501);
     let local_profile_id = Uuid::from_u128(0xAA04_0502);
+    let unlisted_local_profile_id = Uuid::from_u128(0xAA04_0503);
 
     client
         .send_command(&cmd_env(
@@ -1031,6 +1239,37 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
         .await
         .expect("SetProviderProfile local réussi");
 
+    client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            unlisted_local_profile_id,
+            Revision::INITIAL,
+            "SetProviderProfile",
+            json!({
+                "provider_kind": "ollama",
+                "dialect": { "kind": "ollama_chat", "version": 1 },
+                "endpoint": "http://127.0.0.1:11434/api/chat",
+                "model": "unlisted-local-model",
+                "locality": "local_only",
+                "server_management": "user_managed",
+                "auth": { "kind": "none" },
+                "limits": {
+                    "max_inflight": 1,
+                    "connect_timeout_ms": 2000,
+                    "queue_timeout_ms": 1000,
+                    "load_timeout_ms": 180_000,
+                    "first_token_timeout_ms": 60_000,
+                    "generation_timeout_ms": 300_000
+                },
+                "declared_capabilities": ["text"],
+                "pricing": { "kind": "none_local" }
+            }),
+        ))
+        .await
+        .expect("SetProviderProfile second local réussi");
+
     let list_profiles = client
         .query(&qry_env(
             &seq,
@@ -1064,6 +1303,18 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
         })
         .expect("profile_version_ref local")
         .to_owned();
+    let unlisted_local_ref = list_profiles
+        .result
+        .get("profiles")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|p| p.get("profile_id") == Some(&json!(unlisted_local_profile_id)))
+                .and_then(|p| p.get("profile_version_ref"))
+                .and_then(Value::as_str)
+        })
+        .expect("profile_version_ref unlisted local")
+        .to_owned();
 
     let local_profile_doc = client
         .query(&qry_env(
@@ -1087,7 +1338,8 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
     });
 
     // 2. Politique projet `model_policy = forbidden` (`max_llm_calls = 0`) via SetSettings :
-    // toute synthèse distante refusée fail-closed sans brouillon persisté.
+    // tout profil distant, alias heuristique (`ollama-local`) ET même profil `local_only` configuré
+    // doivent être refusés fail-closed sans brouillon persisté.
     let mut rev = set_project_model_policy(
         &mut client,
         auth,
@@ -1112,7 +1364,7 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
     assert_eq!(rev, Revision::new(1));
 
     let refused_forbidden_configured = DraftId::from_u128(0xAA04_1001);
-    let err1 = remote_err(
+    let err_remote_forbidden = remote_err(
         client
             .send_command(&cmd_env(
                 auth,
@@ -1129,11 +1381,14 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
             ))
             .await,
     );
-    assert_eq!(err1.code, ErrorCode::CapabilityDenied);
-    assert_eq!(err1.reason_code, Some(ReasonCode::ModelCallsForbidden));
+    assert_eq!(err_remote_forbidden.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_remote_forbidden.reason_code,
+        Some(ReasonCode::ModelCallsForbidden)
+    );
 
     let refused_forbidden_explicit = DraftId::from_u128(0xAA04_1002);
-    let err2 = remote_err(
+    let err_cloud_forbidden = remote_err(
         client
             .send_command(&cmd_env(
                 auth,
@@ -1150,11 +1405,68 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
             ))
             .await,
     );
-    assert_eq!(err2.code, ErrorCode::CapabilityDenied);
-    assert_eq!(err2.reason_code, Some(ReasonCode::ModelCallsForbidden));
+    assert_eq!(err_cloud_forbidden.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_cloud_forbidden.reason_code,
+        Some(ReasonCode::ModelCallsForbidden)
+    );
 
-    // Aucun brouillon factice ne doit avoir été créé.
-    for missing in [refused_forbidden_configured, refused_forbidden_explicit] {
+    let refused_alias_forbidden = DraftId::from_u128(0xAA04_1012);
+    let err_alias_forbidden = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                refused_alias_forbidden.as_uuid(),
+                Revision::INITIAL,
+                "DraftWorkflowFromIntent",
+                json!({
+                    "intent_text": "Classer des factures par date",
+                    "provider_profile_ref": "ollama-local",
+                    "budget_micros": 5000
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(err_alias_forbidden.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_alias_forbidden.reason_code,
+        Some(ReasonCode::ModelCallsForbidden)
+    );
+
+    // Un profil LLM `local_only` configuré DOIT lui aussi être refusé sous `Forbidden` (même avec budget > 0).
+    let refused_local_llm_forbidden = DraftId::from_u128(0xAA04_1003);
+    let err_local_llm_forbidden = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                refused_local_llm_forbidden.as_uuid(),
+                Revision::INITIAL,
+                "DraftWorkflowFromIntent",
+                json!({
+                    "intent_text": "Classer des factures par date",
+                    "provider_profile_ref": local_ref,
+                    "budget_micros": 5000
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(err_local_llm_forbidden.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_local_llm_forbidden.reason_code,
+        Some(ReasonCode::ModelCallsForbidden)
+    );
+
+    // Aucun brouillon factice ne doit avoir été créé sur ces refus.
+    for missing in [
+        refused_forbidden_configured,
+        refused_forbidden_explicit,
+        refused_alias_forbidden,
+        refused_local_llm_forbidden,
+    ] {
         let lookup = remote_err(
             client
                 .query(&qry_env(
@@ -1168,27 +1480,46 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
         assert_eq!(lookup.code, ErrorCode::NotFoundOrHidden);
     }
 
-    // Mais la synthèse locale déterministe (`prof-local` ou profil `local_only`) reste autorisée !
-    let local_ok_draft = DraftId::from_u128(0xAA04_1003);
-    let local_ok = client
+    // Seule la synthèse sans profil (`None`) ou via preset déterministe exact (`prof-local`) reste autorisée.
+    let preset_ok_draft = DraftId::from_u128(0xAA04_1013);
+    let preset_ok = client
         .send_command(&cmd_env(
             auth,
             &seq,
             Some(pid),
-            local_ok_draft.as_uuid(),
+            preset_ok_draft.as_uuid(),
             Revision::INITIAL,
             "DraftWorkflowFromIntent",
             json!({
                 "intent_text": "Classer des factures par date",
-                "provider_profile_ref": local_ref,
+                "provider_profile_ref": "  prof-local  ",
                 "budget_micros": 0
             }),
         ))
         .await
-        .expect("profil local_only accepté en mode local déterministe");
-    assert_eq!(local_ok.state, ReceiptState::Completed);
+        .expect("preset déterministe exact accepté sous model_policy=forbidden");
+    assert_eq!(preset_ok.state, ReceiptState::Completed);
 
-    // 3. Politique projet `local_only` (seul le profil `local_only` autorisé) : un profil distant est refusé `DataLocalityViolation`.
+    let omitted_ok_draft = DraftId::from_u128(0xAA04_1014);
+    let omitted_ok = client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            omitted_ok_draft.as_uuid(),
+            Revision::INITIAL,
+            "DraftWorkflowFromIntent",
+            json!({ "intent_text": "Classer des factures par date" }),
+        ))
+        .await
+        .expect("compilation locale déterministe sans profil acceptée sous forbidden");
+    assert_eq!(omitted_ok.state, ReceiptState::Completed);
+
+    // 3. Politique projet `local_only` (seul `local_profile_entry` autorisé) :
+    // - profil distant ou `ollama-local` -> `DataLocalityViolation`
+    // - profil local configuré avec `budget_micros = 0` -> `ModelCallsForbidden`
+    // - profil local configuré non listé dans `allowed_profiles` -> `ModelCallsForbidden`
+    // - profil local configuré autorisé avec `budget_micros = 5000` -> `Completed`
     rev = set_project_model_policy(
         &mut client,
         auth,
@@ -1226,7 +1557,7 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
     assert_eq!(rev, Revision::new(3));
 
     let refused_locality = DraftId::from_u128(0xAA04_1004);
-    let err3 = remote_err(
+    let err_remote_locality = remote_err(
         client
             .send_command(&cmd_env(
                 auth,
@@ -1243,23 +1574,104 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
             ))
             .await,
     );
-    assert_eq!(err3.code, ErrorCode::CapabilityDenied);
-    assert_eq!(err3.reason_code, Some(ReasonCode::DataLocalityViolation));
+    assert_eq!(err_remote_locality.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_remote_locality.reason_code,
+        Some(ReasonCode::DataLocalityViolation)
+    );
 
-    let missing_locality = remote_err(
+    let refused_alias_locality = DraftId::from_u128(0xAA04_1015);
+    let err_alias_locality = remote_err(
         client
-            .query(&qry_env(
+            .send_command(&cmd_env(
+                auth,
                 &seq,
                 Some(pid),
-                "GetWorkflowDraft",
-                json!({ "draft_id": refused_locality }),
+                refused_alias_locality.as_uuid(),
+                Revision::INITIAL,
+                "DraftWorkflowFromIntent",
+                json!({
+                    "intent_text": "Compter les lignes de chaque tableau",
+                    "provider_profile_ref": "ollama-local",
+                    "budget_micros": 5000
+                }),
             ))
             .await,
     );
-    assert_eq!(missing_locality.code, ErrorCode::NotFoundOrHidden);
+    assert_eq!(err_alias_locality.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_alias_locality.reason_code,
+        Some(ReasonCode::DataLocalityViolation)
+    );
 
-    // 4. Projet sans restriction globale + `budget_micros = 0` avec profil distant :
-    // refusé fail-closed sans repli silencieux vers la compilation locale.
+    let refused_local_zero_budget = DraftId::from_u128(0xAA04_1016);
+    let err_local_zero_budget = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                refused_local_zero_budget.as_uuid(),
+                Revision::INITIAL,
+                "DraftWorkflowFromIntent",
+                json!({
+                    "intent_text": "Compter les lignes de chaque tableau",
+                    "provider_profile_ref": local_ref,
+                    "budget_micros": 0
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(err_local_zero_budget.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_local_zero_budget.reason_code,
+        Some(ReasonCode::ModelCallsForbidden)
+    );
+
+    let refused_unlisted_local = DraftId::from_u128(0xAA04_1017);
+    let err_unlisted_local = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                refused_unlisted_local.as_uuid(),
+                Revision::INITIAL,
+                "DraftWorkflowFromIntent",
+                json!({
+                    "intent_text": "Compter les lignes de chaque tableau",
+                    "provider_profile_ref": unlisted_local_ref,
+                    "budget_micros": 5000
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(err_unlisted_local.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_unlisted_local.reason_code,
+        Some(ReasonCode::ModelCallsForbidden)
+    );
+
+    let allowed_local_draft = DraftId::from_u128(0xAA04_1018);
+    let allowed_local_rcpt = client
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid),
+            allowed_local_draft.as_uuid(),
+            Revision::INITIAL,
+            "DraftWorkflowFromIntent",
+            json!({
+                "intent_text": "Compter les lignes de chaque tableau",
+                "provider_profile_ref": local_ref,
+                "budget_micros": 5000
+            }),
+        ))
+        .await
+        .expect("profil local_only autorisé avec budget > 0 accepté");
+    assert_eq!(allowed_local_rcpt.state, ReceiptState::Completed);
+
+    // 4. `allowed_profiles: []` et `max_cost_microusd: 0` valent chacun `Forbidden`.
     rev = set_project_model_policy(
         &mut client,
         auth,
@@ -1273,9 +1685,124 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
         }),
     )
     .await;
-    assert_eq!(rev, Revision::new(4));
+    rev = set_project_model_policy(
+        &mut client,
+        auth,
+        &seq,
+        pid,
+        rev,
+        json!({
+            "operation": "publish",
+            "policy_id": "policy.w2a.empty_allowed",
+            "allowed_profiles": [],
+            "allowed_capabilities": [],
+            "fallback_profiles": [],
+            "limits": {
+                "max_llm_calls": 10,
+                "max_output_tokens": 4096,
+                "max_cost_microusd": 100_000,
+                "max_duration_seconds": 60
+            }
+        }),
+    )
+    .await;
+    let err_empty_allowed = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                Uuid::from_u128(0xAA04_1019),
+                Revision::INITIAL,
+                "DraftWorkflowFromIntent",
+                json!({
+                    "intent_text": "Classer des factures par date",
+                    "provider_profile_ref": local_ref,
+                    "budget_micros": 5000
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(err_empty_allowed.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_empty_allowed.reason_code,
+        Some(ReasonCode::ModelCallsForbidden)
+    );
+
+    rev = set_project_model_policy(
+        &mut client,
+        auth,
+        &seq,
+        pid,
+        rev,
+        json!({
+            "operation": "revoke",
+            "policy_id": "policy.w2a.empty_allowed",
+            "version": 1
+        }),
+    )
+    .await;
+    rev = set_project_model_policy(
+        &mut client,
+        auth,
+        &seq,
+        pid,
+        rev,
+        json!({
+            "operation": "publish",
+            "policy_id": "policy.w2a.zero_cost",
+            "allowed_profiles": [local_profile_entry],
+            "allowed_capabilities": ["text"],
+            "fallback_profiles": [],
+            "limits": {
+                "max_llm_calls": 10,
+                "max_output_tokens": 4096,
+                "max_cost_microusd": 0,
+                "max_duration_seconds": 60
+            }
+        }),
+    )
+    .await;
+    let err_zero_cost = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                Uuid::from_u128(0xAA04_101A),
+                Revision::INITIAL,
+                "DraftWorkflowFromIntent",
+                json!({
+                    "intent_text": "Classer des factures par date",
+                    "provider_profile_ref": local_ref,
+                    "budget_micros": 5000
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(err_zero_cost.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_zero_cost.reason_code,
+        Some(ReasonCode::ModelCallsForbidden)
+    );
+
+    // 5. Projet sans restriction globale + `budget_micros = 0` ou profil non vérifié : refusé fail-closed.
+    rev = set_project_model_policy(
+        &mut client,
+        auth,
+        &seq,
+        pid,
+        rev,
+        json!({
+            "operation": "revoke",
+            "policy_id": "policy.w2a.zero_cost",
+            "version": 1
+        }),
+    )
+    .await;
+    assert_eq!(rev, Revision::new(8));
     let refused_zero_budget = DraftId::from_u128(0xAA04_1005);
-    let err4 = remote_err(
+    let err_remote_zero_budget = remote_err(
         client
             .send_command(&cmd_env(
                 auth,
@@ -1292,11 +1819,81 @@ async fn t_audit_w2a_policy_refusal_fail_closed_under_forbidden_and_local_only()
             ))
             .await,
     );
-    assert_eq!(err4.code, ErrorCode::CapabilityDenied);
-    assert_eq!(err4.reason_code, Some(ReasonCode::ModelCallsForbidden));
+    assert_eq!(err_remote_zero_budget.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_remote_zero_budget.reason_code,
+        Some(ReasonCode::ModelCallsForbidden)
+    );
+
+    let err_alias_unbounded = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                &seq,
+                Some(pid),
+                Uuid::from_u128(0xAA04_101B),
+                Revision::INITIAL,
+                "DraftWorkflowFromIntent",
+                json!({
+                    "intent_text": "Classer des factures par date",
+                    "provider_profile_ref": "ollama-local",
+                    "budget_micros": 5000
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(err_alias_unbounded.code, ErrorCode::CapabilityDenied);
+    assert_eq!(
+        err_alias_unbounded.reason_code,
+        Some(ReasonCode::CapabilityUnavailable)
+    );
 
     drop(client);
     daemon
+        .shutdown_graceful("w2a policy corrupt test")
+        .await
+        .expect("stop");
+    drop(daemon);
+
+    // 6. Historique `model_policy_history_json` corrompu en base SQLite -> refus fail-closed garanti.
+    let db = Connection::open_with_flags(
+        data.path().join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .expect("ouverture SQLite read-write");
+    let corrupt_rows = db
+        .execute(
+            "UPDATE settings
+             SET model_policy_history_json = ?1
+             WHERE scope_kind = 'project' AND scope_id = ?2",
+            rusqlite::params![
+                r#"[{"kind":"published","corrupt_unknown":1}]"#,
+                pid.to_string()
+            ],
+        )
+        .expect("injection JSON politique corrompu");
+    assert_eq!(corrupt_rows, 1);
+    drop(db);
+
+    let (restarted, mut client_corrupt) = start_daemon(data.path(), rdv.path()).await;
+    let corrupt_auth = client_corrupt.hello().authority_generation;
+    let corrupt_draft_id = DraftId::from_u128(0xAA04_101C);
+    let corrupt_err = remote_err(
+        client_corrupt
+            .send_command(&cmd_env(
+                corrupt_auth,
+                &seq,
+                Some(pid),
+                corrupt_draft_id.as_uuid(),
+                Revision::INITIAL,
+                "DraftWorkflowFromIntent",
+                json!({ "intent_text": "Classer des factures par date" }),
+            ))
+            .await,
+    );
+    assert_ne!(corrupt_err.code, ErrorCode::CapabilityDenied);
+    drop(client_corrupt);
+    restarted
         .shutdown_graceful("w2a policy done")
         .await
         .expect("stop");
@@ -1602,6 +2199,176 @@ async fn t_audit_w2a_fail_closed_validation_rejects_unqualified_action_and_cross
     drop(client);
     daemon
         .shutdown_graceful("w2a valneg done")
+        .await
+        .expect("stop");
+}
+
+#[tokio::test]
+async fn t_audit_w2a_project_sources_context_provenance_redaction_and_restart() {
+    let data = local_test_dir("w2a-src-data").expect("dir data");
+    let rdv = local_test_dir("w2a-src-rdv").expect("dir rdv");
+    let root_dir = local_test_dir("w2a-src-root").expect("dir root");
+    let invoices_dir = local_test_dir("w2a-src-invoices").expect("dir invoices");
+    let (daemon, mut client_a) = start_daemon(data.path(), rdv.path()).await;
+    let mut client_b = connect_extra(&daemon).await;
+    let auth = client_a.hello().authority_generation;
+    let seq = IdGen::new(1);
+
+    // 1. Projet réel enrichi par ReviseProject (`primary_root_path` + `sources[].path_or_uri`).
+    let pid_ipc = ProjectId::from_u128(0xAA07_0001);
+    create_project(&mut client_a, auth, &seq, pid_ipc, "Audit W2A Sources IPC").await;
+    let revise_rcpt = client_a
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid_ipc),
+            pid_ipc.as_uuid(),
+            Revision::new(1),
+            "ReviseProject",
+            json!({
+                "name": "Audit W2A Sources IPC",
+                "description": "Projet avec sources locales tracées",
+                "weight": 2,
+                "primary_root_path": root_dir.path().display().to_string(),
+                "sources": [{
+                    "kind": "directory",
+                    "path_or_uri": invoices_dir.path().display().to_string(),
+                    "label": "factures-locales",
+                    "read_only": true
+                }],
+                "repositories": [],
+                "settings_json": {}
+            }),
+        ))
+        .await
+        .expect("ReviseProject avec sources réussi");
+    assert_eq!(revise_rcpt.state, ReceiptState::Accepted);
+
+    let draft_ipc = DraftId::from_u128(0xAA07_0101);
+    let rcpt_ipc = client_a
+        .send_command(&cmd_env(
+            auth,
+            &seq,
+            Some(pid_ipc),
+            draft_ipc.as_uuid(),
+            Revision::INITIAL,
+            "DraftWorkflowFromIntent",
+            json!({
+                "intent_text": "Classer des factures par date",
+                "target_workflow_id": "wf.factures.provenance"
+            }),
+        ))
+        .await
+        .expect("DraftWorkflowFromIntent avec provenance projet réussi");
+    assert_eq!(rcpt_ipc.state, ReceiptState::Completed);
+
+    let root_expected = format!("context_ref:project_root={}", root_dir.path().display());
+    let source_expected = format!(
+        "context_ref:project_source_0=directory:factures-locales:{}",
+        invoices_dir.path().display()
+    );
+    let ev_b = find_intent_creation_event(&mut client_b, &seq, pid_ipc, draft_ipc).await;
+    let assumptions_b = string_array_field(&ev_b.payload, "assumptions");
+    assert!(
+        assumptions_b.contains(&root_expected),
+        "project_root manquant sur client_b : {assumptions_b:?}"
+    );
+    assert!(
+        assumptions_b.contains(&source_expected),
+        "project_source_0 manquant sur client_b : {assumptions_b:?}"
+    );
+
+    // 2. Source URL avec identifiants intégrés (`user:pass@host?token=...`) : rédaction stricte.
+    let pid_url = ProjectId::from_u128(0xAA07_0002);
+    create_project(&mut client_a, auth, &seq, pid_url, "Audit W2A Sources URL").await;
+
+    drop(client_a);
+    drop(client_b);
+    daemon
+        .shutdown_graceful("w2a inject url source")
+        .await
+        .expect("stop");
+    drop(daemon);
+
+    let db = Connection::open_with_flags(
+        data.path().join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .expect("ouverture SQLite read-write");
+    let url_sources_json = json!([{
+        "kind": "remote_archive",
+        "path_or_uri": "https://alice:hunter2-secret-pass@git.example.com/team/factures.git?token=topsecret123",
+        "label": "archive-factures",
+        "read_only": true
+    }])
+    .to_string();
+    let updated = db
+        .execute(
+            "UPDATE projects SET sources_json = ?1 WHERE project_id = ?2",
+            rusqlite::params![url_sources_json, pid_url.to_string()],
+        )
+        .expect("mise à jour sources_json URL");
+    assert_eq!(updated, 1);
+    drop(db);
+
+    let (restarted_1, mut client_after_1) = start_daemon(data.path(), rdv.path()).await;
+    let restart_auth = client_after_1.hello().authority_generation;
+    let mut observer = connect_extra(&restarted_1).await;
+
+    // Vérifier aussi la persistance après redémarrage sur pid_ipc.
+    let ev_restart = find_intent_creation_event(&mut observer, &seq, pid_ipc, draft_ipc).await;
+    let assumptions_restart = string_array_field(&ev_restart.payload, "assumptions");
+    assert!(assumptions_restart.contains(&root_expected));
+    assert!(assumptions_restart.contains(&source_expected));
+
+    let draft_url = DraftId::from_u128(0xAA07_0102);
+    let rcpt_url = client_after_1
+        .send_command(&cmd_env(
+            restart_auth,
+            &seq,
+            Some(pid_url),
+            draft_url.as_uuid(),
+            Revision::INITIAL,
+            "DraftWorkflowFromIntent",
+            json!({
+                "intent_text": "Compter les lignes de chaque tableau",
+                "target_workflow_id": "wf.tableaux.url"
+            }),
+        ))
+        .await
+        .expect("DraftWorkflowFromIntent avec source URL rédigée réussi");
+    assert_eq!(rcpt_url.state, ReceiptState::Completed);
+
+    let ev_url_observer = find_intent_creation_event(&mut observer, &seq, pid_url, draft_url).await;
+    let assumptions_url = string_array_field(&ev_url_observer.payload, "assumptions");
+    let joined_url = assumptions_url.join("\n");
+    assert!(
+        assumptions_url.iter().any(|a| {
+            a == "context_ref:project_source_0=remote_archive:archive-factures:https://[REDACTED]@git.example.com/team/factures.git"
+        }),
+        "URL rédigée attendue dans {assumptions_url:?}"
+    );
+    for secret in ["alice", "hunter2-secret-pass", "topsecret123"] {
+        assert!(!joined_url.contains(secret), "fuite de secret `{secret}`");
+    }
+
+    drop(client_after_1);
+    drop(observer);
+    restarted_1
+        .shutdown_graceful("w2a second restart")
+        .await
+        .expect("stop");
+    drop(restarted_1);
+
+    let (restarted_2, mut client_after_2) = start_daemon(data.path(), rdv.path()).await;
+    let ev_url_persisted =
+        find_intent_creation_event(&mut client_after_2, &seq, pid_url, draft_url).await;
+    let assumptions_persisted = string_array_field(&ev_url_persisted.payload, "assumptions");
+    assert_eq!(assumptions_persisted, assumptions_url);
+
+    drop(client_after_2);
+    restarted_2
+        .shutdown_graceful("w2a sources done")
         .await
         .expect("stop");
 }

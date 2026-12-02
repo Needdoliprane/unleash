@@ -6,11 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use unleash_domain::{ProjectId, Sha256Digest, skill::is_supported_skill_format};
+use unleash_domain::{
+    CommandId, DataLocality, ProjectId, Revision, Sha256Digest, skill::is_supported_skill_format,
+};
 use unleash_protocol::{
-    PublishWorkflowVersionPayload, from_json_str_strict,
+    PublishWorkflowVersionPayload, canonical_sha256, from_json_str_strict,
     workflow_validation::WorkflowValidationProfile,
 };
+use uuid::Uuid;
 
 use crate::workflow_activation::push_workflow_children;
 use crate::workflow_run_plan::{
@@ -21,7 +24,10 @@ use crate::workflow_validation_registry::{
     RegistryEntryKey, RegistryVersionKey, WorkflowValidationRegistryEntry,
     WorkflowValidationRegistryScope,
 };
-use crate::{StoreConfig, StoreError};
+use crate::{
+    ConfiguredProviderProfile, ProjectRecord, SettingsScopeKind, StoreConfig, StoreError,
+    UnleashStore,
+};
 
 use super::invalid;
 
@@ -269,7 +275,7 @@ pub(super) fn verify(
         conn,
         project,
         &payload.draft_id().to_string(),
-        definition_bytes,
+        &definition.body,
     )?;
     let manifest = Manifest::decode(manifest_bytes, profile)?;
     let entries = manifest
@@ -438,6 +444,8 @@ fn select(
     })
 }
 
+const CLARIFY_SPECIFY_OPERATION: &str = "workflow.clarify.specify";
+
 const QUALIFIED_LOCAL_ACTIONS: &[&str] = &[
     "demo.data.reconcile",
     "demo.data.observe",
@@ -460,18 +468,17 @@ const QUALIFIED_LOCAL_ACTIONS: &[&str] = &[
     "workflow.artifact.render",
     "workflow.step.prepare",
     "workflow.step.execute",
-    "workflow.clarify.specify",
 ];
 
 fn ensure_intent_questions_resolved(
     conn: &Connection,
     project: ProjectId,
     draft_id: &str,
-    definition_bytes: &[u8],
+    body: &Value,
 ) -> Result<(), StoreError> {
-    let payload_json: Option<String> = conn
+    let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT payload_json
+            "SELECT payload_state, payload_json
              FROM events
              WHERE aggregate_type = 'workflow_draft'
                AND aggregate_id = ?1
@@ -480,33 +487,57 @@ fn ensure_intent_questions_resolved(
              ORDER BY sequence DESC
              LIMIT 1",
             params![draft_id, project.to_string()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(payload_json) = payload_json else {
+    let Some((payload_state, payload_json)) = row else {
         return Ok(());
     };
+    if payload_state != "full" {
+        return Err(StoreError::EvidenceUnavailable(
+            "L'événement de création depuis intention est purgé ou incomplet ; clarification impossible à vérifier".to_owned(),
+        ));
+    }
     let event: Value = serde_json::from_str(&payload_json)?;
-    let has_open_questions = event
+    let open_questions = event
         .get("open_questions")
         .and_then(Value::as_array)
-        .is_some_and(|items| !items.is_empty());
-    if !has_open_questions {
+        .ok_or_else(|| {
+            StoreError::InvariantViolation(
+                "Événement WorkflowDraftCreatedFromIntent corrompu (`open_questions` invalide)"
+                    .to_owned(),
+            )
+        })?;
+    if open_questions.is_empty() {
         return Ok(());
     }
-    let current_digest = Sha256Digest::from_bytes(definition_bytes).as_prefixed_str();
-    let unresolved_marker = format!("unresolved_canonical_sha256:{current_digest}");
-    let still_unresolved = event
+    let assumptions = event
         .get("assumptions")
         .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item.as_str() == Some(unresolved_marker.as_str()))
-        });
-    if still_unresolved {
+        .ok_or_else(|| {
+            StoreError::InvariantViolation(
+                "Événement WorkflowDraftCreatedFromIntent corrompu (`assumptions` invalide)"
+                    .to_owned(),
+            )
+        })?;
+    let body_digest = canonical_sha256(body)?.as_prefixed_str();
+    let unresolved_marker = format!("unresolved_body_sha256:{body_digest}");
+    let has_marker = assumptions
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|item| item.starts_with("unresolved_body_sha256:"));
+    if !has_marker {
+        return Err(StoreError::InvariantViolation(
+            "Marqueur `unresolved_body_sha256` manquant sur un brouillon avec questions ouvertes"
+                .to_owned(),
+        ));
+    }
+    if assumptions
+        .iter()
+        .any(|item| item.as_str() == Some(unresolved_marker.as_str()))
+    {
         return Err(invalid(
-            "Le brouillon issu d'intention comporte des questions ouvertes à résoudre via SaveWorkflowDraft avant publication",
+            "Le brouillon issu d'intention comporte des questions ouvertes non résolues ; modifier le corps du workflow via SaveWorkflowDraft avant publication",
         ));
     }
     Ok(())
@@ -530,6 +561,13 @@ fn verify_nodes(definition: &Definition) -> Result<(), StoreError> {
     while let Some(node) = pending.pop() {
         match node.get("kind").and_then(Value::as_str) {
             Some("action") => {
+                if node.pointer("/operation/id").and_then(Value::as_str)
+                    == Some(CLARIFY_SPECIFY_OPERATION)
+                {
+                    return Err(invalid(
+                        "Un workflow contenant `workflow.clarify.specify` ne peut jamais être publié avant clarification",
+                    ));
+                }
                 if !supports_bindingless_builtin_action(definition, node) {
                     return Err(invalid(
                         "Les dépendances d'opération ne peuvent pas être vérifiées",
@@ -562,4 +600,234 @@ fn unavailable_dependency() -> StoreError {
     StoreError::EvidenceUnavailable(
         "Une dépendance exacte du manifeste de validation n'est plus éligible".to_owned(),
     )
+}
+
+#[derive(Deserialize)]
+struct PolicyProfilesView {
+    allowed_profiles: Vec<PolicyProfileCoord>,
+    fallback_profiles: Vec<PolicyProfileCoord>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyProfileCoord {
+    profile_id: Uuid,
+    profile_version: u64,
+    digest: Sha256Digest,
+}
+
+impl UnleashStore {
+    /// Lit dans un même snapshot transactionnel les entrées canoniques du Store pour
+    /// `DraftWorkflowFromIntent` : projet (`sources_json` décodé en `ProjectSourceSpec`),
+    /// profil fournisseur éventuel (validé via `provider_profiles::resolve`) et
+    /// indicateurs `(is_forbidden, is_local_only, requested_profile_allowed_by_policy)`.
+    ///
+    /// # Errors
+    /// Échoue de manière fermée (`StoreError`) si le projet est absent, si le brouillon existe
+    /// déjà, si une colonne JSON `projects` / `settings` / `provider_profiles` est corrompue ou
+    /// si les digests/portées d'une politique modèle ou d'un profil divergent.
+    pub fn read_intent_compilation_inputs(
+        &self,
+        project_id: ProjectId,
+        draft_id: &str,
+        profile_ref: Option<&str>,
+        command_id: CommandId,
+    ) -> Result<
+        (
+            ProjectRecord,
+            Option<ConfiguredProviderProfile>,
+            (bool, bool, bool),
+        ),
+        StoreError,
+    > {
+        let draft_lookup = draft_id.to_owned();
+        let profile_lookup = profile_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let now_ms = self.config().clock.now_ms();
+
+        self.read_snapshot(move |conn, _| {
+            read_intent_compilation_inputs_conn(
+                conn,
+                now_ms,
+                project_id,
+                &draft_lookup,
+                profile_lookup.as_deref(),
+                command_id,
+            )
+        })
+    }
+}
+
+fn read_intent_compilation_inputs_conn(
+    conn: &Connection,
+    now_ms: unleash_domain::TimestampMs,
+    project_id: ProjectId,
+    draft_id: &str,
+    profile_ref: Option<&str>,
+    command_id: CommandId,
+) -> Result<
+    (
+        ProjectRecord,
+        Option<ConfiguredProviderProfile>,
+        (bool, bool, bool),
+    ),
+    StoreError,
+> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_drafts WHERE draft_id = ?1)",
+            [draft_id],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    if exists {
+        return Err(StoreError::RevisionConflict {
+            current_revision: Revision::new(1),
+            expected_revision: Revision::INITIAL,
+            command_id: Some(command_id),
+        });
+    }
+
+    let project = crate::projects_settings::get_project_conn(conn, project_id)?;
+    let pid_str = project_id.to_string();
+    let _ = crate::projects_settings::read_settings_conn(
+        conn,
+        now_ms,
+        SettingsScopeKind::Project,
+        &pid_str,
+    )?;
+    let _ = crate::projects_settings::read_settings_conn(
+        conn,
+        now_ms,
+        SettingsScopeKind::User,
+        "default",
+    )?;
+
+    let project_policies = crate::model_policy_versions::read_active_versions(
+        conn,
+        (SettingsScopeKind::Project, &pid_str),
+    )?;
+    let user_policies = crate::model_policy_versions::read_active_versions(
+        conn,
+        (SettingsScopeKind::User, "default"),
+    )?;
+    let (is_forbidden, is_local_only) = evaluate_active_model_policies(
+        conn,
+        project_policies.values().chain(user_policies.values()),
+    )?;
+
+    let resolved_profile = match profile_ref {
+        Some(reference) => resolve_configured_profile_conn(conn, project_id, reference)?,
+        None => None,
+    };
+    let requested_profile_allowed = match &resolved_profile {
+        None => true,
+        Some(configured) => {
+            let pref =
+                crate::model_selection_bindings::PreferredProfileRef::from_configured(configured);
+            let ok_project = project_policies.is_empty()
+                || project_policies.values().any(|p| p.allows_profile(&pref));
+            let ok_user =
+                user_policies.is_empty() || user_policies.values().any(|p| p.allows_profile(&pref));
+            ok_project && ok_user
+        }
+    };
+
+    Ok((
+        project,
+        resolved_profile,
+        (is_forbidden, is_local_only, requested_profile_allowed),
+    ))
+}
+
+fn evaluate_active_model_policies<'a>(
+    conn: &Connection,
+    policies: impl Iterator<Item = &'a crate::ModelPolicyVersion>,
+) -> Result<(bool, bool), StoreError> {
+    let mut is_forbidden = false;
+    let mut is_local_only = false;
+    for policy in policies {
+        let view = PolicyProfilesView::deserialize(serde_json::to_value(policy)?)?;
+        let limits = policy.limits();
+        if limits.max_llm_calls == 0
+            || limits.max_output_tokens == 0
+            || limits.max_cost_microusd == 0
+            || view.allowed_profiles.is_empty()
+        {
+            is_forbidden = true;
+            continue;
+        }
+        let mut all_local = true;
+        for coord in view.allowed_profiles.iter().chain(&view.fallback_profiles) {
+            let resolved =
+                crate::provider_profiles::resolve(conn, coord.profile_id, coord.profile_version)?
+                    .ok_or_else(|| {
+                    StoreError::InvariantViolation(
+                        "profil autorisé par une politique modèle active absent du registre"
+                            .to_owned(),
+                    )
+                })?;
+            if resolved.configuration_digest != coord.digest {
+                return Err(StoreError::InvariantViolation(
+                    "digest du profil dans la politique modèle divergent de la version configurée"
+                        .to_owned(),
+                ));
+            }
+            if resolved.configuration.payload.locality() != DataLocality::LocalOnly {
+                all_local = false;
+            }
+        }
+        if all_local {
+            is_local_only = true;
+        }
+    }
+    Ok((is_forbidden, is_local_only))
+}
+
+fn resolve_configured_profile_conn(
+    conn: &Connection,
+    project_id: ProjectId,
+    reference: &str,
+) -> Result<Option<ConfiguredProviderProfile>, StoreError> {
+    let pid_str = project_id.to_string();
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT profile_id, profile_version
+             FROM provider_profiles
+             WHERE (profile_version_ref = ?1 OR profile_id = ?1)
+               AND ((scope_kind = 'project' AND scope_owner_key = ?2)
+                    OR (scope_kind = 'user' AND scope_owner_key = 'default'))
+             ORDER BY CASE WHEN scope_kind = 'project' THEN 0 ELSE 1 END,
+                      profile_version DESC
+             LIMIT 1",
+            params![reference, pid_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(StoreError::from_rusqlite)?;
+    let Some((raw_id, raw_ver)) = row else {
+        return Ok(None);
+    };
+    let profile_id = raw_id.parse::<Uuid>().map_err(|_| {
+        StoreError::InvariantViolation("profile_id non UUID dans provider_profiles".to_owned())
+    })?;
+    let profile_version = u64::try_from(raw_ver).map_err(|_| {
+        StoreError::InvariantViolation("profile_version négative dans provider_profiles".to_owned())
+    })?;
+    let configured = crate::provider_profiles::resolve(conn, profile_id, profile_version)?
+        .ok_or_else(|| {
+            StoreError::InvariantViolation(
+                "version de profil absente lors de la résolution canonique".to_owned(),
+            )
+        })?;
+    if let Some(owner) = configured.configuration.project_id
+        && owner != project_id
+    {
+        return Err(StoreError::InvariantViolation(
+            "portée du profil résolu incohérente avec le projet".to_owned(),
+        ));
+    }
+    Ok(Some(configured))
 }

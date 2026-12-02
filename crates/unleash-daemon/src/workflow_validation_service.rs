@@ -181,7 +181,7 @@ fn prepare_report(
             report.workflow_profile = Some(report_profile(compiled.profile));
             report.status = WorkflowValidationStatus::Valid;
             report.bounds = Some(report_bounds(&compiled.bounds)?);
-            report.required_capabilities = Some(Vec::new());
+            report.required_capabilities = Some(compiled.required_capabilities.clone());
             report.normalized_digest = Some(compiled.normalized_digest);
             Some(prepare_normalized_object(
                 store,
@@ -258,6 +258,7 @@ struct ValidatedDefinition {
     normalized_bytes: Vec<u8>,
     normalized_digest: Sha256Digest,
     bounds: CompilationBounds,
+    required_capabilities: Vec<String>,
 }
 
 impl From<unleash_harness::compiler::CompiledWorkflow> for ValidatedDefinition {
@@ -267,6 +268,7 @@ impl From<unleash_harness::compiler::CompiledWorkflow> for ValidatedDefinition {
             normalized_bytes: value.normalized_bytes,
             normalized_digest: value.normalized_digest,
             bounds: value.bounds,
+            required_capabilities: Vec::new(),
         }
     }
 }
@@ -278,6 +280,7 @@ impl From<CompiledLocalWorkflow> for ValidatedDefinition {
             normalized_bytes: value.normalized_bytes,
             normalized_digest: value.normalized_digest,
             bounds: value.bounds,
+            required_capabilities: value.required_capabilities,
         }
     }
 }
@@ -404,6 +407,13 @@ fn validate_local_bindingless(
                 },
             })
         }
+        Err(LocalWorkflowCompileError::BoundLimitExceeded { detail }) => Ok(PreparedValidation {
+            catalogue_manifest_jcs: manifest,
+            outcome: ValidationOutcome::Invalid {
+                profile: Some(profile),
+                diagnostic: error_diagnostic("BoundOverflow", "/body".to_owned(), detail, None),
+            },
+        }),
         Err(LocalWorkflowCompileError::BoundOverflow { actual, limit }) => Ok(PreparedValidation {
             catalogue_manifest_jcs: manifest,
             outcome: ValidationOutcome::Invalid {
