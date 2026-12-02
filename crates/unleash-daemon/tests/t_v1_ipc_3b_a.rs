@@ -1506,6 +1506,11 @@ async fn core_admin_19_ops_full_ipc_and_scoping() {
         "NO_ECHO_WT",
     );
     let ret_rcpt = h.admin.send_command(&cmd_retire).await.unwrap();
+    assert!(
+        !fx.wt_clean_dir.exists(),
+        "RetireWorktree doit supprimer physiquement le répertoire du worktree propre (GIT-03)"
+    );
+    std::fs::create_dir_all(&fx.wt_clean_dir).unwrap();
     std::fs::write(fx.wt_clean_dir.join("after-retire.txt"), "post").unwrap();
     let ret_replay = h.replay_admin(&cmd_retire).await;
     assert_eq!(ret_replay.receipt_id, ret_rcpt.receipt_id);

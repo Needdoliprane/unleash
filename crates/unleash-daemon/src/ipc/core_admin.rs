@@ -36,11 +36,14 @@ use unleash_protocol::dto::{
 };
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, ErrorCode, EventCausation, EventCausationKind, EventCursor,
-    EventEnvelope, GitObjectId, IpcError, MAX_FRAME_BYTES, OperationName, QueryEnvelope,
-    QueryResponse, ReasonCode, ReceiptState, RetryClass, Sensitivity, WorktreeDirty,
+    EventEnvelope, GitObjectId, InventoryCoverageStatus, IpcError, MAX_FRAME_BYTES, OperationName,
+    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass, Sensitivity, WorktreeDirty,
     canonical_sha256, canonicalize_to_vec, compute_command_digest_v2,
 };
-use unleash_store::integration_publication::{IntegrationCommandContext, RetireWorktreeRequest};
+use unleash_store::integration_publication::{
+    FinalizeRetireWorktreeOutcome, FinalizeRetireWorktreeRequest, IntegrationCommandContext,
+    RetireWorktreePhysicalOutcome, RetireWorktreeRequest,
+};
 use unleash_store::objects::PublishedObjectReference;
 use unleash_store::security_recovery_ext::{
     ContextAncestryRelation, RequestContextCompactionRequest, StopProcessRequest,
@@ -3572,9 +3575,15 @@ async fn query_get_worktree(
     let snapshot = unwrap_snapshot_ipc(snapshot)?;
 
     let meta = snapshot.value;
-    let (branch_ref, head_oid, observed_dirty) =
-        observe_worktree_git_state(Path::new(&meta.canonical_path)).await;
-    let dirty = observed_dirty || meta.state == "dirty";
+    let (branch_ref, head_oid, dirty) =
+        match observe_worktree_git_state(Path::new(&meta.canonical_path)).await {
+            WorktreeGitObservation::Observed {
+                branch_ref,
+                head_oid,
+                dirty: git_dirty,
+            } => (branch_ref, head_oid, git_dirty || meta.state == "dirty"),
+            WorktreeGitObservation::Unavailable { .. } => (None, None, meta.state != "retired"),
+        };
 
     query_projection_response(
         query.request_id,
@@ -3658,29 +3667,63 @@ fn read_worktree_meta_conn(
     }))
 }
 
-async fn observe_worktree_git_state(path: &Path) -> (Option<String>, Option<GitObjectId>, bool) {
-    let has_git = tokio::fs::try_exists(path.join(".git"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorktreeGitObservation {
+    Observed {
+        branch_ref: Option<String>,
+        head_oid: Option<GitObjectId>,
+        dirty: bool,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+async fn observe_worktree_git_state(path: &Path) -> WorktreeGitObservation {
+    if !tokio::fs::try_exists(path).await.unwrap_or(false) {
+        return WorktreeGitObservation::Unavailable {
+            reason: String::from("répertoire du worktree absent du disque"),
+        };
+    }
+    if !tokio::fs::try_exists(path.join(".git"))
         .await
-        .unwrap_or(false);
-    if !has_git {
-        return (None, None, false);
+        .unwrap_or(false)
+    {
+        return WorktreeGitObservation::Unavailable {
+            reason: String::from("métadonnées .git absentes dans le worktree"),
+        };
     }
     let canonical_target = tokio::fs::canonicalize(path)
         .await
         .unwrap_or_else(|_| path.to_path_buf());
     let Ok(inventory) = crate::git_inspector::collect(path, None).await else {
-        return (None, None, true);
+        return WorktreeGitObservation::Unavailable {
+            reason: String::from("inspection Git du worktree impossible"),
+        };
     };
-    let matched = inventory
+    if inventory.coverage.status != InventoryCoverageStatus::Complete {
+        return WorktreeGitObservation::Unavailable {
+            reason: String::from("inventaire Git du worktree incomplet"),
+        };
+    }
+    let Some(item) = inventory
         .items
         .into_iter()
-        .find(|item| Path::new(&item.path) == canonical_target);
-    match matched {
-        Some(item) => {
-            let dirty = !matches!(item.dirty, WorktreeDirty::Clean);
-            (item.branch_ref, item.head_oid, dirty)
-        }
-        None => (None, None, false),
+        .find(|item| Path::new(&item.path) == canonical_target)
+    else {
+        return WorktreeGitObservation::Unavailable {
+            reason: String::from("worktree introuvable dans l'inventaire Git du dépôt"),
+        };
+    };
+    if matches!(item.dirty, WorktreeDirty::Unknown) {
+        return WorktreeGitObservation::Unavailable {
+            reason: String::from("propreté du worktree incertaine (unknown)"),
+        };
+    }
+    WorktreeGitObservation::Observed {
+        branch_ref: item.branch_ref,
+        head_oid: item.head_oid,
+        dirty: !matches!(item.dirty, WorktreeDirty::Clean),
     }
 }
 
@@ -3982,10 +4025,10 @@ async fn query_get_workspace_diff(
 
     let snapshot = unwrap_snapshot_ipc(snapshot)?;
     let ctx = snapshot.value;
-    let mut all_entries = Vec::new();
+    let mut all_entry_spans: Vec<(usize, WorkspaceDiffEntry)> = Vec::new();
     let mut all_lines = ctx.snapshot_lines;
     if let Some(entry) = ctx.snapshot_entry {
-        all_entries.push(entry);
+        all_entry_spans.push((0, entry));
     }
 
     let mut git_truncated = false;
@@ -3998,6 +4041,7 @@ async fn query_get_workspace_diff(
                 RetryClass::Never,
             ));
         }
+        let git_line_base = all_lines.len();
         let (git_entries, git_lines, was_truncated) = collect_readonly_git_diff_with_timeout(
             root,
             input.base_ref.as_deref(),
@@ -4008,20 +4052,24 @@ async fn query_get_workspace_diff(
         .await
         .map_err(git_diff_failure_to_ipc_error)?;
         git_truncated = was_truncated;
-        all_entries.extend(git_entries);
+        for (rel_start, entry) in git_entries {
+            all_entry_spans.push((git_line_base.saturating_add(rel_start), entry));
+        }
         all_lines.extend(git_lines);
     }
 
     let total_lines = all_lines.len();
+    let page_end = offset.saturating_add(limit);
     let sliced_lines: Vec<String> = all_lines.into_iter().skip(offset).take(limit).collect();
-    let page_truncated = offset.saturating_add(limit) < total_lines;
+    let page_truncated = page_end < total_lines;
     let truncated = git_truncated || page_truncated;
-    let next_cursor = page_truncated.then(|| format!("offset:{}", offset.saturating_add(limit)));
-    let entries: Vec<WorkspaceDiffEntry> = if offset == 0 {
-        all_entries.into_iter().take(limit).collect()
-    } else {
-        Vec::new()
-    };
+    let next_cursor = page_truncated.then(|| format!("offset:{page_end}"));
+    let entries: Vec<WorkspaceDiffEntry> = all_entry_spans
+        .into_iter()
+        .filter_map(|(start_line, entry)| {
+            (start_line >= offset && start_line < page_end).then_some(entry)
+        })
+        .collect();
 
     query_projection_response(
         query.request_id,
@@ -4243,11 +4291,13 @@ async fn collect_readonly_git_diff_with_timeout(
     target_ref: Option<&str>,
     path_filters: &[String],
     timeout: Duration,
-) -> Result<(Vec<WorkspaceDiffEntry>, Vec<String>, bool), GitDiffFailure> {
+) -> Result<(Vec<(usize, WorkspaceDiffEntry)>, Vec<String>, bool), GitDiffFailure> {
     let mut args = vec![
         String::from("--no-replace-objects"),
         String::from("-c"),
         String::from("core.fsmonitor=false"),
+        String::from("-c"),
+        String::from("core.quotepath=false"),
         String::from("-c"),
         String::from("protocol.allow=never"),
         String::from("diff"),
@@ -4761,35 +4811,135 @@ fn redact_inline_kv_secrets(input: &str) -> String {
     out
 }
 
-fn parse_unified_diff(text: &str) -> (Vec<WorkspaceDiffEntry>, Vec<String>) {
-    let mut entries: Vec<WorkspaceDiffEntry> = Vec::new();
+fn unquote_git_c_string(quoted: &str) -> Option<(String, &str)> {
+    let rest = quoted.strip_prefix('"')?;
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        let b = *bytes.get(i)?;
+        if b == b'"' {
+            let decoded = String::from_utf8_lossy(&out).into_owned();
+            return Some((decoded, rest.get(i + 1..)?));
+        }
+        if b != b'\\' {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let esc = *bytes.get(i)?;
+        match esc {
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b't' => out.push(b'\t'),
+            b'n' => out.push(b'\n'),
+            b'v' => out.push(0x0b),
+            b'f' => out.push(0x0c),
+            b'r' => out.push(b'\r'),
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'0'..=b'7' => {
+                let d0 = esc - b'0';
+                let d1 = *bytes.get(i + 1)?;
+                let d2 = *bytes.get(i + 2)?;
+                if !(b'0'..=b'7').contains(&d1) || !(b'0'..=b'7').contains(&d2) {
+                    return None;
+                }
+                let val = (d0 << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val);
+                i += 2;
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    None
+}
+
+fn decode_git_path_token(raw: &str) -> String {
+    if raw.starts_with('"')
+        && let Some((decoded, "")) = unquote_git_c_string(raw)
+    {
+        return decoded;
+    }
+    raw.to_owned()
+}
+
+fn strip_diff_side_prefix(path: &str, prefix: &str) -> String {
+    path.strip_prefix(prefix).unwrap_or(path).to_owned()
+}
+
+fn parse_diff_git_path(rest: &str) -> String {
+    if rest.starts_with('"')
+        && let Some((left_raw, after_left)) = unquote_git_c_string(rest)
+    {
+        let _ = left_raw;
+        if let Some(right_part) = after_left.strip_prefix(' ') {
+            let right_raw = decode_git_path_token(right_part.trim_end());
+            return strip_diff_side_prefix(&right_raw, "b/");
+        }
+    }
+
+    if let Some((_before_quote, right_quoted)) = rest.split_once(" \"b/") {
+        let candidate = format!("\"b/{}", right_quoted.trim_end());
+        let right_raw = decode_git_path_token(&candidate);
+        return strip_diff_side_prefix(&right_raw, "b/");
+    }
+
+    if let Some(after_a) = rest.strip_prefix("a/") {
+        for (idx, _) in after_a.match_indices(" b/") {
+            if let (Some(left), Some(right)) = (after_a.get(..idx), after_a.get(idx + 3..))
+                && left == right
+            {
+                return right.to_owned();
+            }
+        }
+        if let Some((_, right)) = after_a.split_once(" b/") {
+            return right.to_owned();
+        }
+        return after_a.to_owned();
+    }
+
+    rest.split(" b/").nth(1).unwrap_or(rest).to_owned()
+}
+
+fn parse_unified_diff(text: &str) -> (Vec<(usize, WorkspaceDiffEntry)>, Vec<String>) {
+    let mut entries: Vec<(usize, WorkspaceDiffEntry)> = Vec::new();
     let mut all_lines: Vec<String> = Vec::new();
-    let mut current: Option<WorkspaceDiffEntry> = None;
+    let mut current: Option<(usize, WorkspaceDiffEntry)> = None;
 
     for raw_line in text.lines() {
+        let line_idx = all_lines.len();
         let line = raw_line.to_owned();
         all_lines.push(line.clone());
-        if let Some(rest) = raw_line.strip_prefix("diff --git a/") {
+        if let Some(rest) = raw_line.strip_prefix("diff --git ") {
             if let Some(prev) = current.take() {
                 entries.push(prev);
             }
-            let path = rest.split(" b/").nth(1).unwrap_or(rest).to_owned();
-            current = Some(WorkspaceDiffEntry {
-                path,
-                change_kind: String::from("modified"),
-                old_digest: None,
-                new_digest: None,
-                hunks: vec![line],
-            });
+            let path = parse_diff_git_path(rest);
+            current = Some((
+                line_idx,
+                WorkspaceDiffEntry {
+                    path,
+                    change_kind: String::from("modified"),
+                    old_digest: None,
+                    new_digest: None,
+                    hunks: vec![line],
+                },
+            ));
             continue;
         }
-        if let Some(entry) = current.as_mut() {
+        if let Some((_, entry)) = current.as_mut() {
             if raw_line.starts_with("new file mode ") {
                 entry.change_kind = String::from("added");
             } else if raw_line.starts_with("deleted file mode ") {
                 entry.change_kind = String::from("deleted");
             } else if raw_line.starts_with("rename from ") {
                 entry.change_kind = String::from("renamed");
+            } else if let Some(target_raw) = raw_line.strip_prefix("rename to ") {
+                entry.change_kind = String::from("renamed");
+                entry.path = decode_git_path_token(target_raw);
             }
             entry.hunks.push(line);
         }
@@ -6015,6 +6165,296 @@ async fn preflight_retire_worktree(
     Ok((wt_canonical_path, wt_state))
 }
 
+async fn run_worktree_git_cmd(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    let path = std::env::var_os("PATH").ok_or_else(|| String::from("PATH Git absent"))?;
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(cwd)
+        .env_clear()
+        .env("PATH", path)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .args([
+            "--no-replace-objects",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args);
+    match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(err)) => Err(format!(
+            "exécution Git worktree impossible : {}",
+            err.kind()
+        )),
+        Err(_) => Err(String::from(
+            "délai dépassé lors de l'opération Git worktree",
+        )),
+    }
+}
+
+async fn resolve_git_common_repo_root(wt_path: &Path) -> Result<PathBuf, String> {
+    let out = run_worktree_git_cmd(
+        wt_path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(String::from(
+            "impossible de résoudre le dépôt Git commun du worktree",
+        ));
+    }
+    let raw = std::str::from_utf8(&out.stdout)
+        .map_err(|_| String::from("chemin git-common-dir non UTF-8"))?
+        .trim_end_matches(['\r', '\n']);
+    let common_path = Path::new(raw);
+    let repo_root = if common_path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        common_path.parent().unwrap_or(common_path).to_path_buf()
+    } else {
+        common_path.to_path_buf()
+    };
+    Ok(tokio::fs::canonicalize(&repo_root)
+        .await
+        .unwrap_or(repo_root))
+}
+
+async fn check_worktree_retention_and_reachability(
+    repo_root: &Path,
+    branch_ref: Option<&str>,
+    head_oid: Option<&GitObjectId>,
+    retention_policy: &str,
+) -> Result<Result<(), String>, String> {
+    let Some(oid) = head_oid else {
+        // Branche unborn sans commit : aucun historique à conserver.
+        return Ok(Ok(()));
+    };
+    let out = run_worktree_git_cmd(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--contains",
+            &oid.hex,
+            "refs/heads",
+            "refs/tags",
+            "refs/unleash",
+        ],
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(String::from(
+            "impossible de vérifier l'atteignabilité du commit du worktree",
+        ));
+    }
+    let containing: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    match retention_policy {
+        "keep_branch" | "archive" => {
+            if containing.is_empty() {
+                return Ok(Err(String::from(
+                    "commit HEAD détaché non atteignable par aucune branche ou référence de conservation",
+                )));
+            }
+            Ok(Ok(()))
+        }
+        "delete_if_merged" | "standard_q12" => {
+            let has_other_ref = containing.iter().any(|r| Some(r.as_str()) != branch_ref);
+            if !has_other_ref {
+                return Ok(Err(format!(
+                    "politique '{retention_policy}' refusée : le commit {} n'est pas atteignable depuis une autre référence publiée ou conservée",
+                    oid.hex
+                )));
+            }
+            Ok(Ok(()))
+        }
+        other => Ok(Err(format!(
+            "politique de rétention non reconnue : {other}"
+        ))),
+    }
+}
+
+async fn is_worktree_locked_in_git(repo_root: &Path, wt_canon: &Path) -> bool {
+    let Ok(out) = run_worktree_git_cmd(repo_root, &["worktree", "list", "--porcelain", "-z"]).await
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let records = out.stdout.split(|b| *b == 0);
+    let mut current_matches = false;
+    for field in records {
+        if field.is_empty() {
+            current_matches = false;
+            continue;
+        }
+        if let Some(raw_path) = field.strip_prefix(b"worktree ") {
+            let path_s = String::from_utf8_lossy(raw_path);
+            let p = Path::new(path_s.as_ref());
+            current_matches = p == wt_canon
+                || tokio::fs::canonicalize(p)
+                    .await
+                    .is_ok_and(|c| c == wt_canon);
+        } else if current_matches && (field == b"locked" || field.starts_with(b"locked ")) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn execute_physical_worktree_retirement(
+    repo_root: &Path,
+    wt_path: &Path,
+    branch_ref: Option<&str>,
+    retention_policy: &str,
+) -> RetireWorktreePhysicalOutcome {
+    let wt_canon = tokio::fs::canonicalize(wt_path)
+        .await
+        .unwrap_or_else(|_| wt_path.to_path_buf());
+    let wt_str = wt_canon.to_string_lossy().into_owned();
+
+    let locked = is_worktree_locked_in_git(repo_root, &wt_canon).await;
+    if locked {
+        match run_worktree_git_cmd(repo_root, &["worktree", "unlock", &wt_str]).await {
+            Ok(unlock_out) if unlock_out.status.success() => {}
+            Ok(unlock_out) => {
+                let diag = redact_git_diagnostic(&unlock_out.stderr);
+                return RetireWorktreePhysicalOutcome::FailedOrUncertain {
+                    reconciliation_status: "outcome_unknown",
+                    detail: format!("déverrouillage du worktree impossible avant retrait : {diag}"),
+                    observation_json: json!({
+                        "phase": "unlock",
+                        "locked": true,
+                        "unlocked": false,
+                    }),
+                };
+            }
+            Err(err) => {
+                return RetireWorktreePhysicalOutcome::FailedOrUncertain {
+                    reconciliation_status: "outcome_unknown",
+                    detail: err,
+                    observation_json: json!({
+                        "phase": "unlock",
+                        "locked": true,
+                        "unlocked": false,
+                    }),
+                };
+            }
+        }
+    }
+
+    let remove_out = match run_worktree_git_cmd(repo_root, &["worktree", "remove", &wt_str]).await {
+        Ok(out) => out,
+        Err(err) => {
+            return RetireWorktreePhysicalOutcome::FailedOrUncertain {
+                reconciliation_status: "outcome_unknown",
+                detail: err,
+                observation_json: json!({
+                    "phase": "worktree_remove",
+                    "removed_from_git": false,
+                }),
+            };
+        }
+    };
+    if !remove_out.status.success() {
+        let diag = redact_git_diagnostic(&remove_out.stderr);
+        let still_exists = tokio::fs::try_exists(&wt_canon).await.unwrap_or(true);
+        return RetireWorktreePhysicalOutcome::FailedOrUncertain {
+            reconciliation_status: "target_diverged",
+            detail: format!("git worktree remove a refusé ou échoué ({diag})"),
+            observation_json: json!({
+                "phase": "worktree_remove",
+                "exit_code": remove_out.status.code(),
+                "disk_exists_after": still_exists,
+            }),
+        };
+    }
+
+    let mut branch_deleted = false;
+    if retention_policy == "delete_if_merged"
+        && let Some(short) = branch_ref.and_then(|r| r.strip_prefix("refs/heads/"))
+        && short != "main"
+        && short != "master"
+        && let Ok(del_out) = run_worktree_git_cmd(repo_root, &["branch", "-d", short]).await
+    {
+        branch_deleted = del_out.status.success();
+    }
+
+    let disk_gone = matches!(tokio::fs::try_exists(&wt_canon).await, Ok(false))
+        && matches!(tokio::fs::try_exists(wt_path).await, Ok(false));
+    let inv = match crate::git_inspector::collect(repo_root, None).await {
+        Ok(inv) => inv,
+        Err(_) => {
+            return RetireWorktreePhysicalOutcome::FailedOrUncertain {
+                reconciliation_status: "observation_unavailable",
+                detail: String::from(
+                    "réobservation Git après git worktree remove indisponible ; réconciliation requise",
+                ),
+                observation_json: json!({
+                    "phase": "post_remove_verify",
+                    "disk_gone": disk_gone,
+                    "inventory_complete": false,
+                }),
+            };
+        }
+    };
+    let still_in_git = inv
+        .items
+        .iter()
+        .any(|item| Path::new(&item.path) == wt_canon);
+    if inv.coverage.status != InventoryCoverageStatus::Complete {
+        return RetireWorktreePhysicalOutcome::FailedOrUncertain {
+            reconciliation_status: "observation_unavailable",
+            detail: String::from("inventaire Git post-retrait incomplet ; réconciliation requise"),
+            observation_json: json!({
+                "phase": "post_remove_verify",
+                "disk_gone": disk_gone,
+                "still_in_git": still_in_git,
+                "inventory_complete": false,
+            }),
+        };
+    }
+    if !disk_gone || still_in_git {
+        return RetireWorktreePhysicalOutcome::FailedOrUncertain {
+            reconciliation_status: "target_diverged",
+            detail: String::from(
+                "le worktree reste visible sur disque ou dans git worktree list après retrait",
+            ),
+            observation_json: json!({
+                "phase": "post_remove_verify",
+                "disk_gone": disk_gone,
+                "still_in_git": still_in_git,
+                "inventory_complete": true,
+            }),
+        };
+    }
+
+    RetireWorktreePhysicalOutcome::VerifiedRemoved {
+        observation_json: json!({
+            "removed_from_disk": true,
+            "removed_from_git": true,
+            "retention_policy": retention_policy,
+            "branch_deleted": branch_deleted,
+            "post_inventory_coverage": "complete",
+        }),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Orchestration atomique RetireWorktree en 3 phases (précontrôles/atteignabilité, intention durable, retrait Git+disque vérifié, finalisation)"
+)]
 async fn handle_retire_worktree_command(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -6048,6 +6488,20 @@ async fn handle_retire_worktree_command(
         ));
     }
 
+    let retention_policy = payload
+        .retention_policy
+        .clone()
+        .unwrap_or_else(|| String::from("keep_branch"));
+    if !matches!(
+        retention_policy.as_str(),
+        "keep_branch" | "archive" | "delete_if_merged" | "standard_q12"
+    ) {
+        return Err(invalid_command_arg(
+            cid,
+            "RetireWorktree : retention_policy invalide",
+        ));
+    }
+
     let (wt_canonical_path, wt_state) = preflight_retire_worktree(
         state,
         cid,
@@ -6056,13 +6510,6 @@ async fn handle_retire_worktree_command(
         payload.path.as_deref(),
     )
     .await?;
-
-    let is_dirty = if existing_receipt {
-        false
-    } else {
-        let (_, _, git_dirty) = observe_worktree_git_state(Path::new(&wt_canonical_path)).await;
-        git_dirty || wt_state == "dirty"
-    };
 
     let req = RetireWorktreeRequest {
         command: IntegrationCommandContext {
@@ -6076,41 +6523,220 @@ async fn handle_retire_worktree_command(
         expected_revision: cmd.expected_revision,
         reason: payload
             .reason
+            .clone()
             .unwrap_or_else(|| String::from("retrait du worktree demandé via IPC")),
-        retention_policy: payload
-            .retention_policy
-            .unwrap_or_else(|| String::from("keep_branch")),
-        is_dirty,
+        retention_policy: retention_policy.clone(),
+        is_dirty: false,
     };
 
-    let store_exec = Arc::clone(&state.store);
-    let actor_exec = session.actor_id.clone();
-    let receipt = tokio::task::spawn_blocking(move || {
-        let _res = store_exec.retire_worktree(req)?;
-        match store_exec.inspect_command_receipt(&actor_exec, cid)? {
-            unleash_store::ReceiptInspectionOutcome::Full(full) => Ok(full.receipt),
-            unleash_store::ReceiptInspectionOutcome::Tombstone { receipt_id, .. } => {
-                Err(StoreError::IdempotencyWindowExpired {
-                    command_id: cid,
-                    receipt_id,
+    if existing_receipt {
+        let store_exec = Arc::clone(&state.store);
+        let actor_exec = session.actor_id.clone();
+        let req_exec = req;
+        let receipt = tokio::task::spawn_blocking(move || {
+            let _res = store_exec.retire_worktree(req_exec)?;
+            inspect_retire_receipt_blocking(&store_exec, &actor_exec, cid)
+        })
+        .await
+        .map_err(|_| internal_ipc_error("Rejeu RetireWorktree interrompu", Some(cid)))?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+        record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
+        return Ok(receipt);
+    }
+
+    let store_pre = Arc::clone(&state.store);
+    let req_pre = RetireWorktreeRequest {
+        is_dirty: wt_state == "dirty",
+        ..req.clone()
+    };
+    tokio::task::spawn_blocking(move || store_pre.check_retire_worktree_preconditions(&req_pre))
+        .await
+        .map_err(|_| internal_ipc_error("Précontrôle RetireWorktree interrompu", Some(cid)))?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+
+    let wt_path = PathBuf::from(&wt_canonical_path);
+    let (branch_ref, head_oid) = match observe_worktree_git_state(&wt_path).await {
+        WorktreeGitObservation::Observed {
+            branch_ref,
+            head_oid,
+            dirty,
+        } => {
+            if dirty {
+                return Err(store_error_to_ipc_error(
+                    &StoreError::ContractViolation {
+                        reason: Some(ReasonCode::DirtyWorktree),
+                        message: format!(
+                            "worktree '{worktree_id}' contient du travail non committé"
+                        ),
+                    },
+                    Some(cid),
+                ));
+            }
+            (branch_ref, head_oid)
+        }
+        WorktreeGitObservation::Unavailable { reason } => {
+            let store_rec = Arc::clone(&state.store);
+            let cmd_rec = req.command.clone();
+            let exp_rev = cmd.expected_revision;
+            let reason_cp = reason.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store_rec.mark_worktree_needs_reconciliation(
+                    cmd_project,
+                    worktree_id,
+                    exp_rev,
+                    &cmd_rec,
+                    &reason_cp,
+                )
+            })
+            .await;
+            return Err(IpcError::from_reason(
+                ReasonCode::GitOutcomeUnknown,
+                format!("Retrait du worktree bloqué : {reason} ; réconciliation requise"),
+            )
+            .with_command_id(cid));
+        }
+    };
+
+    let repo_root = match resolve_git_common_repo_root(&wt_path).await {
+        Ok(root) => root,
+        Err(reason) => {
+            return Err(IpcError::from_reason(
+                ReasonCode::GitOutcomeUnknown,
+                format!("Retrait du worktree bloqué : {reason} ; réconciliation requise"),
+            )
+            .with_command_id(cid));
+        }
+    };
+    match check_worktree_retention_and_reachability(
+        &repo_root,
+        branch_ref.as_deref(),
+        head_oid.as_ref(),
+        &retention_policy,
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(retention_err)) => {
+            return Err(store_error_to_ipc_error(
+                &StoreError::ContractViolation {
+                    reason: Some(ReasonCode::DirtyWorktree),
+                    message: retention_err,
+                },
+                Some(cid),
+            ));
+        }
+        Err(obs_err) => {
+            return Err(IpcError::from_reason(
+                ReasonCode::GitOutcomeUnknown,
+                format!("Retrait du worktree bloqué : {obs_err} ; réconciliation requise"),
+            )
+            .with_command_id(cid));
+        }
+    }
+
+    let store_intent = Arc::clone(&state.store);
+    let actor_ref = session.actor_ref.clone();
+    let actor_id_p = session.actor_id.clone();
+    let client_kind = session.client_kind;
+    let req_intent = req.clone();
+    let intent = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        let principal_ref = actor_ref.clone();
+        store_intent.execute_in_writer_tx(
+            unleash_store::WriteCriticality::Normal,
+            move |tx, now| {
+                super::skills_reports::ensure_active_user_principal_tx(
+                    tx,
+                    client_kind,
+                    &principal_ref,
+                    &actor_id_p,
+                    now,
+                )
+            },
+        )?;
+        store_intent.prepare_retire_worktree_intent(req_intent, actor_ref)
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Intention RetireWorktree interrompue", Some(cid)))?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+
+    if intent.replayed.is_some() {
+        let store_r = Arc::clone(&state.store);
+        let actor_r = session.actor_id.clone();
+        let receipt = tokio::task::spawn_blocking(move || {
+            inspect_retire_receipt_blocking(&store_r, &actor_r, cid)
+        })
+        .await
+        .map_err(|_| internal_ipc_error("Inspection reçu RetireWorktree interrompue", Some(cid)))?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+        record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
+        return Ok(receipt);
+    }
+
+    let physical_outcome = execute_physical_worktree_retirement(
+        &repo_root,
+        &wt_path,
+        branch_ref.as_deref(),
+        &retention_policy,
+    )
+    .await;
+
+    let store_fin = Arc::clone(&state.store);
+    let actor_fin = session.actor_id.clone();
+    let action_id = intent.action_id;
+    let fin_res = tokio::task::spawn_blocking(move || -> Result<CommandReceipt, StoreError> {
+        match store_fin.finalize_retire_worktree_outcome(FinalizeRetireWorktreeRequest {
+            request: req,
+            action_id,
+            evidence_id: None,
+            outcome: physical_outcome,
+        })? {
+            FinalizeRetireWorktreeOutcome::Retired(_) => {
+                inspect_retire_receipt_blocking(&store_fin, &actor_fin, cid)
+            }
+            FinalizeRetireWorktreeOutcome::NeedsReconciliation { detail, .. } => {
+                Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::GitOutcomeUnknown),
+                    message: detail,
                 })
             }
         }
     })
     .await
-    .map_err(|_| internal_ipc_error("Exécution RetireWorktree interrompue", Some(cid)))?
+    .map_err(|_| {
+        IpcError::from_reason(
+            ReasonCode::GitOutcomeUnknown,
+            "Issue inconnue lors de la finalisation RetireWorktree ; réconciliation requise",
+        )
+        .with_command_id(cid)
+    })?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
     record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
     publish_committed_events_ordered(
         state,
-        receipt.event_cursor.stream_id,
-        receipt.event_cursor.sequence.as_u64(),
+        fin_res.event_cursor.stream_id,
+        fin_res.event_cursor.sequence.as_u64(),
         1,
         &[],
     )
     .await;
-    Ok(receipt)
+    Ok(fin_res)
+}
+
+fn inspect_retire_receipt_blocking(
+    store: &UnleashStore,
+    actor_id: &unleash_domain::ActorId,
+    cid: CommandId,
+) -> Result<CommandReceipt, StoreError> {
+    match store.inspect_command_receipt(actor_id, cid)? {
+        ReceiptInspectionOutcome::Full(full) => Ok(full.receipt),
+        ReceiptInspectionOutcome::Tombstone { receipt_id, .. } => {
+            Err(StoreError::IdempotencyWindowExpired {
+                command_id: cid,
+                receipt_id,
+            })
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6570,5 +7196,41 @@ mod tests {
         assert!(redacted.contains("token=[REDACTED]"));
         assert!(redacted.ends_with("..."));
         assert!(redacted.chars().count() <= WORKSPACE_DIFF_DIAGNOSTIC_MAX_CHARS + 3);
+    }
+
+    #[test]
+    fn t_git01_parse_unified_diff_decodes_unicode_c_quoted_spaced_and_renamed_paths() {
+        let diff_text = concat!(
+            "diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"\n",
+            "index 1111111..2222222 100644\n",
+            "--- \"a/caf\\303\\251.txt\"\n",
+            "+++ \"b/caf\\303\\251.txt\"\n",
+            "@@ -1 +1,2 @@\n",
+            " bonjour\n",
+            "+crème\n",
+            "diff --git a/dir with spaces/my file.txt b/dir with spaces/my file.txt\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/dir with spaces/my file.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+hello\n",
+            "diff --git \"a/old \\\"q\\\".txt\" \"b/new \\\"q\\\" café.txt\"\n",
+            "similarity index 100%\n",
+            "rename from \"old \\\"q\\\".txt\"\n",
+            "rename to \"new \\\"q\\\" café.txt\"\n",
+        );
+        let (entries, lines) = super::parse_unified_diff(diff_text);
+        assert_eq!(lines.len(), 17);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].0, 0);
+        assert_eq!(entries[0].1.path, "café.txt");
+        assert_eq!(entries[0].1.change_kind, "modified");
+        assert_eq!(entries[0].1.hunks.len(), 7);
+        assert_eq!(entries[1].0, 7);
+        assert_eq!(entries[1].1.path, "dir with spaces/my file.txt");
+        assert_eq!(entries[1].1.change_kind, "added");
+        assert_eq!(entries[2].0, 13);
+        assert_eq!(entries[2].1.path, "new \"q\" café.txt");
+        assert_eq!(entries[2].1.change_kind, "renamed");
     }
 }

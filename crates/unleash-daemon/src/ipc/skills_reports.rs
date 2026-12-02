@@ -4400,7 +4400,7 @@ async fn cmd_publish_integration(
         publish_committed_events_ordered(state, stream_id, intent_seq, 1, &[]).await;
     }
 
-    // 2. Phase 2 : exécution CAS réelle sur le dépôt Git hors transaction writer SQLite
+    // 2. Phase 2 : exécution CAS réelle sur le dépôt Git + réobservation cible/inventaire post-CAS sous bail
     let repo_path = Path::new(&prepared.candidate.repository_root_path);
     let git_outcome = match &prepared.candidate.target.precondition {
         IntegrationTargetPrecondition::ObservedOid(old_oid) => {
@@ -11594,6 +11594,30 @@ fn acquire_git_lease_tx(
 type PublishFinalizeOutcome =
     Result<(CommandReceipt, StreamId, u64, usize), (IpcError, Option<(StreamId, u64)>)>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitCasPostObservation {
+    observed_new_oid: Option<GitObjectId>,
+    inventory_coverage: Option<InventoryCoverageStatus>,
+    target_checked_out: Option<bool>,
+    git_profile_digest: Option<Sha256Digest>,
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitCasPublishOutcome {
+    VerifiedSuccess {
+        observed_old_oid: Option<GitObjectId>,
+        observed_new_oid: GitObjectId,
+        post: GitCasPostObservation,
+    },
+    FailedOrUnknown {
+        error: IpcError,
+        reconciliation_status: &'static str,
+        observed_old_oid: Option<GitObjectId>,
+        post: GitCasPostObservation,
+    },
+}
+
 fn finalize_integration_publish(
     store: &UnleashStore,
     cmd: &CommandEnvelope,
@@ -11601,31 +11625,40 @@ fn finalize_integration_publish(
     actor_ref: &str,
     wire_digest: Sha256Digest,
     prepared: &PreparedIntegrationPublish,
-    git_outcome: Result<(), IpcError>,
+    git_outcome: GitCasPublishOutcome,
 ) -> PublishFinalizeOutcome {
-    let observed_old = match &prepared.candidate.target.precondition {
-        IntegrationTargetPrecondition::ObservedOid(oid) => Some(oid.clone()),
-        IntegrationTargetPrecondition::RefAbsent => None,
-    };
     match git_outcome {
-        Ok(()) => finalize_integration_success(
+        GitCasPublishOutcome::VerifiedSuccess {
+            observed_old_oid,
+            observed_new_oid,
+            post,
+        } => finalize_integration_success(
             store,
             cmd,
             actor_id,
             actor_ref,
             wire_digest,
             prepared,
-            observed_old.as_ref(),
+            observed_old_oid.as_ref(),
+            &observed_new_oid,
+            &post,
         ),
-        Err(err) => finalize_integration_failure(
+        GitCasPublishOutcome::FailedOrUnknown {
+            error,
+            reconciliation_status,
+            observed_old_oid,
+            post,
+        } => finalize_integration_failure(
             store,
             cmd,
             actor_id,
             actor_ref,
             wire_digest,
             prepared,
-            observed_old.as_ref(),
-            err,
+            observed_old_oid.as_ref(),
+            reconciliation_status,
+            &post,
+            error,
         ),
     }
 }
@@ -11673,6 +11706,10 @@ fn classify_finalize_tx_error(
 }
 
 #[expect(
+    clippy::too_many_arguments,
+    reason = "Finalisation transactionnelle complète avec preuve CAS post-réobservation"
+)]
+#[expect(
     clippy::too_many_lines,
     reason = "Transaction atomique complète finalisant observation, publication, bail et reçu réel"
 )]
@@ -11684,6 +11721,8 @@ fn finalize_integration_success(
     wire_digest: Sha256Digest,
     prepared: &PreparedIntegrationPublish,
     observed_old: Option<&GitObjectId>,
+    observed_new: &GitObjectId,
+    post: &GitCasPostObservation,
 ) -> PublishFinalizeOutcome {
     let old_oid_json = observed_old
         .map(serde_json::to_string)
@@ -11695,8 +11734,8 @@ fn finalize_integration_success(
                 None,
             )
         })?;
-    let new_oid_json = serde_json::to_string(&prepared.candidate.new_oid).map_err(|e| {
-        tracing::error!(error = %e, "Échec sérialisation new_oid Git");
+    let new_oid_json = serde_json::to_string(observed_new).map_err(|e| {
+        tracing::error!(error = %e, "Échec sérialisation observed_new Git");
         (
             store_error_to_ipc_error(&StoreError::from(e), Some(cmd.command_id)),
             None,
@@ -11707,8 +11746,12 @@ fn finalize_integration_success(
         "kind": "git_publish_observation",
         "candidate_id": prepared.candidate.candidate_id.to_string(),
         "target_ref": prepared.candidate.target.ref_name,
+        "expected_new_oid": prepared.candidate.new_oid,
         "observed_old_oid": observed_old,
-        "observed_new_oid": prepared.candidate.new_oid,
+        "observed_new_oid": observed_new,
+        "post_cas_inventory_coverage": post.inventory_coverage,
+        "post_cas_target_checked_out": post.target_checked_out,
+        "post_cas_git_profile_digest": post.git_profile_digest,
         "action_id": prepared.action_id,
     }))
     .map_err(|_| {
@@ -11918,6 +11961,8 @@ fn finalize_integration_failure(
     wire_digest: Sha256Digest,
     prepared: &PreparedIntegrationPublish,
     observed_old: Option<&GitObjectId>,
+    reconciliation_status: &'static str,
+    post: &GitCasPostObservation,
     err: IpcError,
 ) -> PublishFinalizeOutcome {
     let old_oid_json = observed_old
@@ -11925,6 +11970,18 @@ fn finalize_integration_failure(
         .transpose()
         .map_err(|e| {
             tracing::error!(error = %e, "Échec sérialisation observed_old Git");
+            (
+                store_error_to_ipc_error(&StoreError::from(e), Some(cmd.command_id)),
+                None,
+            )
+        })?;
+    let new_oid_json = post
+        .observed_new_oid
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| {
+            tracing::error!(error = %e, "Échec sérialisation observed_new Git");
             (
                 store_error_to_ipc_error(&StoreError::from(e), Some(cmd.command_id)),
                 None,
@@ -11943,20 +12000,43 @@ fn finalize_integration_failure(
     } else {
         "failed"
     };
-    let target_rec_status = if is_unknown {
-        "outcome_unknown"
-    } else {
-        "target_diverged"
-    };
+    let target_rec_status = reconciliation_status;
     let target_rcpt_state = if is_unknown {
         ReceiptState::Blocked
     } else {
         ReceiptState::Rejected
     };
 
+    let ev_id = derive_uuid(cmd.command_id.as_uuid(), "pub-obs-evidence");
+    let obs_bytes_res = canonicalize_to_vec(&json!({
+        "kind": "git_publish_observation",
+        "candidate_id": prepared.candidate.candidate_id.to_string(),
+        "target_ref": prepared.candidate.target.ref_name,
+        "expected_new_oid": prepared.candidate.new_oid,
+        "observed_old_oid": observed_old,
+        "observed_new_oid": post.observed_new_oid,
+        "reconciliation_status": target_rec_status,
+        "post_cas_inventory_coverage": post.inventory_coverage,
+        "post_cas_target_checked_out": post.target_checked_out,
+        "post_cas_git_profile_digest": post.git_profile_digest,
+        "detail": post.detail,
+        "action_id": prepared.action_id,
+    }));
+    let staged_opt = obs_bytes_res.ok().and_then(|bytes| {
+        stage_cas_handle(
+            store,
+            &bytes,
+            "application/json",
+            "evidence",
+            &ev_id.to_string(),
+        )
+        .ok()
+    });
+
     let id_gen = Arc::clone(&store.config().id_generator);
     let consumer_ver = store.config().consumer_version.clone();
     let retention_days = store.config().default_receipt_retention_days;
+    let staged_tx = staged_opt.clone();
     let cmd_owned = cmd.clone();
     let actor_id_owned = actor_id.clone();
     let actor_ref_owned = actor_ref.to_owned();
@@ -11978,8 +12058,39 @@ fn finalize_integration_failure(
         )?
         .is_some()
         {
-            return Ok(None);
+            return Ok((None, false));
         }
+
+        let stored_ev_id = if let Some(ref staged_handle) = staged_tx {
+            let obj_hash = tx_publish_cas_handle(
+                tx,
+                id_gen.as_ref(),
+                now,
+                daemon.authority_generation,
+                staged_handle,
+                "evidence",
+                &ev_id.to_string(),
+                "object_hash",
+            )?;
+            let git_snap_ref = format!("git-ref:{}", cand.target.ref_name);
+            tx.execute(
+                "INSERT OR IGNORE INTO evidence(
+                    evidence_id, kind, action_id, run_id, snapshot_ref, object_hash,
+                    producer_id, observed_at_ms, schema_version, supersedes_id, availability
+                 ) VALUES(?1, 'observation', ?2, NULL, ?3, ?4, ?5, ?6, 1, NULL, 'available')",
+                params![
+                    ev_id.to_string(),
+                    action_id.to_string(),
+                    git_snap_ref,
+                    obj_hash.as_prefixed_str(),
+                    INVENTORY_OBSERVER_PRINCIPAL,
+                    now.as_i64(),
+                ],
+            )?;
+            Some(ev_id.to_string())
+        } else {
+            None
+        };
 
         tx.execute(
             "UPDATE actions
@@ -12002,16 +12113,18 @@ fn finalize_integration_failure(
                 SET state = ?1,
                     reconciliation_status = ?2,
                     observed_old_oid_json = ?3,
-                    observed_new_oid_json = NULL,
-                    evidence_id = NULL,
-                    command_receipt_id = ?4,
+                    observed_new_oid_json = ?4,
+                    evidence_id = ?5,
+                    command_receipt_id = ?6,
                     revision = revision + 1,
-                    updated_at_ms = ?5
-              WHERE publication_id = ?6",
+                    updated_at_ms = ?7
+              WHERE publication_id = ?8",
             params![
                 target_pub_state,
                 target_rec_status,
                 old_oid_json,
+                new_oid_json,
+                stored_ev_id,
                 final_receipt_id.to_string(),
                 now.as_i64(),
                 pub_id,
@@ -12054,6 +12167,7 @@ fn finalize_integration_failure(
                     "lease_epoch": lease_epoch,
                     "state": target_pub_state,
                     "reconciliation_status": target_rec_status,
+                    "evidence_id": stored_ev_id,
                 }),
                 outbox_destinations: &["clients"],
             },
@@ -12075,12 +12189,20 @@ fn finalize_integration_failure(
             Some(format!("integration-publication:{pub_id}")),
         )?;
         let seq_u64 = u64::try_from(seq).unwrap_or(0);
-        Ok(Some((daemon.stream_id, seq_u64)))
+        Ok((Some((daemon.stream_id, seq_u64)), true))
     });
 
     match cursor_res {
-        Ok(cursor) => Err((err, cursor)),
+        Ok((cursor, committed)) => {
+            if !committed && let Some(ref staged) = staged_opt {
+                release_cas_handle(store, staged);
+            }
+            Err((err, cursor))
+        }
         Err(store_err) => {
+            if let Some(ref staged) = staged_opt {
+                release_cas_handle(store, staged);
+            }
             tracing::error!(
                 error = %store_err,
                 publication_id = %prepared.publication_id,
@@ -12095,21 +12217,23 @@ fn finalize_integration_failure(
     }
 }
 
-async fn apply_adoption_ref_cas(
-    repo: &Path,
+fn target_is_checked_out_or_reserved(
+    inventory: &git_inspector::WorktreeInventory,
     target_ref: &str,
-    old_oid: &GitObjectId,
-    new_oid: &GitObjectId,
-) -> Result<(), IpcError> {
-    if !is_worktree_branch_ref(target_ref) {
-        return Err(IpcError::new(
-            ErrorCode::InvalidArgument,
-            None,
-            "La cible doit être une branche Git complète",
-            RetryClass::Never,
-        ));
-    }
-    let inventory = git_inspector::collect(repo, None)
+) -> bool {
+    inventory.items.iter().any(|item| {
+        item.branch_ref.as_deref() == Some(target_ref)
+            || item
+                .operation_branches
+                .iter()
+                .any(|operation| operation.branch_ref == target_ref)
+    })
+}
+
+async fn collect_git_inventory_ipc(
+    repo: &Path,
+) -> Result<git_inspector::WorktreeInventory, IpcError> {
+    git_inspector::collect(repo, None)
         .await
         .map_err(|error| match error {
             git_inspector::InventoryError::GitUnavailable { .. }
@@ -12117,88 +12241,366 @@ async fn apply_adoption_ref_cas(
                 IpcError::from_reason(ReasonCode::GitVersionUnsupported, error.to_string())
             }
             _ => internal_ipc_error(&error.to_string(), None),
-        })?;
-    if inventory.items.iter().any(|item| {
-        item.branch_ref.as_deref() == Some(target_ref)
-            || item
-                .operation_branches
-                .iter()
-                .any(|operation| operation.branch_ref == target_ref)
-    }) {
-        return Err(IpcError::from_reason(
-            ReasonCode::TargetCheckedOut,
-            "La branche cible est checkout ou réservée par une opération Git",
-        ));
+        })
+}
+
+async fn reobserve_post_cas_real(
+    repo: &Path,
+    target_ref: &str,
+    format: GitObjectFormat,
+) -> Result<(GitObjectId, git_inspector::WorktreeInventory), String> {
+    let oid = read_direct_ref_oid(repo, target_ref, format)
+        .await
+        .map_err(|err| format!("relecture cible post-CAS échouée : {}", err.message))?;
+    let inv = git_inspector::collect(repo, None)
+        .await
+        .map_err(|err| format!("réobservation inventaire post-CAS échouée : {err}"))?;
+    Ok((oid, inv))
+}
+
+async fn execute_ref_cas_with_observer<F, Fut>(
+    repo: &Path,
+    target_ref: &str,
+    old_oid: Option<&GitObjectId>,
+    new_oid: &GitObjectId,
+    reobserve: F,
+) -> GitCasPublishOutcome
+where
+    F: FnOnce(&Path, &str, GitObjectFormat) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<(GitObjectId, git_inspector::WorktreeInventory), String>,
+        >,
+{
+    let pre_old = old_oid.cloned();
+    let empty_post = GitCasPostObservation {
+        observed_new_oid: None,
+        inventory_coverage: None,
+        target_checked_out: None,
+        git_profile_digest: None,
+        detail: None,
+    };
+    if !is_worktree_branch_ref(target_ref) {
+        return GitCasPublishOutcome::FailedOrUnknown {
+            error: IpcError::new(
+                ErrorCode::InvalidArgument,
+                None,
+                "La cible doit être une branche Git complète",
+                RetryClass::Never,
+            ),
+            reconciliation_status: "target_diverged",
+            observed_old_oid: pre_old,
+            post: empty_post,
+        };
+    }
+    let inventory = match collect_git_inventory_ipc(repo).await {
+        Ok(inv) => inv,
+        Err(error) => {
+            return GitCasPublishOutcome::FailedOrUnknown {
+                error,
+                reconciliation_status: "observation_unavailable",
+                observed_old_oid: pre_old,
+                post: empty_post,
+            };
+        }
+    };
+    if target_is_checked_out_or_reserved(&inventory, target_ref) {
+        return GitCasPublishOutcome::FailedOrUnknown {
+            error: IpcError::from_reason(
+                ReasonCode::TargetCheckedOut,
+                "La branche cible est checkout ou réservée par une opération Git",
+            ),
+            reconciliation_status: "target_diverged",
+            observed_old_oid: pre_old,
+            post: GitCasPostObservation {
+                observed_new_oid: None,
+                inventory_coverage: Some(inventory.coverage.status),
+                target_checked_out: Some(true),
+                git_profile_digest: Some(inventory.git_profile_digest),
+                detail: Some(String::from("cible checkout avant CAS")),
+            },
+        };
     }
     if inventory.coverage.status != InventoryCoverageStatus::Complete {
-        return Err(IpcError::new(
-            ErrorCode::ResourceBusy,
-            None,
-            "L'inventaire incomplet ne permet pas de déclarer la branche libre",
-            RetryClass::AfterRefresh,
-        ));
+        return GitCasPublishOutcome::FailedOrUnknown {
+            error: IpcError::new(
+                ErrorCode::ResourceBusy,
+                None,
+                "L'inventaire incomplet ne permet pas de déclarer la branche libre",
+                RetryClass::AfterRefresh,
+            ),
+            reconciliation_status: "observation_unavailable",
+            observed_old_oid: pre_old,
+            post: GitCasPostObservation {
+                observed_new_oid: None,
+                inventory_coverage: Some(inventory.coverage.status),
+                target_checked_out: Some(false),
+                git_profile_digest: Some(inventory.git_profile_digest),
+                detail: Some(String::from("inventaire incomplet avant CAS")),
+            },
+        };
     }
     let format = inventory.object_format;
-    for oid in [old_oid, new_oid] {
+    for oid in old_oid.into_iter().chain(std::iter::once(new_oid)) {
         if oid.format != format || oid.is_null() || GitObjectId::parse(format, &oid.hex).is_err() {
-            return Err(IpcError::new(
-                ErrorCode::InvalidArgument,
-                None,
-                "OID complet non nul au format du dépôt requis",
-                RetryClass::Never,
-            ));
+            return GitCasPublishOutcome::FailedOrUnknown {
+                error: IpcError::new(
+                    ErrorCode::InvalidArgument,
+                    None,
+                    "OID complet non nul au format du dépôt requis",
+                    RetryClass::Never,
+                ),
+                reconciliation_status: "target_diverged",
+                observed_old_oid: pre_old,
+                post: empty_post,
+            };
         }
-        let object = run_git_cas_command(repo, &["cat-file", "-t", &oid.hex]).await?;
+        let object = match run_git_cas_command(repo, &["cat-file", "-t", &oid.hex]).await {
+            Ok(o) => o,
+            Err(error) => {
+                return GitCasPublishOutcome::FailedOrUnknown {
+                    error,
+                    reconciliation_status: "observation_unavailable",
+                    observed_old_oid: pre_old,
+                    post: empty_post,
+                };
+            }
+        };
         if !object.status.success() || object.stdout.as_slice() != b"commit\n" {
-            return Err(IpcError::new(
-                ErrorCode::InvalidArgument,
-                None,
-                "Un OID d'adoption ne désigne pas un commit",
-                RetryClass::Never,
-            ));
+            return GitCasPublishOutcome::FailedOrUnknown {
+                error: IpcError::new(
+                    ErrorCode::InvalidArgument,
+                    None,
+                    "Un OID d'adoption ne désigne pas un commit",
+                    RetryClass::Never,
+                ),
+                reconciliation_status: "target_diverged",
+                observed_old_oid: pre_old,
+                post: empty_post,
+            };
         }
     }
-    let before = read_direct_ref_oid(repo, target_ref, format).await?;
-    let outcome = run_git_cas_command(
+
+    let before = if old_oid.is_some() {
+        match read_direct_ref_oid(repo, target_ref, format).await {
+            Ok(oid) => Some(oid),
+            Err(error) => {
+                return GitCasPublishOutcome::FailedOrUnknown {
+                    error,
+                    reconciliation_status: "observation_unavailable",
+                    observed_old_oid: pre_old,
+                    post: empty_post,
+                };
+            }
+        }
+    } else {
+        None
+    };
+
+    let expected_cas_old = match old_oid {
+        Some(old) => old.hex.as_str(),
+        None => match format {
+            GitObjectFormat::Sha1 => "0000000000000000000000000000000000000000",
+            GitObjectFormat::Sha256 => {
+                "0000000000000000000000000000000000000000000000000000000000000000"
+            }
+        },
+    };
+    let outcome = match run_git_cas_command(
         repo,
         &[
             "update-ref",
             "--no-deref",
             target_ref,
             &new_oid.hex,
-            &old_oid.hex,
+            expected_cas_old,
         ],
     )
     .await
-    .map_err(|_| {
-        IpcError::from_reason(
-            ReasonCode::GitOutcomeUnknown,
-            "Issue du CAS Git à réconcilier",
-        )
-    })?;
+    {
+        Ok(out) => out,
+        Err(_) => {
+            return GitCasPublishOutcome::FailedOrUnknown {
+                error: IpcError::from_reason(
+                    ReasonCode::GitOutcomeUnknown,
+                    "Issue du CAS Git à réconcilier",
+                ),
+                reconciliation_status: "outcome_unknown",
+                observed_old_oid: pre_old,
+                post: empty_post,
+            };
+        }
+    };
+
     if outcome.status.success() {
-        return Ok(());
+        let (post_oid, post_inv) = match reobserve(repo, target_ref, format).await {
+            Ok(obs) => obs,
+            Err(detail) => {
+                let fallback_oid = read_direct_ref_oid(repo, target_ref, format).await.ok();
+                return GitCasPublishOutcome::FailedOrUnknown {
+                    error: IpcError::from_reason(
+                        ReasonCode::GitOutcomeUnknown,
+                        "Réobservation post-CAS impossible ; réconciliation requise",
+                    ),
+                    reconciliation_status: "observation_unavailable",
+                    observed_old_oid: pre_old,
+                    post: GitCasPostObservation {
+                        observed_new_oid: fallback_oid,
+                        inventory_coverage: None,
+                        target_checked_out: None,
+                        git_profile_digest: None,
+                        detail: Some(detail),
+                    },
+                };
+            }
+        };
+        let checked_out_now = target_is_checked_out_or_reserved(&post_inv, target_ref);
+        if post_inv.coverage.status != InventoryCoverageStatus::Complete {
+            return GitCasPublishOutcome::FailedOrUnknown {
+                error: IpcError::from_reason(
+                    ReasonCode::GitOutcomeUnknown,
+                    "Inventaire post-CAS incomplet ; réconciliation requise",
+                ),
+                reconciliation_status: "observation_unavailable",
+                observed_old_oid: pre_old,
+                post: GitCasPostObservation {
+                    observed_new_oid: Some(post_oid),
+                    inventory_coverage: Some(post_inv.coverage.status),
+                    target_checked_out: Some(checked_out_now),
+                    git_profile_digest: Some(post_inv.git_profile_digest),
+                    detail: Some(String::from("inventaire post-CAS incomplet")),
+                },
+            };
+        }
+        if checked_out_now {
+            return GitCasPublishOutcome::FailedOrUnknown {
+                error: IpcError::from_reason(
+                    ReasonCode::GitOutcomeUnknown,
+                    "La branche cible est devenue checkout ou réservée pendant le CAS ; réconciliation requise",
+                ),
+                reconciliation_status: "target_diverged",
+                observed_old_oid: pre_old,
+                post: GitCasPostObservation {
+                    observed_new_oid: Some(post_oid),
+                    inventory_coverage: Some(post_inv.coverage.status),
+                    target_checked_out: Some(true),
+                    git_profile_digest: Some(post_inv.git_profile_digest),
+                    detail: Some(String::from("checkout ou opération apparue après CAS")),
+                },
+            };
+        }
+        if &post_oid != new_oid {
+            let detail = format!(
+                "OID réobservé post-CAS ({}) diffère de candidate.new_oid ({})",
+                post_oid.hex, new_oid.hex
+            );
+            return GitCasPublishOutcome::FailedOrUnknown {
+                error: IpcError::from_reason(
+                    ReasonCode::GitOutcomeUnknown,
+                    "Divergence post-CAS de la branche cible ; réconciliation requise",
+                ),
+                reconciliation_status: "target_diverged",
+                observed_old_oid: pre_old,
+                post: GitCasPostObservation {
+                    observed_new_oid: Some(post_oid),
+                    inventory_coverage: Some(post_inv.coverage.status),
+                    target_checked_out: Some(false),
+                    git_profile_digest: Some(post_inv.git_profile_digest),
+                    detail: Some(detail),
+                },
+            };
+        }
+        return GitCasPublishOutcome::VerifiedSuccess {
+            observed_old_oid: pre_old,
+            observed_new_oid: post_oid.clone(),
+            post: GitCasPostObservation {
+                observed_new_oid: Some(post_oid),
+                inventory_coverage: Some(post_inv.coverage.status),
+                target_checked_out: Some(false),
+                git_profile_digest: Some(post_inv.git_profile_digest),
+                detail: None,
+            },
+        };
     }
+
     let stderr_text = String::from_utf8_lossy(&outcome.stderr);
     let has_lock_issue = stderr_text.contains(".lock")
         || stderr_text.contains("Unable to create")
         || stderr_text.contains("File exists");
-    if outcome.status.code().is_some()
-        && !has_lock_issue
-        && &before != old_oid
-        && read_direct_ref_oid(repo, target_ref, format)
-            .await
-            .is_ok_and(|after| after == before)
-    {
-        return Err(IpcError::from_reason(
-            ReasonCode::TargetMoved,
-            "L'OID courant de la branche diffère de l'ancien OID attendu",
-        ));
+    let after_oid = read_direct_ref_oid(repo, target_ref, format).await.ok();
+    if outcome.status.code().is_some() && !has_lock_issue {
+        if let (Some(expected_old), Some(before_oid)) = (old_oid, before.as_ref())
+            && before_oid != expected_old
+            && after_oid.as_ref().is_some_and(|after| after == before_oid)
+        {
+            return GitCasPublishOutcome::FailedOrUnknown {
+                error: IpcError::from_reason(
+                    ReasonCode::TargetMoved,
+                    "L'OID courant de la branche diffère de l'ancien OID attendu",
+                ),
+                reconciliation_status: "target_diverged",
+                observed_old_oid: pre_old,
+                post: GitCasPostObservation {
+                    observed_new_oid: after_oid,
+                    inventory_coverage: Some(inventory.coverage.status),
+                    target_checked_out: Some(false),
+                    git_profile_digest: Some(inventory.git_profile_digest),
+                    detail: Some(String::from("cible déplacée avant CAS")),
+                },
+            };
+        }
+        if old_oid.is_none()
+            && run_git_cas_command(repo, &["show-ref", "--verify", "--quiet", target_ref])
+                .await
+                .is_ok_and(|chk| chk.status.success())
+        {
+            return GitCasPublishOutcome::FailedOrUnknown {
+                error: IpcError::from_reason(
+                    ReasonCode::TargetMoved,
+                    "La référence cible existe déjà",
+                ),
+                reconciliation_status: "target_diverged",
+                observed_old_oid: pre_old,
+                post: GitCasPostObservation {
+                    observed_new_oid: after_oid,
+                    inventory_coverage: Some(inventory.coverage.status),
+                    target_checked_out: Some(false),
+                    git_profile_digest: Some(inventory.git_profile_digest),
+                    detail: Some(String::from("référence cible déjà créée avant CAS")),
+                },
+            };
+        }
     }
-    Err(IpcError::from_reason(
-        ReasonCode::GitOutcomeUnknown,
-        "Issue du CAS Git à réconcilier",
-    ))
+    GitCasPublishOutcome::FailedOrUnknown {
+        error: IpcError::from_reason(
+            ReasonCode::GitOutcomeUnknown,
+            "Issue du CAS Git à réconcilier",
+        ),
+        reconciliation_status: "outcome_unknown",
+        observed_old_oid: pre_old,
+        post: GitCasPostObservation {
+            observed_new_oid: after_oid,
+            inventory_coverage: None,
+            target_checked_out: None,
+            git_profile_digest: None,
+            detail: Some(String::from("issue CAS Git incertaine")),
+        },
+    }
+}
+
+async fn apply_adoption_ref_cas(
+    repo: &Path,
+    target_ref: &str,
+    old_oid: &GitObjectId,
+    new_oid: &GitObjectId,
+) -> GitCasPublishOutcome {
+    execute_ref_cas_with_observer(
+        repo,
+        target_ref,
+        Some(old_oid),
+        new_oid,
+        reobserve_post_cas_real,
+    )
+    .await
 }
 
 async fn read_direct_ref_oid(
@@ -12282,75 +12684,8 @@ async fn apply_ref_creation_cas(
     repo: &Path,
     target_ref: &str,
     new_oid: &GitObjectId,
-) -> Result<(), IpcError> {
-    let Some(path) = std::env::var_os("PATH") else {
-        return Err(IpcError::from_reason(
-            ReasonCode::GitOutcomeUnknown,
-            "PATH Git absent pour création de référence",
-        ));
-    };
-    let zero_oid = match new_oid.format {
-        GitObjectFormat::Sha1 => "0000000000000000000000000000000000000000",
-        GitObjectFormat::Sha256 => {
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        }
-    };
-    let mut cmd = Command::new("git");
-    cmd.current_dir(repo)
-        .env_clear()
-        .env("PATH", path)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .args([
-            "--no-replace-objects",
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "update-ref",
-            "--no-deref",
-            target_ref,
-            &new_oid.hex,
-            zero_oid,
-        ]);
-    let Ok(Ok(output)) = timeout(Duration::from_secs(15), cmd.output()).await else {
-        return Err(IpcError::from_reason(
-            ReasonCode::GitOutcomeUnknown,
-            "Issue inconnue lors de la création CAS de la référence Git",
-        ));
-    };
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
-    let has_lock_issue = stderr_text.contains(".lock")
-        || stderr_text.contains("Unable to create")
-        || stderr_text.contains("File exists");
-    if output.status.code().is_none() || has_lock_issue {
-        return Err(IpcError::from_reason(
-            ReasonCode::GitOutcomeUnknown,
-            "Verrou ou interruption lors de la création CAS Git ; réconciliation requise",
-        ));
-    }
-    if run_git_cas_command(repo, &["show-ref", "--verify", "--quiet", target_ref])
-        .await
-        .is_ok_and(|chk| chk.status.success())
-    {
-        return Err(IpcError::from_reason(
-            ReasonCode::TargetMoved,
-            "La référence cible existe déjà",
-        ));
-    }
-    Err(IpcError::from_reason(
-        ReasonCode::GitOutcomeUnknown,
-        "Issue inconnue lors de la création CAS de la référence Git",
-    ))
+) -> GitCasPublishOutcome {
+    execute_ref_cas_with_observer(repo, target_ref, None, new_oid, reobserve_post_cas_real).await
 }
 
 type IntegrationCandidateRow = (
@@ -15558,5 +15893,343 @@ mod delta_tests {
         );
         assert_eq!(kept.code, ErrorCode::OutcomeUnknown);
         assert_eq!(kept.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+    }
+
+    #[tokio::test]
+    async fn t_git02_post_cas_divergence_or_checkout_keeps_outcome_unknown_and_lease() {
+        use crate::git_ref_adoption::tests::GitFixture;
+        use unleash_store::{IntegrationCandidateStrategy, PrepareObjectRequest, StoreConfig};
+
+        let fixture = GitFixture::initialize("main").await.unwrap();
+        let repo = fixture.path().canonicalize().unwrap();
+        let old_oid = fixture.oid("HEAD").await.unwrap();
+        let new_oid = fixture
+            .commit_after(&old_oid, "candidate commit")
+            .await
+            .unwrap();
+        let diverged_oid = fixture
+            .commit_after(&new_oid, "concurrent post-cas push")
+            .await
+            .unwrap();
+        fixture
+            .git(&["branch", "integration_ok", &old_oid.hex])
+            .await
+            .unwrap();
+        fixture
+            .git(&["branch", "integration_chk", &old_oid.hex])
+            .await
+            .unwrap();
+        fixture
+            .git(&["branch", "integration_unavail", &old_oid.hex])
+            .await
+            .unwrap();
+
+        let data_dir = unleash_testkit::local_test_dir("git02-postcas-store").unwrap();
+        let store = Arc::new(UnleashStore::open(StoreConfig::new(data_dir.path())).unwrap());
+        store.initialize_daemon_principals().unwrap();
+        let auth = store.daemon_state().unwrap().authority_generation;
+        let actor_str = "user:git02-test";
+        let actor_id = ActorId::new(actor_str).unwrap();
+        let project_id = ProjectId::from_u128(0x6172_0001);
+        store
+            .register_principal(actor_str, "user", actor_str)
+            .unwrap();
+
+        let source_bytes = canonicalize_to_vec(&json!({ "kind": "source", "n": 1 })).unwrap();
+        let src_hash = Sha256Digest::from_bytes(&source_bytes);
+        let src_pin = store
+            .prepare_object(PrepareObjectRequest {
+                object_hash: src_hash,
+                byte_length: u64::try_from(source_bytes.len()).unwrap(),
+                media_type: "application/json".to_owned(),
+                owner_kind: "project".to_owned(),
+                owner_id: project_id.to_string(),
+            })
+            .unwrap();
+        store
+            .write_prepared_object_bytes(&src_pin, &source_bytes)
+            .unwrap();
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let ts = now.as_i64();
+                tx.execute(
+                    "INSERT INTO projects(project_id, name, state, repositories_json, created_at_ms, revision)
+                     VALUES(?1, 'GIT02', 'active', '[]', ?2, 1)",
+                    params![project_id.to_string(), ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO object_pins(pin_id, object_hash, object_generation, owner_kind, owner_id, source_field, authority_generation, state, created_at_ms)
+                     VALUES(?1, ?2, ?3, 'project', ?4, 'src', ?5, 'live', ?6)",
+                    params![
+                        src_pin.pin_id,
+                        src_hash.as_prefixed_str(),
+                        src_pin.object_generation,
+                        project_id.to_string(),
+                        auth.to_string(),
+                        ts
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE object_records SET state = 'live' WHERE object_hash = ?1",
+                    [src_hash.as_prefixed_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let cand_div = IntegrationCandidateId::from_u128(0x6172_1001);
+        let cand_chk = IntegrationCandidateId::from_u128(0x6172_1002);
+        let cand_unavail = IntegrationCandidateId::from_u128(0x6172_1003);
+        let base_inv = git_inspector::collect(&repo, None).await.unwrap();
+        let cand_rec = |cid: IntegrationCandidateId, target_ref: &str| IntegrationCandidateRecord {
+            candidate_id: cid,
+            project_id,
+            repo_id: "repo-1".to_owned(),
+            repository_root_path: repo.to_string_lossy().into_owned(),
+            target: DirectIntegrationTarget {
+                ref_name: target_ref.to_owned(),
+                precondition: IntegrationTargetPrecondition::ObservedOid(old_oid.clone()),
+            },
+            base_snapshot_id: None,
+            source_oid: old_oid.clone(),
+            new_oid: new_oid.clone(),
+            strategy: IntegrationCandidateStrategy::RebaseFastForward,
+            validation_status: unleash_store::IntegrationValidationStatus::NotRequested,
+            validation_report_id: None,
+            validation_policy_hash: src_hash,
+            git_profile_digest: base_inv.git_profile_digest,
+            preparation_worktree_id: None,
+            source_manifest_hash: src_hash,
+            revision: Revision::INITIAL,
+            created_at_ms: TimestampMs::new(100),
+            updated_at_ms: TimestampMs::new(100),
+        };
+        for (cid, tref) in [
+            (cand_div, "refs/heads/integration_ok"),
+            (cand_chk, "refs/heads/integration_chk"),
+            (cand_unavail, "refs/heads/integration_unavail"),
+        ] {
+            let rec = cand_rec(cid, tref);
+            let target_json = serde_json::to_string(&rec.target).unwrap();
+            let src_json = serde_json::to_string(&rec.source_oid).unwrap();
+            let new_json = serde_json::to_string(&rec.new_oid).unwrap();
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    tx.execute(
+                        "INSERT INTO integration_candidates(
+                            candidate_id, project_id, repo_id, repository_root_path, target_ref, target_json,
+                            base_snapshot_id, source_oid_json, new_oid_json, strategy, validation_status,
+                            validation_report_id, validation_policy_hash, git_profile_digest,
+                            preparation_worktree_id, source_manifest_hash, revision, created_at_ms, updated_at_ms
+                         ) VALUES(?1,?2,?3,?4,?5,?6,NULL,?7,?8,'rebase_fast_forward','not_requested',NULL,?9,?10,NULL,?9,0,?11,?11)",
+                        params![
+                            rec.candidate_id.to_string(),
+                            rec.project_id.to_string(),
+                            rec.repo_id,
+                            rec.repository_root_path,
+                            rec.target.ref_name,
+                            target_json,
+                            src_json,
+                            new_json,
+                            rec.source_manifest_hash.as_prefixed_str(),
+                            rec.git_profile_digest.as_prefixed_str(),
+                            now.as_i64(),
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // 1. Divergence post-CAS : update-ref réussit, mais la réobservation lit `diverged_oid` != `new_oid`
+        let cmd1 = CommandEnvelope {
+            protocol_version: unleash_protocol::ProtocolVersion,
+            request_id: RequestId::from_u128(0x6172_2001),
+            command_id: CommandId::from_u128(0x6172_3001),
+            authority_generation: auth,
+            actor_ref: Some(actor_str.to_owned()),
+            project_id: Some(project_id),
+            aggregate_id: cand_div.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "PublishIntegration".to_owned(),
+            payload: serde_json::from_value(json!({
+                "candidate_id": cand_div.to_string(),
+                "target_ref": "refs/heads/integration_ok",
+                "repo_id": "repo-1",
+            }))
+            .unwrap(),
+        };
+        let p1: PublishIntegrationPayload =
+            serde_json::from_value(Value::Object(cmd1.payload.clone())).unwrap();
+        let digest1 = compute_wire_digest(&cmd1).unwrap();
+        let prep1 = prepare_and_record_integration_intent_tx(
+            &store, &cmd1, &actor_id, actor_str, digest1, &p1, cand_div, None,
+        )
+        .unwrap()
+        .unwrap();
+        let outcome1 = execute_ref_cas_with_observer(
+            &repo,
+            "refs/heads/integration_ok",
+            Some(&old_oid),
+            &new_oid,
+            |r, _tref, _fmt| {
+                let d = diverged_oid.clone();
+                async move {
+                    let inv = git_inspector::collect(r, None)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok((d, inv))
+                }
+            },
+        )
+        .await;
+        let err1 = finalize_integration_publish(
+            &store, &cmd1, &actor_id, actor_str, digest1, &prep1, outcome1,
+        )
+        .unwrap_err()
+        .0;
+        assert_eq!(err1.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(err1.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+        let (state1, rec1, obs_new1, ev1, lease1): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = store
+            .read_snapshot(|conn, _| {
+                conn.query_row(
+                    "SELECT p.state, p.reconciliation_status, p.observed_new_oid_json, p.evidence_id, l.state
+                       FROM integration_publications p
+                       JOIN resource_leases l ON l.lease_id = p.lease_id
+                      WHERE p.publication_id = ?1",
+                    [&prep1.publication_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .map_err(StoreError::from_rusqlite)
+            })
+            .unwrap();
+        assert_eq!(state1, "outcome_unknown");
+        assert_eq!(rec1.as_deref(), Some("target_diverged"));
+        let parsed_new1: GitObjectId = serde_json::from_str(obs_new1.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_new1, diverged_oid);
+        assert!(ev1.is_some());
+        assert_eq!(lease1, "held");
+
+        // 2. Apparition checkout post-CAS -> outcome_unknown + target_diverged + bail non libéré
+        let cmd2 = CommandEnvelope {
+            request_id: RequestId::from_u128(0x6172_2002),
+            command_id: CommandId::from_u128(0x6172_3002),
+            aggregate_id: cand_chk.as_uuid(),
+            payload: serde_json::from_value(json!({
+                "candidate_id": cand_chk.to_string(),
+                "target_ref": "refs/heads/integration_chk",
+                "repo_id": "repo-1",
+            }))
+            .unwrap(),
+            ..cmd1.clone()
+        };
+        let p2: PublishIntegrationPayload =
+            serde_json::from_value(Value::Object(cmd2.payload.clone())).unwrap();
+        let digest2 = compute_wire_digest(&cmd2).unwrap();
+        let prep2 = prepare_and_record_integration_intent_tx(
+            &store, &cmd2, &actor_id, actor_str, digest2, &p2, cand_chk, None,
+        )
+        .unwrap()
+        .unwrap();
+        let outcome2 = execute_ref_cas_with_observer(
+            &repo,
+            "refs/heads/integration_chk",
+            Some(&old_oid),
+            &new_oid,
+            |r, tref, _fmt| {
+                let n = new_oid.clone();
+                let t = tref.to_owned();
+                async move {
+                    let mut inv = git_inspector::collect(r, None)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if let Some(first) = inv.items.first_mut() {
+                        first.branch_ref = Some(t);
+                    }
+                    Ok((n, inv))
+                }
+            },
+        )
+        .await;
+        let err2 = finalize_integration_publish(
+            &store, &cmd2, &actor_id, actor_str, digest2, &prep2, outcome2,
+        )
+        .unwrap_err()
+        .0;
+        assert_eq!(err2.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(err2.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+        let (state2, rec2): (String, Option<String>) = store
+            .read_snapshot(|conn, _| {
+                conn.query_row(
+                    "SELECT state, reconciliation_status FROM integration_publications WHERE publication_id = ?1",
+                    [&prep2.publication_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(StoreError::from_rusqlite)
+            })
+            .unwrap();
+        assert_eq!(state2, "outcome_unknown");
+        assert_eq!(rec2.as_deref(), Some("target_diverged"));
+
+        // 3. Observation post-CAS indisponible -> outcome_unknown + observation_unavailable
+        let cmd3 = CommandEnvelope {
+            request_id: RequestId::from_u128(0x6172_2003),
+            command_id: CommandId::from_u128(0x6172_3003),
+            aggregate_id: cand_unavail.as_uuid(),
+            payload: serde_json::from_value(json!({
+                "candidate_id": cand_unavail.to_string(),
+                "target_ref": "refs/heads/integration_unavail",
+                "repo_id": "repo-1",
+            }))
+            .unwrap(),
+            ..cmd1
+        };
+        let p3: PublishIntegrationPayload =
+            serde_json::from_value(Value::Object(cmd3.payload.clone())).unwrap();
+        let digest3 = compute_wire_digest(&cmd3).unwrap();
+        let prep3 = prepare_and_record_integration_intent_tx(
+            &store,
+            &cmd3,
+            &actor_id,
+            actor_str,
+            digest3,
+            &p3,
+            cand_unavail,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let outcome3 = execute_ref_cas_with_observer(
+            &repo,
+            "refs/heads/integration_unavail",
+            Some(&old_oid),
+            &new_oid,
+            |_r, _tref, _fmt| async { Err(String::from("inventaire post-CAS indisponible")) },
+        )
+        .await;
+        let err3 = finalize_integration_publish(
+            &store, &cmd3, &actor_id, actor_str, digest3, &prep3, outcome3,
+        )
+        .unwrap_err()
+        .0;
+        assert_eq!(err3.code, ErrorCode::OutcomeUnknown);
+        let (state3, rec3): (String, Option<String>) = store
+            .read_snapshot(|conn, _| {
+                conn.query_row(
+                    "SELECT state, reconciliation_status FROM integration_publications WHERE publication_id = ?1",
+                    [&prep3.publication_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(StoreError::from_rusqlite)
+            })
+            .unwrap();
+        assert_eq!(state3, "outcome_unknown");
+        assert_eq!(rec3.as_deref(), Some("observation_unavailable"));
     }
 }

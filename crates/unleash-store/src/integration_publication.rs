@@ -315,6 +315,65 @@ pub struct RetireWorktreeResult {
     pub retired_workspace_ids: Vec<String>,
 }
 
+/// Intention durable enregistrée avant le retrait Git/disque d'un worktree (`GIT-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedRetireWorktreeIntent {
+    /// Identifiant de l'action durable ouverte pour le retrait physique.
+    pub action_id: ActionId,
+    /// Worktree verrouillé en transition `retiring` (ou déjà rejoué).
+    pub worktree: WorktreeRecord,
+    /// Reçu déjà engagé s'il s'agit d'un rejeu idempotent.
+    pub replayed: Option<RetireWorktreeResult>,
+}
+
+/// Issue physique observée après exécution de `git worktree remove` (`GIT-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetireWorktreePhysicalOutcome {
+    /// Disparition vérifiée à la fois dans `git worktree list` et sur disque (`!exists`).
+    VerifiedRemoved {
+        /// Détail JSON factuel de l'observation pré/post-retrait.
+        observation_json: Value,
+    },
+    /// Échec ou incertitude après tentative de retrait : le worktree passe en `needs_reconciliation`.
+    FailedOrUncertain {
+        /// Statut de réconciliation (`target_diverged`, `observation_unavailable` ou `outcome_unknown`).
+        reconciliation_status: &'static str,
+        /// Détail non sensible de l'anomalie observée.
+        detail: String,
+        /// Détail JSON factuel de l'observation.
+        observation_json: Value,
+    },
+}
+
+/// Requête de finalisation du retrait physique d'un worktree (`RetireWorktree`, `GIT-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizeRetireWorktreeRequest {
+    /// Paramètres d'origine de la commande (identiques à la phase d'intention).
+    pub request: RetireWorktreeRequest,
+    /// Identifiant de l'action créée en phase 1.
+    pub action_id: ActionId,
+    /// Identifiant éventuel de la preuve CAS enregistrée pour cette observation.
+    pub evidence_id: Option<EvidenceId>,
+    /// Issue physique vérifiée dans Git et sur disque.
+    pub outcome: RetireWorktreePhysicalOutcome,
+}
+
+/// Résultat durable engagé lors de la phase 3 d'un retrait physique de worktree (`GIT-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinalizeRetireWorktreeOutcome {
+    /// Retrait physique vérifié : worktree et workspaces retirés avec reçu terminal.
+    Retired(RetireWorktreeResult),
+    /// Retrait échoué ou incertain : transition durable en `needs_reconciliation` sans `WorktreeRetired`.
+    NeedsReconciliation {
+        /// État mis à jour du worktree (`needs_reconciliation`).
+        worktree: WorktreeRecord,
+        /// Statut de réconciliation durable (`target_diverged`, `observation_unavailable`, etc.).
+        reconciliation_status: &'static str,
+        /// Détail non sensible destiné à l'appelant.
+        detail: String,
+    },
+}
+
 /// Projection détaillée d'un worktree (`GetWorktree`, F010).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -484,6 +543,141 @@ impl UnleashStore {
                 return replay_retire_worktree_tx(tx, request.project_id, &replayed);
             }
             tx_retire_worktree(tx, &config, now, &request, digest)
+        })
+    }
+
+    /// Vérifie en lecture seule que le worktree et ses processus permettent un retrait physique.
+    ///
+    /// # Errors
+    /// Refuse révision obsolète, état terminal/`needs_reconciliation`/`retiring`, travail `dirty`
+    /// ou processus actif non `exited`.
+    pub fn check_retire_worktree_preconditions(
+        &self,
+        request: &RetireWorktreeRequest,
+    ) -> Result<WorktreeRecord, StoreError> {
+        validate_non_empty(&request.reason, "reason")?;
+        validate_non_empty(&request.retention_policy, "retention_policy")?;
+        let req_owned = request.clone();
+        self.read_snapshot(move |conn, _| {
+            let daemon = read_daemon_state_tx(conn)?;
+            if req_owned.command.authority_generation != daemon.authority_generation {
+                return Err(StoreError::StaleAuthorityGeneration {
+                    expected: daemon.authority_generation,
+                    actual: req_owned.command.authority_generation,
+                    command_id: Some(req_owned.command.command_id),
+                });
+            }
+            ensure_retire_guards_conn(conn, &req_owned)
+        })
+    }
+
+    /// Phase 1 durable de `RetireWorktree` (`GIT-03`) : journalise l'intention (`actions` +
+    /// transition `worktrees.state = 'retiring'`) avant toute mutation Git/disque.
+    ///
+    /// # Errors
+    /// Refuse révision obsolète, `dirty`, processus actif, état incompatible ou conflit d'idempotence.
+    pub fn prepare_retire_worktree_intent(
+        &self,
+        request: RetireWorktreeRequest,
+        principal_id: String,
+    ) -> Result<PreparedRetireWorktreeIntent, StoreError> {
+        validate_non_empty(&request.reason, "reason")?;
+        validate_non_empty(&request.retention_policy, "retention_policy")?;
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let digest = compute_digest("RetireWorktree", &request)?;
+            if let Some(replayed) = check_replay_tx(tx, &request.command, "RetireWorktree", digest)?
+            {
+                let res = replay_retire_worktree_tx(tx, request.project_id, &replayed)?;
+                let action_id = ActionId::from_uuid(config.id_generator.new_uuid());
+                return Ok(PreparedRetireWorktreeIntent {
+                    action_id,
+                    worktree: res.worktree.clone(),
+                    replayed: Some(res),
+                });
+            }
+            tx_prepare_retire_worktree_intent(tx, &config, now, &request, &principal_id)
+        })
+    }
+
+    /// Marque explicitement un worktree en `needs_reconciliation` lorsque son observation pré-retrait
+    /// révèle une absence sur disque, un `.git` manquant ou un inventaire incomplet (`GIT-03`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la transaction ou l'enregistrement d'audit échoue.
+    pub fn mark_worktree_needs_reconciliation(
+        &self,
+        project_id: ProjectId,
+        worktree_id: WorktreeId,
+        expected_revision: Revision,
+        command: &IntegrationCommandContext,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        let config = self.config().clone();
+        let cmd_owned = command.clone();
+        let reason_owned = reason.to_owned();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let daemon = read_daemon_state_tx(tx)?;
+            ensure_command_write_mode(&daemon)?;
+            let wt = read_worktree_conn(tx, project_id, worktree_id)?;
+            ensure_revision(wt.revision, expected_revision, cmd_owned.command_id)?;
+            if wt.state == "retired" {
+                return Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::TerminalImmutable),
+                    message: format!("worktree '{worktree_id}' déjà retiré"),
+                });
+            }
+            if wt.state != "needs_reconciliation" {
+                let next_rev = wt.revision.next();
+                let wt_str = worktree_id.to_string();
+                tx.execute(
+                    "UPDATE worktrees SET state = 'needs_reconciliation', revision = ?1
+                      WHERE worktree_id = ?2",
+                    params![rev_to_i64(next_rev)?, wt_str],
+                )?;
+                let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
+                let proj_str = project_id.to_string();
+                let _ = append_event_tx(
+                    tx,
+                    &config,
+                    now,
+                    &cmd_owned,
+                    receipt_id,
+                    "worktree",
+                    &wt_str,
+                    next_rev,
+                    "WorktreeReconciliationRequired",
+                    Some(&proj_str),
+                    &json!({
+                        "worktree_id": wt_str,
+                        "state": "needs_reconciliation",
+                        "reason": reason_owned,
+                    }),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Phase 3 durable de `RetireWorktree` (`GIT-03`) : finalise `retired` uniquement si la
+    /// disparition du worktree dans Git et sur disque a été vérifiée ; sinon engage
+    /// `needs_reconciliation` en base sans marquer les workspaces ni émettre `WorktreeRetired`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] sur erreur de stockage, de révision ou d'idempotence.
+    pub fn finalize_retire_worktree_outcome(
+        &self,
+        finalize: FinalizeRetireWorktreeRequest,
+    ) -> Result<FinalizeRetireWorktreeOutcome, StoreError> {
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let req = &finalize.request;
+            let digest = compute_digest("RetireWorktree", req)?;
+            if let Some(replayed) = check_replay_tx(tx, &req.command, "RetireWorktree", digest)? {
+                return replay_retire_worktree_tx(tx, req.project_id, &replayed)
+                    .map(FinalizeRetireWorktreeOutcome::Retired);
+            }
+            tx_finalize_retire_worktree_outcome(tx, &config, now, &finalize, digest)
         })
     }
 
@@ -751,18 +945,11 @@ fn tx_publish_integration(
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Transaction atomique RetireWorktree (gardes needs_reconciliation/dirty/processus non exited, retrait worktree+workspaces, événement et reçu)"
-)]
-fn tx_retire_worktree(
-    tx: &Transaction<'_>,
-    config: &StoreConfig,
-    now: TimestampMs,
+fn ensure_retire_guards_conn(
+    conn: &Connection,
     req: &RetireWorktreeRequest,
-    digest: Sha256Digest,
-) -> Result<RetireWorktreeResult, StoreError> {
-    let mut worktree = read_worktree_conn(tx, req.project_id, req.worktree_id)?;
+) -> Result<WorktreeRecord, StoreError> {
+    let worktree = read_worktree_conn(conn, req.project_id, req.worktree_id)?;
     ensure_revision(
         worktree.revision,
         req.expected_revision,
@@ -774,12 +961,12 @@ fn tx_retire_worktree(
             message: format!("worktree '{}' déjà retiré", req.worktree_id),
         });
     }
-    if worktree.state == "needs_reconciliation" {
+    if matches!(worktree.state.as_str(), "needs_reconciliation" | "retiring") {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::GitOutcomeUnknown),
             message: format!(
-                "worktree '{}' en état needs_reconciliation ; réconciliation obligatoire avant retrait",
-                req.worktree_id
+                "worktree '{}' en état '{}' ; réconciliation obligatoire avant retrait",
+                req.worktree_id, worktree.state
             ),
         });
     }
@@ -793,7 +980,7 @@ fn tx_retire_worktree(
         });
     }
     let wt_str = req.worktree_id.to_string();
-    let active_processes: i64 = tx.query_row(
+    let active_processes: i64 = conn.query_row(
         "SELECT COUNT(*) FROM processes
           WHERE worktree_id = ?1
             AND state != 'exited'",
@@ -809,7 +996,19 @@ fn tx_retire_worktree(
             ),
         });
     }
+    Ok(worktree)
+}
 
+fn commit_worktree_retired_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    req: &RetireWorktreeRequest,
+    digest: Sha256Digest,
+    mut worktree: WorktreeRecord,
+    git_observation: Option<&Value>,
+) -> Result<RetireWorktreeResult, StoreError> {
+    let wt_str = req.worktree_id.to_string();
     let next_rev = worktree.revision.next();
     tx.execute(
         "UPDATE worktrees SET state = 'retired', revision = ?1 WHERE worktree_id = ?2",
@@ -842,12 +1041,15 @@ fn tx_retire_worktree(
     let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
     let project_str = req.project_id.to_string();
 
-    let payload = json!({
+    let mut payload = json!({
         "worktree_id": wt_str,
         "reason": req.reason,
         "retention_policy": req.retention_policy,
         "retired_workspace_ids": retired_workspace_ids,
     });
+    if let (Some(obs), Some(obj)) = (git_observation, payload.as_object_mut()) {
+        obj.insert("git_observation".to_owned(), obs.clone());
+    }
     let seq = append_event_tx(
         tx,
         config,
@@ -879,6 +1081,198 @@ fn tx_retire_worktree(
         worktree,
         retired_workspace_ids,
     })
+}
+
+fn tx_retire_worktree(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    req: &RetireWorktreeRequest,
+    digest: Sha256Digest,
+) -> Result<RetireWorktreeResult, StoreError> {
+    let worktree = ensure_retire_guards_conn(tx, req)?;
+    commit_worktree_retired_tx(tx, config, now, req, digest, worktree, None)
+}
+
+fn tx_prepare_retire_worktree_intent(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    req: &RetireWorktreeRequest,
+    principal_id: &str,
+) -> Result<PreparedRetireWorktreeIntent, StoreError> {
+    let mut worktree = ensure_retire_guards_conn(tx, req)?;
+    let daemon = read_daemon_state_tx(tx)?;
+    let action_id = ActionId::from_uuid(config.id_generator.new_uuid());
+    let wt_str = req.worktree_id.to_string();
+    let payload_hash = canonical_sha256(&json!({
+        "worktree_id": wt_str,
+        "canonical_path": worktree.canonical_path,
+        "retention_policy": req.retention_policy,
+        "reason": req.reason,
+    }))?
+    .as_prefixed_str();
+    let scope_id = format!("repo:{}", worktree.repo_id);
+    tx.execute(
+        "INSERT INTO actions(
+            action_id, origin_kind, control_principal_id, run_id, step_id,
+            invocation_id, attempt_id, replay_worker_id, action_type, payload_hash,
+            authorization_ref, policy_revision, resource_lease_id, authority_generation,
+            daemon_epoch, fence, state, reconcile_strategy, provider_idempotency_key,
+            revision, created_at_ms, project_id, scope_key, subject_kind, subject_id,
+            updated_at_ms
+         ) VALUES(
+            ?1, 'control_plane', ?2, NULL, NULL,
+            NULL, NULL, NULL, 'RetireWorktree', ?3,
+            NULL, 0, NULL, ?4,
+            ?5, 0, 'dispatching', 'observe_then_decide', NULL,
+            1, ?6, ?7, ?8, 'worktree', ?9,
+            ?6
+         )",
+        params![
+            action_id.to_string(),
+            principal_id,
+            payload_hash,
+            daemon.authority_generation.to_string(),
+            i64::try_from(daemon.daemon_epoch.as_u64()).unwrap_or(0),
+            now.as_i64(),
+            req.project_id.to_string(),
+            scope_id,
+            wt_str,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE worktrees SET state = 'retiring' WHERE worktree_id = ?1",
+        [&wt_str],
+    )?;
+    "retiring".clone_into(&mut worktree.state);
+    let intent_receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
+    let proj_str = req.project_id.to_string();
+    let _ = append_event_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        intent_receipt_id,
+        "worktree",
+        &wt_str,
+        worktree.revision,
+        "WorktreeRetireIntended",
+        Some(&proj_str),
+        &json!({
+            "worktree_id": wt_str,
+            "action_id": action_id.to_string(),
+            "retention_policy": req.retention_policy,
+            "reason": req.reason,
+        }),
+    )?;
+    Ok(PreparedRetireWorktreeIntent {
+        action_id,
+        worktree,
+        replayed: None,
+    })
+}
+
+fn tx_finalize_retire_worktree_outcome(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    finalize: &FinalizeRetireWorktreeRequest,
+    digest: Sha256Digest,
+) -> Result<FinalizeRetireWorktreeOutcome, StoreError> {
+    let req = &finalize.request;
+    let mut worktree = read_worktree_conn(tx, req.project_id, req.worktree_id)?;
+    ensure_revision(
+        worktree.revision,
+        req.expected_revision,
+        req.command.command_id,
+    )?;
+    if worktree.state != "retiring" {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::GitOutcomeUnknown),
+            message: format!(
+                "worktree '{}' inattendu en phase 3 ({})",
+                req.worktree_id, worktree.state
+            ),
+        });
+    }
+    let act_str = finalize.action_id.to_string();
+    let ev_ref = finalize.evidence_id.map(|id| id.to_string());
+    match &finalize.outcome {
+        RetireWorktreePhysicalOutcome::VerifiedRemoved { observation_json } => {
+            tx.execute(
+                "UPDATE actions
+                    SET state = 'observed_success',
+                        reconciliation_status = 'effect_observed',
+                        disposition_evidence_ref = COALESCE(?1, disposition_evidence_ref),
+                        revision = revision + 1,
+                        updated_at_ms = ?2
+                  WHERE action_id = ?3",
+                params![ev_ref, now.as_i64(), act_str],
+            )?;
+            commit_worktree_retired_tx(
+                tx,
+                config,
+                now,
+                req,
+                digest,
+                worktree,
+                Some(observation_json),
+            )
+            .map(FinalizeRetireWorktreeOutcome::Retired)
+        }
+        RetireWorktreePhysicalOutcome::FailedOrUncertain {
+            reconciliation_status,
+            detail,
+            observation_json,
+        } => {
+            tx.execute(
+                "UPDATE actions
+                    SET state = 'outcome_unknown',
+                        reconciliation_status = ?1,
+                        disposition_evidence_ref = COALESCE(?2, disposition_evidence_ref),
+                        revision = revision + 1,
+                        updated_at_ms = ?3
+                  WHERE action_id = ?4",
+                params![*reconciliation_status, ev_ref, now.as_i64(), act_str],
+            )?;
+            let wt_str = req.worktree_id.to_string();
+            let next_rev = worktree.revision.next();
+            tx.execute(
+                "UPDATE worktrees SET state = 'needs_reconciliation', revision = ?1 WHERE worktree_id = ?2",
+                params![rev_to_i64(next_rev)?, wt_str],
+            )?;
+            "needs_reconciliation".clone_into(&mut worktree.state);
+            worktree.revision = next_rev;
+            let audit_receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
+            let proj_str = req.project_id.to_string();
+            let _ = append_event_tx(
+                tx,
+                config,
+                now,
+                &req.command,
+                audit_receipt_id,
+                "worktree",
+                &wt_str,
+                next_rev,
+                "WorktreeReconciliationRequired",
+                Some(&proj_str),
+                &json!({
+                    "worktree_id": wt_str,
+                    "action_id": act_str,
+                    "state": "needs_reconciliation",
+                    "reconciliation_status": *reconciliation_status,
+                    "detail": detail,
+                    "git_observation": observation_json,
+                }),
+            )?;
+            Ok(FinalizeRetireWorktreeOutcome::NeedsReconciliation {
+                worktree,
+                reconciliation_status,
+                detail: detail.clone(),
+            })
+        }
+    }
 }
 
 fn replay_retire_worktree_tx(
@@ -1942,5 +2336,179 @@ mod serde_opt_candidate_id {
     {
         let opt = Option::<Uuid>::deserialize(deserializer)?;
         Ok(opt.map(IntegrationCandidateId::from_uuid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unleash_testkit::local_test_dir;
+
+    fn seed_worktree_store(name: &str) -> (tempfile::TempDir, UnleashStore, ProjectId, WorktreeId) {
+        let dir = local_test_dir(name).unwrap();
+        let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+        let auth = store.daemon_state().unwrap().authority_generation;
+        let pid = ProjectId::from_u128(0x6173_0001);
+        let wt_id = WorktreeId::from_u128(0x6173_0002);
+        let actor_str = "user:git03-test";
+        store
+            .register_principal(actor_str, "user", actor_str)
+            .unwrap();
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let ts = now.as_i64();
+                tx.execute(
+                    "INSERT INTO projects(project_id, name, state, repositories_json, created_at_ms, revision)
+                     VALUES(?1, 'GIT-03 Test', 'active', '[]', ?2, 1)",
+                    params![pid.to_string(), ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO worktrees(worktree_id, project_id, repo_id, canonical_path, state, revision, created_at_ms)
+                     VALUES(?1, ?2, 'repo-1', '/tmp/git03-wt', 'active', 1, ?3)",
+                    params![wt_id.to_string(), pid.to_string(), ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO workspaces(workspace_id, project_id, kind, worktree_id, root_path, active_snapshot_id, state, revision, created_at_ms, updated_at_ms)
+                     VALUES('ws-git03', ?1, 'git_worktree', ?2, '/tmp/git03-wt', NULL, 'active', 1, ?3, ?3)",
+                    params![pid.to_string(), wt_id.to_string(), ts],
+                )?;
+                let _ = auth;
+                Ok(())
+            })
+            .unwrap();
+        (dir, store, pid, wt_id)
+    }
+
+    #[test]
+    fn t_git03_two_phase_retire_transitions_and_blocks_uncertain_outcome() {
+        let (_dir, store, pid, wt_id) = seed_worktree_store("git03-store");
+        let auth = store.daemon_state().unwrap().authority_generation;
+        let actor = ActorId::new("user:git03-test").unwrap();
+        let req = RetireWorktreeRequest {
+            command: IntegrationCommandContext {
+                actor_id: actor.clone(),
+                command_id: CommandId::from_u128(0x6173_1001),
+                request_id: RequestId::from_u128(0x6173_1002),
+                authority_generation: auth,
+            },
+            project_id: pid,
+            worktree_id: wt_id,
+            expected_revision: Revision::new(1),
+            reason: "cleanup verified".to_owned(),
+            retention_policy: "keep_branch".to_owned(),
+            is_dirty: false,
+        };
+
+        let intent = store
+            .prepare_retire_worktree_intent(req.clone(), "user:git03-test".to_owned())
+            .unwrap();
+        assert!(intent.replayed.is_none());
+        assert_eq!(intent.worktree.state, "retiring");
+
+        let blocked = store
+            .finalize_retire_worktree_outcome(FinalizeRetireWorktreeRequest {
+                request: req.clone(),
+                action_id: intent.action_id,
+                evidence_id: None,
+                outcome: RetireWorktreePhysicalOutcome::FailedOrUncertain {
+                    reconciliation_status: "observation_unavailable",
+                    detail: "git worktree remove exited non-zero".to_owned(),
+                    observation_json: json!({"removed_from_disk": false}),
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            blocked,
+            FinalizeRetireWorktreeOutcome::NeedsReconciliation {
+                reconciliation_status: "observation_unavailable",
+                ..
+            }
+        ));
+
+        let proj = store.get_worktree(pid, wt_id).unwrap();
+        assert_eq!(proj.worktree.state, "needs_reconciliation");
+        assert_eq!(proj.worktree.revision, Revision::new(2));
+        let ws = store.get_workspace("ws-git03").unwrap();
+        assert_eq!(ws.state, crate::WorkspaceState::Active);
+
+        // Next call must see needs_reconciliation and refuse with GitOutcomeUnknown.
+        let retry_req = RetireWorktreeRequest {
+            command: IntegrationCommandContext {
+                actor_id: actor,
+                command_id: CommandId::from_u128(0x6173_2001),
+                request_id: RequestId::from_u128(0x6173_2002),
+                authority_generation: auth,
+            },
+            expected_revision: Revision::new(2),
+            ..req
+        };
+        let err = store
+            .prepare_retire_worktree_intent(retry_req, "user:git03-test".to_owned())
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some(ReasonCode::GitOutcomeUnknown));
+    }
+
+    #[test]
+    fn t_git03_two_phase_retire_verified_removed_retires_worktree_and_replays() {
+        let (_dir, store, pid, wt_id) = seed_worktree_store("git03-store-ok");
+        let auth = store.daemon_state().unwrap().authority_generation;
+        let actor = ActorId::new("user:git03-test").unwrap();
+        let req = RetireWorktreeRequest {
+            command: IntegrationCommandContext {
+                actor_id: actor,
+                command_id: CommandId::from_u128(0x6173_3001),
+                request_id: RequestId::from_u128(0x6173_3002),
+                authority_generation: auth,
+            },
+            project_id: pid,
+            worktree_id: wt_id,
+            expected_revision: Revision::new(1),
+            reason: "cleanup verified".to_owned(),
+            retention_policy: "keep_branch".to_owned(),
+            is_dirty: false,
+        };
+
+        let intent = store
+            .prepare_retire_worktree_intent(req.clone(), "user:git03-test".to_owned())
+            .unwrap();
+        assert!(intent.replayed.is_none());
+        assert_eq!(intent.worktree.state, "retiring");
+
+        let done = store
+            .finalize_retire_worktree_outcome(FinalizeRetireWorktreeRequest {
+                request: req.clone(),
+                action_id: intent.action_id,
+                evidence_id: None,
+                outcome: RetireWorktreePhysicalOutcome::VerifiedRemoved {
+                    observation_json: json!({
+                        "removed_from_disk": true,
+                        "removed_from_git": true,
+                    }),
+                },
+            })
+            .unwrap();
+        let FinalizeRetireWorktreeOutcome::Retired(retired) = done else {
+            panic!("retrait vérifié attendu");
+        };
+        assert_eq!(retired.worktree.state, "retired");
+        assert_eq!(retired.worktree.revision, Revision::new(2));
+        assert_eq!(retired.retired_workspace_ids, vec!["ws-git03".to_owned()]);
+
+        let ws = store.get_workspace("ws-git03").unwrap();
+        assert_eq!(ws.state, crate::WorkspaceState::Retired);
+
+        // Idempotent replay with a new request_id still resolves the same receipt_id.
+        let mut replay_req = req;
+        replay_req.command.request_id = RequestId::from_u128(0x6173_3099);
+        let replayed = store
+            .prepare_retire_worktree_intent(replay_req, "user:git03-test".to_owned())
+            .unwrap()
+            .replayed
+            .expect("rejeu attendu");
+        assert_eq!(replayed.receipt_id, retired.receipt_id);
+        assert_eq!(
+            replayed.retired_workspace_ids,
+            retired.retired_workspace_ids
+        );
     }
 }
