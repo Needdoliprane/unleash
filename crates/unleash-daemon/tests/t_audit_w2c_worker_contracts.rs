@@ -36,7 +36,8 @@ use unleash_daemon::{
     DaemonStartOutcome, PeerUidAuthVerifier, UnleashDaemon,
 };
 use unleash_domain::{
-    ActionId, ActorId, AgentLevel, CommandId, EvidenceId, ProjectId, RequestId, Revision,
+    ActionId, ActorId, AgentId, AgentLevel, AttemptId, CommandId, DaemonEpoch, EvidenceId, Fence,
+    InvocationId, LeaseId, ProjectId, RequestId, ReservationId, Revision, RunId, Sequence,
     Sha256Digest,
 };
 use unleash_harness::contract::{
@@ -52,7 +53,10 @@ use unleash_protocol::{
     ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, canonical_sha256,
     canonicalize_to_vec,
 };
-use unleash_store::{StoreConfig, WriteCriticality};
+use unleash_store::{
+    AdmissionCommit, AdmissionUnit, CommitOutcome, ExecutionPoolParams, LeaseState,
+    ResourceLeaseRecord, StoreConfig, UnleashStore, WorkerProcessObservation, WriteCriticality,
+};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 use workflow_run::RUN;
@@ -2600,50 +2604,91 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
         .await
         .unwrap();
 
-    // Sous-banc 4 : Observation SANS curseur `ObservationRecorded` sur le stream actif => `StaleEvidence`
+    // Sous-banc 4 : `StaleEvidence` pur IPC (`RecordObservation` avant `ExecutionBindingSealed`,
+    // sans aucun hack SQL `UPDATE events` : `obs_cursor.sequence <= sealed_cursor.sequence`).
     let bench_stale = ContractBench::setup("w2c-stale-cur", 2).await;
     let h_stale = bench_stale.start_daemon_and_activate_worker().await;
     let seq_st = IdSeq::new(0x7a00);
     let mut w_st = bench_stale.connect(&h_stale, ClientKind::Worker).await;
     let mut har_st = bench_stale.connect_harness(&h_stale).await;
     let exp_st = bench_stale.expected_execution("parser.junit-xml", 1, true);
-    let (_, _, bind_st) =
-        seal_expectation_and_binding(&mut har_st, &bench_stale, &seq_st, "bind-stale", &exp_st)
-            .await;
+
+    let (_, _) = send_structured_observation(
+        &mut har_st,
+        &seq_st,
+        bench_stale.project,
+        bench_stale.action_id,
+        SNAP_ID,
+        "execution-expectation",
+        "stale test expectation",
+        &serde_json::to_value(&exp_st).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let unsealed_bind_st = SealedExecutionBinding::seal(
+        String::from("bind-stale-ipc"),
+        ExactRef {
+            id: String::from("contract.fixture"),
+            version: 1,
+            sha256: bench_stale.contract_digest,
+        },
+        vec![String::from("tests-required"), String::from("claim-truth")],
+        String::from("workspace-tests"),
+        &exp_st,
+        ActivationRef {
+            id: bench_stale.inv_id.to_string(),
+            revision: 1,
+        },
+        bench_stale.action_id.to_string(),
+        SealedCursor {
+            stream_id: bench_stale.inv_id.to_string(),
+            sequence: 1,
+        },
+    )
+    .unwrap();
+
+    // 1) Enregistrer l'observation AVANT le scellement `ExecutionBindingSealed`
     let stale_obs_doc = raw_test_obs_doc(
-        "obs-no-cursor",
-        &bind_st,
+        "obs-before-seal",
+        &unsealed_bind_st,
         &exp_st.command,
         ProcessState::Exited,
         Some(0),
         "parser.junit-xml",
         r#"<testsuite tests="1"><testcase name="ok"/></testsuite>"#,
     );
-    let (_, stale_obs_ev) = send_structured_observation(
+    let (obs_before_rcpt, stale_obs_ev) = send_structured_observation(
         &mut har_st,
         &seq_st,
         bench_stale.project,
         bench_stale.action_id,
         SNAP_ID,
         "parser.junit-xml",
-        "obs whose event stream differs",
+        "obs recorded before binding seal",
         &stale_obs_doc,
     )
     .await
     .unwrap();
-    let db_path = bench_stale.data.path().join("unleash-authority.db");
-    let obs_ev_str = stale_obs_ev.to_string();
-    tokio::task::spawn_blocking(move || {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute(
-            "UPDATE events SET stream_id = '00000000-0000-0000-0000-0000000000ff'
-              WHERE aggregate_type = 'evidence' AND aggregate_id = ?1 AND event_type = 'ObservationRecorded'",
-            [obs_ev_str],
-        )
-        .unwrap();
-    })
+
+    // 2) Sceller ensuite `ExecutionBindingSealed` -> `obs_cursor.sequence < sealed_cursor.sequence`
+    let (seal_after_rcpt, _) = send_structured_observation(
+        &mut har_st,
+        &seq_st,
+        bench_stale.project,
+        bench_stale.action_id,
+        SNAP_ID,
+        "execution-binding-seal",
+        "seal recorded after observation",
+        &serde_json::to_value(&unsealed_bind_st).unwrap(),
+    )
     .await
     .unwrap();
+    assert!(
+        obs_before_rcpt.event_cursor.sequence < seal_after_rcpt.event_cursor.sequence,
+        "obs_cursor doit précéder sealed_cursor en IPC pur"
+    );
+
     let st_claim = send_claim(
         &mut w_st,
         &bench_stale,
@@ -2652,11 +2697,11 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
         json!({
             "kind": "observable",
             "predicate_ref": {"id": "test.expectation_satisfied", "version": 1},
-            "expectation_ref": serde_json::to_value(&bind_st.expectation_ref).unwrap(),
-            "execution_binding_id": bind_st.binding_id,
+            "expectation_ref": serde_json::to_value(&unsealed_bind_st.expectation_ref).unwrap(),
+            "execution_binding_id": unsealed_bind_st.binding_id,
             "asserted_value": true
         }),
-        vec![String::from("obs-no-cursor")],
+        vec![String::from("obs-before-seal")],
         SNAP_SHA,
     )
     .await
@@ -2669,7 +2714,7 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
             "satisfied",
             vec![stale_obs_ev],
             vec![st_claim],
-            "missing observation cursor must block as StaleEvidence",
+            "pre-seal observation must block as StaleEvidence",
             SNAP_SHA,
         )
         .await,
@@ -2831,4 +2876,1352 @@ async fn t_audit_w2c_08_real_worker_store_seal_ipc_claim_and_second_client_readb
     drop(harness);
     drop(worker);
     handle.shutdown_graceful("e2e 08 done").await.unwrap();
+}
+
+fn configure_truth_rules_with_policies(
+    skill: &mut Value,
+    profile: &mut Value,
+    tests_on_unknown: &str,
+    claim_on_unknown: &str,
+) {
+    let tests_rule = json!({
+        "id": "tests-required",
+        "validator": "test_execution_matches",
+        "phase": "completion",
+        "severity": "required",
+        "on_unknown": tests_on_unknown,
+        "parameters": {
+            "observation_pointer": "/output/observation_id",
+            "expectation_slot": "workspace-tests"
+        }
+    });
+    let truth_rule = json!({
+        "id": "claim-truth",
+        "validator": "claim_predicate_matches",
+        "phase": "completion",
+        "severity": "required",
+        "on_unknown": claim_on_unknown,
+        "parameters": {
+            "claim_pointer": "/output/claim_id",
+            "expectation_slot": "workspace-tests",
+            "predicate_ref": {
+                "id": "test.expectation_satisfied",
+                "version": 1
+            }
+        }
+    });
+    let input_schema = skill.get("input_schema").unwrap().clone();
+    let output_schema = skill.get("output_schema").unwrap().clone();
+    *skill.get_mut("contract").unwrap() = json!({
+        "contract_id": "contract.fixture",
+        "version": 1,
+        "rules": [tests_rule.clone(), truth_rule.clone()]
+    });
+    *profile = json!({
+        "schema_version": "unleash.contract-profile.v1",
+        "profile_id": "contract.fixture",
+        "version": 1,
+        "canonicalization": "RFC8785",
+        "input_schema_sha256": canonical_sha256(&input_schema).unwrap().hex(),
+        "output_schema_sha256": canonical_sha256(&output_schema).unwrap().hex(),
+        "required_rules": [
+            {"id": "tests-required", "sha256": canonical_sha256(&tests_rule).unwrap().hex()},
+            {"id": "claim-truth", "sha256": canonical_sha256(&truth_rule).unwrap().hex()}
+        ],
+        "allowed_extension_validators": [
+            "claim_predicate_matches",
+            "test_execution_matches"
+        ],
+        "execution_versions": {
+            "compiler": {"id": "workflow-compiler", "version": 2},
+            "evaluator": {"id": "contract-evaluator", "version": 2},
+            "validator_catalog": {"id": "validator-catalog", "version": 2}
+        }
+    });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Helper IPC de jugement sans run_id ni action_id pour B1/B2"
+)]
+async fn send_unanchored_judgment(
+    harness: &mut UnleashClient,
+    seq: &IdSeq,
+    project: ProjectId,
+    contract_ref: Value,
+    verdict: &str,
+    observation_ids: Vec<EvidenceId>,
+    claim_ids: Vec<EvidenceId>,
+    reason: &str,
+) -> Result<CommandReceipt, ClientError> {
+    harness
+        .send_command(&cmd_env(
+            harness,
+            seq,
+            Some(project),
+            Uuid::from_u128(seq.next()),
+            Revision::INITIAL,
+            "RecordJudgment",
+            json!({
+                "contract_ref": contract_ref,
+                "subject": {
+                    "subject_id": "cand-w2c-1",
+                    "subject_revision": 1,
+                    "scope_id": project.to_string(),
+                    "scope_revision": 1,
+                    "snapshot_ref": {
+                        "kind": "git_tree",
+                        "id": SNAP_ID,
+                        "sha256": SNAP_SHA
+                    }
+                },
+                "verdict": verdict,
+                "observation_ids": observation_ids,
+                "claim_ids": claim_ids,
+                "reason": reason,
+                "authority_ref": HARNESS_SERVICE_PRINCIPAL
+            }),
+        ))
+        .await
+}
+
+#[tokio::test]
+async fn t_audit_w2c_09_closes_omitted_run_anchor_cross_run_mix_and_mixed_on_unknown() {
+    // B1a : `RecordJudgment` avec `run_id: None`, `action_id: None`, `claim_ids: []`
+    // doit inférer `effective_run` depuis les preuves liées, détecter le claim mensonger
+    // du run (`ClaimContradicted`), puis enregistrer `run_id` dérivé en CAS sur succès.
+    let bench_omit = ContractBench::setup("w2c-b1-omit", 2).await;
+    let h_omit = bench_omit.start_daemon_and_activate_worker().await;
+    let seq_o = IdSeq::new(0x9000);
+    let mut w_o = bench_omit.connect(&h_omit, ClientKind::Worker).await;
+    let mut har_o = bench_omit.connect_harness(&h_omit).await;
+    let mut obs_o = bench_omit.connect(&h_omit, ClientKind::Gui).await;
+
+    let exp_o = bench_omit.expected_execution("parser.junit-xml", 1, true);
+    let (_, _, bind_o) =
+        seal_expectation_and_binding(&mut har_o, &bench_omit, &seq_o, "bind-b1-omit", &exp_o)
+            .await;
+    let fail_doc = raw_test_obs_doc(
+        "obs-b1-fail",
+        &bind_o,
+        &exp_o.command,
+        ProcessState::Exited,
+        Some(1),
+        "parser.junit-xml",
+        r#"<testsuite tests="1" failures="1"><testcase name="bad"><failure>fail</failure></testcase></testsuite>"#,
+    );
+    let (_, fail_obs_id) = send_structured_observation(
+        &mut har_o,
+        &seq_o,
+        bench_omit.project,
+        bench_omit.action_id,
+        SNAP_ID,
+        "parser.junit-xml",
+        "b1 fail",
+        &fail_doc,
+    )
+    .await
+    .unwrap();
+    // Claim run-scoped (sans action_id, ancré à RUN) caché via claim_ids: []
+    let subj_o = bench_omit.subject(SNAP_SHA);
+    let _lying_run_claim = extract_evidence_id(
+        &w_o.send_command(&cmd_env(
+            &w_o,
+            &seq_o,
+            Some(bench_omit.project),
+            Uuid::from_u128(seq_o.next()),
+            Revision::INITIAL,
+            "RecordClaim",
+            json!({
+                "schema_version": "unleash.contract-claim.v1",
+                "subject": subj_o,
+                "statement": "Tout est vert",
+                "proposition": {
+                    "kind": "observable",
+                    "predicate_ref": {"id": "test.expectation_satisfied", "version": 1},
+                    "expectation_ref": serde_json::to_value(&bind_o.expectation_ref).unwrap(),
+                    "execution_binding_id": bind_o.binding_id,
+                    "asserted_value": true
+                },
+                "observation_ids": [],
+                "run_id": RUN
+            }),
+        ))
+        .await
+        .unwrap(),
+    );
+
+    let err_omit = expect_remote_err(
+        send_unanchored_judgment(
+            &mut har_o,
+            &seq_o,
+            bench_omit.project,
+            bench_omit.contract_ref_val.clone(),
+            "satisfied",
+            vec![fail_obs_id],
+            vec![],
+            "omitted run_id+action_id+claim_ids must still catch run claim",
+        )
+        .await,
+    );
+    assert_eq!(err_omit.reason_code, Some(ReasonCode::ClaimContradicted));
+
+    // Enregistrer `violated` sans run_id/action_id et vérifier la dérivation de `effective_run` en CAS
+    let viol_rcpt = send_unanchored_judgment(
+        &mut har_o,
+        &seq_o,
+        bench_omit.project,
+        bench_omit.contract_ref_val.clone(),
+        "violated",
+        vec![fail_obs_id],
+        vec![],
+        "violated derives effective_run",
+    )
+    .await
+    .unwrap();
+    let viol_ev_id = extract_evidence_id(&viol_rcpt);
+    let read_viol: ReadEvidenceResponse = serde_json::from_value(
+        obs_o
+            .query(&query_env(
+                &seq_o,
+                Some(bench_omit.project),
+                "ReadEvidence",
+                json!({"evidence_id": viol_ev_id, "offset": 0, "max_bytes": 65_536}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    let viol_doc: Value = serde_json::from_str(read_viol.content.as_deref().unwrap()).unwrap();
+    assert_eq!(viol_doc.get("run_id"), Some(&json!(RUN)));
+
+    // B1b : Mélange cross-run (observation sur Run A + claim sur Run B du MÊME projet) refusé !
+    let run_b = RunId::from_u128(0x9902);
+    let inv_b = Uuid::from_u128(0x9902_0010);
+    let attempt_b = Uuid::from_u128(0x9902_0011);
+    let action_b = ActionId::from_u128(0x9902_0001);
+    let auth_gen_now = h_omit.authority_generation().to_string();
+    let epoch_now = i64::try_from(h_omit.daemon_epoch().as_u64()).unwrap();
+    let db_path_o = bench_omit.data.path().join("unleash-authority.db");
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(&db_path_o).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let (mission_id, wf_ver_id, bundle_hash, agent_id, sess_id, trig_ev, manifest_id): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = tx
+            .query_row(
+                "SELECT wr.mission_id, wr.workflow_version_id, wr.effective_bundle_hash,
+                        i.agent_id, i.session_id, i.trigger_event_id, i.context_manifest_id
+                   FROM workflow_runs wr
+                   JOIN invocations i ON i.run_id = wr.run_id
+                  WHERE wr.run_id = ?1 LIMIT 1",
+                [RUN.to_string()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let proj_id: String = tx
+            .query_row(
+                "SELECT project_id FROM missions WHERE mission_id = ?1",
+                [&mission_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let empty_hash = Sha256Digest::from_bytes(b"{}").as_prefixed_str();
+        tx.execute(
+            "INSERT INTO workflow_runs(
+                run_id, mission_id, workflow_version_id, purpose, selection_reason,
+                effective_bundle_hash, state, revision, started_at_ms
+             ) VALUES(?1, ?2, ?3, 'operational', 'cross-run fixture', ?4, 'running', 1, 1700000000000)",
+            rusqlite::params![run_b.to_string(), mission_id, wf_ver_id, bundle_hash],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO invocations(
+                invocation_id, agent_id, session_id, parent_invocation_id, trigger_event_id,
+                task_id, run_id, step_id, effective_bundle_hash, context_manifest_id,
+                state, wait_reason, admission_class, revision, created_at_ms
+             ) VALUES(?1, ?2, ?3, NULL, ?4, NULL, ?5, NULL, ?6, ?7, 'running', NULL, 'work', 1, 1700000000000)",
+            rusqlite::params![
+                inv_b.to_string(),
+                agent_id,
+                sess_id,
+                trig_ev,
+                run_b.to_string(),
+                bundle_hash,
+                manifest_id
+            ],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO invocation_attempts(
+                attempt_id, invocation_id, ordinal, authority_generation, daemon_epoch,
+                fence, process_id, state, started_at_ms
+             ) VALUES(?1, ?2, 1, ?3, ?4, 1, 'proc-worker-w2c', 'running', 1700000000000)",
+            rusqlite::params![attempt_b.to_string(), inv_b.to_string(), auth_gen_now, epoch_now],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO actions(
+                action_id, origin_kind, control_principal_id, run_id, step_id,
+                invocation_id, attempt_id, replay_worker_id, action_type, payload_hash,
+                authorization_ref, policy_revision, resource_lease_id, authority_generation,
+                daemon_epoch, fence, state, reconcile_strategy, provider_idempotency_key,
+                revision, created_at_ms, project_id, updated_at_ms
+             ) VALUES(
+                ?1, 'invocation', NULL, ?2, NULL,
+                ?3, ?4, NULL, 'RunTests', ?5,
+                NULL, 0, NULL, ?6,
+                ?7, 1, 'observed_success', 'observe_then_decide', NULL,
+                1, 1700000000000, ?8, 1700000000000
+             )",
+            rusqlite::params![
+                action_b.to_string(),
+                run_b.to_string(),
+                inv_b.to_string(),
+                attempt_b.to_string(),
+                empty_hash,
+                auth_gen_now,
+                epoch_now,
+                proj_id
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    })
+    .await
+    .unwrap();
+
+    let claim_run_b = extract_evidence_id(
+        &w_o.send_command(&cmd_env(
+            &w_o,
+            &seq_o,
+            Some(bench_omit.project),
+            Uuid::from_u128(seq_o.next()),
+            Revision::INITIAL,
+            "RecordClaim",
+            json!({
+                "schema_version": "unleash.contract-claim.v1",
+                "subject": subj_o,
+                "statement": "Claim sur Run B",
+                "proposition": {
+                    "kind": "observable",
+                    "predicate_ref": {"id": "test.expectation_satisfied", "version": 1},
+                    "expectation_ref": serde_json::to_value(&bind_o.expectation_ref).unwrap(),
+                    "execution_binding_id": bind_o.binding_id,
+                    "asserted_value": false
+                },
+                "observation_ids": [],
+                "run_id": run_b,
+                "action_id": action_b
+            }),
+        ))
+        .await
+        .unwrap(),
+    );
+
+    let cross_run_err = expect_remote_err(
+        send_unanchored_judgment(
+            &mut har_o,
+            &seq_o,
+            bench_omit.project,
+            bench_omit.contract_ref_val.clone(),
+            "violated",
+            vec![fail_obs_id],
+            vec![claim_run_b],
+            "cross-run obs(Run A)+claim(Run B) must be rejected",
+        )
+        .await,
+    );
+    assert_eq!(
+        cross_run_err.reason_code,
+        Some(ReasonCode::EvidenceSnapshotMismatch)
+    );
+
+    drop(obs_o);
+    drop(har_o);
+    drop(w_o);
+    h_omit.shutdown_graceful("b1 test done").await.unwrap();
+
+    // B2a : Contrat mixte (`test_execution_matches`: block, `claim_predicate_matches`: fail)
+    // -> `Unknown` sur `test_execution_matches` bloque `violated` même si claim rule est `fail`.
+    // -> `Pass` sur `test_execution_matches` + `Unknown` sur `claim_predicate_matches` (`fail`) autorise `violated`.
+    let bench_mix = ContractBench::setup_with("w2c-b2-mixed", |skill, profile| {
+        configure_truth_rules_with_policies(skill, profile, "block", "fail");
+    })
+    .await;
+    let h_mix = bench_mix.start_daemon_and_activate_worker().await;
+    let seq_m = IdSeq::new(0x9300);
+    let mut har_m = bench_mix.connect_harness(&h_mix).await;
+    let exp_m = bench_mix.expected_execution("parser.go-test-json", 1, true);
+    let (_, _, bind_m) =
+        seal_expectation_and_binding(&mut har_m, &bench_mix, &seq_m, "bind-b2-mix", &exp_m).await;
+
+    let go_trunc_doc = raw_test_obs_doc(
+        "obs-b2-trunc",
+        &bind_m,
+        &exp_m.command,
+        ProcessState::Exited,
+        Some(0),
+        "parser.go-test-json",
+        r#"{"Action":"run","Package":"p","Test":"T"}"#,
+    );
+    let (_, trunc_obs_m) = send_structured_observation(
+        &mut har_m,
+        &seq_m,
+        bench_mix.project,
+        bench_mix.action_id,
+        SNAP_ID,
+        "parser.go-test-json",
+        "truncated go mixed policy",
+        &go_trunc_doc,
+    )
+    .await
+    .unwrap();
+
+    let mix_blk_err = expect_remote_err(
+        send_judgment(
+            &mut har_m,
+            &bench_mix,
+            &seq_m,
+            "violated",
+            vec![trunc_obs_m],
+            vec![],
+            "on_unknown=block on execution rule must reject violated",
+            SNAP_SHA,
+        )
+        .await,
+    );
+    assert_eq!(mix_blk_err.reason_code, Some(ReasonCode::ContractRejected));
+    drop(har_m);
+    h_mix
+        .shutdown_graceful("b2 mixed block done")
+        .await
+        .unwrap();
+
+    // Sous-banc B2a-pass-exec : execution PASS + claim manquant (on_unknown=fail) -> `violated` accepté
+    let bench_mix_ok = ContractBench::setup_with("w2c-b2-mixok", |skill, profile| {
+        configure_truth_rules_with_policies(skill, profile, "block", "fail");
+    })
+    .await;
+    let h_mix_ok = bench_mix_ok.start_daemon_and_activate_worker().await;
+    let seq_mo = IdSeq::new(0x9400);
+    let mut har_mo = bench_mix_ok.connect_harness(&h_mix_ok).await;
+    let exp_mo = bench_mix_ok.expected_execution("parser.junit-xml", 1, true);
+    let (_, _, bind_mo) = seal_expectation_and_binding(
+        &mut har_mo,
+        &bench_mix_ok,
+        &seq_mo,
+        "bind-b2-mixok",
+        &exp_mo,
+    )
+    .await;
+    let pass_doc_mo = raw_test_obs_doc(
+        "obs-b2-pass",
+        &bind_mo,
+        &exp_mo.command,
+        ProcessState::Exited,
+        Some(0),
+        "parser.junit-xml",
+        r#"<testsuite tests="1"><testcase name="ok"/></testsuite>"#,
+    );
+    let (_, pass_obs_mo) = send_structured_observation(
+        &mut har_mo,
+        &seq_mo,
+        bench_mix_ok.project,
+        bench_mix_ok.action_id,
+        SNAP_ID,
+        "parser.junit-xml",
+        "pass junit mixed policy",
+        &pass_doc_mo,
+    )
+    .await
+    .unwrap();
+    let mix_viol_ok = send_judgment(
+        &mut har_mo,
+        &bench_mix_ok,
+        &seq_mo,
+        "violated",
+        vec![pass_obs_mo],
+        vec![],
+        "only on_unknown=fail rule is unknown -> violated allowed",
+        SNAP_SHA,
+    )
+    .await
+    .unwrap();
+    assert!(!mix_viol_ok.to_string().is_empty());
+    drop(har_mo);
+    h_mix_ok
+        .shutdown_graceful("b2 mixed ok done")
+        .await
+        .unwrap();
+
+    // B2b : L'entry_contract (`on_unknown: fail`) du run ne doit PAS fuir dans un autre `contract_ref`
+    // (`contract.strict-block@1` à `on_unknown: block`).
+    let bench_leak = ContractBench::setup_with("w2c-b2-noleak", |skill, profile| {
+        configure_truth_rules_with_policies(skill, profile, "fail", "fail");
+    })
+    .await;
+    let db_leak = bench_leak.data.path().join("unleash-authority.db");
+    let proj_leak = bench_leak.project;
+    tokio::task::spawn_blocking(move || {
+        let mut sc = StoreConfig::new(db_leak.parent().unwrap());
+        sc.owner_uid = effective_uid();
+        let store = UnleashStore::open(sc).unwrap();
+        let strict_contract = json!({
+            "contract_id": "contract.strict-block",
+            "version": 1,
+            "rules": [
+                {
+                    "id": "strict-tests",
+                    "validator": "test_execution_matches",
+                    "phase": "completion",
+                    "severity": "required",
+                    "on_unknown": "block",
+                    "parameters": {
+                        "observation_pointer": "/output/observation_id",
+                        "expectation_slot": "workspace-tests"
+                    }
+                },
+                {
+                    "id": "strict-claim",
+                    "validator": "claim_predicate_matches",
+                    "phase": "completion",
+                    "severity": "required",
+                    "on_unknown": "block",
+                    "parameters": {
+                        "claim_pointer": "/output/claim_id",
+                        "expectation_slot": "workspace-tests",
+                        "predicate_ref": {
+                            "id": "test.expectation_satisfied",
+                            "version": 1
+                        }
+                    }
+                }
+            ]
+        });
+        let bytes = canonicalize_to_vec(&strict_contract).unwrap();
+        let digest = Sha256Digest::from_bytes(&bytes);
+        let prep = store
+            .prepare_object(unleash_store::PrepareObjectRequest {
+                object_hash: digest,
+                byte_length: u64::try_from(bytes.len()).unwrap(),
+                media_type: String::from("application/json"),
+                owner_kind: String::from("registry_version"),
+                owner_id: String::from("strict-block-v1"),
+            })
+            .unwrap();
+        if !prep.already_live && prep.is_physical_writer {
+            store.write_prepared_object_bytes(&prep, &bytes).unwrap();
+        }
+        store
+            .publish_object_reference(unleash_store::PublishObjectReferenceRequest {
+                pin_id: prep.pin_id,
+                object_hash: digest,
+                object_generation: prep.object_generation,
+                owner_kind: String::from("registry_version"),
+                owner_id: String::from("strict-block-v1"),
+                source_field: String::from("content_hash"),
+            })
+            .unwrap();
+        let auth_str = store.active_authority_generation().unwrap().to_string();
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let disc_id = Uuid::from_u128(0x9500_0001).to_string();
+                let eval_id = Uuid::from_u128(0x9500_0002).to_string();
+                tx.execute(
+                    "INSERT INTO discovery_receipts(discovery_receipt_id, authority_generation, decision, content_hash, created_at_ms)
+                     VALUES(?1, ?2, 'reuse', ?3, ?4)",
+                    rusqlite::params![disc_id, auth_str, digest.to_string(), now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO evaluation_reports(evaluation_report_id, subject_kind, subject_id, required_checks, judge_policy, result, content_hash, created_at_ms)
+                     VALUES(?1, 'contract', 'strict-block-v1', '[]', 'fixture', 'passed', ?2, ?3)",
+                    rusqlite::params![eval_id, digest.to_string(), now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO registry_entries(entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
+                     VALUES('contract', 'project', ?1, 'contract.strict-block', 'active', 1)
+                     ON CONFLICT(entry_kind, scope_kind, scope_owner_key, entry_id) DO NOTHING",
+                    [proj_leak.to_string()],
+                )?;
+                tx.execute(
+                    "INSERT INTO registry_versions(
+                        registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id, version,
+                        schema_version, content_hash, publication_state, author_principal_id,
+                        discovery_receipt_id, evaluation_report_id, published_at_ms
+                     ) VALUES('strict-block-v1', 'contract', 'project', ?1, 'contract.strict-block', 1,
+                              1, ?2, 'published', 'system:fixture', ?3, ?4, ?5)",
+                    rusqlite::params![
+                        proj_leak.to_string(),
+                        digest.to_string(),
+                        disc_id,
+                        eval_id,
+                        now.as_i64()
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+
+    let h_leak = bench_leak.start_daemon_and_activate_worker().await;
+    let seq_l = IdSeq::new(0x9600);
+    let mut har_l = bench_leak.connect_harness(&h_leak).await;
+    let exp_l = bench_leak.expected_execution("parser.go-test-json", 1, true);
+    let (_, _, bind_l) =
+        seal_expectation_and_binding(&mut har_l, &bench_leak, &seq_l, "bind-b2-leak", &exp_l)
+            .await;
+    let trunc_leak_doc = raw_test_obs_doc(
+        "obs-b2-leak",
+        &bind_l,
+        &exp_l.command,
+        ProcessState::Exited,
+        Some(0),
+        "parser.go-test-json",
+        r#"{"Action":"run","Package":"p","Test":"T"}"#,
+    );
+    let (_, trunc_leak_obs) = send_structured_observation(
+        &mut har_l,
+        &seq_l,
+        bench_leak.project,
+        bench_leak.action_id,
+        SNAP_ID,
+        "parser.go-test-json",
+        "truncated go no leak",
+        &trunc_leak_doc,
+    )
+    .await
+    .unwrap();
+
+    let no_leak_err = expect_remote_err(
+        har_l
+            .send_command(&cmd_env(
+                &har_l,
+                &seq_l,
+                Some(bench_leak.project),
+                Uuid::from_u128(seq_l.next()),
+                Revision::INITIAL,
+                "RecordJudgment",
+                json!({
+                    "contract_ref": {"kind": "contract", "id": "contract.strict-block", "version": "1"},
+                    "subject": bench_leak.subject(SNAP_SHA),
+                    "verdict": "violated",
+                    "observation_ids": [trunc_leak_obs],
+                    "claim_ids": [],
+                    "reason": "entry_contract on_unknown=fail must not leak into contract.strict-block",
+                    "authority_ref": HARNESS_SERVICE_PRINCIPAL,
+                    "run_id": RUN
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(no_leak_err.reason_code, Some(ReasonCode::ContractRejected));
+
+    drop(har_l);
+    h_leak.shutdown_graceful("b2 no leak done").await.unwrap();
+}
+
+#[tokio::test]
+async fn t_audit_w2c_10_pre_dispatch_seal_ipc_run_obs_claim_judgment_and_readback() {
+    // B3 E2E réel :
+    // 1) `prepare_worker_pre_dispatch_seal` + `commit_invocation_worker_running_and_seal` scellent
+    //    `ExecutionBindingSealed` avec `binding.action_id` synthétique ABSENT de `actions`.
+    // 2) `RecordObservation(run_id: Some(RUN), action_id: None)` vérifie strictement le binding
+    //    scellé actif du run (rejette action_id divergent / run_id absent ou mauvais run, accepte
+    //    l'observation concordante sans exiger une ligne `actions`).
+    // 3) `RecordClaim` worker + `RecordJudgment` (sans run_id/action_id) + relecture second client
+    //    (`ReadEvidence` & `SearchEvents`).
+    let data = local_test_dir("w2c-b3-seal-dat").unwrap();
+    let rdv = local_test_dir("w2c-b3-seal-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut cfg = StoreConfig::new(data.path());
+    cfg.owner_uid = effective_uid();
+
+    let (project, contract_digest, exp_json, sealed_binding, bind_ev_id, inv_id, attempt_id) =
+        tokio::task::spawn_blocking(move || {
+            let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
+            let mut contract_digest = Sha256Digest::from_bytes(b"init");
+            let mut exp_json_out = Value::Null;
+            let (fixture, create_run_cmd, caller) = workflow_run::prepare_with_entry_documents(
+                cfg,
+                actor.clone(),
+                AgentLevel::N,
+                |wf, scope, proj| {
+                    *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
+                        "scope_id": proj.to_string(),
+                        "scope_revision": 1
+                    });
+                    *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(10);
+                },
+                |skill, profile| {
+                    configure_truth_rules_with_policies(skill, profile, "block", "block");
+                    contract_digest = canonical_sha256(skill.get("contract").unwrap()).unwrap();
+                },
+            );
+            let project = create_run_cmd.project_id.unwrap();
+            let prepared = fixture
+                .store
+                .create_prepared_workflow_run(create_run_cmd, caller.clone())
+                .unwrap();
+            let mut start_cmd = fixture.envelope(
+                23,
+                RUN.as_uuid(),
+                prepared.receipt().new_revision,
+                "StartRun",
+            );
+            start_cmd.payload = Map::new();
+            let _ = fixture
+                .store
+                .start_prepared_workflow_run(start_cmd, caller.clone())
+                .unwrap();
+            let (assign_cmd, assign_caller, _) = fixture.prepared_assignment();
+            let assigned = fixture
+                .store
+                .assign_published_task(assign_cmd, assign_caller)
+                .unwrap();
+            let CommitOutcome::Committed(_) = assigned else {
+                panic!("AssignTask commit attendu");
+            };
+            let inv_id: InvocationId = assigned
+                .receipt()
+                .result_ref
+                .as_deref()
+                .unwrap()
+                .strip_prefix("invocation:")
+                .unwrap()
+                .parse()
+                .unwrap();
+            fixture.store.initialize_daemon_principals().unwrap();
+            fixture
+                .store
+                .register_principal(
+                    HARNESS_SERVICE_PRINCIPAL,
+                    "service",
+                    HARNESS_SERVICE_PRINCIPAL,
+                )
+                .unwrap();
+            fixture
+                .store
+                .configure_execution_pool(ExecutionPoolParams::default())
+                .unwrap();
+            let attested = fixture
+                .store
+                .observe_invocation_admission_eligibility(inv_id)
+                .unwrap()
+                .unwrap();
+            let lease_uuid = Uuid::from_u128(0xB300_0001);
+            let attempt_uuid = Uuid::from_u128(0xB300_0002);
+            let res_uuid = Uuid::from_u128(0xB300_0003);
+            let ev_uuid = Uuid::from_u128(0xB300_0004);
+            let consumer_ver = fixture.store.config().consumer_version.clone();
+            let adm = fixture
+                .store
+                .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                    let (auth_str, epoch_i64, boot_id, stream_str): (String, i64, String, String) = tx
+                        .query_row(
+                            "SELECT authority_generation, daemon_epoch, boot_identity, stream_id
+                               FROM daemon_state WHERE singleton = 1",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )?;
+                    let pool_id: String = tx.query_row(
+                        "SELECT pool_id FROM capacity_pools
+                          WHERE pool_kind = 'execution' AND scope_key = 'global' AND unit = 'slot'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let rkey = format!("agent_invocation:{inv_id}");
+                    tx.execute(
+                        "INSERT INTO resource_fences(authority_generation, resource_kind, resource_key, last_fence)
+                         VALUES(?1, 'execution', ?2, 1)",
+                        rusqlite::params![auth_str, &rkey],
+                    )?;
+                    let expires = now.as_i64().saturating_add(60_000);
+                    tx.execute(
+                        "INSERT INTO resource_leases(
+                            lease_id, authority_generation, resource_kind, resource_key, owner_type,
+                            owner_id, daemon_epoch, fence, boot_identity, ttl_ms, last_heartbeat_seq,
+                            expires_at_ms, state
+                         ) VALUES(?1, ?2, 'execution', ?3, 'agent_invocation', ?4, ?5, 1, ?6, 60000, 0, ?7, 'held')",
+                        rusqlite::params![
+                            lease_uuid.to_string(),
+                            auth_str,
+                            &rkey,
+                            inv_id.to_string(),
+                            epoch_i64,
+                            boot_id,
+                            expires,
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO invocation_attempts(
+                            attempt_id, invocation_id, ordinal, authority_generation, daemon_epoch,
+                            fence, state, started_at_ms
+                         ) VALUES(?1, ?2, 1, ?3, ?4, 1, 'admitted', ?5)",
+                        rusqlite::params![
+                            attempt_uuid.to_string(),
+                            inv_id.to_string(),
+                            auth_str,
+                            epoch_i64,
+                            now.as_i64(),
+                        ],
+                    )?;
+                    tx.execute(
+                        "UPDATE invocations SET state = 'admitted', revision = 2
+                          WHERE invocation_id = ?1",
+                        [inv_id.to_string()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO capacity_reservations(
+                            reservation_id, pool_id, owner_type, owner_id, admission_class, amount,
+                            state, authority_generation, daemon_epoch, created_at_ms, released_at_ms
+                         ) VALUES(?1, ?2, 'agent_invocation', ?3, 'work', 1, 'held', ?4, ?5, ?6, NULL)",
+                        rusqlite::params![
+                            res_uuid.to_string(),
+                            pool_id,
+                            inv_id.to_string(),
+                            auth_str,
+                            epoch_i64,
+                            now.as_i64(),
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO execution_reservation_owners(
+                            reservation_id, invocation_id, attempt_id, replay_worker_id, provider_probe_id
+                         ) VALUES(?1, ?2, ?3, NULL, NULL)",
+                        rusqlite::params![res_uuid.to_string(), inv_id.to_string(), attempt_uuid.to_string()],
+                    )?;
+                    let ev_payload = json!({
+                        "reservation_id": res_uuid,
+                        "attempt_id": attempt_uuid,
+                        "lease_id": lease_uuid,
+                        "fence": 1,
+                        "eligibility_evidence_id": attested,
+                    });
+                    tx.execute(
+                        "INSERT INTO events(
+                            event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision,
+                            event_ordinal, event_type, schema_version, project_id, actor_ref, actor_id,
+                            occurred_at_ms, recorded_at_ms, payload_json, payload_state, payload_hash,
+                            sensitivity, causation_kind, causation_id, correlation_id
+                         ) VALUES(
+                            ?1, ?2, 'invocation', ?3, 2, 0, 'InvocationAdmitted', 1, ?4,
+                            'system:scheduler', 'system:scheduler', ?5, ?5, ?6, 'full', ?7,
+                            'restricted', 'external', ?3, ?1
+                         )",
+                        rusqlite::params![
+                            ev_uuid.to_string(),
+                            stream_str,
+                            inv_id.to_string(),
+                            project.to_string(),
+                            now.as_i64(),
+                            serde_json::to_string(&ev_payload)?,
+                            canonical_sha256(&ev_payload)?.to_string(),
+                        ],
+                    )?;
+                    let seq = u64::try_from(tx.last_insert_rowid()).unwrap();
+                    Ok(AdmissionCommit {
+                        unit: AdmissionUnit::Invocation(inv_id),
+                        revision: Revision::new(2),
+                        reservation_id: ReservationId::from_uuid(res_uuid),
+                        attempt_id: Some(AttemptId::from_uuid(attempt_uuid)),
+                        lease: ResourceLeaseRecord {
+                            lease_id: LeaseId::from_uuid(lease_uuid),
+                            authority_generation: auth_str.parse()?,
+                            resource_kind: String::from("execution"),
+                            resource_key: rkey,
+                            owner_type: String::from("agent_invocation"),
+                            owner_id: inv_id.to_string(),
+                            daemon_epoch: DaemonEpoch::new(u64::try_from(epoch_i64).unwrap_or(1)),
+                            fence: Fence::new(1),
+                            boot_identity: boot_id,
+                            expires_at_ms: unleash_domain::TimestampMs::new(expires),
+                            state: LeaseState::Held,
+                        },
+                        event_cursor: unleash_protocol::EventCursor::new(
+                            stream_str.parse()?,
+                            Sequence::new(seq),
+                        ),
+                    })
+                })
+                .unwrap();
+
+            let (prep, _) = fixture.store.claim_invocation_worker(adm).unwrap();
+            let cmd_spec = ContractBench::command_spec("parser.junit-xml", 0x11);
+            let exp_val = json!({
+                "schema_version": "unleash.expected-test-execution.v1",
+                "expectation_id": "workspace-tests",
+                "version": 1,
+                "authority_ref": {
+                    "kind": "contract",
+                    "id": "contract.fixture",
+                    "version": 1,
+                    "sha256": contract_digest.hex(),
+                },
+                "subject": {
+                    "subject_id": "cand-w2c-1",
+                    "subject_revision": 1,
+                    "scope_id": project.to_string(),
+                    "scope_revision": 1,
+                    "snapshot_ref": {
+                        "kind": "git_tree",
+                        "id": SNAP_ID,
+                        "sha256": SNAP_SHA,
+                    },
+                },
+                "command": cmd_spec,
+                "result_policy": {
+                    "expected_exit_code": 0,
+                    "min_cases": 2,
+                    "require_all_passed": true,
+                },
+            });
+            exp_json_out = exp_val.clone();
+            let seals = fixture
+                .store
+                .prepare_worker_pre_dispatch_seal(&prep, |_, _, _, _| {
+                    Ok(vec![json!({
+                        "slot": "workspace-tests",
+                        "expectation": exp_val,
+                        "rule_ids": ["tests-required", "claim-truth"],
+                        "contract_ref": {
+                            "id": "contract.fixture",
+                            "version": 1,
+                            "sha256": contract_digest.hex(),
+                        },
+                    })])
+                })
+                .unwrap();
+            assert_eq!(seals.len(), 1);
+            let dstate = fixture.store.daemon_state().unwrap();
+            let proc_obs = WorkerProcessObservation {
+                pid: std::process::id(),
+                owner_uid: effective_uid(),
+                boot_identity: dstate.boot_identity,
+                start_identity: String::from("b3-seal-start-1"),
+            };
+            let inv_str = inv_id.to_string();
+            let prep_rev = prep.prepared_revision.as_u64();
+            let start_cursor = fixture
+                .store
+                .commit_invocation_worker_running_and_seal(
+                    prep,
+                    proc_obs,
+                    seals,
+                    move |item, action_id, stream_id, seq| {
+                        let slot = item.get("slot").and_then(Value::as_str).unwrap().to_owned();
+                        let contract_ref: ExactRef =
+                            serde_json::from_value(item.get("contract_ref").unwrap().clone())
+                                .unwrap();
+                        let rule_ids: Vec<String> =
+                            serde_json::from_value(item.get("rule_ids").unwrap().clone()).unwrap();
+                        let expectation: ExpectedTestExecution =
+                            serde_json::from_value(item.get("expectation").unwrap().clone())
+                                .unwrap();
+                        let binding = SealedExecutionBinding::seal(
+                            format!("bind-pre-{slot}"),
+                            contract_ref,
+                            rule_ids,
+                            slot,
+                            &expectation,
+                            ActivationRef {
+                                id: inv_str.clone(),
+                                revision: prep_rev.saturating_add(1),
+                            },
+                            action_id.to_owned(),
+                            SealedCursor {
+                                stream_id: stream_id.to_owned(),
+                                sequence: seq,
+                            },
+                        )
+                        .unwrap();
+                        Ok(serde_json::to_value(binding).unwrap())
+                    },
+                )
+                .unwrap();
+            let unleash_store::ReadEventsOutcome::Events { events, .. } = fixture
+                .store
+                .read_events(start_cursor.stream_id, start_cursor.sequence, 16, None)
+                .unwrap()
+            else {
+                panic!("ExecutionBindingSealed attendu");
+            };
+            let seal_ev = events
+                .iter()
+                .find(|e| e.event_type == "ExecutionBindingSealed")
+                .expect("ExecutionBindingSealed trouvé");
+            let bind_ev_id: EvidenceId = seal_ev
+                .payload
+                .get("evidence_id")
+                .and_then(Value::as_str)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let sealed_binding: SealedExecutionBinding =
+                serde_json::from_value(seal_ev.payload.get("binding").unwrap().clone()).unwrap();
+            let _ = (&consumer_ver, caller);
+            fixture.store.shutdown().unwrap();
+            (
+                project,
+                contract_digest,
+                exp_json_out,
+                sealed_binding,
+                bind_ev_id,
+                inv_id,
+                attempt_uuid,
+            )
+        })
+        .await
+        .unwrap();
+
+    let daemon_cfg = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        auth_verifier: Arc::new(TestAuthVerifier),
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(daemon_cfg).await.unwrap()
+    else {
+        panic!("daemon démarré attendu");
+    };
+
+    // Réactiver l'invocation + attacher un `processes` vivant sous l'epoch courant, tout en vérifiant
+    // que `sealed_binding.action_id` n'existe JAMAIS dans `actions` !
+    let db_path = data.path().join("unleash-authority.db");
+    let auth_now = handle.authority_generation().to_string();
+    let epoch_now = i64::try_from(handle.daemon_epoch().as_u64()).unwrap();
+    let synth_action = sealed_binding.action_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let synth_in_actions: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM actions WHERE action_id = ?1)",
+                [&synth_action],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !synth_in_actions,
+            "binding.action_id pré-dispatch ne doit pas être dans actions"
+        );
+        let aux_action = ActionId::from_u128(0xB300_9999).to_string();
+        let empty_hash = Sha256Digest::from_bytes(b"{}").as_prefixed_str();
+        tx.execute(
+            "INSERT INTO actions(
+                action_id, origin_kind, control_principal_id, run_id, step_id,
+                invocation_id, attempt_id, replay_worker_id, action_type, payload_hash,
+                authorization_ref, policy_revision, resource_lease_id, authority_generation,
+                daemon_epoch, fence, state, reconcile_strategy, provider_idempotency_key,
+                revision, created_at_ms, project_id, updated_at_ms
+             ) VALUES(
+                ?1, 'invocation', NULL, ?2, NULL,
+                ?3, ?4, NULL, 'RunTests', ?5,
+                NULL, 0, NULL, ?6,
+                ?7, 1, 'observed_success', 'observe_then_decide', NULL,
+                1, 1700000000000, ?8, 1700000000000
+             )",
+            rusqlite::params![
+                aux_action,
+                RUN.to_string(),
+                inv_id.to_string(),
+                attempt_id.to_string(),
+                empty_hash,
+                auth_now,
+                epoch_now,
+                project.to_string(),
+            ],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO processes(
+                process_id, action_id, process_run_uuid, authority_generation, host_id,
+                pid, pgid, boot_identity, start_identity, identity_backend, owner_uid,
+                cwd_ref, worktree_id, state, last_observed_at_ms
+             ) VALUES(
+                'proc-b3-seal', ?1, ?2, ?3, 'local',
+                ?4, ?4, NULL, NULL, 'procfs', ?5,
+                '/tmp', NULL, 'live', 1700000000000
+             )",
+            rusqlite::params![
+                aux_action,
+                Uuid::from_u128(0xB300_8888).to_string(),
+                auth_now,
+                i64::from(std::process::id()),
+                i64::from(effective_uid()),
+            ],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE invocations SET state = 'running' WHERE invocation_id = ?1",
+            [inv_id.to_string()],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE invocation_attempts
+                SET state = 'running', authority_generation = ?1, daemon_epoch = ?2, process_id = 'proc-b3-seal'
+              WHERE attempt_id = ?3",
+            rusqlite::params![auth_now, epoch_now, attempt_id.to_string()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    })
+    .await
+    .unwrap();
+
+    let seq = IdSeq::new(0xB310_0000);
+    let mut harness = UnleashClient::connect(
+        ClientConfig::new(handle.socket_path().to_path_buf(), ClientKind::Worker, "b3")
+            .with_capabilities(vec![String::from("harness:service")]),
+    )
+    .await
+    .unwrap();
+    let mut worker = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Worker,
+        "b3",
+    ))
+    .await
+    .unwrap();
+    let mut gui_observer = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Gui,
+        "b3",
+    ))
+    .await
+    .unwrap();
+
+    let cmd_spec: CommandSpec = serde_json::from_value(exp_json.get("command").unwrap().clone()).unwrap();
+    let junit_xml = r#"<testsuite tests="2" failures="0"><testcase name="t1"/><testcase name="t2"/></testsuite>"#;
+
+    // 1) Rejet avec `action_id` absent du payload ET `obs.action_id` ne correspondant pas au binding
+    let mut bad_obs_doc = raw_test_obs_doc(
+        "obs-b3-bad-action",
+        &sealed_binding,
+        &cmd_spec,
+        ProcessState::Exited,
+        Some(0),
+        "parser.junit-xml",
+        junit_xml,
+    );
+    *bad_obs_doc.get_mut("action_id").unwrap() = json!(Uuid::from_u128(0xBAD_0001).to_string());
+    let bad_canon = canonicalize_to_vec(&bad_obs_doc).unwrap();
+    let bad_hash = Sha256Digest::from_bytes(&bad_canon);
+    let bad_map: Map<String, Value> = serde_json::from_slice(&bad_canon).unwrap();
+    let bad_act_err = expect_remote_err(
+        harness
+            .send_command(&cmd_env(
+                &harness,
+                &seq,
+                Some(project),
+                Uuid::from_u128(seq.next()),
+                Revision::INITIAL,
+                "RecordObservation",
+                json!({
+                    "adapter_id": "parser.junit-xml",
+                    "adapter_provenance": "harness.v2",
+                    "action_id": null,
+                    "run_id": RUN,
+                    "snapshot_ref": SNAP_ID,
+                    "schema_version": 1,
+                    "content_hash": bad_hash,
+                    "observed_at_ms": 1_700_000_002_000_i64,
+                    "summary": "bad pre-dispatch action_id",
+                    "payload": bad_map
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(
+        bad_act_err.reason_code,
+        Some(ReasonCode::EvidenceExecutionMismatch)
+    );
+
+    // 2) Enregistrement `RecordObservation` IPC valide avec `run_id: Some(RUN)` et `action_id: None`
+    let good_obs_doc = raw_test_obs_doc(
+        "obs-b3-seal-pass",
+        &sealed_binding,
+        &cmd_spec,
+        ProcessState::Exited,
+        Some(0),
+        "parser.junit-xml",
+        junit_xml,
+    );
+    let good_canon = canonicalize_to_vec(&good_obs_doc).unwrap();
+    let good_hash = Sha256Digest::from_bytes(&good_canon);
+    let good_map: Map<String, Value> = serde_json::from_slice(&good_canon).unwrap();
+
+    // `run_id: None, action_id: None` reste rejeté
+    let no_run_err = expect_remote_err(
+        harness
+            .send_command(&cmd_env(
+                &harness,
+                &seq,
+                Some(project),
+                Uuid::from_u128(seq.next()),
+                Revision::INITIAL,
+                "RecordObservation",
+                json!({
+                    "adapter_id": "parser.junit-xml",
+                    "adapter_provenance": "harness.v2",
+                    "action_id": null,
+                    "run_id": null,
+                    "snapshot_ref": SNAP_ID,
+                    "schema_version": 1,
+                    "content_hash": good_hash,
+                    "observed_at_ms": 1_700_000_002_000_i64,
+                    "summary": "missing run_id",
+                    "payload": good_map.clone()
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(
+        no_run_err.reason_code,
+        Some(ReasonCode::EvidenceExecutionMismatch)
+    );
+
+    let obs_rcpt = harness
+        .send_command(&cmd_env(
+            &harness,
+            &seq,
+            Some(project),
+            Uuid::from_u128(seq.next()),
+            Revision::INITIAL,
+            "RecordObservation",
+            json!({
+                "adapter_id": "parser.junit-xml",
+                "adapter_provenance": "harness.v2",
+                "action_id": null,
+                "run_id": RUN,
+                "snapshot_ref": SNAP_ID,
+                "schema_version": 1,
+                "content_hash": good_hash,
+                "observed_at_ms": 1_700_000_002_000_i64,
+                "summary": "valid pre-dispatch sealed run obs",
+                "payload": good_map
+            }),
+        ))
+        .await
+        .unwrap();
+    let obs_ev_id = extract_evidence_id(&obs_rcpt);
+
+    // 3) `RecordClaim` worker + `RecordJudgment` sans run_id/action_id
+    let claim_rcpt = worker
+        .send_command(&cmd_env(
+            &worker,
+            &seq,
+            Some(project),
+            Uuid::from_u128(seq.next()),
+            Revision::INITIAL,
+            "RecordClaim",
+            json!({
+                "schema_version": "unleash.contract-claim.v1",
+                "subject": sealed_binding.subject,
+                "statement": "Tests JUnit pre-dispatch passes",
+                "proposition": {
+                    "kind": "observable",
+                    "predicate_ref": {"id": "test.expectation_satisfied", "version": 1},
+                    "expectation_ref": serde_json::to_value(&sealed_binding.expectation_ref).unwrap(),
+                    "execution_binding_id": sealed_binding.binding_id,
+                    "asserted_value": true
+                },
+                "observation_ids": ["obs-b3-seal-pass"],
+                "run_id": RUN
+            }),
+        ))
+        .await
+        .unwrap();
+    let claim_ev_id = extract_evidence_id(&claim_rcpt);
+
+    let judg_rcpt = send_unanchored_judgment(
+        &mut harness,
+        &seq,
+        project,
+        json!({"kind": "contract", "id": "contract.fixture", "version": "1"}),
+        "satisfied",
+        vec![obs_ev_id],
+        vec![claim_ev_id],
+        "pre-dispatch seal + IPC run obs + claim + judgment ok",
+    )
+    .await
+    .unwrap();
+    let judg_ev_id = extract_evidence_id(&judg_rcpt);
+
+    // 4) Relecture par second client (`Gui`) via `ReadEvidence` et `SearchEvents`
+    for eid in [bind_ev_id, obs_ev_id, claim_ev_id, judg_ev_id] {
+        let ev: ReadEvidenceResponse = serde_json::from_value(
+            gui_observer
+                .query(&query_env(
+                    &seq,
+                    Some(project),
+                    "ReadEvidence",
+                    json!({"evidence_id": eid, "offset": 0, "max_bytes": 65_536}),
+                ))
+                .await
+                .unwrap()
+                .result,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(ev.content.as_deref().unwrap()).unwrap();
+        if ev.kind == "judgment" {
+            assert_eq!(parsed.get("verdict"), Some(&json!("satisfied")));
+            assert_eq!(parsed.get("run_id"), Some(&json!(RUN)));
+            assert_eq!(
+                parsed.pointer("/truth_evaluation/overall_status"),
+                Some(&json!("pass"))
+            );
+        }
+    }
+    let seal_evs: SearchEventsResponse = serde_json::from_value(
+        gui_observer
+            .query(&query_env(
+                &seq,
+                Some(project),
+                "SearchEvents",
+                json!({"event_type": "ExecutionBindingSealed"}),
+            ))
+            .await
+            .unwrap()
+            .result,
+    )
+    .unwrap();
+    assert!(
+        seal_evs
+            .items
+            .iter()
+            .any(|e| e.payload.get("binding_id") == Some(&json!(sealed_binding.binding_id))),
+        "ExecutionBindingSealed pré-dispatch doit être lisible par second client IPC"
+    );
+    let _ = contract_digest;
+
+    drop(gui_observer);
+    drop(worker);
+    drop(harness);
+    handle.shutdown_graceful("b3 e2e done").await.unwrap();
 }

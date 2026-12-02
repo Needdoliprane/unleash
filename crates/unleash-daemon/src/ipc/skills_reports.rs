@@ -3314,6 +3314,7 @@ async fn cmd_record_observation(
                 effective_run: Option<RunId>,
                 bytes_to_stage: Option<Vec<u8>>,
                 f008_kind: F008ObsValidation,
+                pre_dispatch_anchor: Option<(String, String, &'static str)>,
             },
         }
         let artifacts_dir = store.config().artifacts_dir.clone();
@@ -3370,15 +3371,18 @@ async fn cmd_record_observation(
                 };
                 (Some(staged_bytes), Some(doc))
             };
-            let f008_kind = match doc_val.as_ref() {
-                Some(doc) => validate_f008_observation_doc_conn(
-                    conn,
-                    &artifacts_dir,
-                    run,
-                    payload.action_id,
-                    doc,
-                )?,
-                None => F008ObsValidation::None,
+            let (f008_kind, pre_dispatch_anchor) = match doc_val.as_ref() {
+                Some(doc) => {
+                    let kind = validate_f008_observation_doc_conn(
+                        conn,
+                        &artifacts_dir,
+                        run,
+                        payload.action_id,
+                        doc,
+                    )?;
+                    (kind, extract_f008_obs_anchor_ids(doc))
+                }
+                None => (F008ObsValidation::None, None),
             };
             Ok(ObsPrep::Ready {
                 obs_uuid: derive_uuid(cmd_clone.command_id.as_uuid(), "observation-evidence"),
@@ -3386,10 +3390,18 @@ async fn cmd_record_observation(
                 effective_run: run,
                 bytes_to_stage,
                 f008_kind,
+                pre_dispatch_anchor,
             })
         })?;
 
-        let (obs_uuid, resolved_project, effective_run, bytes_to_stage, f008_kind) = match prep {
+        let (
+            obs_uuid,
+            resolved_project,
+            effective_run,
+            bytes_to_stage,
+            f008_kind,
+            pre_dispatch_anchor,
+        ) = match prep {
             ObsPrep::Replayed(r) => return Ok::<_, StoreError>((r, false, 1_usize)),
             ObsPrep::Ready {
                 obs_uuid,
@@ -3397,7 +3409,15 @@ async fn cmd_record_observation(
                 effective_run,
                 bytes_to_stage,
                 f008_kind,
-            } => (obs_uuid, resolved_project, effective_run, bytes_to_stage, f008_kind),
+                pre_dispatch_anchor,
+            } => (
+                obs_uuid,
+                resolved_project,
+                effective_run,
+                bytes_to_stage,
+                f008_kind,
+                pre_dispatch_anchor,
+            ),
         };
 
         let staged_opt = match bytes_to_stage {
@@ -3449,6 +3469,16 @@ async fn cmd_record_observation(
                 cmd_clone.project_id,
                 allowed.as_ref(),
             )?;
+            if let Some((ref doc_action_id, ref binding_id, kind_label)) = pre_dispatch_anchor {
+                verify_f008_obs_action_or_pre_dispatch_seal_conn(
+                    tx,
+                    tx_run,
+                    payload.action_id,
+                    doc_action_id,
+                    binding_id,
+                    kind_label,
+                )?;
+            }
             if let Some(ref handle) = staged_tx {
                 let _ = tx_publish_cas_handle(
                     tx,
@@ -3723,7 +3753,7 @@ async fn cmd_record_judgment(
             Ok(JudgPrep::Stage {
                 judgment_uuid: derive_uuid(cmd_clone.command_id.as_uuid(), "judgment-evidence"),
                 resolved_project: verified.project_id,
-                effective_run: run,
+                effective_run: verified.effective_run,
                 obs_now: now,
                 truth_evaluation: verified.truth_evaluation,
             })
@@ -3816,6 +3846,13 @@ async fn cmd_record_judgment(
                 allowed.as_ref(),
             )?;
             let tx_proj = tx_verified.project_id;
+            let tx_effective_run = tx_verified.effective_run;
+            if let Some(inferred_rid) = tx_effective_run
+                && tx_run != Some(inferred_rid)
+            {
+                let inferred_run_str = inferred_rid.to_string();
+                let _ = check_daemon_guard_conn(tx, &cmd_clone, &[inferred_run_str.as_str()])?;
+            }
 
             let object_hash = tx_publish_cas_handle(
                 tx,
@@ -3828,7 +3865,7 @@ async fn cmd_record_judgment(
                 "object_hash",
             )?;
 
-            let run_text = tx_run.map(|id| id.to_string());
+            let run_text = tx_effective_run.map(|id| id.to_string());
             let action_text = payload.action_id.map(|id| id.to_string());
             tx.execute(
                 "INSERT INTO evidence(
@@ -8229,12 +8266,14 @@ struct VerifiedContractRef {
 
 struct VerifiedJudgmentInputs {
     project_id: Option<ProjectId>,
+    effective_run: Option<RunId>,
     truth_evaluation: Option<Value>,
 }
 
 struct JudgmentObservationRow {
     kind: String,
     run_raw: Option<String>,
+    act_run_raw: Option<String>,
     action_raw: Option<String>,
     obj_hash_raw: String,
     availability: String,
@@ -8247,6 +8286,7 @@ struct JudgmentObservationRow {
 struct JudgmentClaimRow {
     kind: String,
     run_raw: Option<String>,
+    act_run_raw: Option<String>,
     action_raw: Option<String>,
     snap: Option<String>,
     obj_hash_str: String,
@@ -8261,6 +8301,89 @@ struct JudgmentClaimRow {
 enum JudgmentProjectScope {
     Unbound,
     Scoped(Option<ProjectId>),
+}
+
+#[derive(Clone, Copy)]
+enum JudgmentRunScope {
+    Unbound,
+    Scoped(Option<RunId>),
+}
+
+fn resolve_evidence_run_id(
+    ev_run_raw: Option<&str>,
+    act_run_raw: Option<&str>,
+    ev_err_label: &str,
+) -> Result<Option<RunId>, StoreError> {
+    let ev_run = ev_run_raw
+        .map(|s| {
+            s.parse::<RunId>()
+                .map_err(|_| StoreError::StorageCorrupt(ev_err_label.to_owned()))
+        })
+        .transpose()?;
+    let act_run = act_run_raw
+        .map(|s| {
+            s.parse::<RunId>().map_err(|_| {
+                StoreError::StorageCorrupt(String::from("actions.run_id invalide en base"))
+            })
+        })
+        .transpose()?;
+    if let (Some(r1), Some(r2)) = (ev_run, act_run)
+        && r1 != r2
+    {
+        return Err(StoreError::StorageCorrupt(String::from(
+            "evidence.run_id diverge de actions.run_id en base",
+        )));
+    }
+    Ok(ev_run.or(act_run))
+}
+
+fn track_judgment_evidence_run(
+    expected_run: &mut JudgmentRunScope,
+    item_run: Option<RunId>,
+) -> Result<(), StoreError> {
+    match *expected_run {
+        JudgmentRunScope::Unbound => *expected_run = JudgmentRunScope::Scoped(item_run),
+        JudgmentRunScope::Scoped(prev) if prev != item_run => {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+                message: String::from(
+                    "mélange cross-runs ou divergence de run_id entre preuves dans RecordJudgment",
+                ),
+            });
+        }
+        JudgmentRunScope::Scoped(_) => {}
+    }
+    Ok(())
+}
+
+fn resolve_binding_run_hint_conn(
+    conn: &Connection,
+    daemon_stream_id: StreamId,
+    binding_id: &str,
+) -> Result<Option<RunId>, StoreError> {
+    let run_str_opt: Option<Option<String>> = conn
+        .query_row(
+            "SELECT json_extract(payload_json, '$.run_id')
+               FROM events
+              WHERE event_type = 'ExecutionBindingSealed'
+                AND stream_id = ?1
+                AND json_extract(payload_json, '$.binding_id') = ?2
+              ORDER BY sequence DESC
+              LIMIT 1",
+            params![daemon_stream_id.to_string(), binding_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    run_str_opt
+        .flatten()
+        .map(|s| {
+            s.parse::<RunId>().map_err(|_| {
+                StoreError::StorageCorrupt(String::from(
+                    "run_id invalide dans ExecutionBindingSealed",
+                ))
+            })
+        })
+        .transpose()
 }
 
 fn track_judgment_evidence_project(
@@ -8303,7 +8426,7 @@ fn read_judgment_observation_row_conn(
 ) -> Result<JudgmentObservationRow, StoreError> {
     let row = conn
         .query_row(
-            "SELECT e.kind, e.run_id, e.action_id, e.object_hash, e.availability,
+            "SELECT e.kind, e.run_id, a.run_id, e.action_id, e.object_hash, e.availability,
                     p.principal_kind, o.state,
                     COALESCE(
                         wm.project_id,
@@ -8332,13 +8455,14 @@ fn read_judgment_observation_row_conn(
                 Ok(JudgmentObservationRow {
                     kind: r.get(0)?,
                     run_raw: r.get(1)?,
-                    action_raw: r.get(2)?,
-                    obj_hash_raw: r.get(3)?,
-                    availability: r.get(4)?,
-                    producer_kind: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    obj_state: r.get(6)?,
-                    proj_raw: r.get(7)?,
-                    superseded: r.get(8)?,
+                    act_run_raw: r.get(2)?,
+                    action_raw: r.get(3)?,
+                    obj_hash_raw: r.get(4)?,
+                    availability: r.get(5)?,
+                    producer_kind: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    obj_state: r.get(7)?,
+                    proj_raw: r.get(8)?,
+                    superseded: r.get(9)?,
                 })
             },
         )
@@ -8353,7 +8477,8 @@ fn verify_judgment_observation_item_conn(
     conn: &Connection,
     artifacts_dir: &Path,
     obs_id: EvidenceId,
-    effective_run: Option<RunId>,
+    daemon_stream_id: StreamId,
+    expected_run: &mut JudgmentRunScope,
     expected_proj: &mut JudgmentProjectScope,
     allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<VerifiedJudgmentObs, StoreError> {
@@ -8382,23 +8507,11 @@ fn verify_judgment_observation_item_conn(
             message: String::from("observation supplantée par une révision plus récente"),
         });
     }
-    let obs_run = obs_row
-        .run_raw
-        .as_deref()
-        .map(|s| {
-            s.parse::<RunId>().map_err(|_| {
-                StoreError::StorageCorrupt(String::from("evidence.run_id invalide en base"))
-            })
-        })
-        .transpose()?;
-    if let Some(er) = effective_run
-        && obs_run != Some(er)
-    {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
-            message: String::from("divergence de run_id entre observation et jugement"),
-        });
-    }
+    let obs_run = resolve_evidence_run_id(
+        obs_row.run_raw.as_deref(),
+        obs_row.act_run_raw.as_deref(),
+        "evidence.run_id invalide en base",
+    )?;
     let obs_proj = obs_row
         .proj_raw
         .as_deref()
@@ -8416,6 +8529,18 @@ fn verify_judgment_observation_item_conn(
     let doc = std::str::from_utf8(&bytes)
         .ok()
         .and_then(|text| parse_json_value_strict(text).ok());
+    let effective_obs_run = if obs_run.is_some() {
+        obs_run
+    } else if let Some(bid) = doc
+        .as_ref()
+        .and_then(|d| d.get("execution_binding_id").or_else(|| d.get("binding_id")))
+        .and_then(Value::as_str)
+    {
+        resolve_binding_run_hint_conn(conn, daemon_stream_id, bid)?
+    } else {
+        None
+    };
+    track_judgment_evidence_run(expected_run, effective_obs_run)?;
     Ok(VerifiedJudgmentObs {
         evidence_id: obs_id,
         action_id: obs_row.action_raw,
@@ -8429,7 +8554,7 @@ fn read_judgment_claim_row_conn(
 ) -> Result<JudgmentClaimRow, StoreError> {
     let row = conn
         .query_row(
-            "SELECT e.kind, e.run_id, e.action_id, e.snapshot_ref, e.object_hash, e.producer_id,
+            "SELECT e.kind, e.run_id, a.run_id, e.action_id, e.snapshot_ref, e.object_hash, e.producer_id,
                     e.availability, o.state,
                     COALESCE(
                         wm.project_id,
@@ -8457,14 +8582,15 @@ fn read_judgment_claim_row_conn(
                 Ok(JudgmentClaimRow {
                     kind: r.get(0)?,
                     run_raw: r.get(1)?,
-                    action_raw: r.get(2)?,
-                    snap: r.get(3)?,
-                    obj_hash_str: r.get(4)?,
-                    producer_id: r.get(5)?,
-                    availability: r.get(6)?,
-                    obj_state: r.get(7)?,
-                    proj_raw: r.get(8)?,
-                    superseded: r.get(9)?,
+                    act_run_raw: r.get(2)?,
+                    action_raw: r.get(3)?,
+                    snap: r.get(4)?,
+                    obj_hash_str: r.get(5)?,
+                    producer_id: r.get(6)?,
+                    availability: r.get(7)?,
+                    obj_state: r.get(8)?,
+                    proj_raw: r.get(9)?,
+                    superseded: r.get(10)?,
                 })
             },
         )
@@ -8477,7 +8603,7 @@ fn read_judgment_claim_row_conn(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Validation complète de chaque claim référencé et cohérence projet cross-preuves"
+    reason = "Validation complète de chaque claim référencé et cohérence projet/run cross-preuves"
 )]
 fn verify_judgment_claim_item_conn(
     conn: &Connection,
@@ -8485,7 +8611,8 @@ fn verify_judgment_claim_item_conn(
     judge_actor_ref: &str,
     payload: &RecordJudgmentPayload,
     claim_id: EvidenceId,
-    effective_run: Option<RunId>,
+    daemon_stream_id: StreamId,
+    expected_run: &mut JudgmentRunScope,
     expected_proj: &mut JudgmentProjectScope,
     allowed: Option<&HashSet<ProjectId>>,
 ) -> Result<VerifiedJudgmentClaim, StoreError> {
@@ -8514,23 +8641,11 @@ fn verify_judgment_claim_item_conn(
             message: String::from("auto-certification interdite : juge == producteur du claim"),
         });
     }
-    let claim_run = claim_row
-        .run_raw
-        .as_deref()
-        .map(|s| {
-            s.parse::<RunId>().map_err(|_| {
-                StoreError::StorageCorrupt(String::from("evidence.run_id claim invalide"))
-            })
-        })
-        .transpose()?;
-    if let Some(er) = effective_run
-        && claim_run != Some(er)
-    {
-        return Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
-            message: String::from("divergence de run_id entre claim et jugement"),
-        });
-    }
+    let claim_run = resolve_evidence_run_id(
+        claim_row.run_raw.as_deref(),
+        claim_row.act_run_raw.as_deref(),
+        "evidence.run_id claim invalide",
+    )?;
     if claim_row.snap.as_deref() != Some(payload.subject.snapshot_ref.id.as_str()) {
         return Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::EvidenceSnapshotMismatch),
@@ -8559,6 +8674,17 @@ fn verify_judgment_claim_item_conn(
             message: String::from("divergence de snapshot_ref.sha256 entre claim et jugement"),
         });
     }
+    let effective_claim_run = if claim_run.is_some() {
+        claim_run
+    } else if let Some(bid) = doc
+        .pointer("/proposition/execution_binding_id")
+        .and_then(Value::as_str)
+    {
+        resolve_binding_run_hint_conn(conn, daemon_stream_id, bid)?
+    } else {
+        None
+    };
+    track_judgment_evidence_run(expected_run, effective_claim_run)?;
     let claim_proj = match claim_row.proj_raw.as_deref() {
         Some(s) => Some(s.parse::<ProjectId>().map_err(|_| {
             StoreError::StorageCorrupt(String::from("projet du claim invalide en base"))
@@ -8603,13 +8729,18 @@ fn verify_judgment_evidence_inputs_conn(
         Some(pid) => JudgmentProjectScope::Scoped(Some(pid)),
         None => JudgmentProjectScope::Unbound,
     };
+    let mut expected_run = match effective_run {
+        Some(rid) => JudgmentRunScope::Scoped(Some(rid)),
+        None => JudgmentRunScope::Unbound,
+    };
     let mut linked_obs = Vec::with_capacity(payload.observation_ids.len());
     for obs_id in &payload.observation_ids {
         linked_obs.push(verify_judgment_observation_item_conn(
             conn,
             artifacts_dir,
             *obs_id,
-            effective_run,
+            daemon_stream_id,
+            &mut expected_run,
             &mut expected_proj,
             allowed,
         )?);
@@ -8622,12 +8753,36 @@ fn verify_judgment_evidence_inputs_conn(
             judge_actor_ref,
             payload,
             *claim_id,
-            effective_run,
+            daemon_stream_id,
+            &mut expected_run,
             &mut expected_proj,
             allowed,
         )?);
     }
 
+    let inferred_run = match expected_run {
+        JudgmentRunScope::Scoped(rid) => rid.or(effective_run),
+        JudgmentRunScope::Unbound => effective_run,
+    };
+    if let Some(rid) = inferred_run
+        && effective_run.is_none()
+    {
+        let p_str: Option<String> = conn
+            .query_row(
+                "SELECT m.project_id
+                   FROM workflow_runs r
+                   JOIN missions m ON m.mission_id = r.mission_id
+                  WHERE r.run_id = ?1",
+                [rid.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let p = p_str.ok_or_else(|| StoreError::NotFound(String::from("run introuvable")))?;
+        let run_proj = p.parse::<ProjectId>().map_err(|_| {
+            StoreError::StorageCorrupt(String::from("missions.project_id invalide en base"))
+        })?;
+        track_judgment_evidence_project(&mut expected_proj, Some(run_proj), allowed)?;
+    }
     let inferred_project = match expected_proj {
         JudgmentProjectScope::Scoped(pid) => pid.or(resolved_project),
         JudgmentProjectScope::Unbound => resolved_project,
@@ -8655,7 +8810,7 @@ fn verify_judgment_evidence_inputs_conn(
         judge_actor_ref,
         payload,
         inferred_project,
-        effective_run,
+        inferred_run,
         daemon_stream_id,
         allowed,
         &linked_obs,
@@ -8665,6 +8820,7 @@ fn verify_judgment_evidence_inputs_conn(
 
     Ok(VerifiedJudgmentInputs {
         project_id: inferred_project,
+        effective_run: inferred_run,
         truth_evaluation,
     })
 }
@@ -8765,6 +8921,149 @@ fn next_events_sequence_conn(conn: &Connection) -> Result<u64, StoreError> {
         .map_err(|_| StoreError::StorageCorrupt(String::from("séquence events hors bornes")))
 }
 
+fn extract_f008_obs_anchor_ids(doc: &Value) -> Option<(String, String, &'static str)> {
+    let label = match doc.get("schema_version").and_then(Value::as_str) {
+        Some("unleash.test-execution-observation.v1") => "test-execution-observation",
+        Some("unleash.raw-test-observation.v1") => "raw-test-observation",
+        _ => return None,
+    };
+    let action_id = doc.get("action_id").and_then(Value::as_str)?.to_owned();
+    let binding_id = doc
+        .get("execution_binding_id")
+        .and_then(Value::as_str)?
+        .to_owned();
+    Some((action_id, binding_id, label))
+}
+
+fn check_pre_dispatch_seal_event_match_conn(
+    conn: &Connection,
+    ev_json: &str,
+    run_str: &str,
+    doc_action_id: &str,
+    doc_binding_id: &str,
+) -> Result<bool, StoreError> {
+    let Ok(ev_val) = parse_json_value_strict(ev_json) else {
+        return Ok(false);
+    };
+    let Some(b_val) = ev_val.get("binding") else {
+        return Ok(false);
+    };
+    let Ok(binding) = serde_json::from_value::<SealedExecutionBinding>(b_val.clone()) else {
+        return Ok(false);
+    };
+    if binding.validate().is_err()
+        || binding.binding_id != doc_binding_id
+        || binding.action_id != doc_action_id
+    {
+        return Ok(false);
+    }
+    let inv_belongs_to_run: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM invocations WHERE invocation_id = ?1 AND run_id = ?2
+        )",
+        params![binding.activation_ref.id, run_str],
+        |r| r.get(0),
+    )?;
+    if !inv_belongs_to_run {
+        return Ok(false);
+    }
+    let ev_live = ev_val
+        .get("evidence_id")
+        .and_then(Value::as_str)
+        .map(|eid| {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM evidence e
+                    JOIN object_records o ON o.object_hash = e.object_hash
+                   WHERE e.evidence_id = ?1
+                     AND e.availability = 'available'
+                     AND o.state = 'live'
+                     AND e.run_id = ?2
+                     AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
+                )",
+                params![eid, run_str],
+                |r| r.get::<_, bool>(0),
+            )
+        })
+        .transpose()?
+        .unwrap_or(false);
+    Ok(ev_live)
+}
+
+fn verify_f008_obs_action_or_pre_dispatch_seal_conn(
+    conn: &Connection,
+    run_id: Option<RunId>,
+    action_id: Option<ActionId>,
+    doc_action_id: &str,
+    doc_binding_id: &str,
+    kind_label: &str,
+) -> Result<(), StoreError> {
+    if let Some(aid) = action_id {
+        if aid.to_string() == doc_action_id {
+            return Ok(());
+        }
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceExecutionMismatch),
+            message: format!("action_id divergent de {kind_label} dans RecordObservation"),
+        });
+    }
+    let Some(rid) = run_id else {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceExecutionMismatch),
+            message: format!(
+                "action_id ou run_id requis pour {kind_label} dans RecordObservation"
+            ),
+        });
+    };
+    let has_action_row: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM actions WHERE action_id = ?1)",
+        [doc_action_id],
+        |r| r.get(0),
+    )?;
+    if has_action_row {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceExecutionMismatch),
+            message: format!(
+                "action_id explicite requis dans RecordObservation pour l'action existante ({kind_label})"
+            ),
+        });
+    }
+    let daemon = read_daemon_state_conn(conn)?;
+    let run_str = rid.to_string();
+    let mut stmt = conn.prepare(
+        "SELECT payload_json
+           FROM events
+          WHERE event_type = 'ExecutionBindingSealed'
+            AND stream_id = ?1
+            AND json_extract(payload_json, '$.run_id') = ?2
+            AND json_extract(payload_json, '$.binding_id') = ?3
+          ORDER BY sequence DESC",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![daemon.stream_id.to_string(), run_str, doc_binding_id],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    for ev_json in rows {
+        if check_pre_dispatch_seal_event_match_conn(
+            conn,
+            &ev_json,
+            &run_str,
+            doc_action_id,
+            doc_binding_id,
+        )? {
+            return Ok(());
+        }
+    }
+    Err(StoreError::ContractViolation {
+        reason: Some(ReasonCode::EvidenceExecutionMismatch),
+        message: format!(
+            "aucun binding scellé actif du run pour {kind_label} sans action_id dans RecordObservation"
+        ),
+    })
+}
+
 fn validate_f008_observation_doc_conn(
     conn: &Connection,
     artifacts_dir: &Path,
@@ -8845,12 +9144,26 @@ fn validate_f008_observation_doc_conn(
             obs.validate().map_err(|reason| {
                 invalid_proj(format!("invariants d'observation violés : {reason:?}"))
             })?;
-            check_action_match(&obs.action_id, "test-execution-observation")?;
+            verify_f008_obs_action_or_pre_dispatch_seal_conn(
+                conn,
+                run_id,
+                action_id,
+                &obs.action_id,
+                &obs.execution_binding_id,
+                "test-execution-observation",
+            )?;
             Ok(F008ObsValidation::None)
         }
         Some("unleash.raw-test-observation.v1") => {
             let (obs, _meta, parsed) = parse_raw_test_observation_doc(doc).map_err(invalid_proj)?;
-            check_action_match(&obs.action_id, "raw-test-observation")?;
+            verify_f008_obs_action_or_pre_dispatch_seal_conn(
+                conn,
+                run_id,
+                action_id,
+                &obs.action_id,
+                &obs.execution_binding_id,
+                "raw-test-observation",
+            )?;
             Ok(F008ObsValidation::RawParsed(parsed_report_summary_json(
                 &parsed,
             )))
@@ -8994,11 +9307,10 @@ fn is_f008_schema_doc(doc: &Value) -> bool {
     )
 }
 
-#[derive(Default, PartialEq, Eq)]
-enum UnknownJudgmentPolicy {
-    #[default]
-    Block,
-    AllowViolated,
+#[derive(Clone, Copy)]
+struct TruthRulePolicy {
+    severity: RuleSeverity,
+    on_unknown: OnUnknown,
 }
 
 #[derive(Default)]
@@ -9006,31 +9318,95 @@ struct ResolvedTruthSpec {
     has_truth_rules: bool,
     has_unresolved_required_rules: bool,
     requires_claim_rule: bool,
-    unknown_policy: UnknownJudgmentPolicy,
     predicates: Vec<PredicateRef>,
+    execution_rules: Vec<TruthRulePolicy>,
+    predicate_rules: Vec<(PredicateRef, TruthRulePolicy)>,
+    claim_link_rules: Vec<TruthRulePolicy>,
+}
+
+impl ResolvedTruthSpec {
+    fn required_policies_allow_fail(policies: &[TruthRulePolicy]) -> bool {
+        let mut saw_required = false;
+        for pol in policies {
+            if pol.severity == RuleSeverity::Required {
+                saw_required = true;
+                if pol.on_unknown != OnUnknown::Fail {
+                    return false;
+                }
+            }
+        }
+        saw_required
+    }
+
+    fn claim_rules_allow_fail(&self) -> bool {
+        let mut combined: Vec<TruthRulePolicy> = self
+            .predicate_rules
+            .iter()
+            .map(|(_, policy)| *policy)
+            .collect();
+        combined.extend_from_slice(&self.claim_link_rules);
+        Self::required_policies_allow_fail(&combined)
+    }
+
+    fn execution_allows_fail(&self) -> bool {
+        if !self.execution_rules.is_empty() {
+            return Self::required_policies_allow_fail(&self.execution_rules);
+        }
+        if !self.predicate_rules.is_empty() || !self.claim_link_rules.is_empty() {
+            return self.claim_rules_allow_fail();
+        }
+        false
+    }
+
+    fn predicate_allows_fail(&self, pred: PredicateRef) -> bool {
+        let matching: Vec<TruthRulePolicy> = self
+            .predicate_rules
+            .iter()
+            .filter_map(|(p, policy)| (*p == pred).then_some(*policy))
+            .collect();
+        Self::required_policies_allow_fail(&matching)
+    }
+
+    fn claim_eval_allows_fail(&self, claim_pred: Option<PredicateRef>) -> bool {
+        match claim_pred {
+            Some(cp) if self.predicate_rules.iter().any(|(p, _)| *p == cp) => {
+                self.predicate_allows_fail(cp)
+            }
+            _ => self.claim_rules_allow_fail(),
+        }
+    }
 }
 
 fn record_validated_rule_into_spec(rule: &ValidatedContractRule, spec: &mut ResolvedTruthSpec) {
     if rule.validator != ValidatorKind::JsonSchema {
         spec.has_truth_rules = true;
     }
+    let policy = TruthRulePolicy {
+        severity: rule.severity,
+        on_unknown: rule.on_unknown,
+    };
     match &rule.parameters {
+        RuleParameters::TestExecutionMatches { .. }
+        | RuleParameters::TestObservationMatches { .. }
+        | RuleParameters::ObservedProcessExit { .. } => {
+            spec.execution_rules.push(policy);
+        }
         RuleParameters::ClaimPredicateMatches { predicate_ref, .. } => {
-            spec.requires_claim_rule = true;
-            if !spec.predicates.contains(predicate_ref) {
-                spec.predicates.push(*predicate_ref);
+            if rule.severity == RuleSeverity::Required {
+                spec.requires_claim_rule = true;
+                if !spec.predicates.contains(predicate_ref) {
+                    spec.predicates.push(*predicate_ref);
+                }
             }
+            spec.predicate_rules.push((*predicate_ref, policy));
         }
         RuleParameters::ClaimEvidenceLinks { .. } => {
-            spec.requires_claim_rule = true;
+            if rule.severity == RuleSeverity::Required {
+                spec.requires_claim_rule = true;
+            }
+            spec.claim_link_rules.push(policy);
         }
         _ => {}
-    }
-    if rule.validator != ValidatorKind::JsonSchema
-        && rule.severity == RuleSeverity::Required
-        && rule.on_unknown == OnUnknown::Fail
-    {
-        spec.unknown_policy = UnknownJudgmentPolicy::AllowViolated;
     }
 }
 
@@ -9218,12 +9594,12 @@ fn resolve_contract_truth_spec_conn(
 ) -> Result<ResolvedTruthSpec, StoreError> {
     let mut spec = ResolvedTruthSpec::default();
     let entry_contract = resolve_run_entry_skill_contract_conn(conn, artifacts_dir, effective_run)?;
-    if let Some(ref ec) = entry_contract {
-        for rule in &ec.rules {
-            record_validated_rule_into_spec(rule, &mut spec);
-        }
-    }
     let Some(doc) = contract_doc else {
+        if let Some(ref ec) = entry_contract {
+            for rule in &ec.rules {
+                record_validated_rule_into_spec(rule, &mut spec);
+            }
+        }
         return Ok(spec);
     };
     if doc.get("schema_version").and_then(Value::as_str) == Some("unleash.contract-profile.v1") {
@@ -9245,13 +9621,25 @@ fn resolve_contract_truth_spec_conn(
             profile.version,
             entry_contract.as_ref(),
         )?;
+        let mut resolved_ids = BTreeSet::new();
         for req in &profile.required_rules {
             if let Some(rule) = rule_map.get(&req.sha256)
                 && rule.id == req.id
             {
+                let _ = resolved_ids.insert(rule.id.clone());
                 record_validated_rule_into_spec(rule, &mut spec);
             } else {
                 spec.has_unresolved_required_rules = true;
+            }
+        }
+        if let Some(ref ec) = entry_contract
+            && ec.contract_id == profile.profile_id
+            && ec.version == profile.version
+        {
+            for rule in &ec.rules {
+                if !resolved_ids.contains(&rule.id) {
+                    record_validated_rule_into_spec(rule, &mut spec);
+                }
             }
         }
         return Ok(spec);
@@ -9392,6 +9780,7 @@ fn collect_sealed_binding_events_conn(
 fn load_truth_bindings_into_pool_conn(
     conn: &Connection,
     effective_run: Option<RunId>,
+    payload_action_id: Option<ActionId>,
     daemon_stream_id: StreamId,
     target_actions: &BTreeSet<String>,
     mentioned_bindings: &BTreeSet<String>,
@@ -9428,7 +9817,7 @@ fn load_truth_bindings_into_pool_conn(
         };
         let matches_scope = target_actions.contains(&binding.action_id)
             || mentioned_bindings.contains(&binding.binding_id)
-            || (target_actions.is_empty() && effective_run.is_some());
+            || (payload_action_id.is_none() && effective_run.is_some());
         if !matches_scope {
             continue;
         }
@@ -9584,10 +9973,142 @@ fn check_obs_subject_vs_judgment(
     }
 }
 
+fn obs_doc_matches_binding_scope(
+    conn: &Connection,
+    artifacts_dir: &Path,
+    hash_str: &str,
+    scope_binding_ids: &BTreeSet<String>,
+    scope_exp_refs: &BTreeSet<ExactRef>,
+) -> bool {
+    let Ok(digest) = hash_str.parse::<Sha256Digest>() else {
+        return false;
+    };
+    let Ok(bytes) = read_verified_cas_bytes_conn(conn, artifacts_dir, digest) else {
+        return false;
+    };
+    let Some(doc) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| parse_json_value_strict(s).ok())
+    else {
+        return false;
+    };
+    if doc
+        .get("execution_binding_id")
+        .or_else(|| doc.get("binding_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|bid| scope_binding_ids.contains(bid))
+    {
+        return true;
+    }
+    doc.get("schema_version").and_then(Value::as_str)
+        == Some("unleash.expected-test-execution.v1")
+        && serde_json::from_value::<ExpectedTestExecution>(doc)
+            .ok()
+            .and_then(|exp| exp.exact_ref().ok())
+            .is_some_and(|eref| scope_exp_refs.contains(&eref))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Chargement des observations/attentes sans run_id liées aux bindings du jugement"
+)]
+fn load_unbound_binding_obs_conn(
+    conn: &Connection,
+    artifacts_dir: &Path,
+    payload: &RecordJudgmentPayload,
+    inferred_project: Option<ProjectId>,
+    stream_str: &str,
+    linked_ev_ids: &BTreeSet<String>,
+    scope_binding_ids: &BTreeSet<String>,
+    scope_exp_refs: &BTreeSet<ExactRef>,
+    seen_obs: &mut BTreeSet<String>,
+    pool: &mut TruthEvidencePool,
+) -> Result<(), StoreError> {
+    let proj_str = inferred_project.map(|p| p.to_string());
+    let mut bind_stmt = conn.prepare(
+        "SELECT e.evidence_id, e.object_hash, e.availability, o.state, ev.stream_id, ev.sequence
+           FROM evidence e
+           LEFT JOIN principals p ON p.principal_id = e.producer_id
+           LEFT JOIN object_records o ON o.object_hash = e.object_hash
+           LEFT JOIN actions a ON a.action_id = e.action_id
+           LEFT JOIN events ev ON ev.stream_id = ?1
+                AND ev.aggregate_type = 'evidence'
+                AND ev.aggregate_id = e.evidence_id
+                AND ev.event_type = 'ObservationRecorded'
+          WHERE e.kind = 'observation'
+            AND e.run_id IS NULL
+            AND COALESCE(p.principal_kind, CASE WHEN e.producer_id = 'system:harness' THEN 'system' ELSE '' END) IN ('service', 'system')
+            AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
+            AND (?2 IS NULL OR COALESCE(
+                a.project_id,
+                (SELECT ep.project_id FROM events ep
+                  WHERE ep.aggregate_type = 'evidence'
+                    AND ep.aggregate_id = e.evidence_id
+                    AND ep.project_id IS NOT NULL
+                  ORDER BY ep.sequence ASC LIMIT 1)
+            ) = ?2)
+          ORDER BY COALESCE(ev.sequence, 0) ASC, e.observed_at_ms ASC",
+    )?;
+    let rows = bind_stmt
+        .query_map(params![stream_str, proj_str], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (ev_id, hash_str, avail, obj_state, ev_stream_opt, ev_seq_opt) in rows {
+        if seen_obs.contains(&ev_id)
+            || !obs_doc_matches_binding_scope(
+                conn,
+                artifacts_dir,
+                &hash_str,
+                scope_binding_ids,
+                scope_exp_refs,
+            )
+        {
+            continue;
+        }
+        let _ = seen_obs.insert(ev_id.clone());
+        let obs_cursor = match (
+            ev_stream_opt,
+            ev_seq_opt.and_then(|v| u64::try_from(v).ok()),
+        ) {
+            (Some(stream_id), Some(sequence)) => Some(SealedCursor {
+                stream_id,
+                sequence,
+            }),
+            _ => None,
+        };
+        let available = avail == "available" && obj_state.as_deref() == Some("live");
+        ingest_truth_obs_row_conn(
+            conn,
+            artifacts_dir,
+            payload,
+            linked_ev_ids,
+            &ev_id,
+            &hash_str,
+            available,
+            obs_cursor,
+            pool,
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Chargement complet du pool de vérité F008 pour le run, l'action et les bindings liés"
+)]
 fn load_truth_pool_conn(
     conn: &Connection,
     artifacts_dir: &Path,
     payload: &RecordJudgmentPayload,
+    inferred_project: Option<ProjectId>,
     effective_run: Option<RunId>,
     daemon_stream_id: StreamId,
     linked_obs: &[VerifiedJudgmentObs],
@@ -9599,11 +10120,24 @@ fn load_truth_pool_conn(
     load_truth_bindings_into_pool_conn(
         conn,
         effective_run,
+        payload.action_id,
         daemon_stream_id,
         &target_actions,
         &mentioned_bindings,
         &mut pool,
     )?;
+
+    let mut scope_actions = target_actions;
+    for binding in pool.bindings.values() {
+        let _ = scope_actions.insert(binding.action_id.clone());
+    }
+    let mut scope_binding_ids = mentioned_bindings;
+    scope_binding_ids.extend(pool.bindings.keys().cloned());
+    let scope_exp_refs: BTreeSet<ExactRef> = pool
+        .bindings
+        .values()
+        .map(|b| b.expectation_ref.clone())
+        .collect();
 
     let mut seen_obs = BTreeSet::new();
     let run_str = effective_run.map(|r| r.to_string());
@@ -9627,7 +10161,7 @@ fn load_truth_pool_conn(
     )?;
 
     let mut action_or_ev_keys: Vec<(Option<&str>, Option<&str>, Option<&str>, i64)> =
-        target_actions
+        scope_actions
             .iter()
             .map(|a| (Some(a.as_str()), None, None, 0))
             .collect();
@@ -9635,7 +10169,7 @@ fn load_truth_pool_conn(
         action_or_ev_keys.push((None, Some(obs_id.as_str()), None, 0));
     }
     if let Some(ref rs) = run_str {
-        let include_action_rows = i64::from(target_actions.is_empty());
+        let include_action_rows = i64::from(payload.action_id.is_none());
         action_or_ev_keys.push((None, None, Some(rs.as_str()), include_action_rows));
     }
 
@@ -9683,12 +10217,28 @@ fn load_truth_pool_conn(
             );
         }
     }
+
+    if effective_run.is_none() && (!scope_binding_ids.is_empty() || !scope_exp_refs.is_empty()) {
+        load_unbound_binding_obs_conn(
+            conn,
+            artifacts_dir,
+            payload,
+            inferred_project,
+            &stream_str,
+            &linked_ev_ids,
+            &scope_binding_ids,
+            &scope_exp_refs,
+            &mut seen_obs,
+            &mut pool,
+        )?;
+    }
+
     Ok(pool)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Chargement d'un claim individuel du périmètre avec vérification CAS & projet"
+    reason = "Chargement d'un claim individuel du périmètre avec vérification CAS, run & projet"
 )]
 fn load_one_scope_claim_conn(
     conn: &Connection,
@@ -9696,6 +10246,7 @@ fn load_one_scope_claim_conn(
     judge_actor_ref: &str,
     cid: EvidenceId,
     direct_scope: bool,
+    effective_run: Option<RunId>,
     scope_binding_ids: &BTreeSet<String>,
     scope_proj: &mut JudgmentProjectScope,
     allowed: Option<&HashSet<ProjectId>>,
@@ -9710,6 +10261,11 @@ fn load_one_scope_claim_conn(
             message: String::from("claim du périmètre ou objet CAS indisponible"),
         });
     }
+    let claim_run = resolve_evidence_run_id(
+        claim_row.run_raw.as_deref(),
+        claim_row.act_run_raw.as_deref(),
+        "evidence.run_id claim invalide",
+    )?;
     let digest: Sha256Digest = claim_row.obj_hash_str.parse().map_err(|_| {
         StoreError::StorageCorrupt(String::from("evidence.object_hash claim invalide"))
     })?;
@@ -9724,6 +10280,16 @@ fn load_one_scope_claim_conn(
         .is_some_and(|bid| scope_binding_ids.contains(bid));
     if !direct_scope && !references_scope_binding {
         return Ok(None);
+    }
+    if let Some(er) = effective_run
+        && claim_run != Some(er)
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::EvidenceSnapshotMismatch),
+            message: String::from(
+                "divergence de run_id entre claim du périmètre et jugement",
+            ),
+        });
     }
     if claim_row.producer_id == judge_actor_ref {
         return Err(StoreError::ContractViolation {
@@ -9748,6 +10314,66 @@ fn load_one_scope_claim_conn(
         action_id: claim_row.action_raw,
         doc,
     }))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Chargement des claims sans run_id liés aux bindings du périmètre"
+)]
+fn load_unbound_binding_claims_conn(
+    conn: &Connection,
+    artifacts_dir: &Path,
+    judge_actor_ref: &str,
+    inferred_project: Option<ProjectId>,
+    scope_binding_ids: &BTreeSet<String>,
+    seen: &mut BTreeSet<EvidenceId>,
+    scope_proj: &mut JudgmentProjectScope,
+    allowed: Option<&HashSet<ProjectId>>,
+    out: &mut Vec<(VerifiedJudgmentClaim, bool)>,
+) -> Result<(), StoreError> {
+    let proj_str = inferred_project.map(|p| p.to_string());
+    let mut bind_stmt = conn.prepare(
+        "SELECT e.evidence_id
+           FROM evidence e
+           LEFT JOIN actions a ON a.action_id = e.action_id
+          WHERE e.kind = 'claim'
+            AND e.run_id IS NULL
+            AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
+            AND (?1 IS NULL OR COALESCE(
+                a.project_id,
+                (SELECT ep.project_id FROM events ep
+                  WHERE ep.aggregate_type = 'evidence'
+                    AND ep.aggregate_id = e.evidence_id
+                    AND ep.project_id IS NOT NULL
+                  ORDER BY ep.sequence ASC LIMIT 1)
+            ) = ?1)
+          ORDER BY e.observed_at_ms ASC",
+    )?;
+    let ids = bind_stmt
+        .query_map([proj_str], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id_str in ids {
+        let Ok(cid) = id_str.parse::<EvidenceId>() else {
+            continue;
+        };
+        if !seen.insert(cid) {
+            continue;
+        }
+        if let Some(claim) = load_one_scope_claim_conn(
+            conn,
+            artifacts_dir,
+            judge_actor_ref,
+            cid,
+            false,
+            None,
+            scope_binding_ids,
+            scope_proj,
+            allowed,
+        )? {
+            out.push((claim, false));
+        }
+    }
+    Ok(())
 }
 
 #[expect(
@@ -9782,6 +10408,10 @@ fn load_all_scope_claims_conn(
     }
     let (target_actions, mentioned_bindings, _) =
         collect_target_scope(payload, linked_obs, linked_claims);
+    let mut scope_actions = target_actions;
+    for binding in pool.bindings.values() {
+        let _ = scope_actions.insert(binding.action_id.clone());
+    }
     let mut scope_binding_ids: BTreeSet<String> = pool.bindings.keys().cloned().collect();
     scope_binding_ids.extend(mentioned_bindings);
     for entry in &pool.observations {
@@ -9789,7 +10419,7 @@ fn load_all_scope_claims_conn(
     }
     let run_str = effective_run.map(|r| r.to_string());
     let mut stmt = conn.prepare(
-        "SELECT e.evidence_id, e.action_id
+        "SELECT e.evidence_id, e.action_id, e.run_id
            FROM evidence e
           WHERE e.kind = 'claim'
             AND NOT EXISTS(SELECT 1 FROM evidence s WHERE s.supersedes_id = e.evidence_id)
@@ -9797,7 +10427,7 @@ fn load_all_scope_claims_conn(
                  OR (?2 IS NOT NULL AND e.run_id = ?2))
           ORDER BY e.observed_at_ms ASC",
     )?;
-    let mut keys: Vec<(Option<&str>, Option<&str>)> = target_actions
+    let mut keys: Vec<(Option<&str>, Option<&str>)> = scope_actions
         .iter()
         .map(|a| (Some(a.as_str()), None))
         .collect();
@@ -9808,26 +10438,35 @@ fn load_all_scope_claims_conn(
     for (act_k, run_k) in keys {
         let ids = stmt
             .query_map(params![act_k, run_k], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        for (id_str, row_action_opt) in ids {
+        for (id_str, row_action_opt, row_run_opt) in ids {
             let Ok(cid) = id_str.parse::<EvidenceId>() else {
                 continue;
             };
             if !seen.insert(cid) {
                 continue;
             }
-            let direct_scope = target_actions.is_empty()
+            let same_run_scope = payload.action_id.is_none()
+                && run_str.as_deref().is_some()
+                && row_run_opt.as_deref() == run_str.as_deref();
+            let direct_scope = same_run_scope
+                || scope_actions.is_empty()
                 || row_action_opt
                     .as_deref()
-                    .is_none_or(|a| target_actions.contains(a));
+                    .is_none_or(|a| scope_actions.contains(a));
             if let Some(claim) = load_one_scope_claim_conn(
                 conn,
                 artifacts_dir,
                 judge_actor_ref,
                 cid,
                 direct_scope,
+                effective_run,
                 &scope_binding_ids,
                 &mut scope_proj,
                 allowed,
@@ -9835,6 +10474,19 @@ fn load_all_scope_claims_conn(
                 out.push((claim, false));
             }
         }
+    }
+    if effective_run.is_none() && !scope_binding_ids.is_empty() {
+        load_unbound_binding_claims_conn(
+            conn,
+            artifacts_dir,
+            judge_actor_ref,
+            inferred_project,
+            &scope_binding_ids,
+            &mut seen,
+            &mut scope_proj,
+            allowed,
+            &mut out,
+        )?;
     }
     Ok(out)
 }
@@ -9871,6 +10523,7 @@ fn eval_single_claim_against_pool(
     ClaimTruthEvaluation,
     Option<BlockingPriority>,
     Option<PredicateRef>,
+    Option<PredicateRef>,
 ) {
     let parsed = match parse_claim_value(&claim.doc) {
         Ok(c) => c,
@@ -9883,7 +10536,7 @@ fn eval_single_claim_against_pool(
                 reason_code_name: "EvidenceProjectionInvalid",
                 detail: format!("claim {} malformé : {err}", claim.evidence_id),
             };
-            return (eval, Some(BlockingPriority::ProjectionInvalid), None);
+            return (eval, Some(BlockingPriority::ProjectionInvalid), None, None);
         }
     };
     let (claim_pred_opt, binding_id_opt) = match &parsed.proposition {
@@ -9931,7 +10584,7 @@ fn eval_single_claim_against_pool(
     } else {
         None
     };
-    (eval, prio, verified_pred)
+    (eval, prio, verified_pred, claim_pred_opt)
 }
 
 fn collect_judgment_binding_ids(
@@ -9959,25 +10612,32 @@ fn evaluate_binding_executions_against_pool(
     binding_ids: &BTreeSet<String>,
     statuses: &mut Vec<VerdictStatus>,
     priorities: &mut Vec<(BlockingPriority, String)>,
-) -> Vec<Value> {
+) -> (Vec<Value>, bool) {
     if binding_ids.is_empty() {
         let eval: ExecutionMatchEvaluation = evaluate_test_execution_matches(None, None, &[]);
         statuses.push(eval.status);
         priorities.push((BlockingPriority::ExpectedMissing, eval.detail.clone()));
-        return vec![json!({
-            "binding_id": Value::Null,
-            "status": "unknown",
-            "reason": "ExpectedExecutionMissing",
-            "detail": eval.detail,
-        })];
+        return (
+            vec![json!({
+                "binding_id": Value::Null,
+                "status": "unknown",
+                "reason": "ExpectedExecutionMissing",
+                "detail": eval.detail,
+            })],
+            eval.status == VerdictStatus::Unknown,
+        );
     }
     let mut exec_checks = Vec::with_capacity(binding_ids.len());
+    let mut any_unknown = false;
     for bid in binding_ids {
         let b = pool.bindings.get(bid.as_str());
         let e = b.and_then(|binding| find_expectation_for_binding(binding, &pool.expectations));
         let matching = collect_obs_for_binding(pool, bid, b);
         let eval = evaluate_test_execution_matches(b, e, &matching);
         statuses.push(eval.status);
+        if eval.status == VerdictStatus::Unknown {
+            any_unknown = true;
+        }
         let reason_name = match eval.disposition {
             ExecutionMatchDisposition::Pass => "Matched",
             ExecutionMatchDisposition::Contradicted(r) | ExecutionMatchDisposition::Unknown(r) => {
@@ -9992,7 +10652,7 @@ fn evaluate_binding_executions_against_pool(
             "detail": eval.detail,
         }));
     }
-    exec_checks
+    (exec_checks, any_unknown)
 }
 
 #[expect(
@@ -10016,6 +10676,7 @@ fn evaluate_judgment_truth_if_active_conn(
         conn,
         artifacts_dir,
         payload,
+        inferred_project,
         effective_run,
         daemon_stream_id,
         linked_obs,
@@ -10048,20 +10709,27 @@ fn evaluate_judgment_truth_if_active_conn(
         &pool,
         allowed,
     )?;
-    let (overall_status, exec_checks, claim_checks, priorities) =
-        score_truth_judgment_checks(&pool, &spec, payload, &all_claims);
+    let scored = score_truth_judgment_checks(&pool, &spec, payload, &all_claims);
     enforce_judgment_verdict_against_truth(
         payload.verdict,
-        overall_status,
-        spec.unknown_policy == UnknownJudgmentPolicy::AllowViolated,
-        &priorities,
+        scored.overall_status,
+        scored.allow_violated_on_unknown,
+        &scored.priorities,
     )?;
 
     Ok(Some(json!({
-        "overall_status": verdict_status_str_for_judgment(overall_status),
-        "execution_checks": exec_checks,
-        "claim_checks": claim_checks,
+        "overall_status": verdict_status_str_for_judgment(scored.overall_status),
+        "execution_checks": scored.exec_checks,
+        "claim_checks": scored.claim_checks,
     })))
+}
+
+struct ScoredTruthResult {
+    overall_status: VerdictStatus,
+    allow_violated_on_unknown: bool,
+    exec_checks: Vec<Value>,
+    claim_checks: Vec<Value>,
+    priorities: Vec<(BlockingPriority, String)>,
 }
 
 fn score_truth_judgment_checks(
@@ -10069,15 +10737,11 @@ fn score_truth_judgment_checks(
     spec: &ResolvedTruthSpec,
     payload: &RecordJudgmentPayload,
     all_claims: &[(VerifiedJudgmentClaim, bool)],
-) -> (
-    VerdictStatus,
-    Vec<Value>,
-    Vec<Value>,
-    Vec<(BlockingPriority, String)>,
-) {
+) -> ScoredTruthResult {
     let binding_ids = collect_judgment_binding_ids(pool, all_claims);
     let mut statuses = Vec::new();
     let mut priorities: Vec<(BlockingPriority, String)> = Vec::new();
+    let mut all_unknowns_allow_fail = true;
     if let Some(ref msg) = pool.snapshot_mismatch {
         statuses.push(VerdictStatus::Fail);
         priorities.push((BlockingPriority::SnapshotMismatch, msg.clone()));
@@ -10092,29 +10756,40 @@ fn score_truth_judgment_checks(
     }
     if spec.has_unresolved_required_rules {
         statuses.push(VerdictStatus::Unknown);
+        all_unknowns_allow_fail = false;
         priorities.push((
             BlockingPriority::ContractRejected,
             String::from("règle requise du profil de contrat non résolue dans le registre épinglé"),
         ));
     }
 
-    let exec_checks = evaluate_binding_executions_against_pool(
+    let (exec_checks, any_exec_unknown) = evaluate_binding_executions_against_pool(
         pool,
         &binding_ids,
         &mut statuses,
         &mut priorities,
     );
-    let (claim_checks, satisfied_preds) = evaluate_all_scope_claims_against_pool(
-        pool,
-        spec,
-        payload,
-        all_claims,
-        &mut statuses,
-        &mut priorities,
-    );
+    if any_exec_unknown && !spec.execution_allows_fail() {
+        all_unknowns_allow_fail = false;
+    }
+    let (claim_checks, satisfied_preds, all_claim_unknowns_allow_fail) =
+        evaluate_all_scope_claims_against_pool(
+            pool,
+            spec,
+            payload,
+            all_claims,
+            &mut statuses,
+            &mut priorities,
+        );
+    if !all_claim_unknowns_allow_fail {
+        all_unknowns_allow_fail = false;
+    }
     for req_pred in &spec.predicates {
         if !satisfied_preds.contains(req_pred) {
             statuses.push(VerdictStatus::Unknown);
+            if !spec.predicate_allows_fail(*req_pred) {
+                all_unknowns_allow_fail = false;
+            }
             priorities.push((
                 BlockingPriority::EvidenceUnavailable,
                 format!(
@@ -10127,6 +10802,9 @@ fn score_truth_judgment_checks(
     }
     if spec.requires_claim_rule && all_claims.is_empty() {
         statuses.push(VerdictStatus::Unknown);
+        if !spec.claim_rules_allow_fail() {
+            all_unknowns_allow_fail = false;
+        }
         priorities.push((
             BlockingPriority::EvidenceUnavailable,
             String::from("claim vérifiable requis absent"),
@@ -10134,6 +10812,7 @@ fn score_truth_judgment_checks(
     }
     if payload.verdict == JudgmentVerdict::Satisfied && pool.linked_test_obs_count == 0 {
         statuses.push(VerdictStatus::Unknown);
+        all_unknowns_allow_fail = false;
         let fallback_prio = if pool.bindings.is_empty() {
             BlockingPriority::ExpectedMissing
         } else {
@@ -10154,7 +10833,14 @@ fn score_truth_judgment_checks(
     } else {
         VerdictStatus::Pass
     };
-    (overall_status, exec_checks, claim_checks, priorities)
+    ScoredTruthResult {
+        overall_status,
+        allow_violated_on_unknown: overall_status == VerdictStatus::Unknown
+            && all_unknowns_allow_fail,
+        exec_checks,
+        claim_checks,
+        priorities,
+    }
 }
 
 fn evaluate_all_scope_claims_against_pool(
@@ -10164,9 +10850,10 @@ fn evaluate_all_scope_claims_against_pool(
     all_claims: &[(VerifiedJudgmentClaim, bool)],
     statuses: &mut Vec<VerdictStatus>,
     priorities: &mut Vec<(BlockingPriority, String)>,
-) -> (Vec<Value>, Vec<PredicateRef>) {
+) -> (Vec<Value>, Vec<PredicateRef>, bool) {
     let mut claim_checks = Vec::with_capacity(all_claims.len());
     let mut satisfied_preds: Vec<PredicateRef> = Vec::new();
+    let mut all_unknowns_allow_fail = true;
     for (claim, is_linked) in all_claims {
         if !is_linked {
             let snap_sha = claim
@@ -10184,9 +10871,12 @@ fn evaluate_all_scope_claims_against_pool(
                 ));
             }
         }
-        let (eval, prio_opt, verified_pred) =
+        let (eval, prio_opt, verified_pred, claim_pred_opt) =
             eval_single_claim_against_pool(claim, pool, &spec.predicates);
         statuses.push(eval.status);
+        if eval.status == VerdictStatus::Unknown && !spec.claim_eval_allows_fail(claim_pred_opt) {
+            all_unknowns_allow_fail = false;
+        }
         if let Some(p) = prio_opt {
             priorities.push((p, eval.detail.clone()));
         }
@@ -10203,7 +10893,7 @@ fn evaluate_all_scope_claims_against_pool(
             "detail": eval.detail,
         }));
     }
-    (claim_checks, satisfied_preds)
+    (claim_checks, satisfied_preds, all_unknowns_allow_fail)
 }
 
 fn enforce_judgment_verdict_against_truth(
