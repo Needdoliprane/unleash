@@ -8542,9 +8542,8 @@ fn verify_judgment_claim_item_conn(
         StoreError::StorageCorrupt(String::from("evidence.object_hash claim invalide"))
     })?;
     let bytes = read_verified_cas_bytes_conn(conn, artifacts_dir, digest)?;
-    let text = std::str::from_utf8(&bytes).map_err(|e| {
-        StoreError::StorageCorrupt(format!("document claim CAS non UTF-8 : {e}"))
-    })?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| StoreError::StorageCorrupt(format!("document claim CAS non UTF-8 : {e}")))?;
     let doc: Value = parse_json_value_strict(text)
         .map_err(|e| StoreError::StorageCorrupt(format!("JSON du claim CAS corrompu : {e}")))?;
     let Some(claim_sha) = doc
@@ -8749,9 +8748,8 @@ fn verify_judgment_contract_ref_conn(
     let text = std::str::from_utf8(&bytes).map_err(|e| {
         StoreError::StorageCorrupt(format!("document CAS du contrat non UTF-8 : {e}"))
     })?;
-    let doc = parse_json_value_strict(text).map_err(|e| {
-        StoreError::StorageCorrupt(format!("JSON CAS du contrat invalide : {e}"))
-    })?;
+    let doc = parse_json_value_strict(text)
+        .map_err(|e| StoreError::StorageCorrupt(format!("JSON CAS du contrat invalide : {e}")))?;
     Ok(VerifiedContractRef { doc: Some(doc) })
 }
 
@@ -8852,8 +8850,7 @@ fn validate_f008_observation_doc_conn(
             Ok(F008ObsValidation::None)
         }
         Some("unleash.raw-test-observation.v1") => {
-            let (obs, _meta, parsed) =
-                parse_raw_test_observation_doc(doc).map_err(invalid_proj)?;
+            let (obs, _meta, parsed) = parse_raw_test_observation_doc(doc).map_err(invalid_proj)?;
             check_action_match(&obs.action_id, "raw-test-observation")?;
             Ok(F008ObsValidation::RawParsed(parsed_report_summary_json(
                 &parsed,
@@ -9237,12 +9234,11 @@ fn resolve_contract_truth_spec_conn(
         return Ok(spec);
     };
     if doc.get("schema_version").and_then(Value::as_str) == Some("unleash.contract-profile.v1") {
-        let profile = validate_contract_profile_value(doc).map_err(|err| {
-            StoreError::ContractViolation {
+        let profile =
+            validate_contract_profile_value(doc).map_err(|err| StoreError::ContractViolation {
                 reason: Some(ReasonCode::ContractRejected),
                 message: format!("profil contractuel de référence invalide : {err}"),
-            }
-        })?;
+            })?;
         for ext in &profile.allowed_extension_validators {
             if ext != "json_schema" {
                 spec.has_truth_rules = true;
@@ -9268,10 +9264,12 @@ fn resolve_contract_truth_spec_conn(
         return Ok(spec);
     }
 
-    let validated = validate_contract_definition_value(doc, ValidatorCatalogVersion::V2)
-        .map_err(|err| StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: format!("contrat de référence invalide : {err}"),
+    let validated =
+        validate_contract_definition_value(doc, ValidatorCatalogVersion::V2).map_err(|err| {
+            StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: format!("contrat de référence invalide : {err}"),
+            }
         })?;
     for rule in &validated.rules {
         record_validated_rule_into_spec(rule, &mut spec);
@@ -9431,9 +9429,9 @@ fn load_truth_bindings_into_pool_conn(
             continue;
         }
         let Ok(seq_u64) = u64::try_from(seq_i64) else {
-            let _ = pool.projection_invalid.get_or_insert_with(|| {
-                String::from("séquence ExecutionBindingSealed négative")
-            });
+            let _ = pool
+                .projection_invalid
+                .get_or_insert_with(|| String::from("séquence ExecutionBindingSealed négative"));
             continue;
         };
         binding.sealed_cursor = SealedCursor {
@@ -9468,9 +9466,9 @@ fn ingest_truth_obs_row_conn(
 ) {
     let Ok(digest) = hash_str.parse::<Sha256Digest>() else {
         if available {
-            let _ = pool.projection_invalid.get_or_insert_with(|| {
-                format!("object_hash invalide sur l'observation {ev_id}")
-            });
+            let _ = pool
+                .projection_invalid
+                .get_or_insert_with(|| format!("object_hash invalide sur l'observation {ev_id}"));
         }
         return;
     };
@@ -9502,9 +9500,9 @@ fn ingest_truth_obs_row_conn(
             match serde_json::from_value::<ExpectedTestExecution>(doc) {
                 Ok(exp) if exp.validate().is_ok() => pool.expectations.push(exp),
                 Ok(_) | Err(_) => {
-                    let _ = pool.projection_invalid.get_or_insert_with(|| {
-                        format!("expected-test-execution {ev_id} invalide")
-                    });
+                    let _ = pool
+                        .projection_invalid
+                        .get_or_insert_with(|| format!("expected-test-execution {ev_id} invalide"));
                 }
             }
         }
@@ -9624,10 +9622,11 @@ fn load_truth_pool_conn(
           ORDER BY COALESCE(ev.sequence, 0) ASC, e.observed_at_ms ASC",
     )?;
 
-    let mut action_or_ev_keys: Vec<(Option<&str>, Option<&str>, Option<&str>, i64)> = target_actions
-        .iter()
-        .map(|a| (Some(a.as_str()), None, None, 0))
-        .collect();
+    let mut action_or_ev_keys: Vec<(Option<&str>, Option<&str>, Option<&str>, i64)> =
+        target_actions
+            .iter()
+            .map(|a| (Some(a.as_str()), None, None, 0))
+            .collect();
     for obs_id in &linked_ev_ids {
         action_or_ev_keys.push((None, Some(obs_id.as_str()), None, 0));
     }
@@ -9656,8 +9655,10 @@ fn load_truth_pool_conn(
             if !seen_obs.insert(ev_id.clone()) {
                 continue;
             }
-            let obs_cursor = match (ev_stream_opt, ev_seq_opt.and_then(|v| u64::try_from(v).ok()))
-            {
+            let obs_cursor = match (
+                ev_stream_opt,
+                ev_seq_opt.and_then(|v| u64::try_from(v).ok()),
+            ) {
                 (Some(stream_id), Some(sequence)) => Some(SealedCursor {
                     stream_id,
                     sequence,
@@ -9754,7 +9755,9 @@ fn load_all_scope_claims_conn(
                     .as_deref()
                     .is_none_or(|a| target_actions.contains(a));
             let claim_row = read_judgment_claim_row_conn(conn, cid)?;
-            if claim_row.availability != "available" || claim_row.obj_state.as_deref() != Some("live") {
+            if claim_row.availability != "available"
+                || claim_row.obj_state.as_deref() != Some("live")
+            {
                 if !direct_scope {
                     continue;
                 }
@@ -9839,7 +9842,11 @@ fn eval_single_claim_against_pool(
     claim: &VerifiedJudgmentClaim,
     pool: &TruthEvidencePool,
     contract_preds: &[PredicateRef],
-) -> (ClaimTruthEvaluation, Option<BlockingPriority>, Option<PredicateRef>) {
+) -> (
+    ClaimTruthEvaluation,
+    Option<BlockingPriority>,
+    Option<PredicateRef>,
+) {
     let parsed = match parse_claim_value(&claim.doc) {
         Ok(c) => c,
         Err(err) => {
@@ -10035,9 +10042,7 @@ fn evaluate_judgment_truth_if_active_conn(
         statuses.push(VerdictStatus::Unknown);
         priorities.push((
             BlockingPriority::ContractRejected,
-            String::from(
-                "règle requise du profil de contrat non résolue dans le registre épinglé",
-            ),
+            String::from("règle requise du profil de contrat non résolue dans le registre épinglé"),
         ));
     }
 

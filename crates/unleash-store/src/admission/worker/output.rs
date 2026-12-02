@@ -281,8 +281,10 @@ impl UnleashStore {
             &Value,
             &WorkflowValidationRegistryEntry,
             &Value,
-        )
-            -> Result<Option<(WorkflowOutputVerdict, Vec<Value>, Option<Value>)>, StoreError>,
+        ) -> Result<
+            Option<(WorkflowOutputVerdict, Vec<Value>, Option<Value>)>,
+            StoreError,
+        >,
     ) -> Result<Option<(EventCursor, Option<EventCursor>)>, StoreError> {
         let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
         let run = task.run_id();
@@ -463,15 +465,18 @@ fn completion_rule_results_match(expected: &[(String, Sha256Digest)], actual: &[
     if expected.len() != actual.len() {
         return false;
     }
-    expected.iter().zip(actual.iter()).all(|((exp_id, exp_hash), val)| {
-        let id_ok = val.get("rule_id").and_then(Value::as_str) == Some(exp_id.as_str());
-        let hash_ok = val
-            .get("rule_sha256")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<Sha256Digest>().ok())
-            .is_some_and(|h| h == *exp_hash);
-        id_ok && hash_ok
-    })
+    expected
+        .iter()
+        .zip(actual.iter())
+        .all(|((exp_id, exp_hash), val)| {
+            let id_ok = val.get("rule_id").and_then(Value::as_str) == Some(exp_id.as_str());
+            let hash_ok = val
+                .get("rule_sha256")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Sha256Digest>().ok())
+                .is_some_and(|h| h == *exp_hash);
+            id_ok && hash_ok
+        })
 }
 
 fn pinned_completion_rules(skill: &Value) -> Result<Vec<(String, Sha256Digest)>, StoreError> {

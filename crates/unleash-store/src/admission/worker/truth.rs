@@ -169,9 +169,7 @@ impl UnleashStore {
         if prepared_seals.is_empty() {
             return self.commit_invocation_worker_running(preparation, identity);
         }
-        let task = preparation
-            .workflow_task()
-            .ok_or_else(output_unavailable)?;
+        let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
         let run_id = task.run_id();
         let inv_id = preparation.invocation_id;
         let attempt_id = preparation.attempt_id;
@@ -195,14 +193,14 @@ impl UnleashStore {
                 return Err(output_unavailable());
             }
             let seq_i64 = integer(start_cursor.sequence.as_u64())?;
-            let (start_ev_id, correlation_id, project_raw): (String, String, Option<String>) =
-                tx.query_row(
-                    "SELECT event_id, correlation_id, project_id
+            let (start_ev_id, correlation_id, project_raw): (String, String, Option<String>) = tx
+                .query_row(
+                "SELECT event_id, correlation_id, project_id
                        FROM events
                       WHERE stream_id = ?1 AND sequence = ?2",
-                    params![daemon.stream_id.to_string(), seq_i64],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
+                params![daemon.stream_id.to_string(), seq_i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
             let project_id = project_raw
                 .as_deref()
                 .map(str::parse::<ProjectId>)
@@ -221,8 +219,7 @@ impl UnleashStore {
                 });
                 let expected_seq = next_events_sequence_tx(tx)?;
                 let action_id = ActionId::from_uuid(config.id_generator.new_uuid()).to_string();
-                let binding_val =
-                    seal_builder(&item_input, &action_id, &stream_str, expected_seq)?;
+                let binding_val = seal_builder(&item_input, &action_id, &stream_str, expected_seq)?;
                 commit_one_pre_dispatch_seal_tx(
                     tx,
                     &config,
@@ -257,9 +254,7 @@ impl UnleashStore {
         &self,
         preparation: &WorkerLaunchPreparation,
     ) -> Result<Value, StoreError> {
-        let task = preparation
-            .workflow_task()
-            .ok_or_else(output_unavailable)?;
+        let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
         let run_id = task.run_id();
         let inv_id_str = preparation.invocation_id.to_string();
         let attempt_id_str = preparation.attempt_id.to_string();
@@ -431,17 +426,12 @@ pub(super) fn stage_truth_judgment_cas(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let body = judgment_spec
-        .get("doc")
-        .ok_or_else(output_unavailable)?;
+    let body = judgment_spec.get("doc").ok_or_else(output_unavailable)?;
     let verdict_str = body
         .get("verdict")
         .and_then(Value::as_str)
         .ok_or_else(output_unavailable)?;
-    let claim_ids = body
-        .get("claim_ids")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let claim_ids = body.get("claim_ids").cloned().unwrap_or_else(|| json!([]));
     let observation_ids = body
         .get("observation_ids")
         .cloned()

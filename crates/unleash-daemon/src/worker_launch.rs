@@ -1550,9 +1550,9 @@ fn prepare_pre_dispatch_expectations(
     };
     let validated = validate_contract_definition_value(contract_val, ValidatorCatalogVersion::V2)
         .map_err(|err| StoreError::ContractViolation {
-            reason: Some(ReasonCode::ContractRejected),
-            message: format!("contrat d'entrée invalide avant dispatch : {err}"),
-        })?;
+        reason: Some(ReasonCode::ContractRejected),
+        message: format!("contrat d'entrée invalide avant dispatch : {err}"),
+    })?;
     if validated.required_expectation_slots.is_empty() {
         return Ok(Vec::new());
     }
@@ -2136,9 +2136,8 @@ fn load_run_truth_evidence(
                     Err(e) => projection_errors
                         .push(format!("expected-test-execution invalide en base : {e}")),
                 },
-                Err(e) => {
-                    projection_errors.push(format!("expected-test-execution malformé en base : {e}"))
-                }
+                Err(e) => projection_errors
+                    .push(format!("expected-test-execution malformé en base : {e}")),
             }
         }
     }
@@ -2355,7 +2354,10 @@ fn collect_slot_observations<'a>(
 }
 
 enum SlotBindingPick<'a> {
-    Single(&'a SealedExecutionBinding, Option<&'a ExpectedTestExecution>),
+    Single(
+        &'a SealedExecutionBinding,
+        Option<&'a ExpectedTestExecution>,
+    ),
     Missing(String),
     Ambiguous(String),
 }
@@ -2719,17 +2721,15 @@ mod tests;
 mod w2c_contract_unit_tests {
     use serde_json::{Value, json};
     use std::sync::Arc;
-    use unleash_domain::{
-        ActorId, AgentLevel, InvocationId, Revision, RunState, Sha256Digest,
-    };
+    use unleash_domain::{ActorId, AgentLevel, InvocationId, Revision, RunState, Sha256Digest};
     use unleash_harness::contract::{AuthorityKind, ParseState, VerdictStatus};
     use unleash_platform::effective_uid;
     use unleash_protocol::{ReasonCode, canonical_sha256, canonicalize_to_vec};
     use unleash_store::{
         AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
-        CommitOutcome, ConfiguredProviderProfile, PreparedTaskAssignment, ProviderProfileConfiguration,
-        ProviderProfilePreparation, ReadEventsOutcome, StoreConfig, StoreError, UnleashStore,
-        WriteCriticality,
+        CommitOutcome, ConfiguredProviderProfile, PreparedTaskAssignment,
+        ProviderProfileConfiguration, ProviderProfilePreparation, ReadEventsOutcome, StoreConfig,
+        StoreError, UnleashStore, WriteCriticality,
     };
     use unleash_testkit::local_test_dir;
     use uuid::Uuid;
@@ -2905,8 +2905,9 @@ mod w2c_contract_unit_tests {
         assert!(parse_raw_test_observation_doc(&sample_raw_obs("parser.junit-xml", xxe)).is_err());
 
         let mut mismatch = sample_raw_obs("parser.junit-xml", junit_ok);
-        *mismatch.pointer_mut("/observed_command/parser_ref").unwrap() =
-            json!({"id": "parser.go-test-json", "version": 1});
+        *mismatch
+            .pointer_mut("/observed_command/parser_ref")
+            .unwrap() = json!({"id": "parser.go-test-json", "version": 1});
         assert!(
             parse_raw_test_observation_doc(&mismatch).is_err(),
             "raw.parser_ref != observed_command.parser_ref doit être refusé"
@@ -3026,9 +3027,10 @@ mod w2c_contract_unit_tests {
             context_doc: Value::Null,
             projection_errors: Vec::new(),
         };
-        loaded
-            .bindings_by_slot
-            .insert(String::from("workspace-tests"), vec![(sample_binding(), None)]);
+        loaded.bindings_by_slot.insert(
+            String::from("workspace-tests"),
+            vec![(sample_binding(), None)],
+        );
         let pred = unleash_harness::contract::PredicateRef {
             id: unleash_harness::contract::ClosedPredicateId::TestExpectationSatisfied,
             version: 1,
@@ -3060,8 +3062,8 @@ mod w2c_contract_unit_tests {
     mod w2c_seq_helpers {
         use super::*;
         use unleash_harness::contract::{
-            ExactRef, ObservedExecutionResult, ProcessState, SealedExecutionBinding,
-            SnapshotKind, SnapshotRef, SubjectRef, TestExecutionObservation, VersionedId,
+            ExactRef, ObservedExecutionResult, ProcessState, SealedExecutionBinding, SnapshotKind,
+            SnapshotRef, SubjectRef, TestExecutionObservation, VersionedId,
         };
         use unleash_store::WorkflowEntryRulePass;
 
@@ -3232,34 +3234,33 @@ mod w2c_contract_unit_tests {
             let mut contract_digest = Sha256Digest::from_bytes(b"init");
             let mut project_out = unleash_domain::ProjectId::from_u128(1);
 
-            let (fixture, mut create, caller) =
-                workflow_run::prepare_with_role_and_entry_documents(
-                    config,
-                    ActorId::new("user:w2c-seq-fixture").unwrap(),
-                    AgentLevel::N,
-                    |wf, scopes, project| {
-                        project_out = project;
-                        *scopes.pointer_mut("/scopes/implementation").unwrap() =
-                            json!({"scope_id": project, "scope_revision": 1});
-                        let task = wf.get_mut("body").unwrap().take();
-                        let developer = wf.pointer("/bindings/developer").unwrap().clone();
-                        *wf.get_mut("bindings").unwrap() = json!({"developer": developer});
-                        *wf.get_mut("body").unwrap() = json!({
-                            "id": "delivery",
-                            "kind": "sequence",
-                            "steps": [task]
-                        });
-                        *wf.pointer_mut("/body/steps/0/max_attempts").unwrap() = json!(1);
-                        *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(2);
-                    },
-                    |role| {
-                        assert!(workflow_run::without_worktree(role));
-                    },
-                    |skill, profile| {
-                        contract_digest =
-                            configure_truth_native_skill(skill, profile, project_out, on_unknown);
-                    },
-                );
+            let (fixture, mut create, caller) = workflow_run::prepare_with_role_and_entry_documents(
+                config,
+                ActorId::new("user:w2c-seq-fixture").unwrap(),
+                AgentLevel::N,
+                |wf, scopes, project| {
+                    project_out = project;
+                    *scopes.pointer_mut("/scopes/implementation").unwrap() =
+                        json!({"scope_id": project, "scope_revision": 1});
+                    let task = wf.get_mut("body").unwrap().take();
+                    let developer = wf.pointer("/bindings/developer").unwrap().clone();
+                    *wf.get_mut("bindings").unwrap() = json!({"developer": developer});
+                    *wf.get_mut("body").unwrap() = json!({
+                        "id": "delivery",
+                        "kind": "sequence",
+                        "steps": [task]
+                    });
+                    *wf.pointer_mut("/body/steps/0/max_attempts").unwrap() = json!(1);
+                    *wf.pointer_mut("/budget/max_step_activations").unwrap() = json!(2);
+                },
+                |role| {
+                    assert!(workflow_run::without_worktree(role));
+                },
+                |skill, profile| {
+                    contract_digest =
+                        configure_truth_native_skill(skill, profile, project_out, on_unknown);
+                },
+            );
 
             if include_expectation {
                 let wf_obj_hash: Sha256Digest = fixture
@@ -3274,7 +3275,10 @@ mod w2c_contract_unit_tests {
                     })
                     .unwrap();
                 let mut wf: Value = serde_json::from_slice(
-                    &fixture.store.read_verified_object_bytes(wf_obj_hash).unwrap(),
+                    &fixture
+                        .store
+                        .read_verified_object_bytes(wf_obj_hash)
+                        .unwrap(),
                 )
                 .unwrap();
                 let exp_val = expected_exec_value(project_out, contract_digest, snap_sha);
@@ -3321,7 +3325,12 @@ mod w2c_contract_unit_tests {
             let _ = fixture
                 .store
                 .start_prepared_workflow_run_with_contract(
-                    fixture.envelope(23, workflow_run::RUN.as_uuid(), Revision::new(1), "StartRun"),
+                    fixture.envelope(
+                        23,
+                        workflow_run::RUN.as_uuid(),
+                        Revision::new(1),
+                        "StartRun",
+                    ),
                     caller.clone(),
                     |ev| {
                         let rules = ev
@@ -3343,10 +3352,7 @@ mod w2c_contract_unit_tests {
                 .unwrap();
 
             let assign = assign_truth_task(&fixture, &caller, project_out);
-            let assigned = fixture
-                .store
-                .assign_published_task(assign, caller)
-                .unwrap();
+            let assigned = fixture.store.assign_published_task(assign, caller).unwrap();
             let CommitOutcome::Committed(_) = assigned else {
                 panic!("assign expected");
             };
@@ -3393,7 +3399,9 @@ mod w2c_contract_unit_tests {
                 "task_revision": 1,
             }))
             .unwrap();
-            store.create_agent_from_task(create, caller.clone()).unwrap();
+            store
+                .create_agent_from_task(create, caller.clone())
+                .unwrap();
             let (assignment, session): (String, String) = store
                 .read_snapshot(|conn, _| {
                     Ok(conn.query_row(
@@ -3429,32 +3437,44 @@ mod w2c_contract_unit_tests {
             };
             let bytes = canonicalize_to_vec(&cfg).unwrap();
             let hash = Sha256Digest::from_bytes(&bytes);
-            fixture.retain_object(&bytes, "entry_task_fixture", &prof_id.to_string(), "configuration");
-            store.commit_command(CommitCommandRequest {
-                actor_id: caller.actor_id.clone(),
-                envelope: p_env,
-                target_aggregate: AggregateKind::ProviderProfile,
-                operation_id: None,
-                receipt_state: ReceiptState::Completed,
-                result_ref: None,
-                retention_days_override: None,
-                fence_assertion: None,
-                mutation: CommandMutation::SetProviderProfile {
-                    caller: caller.clone(),
-                    preparation: Box::new(ProviderProfilePreparation {
-                        configuration: cfg,
-                        content_object_hash: hash,
-                    }),
-                },
-                events: vec![],
-                capacity_reservations: vec![],
-                budget_reservations: vec![],
-            }).unwrap();
-            let prof: ConfiguredProviderProfile =
-                store.resolve_provider_profile_snapshot(prof_id, 1).unwrap().value.unwrap();
+            fixture.retain_object(
+                &bytes,
+                "entry_task_fixture",
+                &prof_id.to_string(),
+                "configuration",
+            );
+            store
+                .commit_command(CommitCommandRequest {
+                    actor_id: caller.actor_id.clone(),
+                    envelope: p_env,
+                    target_aggregate: AggregateKind::ProviderProfile,
+                    operation_id: None,
+                    receipt_state: ReceiptState::Completed,
+                    result_ref: None,
+                    retention_days_override: None,
+                    fence_assertion: None,
+                    mutation: CommandMutation::SetProviderProfile {
+                        caller: caller.clone(),
+                        preparation: Box::new(ProviderProfilePreparation {
+                            configuration: cfg,
+                            content_object_hash: hash,
+                        }),
+                    },
+                    events: vec![],
+                    capacity_reservations: vec![],
+                    budget_reservations: vec![],
+                })
+                .unwrap();
+            let prof: ConfiguredProviderProfile = store
+                .resolve_provider_profile_snapshot(prof_id, 1)
+                .unwrap()
+                .value
+                .unwrap();
             let policy = fixture.publish_role_policy(caller, &prof, &zero_call_limits(), 0x5230);
             let (ctx_plan, ctx) = initial_context_fixture(store, &session, &[]);
-            store.publish_initial_context(ctx_plan, &ctx, vec![]).unwrap();
+            store
+                .publish_initial_context(ctx_plan, &ctx, vec![])
+                .unwrap();
             let mut assign = fixture.envelope(26, task_id, Revision::new(1), "AssignTask");
             let bundle = json!({
                 "schema_version": 1, "agent_id": agent, "session_id": session, "trigger_event_id": trigger,
@@ -3483,7 +3503,9 @@ mod w2c_contract_unit_tests {
                 invocation_id: InvocationId::from_u128(0x5203),
             };
             assign.payload.insert("agent_id".to_owned(), json!(agent));
-            store.publish_effective_task_bundle(assign.clone(), caller.clone(), prep, &bundle).unwrap();
+            store
+                .publish_effective_task_bundle(assign.clone(), caller.clone(), prep, &bundle)
+                .unwrap();
             assign
         }
 
@@ -3584,7 +3606,9 @@ mod w2c_contract_unit_tests {
                     })
                     .unwrap();
                 if !prep.already_live && prep.is_physical_writer {
-                    store.write_prepared_object_bytes(&prep, &obs_bytes).unwrap();
+                    store
+                        .write_prepared_object_bytes(&prep, &obs_bytes)
+                        .unwrap();
                 }
                 store
                     .publish_object_reference(unleash_store::PublishObjectReferenceRequest {
@@ -3625,7 +3649,9 @@ mod w2c_contract_unit_tests {
                 })
                 .unwrap();
             if !c_prep.already_live && c_prep.is_physical_writer {
-                store.write_prepared_object_bytes(&c_prep, &claim_bytes).unwrap();
+                store
+                    .write_prepared_object_bytes(&c_prep, &claim_bytes)
+                    .unwrap();
             }
             store
                 .publish_object_reference(unleash_store::PublishObjectReferenceRequest {
@@ -3782,7 +3808,10 @@ mod w2c_contract_unit_tests {
             let binding: unleash_harness::contract::SealedExecutionBinding =
                 serde_json::from_value(seal_ev.payload.get("binding").unwrap().clone()).unwrap();
             assert_eq!(binding.sealed_cursor.sequence, seal_ev.sequence.as_u64());
-            assert_eq!(binding.sealed_cursor.stream_id, seal_ev.stream_id.to_string());
+            assert_eq!(
+                binding.sealed_cursor.stream_id,
+                seal_ev.stream_id.to_string()
+            );
             let action_uuid = Uuid::parse_str(&binding.action_id).expect("action_id UUID valide");
             let in_actions: bool = store
                 .read_snapshot(|conn, _| {
@@ -3793,7 +3822,10 @@ mod w2c_contract_unit_tests {
                     )?)
                 })
                 .unwrap();
-            assert!(!in_actions, "aucune ligne factice dans actions pour require_quiescent_sequence");
+            assert!(
+                !in_actions,
+                "aucune ligne factice dans actions pour require_quiescent_sequence"
+            );
 
             let (obs_opt, claim_ev_id) = w2c_seq_helpers::seed_truth_evidence_for_run(
                 &store,
@@ -3842,7 +3874,9 @@ mod w2c_contract_unit_tests {
             let snap = store.get_run_snapshot(project, proj_id, None).unwrap();
             assert_eq!(snap.value.state, expected_run_state.to_string());
 
-            let ReadEventsOutcome::Events { events: all_evs, .. } = store
+            let ReadEventsOutcome::Events {
+                events: all_evs, ..
+            } = store
                 .read_events(start.stream_id, start.sequence, 32, None)
                 .unwrap()
             else {

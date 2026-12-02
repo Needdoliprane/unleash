@@ -126,11 +126,7 @@ impl ContractBench {
         Self::setup_with_predicate(prefix, catalog_version, "test.expectation_satisfied").await
     }
 
-    async fn setup_with_predicate(
-        prefix: &str,
-        catalog_version: u64,
-        predicate_id: &str,
-    ) -> Self {
+    async fn setup_with_predicate(prefix: &str, catalog_version: u64, predicate_id: &str) -> Self {
         let pred = predicate_id.to_owned();
         Self::setup_with(prefix, move |skill, profile, _| {
             let tests_rule = json!({
@@ -2419,12 +2415,18 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
         )
         .await,
     );
-    assert_eq!(unk_on_fail_err.reason_code, Some(ReasonCode::ContractRejected));
+    assert_eq!(
+        unk_on_fail_err.reason_code,
+        Some(ReasonCode::ContractRejected)
+    );
 
     drop(observer);
     drop(harness);
     drop(worker);
-    handle.shutdown_graceful("strict profile test done").await.unwrap();
+    handle
+        .shutdown_graceful("strict profile test done")
+        .await
+        .unwrap();
 
     // Sous-banc 2 : (5b) `violated` sur Unknown sous `on_unknown: block` + (2) profil non résolu + (7) StaleEvidence
     let bench_unk = ContractBench::setup("w2c-unk-block-rule", 2).await;
@@ -2486,10 +2488,16 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
         )
         .await,
     );
-    assert_eq!(viol_on_unk_err.reason_code, Some(ReasonCode::ContractRejected));
+    assert_eq!(
+        viol_on_unk_err.reason_code,
+        Some(ReasonCode::ContractRejected)
+    );
     drop(har_u);
     drop(w_u);
-    h_unk.shutdown_graceful("unk block test done").await.unwrap();
+    h_unk
+        .shutdown_graceful("unk block test done")
+        .await
+        .unwrap();
 
     // Sous-banc 3 : profil à `required_rules` inconnue (fail closed) + observation sans curseur -> `StaleEvidence`
     let bench_unres = ContractBench::setup_with("w2c-unresolved-prof", |skill, profile, _| {
@@ -2569,7 +2577,10 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
     );
     assert_eq!(unres_err.reason_code, Some(ReasonCode::ContractRejected));
     drop(har_ur);
-    h_unres.shutdown_graceful("unresolved rule done").await.unwrap();
+    h_unres
+        .shutdown_graceful("unresolved rule done")
+        .await
+        .unwrap();
 
     // Sous-banc 4 : Observation SANS curseur `ObservationRecorded` sur le stream actif => `StaleEvidence`
     let bench_stale = ContractBench::setup("w2c-stale-cur", 2).await;
@@ -2649,7 +2660,10 @@ async fn t_audit_w2c_07_closes_profile_claim_omission_cursor_parser_and_verdict_
 
     drop(har_st);
     drop(w_st);
-    h_stale.shutdown_graceful("stale cursor test done").await.unwrap();
+    h_stale
+        .shutdown_graceful("stale cursor test done")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -2674,8 +2688,7 @@ async fn t_audit_w2c_08_real_worker_store_seal_ipc_claim_and_second_client_readb
 
     let expectation = bench.expected_execution("parser.junit-xml", 2, true);
     let (exp_ev_id, bind_ev_id, binding) =
-        seal_expectation_and_binding(&mut harness, &bench, &seq, "bind-e2e-08", &expectation)
-            .await;
+        seal_expectation_and_binding(&mut harness, &bench, &seq, "bind-e2e-08", &expectation).await;
     let junit_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <testsuite tests="2" failures="0" errors="0" skipped="0">
   <testcase classname="w2c" name="t_a" time="0.01"/>
