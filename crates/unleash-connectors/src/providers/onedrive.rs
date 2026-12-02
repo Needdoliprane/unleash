@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Adaptateur Microsoft `OneDrive` via Microsoft Graph v1.0 (`REQ-DOC-001`..`011`).
 
+use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use unleash_domain::{Sha256Digest, TimestampMs};
 use url::Url;
 
-use crate::policy::validate_remote_id;
+use crate::oauth::check_required_scopes;
+use crate::policy::{check_grant_liveness, validate_remote_id};
 use crate::providers::{
-    BoxFuture, ConnectorConfig, DocumentConnector, ValidatedConnectorBase, WriteDispatch,
-    WriteResultParams, build_payload, build_provenance, build_write_result, ensure_item_in_root,
-    filter_items_in_root, is_item_in_root, is_supported_content_mime, resolve_download_consistency,
-    url_without_query, validate_text_payload_utf8, verify_expected_revision,
+    BoxFuture, ConnectorConfig, DocumentConnector, OidcIdentityProbeInput, ScopedEvidenceInputs,
+    ValidatedConnectorBase, WriteDispatch, WriteResultParams, build_payload, build_provenance,
+    build_write_result, combine_observed_scopes, ensure_item_in_root, filter_items_in_root,
+    is_item_in_root, is_supported_content_mime, resolve_download_consistency, url_without_query,
+    validate_text_payload_utf8, verify_expected_revision,
 };
 use crate::types::{
     ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider, DocumentChangesPage,
     DocumentListPage, DocumentMetadata, DocumentPayload, DocumentTargetRequest, ListChangesRequest,
-    ListDocumentsRequest, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
+    ListDocumentsRequest, PrincipalSubjectType, ProviderAccountObservation,
+    ProviderPrincipalBinding, ReadDocumentRequest, WriteDocumentRequest, WriteDocumentResult,
 };
 
 /// Adaptateur du connecteur documentaire `OneDrive` (Microsoft Graph v1.0).
@@ -33,6 +37,156 @@ impl OneDriveConnector {
     pub fn new(config: ConnectorConfig) -> Result<Self, ConnectorError> {
         let base = ValidatedConnectorBase::new(ConnectorProvider::OneDrive, config)?;
         Ok(Self { base })
+    }
+
+    /// Vérifie activement le compte Microsoft `OneDrive` via Microsoft Graph (`/me`) et la source
+    /// d'identité `OIDC` (`userinfo` et/ou `id_token` validé avec `tid`+`oid`) ainsi que la
+    /// couverture complète de `required_scopes` (`SEC-004`, `R6`).
+    ///
+    /// # Errors
+    /// Retourne [`ConnectorError`] (`Unauthorized`, `AccessRevoked`, `AccessUnverified`,
+    /// `ScopeDenied`, `AccountIdentityMismatch`, `TransportUnavailable`, `ContractViolation`).
+    ///
+    /// # Sûreté à l'annulation
+    /// Lectures HTTP `GET` idempotentes sans effet externe.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Vérification séquentielle Graph /me + OIDC userinfo/id_token + contrôle scopes"
+    )]
+    pub async fn verify_account(
+        &self,
+        grant: &ConnectorGrant,
+        required_scopes: &[String],
+        oidc_probe: &OidcIdentityProbeInput,
+    ) -> Result<ProviderAccountObservation, ConnectorError> {
+        check_grant_liveness(grant, ConnectorProvider::OneDrive, self.base.clock.now_ms())?;
+
+        let mut me_url = self.base.endpoint_url(false, "me")?;
+        me_url
+            .query_pairs_mut()
+            .append_pair("$select", "id,userPrincipalName");
+        let (me, me_headers): (RawGraphMe, HeaderMap) = self
+            .base
+            .get_json_with_headers(grant, me_url, &[], "me", false)
+            .await?;
+        let me_id = me.id.trim().to_owned();
+        if me_id.is_empty() {
+            return Err(ConnectorError::ContractViolation {
+                reason: "champ Microsoft Graph '/me.id' absent ou vide".to_owned(),
+            });
+        }
+        let me_oid = me.oid.filter(|s| !s.trim().is_empty());
+        let me_tid = me.tid.or(me.tenant_id).filter(|s| !s.trim().is_empty());
+
+        let (binding, ui_scopes_vec, ui_scope_str, ui_headers): (
+            ProviderPrincipalBinding,
+            Option<Vec<String>>,
+            Option<String>,
+            Option<HeaderMap>,
+        ) = if let Some(userinfo_url_raw) = oidc_probe.userinfo_endpoint.as_deref() {
+            let userinfo_url = self.base.security_policy.validate_url(userinfo_url_raw)?;
+            let (ui, ui_headers): (RawMicrosoftUserInfo, HeaderMap) = self
+                .base
+                .get_json_with_headers(grant, userinfo_url, &[], "userinfo", false)
+                .await?;
+            let oid = ui
+                .oid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| me_oid.as_deref())
+                .or_else(|| ui.sub.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .ok_or_else(|| ConnectorError::ContractViolation {
+                    reason: "identifiant Microsoft OIDC ('oid'/'sub') absent de userinfo".to_owned(),
+                })?
+                .to_owned();
+            if oid != me_id && me_oid.as_deref().is_none_or(|m| m != oid) {
+                return Err(ConnectorError::AccountIdentityMismatch {
+                    expected: me_id,
+                    observed: oid,
+                });
+            }
+            let tid = ui
+                .tid
+                .or(ui.tenant_id)
+                .or_else(|| me_tid.clone())
+                .or_else(|| {
+                    oidc_probe
+                        .verified_oidc_identity
+                        .as_ref()
+                        .and_then(|id| id.tenant_id.clone())
+                })
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ConnectorError::AccessUnverified {
+                    reason: "identifiant de tenant Microsoft ('tid') absent pour lier OneDrive"
+                        .to_owned(),
+                })?;
+            let issuer = ui
+                .iss
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| oidc_probe.expected_issuer.clone())
+                .unwrap_or_else(|| format!("https://login.microsoftonline.com/{tid}/v2.0"));
+            let ui_binding = ProviderPrincipalBinding::new(
+                ConnectorProvider::OneDrive,
+                issuer,
+                PrincipalSubjectType::User,
+                oid,
+                Some(tid),
+            )?;
+            if let Some(ref verified) = oidc_probe.verified_oidc_identity {
+                verified.binding.verify_matches(&ui_binding)?;
+            }
+            (ui_binding, ui.scopes, ui.scope, Some(ui_headers))
+        } else if let Some(ref verified) = oidc_probe.verified_oidc_identity {
+            let expected_subject = me_oid.as_deref().unwrap_or(&me_id);
+            if expected_subject != verified.subject {
+                return Err(ConnectorError::AccountIdentityMismatch {
+                    expected: verified.subject.clone(),
+                    observed: expected_subject.to_owned(),
+                });
+            }
+            (verified.binding.clone(), None, None, None)
+        } else if let Some(tid) = me_tid {
+            let subject_id = me_oid.unwrap_or(me_id);
+            let issuer = me
+                .iss
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| oidc_probe.expected_issuer.clone())
+                .unwrap_or_else(|| format!("https://login.microsoftonline.com/{tid}/v2.0"));
+            let me_binding = ProviderPrincipalBinding::new(
+                ConnectorProvider::OneDrive,
+                issuer,
+                PrincipalSubjectType::User,
+                subject_id,
+                Some(tid),
+            )?;
+            (me_binding, None, None, None)
+        } else {
+            return Err(ConnectorError::AccessUnverified {
+                reason: "aucune source d'identité OIDC vérifiable (userinfo, id_token ou tid) pour OneDrive".to_owned(),
+            });
+        };
+
+        let raw_scopes = combine_observed_scopes(ScopedEvidenceInputs {
+            primary_vec: ui_scopes_vec,
+            primary_str: ui_scope_str,
+            primary_headers: ui_headers.as_ref(),
+            api_vec: me.scopes,
+            api_str: me.scope,
+            api_headers: &me_headers,
+            token_fallback: &oidc_probe.token_observed_scopes,
+        });
+        let observed_scopes =
+            check_required_scopes(ConnectorProvider::OneDrive, required_scopes, &raw_scopes)?;
+        let digest = binding.binding_digest.as_prefixed_str();
+        Ok(ProviderAccountObservation {
+            binding,
+            observed_scopes,
+            proof_summary: format!("onedrive:me+oidc:{digest}"),
+        })
     }
 
     fn drive_prefix(container_id: Option<&str>) -> String {
@@ -536,4 +690,28 @@ struct RawGraphWriteResponse {
     id: Option<String>,
     e_tag: Option<String>,
     web_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGraphMe {
+    id: String,
+    oid: Option<String>,
+    tid: Option<String>,
+    tenant_id: Option<String>,
+    iss: Option<String>,
+    scopes: Option<Vec<String>>,
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMicrosoftUserInfo {
+    sub: Option<String>,
+    oid: Option<String>,
+    tid: Option<String>,
+    tenant_id: Option<String>,
+    iss: Option<String>,
+    scopes: Option<Vec<String>>,
+    scope: Option<String>,
 }

@@ -247,7 +247,7 @@ impl ConnectorAccountState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectorAccountTestOutcome {
-    /// Accès confirmé actif.
+    /// Accès confirmé actif avec preuve distante d'identité et de scopes.
     Active,
     /// Réauthentification nécessaire.
     AuthRequired,
@@ -255,6 +255,8 @@ pub enum ConnectorAccountTestOutcome {
     AccessRevoked,
     /// Accès non vérifiable.
     AccessUnverified,
+    /// Identité distante divergente de la liaison enregistrée (`SEC-004`, `R6`).
+    IdentityMismatch,
 }
 
 impl ConnectorAccountTestOutcome {
@@ -264,6 +266,7 @@ impl ConnectorAccountTestOutcome {
             Self::AuthRequired => ConnectorAccountState::AuthRequired,
             Self::AccessRevoked => ConnectorAccountState::AccessRevoked,
             Self::AccessUnverified => ConnectorAccountState::AccessUnverified,
+            Self::IdentityMismatch => ConnectorAccountState::IdentityMismatch,
         }
     }
 }
@@ -942,7 +945,7 @@ pub struct DisconnectAccountRequest {
     pub expected_revision: Revision,
 }
 
-/// Requête d'enregistrement d'un résultat de vérification (`TestConnectorAccount`).
+/// Requête d'enregistrement d'un résultat de vérification (`TestConnectorAccount`, F013).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestConnectorAccountRequest {
@@ -958,6 +961,112 @@ pub struct TestConnectorAccountRequest {
     pub observed_scopes: Option<Vec<String>>,
     /// Détail diagnostique non sensible éventuel.
     pub detail: Option<String>,
+}
+
+/// Preuve distante attribuée et scopée exigée pour toute activation par `TestConnectorAccount`
+/// (`SEC-004`, `R6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributedAccountVerification {
+    /// Identité fournisseur effectivement observée lors du contrôle distant.
+    pub observed_binding: ProviderPrincipalBinding,
+    /// Empreinte canonique `RFC 8785` + `SHA-256` calculée pour cette liaison.
+    pub binding_digest: Sha256Digest,
+    /// Scopes effectivement observés auprès du fournisseur (obligatoires et non vides).
+    pub observed_scopes: Vec<String>,
+    /// Résumé non sensible de la preuve distante d'identité/accès.
+    pub identity_proof: String,
+}
+
+/// Requête attribuée et fail-closed d'enregistrement de `TestConnectorAccount` (`SEC-004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestConnectorAccountAttributedRequest {
+    /// Contexte d'autorité et d'idempotence.
+    pub command: ConnectorCommandContext,
+    /// Compte vérifié.
+    pub connector_account_id: String,
+    /// Révision attendue du compte.
+    pub expected_revision: Revision,
+    /// Résultat observé de la vérification distante.
+    pub outcome: ConnectorAccountTestOutcome,
+    /// Preuve distante attribuée (obligatoire si `outcome == Active`).
+    pub verification: Option<AttributedAccountVerification>,
+    /// Détail diagnostique non sensible éventuel.
+    pub detail: Option<String>,
+}
+
+/// Requête atomique de finalisation d'une connexion `OAuth` `PKCE` avec création de la référence
+/// opaque dans `secret_references` (`FUN-006`, `R6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteOAuthConnectionRequest {
+    /// Contexte d'autorité et d'idempotence.
+    pub command: ConnectorCommandContext,
+    /// Connexion ouverte à finaliser.
+    pub connection_id: String,
+    /// Compte créé ou réauthentifié.
+    pub connector_account_id: String,
+    /// Révision attendue de la connexion.
+    pub expected_connection_revision: Revision,
+    /// Révision attendue du compte existant en cas de réauthentification.
+    pub expected_account_revision: Option<Revision>,
+    /// Identité fournisseur cryptographiquement vérifiée (OIDC `id_token`).
+    pub principal_binding: ProviderPrincipalBinding,
+    /// Scopes effectivement consentis/observés par le fournisseur.
+    pub consented_scopes: Vec<String>,
+    /// Identifiant de la référence dans `secret_references`.
+    pub secret_ref_id: String,
+    /// Référence opaque dans le coffre OS (sans octet secret).
+    pub opaque_secret_ref: String,
+    /// Nature du backend OS ayant stocké le `refresh_token` (`local_keyring`, `macos_keychain`, etc.).
+    pub backend_kind: String,
+}
+
+/// État terminal non abouti d'une tentative de connexion `OAuth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionTerminationOutcome {
+    /// Tentative expirée après écoulement du délai PKCE.
+    Expired,
+    /// Échec OAuth / échange de jeton / validation.
+    Failed,
+}
+
+/// Requête de clôture en échec ou expiration d'une tentative de connexion ouverte (`FUN-006`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminateAccountConnectionRequest {
+    /// Contexte d'autorité et d'idempotence.
+    pub command: ConnectorCommandContext,
+    /// Connexion ouverte à clôturer.
+    pub connection_id: String,
+    /// Révision attendue de la connexion.
+    pub expected_revision: Revision,
+    /// Verdict terminal (`expired` ou `failed`).
+    pub outcome: ConnectionTerminationOutcome,
+    /// Code de motif non sensible éventuel.
+    pub failure_reason_code: Option<String>,
+    /// Remédiation JSON structurée optionnelle (sans secret).
+    pub remediation: Option<Value>,
+}
+
+/// Requête d'enregistrement d'une divergence d'identité lors d'une réauthentification OAuth (`FUN-006`, `R6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordConnectionIdentityMismatchRequest {
+    /// Contexte d'autorité et d'idempotence.
+    pub command: ConnectorCommandContext,
+    /// Connexion ouverte à passer en `failed`.
+    pub connection_id: String,
+    /// Compte existant dont l'identité attendue diverge.
+    pub connector_account_id: String,
+    /// Révision attendue de la connexion.
+    pub expected_connection_revision: Revision,
+    /// Résumé expurgé du principal attendu (sans secret).
+    pub expected_principal_summary: String,
+    /// Résumé expurgé du principal observé (sans secret).
+    pub observed_principal_summary: String,
 }
 
 /// Requête d'affectation d'une ressource individuelle (`AssignResource`).
@@ -1420,7 +1529,8 @@ impl UnleashStore {
     /// Enregistre le verdict d'une vérification de compte (`TestConnectorAccount`, F013).
     ///
     /// # Errors
-    /// Refuse un compte inexistant ou déconnecté, un conflit de révision ou d'idempotence.
+    /// Refuse un compte inexistant ou déconnecté, toute promotion `Active` d'un compte dégradé
+    /// sans scopes observés, un conflit de révision ou d'idempotence.
     pub fn test_connector_account(
         &self,
         request: TestConnectorAccountRequest,
@@ -1442,6 +1552,142 @@ impl UnleashStore {
                 });
             }
             tx_test_connector_account(tx, &config, now, &request, digest)
+        })
+    }
+
+    /// Enregistre le verdict attribué et vérifié auprès du fournisseur pour `TestConnectorAccount`
+    /// (`SEC-004`, `R6`).
+    ///
+    /// Exige obligatoirement une [`AttributedAccountVerification`] (liaison d'identité + scopes
+    /// observés non vides) et une `secret_references` active pour toute transition vers `Active`.
+    ///
+    /// # Errors
+    /// Refuse un compte inexistant, déconnecté, révoqué, une activation sans preuve distante,
+    /// une rétrogradation d'`IdentityMismatch` vers `AccessUnverified`, un conflit de révision
+    /// ou d'idempotence.
+    pub fn test_connector_account_attributed(
+        &self,
+        request: TestConnectorAccountAttributedRequest,
+    ) -> Result<ConnectorAccountResult, StoreError> {
+        validate_non_empty(&request.connector_account_id, "connector_account_id")?;
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let digest = compute_digest("TestConnectorAccount", &request)?;
+            if let Some(replayed) =
+                check_replay_tx(tx, &request.command, "TestConnectorAccount", digest)?
+            {
+                let account =
+                    read_connector_account_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("compte absent au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorAccountResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    account,
+                });
+            }
+            tx_test_connector_account_attributed(tx, &config, now, &request, digest)
+        })
+    }
+
+    /// Finalise atomiquement une connexion OAuth `PKCE` en enregistrant la référence opaque
+    /// dans `secret_references`, en révoquant l'éventuelle génération précédente, et en liant
+    /// le compte `connector_accounts` (`FUN-006`, `R6`).
+    ///
+    /// # Errors
+    /// Refuse une connexion absente/fermée/expirée, un changement d'identité fournisseur
+    /// (`AccountIdentityMismatch`), un backend `unavailable`, ou un conflit de révision/idempotence.
+    pub fn complete_oauth_connection(
+        &self,
+        request: CompleteOAuthConnectionRequest,
+    ) -> Result<ConnectorAccountResult, StoreError> {
+        validate_non_empty(&request.connection_id, "connection_id")?;
+        validate_non_empty(&request.connector_account_id, "connector_account_id")?;
+        validate_non_empty(&request.secret_ref_id, "secret_ref_id")?;
+        validate_non_empty(&request.opaque_secret_ref, "opaque_secret_ref")?;
+        validate_non_empty(&request.backend_kind, "backend_kind")?;
+        if request.backend_kind == "unavailable" {
+            return Err(StoreError::CapabilityDenied {
+                reason: ReasonCode::SecretAccessDenied,
+                message: "backend de secrets OS indisponible pour finaliser OAuth".to_owned(),
+            });
+        }
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let digest = compute_digest("CompleteOAuthConnection", &request)?;
+            if let Some(replayed) =
+                check_replay_tx(tx, &request.command, "CompleteOAuthConnection", digest)?
+            {
+                let account =
+                    read_connector_account_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("compte absent au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorAccountResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    account,
+                });
+            }
+            tx_complete_oauth_connection(tx, &config, now, &request, digest)
+        })
+    }
+
+    /// Clôture une tentative de connexion ouverte en `expired` ou `failed` (`FUN-006`).
+    ///
+    /// # Errors
+    /// Refuse une connexion absente, déjà terminale, ou un conflit de révision/idempotence.
+    pub fn terminate_account_connection(
+        &self,
+        request: TerminateAccountConnectionRequest,
+    ) -> Result<ConnectorConnectionResult, StoreError> {
+        validate_non_empty(&request.connection_id, "connection_id")?;
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let digest = compute_digest("TerminateAccountConnection", &request)?;
+            if let Some(replayed) =
+                check_replay_tx(tx, &request.command, "TerminateAccountConnection", digest)?
+            {
+                let connection =
+                    read_connection_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("connexion absente au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorConnectionResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    connection,
+                });
+            }
+            tx_terminate_account_connection(tx, &config, now, &request, digest)
+        })
+    }
+
+    /// Enregistre une divergence d'identité observée au callback `OAuth` sans remplacer la
+    /// liaison ni les identifiants du compte existant, en suspendant les veilles actives (`FUN-006`, `R6`).
+    ///
+    /// # Errors
+    /// Refuse une connexion absente/fermée, un compte absent ou un conflit de révision/idempotence.
+    pub fn record_connection_identity_mismatch(
+        &self,
+        request: RecordConnectionIdentityMismatchRequest,
+    ) -> Result<ConnectorConnectionResult, StoreError> {
+        validate_non_empty(&request.connection_id, "connection_id")?;
+        validate_non_empty(&request.connector_account_id, "connector_account_id")?;
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let digest = compute_digest("RecordConnectionIdentityMismatch", &request)?;
+            if let Some(replayed) = check_replay_tx(
+                tx,
+                &request.command,
+                "RecordConnectionIdentityMismatch",
+                digest,
+            )? {
+                let connection =
+                    read_connection_conn(tx, &replayed.aggregate_id)?.ok_or_else(|| {
+                        StoreError::StorageCorrupt("connexion absente au rejeu".to_owned())
+                    })?;
+                return Ok(ConnectorConnectionResult {
+                    receipt_id: replayed.receipt.receipt_id,
+                    connection,
+                });
+            }
+            tx_record_connection_identity_mismatch(tx, &config, now, &request, digest)
         })
     }
 
@@ -2391,6 +2637,46 @@ fn tx_test_connector_account(
             ),
         });
     }
+    if current.state == ConnectorAccountState::AccessRevoked
+        && req.outcome != ConnectorAccountTestOutcome::AccessRevoked
+    {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::ConnectorAccessRevoked,
+            message: format!(
+                "compte révoqué '{}' ne peut pas être réactivé sans réauthentification",
+                req.connector_account_id
+            ),
+        });
+    }
+    if req.outcome == ConnectorAccountTestOutcome::Active
+        && matches!(
+            current.state,
+            ConnectorAccountState::AccessUnverified
+                | ConnectorAccountState::IdentityMismatch
+                | ConnectorAccountState::AuthRequired
+        )
+        && req
+            .observed_scopes
+            .as_ref()
+            .is_none_or(|scopes| scopes.is_empty())
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from(
+                "promotion Active d'un compte dégradé interdite sans scopes observés",
+            ),
+        });
+    }
+    if current.state == ConnectorAccountState::IdentityMismatch
+        && req.outcome == ConnectorAccountTestOutcome::AccessUnverified
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from(
+                "un compte identity_mismatch ne peut pas être rétrogradé en access_unverified",
+            ),
+        });
+    }
     let next_state = req.outcome.to_account_state();
     let next_scopes = req
         .observed_scopes
@@ -2453,6 +2739,663 @@ fn tx_test_connector_account(
     Ok(ConnectorAccountResult {
         receipt_id,
         account: current,
+    })
+}
+
+fn pause_active_watches_for_account_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    cmd: &ConnectorCommandContext,
+    receipt_id: ReceiptId,
+    connector_account_id: &str,
+) -> Result<Option<i64>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT watch_id, revision
+           FROM connector_watches
+          WHERE connector_account_id = ?1 AND state = 'active'
+          ORDER BY watch_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([connector_account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut last_seq = None;
+    for (watch_id, rev_i64) in rows {
+        let next_rev = i64_to_rev(rev_i64)?.next();
+        tx.execute(
+            "UPDATE connector_watches
+                SET state = 'paused',
+                    revision = ?1,
+                    updated_at_ms = ?2
+              WHERE watch_id = ?3",
+            params![rev_to_i64(next_rev)?, now.as_i64(), watch_id],
+        )?;
+        let seq = append_event_tx(
+            tx,
+            config,
+            now,
+            cmd,
+            receipt_id,
+            "connector_watch",
+            &watch_id,
+            next_rev,
+            "ConnectorWatchConfigured",
+            None,
+            &json!({
+                "watch_id": watch_id,
+                "connector_account_id": connector_account_id,
+                "state": "paused",
+            }),
+        )?;
+        last_seq = Some(seq);
+    }
+    Ok(last_seq)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Transaction atomique TestConnectorAccount attribuée avec preuves R6 et pause des veilles sur mismatch"
+)]
+fn tx_test_connector_account_attributed(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    req: &TestConnectorAccountAttributedRequest,
+    digest: Sha256Digest,
+) -> Result<ConnectorAccountResult, StoreError> {
+    let mut current = read_connector_account_conn(tx, &req.connector_account_id)?
+        .ok_or_else(|| StoreError::NotFound("compte connecteur".to_owned()))?;
+    ensure_revision(
+        current.revision,
+        req.expected_revision,
+        req.command.command_id,
+    )?;
+    if current.state == ConnectorAccountState::Disconnected {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!(
+                "impossible de tester le compte déconnecté '{}'",
+                req.connector_account_id
+            ),
+        });
+    }
+    if current.state == ConnectorAccountState::AccessRevoked
+        && req.outcome != ConnectorAccountTestOutcome::AccessRevoked
+    {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::ConnectorAccessRevoked,
+            message: format!(
+                "compte révoqué '{}' ne peut pas être réactivé sans réauthentification",
+                req.connector_account_id
+            ),
+        });
+    }
+    if current.state == ConnectorAccountState::IdentityMismatch
+        && req.outcome == ConnectorAccountTestOutcome::AccessUnverified
+    {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: String::from(
+                "un compte identity_mismatch ne peut pas être masqué en access_unverified",
+            ),
+        });
+    }
+
+    let next_state = req.outcome.to_account_state();
+    let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
+    let next_rev = current.revision.next();
+
+    if req.outcome == ConnectorAccountTestOutcome::Active {
+        let Some(verif) = &req.verification else {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: String::from(
+                    "TestConnectorAccount Active exige une vérification distante attribuée",
+                ),
+            });
+        };
+        if verif.observed_scopes.is_empty()
+            || verif.observed_scopes.iter().any(|s| s.trim().is_empty())
+            || verif.identity_proof.trim().is_empty()
+        {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: String::from(
+                    "scopes observés et preuve d'identité non vides requis pour activation",
+                ),
+            });
+        }
+        let sec_id = current.secret_ref_id.as_deref().ok_or_else(|| {
+            StoreError::CapabilityDenied {
+                reason: ReasonCode::ConnectorAuthRequired,
+                message: String::from("référence de secret absente pour activer le compte"),
+            }
+        })?;
+        ensure_active_secret_reference_tx(tx, sec_id)?;
+
+        let computed_digest = verif
+            .observed_binding
+            .compute_binding_digest(current.provider_kind)?;
+        if computed_digest != verif.binding_digest {
+            return Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ContractRejected),
+                message: String::from("binding_digest attribué incohérent avec la liaison observée"),
+            });
+        }
+        let computed_str = computed_digest.as_prefixed_str();
+        let is_placeholder = current
+            .principal_binding
+            .principal_issuer
+            .starts_with("local-secret:");
+        if is_placeholder {
+            if current.state == ConnectorAccountState::IdentityMismatch {
+                return Err(StoreError::CapabilityDenied {
+                    reason: ReasonCode::AccountIdentityMismatch,
+                    message: String::from(
+                        "compte déjà en divergence d'identité : reconnexion explicite requise",
+                    ),
+                });
+            }
+            current.principal_binding = verif.observed_binding.clone();
+            current.binding_digest.clone_from(&computed_str);
+        } else if verif.observed_binding != current.principal_binding
+            || computed_str != current.binding_digest
+        {
+            return Err(StoreError::CapabilityDenied {
+                reason: ReasonCode::AccountIdentityMismatch,
+                message: String::from("identité distante divergente de la liaison enregistrée"),
+            });
+        }
+        current.consented_scopes.clone_from(&verif.observed_scopes);
+    }
+
+    let scopes_json = serde_json::to_string(&current.consented_scopes)?;
+    tx.execute(
+        "UPDATE connector_accounts
+            SET principal_issuer = ?1,
+                principal_subject_type = ?2,
+                principal_subject_id = ?3,
+                tenant_or_workspace_id = ?4,
+                binding_digest = ?5,
+                consented_scopes_json = ?6,
+                state = ?7,
+                revision = ?8,
+                updated_at_ms = ?9
+          WHERE connector_account_id = ?10",
+        params![
+            current.principal_binding.principal_issuer,
+            current.principal_binding.principal_subject_type.as_str(),
+            current.principal_binding.principal_subject_id,
+            current.principal_binding.tenant_or_workspace_id,
+            current.binding_digest,
+            scopes_json,
+            next_state.as_str(),
+            rev_to_i64(next_rev)?,
+            now.as_i64(),
+            req.connector_account_id,
+        ],
+    )?;
+    current.state = next_state;
+    current.revision = next_rev;
+    current.updated_at_ms = now;
+
+    if next_state == ConnectorAccountState::IdentityMismatch {
+        let _ = pause_active_watches_for_account_tx(
+            tx,
+            config,
+            now,
+            &req.command,
+            receipt_id,
+            &req.connector_account_id,
+        )?;
+    }
+    let payload = json!({
+        "connector_account_id": req.connector_account_id,
+        "state": next_state.as_str(),
+        "verification": req.verification,
+        "detail": req.detail,
+    });
+    let tested_seq = append_event_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        receipt_id,
+        "connector_account",
+        &req.connector_account_id,
+        next_rev,
+        "ConnectorAccountTested",
+        None,
+        &payload,
+    )?;
+    record_receipt_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        receipt_id,
+        "TestConnectorAccount",
+        digest,
+        &req.connector_account_id,
+        next_rev,
+        Some(tested_seq),
+        Some(format!("connector-account:{}", req.connector_account_id)),
+    )?;
+    Ok(ConnectorAccountResult {
+        receipt_id,
+        account: current,
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Finalisation atomique OAuth PKCE : insertion secret_references, rotation génération et connexion"
+)]
+fn tx_complete_oauth_connection(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    req: &CompleteOAuthConnectionRequest,
+    digest: Sha256Digest,
+) -> Result<ConnectorAccountResult, StoreError> {
+    let conn_row = read_connection_conn(tx, &req.connection_id)?
+        .ok_or_else(|| StoreError::NotFound("connexion connecteur".to_owned()))?;
+    ensure_revision(
+        conn_row.revision,
+        req.expected_connection_revision,
+        req.command.command_id,
+    )?;
+    if !conn_row.state.is_open() {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: format!(
+                "connexion '{}' n'est pas ouverte ({})",
+                req.connection_id,
+                conn_row.state.as_str()
+            ),
+        });
+    }
+    if now.as_i64() > conn_row.expires_at_ms.as_i64() {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ContractRejected),
+            message: format!("connexion '{}' expirée", req.connection_id),
+        });
+    }
+    if let Some(bound_account) = &conn_row.connector_account_id
+        && bound_account != &req.connector_account_id
+    {
+        return Err(StoreError::CapabilityDenied {
+            reason: ReasonCode::AccountIdentityMismatch,
+            message: "la connexion de réauthentification cible un autre compte connecteur"
+                .to_owned(),
+        });
+    }
+    if req.consented_scopes.is_empty()
+        || req.consented_scopes.iter().any(|s| s.trim().is_empty())
+    {
+        return Err(invalid_arg("consented_scopes non vides requis pour OAuth"));
+    }
+
+    let binding_digest = req
+        .principal_binding
+        .compute_binding_digest(conn_row.provider_kind)?
+        .as_prefixed_str();
+
+    let existing_opt = read_connector_account_conn(tx, &req.connector_account_id)?;
+    if let Some(ref existing) = existing_opt
+        && let Some(ref prev_sec_id) = existing.secret_ref_id
+        && prev_sec_id != &req.secret_ref_id
+    {
+        tx.execute(
+            "UPDATE secret_references
+                SET status = CASE WHEN status = 'revoked_remote' THEN 'revoked_remote' ELSE 'revoked_local' END,
+                    local_revoked_at_ms = COALESCE(local_revoked_at_ms, ?1),
+                    revision = revision + 1,
+                    updated_at_ms = ?1
+              WHERE secret_ref_id = ?2",
+            params![now.as_i64(), prev_sec_id],
+        )?;
+    }
+
+    tx.execute(
+        "INSERT INTO secret_references(
+            secret_ref_id, opaque_secret_ref, namespace, purpose, secret_kind,
+            target_kind, target_id, scope_kind, scope_id, backend_kind,
+            status, revision, created_at_ms, updated_at_ms
+         ) VALUES(?1, ?2, 'connectors', 'connector_auth', 'oauth_refresh_token',
+                  'connector', ?3, 'user', 'default', ?4, 'active', 1, ?5, ?5)",
+        params![
+            req.secret_ref_id,
+            req.opaque_secret_ref,
+            req.connector_account_id,
+            req.backend_kind,
+            now.as_i64(),
+        ],
+    )?;
+
+    let scopes_json = serde_json::to_string(&req.consented_scopes)?;
+    let compat_req = CompleteAccountConnectionRequest {
+        command: req.command.clone(),
+        connection_id: req.connection_id.clone(),
+        connector_account_id: req.connector_account_id.clone(),
+        expected_connection_revision: req.expected_connection_revision,
+        expected_account_revision: req.expected_account_revision,
+        principal_binding: req.principal_binding.clone(),
+        secret_ref_id: Some(req.secret_ref_id.clone()),
+        consented_scopes: req.consented_scopes.clone(),
+    };
+    let account = upsert_bound_connector_account_tx(
+        tx,
+        now,
+        &conn_row,
+        &compat_req,
+        &binding_digest,
+        &scopes_json,
+    )?;
+
+    let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
+    let next_conn_rev = conn_row.revision.next();
+    tx.execute(
+        "UPDATE connector_account_connections
+            SET connector_account_id = ?1,
+                state = 'connected',
+                command_receipt_id = ?2,
+                revision = ?3,
+                updated_at_ms = ?4
+          WHERE connection_id = ?5",
+        params![
+            account.connector_account_id,
+            receipt_id.to_string(),
+            rev_to_i64(next_conn_rev)?,
+            now.as_i64(),
+            req.connection_id,
+        ],
+    )?;
+
+    let event_payload = json!({
+        "connection_id": req.connection_id,
+        "connector_account_id": account.connector_account_id,
+        "provider_kind": account.provider_kind.as_str(),
+        "auth_generation": account.auth_generation,
+        "binding_digest": account.binding_digest,
+        "state": account.state.as_str(),
+    });
+    let seq = append_event_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        receipt_id,
+        "connector_account",
+        &account.connector_account_id,
+        account.revision,
+        "ConnectorAccountConnected",
+        None,
+        &event_payload,
+    )?;
+    record_receipt_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        receipt_id,
+        "CompleteOAuthConnection",
+        digest,
+        &account.connector_account_id,
+        account.revision,
+        Some(seq),
+        Some(format!(
+            "connector-account:{}",
+            account.connector_account_id
+        )),
+    )?;
+    Ok(ConnectorAccountResult {
+        receipt_id,
+        account,
+    })
+}
+
+fn tx_terminate_account_connection(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    req: &TerminateAccountConnectionRequest,
+    digest: Sha256Digest,
+) -> Result<ConnectorConnectionResult, StoreError> {
+    let mut current = read_connection_conn(tx, &req.connection_id)?
+        .ok_or_else(|| StoreError::NotFound("connexion connecteur".to_owned()))?;
+    ensure_revision(
+        current.revision,
+        req.expected_revision,
+        req.command.command_id,
+    )?;
+    if !current.state.is_open() {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: format!(
+                "connexion '{}' déjà terminale ({})",
+                req.connection_id,
+                current.state.as_str()
+            ),
+        });
+    }
+    let next_state = match req.outcome {
+        ConnectionTerminationOutcome::Expired => ConnectorConnectionState::Expired,
+        ConnectionTerminationOutcome::Failed => ConnectorConnectionState::Failed,
+    };
+    let event_type = match req.outcome {
+        ConnectionTerminationOutcome::Expired => "ConnectorAccountConnectionExpired",
+        ConnectionTerminationOutcome::Failed => "ConnectorAccountConnectionFailed",
+    };
+    let remediation_json = req
+        .remediation
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
+    let next_rev = current.revision.next();
+    tx.execute(
+        "UPDATE connector_account_connections
+            SET state = ?1,
+                failure_reason_code = ?2,
+                remediation_json = ?3,
+                command_receipt_id = ?4,
+                revision = ?5,
+                updated_at_ms = ?6
+          WHERE connection_id = ?7",
+        params![
+            next_state.as_str(),
+            req.failure_reason_code,
+            remediation_json,
+            receipt_id.to_string(),
+            rev_to_i64(next_rev)?,
+            now.as_i64(),
+            req.connection_id,
+        ],
+    )?;
+    current.state = next_state;
+    current.failure_reason_code.clone_from(&req.failure_reason_code);
+    current.remediation.clone_from(&req.remediation);
+    current.command_receipt_id = Some(receipt_id);
+    current.revision = next_rev;
+    current.updated_at_ms = now;
+
+    let seq = append_event_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        receipt_id,
+        "connector_connection",
+        &req.connection_id,
+        next_rev,
+        event_type,
+        None,
+        &json!({
+            "connection_id": req.connection_id,
+            "state": next_state.as_str(),
+            "failure_reason_code": req.failure_reason_code,
+        }),
+    )?;
+    record_receipt_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        receipt_id,
+        "TerminateAccountConnection",
+        digest,
+        &req.connection_id,
+        next_rev,
+        Some(seq),
+        Some(format!("connector-connection:{}", req.connection_id)),
+    )?;
+    Ok(ConnectorConnectionResult {
+        receipt_id,
+        connection: current,
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Transaction atomique mismatch identité sur reconnexion OAuth + pause des veilles"
+)]
+fn tx_record_connection_identity_mismatch(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    req: &RecordConnectionIdentityMismatchRequest,
+    digest: Sha256Digest,
+) -> Result<ConnectorConnectionResult, StoreError> {
+    let mut conn_row = read_connection_conn(tx, &req.connection_id)?
+        .ok_or_else(|| StoreError::NotFound("connexion connecteur".to_owned()))?;
+    ensure_revision(
+        conn_row.revision,
+        req.expected_connection_revision,
+        req.command.command_id,
+    )?;
+    if !conn_row.state.is_open() {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: format!(
+                "connexion '{}' déjà terminale ({})",
+                req.connection_id,
+                conn_row.state.as_str()
+            ),
+        });
+    }
+    let existing_acc = read_connector_account_conn(tx, &req.connector_account_id)?
+        .ok_or_else(|| StoreError::NotFound("compte connecteur".to_owned()))?;
+    let next_acc_rev = existing_acc.revision.next();
+    tx.execute(
+        "UPDATE connector_accounts
+            SET state = 'identity_mismatch',
+                revision = ?1,
+                updated_at_ms = ?2
+          WHERE connector_account_id = ?3",
+        params![
+            rev_to_i64(next_acc_rev)?,
+            now.as_i64(),
+            req.connector_account_id,
+        ],
+    )?;
+
+    let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
+    let next_conn_rev = conn_row.revision.next();
+    let remediation = json!({
+        "reason_code": "ACCOUNT_IDENTITY_MISMATCH",
+        "expected": req.expected_principal_summary,
+        "observed": req.observed_principal_summary,
+    });
+    let remediation_json = serde_json::to_string(&remediation)?;
+    tx.execute(
+        "UPDATE connector_account_connections
+            SET state = 'failed',
+                failure_reason_code = 'account_identity_mismatch',
+                remediation_json = ?1,
+                command_receipt_id = ?2,
+                revision = ?3,
+                updated_at_ms = ?4
+          WHERE connection_id = ?5",
+        params![
+            remediation_json,
+            receipt_id.to_string(),
+            rev_to_i64(next_conn_rev)?,
+            now.as_i64(),
+            req.connection_id,
+        ],
+    )?;
+    conn_row.state = ConnectorConnectionState::Failed;
+    conn_row.failure_reason_code = Some("account_identity_mismatch".to_owned());
+    conn_row.remediation = Some(remediation);
+    conn_row.command_receipt_id = Some(receipt_id);
+    conn_row.revision = next_conn_rev;
+    conn_row.updated_at_ms = now;
+
+    let first_seq = append_event_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        receipt_id,
+        "connector_account",
+        &req.connector_account_id,
+        next_acc_rev,
+        "ConnectorAccountIdentityMismatch",
+        None,
+        &json!({
+            "connector_account_id": req.connector_account_id,
+            "connection_id": req.connection_id,
+            "state": "identity_mismatch",
+            "expected": req.expected_principal_summary,
+            "observed": req.observed_principal_summary,
+        }),
+    )?;
+    let _watch_seq = pause_active_watches_for_account_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        receipt_id,
+        &req.connector_account_id,
+    )?;
+    let conn_seq = append_event_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        receipt_id,
+        "connector_connection",
+        &req.connection_id,
+        next_conn_rev,
+        "ConnectorAccountConnectionFailed",
+        None,
+        &json!({
+            "connection_id": req.connection_id,
+            "state": "failed",
+            "failure_reason_code": "account_identity_mismatch",
+        }),
+    )?;
+    record_receipt_tx(
+        tx,
+        config,
+        now,
+        &req.command,
+        receipt_id,
+        "RecordConnectionIdentityMismatch",
+        digest,
+        &req.connection_id,
+        next_conn_rev,
+        Some(conn_seq.max(first_seq)),
+        Some(format!("connector-connection:{}", req.connection_id)),
+    )?;
+    Ok(ConnectorConnectionResult {
+        receipt_id,
+        connection: conn_row,
     })
 }
 

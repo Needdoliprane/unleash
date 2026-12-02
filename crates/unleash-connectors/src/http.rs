@@ -170,8 +170,37 @@ pub(crate) async fn execute_validated(
     max_response_bytes: usize,
     now_ms: TimestampMs,
 ) -> Result<(Vec<u8>, Sha256Digest, HeaderMap), ConnectorError> {
+    execute_validated_tagged(
+        client,
+        request,
+        mode,
+        Some(provider),
+        provider.as_str(),
+        resource_hint,
+        expected_revision,
+        max_response_bytes,
+        now_ms,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "contexte HTTP interne borné partagé entre adaptateurs documentaires et sondes MCP"
+)]
+pub(crate) async fn execute_validated_tagged(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    mode: RequestMode,
+    provider: Option<ConnectorProvider>,
+    provider_label: &str,
+    resource_hint: &str,
+    expected_revision: Option<String>,
+    max_response_bytes: usize,
+    now_ms: TimestampMs,
+) -> Result<(Vec<u8>, Sha256Digest, HeaderMap), ConnectorError> {
     tracing::debug!(
-        provider = %provider,
+        provider = provider_label,
         mode = ?mode,
         resource_hint,
         "dispatching connector HTTP request"
@@ -203,7 +232,7 @@ pub(crate) async fn execute_validated(
 
     if status.is_success() {
         tracing::debug!(
-            provider = %provider,
+            provider = provider_label,
             status = status.as_u16(),
             byte_len = body.len(),
             "connector HTTP request succeeded"
@@ -213,6 +242,7 @@ pub(crate) async fn execute_validated(
 
     Err(classify_http_error(
         provider,
+        provider_label,
         status.as_u16(),
         &headers,
         &body,
@@ -315,7 +345,8 @@ fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
     reason = "classification HTTP centralisée avec horloge injectée"
 )]
 fn classify_http_error(
-    provider: ConnectorProvider,
+    provider: Option<ConnectorProvider>,
+    provider_label: &str,
     status: u16,
     headers: &HeaderMap,
     body: &[u8],
@@ -336,7 +367,7 @@ fn classify_http_error(
         401 => ConnectorError::Unauthorized {
             reason: "jeton d'accès expiré ou révoqué (HTTP 401)".to_owned(),
         },
-        403 => classify_403(provider, body, retry_after_ms),
+        403 => classify_403_tagged(provider, provider_label, body, retry_after_ms),
         404 => ConnectorError::NotFound {
             resource: resource_hint.to_owned(),
         },
@@ -351,12 +382,12 @@ fn classify_http_error(
         400 => match mode {
             RequestMode::Read {
                 allow_cursor_400: true,
-            } => classify_paginated_400(provider, body),
+            } => classify_paginated_400(provider_label, body),
             RequestMode::Read {
                 allow_cursor_400: false,
             }
             | RequestMode::Write { .. } => ConnectorError::ContractViolation {
-                reason: format!("requête rejetée par {provider} (HTTP 400)"),
+                reason: format!("requête rejetée par {provider_label} (HTTP 400)"),
             },
         },
         500..=599 => match mode {
@@ -374,7 +405,7 @@ fn classify_http_error(
     }
 }
 
-fn classify_paginated_400(provider: ConnectorProvider, body: &[u8]) -> ConnectorError {
+fn classify_paginated_400(provider_label: &str, body: &[u8]) -> ConnectorError {
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
         let lower = json.to_string().to_ascii_lowercase();
         if lower.contains("invalidpagetoken")
@@ -382,30 +413,58 @@ fn classify_paginated_400(provider: ConnectorProvider, body: &[u8]) -> Connector
             || lower.contains("cursor")
         {
             return ConnectorError::CursorExpired {
-                reason: format!("curseur {provider} invalide ou expiré"),
+                reason: format!("curseur {provider_label} invalide ou expiré"),
             };
         }
     }
     ConnectorError::ContractViolation {
-        reason: format!("requête paginée rejetée par {provider} (HTTP 400)"),
+        reason: format!("requête paginée rejetée par {provider_label} (HTTP 400)"),
     }
 }
 
+#[cfg(test)]
 fn classify_403(
     provider: ConnectorProvider,
     body: &[u8],
     retry_after_ms: Option<u64>,
 ) -> ConnectorError {
+    classify_403_tagged(Some(provider), provider.as_str(), body, retry_after_ms)
+}
+
+fn classify_403_tagged(
+    provider: Option<ConnectorProvider>,
+    provider_label: &str,
+    body: &[u8],
+    retry_after_ms: Option<u64>,
+) -> ConnectorError {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return ConnectorError::AccessUnverified {
-            reason: format!("HTTP 403 {provider} sans détail JSON qualifié"),
+            reason: format!("HTTP 403 {provider_label} sans détail JSON qualifié"),
         };
     };
 
     match provider {
-        ConnectorProvider::GoogleDrive => classify_google_drive_403(&value, retry_after_ms),
-        ConnectorProvider::OneDrive => classify_onedrive_403(&value, retry_after_ms),
-        ConnectorProvider::Notion => classify_notion_403(&value, retry_after_ms),
+        Some(ConnectorProvider::GoogleDrive) => classify_google_drive_403(&value, retry_after_ms),
+        Some(ConnectorProvider::OneDrive) => classify_onedrive_403(&value, retry_after_ms),
+        Some(ConnectorProvider::Notion) => classify_notion_403(&value, retry_after_ms),
+        None => classify_mcp_403(&value, retry_after_ms),
+    }
+}
+
+fn classify_mcp_403(value: &serde_json::Value, retry_after_ms: Option<u64>) -> ConnectorError {
+    let code = value
+        .get("code")
+        .or_else(|| value.pointer("/error/code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match code {
+        "rate_limited" | "tooManyRequests" => ConnectorError::RateLimited { retry_after_ms },
+        "accessDenied" | "access_revoked" | "revoked" => ConnectorError::AccessRevoked {
+            reason: "accès MCP révoqué par le serveur".to_owned(),
+        },
+        _ => ConnectorError::AccessUnverified {
+            reason: "HTTP 403 MCP de raison non qualifiée".to_owned(),
+        },
     }
 }
 

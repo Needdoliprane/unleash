@@ -6213,6 +6213,7 @@ dependencies = [
  "unleash-browser",
  "unleash-cli",
  "unleash-client",
+ "unleash-connectors",
  "unleash-domain",
  "unleash-gui",
  "unleash-harness",

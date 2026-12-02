@@ -28,6 +28,7 @@ unleash-model-router = { version = "0.1.0", path = "../unleash-model-router" }
 unleash-scheduler.workspace = true
 unleash-agent-worker.workspace = true
 unleash-browser.workspace = true
+unleash-connectors.workspace = true
 unleash-action-broker.workspace = true
 unleash-process-host.workspace = true
 rusqlite.workspace = true

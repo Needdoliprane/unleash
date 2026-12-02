@@ -165,6 +165,36 @@ pub struct ProviderPrincipalBinding {
     pub binding_digest: Sha256Digest,
 }
 
+/// Observation distante attribuée et scopée d'un compte de connecteur (`SEC-004`, `R6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderAccountObservation {
+    /// Liaison d'identité effectivement observée auprès du fournisseur.
+    pub binding: ProviderPrincipalBinding,
+    /// Scopes effectifs retournés ou confirmés par le fournisseur.
+    pub observed_scopes: Vec<String>,
+    /// Résumé diagnostique non sensible de la vérification effectuée.
+    pub proof_summary: String,
+}
+
+/// Observation distante attribuée retournée par la sonde d'un connecteur MCP (`SEC-004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAccountObservation {
+    /// Émetteur ou origine canonique observée.
+    pub issuer: String,
+    /// Nature du principal observé (`user`, `integration` ou `service`).
+    pub subject_type: PrincipalSubjectType,
+    /// Identifiant stable du principal retourné par le serveur MCP.
+    pub subject_id: String,
+    /// Identifiant de tenant ou de workspace éventuel.
+    pub tenant_or_workspace_id: Option<String>,
+    /// Scopes effectivement retournés par la sonde MCP.
+    pub observed_scopes: Vec<String>,
+    /// Résumé diagnostique non sensible de la preuve distante.
+    pub proof_summary: String,
+}
+
 #[derive(Serialize)]
 struct CanonicalPrincipalPayload<'a> {
     provider: ConnectorProvider,
