@@ -3336,7 +3336,7 @@ async fn cmd_record_observation(
                 payload.action_id,
                 cmd_clone.project_id,
                 allowed.as_ref(),
-                false,
+                true,
             )?;
             let cas_live: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM object_records WHERE object_hash = ?1 AND state = 'live')",
@@ -3385,6 +3385,12 @@ async fn cmd_record_observation(
                 }
                 None => (F008ObsValidation::None, None),
             };
+            enforce_target_project_visibility(
+                proj,
+                cmd_clone.project_id,
+                allowed.as_ref(),
+                "ancrage hors périmètre projet",
+            )?;
             Ok(ObsPrep::Ready {
                 obs_uuid: derive_uuid(cmd_clone.command_id.as_uuid(), "observation-evidence"),
                 resolved_project: proj,
@@ -3469,7 +3475,7 @@ async fn cmd_record_observation(
                 payload.action_id,
                 cmd_clone.project_id,
                 allowed.as_ref(),
-                false,
+                true,
             )?;
             if let Some((ref doc_action_id, ref binding_id, kind_label)) = pre_dispatch_anchor {
                 verify_f008_obs_action_or_pre_dispatch_seal_conn(
@@ -3481,6 +3487,12 @@ async fn cmd_record_observation(
                     kind_label,
                 )?;
             }
+            enforce_target_project_visibility(
+                tx_proj,
+                cmd_clone.project_id,
+                allowed.as_ref(),
+                "ancrage hors périmètre projet",
+            )?;
             if let Some(ref handle) = staged_tx {
                 let _ = tx_publish_cas_handle(
                     tx,

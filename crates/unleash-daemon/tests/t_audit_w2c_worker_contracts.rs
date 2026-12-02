@@ -3113,10 +3113,7 @@ async fn t_audit_w2c_09_closes_omitted_run_anchor_cross_run_mix_and_mixed_on_unk
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         let tx = conn.unchecked_transaction().unwrap();
-        let (mission_id, wf_ver_id, bundle_hash, agent_id, sess_id, trig_ev, manifest_id): (
-            String,
-            String,
-            String,
+        let (mission_id, wf_ver_id, bundle_hash, trig_ev): (
             String,
             String,
             String,
@@ -3124,22 +3121,12 @@ async fn t_audit_w2c_09_closes_omitted_run_anchor_cross_run_mix_and_mixed_on_unk
         ) = tx
             .query_row(
                 "SELECT wr.mission_id, wr.workflow_version_id, wr.effective_bundle_hash,
-                        i.agent_id, i.session_id, i.trigger_event_id, i.context_manifest_id
+                        i.trigger_event_id
                    FROM workflow_runs wr
                    JOIN invocations i ON i.run_id = wr.run_id
                   WHERE wr.run_id = ?1 LIMIT 1",
                 [RUN.to_string()],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
         let proj_id: String = tx
@@ -3149,6 +3136,9 @@ async fn t_audit_w2c_09_closes_omitted_run_anchor_cross_run_mix_and_mixed_on_unk
                 |r| r.get(0),
             )
             .unwrap();
+        let agent_b = Uuid::from_u128(0x9902_0020).to_string();
+        let sess_b = Uuid::from_u128(0x9902_0021).to_string();
+        let manifest_b = format!("manifest-{}", Uuid::from_u128(0x9902_0022));
         let empty_hash = Sha256Digest::from_bytes(b"{}").as_prefixed_str();
         tx.execute(
             "INSERT INTO workflow_runs(
@@ -3159,6 +3149,26 @@ async fn t_audit_w2c_09_closes_omitted_run_anchor_cross_run_mix_and_mixed_on_unk
         )
         .unwrap();
         tx.execute(
+            "INSERT INTO agents(agent_id, level, organization_parent_id, created_by_agent_id, project_id, state, revision)
+             VALUES(?1, 'N', NULL, NULL, ?2, 'active', 1)",
+            rusqlite::params![agent_b, proj_id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO sessions(session_id, agent_id, head_manifest_id, revision, state, created_at_ms)
+             VALUES(?1, ?2, ?3, 1, 'open', 1700000000000)",
+            rusqlite::params![sess_b, agent_b, manifest_b],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO context_manifests(
+                manifest_id, session_id, parent_manifest_id, base_session_revision,
+                content_hash, schema_version, created_at_ms
+             ) VALUES(?1, ?2, NULL, 0, ?3, 1, 1700000000000)",
+            rusqlite::params![manifest_b, sess_b, empty_hash],
+        )
+        .unwrap();
+        tx.execute(
             "INSERT INTO invocations(
                 invocation_id, agent_id, session_id, parent_invocation_id, trigger_event_id,
                 task_id, run_id, step_id, effective_bundle_hash, context_manifest_id,
@@ -3166,12 +3176,12 @@ async fn t_audit_w2c_09_closes_omitted_run_anchor_cross_run_mix_and_mixed_on_unk
              ) VALUES(?1, ?2, ?3, NULL, ?4, NULL, ?5, NULL, ?6, ?7, 'running', NULL, 'work', 1, 1700000000000)",
             rusqlite::params![
                 inv_b.to_string(),
-                agent_id,
-                sess_id,
+                agent_b,
+                sess_b,
                 trig_ev,
                 run_b.to_string(),
                 bundle_hash,
-                manifest_id
+                manifest_b
             ],
         )
         .unwrap();
