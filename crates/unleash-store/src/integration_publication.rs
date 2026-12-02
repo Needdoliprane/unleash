@@ -30,7 +30,7 @@ use unleash_protocol::{
 };
 use uuid::Uuid;
 
-use crate::commands::{ensure_command_write_mode, read_daemon_state_tx};
+use crate::commands::{ensure_command_write_mode, read_daemon_state_conn, read_daemon_state_tx};
 use crate::integration_candidates::{
     IntegrationCandidateId, IntegrationCandidateRecord, IntegrationTargetPrecondition,
     read_integration_candidate_conn,
@@ -559,7 +559,7 @@ impl UnleashStore {
         validate_non_empty(&request.retention_policy, "retention_policy")?;
         let req_owned = request.clone();
         self.read_snapshot(move |conn, _| {
-            let daemon = read_daemon_state_tx(conn)?;
+            let daemon = read_daemon_state_conn(conn)?;
             if req_owned.command.authority_generation != daemon.authority_generation {
                 return Err(StoreError::StaleAuthorityGeneration {
                     expected: daemon.authority_generation,
@@ -2342,6 +2342,7 @@ mod serde_opt_candidate_id {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::knowledge_index::WorkspaceState;
     use unleash_testkit::local_test_dir;
 
     fn seed_worktree_store(name: &str) -> (tempfile::TempDir, UnleashStore, ProjectId, WorktreeId) {
@@ -2429,7 +2430,7 @@ mod tests {
         assert_eq!(proj.worktree.state, "needs_reconciliation");
         assert_eq!(proj.worktree.revision, Revision::new(2));
         let ws = store.get_workspace("ws-git03").unwrap();
-        assert_eq!(ws.state, crate::WorkspaceState::Active);
+        assert_eq!(ws.state, WorkspaceState::Active);
 
         // Next call must see needs_reconciliation and refuse with GitOutcomeUnknown.
         let retry_req = RetireWorktreeRequest {
@@ -2495,7 +2496,7 @@ mod tests {
         assert_eq!(retired.retired_workspace_ids, vec!["ws-git03".to_owned()]);
 
         let ws = store.get_workspace("ws-git03").unwrap();
-        assert_eq!(ws.state, crate::WorkspaceState::Retired);
+        assert_eq!(ws.state, WorkspaceState::Retired);
 
         // Idempotent replay with a new request_id still resolves the same receipt_id.
         let mut replay_req = req;

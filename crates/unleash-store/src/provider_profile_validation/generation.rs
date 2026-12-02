@@ -182,7 +182,7 @@ mod tests {
             actor_id: ActorId::new("user:test").unwrap(),
             principal_id: ActorId::new("profile-user").unwrap(),
             project_id: None,
-            authority_generation: AuthorityGeneration::INITIAL,
+            authority_generation: AuthorityGeneration::from_u128(0xf012_4007),
             daemon_epoch: DaemonEpoch::INITIAL,
             action_id,
             model_call_id: ModelCallId::from_u128(0xf012_4005),
