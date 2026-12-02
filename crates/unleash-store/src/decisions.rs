@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unleash_domain::{
     ActionId, ActorId, AgentId, AgentLevel, AgentState, AuthorityGeneration, CommandId, DaemonMode,
-    GoalId, InvocationId, MissionId, ModelPolicy, ProjectId, ReceiptId, RequestId, Revision,
-    Sequence, Sha256Digest, TimestampMs,
+    GoalId, InvocationId, MissionId, ProjectId, ReceiptId, RequestId, Revision, Sequence,
+    Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, EventCursor, ReasonCode, ReceiptState, Sensitivity,
@@ -3373,7 +3373,7 @@ impl UnleashStore {
     pub fn record_decision_chain_turn_outcome_with(
         &self,
         req: DecisionChainTurnOutcomeRequest,
-        policy: &dyn DecisionProgressPolicyPort,
+        policy: &'static dyn DecisionProgressPolicyPort,
     ) -> Result<(DecisionChainRecord, EventCursor), StoreError> {
         let config = self.config().clone();
         let (record, finish_cursor, _) =
@@ -3399,7 +3399,7 @@ impl UnleashStore {
     pub fn settle_completed_control_wakeup_invocation_with(
         &self,
         invocation_id: InvocationId,
-        policy: &dyn DecisionProgressPolicyPort,
+        policy: &'static dyn DecisionProgressPolicyPort,
     ) -> Result<Option<(EventCursor, usize)>, StoreError> {
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
@@ -3454,7 +3454,7 @@ impl UnleashStore {
     pub fn settle_failed_control_wakeup_invocation_with(
         &self,
         invocation_id: InvocationId,
-        policy: &dyn DecisionProgressPolicyPort,
+        policy: &'static dyn DecisionProgressPolicyPort,
     ) -> Result<Option<(EventCursor, usize)>, StoreError> {
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now_ms| {
@@ -3522,7 +3522,7 @@ impl UnleashStore {
         progress_cursor: EventCursor,
         kind: DecisionChainProgressKind,
         reason: &str,
-        policy: &dyn DecisionProgressPolicyPort,
+        policy: &'static dyn DecisionProgressPolicyPort,
     ) -> Result<Vec<EventCursor>, StoreError> {
         let sk = subject_kind.to_owned();
         let sid = subject_id.to_owned();
@@ -3714,7 +3714,7 @@ impl UnleashStore {
     /// Retourne [`StoreError`] si l'état ou le stockage est incohérent.
     pub fn consume_pending_manager_wakeups_with(
         &self,
-        policy: &dyn DecisionProgressPolicyPort,
+        policy: &'static dyn DecisionProgressPolicyPort,
     ) -> Result<ManagerWakeupBatchSummary, StoreError> {
         let (has_work, needs_cas): (bool, bool) = self.read_snapshot(|conn, _| {
             let pending_msgs = load_pending_messages_tx(conn)?;

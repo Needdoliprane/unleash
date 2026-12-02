@@ -408,7 +408,7 @@ pub(crate) fn commit_tx(
 
 #[cfg(test)]
 mod tests {
-    use unleash_domain::{ActorId, AuthorityGeneration, CommandId, RequestId};
+    use unleash_domain::{ActorId, CommandId, RequestId};
     use unleash_protocol::ProtocolVersion;
     use unleash_testkit::local_test_dir;
     use uuid::Uuid;
