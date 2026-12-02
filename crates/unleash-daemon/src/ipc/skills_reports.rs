@@ -9028,7 +9028,11 @@ fn verify_f008_obs_action_or_pre_dispatch_seal_conn(
             ),
         });
     }
-    let daemon = read_daemon_state_conn(conn)?;
+    let stream_id: String = conn.query_row(
+        "SELECT stream_id FROM daemon_state WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
     let run_str = rid.to_string();
     let mut stmt = conn.prepare(
         "SELECT payload_json
@@ -9040,10 +9044,9 @@ fn verify_f008_obs_action_or_pre_dispatch_seal_conn(
           ORDER BY sequence DESC",
     )?;
     let rows = stmt
-        .query_map(
-            params![daemon.stream_id.to_string(), run_str, doc_binding_id],
-            |r| r.get::<_, String>(0),
-        )?
+        .query_map(params![stream_id, run_str, doc_binding_id], |r| {
+            r.get::<_, String>(0)
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     for ev_json in rows {
         if check_pre_dispatch_seal_event_match_conn(
@@ -9978,7 +9981,7 @@ fn obs_doc_matches_binding_scope(
     artifacts_dir: &Path,
     hash_str: &str,
     scope_binding_ids: &BTreeSet<String>,
-    scope_exp_refs: &BTreeSet<ExactRef>,
+    scope_exp_refs: &[ExactRef],
 ) -> bool {
     let Ok(digest) = hash_str.parse::<Sha256Digest>() else {
         return false;
@@ -10020,7 +10023,7 @@ fn load_unbound_binding_obs_conn(
     stream_str: &str,
     linked_ev_ids: &BTreeSet<String>,
     scope_binding_ids: &BTreeSet<String>,
-    scope_exp_refs: &BTreeSet<ExactRef>,
+    scope_exp_refs: &[ExactRef],
     seen_obs: &mut BTreeSet<String>,
     pool: &mut TruthEvidencePool,
 ) -> Result<(), StoreError> {
@@ -10133,7 +10136,7 @@ fn load_truth_pool_conn(
     }
     let mut scope_binding_ids = mentioned_bindings;
     scope_binding_ids.extend(pool.bindings.keys().cloned());
-    let scope_exp_refs: BTreeSet<ExactRef> = pool
+    let scope_exp_refs: Vec<ExactRef> = pool
         .bindings
         .values()
         .map(|b| b.expectation_ref.clone())
