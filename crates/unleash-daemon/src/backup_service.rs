@@ -265,6 +265,14 @@ fn run_scheduled_backup_blocking(
             None,
         ));
     }
+    if plan.daemon_mode == DaemonMode::Ready
+        && let Err(err) = store.reconcile_pending_backup_cleanups()
+    {
+        tracing::warn!(
+            error = %err,
+            "Échec de la reprise des nettoyages de sauvegarde en attente (`W1-B`)"
+        );
+    }
     let Some(tier) = plan.due_tier else {
         return Ok((
             ScheduledBackupTickOutcome::NotDue {

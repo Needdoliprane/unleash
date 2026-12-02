@@ -1257,6 +1257,30 @@ pub struct GuidedSetupDraftProjection {
     pub created_at_ms: i64,
     /// Horodatage UTC de dernière sauvegarde (millisecondes).
     pub saved_at_ms: i64,
+    /// Intitulé métier de l'objectif persisté dans le document CAS (`S-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// Critères explicites de fin persistés dans le document CAS (`S-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_criteria: Option<Vec<String>>,
+    /// Sources sélectionnées persistées dans le document CAS (`S-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
+    /// Paramètres structurés du gabarit persistés dans le document CAS (`S-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    /// Politique modèle persistée (`forbidden` ou `allowed_bounded`, `S-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_policy: Option<String>,
+    /// Référence optionnelle de profil fournisseur (`S-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_profile_ref: Option<String>,
+    /// Plafond budgétaire optionnel en micro-unités (`S-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_micros: Option<u64>,
+    /// Références de politiques et permissions retenues (`S-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_refs: Option<Vec<String>>,
 }
 
 /// Requête fermée `GetGuidedSetupValidation` (F004).

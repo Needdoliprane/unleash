@@ -73,10 +73,9 @@ use unleash_store::decisions::{
 };
 use unleash_store::guided_setup::{
     ApplyGuidedSetupRequest, CreateGuidedSetupDraftRequest, GuidedModelPolicy, GuidedSetupDocument,
-    GuidedSetupDraftDetail, GuidedSetupDraftRecord, GuidedSetupValidationRecord,
-    GuidedTemplateDescriptor, GuidedValidationStatus,
-    ListGuidedTemplatesQuery as StoreListGuidedTemplatesQuery, SaveGuidedSetupDraftRequest,
-    SetupPreview, ValidateGuidedSetupRequest,
+    GuidedSetupDraftDetail, GuidedSetupValidationRecord, GuidedTemplateDescriptor,
+    GuidedValidationStatus, ListGuidedTemplatesQuery as StoreListGuidedTemplatesQuery,
+    SaveGuidedSetupDraftRequest, SetupPreview, ValidateGuidedSetupRequest,
 };
 use unleash_store::knowledge_index::{
     DependencyEdgeRecord, DependencyEdgeState, KnowledgeCommandContext,
@@ -2054,7 +2053,9 @@ fn project_guided_template(d: GuidedTemplateDescriptor) -> GuidedTemplateProject
     }
 }
 
-fn project_guided_draft(rec: GuidedSetupDraftRecord) -> GuidedSetupDraftProjection {
+fn project_guided_draft(detail: GuidedSetupDraftDetail) -> GuidedSetupDraftProjection {
+    let rec = detail.draft;
+    let doc = detail.document;
     GuidedSetupDraftProjection {
         draft_id: rec.draft_id.to_string(),
         name: rec.name,
@@ -2069,6 +2070,14 @@ fn project_guided_draft(rec: GuidedSetupDraftRecord) -> GuidedSetupDraftProjecti
         created_by_actor: rec.created_by_actor,
         created_at_ms: rec.created_at_ms.as_i64(),
         saved_at_ms: rec.saved_at_ms.as_i64(),
+        goal: Some(doc.goal_title),
+        completion_criteria: Some(doc.goal_criteria),
+        sources: Some(doc.sources),
+        parameters: Some(doc.parameters),
+        model_policy: Some(doc.model_policy.as_str().to_owned()),
+        provider_profile_ref: doc.provider_profile_ref,
+        budget_micros: doc.budget_limit_micros,
+        policy_refs: Some(doc.policy_refs),
     }
 }
 
@@ -3486,7 +3495,7 @@ async fn query_get_guided_setup_draft(
             ));
         }
         Ok(SnapshotProjection {
-            value: project_guided_draft(proj.value.draft),
+            value: project_guided_draft(proj.value),
             cursor: proj.cursor,
         })
     })

@@ -145,7 +145,7 @@ CREATE TABLE automation_versions (
 
 CREATE TABLE backup_jobs (
     backup_id TEXT PRIMARY KEY,
-    state TEXT NOT NULL CHECK (state IN ('preparing', 'copying', 'verifying', 'complete', 'aborted')),
+    state TEXT NOT NULL CHECK (state IN ('preparing', 'copying', 'verifying', 'complete', 'cleanup_pending', 'aborted')),
     source_authority_generation TEXT NOT NULL,
     snapshot_stream_id TEXT,
     snapshot_sequence INTEGER,

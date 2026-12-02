@@ -720,7 +720,7 @@ sys.exit(0)
 
             // Drain has NOT been signaled (`*draining.borrow_and_update() == false`), yet EOF must immediately reconcile!
             assert!(!*draining.borrow_and_update());
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             let unit_id = admission.unit.id().to_string();
             loop {
                 let store_ref = Arc::clone(&store);

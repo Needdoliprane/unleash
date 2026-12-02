@@ -2699,6 +2699,25 @@ impl UnleashStore {
         execute_restore_backup(&req, &target_config)
     }
 
+    /// Reprend le nettoyage physique des sauvegardes marquées `cleanup_pending` après échec de rotation (`W1-B`).
+    ///
+    /// Ne supprime une ligne de `backup_jobs` qu'une fois son répertoire réellement retiré du disque.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] en cas d'erreur de transaction `SQLite`.
+    pub fn reconcile_pending_backup_cleanups(&self) -> Result<usize, StoreError> {
+        let backups_dir = self.config.backups_dir.clone();
+        let fault_injector = Arc::clone(&self.config.fault_injector);
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+            crate::backup::reconcile_pending_backup_cleanups_tx(
+                tx,
+                &backups_dir,
+                None,
+                fault_injector.as_ref(),
+            )
+        })
+    }
+
     /// Liste les jobs enregistrés dans `backup_jobs` triés chronologiquement.
     ///
     /// # Errors

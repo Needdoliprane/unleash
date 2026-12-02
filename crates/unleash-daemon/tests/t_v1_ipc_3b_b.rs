@@ -2711,6 +2711,17 @@ async fn t_3b_b_guided_setup_8_operations_end_to_end() {
     .await;
     assert_eq!(d_v2.revision, 2);
     assert_ne!(d_v2.content_hash, d_v1.content_hash);
+    // S-01 : le document CAS persisté est projeté pour permettre la reprise à froid inter-clients
+    assert_eq!(d_v2.goal.as_deref(), Some("Reconcile Q4 bank and ERP CSVs"));
+    assert_eq!(
+        d_v2.completion_criteria.as_deref(),
+        Some(&["exact diff report produced".to_owned(), "zero discrepancies".to_owned()][..])
+    );
+    assert_eq!(
+        d_v2.sources.as_deref(),
+        Some(&["file:bank_q4.csv".to_owned(), "file:erp_q4.csv".to_owned()][..])
+    );
+    assert_eq!(d_v2.model_policy.as_deref(), Some("forbidden"));
 
     // 4. GetSetupPreview & ApplyGuidedSetup before validation -> ValidationMissing
     let (_, preview): (_, SetupPreviewProjection) = send_query(

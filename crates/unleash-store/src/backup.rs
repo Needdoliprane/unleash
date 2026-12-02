@@ -64,6 +64,8 @@ pub enum BackupJobState {
     Verifying,
     /// Sauvegarde vérifiée, manifeste synchronisé, complète.
     Complete,
+    /// Sauvegarde expirée par rotation dont le retrait physique a échoué et reste à reprendre (`W1-B`).
+    CleanupPending,
     /// Sauvegarde abandonnée proprement.
     Aborted,
 }
@@ -366,12 +368,86 @@ fn copy_and_verify_backup_objects(
     Ok(())
 }
 
+fn remove_backup_dir_for_rotation(
+    path: &Path,
+    fault_injector: &dyn crate::config::StorageFaultInjector,
+) -> Result<(), String> {
+    if let Err(err) =
+        crate::config::check_injected_fault(fault_injector, crate::config::FaultTarget::BackupRotationUnlink)
+    {
+        return Err(err.to_string());
+    }
+    fs::remove_dir_all(path).map_err(|err| err.to_string())
+}
+
+pub(crate) fn reconcile_pending_backup_cleanups_tx(
+    tx: &rusqlite::Transaction<'_>,
+    backups_dir: &Path,
+    exclude_dest: Option<&Path>,
+    fault_injector: &dyn crate::config::StorageFaultInjector,
+) -> Result<usize, StoreError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT backup_id, destination_path
+             FROM backup_jobs
+             WHERE state = 'cleanup_pending'
+             ORDER BY created_at_ms ASC, rowid ASC",
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(StoreError::from_rusqlite)?;
+    let mut pending = Vec::new();
+    for item in rows {
+        pending.push(item.map_err(StoreError::from_rusqlite)?);
+    }
+    drop(stmt);
+
+    let mut cleaned = 0_usize;
+    for (old_id, old_dest_opt) in pending {
+        let mut removed = true;
+        if let Some(old_dest) = old_dest_opt {
+            let p = PathBuf::from(old_dest);
+            if exclude_dest.is_some_and(|cur| cur == p.as_path()) {
+                continue;
+            }
+            if p.starts_with(backups_dir) && p.exists() {
+                if let Err(err) = remove_backup_dir_for_rotation(&p, fault_injector) {
+                    tracing::warn!(
+                        backup_id = %old_id,
+                        path = %p.display(),
+                        error = %err,
+                        "Reprise nettoyage sauvegarde en échec : entrée conservée en cleanup_pending"
+                    );
+                    removed = false;
+                }
+            }
+        }
+        if removed {
+            tx.execute("DELETE FROM backup_jobs WHERE backup_id = ?1", [&old_id])
+                .map_err(StoreError::from_rusqlite)?;
+            cleaned += 1;
+        }
+    }
+    Ok(cleaned)
+}
+
 fn apply_q12_rotation(
     tx: &rusqlite::Transaction<'_>,
     backups_dir: &Path,
     current_dest: &Path,
     tier: BackupRetentionTier,
+    fault_injector: &dyn crate::config::StorageFaultInjector,
 ) -> Result<(), StoreError> {
+    let _ = reconcile_pending_backup_cleanups_tx(
+        tx,
+        backups_dir,
+        Some(current_dest),
+        fault_injector,
+    )?;
+
     let keep = match tier {
         BackupRetentionTier::Daily => 7_usize,
         BackupRetentionTier::Weekly => 4_usize,
@@ -399,13 +475,30 @@ fn apply_q12_rotation(
     drop(stmt);
 
     for (old_id, old_dest_opt) in all.into_iter().skip(keep) {
-        tx.execute("DELETE FROM backup_jobs WHERE backup_id = ?1", [&old_id])
-            .map_err(StoreError::from_rusqlite)?;
+        let mut removed = true;
         if let Some(old_dest) = old_dest_opt {
             let p = PathBuf::from(old_dest);
             if p != current_dest && p.starts_with(backups_dir) && p.exists() {
-                let _ = fs::remove_dir_all(&p);
+                if let Err(err) = remove_backup_dir_for_rotation(&p, fault_injector) {
+                    tracing::warn!(
+                        backup_id = %old_id,
+                        path = %p.display(),
+                        error = %err,
+                        "Échec suppression physique lors de la rotation Q-12 : passage en cleanup_pending"
+                    );
+                    removed = false;
+                }
             }
+        }
+        if removed {
+            tx.execute("DELETE FROM backup_jobs WHERE backup_id = ?1", [&old_id])
+                .map_err(StoreError::from_rusqlite)?;
+        } else {
+            tx.execute(
+                "UPDATE backup_jobs SET state = 'cleanup_pending', revision = revision + 1 WHERE backup_id = ?1",
+                [&old_id],
+            )
+            .map_err(StoreError::from_rusqlite)?;
         }
     }
     Ok(())
@@ -879,6 +972,7 @@ fn continue_backup_from_barrier(
     let manifest_json = serde_json::to_string(&manifest)?;
 
     let backups_root = config.backups_dir.clone();
+    let fault_injector = Arc::clone(&config.fault_injector);
     let dest_owned = req.destination_dir.clone();
     let tier = req.retention_tier;
     let bkp_id_f = backup_id_str;
@@ -906,7 +1000,9 @@ fn continue_backup_from_barrier(
         }
 
         // Le chemin réservé M1 est Manual ; aucune I/O de rotation n'entre dans sa transaction.
-        if reserved.is_none() {apply_q12_rotation(tx, &backups_root, &dest_owned, tier)?;}
+        if reserved.is_none() {
+            apply_q12_rotation(tx, &backups_root, &dest_owned, tier, fault_injector.as_ref())?;
+        }
         Ok(())
     })?;
     cutpoints.hit(StoreCutpoint::C11fAfterBackupJobCommit)?;

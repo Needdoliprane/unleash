@@ -1374,3 +1374,114 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn w1_b_rotation_unlink_failure_marks_cleanup_pending_and_resumes_after_reopen() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use unleash_store::{FaultTarget, InjectedStorageFault, StorageFaultInjector};
+
+    struct RotationUnlinkFault(AtomicBool);
+    impl StorageFaultInjector for RotationUnlinkFault {
+        fn next_fault(&self, target: FaultTarget) -> Option<InjectedStorageFault> {
+            if target == FaultTarget::BackupRotationUnlink && self.0.load(Ordering::Acquire) {
+                Some(InjectedStorageFault::IoErr)
+            } else {
+                None
+            }
+        }
+    }
+
+    let dir = local_test_dir("w1-b-backup-cleanup-pending").unwrap();
+    let clock = Arc::new(FakeClock::new(1_764_600_000_000));
+    let fault = Arc::new(RotationUnlinkFault(AtomicBool::new(false)));
+    let make_cfg = || {
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.clock = Arc::clone(&clock) as Arc<dyn ClockPort>;
+        cfg.fault_injector = Arc::clone(&fault) as Arc<dyn StorageFaultInjector>;
+        cfg
+    };
+    let store = UnleashStore::open(make_cfg()).unwrap();
+
+    // 7 sauvegardes quotidiennes nominales.
+    let mut dirs = Vec::new();
+    for d in 0..7 {
+        clock.advance(Duration::from_secs(60));
+        let dest = dir.path().join(format!("backups/daily-{d}"));
+        store
+            .prepare_backup(PrepareBackupRequest {
+                destination_dir: dest.clone(),
+                retention_tier: BackupRetentionTier::Daily,
+                coverage: "db_and_objects".to_owned(),
+            })
+            .unwrap();
+        dirs.push(dest);
+    }
+
+    // Active l'échec d'unlink lors de la rotation (`W1-B`).
+    let oldest_dir = dirs[0].clone();
+    assert!(oldest_dir.join("db.sqlite").exists());
+    fault.0.store(true, Ordering::Release);
+
+    // Une 8e sauvegarde déclenche la rotation : `daily-0` ne doit PAS disparaître du catalogue
+    // tant que `db.sqlite` reste sur disque, et doit passer en `cleanup_pending`.
+    clock.advance(Duration::from_secs(60));
+    let dest7 = dir.path().join("backups/daily-7");
+    store
+        .prepare_backup(PrepareBackupRequest {
+            destination_dir: dest7,
+            retention_tier: BackupRetentionTier::Daily,
+            coverage: "db_and_objects".to_owned(),
+        })
+        .unwrap();
+
+    assert!(
+        oldest_dir.join("db.sqlite").exists(),
+        "db.sqlite doit encore exister après échec de suppression"
+    );
+    let jobs_after_fail = store.list_backup_jobs().unwrap();
+    let pending: Vec<_> = jobs_after_fail
+        .iter()
+        .filter(|j| j.state == "cleanup_pending")
+        .collect();
+    assert_eq!(pending.len(), 1, "daily-0 doit être visible en cleanup_pending");
+    assert_eq!(
+        pending[0].destination_path.as_deref(),
+        Some(oldest_dir.as_path())
+    );
+    assert_eq!(
+        jobs_after_fail
+            .iter()
+            .filter(|j| j.state == "complete")
+            .count(),
+        7
+    );
+
+    // Simule un redémarrage complet du store : `cleanup_pending` reste visible.
+    drop(store);
+    let reopened = UnleashStore::open(make_cfg()).unwrap();
+    assert_eq!(
+        reopened
+            .list_backup_jobs()
+            .unwrap()
+            .iter()
+            .filter(|j| j.state == "cleanup_pending")
+            .count(),
+        1
+    );
+
+    // Restaure la suppression : `reconcile_pending_backup_cleanups` supprime le dossier ET la ligne.
+    fault.0.store(false, Ordering::Release);
+    let cleaned = reopened.reconcile_pending_backup_cleanups().unwrap();
+    assert_eq!(cleaned, 1);
+    assert!(
+        !oldest_dir.exists(),
+        "daily-0 doit être supprimé physiquement après reprise"
+    );
+    let final_jobs = reopened.list_backup_jobs().unwrap();
+    assert_eq!(final_jobs.len(), 7);
+    assert!(final_jobs.iter().all(|j| j.state == "complete"));
+    for job in &final_jobs {
+        let path = job.destination_path.as_ref().unwrap();
+        assert!(path.join("db.sqlite").exists());
+    }
+}

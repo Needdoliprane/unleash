@@ -1172,7 +1172,7 @@ pub(crate) fn tx_execute_retention_purge(
             .prepare(
                 "SELECT backup_id, retention_tier, destination_path, created_at_ms
                  FROM backup_jobs
-                 WHERE state = 'complete'
+                 WHERE state IN ('complete', 'cleanup_pending')
                  ORDER BY created_at_ms DESC, backup_id ASC",
             )
             .map_err(StoreError::from_rusqlite)?;

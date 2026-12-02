@@ -45,7 +45,7 @@ use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_c
 
 mod sequence;
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const CHANNEL_CLOSE_EXIT_GRACE: Duration = Duration::from_millis(200);
 
 /// Issue de la surveillance du canal de sortie privé d'un worker actif (`FUN-007`).

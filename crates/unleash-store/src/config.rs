@@ -276,6 +276,8 @@ pub enum FaultTarget {
     ObjectUnlink,
     /// Après unlink (même déjà absent), avant synchronisation durable du répertoire parent.
     ObjectDeletionSync,
+    /// Pendant le retrait physique d'une sauvegarde expirée par rotation Q-12 (`W1-B`).
+    BackupRotationUnlink,
 }
 
 /// Injecteur de pannes de stockage pour les tests de robustesse.

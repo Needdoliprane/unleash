@@ -475,7 +475,7 @@ SOFTWARE.
   - phf_shared 0.11.3 | pkg:cargo/phf_shared@0.11.3 | sha256:67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5
   - phf_shared 0.13.1 | pkg:cargo/phf_shared@0.13.1 | sha256:e57fef6bc5981e38c2ce2d63bfa546861309f875b8a75f092d1d54ae2d64f266
   - phf_shared 0.14.0 | pkg:cargo/phf_shared@0.14.0 | sha256:c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89
-  - pin-project-lite 0.2.17 | pkg:cargo/pin-project-lite@0.2.17 | sha256:a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd
+  - pin-project-lite 0.2.19 | pkg:cargo/pin-project-lite@0.2.19 | sha256:f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe
   - pkg-config 0.3.34 | pkg:cargo/pkg-config@0.3.34 | sha256:f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548
   - plist 1.10.4 | pkg:cargo/plist@1.10.4 | sha256:d86a77b7d9cdebd9643c180c158748db7d894b24a3935ed4b5843e698ae086eb
   - png 0.18.1 | pkg:cargo/png@0.18.1 | sha256:60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61
