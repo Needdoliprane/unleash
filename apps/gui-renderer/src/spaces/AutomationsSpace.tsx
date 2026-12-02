@@ -535,8 +535,7 @@ export function AutomationsSpace({
 
   const applySnapshotToForm = useCallback(
     (snap: GuidedDraftFormSnapshot, verifiedValidation: ValidationReportSummary | null) => {
-      const proofsVerified =
-        verifiedValidation?.status === "valid" && snap.validationId !== null;
+      const proofsVerified = verifiedValidation?.status === "valid" && snap.validationId !== null;
       const retainedValidationId = proofsVerified ? snap.validationId : null;
       const retainedPreviewDigest = proofsVerified ? snap.previewDigest : null;
       activeDraftIdRef.current = snap.draftId;
@@ -651,8 +650,7 @@ export function AutomationsSpace({
           : (cached?.templateId ?? fallbackTpl);
         const defaults = defaultFieldsForTemplate(resolvedTemplate);
 
-        const serverGoal =
-          readOptionalString(rec, "goal") ?? cached?.goalText ?? defaults.goalText;
+        const serverGoal = readOptionalString(rec, "goal") ?? cached?.goalText ?? defaults.goalText;
         const serverCriteria =
           stringListField(rec, "completion_criteria") ??
           cached?.completionCriteriaText ??
@@ -675,9 +673,7 @@ export function AutomationsSpace({
             ? String(serverBudget)
             : (cached?.budgetMicrosText ?? defaults.budgetMicrosText);
         const serverPolicyRefs =
-          stringListField(rec, "policy_refs") ??
-          cached?.policyRefsText ??
-          defaults.policyRefsText;
+          stringListField(rec, "policy_refs") ?? cached?.policyRefsText ?? defaults.policyRefsText;
 
         const sameRevision = cached === null ? true : cached.revision === rev;
         const sameHash =
@@ -719,7 +715,7 @@ export function AutomationsSpace({
               resolvedValidationId = decodedVal.validationId;
               resolvedValidationReport = decodedVal.report;
               const candidateDigest =
-                readOptionalString(rec, "preview_hash") ?? (cached?.previewDigest ?? null);
+                readOptionalString(rec, "preview_hash") ?? cached?.previewDigest ?? null;
               if (
                 candidateDigest !== null &&
                 (!decodedVal.previewDigest || candidateDigest === decodedVal.previewDigest)

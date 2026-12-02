@@ -971,7 +971,9 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     const draftsRegion = await screen.findByRole("region", {
       name: /Tâches et approbations en attente/i,
     });
-    const resumeButtons = await within(draftsRegion).findAllByRole("button", { name: /Reprendre/i });
+    const resumeButtons = await within(draftsRegion).findAllByRole("button", {
+      name: /Reprendre/i,
+    });
     expect(resumeButtons).toHaveLength(2);
 
     // 1. Reprendre Draft A -> lit validation_id réel via GetGuidedSetupValidation (jamais validation_receipt_id!)
@@ -1016,7 +1018,9 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     expect(screen.getByLabelText(/Objectif du setup guidé/i)).toHaveValue("");
     await user.click(screen.getByRole("button", { name: /Étape 2/i }));
     expect(screen.getByLabelText(/Sources/i)).toHaveValue("");
-    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/Validation requise/i);
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(
+      /Validation requise/i,
+    );
     expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/Aperçu requis/i);
 
     // 3. Reprise Draft A avec content_hash périmé sur GetGuidedSetupValidation : efface validation/preview et bloque Apply
@@ -1031,7 +1035,9 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     });
     expect(screen.getByTestId("guided-draft-status-strip")).not.toHaveTextContent(VALIDATION_ID_1);
     expect(screen.getByTestId("guided-draft-status-strip")).not.toHaveTextContent(DIGEST_1);
-    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/Validation requise/i);
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(
+      /Validation requise/i,
+    );
     await user.click(screen.getByRole("button", { name: /Étape 5/i }));
     expect(screen.getByRole("button", { name: /Appliquer la préparation/i })).toBeDisabled();
   });
@@ -1304,13 +1310,18 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     await user.selectOptions(screen.getByLabelText(/Mode AI-Guard/i), "guard_optional");
     await user.selectOptions(transportSelect, "https_tls");
     await user.type(screen.getByLabelText(/Endpoint AI-Guard/i), "https://guard.local:8443");
-    await user.selectOptions(screen.getByLabelText(/Référence secret AI-Guard/i), "sec-guard-token");
+    await user.selectOptions(
+      screen.getByLabelText(/Référence secret AI-Guard/i),
+      "sec-guard-token",
+    );
     await user.type(
       screen.getByLabelText(/Politique de repli AI-Guard/i),
       "policy.local.fallback.v1",
     );
 
-    await user.click(screen.getByRole("button", { name: /Configurer AI-Guard \(ConfigureGuard\)/i }));
+    await user.click(
+      screen.getByRole("button", { name: /Configurer AI-Guard \(ConfigureGuard\)/i }),
+    );
     await waitFor(() => {
       expect(transport.commands("ConfigureGuard")).toHaveLength(1);
     });
@@ -1337,7 +1348,9 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
       screen.getByLabelText(/Profil mapping AI-Guard/i),
       "unleash.guard_mapping.approval_v1",
     );
-    await user.click(screen.getByRole("button", { name: /Configurer AI-Guard \(ConfigureGuard\)/i }));
+    await user.click(
+      screen.getByRole("button", { name: /Configurer AI-Guard \(ConfigureGuard\)/i }),
+    );
     await waitFor(() => {
       expect(transport.commands("ConfigureGuard")).toHaveLength(2);
     });
@@ -1428,7 +1441,9 @@ describe("Correctifs Audit UX GUI (V1-00..V1-09, S-01..S-03)", () => {
     await user.selectOptions(screen.getByLabelText(/Fournisseur documentaire/i), "notion");
     const secretSelect = screen.getByLabelText(/Référence secret \(Notion\)/i);
     expect(within(secretSelect).queryByRole("option", { name: /sec-openai-only/ })).toBeNull();
-    expect(within(secretSelect).getByRole("option", { name: /sec-notion-new/ })).toBeInTheDocument();
+    expect(
+      within(secretSelect).getByRole("option", { name: /sec-notion-new/ }),
+    ).toBeInTheDocument();
 
     await user.selectOptions(secretSelect, "sec-notion-new");
     await user.click(screen.getByRole("button", { name: /Connecter avec référence de secret/i }));
