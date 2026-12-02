@@ -370,7 +370,7 @@ fn t_junit_xml_parser_rejects_oversized_deep_and_mismatched_summaries() {
     }
     deep_xml.push_str("</testsuites>");
     let deep = parse_test_report("parser.junit-xml", 1, deep_xml.as_bytes());
-    assert_ne!(deep.parse_state, ParseState::Complete);
+    assert_eq!(deep.parse_state, ParseState::Unavailable);
     assert!(deep.counts.is_none());
 
     let mismatch_xml = br#"<testsuite name="x" tests="3" failures="0">
@@ -379,6 +379,223 @@ fn t_junit_xml_parser_rejects_oversized_deep_and_mismatched_summaries() {
     let mismatch = parse_test_report("parser.junit-xml", 1, mismatch_xml);
     assert_eq!(mismatch.parse_state, ParseState::Incomplete);
     assert!(mismatch.counts.is_none());
+}
+
+#[test]
+fn t_junit_xml_parser_rejects_oom_amplification_nested_suites_and_bad_pi() {
+    // 1. Amplification mémoire <testsuite name="...100 KiB..."> : suite bornée <= 512 octets
+    let long_suite = "s".repeat(100 * 1024);
+    let mut xml_small_batch = format!(r#"<testsuite name="{long_suite}" tests="10">"#);
+    for i in 0..10 {
+        xml_small_batch.push_str(&format!(r#"<testcase name="case_{i}"/>"#));
+    }
+    xml_small_batch.push_str("</testsuite>");
+    let bounded = parse_test_report("parser.junit-xml", 1, xml_small_batch.as_bytes());
+    assert_eq!(bounded.parse_state, ParseState::Complete);
+    for c in &bounded.cases {
+        assert!(c.suite.as_deref().is_some_and(|s| s.len() <= 512));
+    }
+
+    // 40_000 cas avec nom/suite de 512 octets => > 16 Mio retenus (même dans < 4 Mio XML) => Unavailable
+    let suite_512 = "a".repeat(512);
+    let mut xml_oom = format!(r#"<testsuite name="{suite_512}" tests="40000">"#);
+    for _ in 0..40_000 {
+        xml_oom.push_str(r#"<testcase name="x"/>"#);
+    }
+    xml_oom.push_str("</testsuite>");
+    assert!(xml_oom.len() <= MAX_TEST_OUTPUT_BYTES);
+    let oom = parse_test_report("parser.junit-xml", 1, xml_oom.as_bytes());
+    assert_eq!(oom.parse_state, ParseState::Unavailable);
+    assert!(oom.counts.is_none());
+
+    // 2. <testsuite> imbriqué : validation stricte à chaque niveau + roll-up valide
+    let nested_bad = br#"<testsuite name="outer" tests="99" failures="0">
+  <testsuite name="inner" tests="1" failures="0">
+    <testcase name="t1"/>
+  </testsuite>
+</testsuite>"#;
+    let bad_outer = parse_test_report("parser.junit-xml", 1, nested_bad);
+    assert_eq!(bad_outer.parse_state, ParseState::Incomplete);
+    assert!(bad_outer.counts.is_none());
+
+    let nested_bad_inner = br#"<testsuite name="outer" tests="1" failures="0">
+  <testsuite name="inner" tests="5" failures="0">
+    <testcase name="t1"/>
+  </testsuite>
+</testsuite>"#;
+    let bad_inner = parse_test_report("parser.junit-xml", 1, nested_bad_inner);
+    assert_eq!(bad_inner.parse_state, ParseState::Incomplete);
+
+    let nested_ok = br#"<testsuites tests="2" failures="1" errors="0" skipped="0">
+  <testsuite name="outer" tests="2" failures="1" errors="0" skipped="0">
+    <testcase name="direct_pass"/>
+    <testsuite name="inner" tests="1" failures="1" errors="0" skipped="0">
+      <testcase name="child_fail"><failure message="boom"/></testcase>
+    </testsuite>
+  </testsuite>
+</testsuites>"#;
+    let ok_nested = parse_test_report("parser.junit-xml", 1, nested_ok);
+    assert_eq!(ok_nested.parse_state, ParseState::Complete);
+    let counts = ok_nested.counts.expect("nested counts");
+    assert_eq!(counts.total, 2);
+    assert_eq!(counts.passed, 1);
+    assert_eq!(counts.failed, 1);
+
+    // 3. <testsuites> imbriqué et <testsuite> dans <testcase> interdits
+    let nested_ts = br#"<testsuites><testsuites><testsuite name="x" tests="0"/></testsuites></testsuites>"#;
+    assert_eq!(
+        parse_test_report("parser.junit-xml", 1, nested_ts).parse_state,
+        ParseState::Unavailable
+    );
+    let suite_in_case =
+        br#"<testsuite name="x"><testcase name="c"><testsuite name="y"/></testcase></testsuite>"#;
+    assert_eq!(
+        parse_test_report("parser.junit-xml", 1, suite_in_case).parse_state,
+        ParseState::Unavailable
+    );
+
+    // 4. <?xml-stylesheet ...?> ne doit pas être confondu avec <?xml ...?>
+    let bad_pi = br#"<?xml-stylesheet type="text/xsl" href="evil.xsl"?><testsuite name="x" tests="0"/>"#;
+    assert_eq!(
+        parse_test_report("parser.junit-xml", 1, bad_pi).parse_state,
+        ParseState::Unavailable
+    );
+}
+
+#[test]
+fn t_go_test_json_parser_rejects_build_output_only_and_multi_pkg_missing_terminal() {
+    // 1. Flux ne contenant que `build-output` -> Incomplete (jamais Complete)
+    let build_output_only = br#"{"Time":"2026-12-01T10:00:00Z","Action":"build-output","ImportPath":"example/pkg","Output":"compiling...\n"}
+{"Time":"2026-12-01T10:00:00Z","Action":"build-output","ImportPath":"example/pkg","Output":"done compiling\n"}"#;
+    let res_build_only = parse_test_report("parser.go-test-json", 1, build_output_only);
+    assert_eq!(res_build_only.parse_state, ParseState::Incomplete);
+    assert!(res_build_only.counts.is_none());
+
+    // 2. Un paquet en `build-fail` NE doit pas court-circuiter l'exigence d'état terminal des autres paquets
+    let mixed_pkg_missing = br#"{"Action":"build-fail","ImportPath":"example/broken"}
+{"Action":"start","Package":"example/other"}
+{"Action":"run","Package":"example/other","Test":"TestOne"}
+{"Action":"pass","Package":"example/other","Test":"TestOne"}"#;
+    let res_mixed = parse_test_report("parser.go-test-json", 1, mixed_pkg_missing);
+    assert_eq!(res_mixed.parse_state, ParseState::Incomplete);
+    assert!(res_mixed.counts.is_none());
+
+    // 3. Quand l'autre paquet termine normalement malgré un `build-fail` distinct, Complete + has_package_failure
+    let mixed_pkg_ok = br#"{"Action":"build-fail","ImportPath":"example/broken"}
+{"Action":"start","Package":"example/other"}
+{"Action":"run","Package":"example/other","Test":"TestOne"}
+{"Action":"pass","Package":"example/other","Test":"TestOne"}
+{"Action":"pass","Package":"example/other"}"#;
+    let res_ok = parse_test_report("parser.go-test-json", 1, mixed_pkg_ok);
+    assert_eq!(res_ok.parse_state, ParseState::Complete);
+    assert!(res_ok.has_package_failure);
+    assert_eq!(res_ok.counts.expect("counts").passed, 1);
+}
+
+#[test]
+fn t_definition_rejects_duplicate_json_keys_and_duplicate_required_rules() {
+    let dup_contract = br#"{"contract_id":"c.dup","contract_id":"c.other","version":1,"rules":[{"id":"r1","validator":"json_schema","phase":"completion","severity":"required","on_unknown":"block","parameters":{"target":"output"}}]}"#;
+    assert!(matches!(
+        validate_contract_definition_bytes(dup_contract, ValidatorCatalogVersion::V2),
+        Err(ContractDefinitionError::InvalidJson(_))
+    ));
+
+    let dup_nested = br#"{"contract_id":"c.dup","version":1,"rules":[{"id":"r1","validator":"json_schema","phase":"completion","severity":"required","on_unknown":"block","parameters":{"target":"input","target":"output"}}]}"#;
+    assert!(matches!(
+        validate_contract_definition_bytes(dup_nested, ValidatorCatalogVersion::V2),
+        Err(ContractDefinitionError::InvalidJson(_))
+    ));
+
+    let dup_profile_bytes = br#"{"schema_version":"unleash.contract-profile.v1","schema_version":"unleash.contract-profile.v1","profile_id":"p1","version":1,"canonicalization":"RFC8785","input_schema_sha256":"0000000000000000000000000000000000000000000000000000000000000000","output_schema_sha256":"0000000000000000000000000000000000000000000000000000000000000000","required_rules":[{"id":"r1","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}],"allowed_extension_validators":[],"execution_versions":{"compiler":{"id":"workflow-compiler","version":1},"evaluator":{"id":"contract-evaluator","version":1},"validator_catalog":{"id":"validator-catalog","version":1}}}"#;
+    assert!(matches!(
+        validate_contract_profile_bytes(dup_profile_bytes),
+        Err(ContractDefinitionError::InvalidJson(_))
+    ));
+
+    let dup_rule_id_profile = br#"{"schema_version":"unleash.contract-profile.v1","profile_id":"p1","version":1,"canonicalization":"RFC8785","input_schema_sha256":"0000000000000000000000000000000000000000000000000000000000000000","output_schema_sha256":"0000000000000000000000000000000000000000000000000000000000000000","required_rules":[{"id":"r1","sha256":"0000000000000000000000000000000000000000000000000000000000000000"},{"id":"r1","sha256":"1111111111111111111111111111111111111111111111111111111111111111"}],"allowed_extension_validators":[],"execution_versions":{"compiler":{"id":"workflow-compiler","version":1},"evaluator":{"id":"contract-evaluator","version":1},"validator_catalog":{"id":"validator-catalog","version":1}}}"#;
+    assert!(matches!(
+        validate_contract_profile_bytes(dup_rule_id_profile),
+        Err(ContractDefinitionError::InvalidContractProfile(_))
+    ));
+}
+
+#[test]
+fn t_execution_binding_validate_parser_mismatch_and_strict_claim_schema() {
+    let (expected, mut binding, observation, _claim) = load_fixture_exec_and_binding();
+
+    // 1. SealedExecutionBinding::validate rejette un stream_id non UUID, rule_ids dupliqués, seq=0
+    binding.validate().expect("fixture binding valid");
+    let mut bad_uuid = binding.clone();
+    bad_uuid.sealed_cursor.stream_id = String::from("not-a-uuid");
+    assert!(bad_uuid.validate().is_err());
+    assert_eq!(
+        bad_uuid.verify_against_expectation(&expected),
+        Err(ExecutionMatchReason::EvidenceProjectionInvalid)
+    );
+
+    let mut dup_rules = binding.clone();
+    dup_rules.rule_ids = vec![String::from("r1"), String::from("r1")];
+    assert!(dup_rules.validate().is_err());
+
+    // 2. observe_from_parsed_report doit refuser un parser_ref divergent du rapport parsé
+    let go_parsed = parse_test_report(
+        "parser.go-test-json",
+        1,
+        br#"{"Action":"start","Package":"p"}
+{"Action":"run","Package":"p","Test":"T1"}
+{"Action":"pass","Package":"p","Test":"T1"}
+{"Action":"pass","Package":"p"}"#,
+    );
+    let parser_mismatch = observe_from_parsed_report(
+        String::from("obs-mismatch"),
+        VersionedId {
+            id: String::from("harness.runner"),
+            version: 1,
+        },
+        &binding,
+        expected.command.clone(),
+        ProcessState::Exited,
+        Some(0),
+        &go_parsed,
+    );
+    assert!(parser_mismatch.is_err());
+
+    // 3. ObservationMetadata { require_observation_cursor: true, observation_cursor: None } => StaleEvidence
+    let missing_cursor_meta = ObservationMetadata {
+        require_observation_cursor: true,
+        observation_cursor: None,
+        ..ObservationMetadata::default()
+    };
+    let stale_eval = evaluate_test_execution_matches(
+        Some(&binding),
+        Some(&expected),
+        &[(&observation, missing_cursor_meta)],
+    );
+    assert_eq!(stale_eval.status, VerdictStatus::Fail);
+    assert_eq!(
+        stale_eval.disposition,
+        ExecutionMatchDisposition::Contradicted(ExecutionMatchReason::StaleEvidence)
+    );
+
+    // 4. parse_claim_value rejette run_id/action_id et subject/expectation_ref invalides
+    let mut claim_val: Value = serde_json::from_str(FIXTURE_CLAIM).expect("claim json");
+    claim_val
+        .as_object_mut()
+        .expect("obj")
+        .insert(String::from("run_id"), json!("run-1"));
+    assert!(parse_claim_value(&claim_val).is_err());
+
+    let mut empty_scope_claim: Value = serde_json::from_str(FIXTURE_CLAIM).expect("claim json");
+    *empty_scope_claim
+        .pointer_mut("/subject/scope_id")
+        .expect("scope_id") = json!("");
+    assert!(parse_claim_value(&empty_scope_claim).is_err());
+
+    let mut zero_exp_ver: Value = serde_json::from_str(FIXTURE_CLAIM).expect("claim json");
+    *zero_exp_ver
+        .pointer_mut("/proposition/expectation_ref/version")
+        .expect("exp ver") = json!(0);
+    assert!(parse_claim_value(&zero_exp_ver).is_err());
 }
 
 #[test]
