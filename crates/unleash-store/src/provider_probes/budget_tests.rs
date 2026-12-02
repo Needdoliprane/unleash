@@ -653,12 +653,12 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
     assert_eq!(financial_effects(&store), (0, 0, 0));
     // Sans les comptes obligatoires configurés, aucune proposition n'est admissible.
     let (bare, bare_record, _bare_directory) = priced_bench(allowance);
-    let bare_worst_case = bare
-        .provider_probe_budget_proposal(bare_record.context.probe_id)
-        .unwrap()
-        .unwrap()
-        .charges[0]
-        .max_micros;
+    assert!(
+        bare.provider_probe_budget_proposal(bare_record.context.probe_id)
+            .unwrap()
+            .is_none()
+    );
+    let bare_worst_case = worst_case;
     let bare_global = account(
         &bare,
         0xf012_00d5,
@@ -684,12 +684,6 @@ fn t_f012_006_generation_budget_failure_reserves_nothing_on_any_account() {
     let (store, record, _directory) = priced_bench(allowance);
     let probe = record.context.probe_id;
     let project = record.context.project_id.unwrap();
-    let worst_case = store
-        .provider_probe_budget_proposal(probe)
-        .unwrap()
-        .unwrap()
-        .charges[0]
-        .max_micros;
     let global = account(
         &store,
         0xf012_00e1,
@@ -697,6 +691,19 @@ fn t_f012_006_generation_budget_failure_reserves_nothing_on_any_account() {
         "global",
         allowance,
     );
+    let tmp_scoped = account(
+        &store,
+        0xf012_00e2,
+        BudgetScopeType::Project,
+        &project.to_string(),
+        allowance,
+    );
+    let worst_case = store
+        .provider_probe_budget_proposal(probe)
+        .unwrap()
+        .unwrap()
+        .charges[0]
+        .max_micros;
     let short = account(
         &store,
         0xf012_00e2,
@@ -704,6 +711,7 @@ fn t_f012_006_generation_budget_failure_reserves_nothing_on_any_account() {
         &project.to_string(),
         MicrosAmount::new(worst_case.as_u64() - 1),
     );
+    assert_eq!(short, tmp_scoped);
     let before = (
         store.budget_account(global).unwrap(),
         store.budget_account(short).unwrap(),

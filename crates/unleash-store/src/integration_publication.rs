@@ -635,14 +635,13 @@ impl UnleashStore {
                       WHERE worktree_id = ?2",
                     params![rev_to_i64(next_rev)?, wt_str],
                 )?;
-                let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
                 let proj_str = project_id.to_string();
-                let _ = append_event_tx(
+                let _ = append_action_lifecycle_event_tx(
                     tx,
                     &config,
                     now,
                     &cmd_owned,
-                    receipt_id,
+                    &wt_str,
                     "worktree",
                     &wt_str,
                     next_rev,
@@ -1146,14 +1145,14 @@ fn tx_prepare_retire_worktree_intent(
         [&wt_str],
     )?;
     "retiring".clone_into(&mut worktree.state);
-    let intent_receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
     let proj_str = req.project_id.to_string();
-    let _ = append_event_tx(
+    let act_str = action_id.to_string();
+    let _ = append_action_lifecycle_event_tx(
         tx,
         config,
         now,
         &req.command,
-        intent_receipt_id,
+        &act_str,
         "worktree",
         &wt_str,
         worktree.revision,
@@ -1161,7 +1160,7 @@ fn tx_prepare_retire_worktree_intent(
         Some(&proj_str),
         &json!({
             "worktree_id": wt_str,
-            "action_id": action_id.to_string(),
+            "action_id": act_str,
             "retention_policy": req.retention_policy,
             "reason": req.reason,
         }),
@@ -1244,14 +1243,13 @@ fn tx_finalize_retire_worktree_outcome(
             )?;
             "needs_reconciliation".clone_into(&mut worktree.state);
             worktree.revision = next_rev;
-            let audit_receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
             let proj_str = req.project_id.to_string();
-            let _ = append_event_tx(
+            let _ = append_action_lifecycle_event_tx(
                 tx,
                 config,
                 now,
                 &req.command,
-                audit_receipt_id,
+                &act_str,
                 "worktree",
                 &wt_str,
                 next_rev,
@@ -2128,6 +2126,62 @@ fn append_event_tx(
             payload_hash,
             cmd.command_id.to_string(),
             receipt_str,
+            cmd.request_id.to_string(),
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Écriture canonique d'un événement de cycle de vie sans reçu terminal de commande"
+)]
+fn append_action_lifecycle_event_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    cmd: &IntegrationCommandContext,
+    causation_action_id: &str,
+    aggregate_type: &str,
+    aggregate_id: &str,
+    aggregate_revision: Revision,
+    event_type: &str,
+    project_id: Option<&str>,
+    payload: &Value,
+) -> Result<i64, StoreError> {
+    let daemon = read_daemon_state_tx(tx)?;
+    let event_id = config.id_generator.new_uuid();
+    let payload_json = serde_json::to_string(payload)?;
+    let payload_hash = canonical_sha256(payload)?.as_prefixed_str();
+    let rev_i64 = rev_to_i64(aggregate_revision)?;
+    tx.execute(
+        "INSERT INTO events(
+            event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
+            event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms,
+            recorded_at_ms, payload_json, payload_state, payload_hash, sensitivity,
+            command_actor_id, command_id, causation_kind, causation_id, causation_receipt_id,
+            correlation_id
+         ) VALUES(
+            ?1, ?2, ?3, ?4, ?5,
+            (SELECT COALESCE(MAX(event_ordinal) + 1, 0) FROM events
+              WHERE aggregate_type = ?3 AND aggregate_id = ?4 AND aggregate_revision = ?5),
+            ?6, 1, ?7, ?8, ?8, ?9,
+            ?9, ?10, 'full', ?11, 'project',
+            NULL, NULL, 'action', ?12, NULL, ?13
+         )",
+        params![
+            event_id.to_string(),
+            daemon.stream_id.to_string(),
+            aggregate_type,
+            aggregate_id,
+            rev_i64,
+            event_type,
+            project_id,
+            cmd.actor_id.as_str(),
+            now.as_i64(),
+            payload_json,
+            payload_hash,
+            causation_action_id,
             cmd.request_id.to_string(),
         ],
     )?;
