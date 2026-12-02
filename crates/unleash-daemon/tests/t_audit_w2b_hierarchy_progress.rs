@@ -1433,25 +1433,29 @@ async fn fun_011_direct_n2_delegation_creates_dormant_agent_and_enforces_atomic_
     daemon.shutdown().await;
 }
 
-async fn send_wakeup_turn_and_wait_live_settlement(
-    daemon: &AuditDaemon,
-    admin: &mut UnleashClient,
-    worker_log: &Path,
+struct LiveWakeupTurnSpec<'a> {
+    worker_log: &'a Path,
     conv_id: Uuid,
-    rev_cursor: &mut u64,
     recipient: AgentId,
     expected_worker_count: usize,
     verify_redelivery: bool,
+}
+
+async fn send_wakeup_turn_and_wait_live_settlement(
+    daemon: &AuditDaemon,
+    admin: &mut UnleashClient,
+    rev_cursor: &mut u64,
+    spec: LiveWakeupTurnSpec<'_>,
 ) -> InvocationId {
     let mut msg_cmd = daemon.cmd(
         "SendHumanMessage",
         Some(PROJECT_A),
-        conv_id,
+        spec.conv_id,
         *rev_cursor,
         json!({
-            "conversation_id": conv_id.to_string(),
+            "conversation_id": spec.conv_id.to_string(),
             "mission_id": MISSION_HUMAN_LEADER_N1,
-            "recipient_agent_id": recipient,
+            "recipient_agent_id": spec.recipient,
             "audience": "direct",
             "body": format!("Manager turn rev {}", *rev_cursor)
         }),
@@ -1459,7 +1463,7 @@ async fn send_wakeup_turn_and_wait_live_settlement(
     let rec = admin.send_command(&msg_cmd).await.unwrap();
     *rev_cursor += 1;
 
-    if verify_redelivery {
+    if spec.verify_redelivery {
         msg_cmd.request_id = RequestId::from_u128(daemon.next_id());
         let replay = admin.send_command(&msg_cmd).await.unwrap();
         assert_eq!(replay.receipt_id, rec.receipt_id);
@@ -1521,17 +1525,16 @@ async fn send_wakeup_turn_and_wait_live_settlement(
 
     let w_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < w_deadline {
-        if let Ok(raw) = std::fs::read_to_string(worker_log)
-            && raw.lines().count() >= expected_worker_count
+        if let Ok(raw) = std::fs::read_to_string(spec.worker_log)
+            && raw.lines().count() >= spec.expected_worker_count
         {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        std::fs::read_to_string(worker_log).unwrap().lines().count() >= expected_worker_count,
-        "worker_starts must reach {expected_worker_count}"
-    );
+    let count = std::fs::read_to_string(spec.worker_log).unwrap().lines().count();
+    let expected = spec.expected_worker_count;
+    assert!(count >= expected, "worker_starts must reach {expected}");
     inv
 }
 
@@ -1565,12 +1568,14 @@ async fn fun_012_eight_turn_no_progress_bound_stalls_on_ninth_and_survives_resta
         let _inv = send_wakeup_turn_and_wait_live_settlement(
             &daemon,
             &mut admin,
-            &worker_log,
-            conv_id,
             &mut rev_cursor,
-            recipient,
-            idx + 1,
-            true,
+            LiveWakeupTurnSpec {
+                worker_log: &worker_log,
+                conv_id,
+                recipient,
+                expected_worker_count: idx + 1,
+                verify_redelivery: true,
+            },
         )
         .await;
     }
@@ -1795,12 +1800,14 @@ async fn fun_012_admissible_progress_and_human_revision_rearm_without_resetting_
         let _inv = send_wakeup_turn_and_wait_live_settlement(
             &daemon,
             &mut admin,
-            &worker_log,
-            conv_id,
             &mut rev_cursor,
-            N1_AGENT,
-            workers_seen,
-            false,
+            LiveWakeupTurnSpec {
+                worker_log: &worker_log,
+                conv_id,
+                recipient: N1_AGENT,
+                expected_worker_count: workers_seen,
+                verify_redelivery: false,
+            },
         )
         .await;
     }
@@ -1848,12 +1855,14 @@ async fn fun_012_admissible_progress_and_human_revision_rearm_without_resetting_
         let _inv = send_wakeup_turn_and_wait_live_settlement(
             &daemon,
             &mut admin,
-            &worker_log,
-            conv_id,
             &mut rev_cursor,
-            rec,
-            workers_seen,
-            false,
+            LiveWakeupTurnSpec {
+                worker_log: &worker_log,
+                conv_id,
+                recipient: rec,
+                expected_worker_count: workers_seen,
+                verify_redelivery: false,
+            },
         )
         .await;
     }
@@ -1952,12 +1961,14 @@ async fn fun_012_admissible_progress_and_human_revision_rearm_without_resetting_
     let _inv_12 = send_wakeup_turn_and_wait_live_settlement(
         &daemon,
         &mut admin,
-        &worker_log,
-        conv_id,
         &mut rev_cursor,
-        N1_AGENT,
-        workers_seen,
-        false,
+        LiveWakeupTurnSpec {
+            worker_log: &worker_log,
+            conv_id,
+            recipient: N1_AGENT,
+            expected_worker_count: workers_seen,
+            verify_redelivery: false,
+        },
     )
     .await;
     assert_eq!(
@@ -2062,12 +2073,14 @@ async fn fun_012_progress_validation_and_waiting_owner_unparking_via_revise_goal
         let _inv = send_wakeup_turn_and_wait_live_settlement(
             &daemon,
             &mut admin,
-            &worker_log,
-            conv_id,
             &mut rev_cursor,
-            recipient,
-            idx + 1,
-            false,
+            LiveWakeupTurnSpec {
+                worker_log: &worker_log,
+                conv_id,
+                recipient,
+                expected_worker_count: idx + 1,
+                verify_redelivery: false,
+            },
         )
         .await;
     }
@@ -2094,12 +2107,14 @@ async fn fun_012_progress_validation_and_waiting_owner_unparking_via_revise_goal
     let inv_after_rework = send_wakeup_turn_and_wait_live_settlement(
         &daemon,
         &mut admin,
-        &worker_log,
-        conv_id,
         &mut rev_cursor,
-        N1_AGENT,
-        8,
-        false,
+        LiveWakeupTurnSpec {
+            worker_log: &worker_log,
+            conv_id,
+            recipient: N1_AGENT,
+            expected_worker_count: 8,
+            verify_redelivery: false,
+        },
     )
     .await;
 
@@ -2198,12 +2213,14 @@ async fn fun_012_progress_validation_and_waiting_owner_unparking_via_revise_goal
         let _inv = send_wakeup_turn_and_wait_live_settlement(
             &daemon,
             &mut admin,
-            &worker_log,
-            conv_id,
             &mut rev_cursor,
-            recipient,
-            8 + idx,
-            false,
+            LiveWakeupTurnSpec {
+                worker_log: &worker_log,
+                conv_id,
+                recipient,
+                expected_worker_count: 8 + idx,
+                verify_redelivery: false,
+            },
         )
         .await;
     }
