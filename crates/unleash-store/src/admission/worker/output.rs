@@ -21,13 +21,14 @@ use crate::{
 
 use super::super::{check_incarnation, integer, invalid, unsigned, validate_scope_and_subjects};
 use super::continuation::{require_owned_attempt, revisions, stale, start_project};
+use super::truth::{self, StagedTruthJudgment};
 use super::workflow_task::{self, WorkerOutputContract, WorkflowTaskBinding};
 use super::{WorkerLaunchPreparation, WorkerProcessObservation};
 
 mod sequence;
 
-const ATTEMPT_OWNER: &str = "invocation_attempt";
-const OUTPUT_FIELD: &str = "output_candidate";
+pub(super) const ATTEMPT_OWNER: &str = "invocation_attempt";
+pub(super) const OUTPUT_FIELD: &str = "output_candidate";
 
 /// Result of the pinned completion rules, all using the same local output schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,7 +222,6 @@ impl UnleashStore {
         ) -> Result<Option<WorkflowOutputContractVerdict>, StoreError>,
     ) -> Result<Option<EventCursor>, StoreError> {
         let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
-        let run = task.run_id();
         let (bytes, binding, contract) = self.read_snapshot(|conn, _ctx| {
             read_output_contract(conn, self.config(), preparation, digest)
         })?;
@@ -239,11 +239,6 @@ impl UnleashStore {
                 ));
             }
         };
-        let versions = contract
-            .profile
-            .get("execution_versions")
-            .ok_or_else(output_unavailable)?
-            .clone();
         let rules: Vec<_> = evaluation
             .rules
             .iter()
@@ -254,6 +249,109 @@ impl UnleashStore {
                 })
             })
             .collect();
+        self.commit_completion_evaluation_tx(
+            preparation,
+            (start, identity),
+            digest,
+            binding,
+            contract,
+            evaluation.verdict,
+            rules,
+            None,
+        )
+        .map(|res| res.map(|(verdict_cursor, _)| verdict_cursor))
+    }
+
+    /// Evaluates ALL pinned completion rules (including `json_schema`, `test_execution_matches`,
+    /// `claim_predicate_matches`, and legacy truth validators) and persists `ContractEvaluated`
+    /// along with an optional `ContractualJudgmentRecorded` in one atomic writer transaction.
+    ///
+    /// Returns `None` when the pinned skill contains no completion rules; otherwise returns
+    /// `(verdict_cursor, judgment_cursor_opt)`.
+    ///
+    /// # Errors
+    /// Refuses incomplete evaluation, unavailable/stale evidence, diverging replay, or storage errors.
+    pub fn record_invocation_completion_evaluation(
+        &self,
+        preparation: &WorkerLaunchPreparation,
+        (start, identity): (EventCursor, WorkerProcessObservation),
+        digest: Sha256Digest,
+        evaluate: impl FnOnce(
+            &[u8],
+            &Value,
+            &WorkflowValidationRegistryEntry,
+            &Value,
+        )
+            -> Result<Option<(WorkflowOutputVerdict, Vec<Value>, Option<Value>)>, StoreError>,
+    ) -> Result<Option<(EventCursor, Option<EventCursor>)>, StoreError> {
+        let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
+        let run = task.run_id();
+        let (bytes, binding, contract) = self.read_snapshot(|conn, _ctx| {
+            read_output_contract(conn, self.config(), preparation, digest)
+        })?;
+        let skill = task.entry_skill().ok_or_else(output_unavailable)?;
+        let skill = std::str::from_utf8(skill.bytes()).map_err(|_| output_unavailable())?;
+        let skill = parse_json_value_strict(skill).map_err(|_| output_unavailable())?;
+        let expected = pinned_all_completion_rules(&skill)?;
+        let evaluated = evaluate(&bytes, &skill, &contract.pin, &contract.profile)?;
+        let (verdict, rule_results, judgment_spec) = match evaluated {
+            None if expected.is_empty() => return Ok(None),
+            Some((verdict, rule_results, judgment_spec))
+                if !expected.is_empty()
+                    && completion_rule_results_match(&expected, &rule_results) =>
+            {
+                (verdict, rule_results, judgment_spec)
+            }
+            _ => {
+                return Err(StoreError::EvidenceUnavailable(
+                    "incomplete evaluation of pinned completion rules".into(),
+                ));
+            }
+        };
+        let staged_judgment = match judgment_spec {
+            Some(ref spec) => Some(truth::stage_truth_judgment_cas(
+                self,
+                self.config(),
+                run,
+                preparation,
+                spec,
+            )?),
+            None => None,
+        };
+        self.commit_completion_evaluation_tx(
+            preparation,
+            (start, identity),
+            digest,
+            binding,
+            contract,
+            verdict,
+            rule_results,
+            staged_judgment,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Commit transactionnel atomique de ContractEvaluated + jugement optionnel sur pins vérifiés"
+    )]
+    fn commit_completion_evaluation_tx(
+        &self,
+        preparation: &WorkerLaunchPreparation,
+        (start, identity): (EventCursor, WorkerProcessObservation),
+        digest: Sha256Digest,
+        binding: WorkflowTaskBinding,
+        contract: WorkerOutputContract,
+        verdict: WorkflowOutputVerdict,
+        rule_results: Vec<Value>,
+        staged_judgment: Option<StagedTruthJudgment>,
+    ) -> Result<Option<(EventCursor, Option<EventCursor>)>, StoreError> {
+        let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
+        let run = task.run_id();
+        let versions = contract
+            .profile
+            .get("execution_versions")
+            .ok_or_else(output_unavailable)?
+            .clone();
         let scope = match contract.pin.scope {
             WorkflowValidationRegistryScope::Global => json!({"kind": "global"}),
             WorkflowValidationRegistryScope::Project(project) => {
@@ -262,7 +360,8 @@ impl UnleashStore {
         };
         let config = self.config().clone();
         let preparation = preparation.clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        let pin_to_cleanup = staged_judgment.as_ref().map(|s| s.handle.pin_id.clone());
+        let tx_res = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
             let (subject_revision, project) =
                 require_current_start(tx, &daemon, &preparation, start, &identity)?;
@@ -272,7 +371,6 @@ impl UnleashStore {
             {
                 return Err(stale());
             }
-            // The evaluation belongs to the attempt, while the event belongs to the active run.
             let run_revision = running_run_revision(tx, run)?.ok_or_else(stale)?;
             let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
             binding.require_output_contract_pins(tx, task, &contract)?;
@@ -293,25 +391,87 @@ impl UnleashStore {
                     "registry_version_id": contract.pin.registry_version_id.as_str(),
                     "content_hash": contract.pin.content_hash, "scope": scope,
                 },
-                "output_sha256": digest, "execution_versions": versions, "rule_results": rules,
-                "verdict": evaluation.verdict.status(),
-                "completion_decision": evaluation.verdict.completion_decision(),
+                "output_sha256": digest, "execution_versions": versions, "rule_results": rule_results,
+                "verdict": verdict.status(),
+                "completion_decision": verdict.completion_decision(),
             });
-            append_output_verdict(
+            let verdict_cursor = append_output_verdict(
                 tx,
                 &config,
                 (&daemon, now),
                 (run, run_revision, contract.project),
                 start,
                 &payload,
-            )
-            .map(Some)
-        })
+            )?;
+            let judgment_outcome = match staged_judgment {
+                Some(ref staged) => Some(truth::persist_truth_judgment_in_tx(
+                    tx,
+                    &config,
+                    (&daemon, now),
+                    (run, contract.project),
+                    verdict_cursor,
+                    staged,
+                )?),
+                None => None,
+            };
+            Ok((verdict_cursor, judgment_outcome))
+        });
+        match tx_res {
+            Ok((verdict_cursor, judgment_outcome)) => {
+                let (judgment_cursor, newly_published) = match judgment_outcome {
+                    Some((cursor, created)) => (Some(cursor), created),
+                    None => (None, true),
+                };
+                if !newly_published && let Some(pin) = pin_to_cleanup.as_deref() {
+                    let _ = self.release_pin(pin);
+                }
+                Ok(Some((verdict_cursor, judgment_cursor)))
+            }
+            Err(err) => {
+                if let Some(pin) = pin_to_cleanup.as_deref() {
+                    let _ = self.release_pin(pin);
+                }
+                Err(err)
+            }
+        }
     }
 }
 
-fn output_unavailable() -> StoreError {
+pub(super) fn output_unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("pinned worker output evidence unavailable".into())
+}
+
+fn pinned_all_completion_rules(skill: &Value) -> Result<Vec<(String, Sha256Digest)>, StoreError> {
+    let rules = skill
+        .pointer("/contract/rules")
+        .and_then(Value::as_array)
+        .ok_or_else(output_unavailable)?;
+    rules
+        .iter()
+        .filter(|rule| rule.get("phase").and_then(Value::as_str) == Some("completion"))
+        .map(|rule| {
+            let id = rule
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(output_unavailable)?;
+            Ok((id.to_owned(), canonical_sha256(rule)?))
+        })
+        .collect()
+}
+
+fn completion_rule_results_match(expected: &[(String, Sha256Digest)], actual: &[Value]) -> bool {
+    if expected.len() != actual.len() {
+        return false;
+    }
+    expected.iter().zip(actual.iter()).all(|((exp_id, exp_hash), val)| {
+        let id_ok = val.get("rule_id").and_then(Value::as_str) == Some(exp_id.as_str());
+        let hash_ok = val
+            .get("rule_sha256")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<Sha256Digest>().ok())
+            .is_some_and(|h| h == *exp_hash);
+        id_ok && hash_ok
+    })
 }
 
 fn pinned_completion_rules(skill: &Value) -> Result<Vec<(String, Sha256Digest)>, StoreError> {
@@ -335,7 +495,7 @@ fn pinned_completion_rules(skill: &Value) -> Result<Vec<(String, Sha256Digest)>,
         .collect()
 }
 
-fn read_output_contract(
+pub(super) fn read_output_contract(
     conn: &Connection,
     config: &StoreConfig,
     preparation: &WorkerLaunchPreparation,
@@ -357,7 +517,10 @@ fn read_output_contract(
     Ok((bytes, binding, contract))
 }
 
-fn running_run_revision(conn: &Connection, run: RunId) -> Result<Option<Revision>, StoreError> {
+pub(super) fn running_run_revision(
+    conn: &Connection,
+    run: RunId,
+) -> Result<Option<Revision>, StoreError> {
     conn.query_row(
         "SELECT revision FROM workflow_runs WHERE run_id=?1 AND state='running'",
         [run.to_string()],
@@ -507,7 +670,7 @@ fn retained_output_digest(
     Ok(Some(digest))
 }
 
-fn require_current_start(
+pub(super) fn require_current_start(
     tx: &Transaction<'_>,
     daemon: &DaemonStateRow,
     preparation: &WorkerLaunchPreparation,

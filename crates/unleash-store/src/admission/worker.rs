@@ -2,6 +2,7 @@
 
 mod continuation;
 mod output;
+mod truth;
 mod workflow_task;
 pub(crate) use continuation::{WorkerContinuationLoss, record_worker_continuation_lost};
 pub use output::{WorkflowOutputContractVerdict, WorkflowOutputVerdict};
