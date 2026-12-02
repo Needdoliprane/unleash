@@ -104,7 +104,7 @@ pub(crate) fn ensure_harness_progress_policy_registered() {
     register_decision_progress_policy(&HARNESS_PROGRESS_POLICY);
 }
 
-fn progress_error_to_store(err: orch_progress::ProgressError) -> StoreError {
+fn progress_error_to_store(err: &orch_progress::ProgressError) -> StoreError {
     let message = err.to_string();
     match err {
         orch_progress::ProgressError::InvalidThreshold { .. } => StoreError::InvalidArgument {
@@ -197,11 +197,11 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
         state: &DecisionChainPolicyState,
     ) -> Result<PolicyStallDecision, StoreError> {
         let policy = orch_progress::Policy::new(state.max_no_progress_turns)
-            .map_err(progress_error_to_store)?;
+            .map_err(|e| progress_error_to_store(&e))?;
         let mut chain = to_harness_chain_state(state);
         match policy
             .check_stall(&mut chain)
-            .map_err(progress_error_to_store)?
+            .map_err(|e| progress_error_to_store(&e))?
         {
             Some(notice) => Ok(PolicyStallDecision::Stalled {
                 newly_stalled: notice.newly_stalled,
@@ -218,7 +218,7 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
         leader_level: AgentLevel,
     ) -> Result<PolicyReserveDecision, StoreError> {
         let policy = orch_progress::Policy::new(state.max_no_progress_turns)
-            .map_err(progress_error_to_store)?;
+            .map_err(|e| progress_error_to_store(&e))?;
         let mut chain = to_harness_chain_state(state);
         let outcome = policy
             .try_reserve_turn(
@@ -228,7 +228,7 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
                     leader_level,
                 },
             )
-            .map_err(progress_error_to_store)?;
+            .map_err(|e| progress_error_to_store(&e))?;
         match outcome {
             orch_progress::TurnReservationOutcome::AlreadyReserved => {
                 Ok(PolicyReserveDecision::AlreadyReserved)
@@ -254,7 +254,7 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
         req: &PolicyFinishRequest,
     ) -> Result<PolicyFinishDecision, StoreError> {
         let policy = orch_progress::Policy::new(state.max_no_progress_turns)
-            .map_err(progress_error_to_store)?;
+            .map_err(|e| progress_error_to_store(&e))?;
         let mut chain = to_harness_chain_state(state);
         let progress = req
             .progress_event_id
@@ -275,7 +275,7 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
                     progress,
                 },
             )
-            .map_err(progress_error_to_store)?;
+            .map_err(|e| progress_error_to_store(&e))?;
         let next_last_progress_event_id = chain
             .last_progress_event_id
             .as_deref()
@@ -307,7 +307,7 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
         kind: DecisionChainProgressKind,
     ) -> Result<PolicyProgressDecision, StoreError> {
         let policy = orch_progress::Policy::new(state.max_no_progress_turns)
-            .map_err(progress_error_to_store)?;
+            .map_err(|e| progress_error_to_store(&e))?;
         let mut chain = to_harness_chain_state(state);
         let outcome = policy
             .apply_admissible_progress(
@@ -317,7 +317,7 @@ impl DecisionProgressPolicyPort for HarnessDecisionProgressPolicy {
                     kind: to_harness_progress_kind(kind),
                 },
             )
-            .map_err(progress_error_to_store)?;
+            .map_err(|e| progress_error_to_store(&e))?;
         match outcome {
             orch_progress::ProgressApplicationOutcome::AlreadyApplied => {
                 Ok(PolicyProgressDecision::AlreadyApplied)
