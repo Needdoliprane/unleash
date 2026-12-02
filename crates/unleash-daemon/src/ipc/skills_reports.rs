@@ -8702,6 +8702,35 @@ fn verify_judgment_claim_item_conn(
     })
 }
 
+fn verify_inferred_run_project_conn(
+    conn: &Connection,
+    effective_run: Option<RunId>,
+    inferred_run: Option<RunId>,
+    expected_proj: &mut JudgmentProjectScope,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<(), StoreError> {
+    if let Some(rid) = inferred_run
+        && effective_run.is_none()
+    {
+        let p_str: Option<String> = conn
+            .query_row(
+                "SELECT m.project_id
+                   FROM workflow_runs r
+                   JOIN missions m ON m.mission_id = r.mission_id
+                  WHERE r.run_id = ?1",
+                [rid.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let p = p_str.ok_or_else(|| StoreError::NotFound(String::from("run introuvable")))?;
+        let run_proj = p.parse::<ProjectId>().map_err(|_| {
+            StoreError::StorageCorrupt(String::from("missions.project_id invalide en base"))
+        })?;
+        track_judgment_evidence_project(expected_proj, Some(run_proj), allowed)?;
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Validation structurale complète + vérification F008 de vérité sur une lecture/transaction"
@@ -8764,25 +8793,7 @@ fn verify_judgment_evidence_inputs_conn(
         JudgmentRunScope::Scoped(rid) => rid.or(effective_run),
         JudgmentRunScope::Unbound => effective_run,
     };
-    if let Some(rid) = inferred_run
-        && effective_run.is_none()
-    {
-        let p_str: Option<String> = conn
-            .query_row(
-                "SELECT m.project_id
-                   FROM workflow_runs r
-                   JOIN missions m ON m.mission_id = r.mission_id
-                  WHERE r.run_id = ?1",
-                [rid.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let p = p_str.ok_or_else(|| StoreError::NotFound(String::from("run introuvable")))?;
-        let run_proj = p.parse::<ProjectId>().map_err(|_| {
-            StoreError::StorageCorrupt(String::from("missions.project_id invalide en base"))
-        })?;
-        track_judgment_evidence_project(&mut expected_proj, Some(run_proj), allowed)?;
-    }
+    verify_inferred_run_project_conn(conn, effective_run, inferred_run, &mut expected_proj, allowed)?;
     let inferred_project = match expected_proj {
         JudgmentProjectScope::Scoped(pid) => pid.or(resolved_project),
         JudgmentProjectScope::Unbound => resolved_project,
@@ -10011,6 +10022,60 @@ fn obs_doc_matches_binding_scope(
             .is_some_and(|eref| scope_exp_refs.contains(&eref))
 }
 
+struct ObsPoolQueryRow {
+    ev_id: String,
+    hash_str: String,
+    avail: String,
+    obj_state: Option<String>,
+    ev_stream_opt: Option<String>,
+    ev_seq_opt: Option<i64>,
+}
+
+impl ObsPoolQueryRow {
+    fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            ev_id: r.get(0)?,
+            hash_str: r.get(1)?,
+            avail: r.get(2)?,
+            obj_state: r.get(3)?,
+            ev_stream_opt: r.get(4)?,
+            ev_seq_opt: r.get(5)?,
+        })
+    }
+
+    fn ingest_into_pool(
+        self,
+        conn: &Connection,
+        artifacts_dir: &Path,
+        payload: &RecordJudgmentPayload,
+        linked_ev_ids: &BTreeSet<String>,
+        pool: &mut TruthEvidencePool,
+    ) {
+        let obs_cursor = match (
+            self.ev_stream_opt,
+            self.ev_seq_opt.and_then(|v| u64::try_from(v).ok()),
+        ) {
+            (Some(stream_id), Some(sequence)) => Some(SealedCursor {
+                stream_id,
+                sequence,
+            }),
+            _ => None,
+        };
+        let available = self.avail == "available" && self.obj_state.as_deref() == Some("live");
+        ingest_truth_obs_row_conn(
+            conn,
+            artifacts_dir,
+            payload,
+            linked_ev_ids,
+            &self.ev_id,
+            &self.hash_str,
+            available,
+            obs_cursor,
+            pool,
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Chargement des observations/attentes sans run_id liées aux bindings du jugement"
@@ -10053,52 +10118,22 @@ fn load_unbound_binding_obs_conn(
           ORDER BY COALESCE(ev.sequence, 0) ASC, e.observed_at_ms ASC",
     )?;
     let rows = bind_stmt
-        .query_map(params![stream_str, proj_str], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-            ))
-        })?
+        .query_map(params![stream_str, proj_str], ObsPoolQueryRow::from_row)?
         .collect::<Result<Vec<_>, _>>()?;
-    for (ev_id, hash_str, avail, obj_state, ev_stream_opt, ev_seq_opt) in rows {
-        if seen_obs.contains(&ev_id)
+    for row in rows {
+        if seen_obs.contains(&row.ev_id)
             || !obs_doc_matches_binding_scope(
                 conn,
                 artifacts_dir,
-                &hash_str,
+                &row.hash_str,
                 scope_binding_ids,
                 scope_exp_refs,
             )
         {
             continue;
         }
-        let _ = seen_obs.insert(ev_id.clone());
-        let obs_cursor = match (
-            ev_stream_opt,
-            ev_seq_opt.and_then(|v| u64::try_from(v).ok()),
-        ) {
-            (Some(stream_id), Some(sequence)) => Some(SealedCursor {
-                stream_id,
-                sequence,
-            }),
-            _ => None,
-        };
-        let available = avail == "available" && obj_state.as_deref() == Some("live");
-        ingest_truth_obs_row_conn(
-            conn,
-            artifacts_dir,
-            payload,
-            linked_ev_ids,
-            &ev_id,
-            &hash_str,
-            available,
-            obs_cursor,
-            pool,
-        );
+        let _ = seen_obs.insert(row.ev_id.clone());
+        row.ingest_into_pool(conn, artifacts_dir, payload, linked_ev_ids, pool);
     }
     Ok(())
 }
@@ -10180,44 +10215,13 @@ fn load_truth_pool_conn(
         let rows = query_stmt
             .query_map(
                 params![act_k, ev_k, run_k, stream_str, include_all_run],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<i64>>(5)?,
-                    ))
-                },
+                ObsPoolQueryRow::from_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        for (ev_id, hash_str, avail, obj_state, ev_stream_opt, ev_seq_opt) in rows {
-            if !seen_obs.insert(ev_id.clone()) {
-                continue;
+        for row in rows {
+            if seen_obs.insert(row.ev_id.clone()) {
+                row.ingest_into_pool(conn, artifacts_dir, payload, &linked_ev_ids, &mut pool);
             }
-            let obs_cursor = match (
-                ev_stream_opt,
-                ev_seq_opt.and_then(|v| u64::try_from(v).ok()),
-            ) {
-                (Some(stream_id), Some(sequence)) => Some(SealedCursor {
-                    stream_id,
-                    sequence,
-                }),
-                _ => None,
-            };
-            let available = avail == "available" && obj_state.as_deref() == Some("live");
-            ingest_truth_obs_row_conn(
-                conn,
-                artifacts_dir,
-                payload,
-                &linked_ev_ids,
-                &ev_id,
-                &hash_str,
-                available,
-                obs_cursor,
-                &mut pool,
-            );
         }
     }
 
@@ -10735,65 +10739,67 @@ struct ScoredTruthResult {
     priorities: Vec<(BlockingPriority, String)>,
 }
 
-fn score_truth_judgment_checks(
+struct TruthScoreAccum {
+    statuses: Vec<VerdictStatus>,
+    priorities: Vec<(BlockingPriority, String)>,
+    all_unknowns_allow_fail: bool,
+}
+
+impl Default for TruthScoreAccum {
+    fn default() -> Self {
+        Self {
+            statuses: Vec::new(),
+            priorities: Vec::new(),
+            all_unknowns_allow_fail: true,
+        }
+    }
+}
+
+fn collect_pool_and_spec_truth_blocks(
     pool: &TruthEvidencePool,
     spec: &ResolvedTruthSpec,
-    payload: &RecordJudgmentPayload,
-    all_claims: &[(VerifiedJudgmentClaim, bool)],
-) -> ScoredTruthResult {
-    let binding_ids = collect_judgment_binding_ids(pool, all_claims);
-    let mut statuses = Vec::new();
-    let mut priorities: Vec<(BlockingPriority, String)> = Vec::new();
-    let mut all_unknowns_allow_fail = true;
+    acc: &mut TruthScoreAccum,
+) {
     if let Some(ref msg) = pool.snapshot_mismatch {
-        statuses.push(VerdictStatus::Fail);
-        priorities.push((BlockingPriority::SnapshotMismatch, msg.clone()));
+        acc.statuses.push(VerdictStatus::Fail);
+        acc.priorities
+            .push((BlockingPriority::SnapshotMismatch, msg.clone()));
     }
     if let Some(ref msg) = pool.execution_mismatch {
-        statuses.push(VerdictStatus::Fail);
-        priorities.push((BlockingPriority::ExecutionMismatch, msg.clone()));
+        acc.statuses.push(VerdictStatus::Fail);
+        acc.priorities
+            .push((BlockingPriority::ExecutionMismatch, msg.clone()));
     }
     if let Some(ref msg) = pool.projection_invalid {
-        statuses.push(VerdictStatus::Fail);
-        priorities.push((BlockingPriority::ProjectionInvalid, msg.clone()));
+        acc.statuses.push(VerdictStatus::Fail);
+        acc.priorities
+            .push((BlockingPriority::ProjectionInvalid, msg.clone()));
     }
     if spec.has_unresolved_required_rules {
-        statuses.push(VerdictStatus::Unknown);
-        all_unknowns_allow_fail = false;
-        priorities.push((
+        acc.statuses.push(VerdictStatus::Unknown);
+        acc.all_unknowns_allow_fail = false;
+        acc.priorities.push((
             BlockingPriority::ContractRejected,
             String::from("règle requise du profil de contrat non résolue dans le registre épinglé"),
         ));
     }
+}
 
-    let (exec_checks, any_exec_unknown) = evaluate_binding_executions_against_pool(
-        pool,
-        &binding_ids,
-        &mut statuses,
-        &mut priorities,
-    );
-    if any_exec_unknown && !spec.execution_allows_fail() {
-        all_unknowns_allow_fail = false;
-    }
-    let (claim_checks, satisfied_preds, all_claim_unknowns_allow_fail) =
-        evaluate_all_scope_claims_against_pool(
-            pool,
-            spec,
-            payload,
-            all_claims,
-            &mut statuses,
-            &mut priorities,
-        );
-    if !all_claim_unknowns_allow_fail {
-        all_unknowns_allow_fail = false;
-    }
+fn collect_unsatisfied_truth_requirements(
+    pool: &TruthEvidencePool,
+    spec: &ResolvedTruthSpec,
+    verdict: JudgmentVerdict,
+    all_claims_empty: bool,
+    satisfied_preds: &BTreeSet<ExactRef>,
+    acc: &mut TruthScoreAccum,
+) {
     for req_pred in &spec.predicates {
         if !satisfied_preds.contains(req_pred) {
-            statuses.push(VerdictStatus::Unknown);
+            acc.statuses.push(VerdictStatus::Unknown);
             if !spec.predicate_allows_fail(*req_pred) {
-                all_unknowns_allow_fail = false;
+                acc.all_unknowns_allow_fail = false;
             }
-            priorities.push((
+            acc.priorities.push((
                 BlockingPriority::EvidenceUnavailable,
                 format!(
                     "aucun claim vérifié passant pour le prédicat requis {}@{}",
@@ -10803,35 +10809,76 @@ fn score_truth_judgment_checks(
             ));
         }
     }
-    if spec.requires_claim_rule && all_claims.is_empty() {
-        statuses.push(VerdictStatus::Unknown);
+    if spec.requires_claim_rule && all_claims_empty {
+        acc.statuses.push(VerdictStatus::Unknown);
         if !spec.claim_rules_allow_fail() {
-            all_unknowns_allow_fail = false;
+            acc.all_unknowns_allow_fail = false;
         }
-        priorities.push((
+        acc.priorities.push((
             BlockingPriority::EvidenceUnavailable,
             String::from("claim vérifiable requis absent"),
         ));
     }
-    if payload.verdict == JudgmentVerdict::Satisfied && pool.linked_test_obs_count == 0 {
-        statuses.push(VerdictStatus::Unknown);
-        all_unknowns_allow_fail = false;
+    if verdict == JudgmentVerdict::Satisfied && pool.linked_test_obs_count == 0 {
+        acc.statuses.push(VerdictStatus::Unknown);
+        acc.all_unknowns_allow_fail = false;
         let fallback_prio = if pool.bindings.is_empty() {
             BlockingPriority::ExpectedMissing
         } else {
             BlockingPriority::EvidenceUnavailable
         };
-        priorities.push((
+        acc.priorities.push((
             fallback_prio,
             String::from(
                 "verdict satisfied exige au moins une observation d'exécution de tests vérifiée",
             ),
         ));
     }
+}
 
-    let overall_status = if statuses.contains(&VerdictStatus::Fail) {
+fn score_truth_judgment_checks(
+    pool: &TruthEvidencePool,
+    spec: &ResolvedTruthSpec,
+    payload: &RecordJudgmentPayload,
+    all_claims: &[(VerifiedJudgmentClaim, bool)],
+) -> ScoredTruthResult {
+    let binding_ids = collect_judgment_binding_ids(pool, all_claims);
+    let mut acc = TruthScoreAccum::default();
+    collect_pool_and_spec_truth_blocks(pool, spec, &mut acc);
+
+    let (exec_checks, any_exec_unknown) = evaluate_binding_executions_against_pool(
+        pool,
+        &binding_ids,
+        &mut acc.statuses,
+        &mut acc.priorities,
+    );
+    if any_exec_unknown && !spec.execution_allows_fail() {
+        acc.all_unknowns_allow_fail = false;
+    }
+    let (claim_checks, satisfied_preds, all_claim_unknowns_allow_fail) =
+        evaluate_all_scope_claims_against_pool(
+            pool,
+            spec,
+            payload,
+            all_claims,
+            &mut acc.statuses,
+            &mut acc.priorities,
+        );
+    if !all_claim_unknowns_allow_fail {
+        acc.all_unknowns_allow_fail = false;
+    }
+    collect_unsatisfied_truth_requirements(
+        pool,
+        spec,
+        payload.verdict,
+        all_claims.is_empty(),
+        &satisfied_preds,
+        &mut acc,
+    );
+
+    let overall_status = if acc.statuses.contains(&VerdictStatus::Fail) {
         VerdictStatus::Fail
-    } else if statuses.is_empty() || statuses.contains(&VerdictStatus::Unknown) {
+    } else if acc.statuses.is_empty() || acc.statuses.contains(&VerdictStatus::Unknown) {
         VerdictStatus::Unknown
     } else {
         VerdictStatus::Pass
@@ -10839,10 +10886,10 @@ fn score_truth_judgment_checks(
     ScoredTruthResult {
         overall_status,
         allow_violated_on_unknown: overall_status == VerdictStatus::Unknown
-            && all_unknowns_allow_fail,
+            && acc.all_unknowns_allow_fail,
         exec_checks,
         claim_checks,
-        priorities,
+        priorities: acc.priorities,
     }
 }
 
