@@ -193,8 +193,7 @@ pub(crate) fn get_run_conn(
             bundle_hash: effective_bundle_hash,
         },
     )?;
-    let (automation, for_each_cursors, replay_workers, replay_actions) =
-        load_replay_run_projection_details(conn, run)?;
+    let replay = load_replay_run_projection_details(conn, run)?;
     Ok(WorkflowRunProjection {
         run_id: run,
         project_id: project,
@@ -206,25 +205,24 @@ pub(crate) fn get_run_conn(
         revision,
         purpose,
         plan,
-        automation,
-        for_each_cursors,
-        replay_workers,
-        replay_actions,
+        automation: replay.automation,
+        for_each_cursors: replay.for_each_cursors,
+        replay_workers: replay.replay_workers,
+        replay_actions: replay.replay_actions,
     })
+}
+
+struct ReplayRunProjectionDetails {
+    automation: Option<AutomationRunMetadataProjection>,
+    for_each_cursors: Vec<ForEachCursorProjection>,
+    replay_workers: Vec<ReplayWorkerProjection>,
+    replay_actions: Vec<ReplayActionProjection>,
 }
 
 fn load_replay_run_projection_details(
     conn: &Connection,
     run: RunId,
-) -> Result<
-    (
-        Option<AutomationRunMetadataProjection>,
-        Vec<ForEachCursorProjection>,
-        Vec<ReplayWorkerProjection>,
-        Vec<ReplayActionProjection>,
-    ),
-    StoreError,
-> {
+) -> Result<ReplayRunProjectionDetails, StoreError> {
     let run_str = run.to_string();
     let automation = conn
         .query_row(
@@ -317,7 +315,12 @@ fn load_replay_run_projection_details(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((automation, for_each_cursors, replay_workers, replay_actions))
+    Ok(ReplayRunProjectionDetails {
+        automation,
+        for_each_cursors,
+        replay_workers,
+        replay_actions,
+    })
 }
 
 /// Length, in bytes, of a run page cursor before its hexadecimal rendering.

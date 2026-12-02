@@ -480,13 +480,13 @@ impl ProbeExecutor<'_> {
     fn record_exchange_failure(
         &self,
         dispatch_id: DispatchId,
-        failure: ExchangeFailure,
+        failure: &ExchangeFailure,
     ) -> ActionExecutionFailure {
         let unknown = || ActionExecutionFailure::OutcomeUnknown {
             dispatch_id,
             reason: REMOTE_PROBE_OUTCOME_UNKNOWN.into(),
         };
-        match failure {
+        match *failure {
             ExchangeFailure::Refused { status, refusal } => {
                 let Ok(mut slot) = self.refusal.lock() else {
                     return unknown();
@@ -587,7 +587,7 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
                 &self.roots,
             )
             .await
-            .map_err(|failure| self.record_exchange_failure(dispatch_id, failure))?;
+            .map_err(|failure| self.record_exchange_failure(dispatch_id, &failure))?;
             *self.divergence.lock().map_err(|_| unknown())? =
                 ModelDivergence::between(&self.request.model, reported_model.as_deref());
             let observation = ProbeObservation {
