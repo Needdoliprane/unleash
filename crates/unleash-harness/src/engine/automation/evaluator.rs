@@ -86,6 +86,13 @@ pub enum EvaluationSampleData {
         /// Octets CSV d'échantillon.
         rows_csv: Vec<u8>,
     },
+    /// Exécution dry-run du parcours borné `for_each` avec profil explicite (`CSV` `,` ou `;`).
+    ReplayRowsProfiled {
+        /// Octets CSV d'échantillon.
+        rows_csv: Vec<u8>,
+        /// Profil de parsing explicite (sans auto-détection).
+        profile: CsvParseProfile,
+    },
     /// Simulation dry-run d'une séquence de blocs supervisés avec observations/décisions de fixture.
     SupervisedSample {
         /// Spécification des blocs mécaniques.
@@ -643,7 +650,16 @@ fn run_dry_run_sample(
             );
         }
         EvaluationSampleData::ReplayRows { rows_csv } => {
-            run_replay_rows_dry_run(compiled, rows_csv, checks, counters);
+            run_replay_rows_dry_run(
+                compiled,
+                rows_csv,
+                &CsvParseProfile::default(),
+                checks,
+                counters,
+            );
+        }
+        EvaluationSampleData::ReplayRowsProfiled { rows_csv, profile } => {
+            run_replay_rows_dry_run(compiled, rows_csv, profile, checks, counters);
         }
         EvaluationSampleData::SupervisedSample {
             blocks,
@@ -745,10 +761,11 @@ fn run_reconcile_csv_dry_run(
 fn run_replay_rows_dry_run(
     compiled: &crate::templates::CompiledTemplateWorkflow,
     rows_csv: &[u8],
+    profile: &CsvParseProfile,
     checks: &mut Vec<EvaluationCheckVerdict>,
     counters: &mut DryRunCounters,
 ) {
-    let rev = match import_csv_revision(rows_csv, &CsvParseProfile::default(), None, 1, None) {
+    let rev = match import_csv_revision(rows_csv, profile, None, 1, None) {
         Ok(rev) => rev,
         Err(err) => {
             checks.push(check_fail(

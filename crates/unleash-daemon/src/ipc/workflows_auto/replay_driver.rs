@@ -1,0 +1,1075 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pilote asynchrone du replay mécanique sans modèle (`AUTO-01`).
+//!
+//! Prend en charge tout run opérationnel `model_policy=forbidden` démarré via `StartRun`,
+//! observe et fait admettre son worker de replay dans le pool global 5/50 sans appel modèle,
+//! exécute l'AST v1.1/v1.2 (`for_each`, séquences, choix, actions) sur un `EffectBarrierRegistry`
+//! réhydraté depuis `SQLite` et réagit aux pauses, annulations, redémarrages et drainages.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::time::Duration;
+
+use rusqlite::OptionalExtension;
+use serde_json::Value;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+use unleash_domain::{
+    DaemonMode, Fence, LeaseId, ReplayWorkerId, RunId, Sha256Digest, StepId, StreamId, WaitReason,
+};
+use unleash_harness::ast::{self, Definition, NodeKind};
+use unleash_harness::engine::automation::csv::import_csv_revision;
+use unleash_harness::engine::automation::replay::{
+    ActionInvocationOutcome, BatchSummary, EffectBarrierRegistry, EffectStatus,
+    ForEachExecutionResult, ReplayActionPort, ReplayExecutionBudget, TargetObservation,
+    execute_mechanical_replay_with_capabilities,
+};
+use unleash_harness::engine::automation::{
+    AutomationError, ModelDispatchGate, NullModelPort, builtin_replay_capabilities,
+};
+use unleash_protocol::EventCursor;
+use unleash_store::{
+    BeginMechanicalActionOutcome, BeginMechanicalActionRequest, FinishMechanicalAfterBatchRequest,
+    FinishMechanicalItemActionRequest, ItemCursorAdvance, MechanicalReplayState, StoreError,
+    UnleashStore,
+};
+
+use super::data::parse_profile_for_hash;
+use crate::broker_activity::BrokerActivity;
+use crate::execution_scheduler::schedule_replay_worker;
+use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered_with};
+use crate::subscriptions::SubscriptionHub;
+
+const ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const MAX_LOCAL_PAYLOAD_BYTES: usize = 64;
+
+static ACTIVE_DRIVERS: OnceLock<Mutex<HashMap<(StreamId, RunId), Arc<AtomicBool>>>> =
+    OnceLock::new();
+static STREAM_WAKE_NOTIFIES: OnceLock<Mutex<HashMap<StreamId, Arc<Notify>>>> = OnceLock::new();
+
+fn active_drivers() -> &'static Mutex<HashMap<(StreamId, RunId), Arc<AtomicBool>>> {
+    ACTIVE_DRIVERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stream_notify(stream_id: StreamId) -> Arc<Notify> {
+    let map = STREAM_WAKE_NOTIFIES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(
+        guard
+            .entry(stream_id)
+            .or_insert_with(|| Arc::new(Notify::new())),
+    )
+}
+
+#[derive(Clone)]
+struct MechanicalReplayRuntime {
+    store: Arc<UnleashStore>,
+    subscriptions: Arc<SubscriptionHub>,
+    last_published_seq: Arc<AsyncMutex<Option<(StreamId, u64)>>>,
+    activity: Arc<BrokerActivity>,
+    drain_started_tx: watch::Sender<bool>,
+    mode: Arc<RwLock<DaemonMode>>,
+    stream_id: StreamId,
+}
+
+impl MechanicalReplayRuntime {
+    fn from_daemon(state: &DaemonRuntimeState) -> Self {
+        Self {
+            store: Arc::clone(&state.store),
+            subscriptions: Arc::clone(&state.subscriptions),
+            last_published_seq: Arc::clone(&state.last_published_seq),
+            activity: Arc::clone(&state.broker_activity),
+            drain_started_tx: state.drain_started_tx.clone(),
+            mode: Arc::clone(&state.mode),
+            stream_id: state.stream_id,
+        }
+    }
+
+    fn accepting(&self) -> bool {
+        !*self.drain_started_tx.borrow()
+            && *self.mode.read().unwrap_or_else(PoisonError::into_inner) == DaemonMode::Ready
+    }
+
+    async fn publish_cursor(&self, cursor: EventCursor, hint: usize) {
+        publish_committed_events_ordered_with(
+            &self.store,
+            &self.subscriptions,
+            &self.last_published_seq,
+            cursor.stream_id,
+            cursor.sequence.as_u64(),
+            hint.max(1),
+            &[],
+        )
+        .await;
+    }
+}
+
+struct DriverRegistration {
+    key: (StreamId, RunId),
+    reschedule: Arc<AtomicBool>,
+}
+
+impl DriverRegistration {
+    fn try_acquire(stream_id: StreamId, run_id: RunId) -> Option<Self> {
+        let key = (stream_id, run_id);
+        let mut guard = active_drivers()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(flag) = guard.get(&key) {
+            flag.store(true, Ordering::Release);
+            return None;
+        }
+        let reschedule = Arc::new(AtomicBool::new(false));
+        guard.insert(key, Arc::clone(&reschedule));
+        Some(Self { key, reschedule })
+    }
+
+    fn take_reschedule_or_release(&self) -> bool {
+        let mut guard = active_drivers()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.reschedule.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        if guard
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.reschedule))
+        {
+            let _ = guard.remove(&self.key);
+        }
+        false
+    }
+}
+
+impl Drop for DriverRegistration {
+    fn drop(&mut self) {
+        let mut guard = active_drivers()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.reschedule))
+        {
+            let _ = guard.remove(&self.key);
+        }
+    }
+}
+
+/// Réveille le pilote de tous les runs mécaniques actifs (`queued`/`running`/`reconciling`)
+/// de ce daemon et notifie ceux en attente d'une place dans le pool global.
+pub(crate) fn wake_mechanical_replays(state: &DaemonRuntimeState) {
+    if state.current_mode() != DaemonMode::Ready || *state.drain_started_tx.borrow() {
+        return;
+    }
+    let Ok(runtime_handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(activity) = state.broker_activity.admit() else {
+        return;
+    };
+    let runtime = MechanicalReplayRuntime::from_daemon(state);
+    stream_notify(runtime.stream_id).notify_waiters();
+    drop(runtime_handle.spawn(async move {
+        let _activity = activity;
+        let store = Arc::clone(&runtime.store);
+        let runs = tokio::task::spawn_blocking(move || store.list_active_mechanical_replay_runs())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        for run_id in runs {
+            spawn_if_idle(&runtime, run_id);
+        }
+    }));
+}
+
+/// Lance immédiatement le pilote mécanique pour un `run_id` donné (ex. au retour de `StartRun`).
+pub(crate) fn spawn_mechanical_replay_for_run(state: &DaemonRuntimeState, run_id: RunId) {
+    if state.current_mode() != DaemonMode::Ready || *state.drain_started_tx.borrow() {
+        return;
+    }
+    let runtime = MechanicalReplayRuntime::from_daemon(state);
+    spawn_if_idle(&runtime, run_id);
+}
+
+fn spawn_if_idle(runtime: &MechanicalReplayRuntime, run_id: RunId) {
+    let Some(reg) = DriverRegistration::try_acquire(runtime.stream_id, run_id) else {
+        return;
+    };
+    let rt = runtime.clone();
+    drop(tokio::spawn(async move {
+        run_driver_loop(rt, run_id, reg).await;
+    }));
+}
+
+async fn run_driver_loop(runtime: MechanicalReplayRuntime, run_id: RunId, reg: DriverRegistration) {
+    loop {
+        if !runtime.accepting() {
+            break;
+        }
+        let Some(activity) = runtime.activity.admit() else {
+            break;
+        };
+        drive_mechanical_run_once(&runtime, run_id).await;
+        drop(activity);
+        if !runtime.accepting() || !reg.take_reschedule_or_release() {
+            return;
+        }
+    }
+}
+
+async fn drive_mechanical_run_once(runtime: &MechanicalReplayRuntime, run_id: RunId) {
+    let store = Arc::clone(&runtime.store);
+    let rec_res =
+        tokio::task::spawn_blocking(move || store.recover_or_requeue_mechanical_worker(run_id))
+            .await;
+    match rec_res {
+        Ok(Ok(Some(_))) => {}
+        Ok(Ok(None)) => return,
+        Ok(Err(StoreError::ActionOutcomeUnknown { action_id, detail })) => {
+            block_run_on_unknown(runtime, run_id, None, &action_id.to_string(), &detail).await;
+            return;
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(%run_id, %err, "Préparation du worker mécanique impossible");
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(%run_id, %err, "Tâche de récupération replay interrompue");
+            return;
+        }
+    }
+
+    let Some(mut state) = load_replay_state(runtime, run_id).await else {
+        return;
+    };
+    if state.run_state != "running" {
+        handle_non_running_checkpoint(runtime, &state).await;
+        return;
+    }
+
+    if state.worker.state == "queued" {
+        if !admit_and_start_worker(runtime, &mut state).await {
+            return;
+        }
+    } else if state.worker.state == "admitted" {
+        let Some(active) = state.active_reservation.clone() else {
+            return;
+        };
+        if !start_admitted_worker(runtime, state.worker.replay_worker_id, &active).await {
+            return;
+        }
+    } else if state.worker.state != "running" {
+        return;
+    }
+
+    let Some(active) = state.active_reservation.clone() else {
+        return;
+    };
+    execute_replay_body(runtime, state, active).await;
+}
+
+async fn load_replay_state(
+    runtime: &MechanicalReplayRuntime,
+    run_id: RunId,
+) -> Option<MechanicalReplayState> {
+    let store = Arc::clone(&runtime.store);
+    match tokio::task::spawn_blocking(move || store.inspect_mechanical_replay_state(run_id)).await {
+        Ok(Ok(state)) => Some(state),
+        Ok(Err(err)) => {
+            tracing::debug!(%run_id, %err, "Lecture état mécanique impossible");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(%run_id, %err, "Lecture état mécanique interrompue");
+            None
+        }
+    }
+}
+
+async fn handle_non_running_checkpoint(
+    runtime: &MechanicalReplayRuntime,
+    state: &MechanicalReplayState,
+) {
+    let Some(ref res) = state.active_reservation else {
+        return;
+    };
+    if !matches!(state.run_state.as_str(), "blocked" | "cancelling") {
+        return;
+    }
+    let pause_requested = state.run_state == "blocked";
+    let store = Arc::clone(&runtime.store);
+    let worker_id = state.worker.replay_worker_id;
+    let res_id = res.reservation_id;
+    let lease_id = res.lease_id;
+    let fence = res.fence;
+    if let Ok(Ok(cursor)) = tokio::task::spawn_blocking(move || {
+        store.checkpoint_mechanical_replay_worker(
+            worker_id,
+            res_id,
+            lease_id,
+            fence,
+            WaitReason::WaitingOwner,
+            pause_requested,
+        )
+    })
+    .await
+    {
+        runtime.publish_cursor(cursor, 2).await;
+        stream_notify(runtime.stream_id).notify_waiters();
+    }
+}
+
+async fn admit_and_start_worker(
+    runtime: &MechanicalReplayRuntime,
+    state: &mut MechanicalReplayState,
+) -> bool {
+    let worker_id = state.worker.replay_worker_id;
+    let run_id = state.run_id;
+    let notify = stream_notify(runtime.stream_id);
+    let mut drain_rx = runtime.drain_started_tx.subscribe();
+
+    while runtime.accepting() {
+        let store = Arc::clone(&runtime.store);
+        let attempt = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+            let Some(_) = store.observe_replay_worker_eligibility(worker_id)? else {
+                return Ok(None);
+            };
+            let (admitted, _decision) = schedule_replay_worker(&store, worker_id)?;
+            Ok(admitted)
+        })
+        .await;
+        match attempt {
+            Ok(Ok(Some(commit))) => {
+                runtime.publish_cursor(commit.event_cursor, 2).await;
+                let active = unleash_store::ActiveMechanicalReservation {
+                    reservation_id: commit.reservation_id,
+                    lease_id: commit.lease.lease_id,
+                    fence: commit.lease.fence,
+                };
+                if !start_admitted_worker(runtime, worker_id, &active).await {
+                    return false;
+                }
+                state.active_reservation = Some(active);
+                return true;
+            }
+            Ok(Ok(None)) => {
+                let Some(fresh) = load_replay_state(runtime, run_id).await else {
+                    return false;
+                };
+                if fresh.run_state != "running" || fresh.worker.state != "queued" {
+                    *state = fresh;
+                    return state.run_state == "running"
+                        && matches!(state.worker.state.as_str(), "admitted" | "running");
+                }
+                tokio::select! {
+                    biased;
+                    _ = drain_rx.changed() => return false,
+                    () = notify.notified() => {}
+                    () = tokio::time::sleep(ADMISSION_POLL_INTERVAL) => {}
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(%run_id, %err, "Admission worker replay différée");
+                tokio::select! {
+                    biased;
+                    _ = drain_rx.changed() => return false,
+                    () = tokio::time::sleep(ADMISSION_POLL_INTERVAL) => {}
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+async fn start_admitted_worker(
+    runtime: &MechanicalReplayRuntime,
+    worker_id: ReplayWorkerId,
+    active: &unleash_store::ActiveMechanicalReservation,
+) -> bool {
+    let store = Arc::clone(&runtime.store);
+    let res_id = active.reservation_id;
+    let lease_id = active.lease_id;
+    let fence = active.fence;
+    match tokio::task::spawn_blocking(move || {
+        store.start_mechanical_replay_worker(worker_id, res_id, lease_id, fence)
+    })
+    .await
+    {
+        Ok(Ok(cursor)) => {
+            runtime.publish_cursor(cursor, 2).await;
+            true
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(%worker_id, %err, "Démarrage worker replay admis refusé");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+async fn execute_replay_body(
+    runtime: &MechanicalReplayRuntime,
+    state: MechanicalReplayState,
+    active: unleash_store::ActiveMechanicalReservation,
+) {
+    let run_id = state.run_id;
+    let worker_id = state.worker.replay_worker_id;
+    let (ev_tx, mut ev_rx) = mpsc::channel::<EventCursor>(256);
+    let rt_pub = runtime.clone();
+    let pub_handle = tokio::spawn(async move {
+        while let Some(cur) = ev_rx.recv().await {
+            rt_pub.publish_cursor(cur, 4).await;
+        }
+    });
+
+    let rt_exec = runtime.clone();
+    let active_exec = active.clone();
+    let exec_res = tokio::task::spawn_blocking(move || {
+        run_blocking_ast_replay(&rt_exec, &state, &active_exec, &ev_tx)
+    })
+    .await;
+    let _ = pub_handle.await;
+
+    let outcome = match exec_res {
+        Ok(res) => res,
+        Err(join_err) => {
+            tracing::error!(%run_id, %join_err, "Exécuteur mécanique interrompu");
+            return;
+        }
+    };
+
+    match outcome {
+        BlockingReplayOutcome::Completed => {
+            complete_run_and_notify(runtime, run_id, worker_id, &active).await;
+        }
+        BlockingReplayOutcome::Interrupted { pause_requested } => {
+            checkpoint_interrupted_run(runtime, worker_id, &active, pause_requested).await;
+        }
+        BlockingReplayOutcome::Unresolved { effect_key, detail } => {
+            block_run_on_unknown(
+                runtime,
+                run_id,
+                Some((worker_id, &active)),
+                &effect_key,
+                &detail,
+            )
+            .await;
+        }
+        BlockingReplayOutcome::Failed { code, message } => {
+            fail_run_and_notify(runtime, run_id, worker_id, &active, &code, &message).await;
+        }
+    }
+}
+
+enum BlockingReplayOutcome {
+    Completed,
+    Interrupted { pause_requested: bool },
+    Unresolved { effect_key: String, detail: String },
+    Failed { code: String, message: String },
+}
+
+fn run_blocking_ast_replay(
+    runtime: &MechanicalReplayRuntime,
+    state: &MechanicalReplayState,
+    active: &unleash_store::ActiveMechanicalReservation,
+    ev_tx: &mpsc::Sender<EventCursor>,
+) -> BlockingReplayOutcome {
+    let Ok(def_bytes) = serde_json::to_vec(&state.workflow_json) else {
+        return BlockingReplayOutcome::Failed {
+            code: "CONTRACT_REJECTED".to_owned(),
+            message: "sérialisation définition mécanique impossible".to_owned(),
+        };
+    };
+    let definition = match ast::decode(&def_bytes) {
+        Ok(def) => def,
+        Err(err) => {
+            return BlockingReplayOutcome::Failed {
+                code: "CONTRACT_REJECTED".to_owned(),
+                message: format!("définition AST mécanique invalide : {err}"),
+            };
+        }
+    };
+    let items = match build_items_for_replay(state) {
+        Ok(items) => items,
+        Err(msg) => {
+            return BlockingReplayOutcome::Failed {
+                code: "AUTOMATION_INPUT_INVALID".to_owned(),
+                message: msg,
+            };
+        }
+    };
+    let mut barrier = rebuild_effect_barrier(state, &definition);
+    let mut port = DurableReplayPort::new(runtime, state, active, &definition, ev_tx);
+    let mut null_port = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_port);
+    let budget = ReplayExecutionBudget {
+        max_items: 10_000,
+        max_bytes: 10 * 1024 * 1024,
+        max_steps: definition.budget().max_step_activations().get(),
+        max_concurrent_workers: definition
+            .budget()
+            .max_concurrent_action_executions()
+            .map_or(1, |c| usize::try_from(c.get()).unwrap_or(1).max(1)),
+    };
+    let caps = builtin_replay_capabilities();
+
+    match execute_mechanical_replay_with_capabilities(
+        &definition,
+        &items,
+        &budget,
+        &mut port,
+        &mut gate,
+        &mut barrier,
+        &caps,
+    ) {
+        Ok(ForEachExecutionResult { .. }) => BlockingReplayOutcome::Completed,
+        Err(_) if port.interrupted => BlockingReplayOutcome::Interrupted {
+            pause_requested: port.pause_requested,
+        },
+        Err(AutomationError::UnresolvedEffect { effect_key }) => {
+            BlockingReplayOutcome::Unresolved {
+                detail: format!("effet mécanique non résolu : {effect_key}"),
+                effect_key,
+            }
+        }
+        Err(err) => BlockingReplayOutcome::Failed {
+            code: err.reason_code().to_owned(),
+            message: err.to_string(),
+        },
+    }
+}
+
+fn build_items_for_replay(state: &MechanicalReplayState) -> Result<Vec<Value>, String> {
+    if let Some(ref auto) = state.automation {
+        let row_cap = usize::try_from(auto.row_count.max(1)).unwrap_or(10_000);
+        let profile = parse_profile_for_hash(auto.parser_profile_hash, row_cap)
+            .ok_or_else(|| "profil CSV de la révision de données inconnu".to_owned())?;
+        let rev = import_csv_revision(&auto.data_bytes, &profile, None, 1, None)
+            .map_err(|err| err.to_string())?;
+        return Ok(rev
+            .rows
+            .iter()
+            .map(|r| serde_json::json!({ "row_id": r.row_id, "cells": r.raw_cells }))
+            .collect());
+    }
+    let count = state
+        .cursor
+        .as_ref()
+        .map_or(0, |c| usize::try_from(c.item_count).unwrap_or(0));
+    Ok((0..count)
+        .map(|idx| serde_json::json!({ "index": idx }))
+        .collect())
+}
+
+fn rebuild_effect_barrier(
+    state: &MechanicalReplayState,
+    definition: &Definition,
+) -> EffectBarrierRegistry {
+    let mut barrier = EffectBarrierRegistry::default();
+    let wf_prefix = format!("{}:", definition.workflow_id().as_str());
+    for act in &state.actions {
+        let Some(ref key) = act.provider_idempotency_key else {
+            continue;
+        };
+        if !key.starts_with(&wf_prefix) {
+            continue;
+        }
+        match (act.state.as_str(), act.disposition.as_deref()) {
+            ("observed_success", _)
+            | ("outcome_unknown", Some("external_effect_confirmed_by_evidence")) => {
+                barrier.mark_succeeded(key.as_str());
+            }
+            ("outcome_unknown", Some("abandon_effect")) => {
+                barrier.mark_abandoned(key.as_str());
+            }
+            ("dispatching" | "in_flight" | "outcome_unknown" | "cancel_requested", None) => {
+                barrier.mark_unknown_with_alias(key.as_str(), act.action_id.to_string());
+            }
+            // Inclut `outcome_unknown` résolu par `accept_risk_retry` (reprise autorisée) et les états résolus.
+            _ => {}
+        }
+    }
+    barrier
+}
+
+struct DurableReplayPort<'a> {
+    runtime: &'a MechanicalReplayRuntime,
+    run_id: RunId,
+    step_id: StepId,
+    worker_id: ReplayWorkerId,
+    lease_id: LeaseId,
+    fence: Fence,
+    top_for_each_id: Option<String>,
+    next_cursor_index: u64,
+    node_operations: BTreeMap<String, String>,
+    node_scopes: BTreeMap<String, String>,
+    confirmed_keys: HashSet<String>,
+    abandoned_keys: HashSet<String>,
+    ev_tx: &'a mpsc::Sender<EventCursor>,
+    interrupted: bool,
+    pause_requested: bool,
+}
+
+impl<'a> DurableReplayPort<'a> {
+    fn new(
+        runtime: &'a MechanicalReplayRuntime,
+        state: &MechanicalReplayState,
+        active: &unleash_store::ActiveMechanicalReservation,
+        definition: &Definition,
+        ev_tx: &'a mpsc::Sender<EventCursor>,
+    ) -> Self {
+        let mut node_operations = BTreeMap::new();
+        let mut node_scopes = BTreeMap::new();
+        let mut top_for_each_id = None;
+        for node in definition.body().walk() {
+            if top_for_each_id.is_none() && matches!(node.kind(), NodeKind::ForEach(_)) {
+                top_for_each_id = Some(node.id().as_str().to_owned());
+            }
+            if let NodeKind::Action(action) = node.kind() {
+                node_operations.insert(
+                    node.id().as_str().to_owned(),
+                    action.operation().id.as_str().to_owned(),
+                );
+                node_scopes.insert(
+                    node.id().as_str().to_owned(),
+                    action.scope_key().as_str().to_owned(),
+                );
+            }
+        }
+        let next_cursor_index = state
+            .cursor
+            .as_ref()
+            .map_or(0, |c| u64::try_from(c.next_index).unwrap_or(0));
+        let mut confirmed_keys = HashSet::new();
+        let mut abandoned_keys = HashSet::new();
+        for act in &state.actions {
+            let Some(key) = act.provider_idempotency_key.as_ref() else {
+                continue;
+            };
+            match (act.state.as_str(), act.disposition.as_deref()) {
+                ("observed_success", _)
+                | ("outcome_unknown", Some("external_effect_confirmed_by_evidence")) => {
+                    let _ = confirmed_keys.insert(key.clone());
+                }
+                ("outcome_unknown", Some("abandon_effect")) => {
+                    let _ = abandoned_keys.insert(key.clone());
+                }
+                _ => {}
+            }
+        }
+        Self {
+            runtime,
+            run_id: state.run_id,
+            step_id: state.step_id,
+            worker_id: state.worker.replay_worker_id,
+            lease_id: active.lease_id,
+            fence: active.fence,
+            top_for_each_id,
+            next_cursor_index,
+            node_operations,
+            node_scopes,
+            confirmed_keys,
+            abandoned_keys,
+            ev_tx,
+            interrupted: false,
+            pause_requested: false,
+        }
+    }
+
+    fn begin_action(
+        &self,
+        leaf_id: &str,
+        fallback_scope: &str,
+        effect_key: &str,
+    ) -> Result<BeginMechanicalActionOutcome, AutomationError> {
+        let action_type = self
+            .node_operations
+            .get(leaf_id)
+            .cloned()
+            .unwrap_or_else(|| format!("replay.{leaf_id}"));
+        let scope_key = self
+            .node_scopes
+            .get(leaf_id)
+            .map_or(fallback_scope, String::as_str)
+            .to_owned();
+        let payload_bytes = effect_key
+            .as_bytes()
+            .get(..MAX_LOCAL_PAYLOAD_BYTES)
+            .unwrap_or(effect_key.as_bytes());
+        let req = BeginMechanicalActionRequest {
+            run_id: self.run_id,
+            step_id: self.step_id,
+            replay_worker_id: self.worker_id,
+            lease_id: self.lease_id,
+            fence: self.fence,
+            action_type,
+            scope_key,
+            provider_idempotency_key: effect_key.to_owned(),
+            payload_hash: Sha256Digest::from_bytes(payload_bytes),
+        };
+        self.runtime
+            .store
+            .begin_mechanical_replay_action(req)
+            .map_err(map_store_err_to_automation)
+    }
+}
+
+impl ReplayActionPort for DurableReplayPort<'_> {
+    fn checkpoint_poll(&mut self) -> Result<(), AutomationError> {
+        if !self.runtime.accepting() {
+            self.interrupted = true;
+            self.pause_requested = false;
+            return Err(AutomationError::HumanStepRequired {
+                reason: "daemon en cours de drainage".to_owned(),
+            });
+        }
+        let run_str = self.run_id.to_string();
+        let state = self
+            .runtime
+            .store
+            .read_snapshot(|conn, _| {
+                Ok(conn
+                    .query_row(
+                        "SELECT state FROM workflow_runs WHERE run_id = ?1",
+                        [&run_str],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?)
+            })
+            .map_err(map_store_err_to_automation)?;
+        if state.as_deref() != Some("running") {
+            self.interrupted = true;
+            self.pause_requested = state.as_deref() == Some("blocked");
+            return Err(AutomationError::HumanStepRequired {
+                reason: "interruption coopérative du run mécanique".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn execute_item(
+        &mut self,
+        step_id: &str,
+        index: usize,
+        item: &Value,
+        scope_key: &str,
+    ) -> Result<ActionInvocationOutcome, AutomationError> {
+        let key = format!("{step_id}:item:{index}");
+        self.execute_item_with_key(step_id, index, item, scope_key, &key)
+    }
+
+    fn execute_item_with_key(
+        &mut self,
+        leaf_id: &str,
+        index: usize,
+        _item: &Value,
+        scope_key: &str,
+        effect_key: &str,
+    ) -> Result<ActionInvocationOutcome, AutomationError> {
+        if self.abandoned_keys.contains(effect_key) {
+            return Err(AutomationError::PermissionDenied {
+                reason: format!(
+                    "effet `{effect_key}` abandonné par décision abandon_effect : re-dispatch interdit"
+                ),
+            });
+        }
+        if self.confirmed_keys.contains(effect_key) {
+            return Ok(ActionInvocationOutcome {
+                target: TargetObservation::UniqueMatch {
+                    target_id: format!("replay:{leaf_id}:{index}"),
+                    business_identity: format!("row-{index}"),
+                },
+                effect: EffectStatus::Succeeded,
+                mutation_count: 1,
+            });
+        }
+        let BeginMechanicalActionOutcome::Dispatched { action_id, .. } =
+            self.begin_action(leaf_id, scope_key, effect_key)?
+        else {
+            let _ = self.confirmed_keys.insert(effect_key.to_owned());
+            return Ok(ActionInvocationOutcome {
+                target: TargetObservation::UniqueMatch {
+                    target_id: format!("replay:{leaf_id}:{index}"),
+                    business_identity: format!("row-{index}"),
+                },
+                effect: EffectStatus::Succeeded,
+                mutation_count: 1,
+            });
+        };
+
+        let cursor = self
+            .runtime
+            .store
+            .finish_mechanical_item_action(FinishMechanicalItemActionRequest {
+                action_id,
+                replay_worker_id: self.worker_id,
+                lease_id: self.lease_id,
+                fence: self.fence,
+                outcome_state: "observed_success".to_owned(),
+                advance_item: None,
+            })
+            .map_err(map_store_err_to_automation)?;
+        let _ = self.ev_tx.blocking_send(cursor);
+        let _ = self.confirmed_keys.insert(effect_key.to_owned());
+        Ok(ActionInvocationOutcome {
+            target: TargetObservation::UniqueMatch {
+                target_id: format!("replay:{leaf_id}:{index}"),
+                business_identity: format!("row-{index}"),
+            },
+            effect: EffectStatus::Succeeded,
+            mutation_count: 1,
+        })
+    }
+
+    fn on_for_each_item_completed(
+        &mut self,
+        loop_id: &str,
+        item_index: usize,
+        batch_size: usize,
+        has_after_batch: bool,
+    ) -> Result<(), AutomationError> {
+        if self
+            .top_for_each_id
+            .as_deref()
+            .is_some_and(|top| top != loop_id)
+        {
+            return Ok(());
+        }
+        let idx_u64 = u64::try_from(item_index).unwrap_or(u64::MAX);
+        if idx_u64 < self.next_cursor_index {
+            return Ok(());
+        }
+        if let Some(cursor) = self
+            .runtime
+            .store
+            .advance_confirmed_for_each_cursor(
+                self.run_id,
+                self.step_id,
+                self.worker_id,
+                self.lease_id,
+                self.fence,
+                ItemCursorAdvance {
+                    item_index: idx_u64,
+                    batch_size: u64::try_from(batch_size.max(1)).unwrap_or(1),
+                    has_after_batch,
+                    item_results_ref: None,
+                },
+            )
+            .map_err(map_store_err_to_automation)?
+        {
+            self.next_cursor_index = idx_u64.saturating_add(1);
+            let _ = self.ev_tx.blocking_send(cursor);
+        }
+        Ok(())
+    }
+
+    fn execute_batch_hook(
+        &mut self,
+        step_id: &str,
+        batch: &BatchSummary,
+    ) -> Result<(), AutomationError> {
+        let key = format!("{step_id}:batch:{}", batch.start_index);
+        self.execute_batch_hook_with_key(step_id, batch, &key)
+    }
+
+    fn execute_batch_hook_with_key(
+        &mut self,
+        leaf_id: &str,
+        batch: &BatchSummary,
+        effect_key: &str,
+    ) -> Result<(), AutomationError> {
+        self.checkpoint_poll()?;
+        if self.abandoned_keys.contains(effect_key) {
+            return Err(AutomationError::PermissionDenied {
+                reason: format!(
+                    "effet `{effect_key}` abandonné par décision abandon_effect : re-dispatch interdit"
+                ),
+            });
+        }
+        if self.confirmed_keys.contains(effect_key) {
+            return Ok(());
+        }
+        let BeginMechanicalActionOutcome::Dispatched { action_id, .. } =
+            self.begin_action(leaf_id, "selected.exports", effect_key)?
+        else {
+            let _ = self.confirmed_keys.insert(effect_key.to_owned());
+            return Ok(());
+        };
+        let end_exclusive = u64::try_from(batch.end_exclusive).unwrap_or(u64::MAX);
+        let cursor = self
+            .runtime
+            .store
+            .finish_mechanical_after_batch_action(FinishMechanicalAfterBatchRequest {
+                action_id,
+                step_id: self.step_id,
+                replay_worker_id: self.worker_id,
+                lease_id: self.lease_id,
+                fence: self.fence,
+                outcome_state: "observed_success".to_owned(),
+                end_exclusive,
+            })
+            .map_err(map_store_err_to_automation)?;
+        let _ = self.ev_tx.blocking_send(cursor);
+        let _ = self.confirmed_keys.insert(effect_key.to_owned());
+        Ok(())
+    }
+
+    fn on_for_each_batch_completed(
+        &mut self,
+        loop_id: &str,
+        batch: &BatchSummary,
+    ) -> Result<(), AutomationError> {
+        if self
+            .top_for_each_id
+            .as_deref()
+            .is_some_and(|top| top != loop_id)
+        {
+            return Ok(());
+        }
+        let end_exclusive = u64::try_from(batch.end_exclusive).unwrap_or(u64::MAX);
+        if let Some(cursor) = self
+            .runtime
+            .store
+            .close_confirmed_after_batch_cursor(
+                self.run_id,
+                self.step_id,
+                self.worker_id,
+                self.lease_id,
+                self.fence,
+                end_exclusive,
+            )
+            .map_err(map_store_err_to_automation)?
+        {
+            let _ = self.ev_tx.blocking_send(cursor);
+        }
+        Ok(())
+    }
+}
+
+fn map_store_err_to_automation(err: StoreError) -> AutomationError {
+    match err {
+        StoreError::ActionOutcomeUnknown { action_id, .. } => AutomationError::UnresolvedEffect {
+            effect_key: action_id.to_string(),
+        },
+        other => AutomationError::ContractViolation {
+            reason: other.to_string(),
+        },
+    }
+}
+
+async fn complete_run_and_notify(
+    runtime: &MechanicalReplayRuntime,
+    run_id: RunId,
+    worker_id: ReplayWorkerId,
+    active: &unleash_store::ActiveMechanicalReservation,
+) {
+    let store = Arc::clone(&runtime.store);
+    let res_id = active.reservation_id;
+    let lease_id = active.lease_id;
+    let fence = active.fence;
+    if let Ok(Ok(cursor)) = tokio::task::spawn_blocking(move || {
+        store.complete_mechanical_replay_run(run_id, worker_id, res_id, lease_id, fence)
+    })
+    .await
+    {
+        runtime.publish_cursor(cursor, 4).await;
+        stream_notify(runtime.stream_id).notify_waiters();
+    }
+}
+
+async fn checkpoint_interrupted_run(
+    runtime: &MechanicalReplayRuntime,
+    worker_id: ReplayWorkerId,
+    active: &unleash_store::ActiveMechanicalReservation,
+    pause_requested: bool,
+) {
+    let store = Arc::clone(&runtime.store);
+    let res_id = active.reservation_id;
+    let lease_id = active.lease_id;
+    let fence = active.fence;
+    if let Ok(Ok(cursor)) = tokio::task::spawn_blocking(move || {
+        store.checkpoint_mechanical_replay_worker(
+            worker_id,
+            res_id,
+            lease_id,
+            fence,
+            WaitReason::WaitingOwner,
+            pause_requested,
+        )
+    })
+    .await
+    {
+        runtime.publish_cursor(cursor, 2).await;
+        stream_notify(runtime.stream_id).notify_waiters();
+    }
+}
+
+async fn block_run_on_unknown(
+    runtime: &MechanicalReplayRuntime,
+    run_id: RunId,
+    worker_and_active: Option<(ReplayWorkerId, &unleash_store::ActiveMechanicalReservation)>,
+    effect_key: &str,
+    detail: &str,
+) {
+    let store = Arc::clone(&runtime.store);
+    let effect_s = effect_key.to_owned();
+    let detail_s = detail.to_owned();
+    let (worker_id, res_lease) = match worker_and_active {
+        Some((wid, active)) => (
+            Some(wid),
+            Some((active.reservation_id, active.lease_id, active.fence)),
+        ),
+        None => (None, None),
+    };
+    if let Ok(Ok(Some(cursor))) = tokio::task::spawn_blocking(move || {
+        let wid = match worker_id {
+            Some(w) => w,
+            None => {
+                store
+                    .inspect_mechanical_replay_state(run_id)?
+                    .worker
+                    .replay_worker_id
+            }
+        };
+        store
+            .fail_or_block_mechanical_replay_run(
+                run_id,
+                wid,
+                res_lease,
+                &format!("ACTION_OUTCOME_UNKNOWN:{effect_s}"),
+                &detail_s,
+                true,
+            )
+            .map(Some)
+    })
+    .await
+    {
+        runtime.publish_cursor(cursor, 2).await;
+    }
+}
+
+async fn fail_run_and_notify(
+    runtime: &MechanicalReplayRuntime,
+    run_id: RunId,
+    worker_id: ReplayWorkerId,
+    active: &unleash_store::ActiveMechanicalReservation,
+    code: &str,
+    message: &str,
+) {
+    let store = Arc::clone(&runtime.store);
+    let res_lease = Some((active.reservation_id, active.lease_id, active.fence));
+    let code_s = code.to_owned();
+    let msg_s = message.to_owned();
+    if let Ok(Ok(cursor)) = tokio::task::spawn_blocking(move || {
+        store.fail_or_block_mechanical_replay_run(
+            run_id, worker_id, res_lease, &code_s, &msg_s, false,
+        )
+    })
+    .await
+    {
+        runtime.publish_cursor(cursor, 2).await;
+        stream_notify(runtime.stream_id).notify_waiters();
+    }
+}

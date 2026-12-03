@@ -11,6 +11,8 @@
     reason = "Tests d'intégration F019 : fixtures et assertions explicites"
 )]
 
+use std::fmt::Write;
+
 use jsonschema::Draft;
 use serde_json::{Value, json};
 use unleash_domain::{ModelPolicy, ReconcileOutcome, Sha256Digest};
@@ -29,7 +31,7 @@ use unleash_harness::engine::automation::replay::{
     ActionInvocationOutcome, AdmissionPool, AdmissionUnitKind, EffectBarrierRegistry, EffectStatus,
     ReconcileCsvConfig, ReconciliationDiscrepancy, ReconciliationReport, ReplayActionPort,
     ReplayExecutionBudget, TargetObservation, authorize_action_grants, execute_for_each_replay,
-    execute_reconcile_csv,
+    execute_mechanical_replay_with_capabilities, execute_reconcile_csv,
 };
 use unleash_harness::engine::automation::supervision::{
     ApprovalDecision, ApprovalGatePolicy, ArtifactRegistryStatus, BlockSpec, CheckpointPolicy,
@@ -40,8 +42,8 @@ use unleash_harness::engine::automation::supervision::{
 use unleash_harness::engine::automation::{
     AutomationError, ErrorClass, ExecutionMode, IsolationGuarantee, ModelCallOutcome,
     ModelCallPort, ModelCallRequest, ModelDispatchGate, ModelRequestKind, NullModelPort,
-    OperationCapability, OperationModelRequirement, RetryClass, validate_workflow_for_mode,
-    validate_workflow_mode,
+    OperationCapability, OperationModelRequirement, RetryClass, builtin_replay_capabilities,
+    validate_workflow_for_mode, validate_workflow_mode,
 };
 use unleash_harness::profile::Profile;
 use unleash_harness::templates::{
@@ -3210,4 +3212,777 @@ fn t_f019_018_deprecated_and_revoked_version_blocks_without_latest_fallback() {
         check_artifact_eligibility(&purged, false),
         Err(AutomationError::BundleUnavailable { .. })
     ));
+}
+
+#[derive(Default)]
+struct RecordingReplayPort {
+    calls: Vec<(String, usize, String)>,
+    batch_calls: Vec<(String, usize, usize, bool)>,
+    batch_completions: Vec<(String, usize, usize, bool)>,
+    unknown_on_step: Option<String>,
+    business_mismatch_mutated_on_step: Option<String>,
+    ambiguous_mutated_on_step: Option<String>,
+    missing_clean_on_step: Option<String>,
+    human_step_on_step: Option<String>,
+    unknown_on_batch_step: Option<String>,
+    fail_batch_once_unknown: bool,
+}
+
+impl ReplayActionPort for RecordingReplayPort {
+    fn execute_item(
+        &mut self,
+        step_id: &str,
+        index: usize,
+        _item: &Value,
+        scope_key: &str,
+    ) -> Result<ActionInvocationOutcome, AutomationError> {
+        self.calls
+            .push((step_id.to_owned(), index, scope_key.to_owned()));
+        if self.human_step_on_step.as_deref() == Some(step_id) {
+            return Err(AutomationError::HumanStepRequired {
+                reason: "approval required".to_owned(),
+            });
+        }
+        if self.missing_clean_on_step.as_deref() == Some(step_id) {
+            return Ok(ActionInvocationOutcome {
+                target: TargetObservation::Missing,
+                effect: EffectStatus::Succeeded,
+                mutation_count: 0,
+            });
+        }
+        if self.ambiguous_mutated_on_step.as_deref() == Some(step_id) {
+            return Ok(ActionInvocationOutcome {
+                target: TargetObservation::Ambiguous { candidate_count: 2 },
+                effect: EffectStatus::Succeeded,
+                mutation_count: 1,
+            });
+        }
+        if self.business_mismatch_mutated_on_step.as_deref() == Some(step_id) {
+            return Ok(ActionInvocationOutcome {
+                target: TargetObservation::UniqueMatch {
+                    target_id: format!("target-{step_id}-{index}"),
+                    business_identity: format!("biz-{index}"),
+                },
+                effect: EffectStatus::BusinessMismatch {
+                    detail: "post-mutation mismatch".to_owned(),
+                },
+                mutation_count: 1,
+            });
+        }
+        if self.unknown_on_step.as_deref() == Some(step_id) {
+            return Ok(ActionInvocationOutcome {
+                target: TargetObservation::UniqueMatch {
+                    target_id: format!("target-{step_id}-{index}"),
+                    business_identity: format!("biz-{index}"),
+                },
+                effect: EffectStatus::Unknown {
+                    effect_key: format!("logical-{step_id}-{index}"),
+                },
+                mutation_count: 1,
+            });
+        }
+        Ok(ActionInvocationOutcome {
+            target: TargetObservation::UniqueMatch {
+                target_id: format!("target-{step_id}-{index}"),
+                business_identity: format!("biz-{index}"),
+            },
+            effect: EffectStatus::Succeeded,
+            mutation_count: 1,
+        })
+    }
+
+    fn execute_batch_hook(
+        &mut self,
+        step_id: &str,
+        batch: &unleash_harness::engine::automation::replay::BatchSummary,
+    ) -> Result<(), AutomationError> {
+        self.batch_calls.push((
+            step_id.to_owned(),
+            batch.start_index,
+            batch.end_exclusive,
+            batch.is_last,
+        ));
+        if self.unknown_on_batch_step.as_deref() == Some(step_id) || self.fail_batch_once_unknown {
+            self.fail_batch_once_unknown = false;
+            return Err(AutomationError::UnresolvedEffect {
+                effect_key: format!("logical-batch-{step_id}-{}", batch.start_index),
+            });
+        }
+        Ok(())
+    }
+
+    fn on_for_each_batch_completed(
+        &mut self,
+        loop_id: &str,
+        batch: &unleash_harness::engine::automation::replay::BatchSummary,
+    ) -> Result<(), AutomationError> {
+        self.batch_completions.push((
+            loop_id.to_owned(),
+            batch.start_index,
+            batch.end_exclusive,
+            batch.is_last,
+        ));
+        Ok(())
+    }
+}
+
+fn action_json(id: &str, op: &str, scope: &str) -> Value {
+    json!({
+        "id": id,
+        "kind": "action",
+        "operation": { "id": op, "version": 1 },
+        "contract_profile": { "id": "fixture.observation", "version": 1 },
+        "scope_key": scope,
+        "inputs": {},
+        "timeout_seconds": 30,
+        "max_attempts": 1,
+        "retry_policy": "never"
+    })
+}
+
+fn replay_v1_2_workflow(wf_id: &str, max_steps: u64, body: &Value, completion_path: &str) -> Value {
+    json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": wf_id,
+        "version": 1,
+        "name": "Replay composite AST",
+        "description": "Tests AUTO-02/AUTO-04",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 300,
+            "max_step_activations": max_steps,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": body,
+        "completion": {
+            "success_when": {
+                "op": "exists",
+                "path": completion_path
+            }
+        }
+    })
+}
+
+// T-F019-AUTO02 — Composite ASTs inside body / after_batch and nested for_each in wrappers.
+#[test]
+fn t_auto02_for_each_composite_ast_and_nested_wrappers() {
+    let budget = ReplayExecutionBudget::default();
+    let mut null_model = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_model);
+
+    // 1. for_each body = sequence([first-row, second-row]), composite after_batch = sequence([hook-1, hook-2])
+    let seq_doc = replay_v1_2_workflow(
+        "fixture.auto02-seq",
+        50,
+        &json!({
+            "id": "rows",
+            "kind": "for_each",
+            "items": { "source": "path", "path": "/input/rows" },
+            "max_items": 5,
+            "batch_size": 2,
+            "body": {
+                "id": "row-sequence",
+                "kind": "sequence",
+                "steps": [
+                    action_json("first-row", "fixture.observe-row", "scope-first"),
+                    action_json("second-row", "fixture.observe-row", "scope-second"),
+                ]
+            },
+            "after_batch": {
+                "id": "batch-seq",
+                "kind": "sequence",
+                "steps": [
+                    action_json("hook-1", "fixture.record-batch", "scope-batch-1"),
+                    action_json("hook-2", "fixture.record-batch", "scope-batch-2"),
+                ]
+            }
+        }),
+        "/results/rows/outputs/all_items_completed",
+    );
+    let seq_bytes = serde_json::to_vec(&seq_doc).unwrap();
+    assert_valid_v1_2_schema(&seq_bytes);
+    let seq_def = decode(&seq_bytes).unwrap();
+    let mut port = RecordingReplayPort::default();
+    let mut barrier = EffectBarrierRegistry::default();
+    let items = vec![json!({"id": "r1"}), json!({"id": "r2"})];
+    let res = execute_for_each_replay(
+        &seq_def,
+        &items,
+        &budget,
+        &mut port,
+        &mut gate,
+        &mut barrier,
+    )
+    .expect("composite body & after_batch sequence succeed");
+    assert!(res.all_items_completed);
+    assert_eq!(res.completed_count, 2);
+    assert_eq!(
+        port.calls,
+        vec![
+            ("first-row".to_owned(), 0, "scope-first".to_owned()),
+            ("second-row".to_owned(), 0, "scope-second".to_owned()),
+            ("first-row".to_owned(), 1, "scope-first".to_owned()),
+            ("second-row".to_owned(), 1, "scope-second".to_owned()),
+        ]
+    );
+    assert_eq!(
+        port.batch_calls,
+        vec![
+            ("hook-1".to_owned(), 0, 2, true),
+            ("hook-2".to_owned(), 0, 2, true),
+        ]
+    );
+
+    // 2. Partial failure (second-row unknown) blocks item completion & skips already-confirmed first-row on resume
+    let mut partial_port = RecordingReplayPort {
+        unknown_on_step: Some("second-row".to_owned()),
+        ..Default::default()
+    };
+    let mut partial_barrier = EffectBarrierRegistry::default();
+    let err = execute_for_each_replay(
+        &seq_def,
+        &[json!({"id": "r1"})],
+        &budget,
+        &mut partial_port,
+        &mut gate,
+        &mut partial_barrier,
+    )
+    .expect_err("second-row unknown blocks completion");
+    assert_eq!(err.reason_code(), "UNRESOLVED_EFFECT");
+    assert!(partial_port.batch_calls.is_empty());
+
+    // Without reconciling, retry is blocked BEFORE calling any leaf action again
+    let mut blocked_port = RecordingReplayPort::default();
+    let blocked = execute_for_each_replay(
+        &seq_def,
+        &[json!({"id": "r1"})],
+        &budget,
+        &mut blocked_port,
+        &mut gate,
+        &mut partial_barrier,
+    )
+    .expect_err("blocked before calling leaves");
+    assert_eq!(blocked.reason_code(), "UNRESOLVED_EFFECT");
+    assert!(blocked_port.calls.is_empty());
+
+    // After explicit reconciliation, resume executes ONLY second-row (first-row is ObservedSuccess)
+    partial_barrier
+        .reconcile(
+            "logical-second-row-0",
+            ReconcileOutcome::ConfirmedFailureNoEffect,
+        )
+        .unwrap();
+    let mut resumed_port = RecordingReplayPort::default();
+    let resumed = execute_for_each_replay(
+        &seq_def,
+        &[json!({"id": "r1"})],
+        &budget,
+        &mut resumed_port,
+        &mut gate,
+        &mut partial_barrier,
+    )
+    .expect("resume skips confirmed first-row and finishes second-row");
+    assert_eq!(resumed.completed_count, 1);
+    assert_eq!(
+        resumed_port.calls,
+        vec![("second-row".to_owned(), 0, "scope-second".to_owned())]
+    );
+
+    // 3. choice + parallel inside body
+    let choice_par_doc = replay_v1_2_workflow(
+        "fixture.auto02-choice-par",
+        50,
+        &json!({
+            "id": "rows",
+            "kind": "for_each",
+            "items": { "source": "path", "path": "/input/rows" },
+            "max_items": 5,
+            "batch_size": 5,
+            "body": {
+                "id": "route-choice",
+                "kind": "choice",
+                "cases": [
+                    {
+                        "when": {
+                            "op": "eq",
+                            "path": "/items/rows/value/kind",
+                            "value": "parallel"
+                        },
+                        "then": {
+                            "id": "fanout",
+                            "kind": "parallel",
+                            "join": "all",
+                            "branches": [
+                                action_json("par-a", "fixture.observe-row", "s-a"),
+                                action_json("par-b", "fixture.observe-row", "s-b"),
+                            ]
+                        }
+                    }
+                ],
+                "otherwise": action_json("fallback-leaf", "fixture.observe-row", "s-def")
+            }
+        }),
+        "/results/rows/outputs/all_items_completed",
+    );
+    let cp_def = decode(&serde_json::to_vec(&choice_par_doc).unwrap()).unwrap();
+    let mut cp_port = RecordingReplayPort::default();
+    let mut cp_barrier = EffectBarrierRegistry::default();
+    let cp_res = execute_for_each_replay(
+        &cp_def,
+        &[json!({"kind": "parallel"}), json!({"kind": "other"})],
+        &budget,
+        &mut cp_port,
+        &mut gate,
+        &mut cp_barrier,
+    )
+    .expect("choice + parallel");
+    assert_eq!(cp_res.completed_count, 2);
+    assert_eq!(
+        cp_port.calls,
+        vec![
+            ("par-a".to_owned(), 0, "s-a".to_owned()),
+            ("par-b".to_owned(), 0, "s-b".to_owned()),
+            ("fallback-leaf".to_owned(), 1, "s-def".to_owned()),
+        ]
+    );
+
+    // 4. Legal for_each nested inside an outer sequence wrapper (no longer refused!)
+    let wrapped_doc = replay_v1_2_workflow(
+        "fixture.auto02-wrapped",
+        50,
+        &json!({
+            "id": "outer-seq",
+            "kind": "sequence",
+            "steps": [
+                action_json("pre-step", "fixture.observe-row", "scope-pre"),
+                {
+                    "id": "inner-loop",
+                    "kind": "for_each",
+                    "items": { "source": "path", "path": "/input/rows" },
+                    "max_items": 5,
+                    "batch_size": 2,
+                    "body": action_json("row-leaf", "fixture.observe-row", "scope-row")
+                },
+                action_json("post-step", "fixture.record-batch", "scope-post")
+            ]
+        }),
+        "/results/outer-seq/outputs",
+    );
+    let wrapped_def = decode(&serde_json::to_vec(&wrapped_doc).unwrap()).unwrap();
+    let mut wrapped_port = RecordingReplayPort::default();
+    let mut wrapped_barrier = EffectBarrierRegistry::default();
+    let wrapped_res = execute_for_each_replay(
+        &wrapped_def,
+        &[json!({"id": 1}), json!({"id": 2})],
+        &budget,
+        &mut wrapped_port,
+        &mut gate,
+        &mut wrapped_barrier,
+    )
+    .expect("for_each nested in sequence executes all leaves cleanly");
+    assert_eq!(wrapped_res.completed_count, 2);
+    assert_eq!(
+        wrapped_port.calls,
+        vec![
+            ("pre-step".to_owned(), 0, "scope-pre".to_owned()),
+            ("row-leaf".to_owned(), 0, "scope-row".to_owned()),
+            ("row-leaf".to_owned(), 1, "scope-row".to_owned()),
+            ("post-step".to_owned(), 0, "scope-post".to_owned()),
+        ]
+    );
+
+    // 5. True nested for_each inside for_each
+    let nested_fe_doc = replay_v1_2_workflow(
+        "fixture.auto02-nested-fe",
+        100,
+        &json!({
+            "id": "outer-loop",
+            "kind": "for_each",
+            "items": { "source": "path", "path": "/input/rows" },
+            "max_items": 5,
+            "batch_size": 5,
+            "body": {
+                "id": "inner-loop",
+                "kind": "for_each",
+                "items": { "source": "path", "path": "/items/outer-loop/value/sub" },
+                "max_items": 5,
+                "batch_size": 5,
+                "body": action_json("sub-leaf", "fixture.observe-row", "scope-sub")
+            }
+        }),
+        "/results/outer-loop/outputs/all_items_completed",
+    );
+    let nested_def = decode(&serde_json::to_vec(&nested_fe_doc).unwrap()).unwrap();
+    let mut nested_port = RecordingReplayPort::default();
+    let mut nested_barrier = EffectBarrierRegistry::default();
+    let nested_res = execute_for_each_replay(
+        &nested_def,
+        &[json!({"sub": ["a", "b"]}), json!({"sub": ["c"]})],
+        &budget,
+        &mut nested_port,
+        &mut gate,
+        &mut nested_barrier,
+    )
+    .expect("nested for_each dispatches inner leaves");
+    assert_eq!(nested_res.completed_count, 2);
+    assert_eq!(nested_port.calls.len(), 3);
+}
+
+// T-F019-AUTO03 — Semicolon vs comma CSVs produce identical ReplayRows dry-run verdicts and bounds
+#[test]
+fn t_auto03_semicolon_and_comma_replay_rows_produce_identical_dry_run_and_bounds() {
+    let base_params = json!({
+        "procedure_id": "fixture.observe-row",
+        "procedure_version": 1,
+        "data_source": "exports/rows.csv",
+        "target_scope": "fixture-records",
+        "max_items": 3,
+        "batch_size": 2
+    });
+
+    for (count, expect_pass) in [(2, true), (3, true), (4, false)] {
+        let mut comma_csv = String::from("row_id,sku\n");
+        let mut semi_csv = String::from("row_id;sku\n");
+        for i in 0..count {
+            let _ = writeln!(comma_csv, "r{i},SKU-{i}");
+            let _ = writeln!(semi_csv, "r{i};SKU-{i}");
+        }
+
+        let comma_report = evaluate_automation_for_publication(&AutomationEvaluationRequest {
+            draft_id: "draft-comma".to_owned(),
+            draft_revision: 1,
+            template_id: GuidedTemplateId::ReplayRows,
+            parameters: base_params.clone(),
+            requested_mode: ExecutionMode::DeterministicReplay,
+            requested_model_policy: ModelPolicy::Forbidden,
+            expected_compiled_digest: None,
+            sample_data: EvaluationSampleData::ReplayRowsProfiled {
+                rows_csv: comma_csv.into_bytes(),
+                profile: CsvParseProfile {
+                    separator: CsvSeparator::Comma,
+                    ..CsvParseProfile::default()
+                },
+            },
+            claim_check: None,
+        })
+        .unwrap();
+
+        let semi_report = evaluate_automation_for_publication(&AutomationEvaluationRequest {
+            draft_id: "draft-semi".to_owned(),
+            draft_revision: 1,
+            template_id: GuidedTemplateId::ReplayRows,
+            parameters: base_params.clone(),
+            requested_mode: ExecutionMode::DeterministicReplay,
+            requested_model_policy: ModelPolicy::Forbidden,
+            expected_compiled_digest: None,
+            sample_data: EvaluationSampleData::ReplayRowsProfiled {
+                rows_csv: semi_csv.into_bytes(),
+                profile: CsvParseProfile {
+                    separator: CsvSeparator::Semicolon,
+                    ..CsvParseProfile::default()
+                },
+            },
+            claim_check: None,
+        })
+        .unwrap();
+
+        assert_eq!(comma_report.overall_verdict, semi_report.overall_verdict);
+        assert_eq!(comma_report.publish_eligible, semi_report.publish_eligible);
+        assert_eq!(comma_report.publish_eligible, expect_pass);
+        assert_eq!(
+            comma_report
+                .checks
+                .iter()
+                .map(|c| (&c.check_id, c.status, &c.reason_code))
+                .collect::<Vec<_>>(),
+            semi_report
+                .checks
+                .iter()
+                .map(|c| (&c.check_id, c.status, &c.reason_code))
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
+// T-F019-AUTO04 — after_batch UnresolvedEffect barrier persists across JSON serialization
+#[test]
+fn t_auto04_after_batch_unknown_outcome_barrier_blocks_resume_across_serialization() {
+    let def = compile_replay_rows(10, 2);
+    let items = vec![json!({"id": 1})];
+    let budget = ReplayExecutionBudget::default();
+    let mut null_port = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_port);
+    let mut barrier = EffectBarrierRegistry::default();
+    let mut port = RecordingReplayPort {
+        fail_batch_once_unknown: true,
+        ..Default::default()
+    };
+
+    let err = execute_for_each_replay(&def, &items, &budget, &mut port, &mut gate, &mut barrier)
+        .expect_err("unknown after_batch must fail closed");
+    assert_eq!(err.reason_code(), "UNRESOLVED_EFFECT");
+    assert_eq!(port.calls.len(), 1);
+    assert_eq!(port.batch_calls.len(), 1);
+    assert!(!barrier.pending_unknown_keys().is_empty());
+
+    // Roundtrip JSON (process crash / daemon restart simulation)
+    let serialized = serde_json::to_string(&barrier).unwrap();
+    let mut restored_success: EffectBarrierRegistry = serde_json::from_str(&serialized).unwrap();
+    let mut restored_retry: EffectBarrierRegistry = serde_json::from_str(&serialized).unwrap();
+
+    // Resume without reconcile -> MUST stay blocked and NEVER re-invoke after_batch!
+    let mut resume_blocked_port = RecordingReplayPort::default();
+    let resume_err = execute_for_each_replay(
+        &def,
+        &items,
+        &budget,
+        &mut resume_blocked_port,
+        &mut gate,
+        &mut restored_success,
+    )
+    .expect_err("unreconciled unknown after_batch stays blocked on resume");
+    assert_eq!(resume_err.reason_code(), "UNRESOLVED_EFFECT");
+    assert!(resume_blocked_port.calls.is_empty());
+    assert!(resume_blocked_port.batch_calls.is_empty());
+
+    // StillRunning -> remains blocked
+    restored_success
+        .reconcile(
+            "logical-batch-record-batch-0",
+            ReconcileOutcome::StillRunning,
+        )
+        .unwrap();
+    let still_err = execute_for_each_replay(
+        &def,
+        &items,
+        &budget,
+        &mut resume_blocked_port,
+        &mut gate,
+        &mut restored_success,
+    )
+    .expect_err("StillRunning still blocks resume");
+    assert_eq!(still_err.reason_code(), "UNRESOLVED_EFFECT");
+    assert!(resume_blocked_port.batch_calls.is_empty());
+
+    // ConfirmedSuccess -> completes without re-calling item or hook
+    restored_success
+        .reconcile(
+            "logical-batch-record-batch-0",
+            ReconcileOutcome::ConfirmedSuccess,
+        )
+        .unwrap();
+    let ok_confirmed = execute_for_each_replay(
+        &def,
+        &items,
+        &budget,
+        &mut resume_blocked_port,
+        &mut gate,
+        &mut restored_success,
+    )
+    .expect("ConfirmedSuccess completes cleanly without duplicate hook");
+    assert!(ok_confirmed.all_items_completed);
+    assert_eq!(ok_confirmed.batch_count, 1);
+    assert!(resume_blocked_port.calls.is_empty());
+    assert!(resume_blocked_port.batch_calls.is_empty());
+
+    // ConfirmedFailureNoEffect -> allows re-invoking ONLY the hook (item remains skipped!)
+    restored_retry
+        .reconcile(
+            "logical-batch-record-batch-0",
+            ReconcileOutcome::ConfirmedFailureNoEffect,
+        )
+        .unwrap();
+    let mut retried_port = RecordingReplayPort::default();
+    let ok_retried = execute_for_each_replay(
+        &def,
+        &items,
+        &budget,
+        &mut retried_port,
+        &mut gate,
+        &mut restored_retry,
+    )
+    .expect("ConfirmedFailureNoEffect permits retry of after_batch only");
+    assert!(ok_retried.all_items_completed);
+    assert!(retried_port.calls.is_empty());
+    assert_eq!(retried_port.batch_calls.len(), 1);
+}
+
+#[test]
+fn t_auto02_parallel_any_success_and_quorum_block_on_post_mutation_unknown_and_close_composite_after_batch()
+ {
+    let budget = ReplayExecutionBudget::default();
+    let caps = builtin_replay_capabilities();
+    let mut null_model = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_model);
+
+    for (join_mode, req_succ) in [("any_success", None), ("quorum", Some(1))] {
+        let mut body = json!({
+            "id": "par-root",
+            "kind": "parallel",
+            "join": join_mode,
+            "branches": [
+                action_json("branch-ok", "fixture.observe-row", "scope-ok"),
+                action_json("branch-bad", "fixture.observe-row", "scope-bad"),
+            ]
+        });
+        if let Some(n) = req_succ {
+            let _ = body
+                .as_object_mut()
+                .unwrap()
+                .insert("required_successes".to_owned(), json!(n));
+        }
+        let par_doc = replay_v1_2_workflow(
+            "fixture.auto02-par-join",
+            20,
+            &body,
+            "/results/par-root/outputs",
+        );
+        let par_bytes = serde_json::to_vec(&par_doc).unwrap();
+        assert_valid_v1_2_schema(&par_bytes);
+        let par_def = decode(&par_bytes).unwrap();
+
+        // 1) OutcomeUnknown / UnresolvedEffect MUST NOT be swallowed
+        let mut barrier_unk = EffectBarrierRegistry::default();
+        let mut port_unk = RecordingReplayPort {
+            unknown_on_step: Some("branch-bad".to_owned()),
+            ..Default::default()
+        };
+        let err_unk = execute_mechanical_replay_with_capabilities(
+            &par_def,
+            &[],
+            &budget,
+            &mut port_unk,
+            &mut gate,
+            &mut barrier_unk,
+            &caps,
+        )
+        .expect_err("parallel AnySuccess/Quorum must not swallow OutcomeUnknown");
+        assert_eq!(err_unk.reason_code(), "UNRESOLVED_EFFECT");
+        assert!(!barrier_unk.pending_unknown_keys().is_empty());
+
+        // 2) BusinessMismatch post-mutation (mutation_count > 0) MUST fail & lock barrier
+        let mut barrier_biz = EffectBarrierRegistry::default();
+        let mut port_biz = RecordingReplayPort {
+            business_mismatch_mutated_on_step: Some("branch-bad".to_owned()),
+            ..Default::default()
+        };
+        let err_biz = execute_mechanical_replay_with_capabilities(
+            &par_def,
+            &[],
+            &budget,
+            &mut port_biz,
+            &mut gate,
+            &mut barrier_biz,
+            &caps,
+        )
+        .expect_err("parallel AnySuccess/Quorum must abort on mutated BusinessMismatch");
+        assert_eq!(err_biz.reason_code(), "BUSINESS_POSTCONDITION_FAILED");
+        assert!(!barrier_biz.pending_unknown_keys().is_empty());
+
+        // 3) TargetAmbiguous post-mutation (mutation_count > 0) MUST fail & lock barrier
+        let mut barrier_amb = EffectBarrierRegistry::default();
+        let mut port_amb = RecordingReplayPort {
+            ambiguous_mutated_on_step: Some("branch-bad".to_owned()),
+            ..Default::default()
+        };
+        let err_amb = execute_mechanical_replay_with_capabilities(
+            &par_def,
+            &[],
+            &budget,
+            &mut port_amb,
+            &mut gate,
+            &mut barrier_amb,
+            &caps,
+        )
+        .expect_err("parallel AnySuccess/Quorum must abort on mutated TargetAmbiguous");
+        assert_eq!(err_amb.reason_code(), "AUTOMATION_TARGET_AMBIGUOUS");
+        assert!(!barrier_amb.pending_unknown_keys().is_empty());
+
+        // 4) HumanStepRequired MUST abort immediately without pretending branch-ok joined
+        let mut barrier_human = EffectBarrierRegistry::default();
+        let mut port_human = RecordingReplayPort {
+            human_step_on_step: Some("branch-bad".to_owned()),
+            ..Default::default()
+        };
+        let err_human = execute_mechanical_replay_with_capabilities(
+            &par_def,
+            &[],
+            &budget,
+            &mut port_human,
+            &mut gate,
+            &mut barrier_human,
+            &caps,
+        )
+        .expect_err("parallel AnySuccess/Quorum must abort on HumanStepRequired");
+        assert_eq!(err_human.reason_code(), "AUTOMATION_HUMAN_STEP_REQUIRED");
+
+        // 5) Pre-mutation failure (mutation_count == 0) CAN be tolerated by AnySuccess/Quorum(1)
+        let mut barrier_clean = EffectBarrierRegistry::default();
+        let mut port_clean = RecordingReplayPort {
+            missing_clean_on_step: Some("branch-bad".to_owned()),
+            ..Default::default()
+        };
+        let ok = execute_mechanical_replay_with_capabilities(
+            &par_def,
+            &[],
+            &budget,
+            &mut port_clean,
+            &mut gate,
+            &mut barrier_clean,
+            &caps,
+        )
+        .expect("pre-mutation TargetMissing in 2nd branch succeeds under AnySuccess/Quorum(1)");
+        assert!(barrier_clean.pending_unknown_keys().is_empty());
+        assert!(ok.all_items_completed);
+    }
+
+    // Composite 2-action after_batch triggers both hook actions and invokes on_for_each_batch_completed ONCE per batch
+    let batch_doc = replay_v1_2_workflow(
+        "fixture.auto02-composite-batch-close",
+        50,
+        &json!({
+            "id": "rows",
+            "kind": "for_each",
+            "items": { "source": "path", "path": "/input/rows" },
+            "max_items": 4,
+            "batch_size": 2,
+            "body": action_json("row-act", "fixture.observe-row", "scope-row"),
+            "after_batch": {
+                "id": "after-seq",
+                "kind": "sequence",
+                "steps": [
+                    action_json("hook-1", "fixture.record-batch", "scope-b1"),
+                    action_json("hook-2", "fixture.record-batch", "scope-b2"),
+                ]
+            }
+        }),
+        "/results/rows/outputs/all_items_completed",
+    );
+    let batch_def = decode(&serde_json::to_vec(&batch_doc).unwrap()).unwrap();
+    let mut port = RecordingReplayPort::default();
+    let mut barrier = EffectBarrierRegistry::default();
+    let items = vec![json!({"id": 1}), json!({"id": 2}), json!({"id": 3})];
+    let res = execute_for_each_replay(
+        &batch_def,
+        &items,
+        &budget,
+        &mut port,
+        &mut gate,
+        &mut barrier,
+    )
+    .expect("composite after_batch executes cleanly");
+    assert_eq!(res.batch_count, 2);
+    assert_eq!(port.batch_calls.len(), 4);
+    assert_eq!(
+        port.batch_completions,
+        vec![
+            ("rows".to_owned(), 0, 2, false),
+            ("rows".to_owned(), 2, 3, true),
+        ]
+    );
 }

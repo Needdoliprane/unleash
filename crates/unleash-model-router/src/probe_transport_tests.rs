@@ -3,10 +3,12 @@
 //! boucle locale ; aucune clé réelle, aucun réseau hors de la boucle, aucune redirection suivie.
 
 use crate::probe_transport::{
-    AdmittedProbe, FrozenProbeRequest, ProbeDispatchPermit, ProbeLimits, ProbeObservation,
-    ProbeObservationPort, ProbeTlsRoots, ProbeTransportError, execute_remote_probe,
+    AdmittedProbe, FrozenProbeRequest, ProbeDispatchPermit, ProbeExecution, ProbeLimits,
+    ProbeObservation, ProbeObservationPort, ProbeTlsRoots, ProbeTransportError,
+    execute_remote_probe,
 };
-use crate::transport::{BrokerDispatch, ProfileRef};
+use crate::provider_answer::{ModelDivergence, ProviderRefusal, RefusedByProvider};
+use crate::transport::{BrokerDispatch, ProfileRef, RateLimited, RetryAfter};
 use crate::transport_tests::TlsFixture;
 use secrecy::SecretString;
 use std::collections::BTreeSet;
@@ -17,11 +19,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 use unleash_action_broker::{
-    ActionBroker, ActionBrokerError, ActionIntent, ActionProvenance, ActionReceipt, ActionSubject,
-    AuthorityLayer, AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry,
-    BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, IsolationMode,
-    IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef, ScopeKind,
-    SecretStore, compute_effective_authority,
+    ActionBroker, ActionBrokerError, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
+    AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry, BrokerJournalError,
+    BrokerJournalPort, EffectiveAuthority, EffectsClass, IsolationMode, IsolationRequirements,
+    LocalAuthorityFallbackPolicy, NormalizedResourceRef, ScopeKind, SecretStore,
+    compute_effective_authority,
 };
 use unleash_domain::{
     ActionId, ActorId, AuthorityGeneration, DaemonEpoch, DataLocality, Fence, LineageFence,
@@ -30,8 +32,9 @@ use unleash_domain::{
 use unleash_protocol::{
     canonicalize_to_vec,
     provider_probe::{
-        ProbeUsage, REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE,
-        RemoteProbeDialect, RemoteProbePlacement, remote_probe_body,
+        ProbeTerminalKind, ProbeUsage, REMOTE_PROBE_OUTCOME_UNKNOWN,
+        REMOTE_PROBE_PERMIT_UNAVAILABLE, REMOTE_PROBE_RATE_LIMITED_UNMAPPED, RemoteProbeDialect,
+        RemoteProbePlacement, remote_probe_body,
     },
 };
 use unleash_testkit::{
@@ -327,7 +330,7 @@ fn intent(
 }
 
 struct Exchange {
-    receipt: Result<ActionReceipt, ActionBrokerError>,
+    execution: ProbeExecution,
     port: Arc<Port>,
     permit: Option<ProbeDispatchPermit>,
     request: FrozenProbeRequest,
@@ -393,7 +396,7 @@ async fn exchange(
     Ok((
         seen,
         Exchange {
-            receipt: execution.receipt,
+            execution,
             port: sink,
             permit,
             request,
@@ -444,7 +447,7 @@ async fn t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_crede
             .ends_with(&body(RemoteProbeDialect::OpenaiResponses)?)
     );
     assert!(!seen.second);
-    let receipt = exchange.receipt?;
+    let receipt = exchange.execution.receipt?;
     assert_eq!(receipt.state, unleash_domain::ActionState::ObservedSuccess);
     let observations = persisted(&exchange.port);
     assert_eq!(observations.len(), 1);
@@ -507,7 +510,7 @@ async fn t_f012_015_messages_probe_uses_its_own_dialect_route_and_credential() -
         seen.request
             .ends_with(&body(RemoteProbeDialect::AnthropicMessages)?)
     );
-    let receipt = exchange.receipt?;
+    let receipt = exchange.execution.receipt?;
     assert_eq!(receipt.state, unleash_domain::ActionState::ObservedSuccess);
     // Ce dialecte ne rapporte ni écriture de cache ni raisonnement : absents, jamais zéro.
     assert_eq!(
@@ -550,7 +553,7 @@ async fn t_f012_015_probe_redirect_never_forwards_body_or_credential() -> TestRe
     assert!(!seen.second);
     assert!(unused(&destination).await);
     assert!(matches!(
-        exchange.receipt,
+        exchange.execution.receipt,
         Err(ActionBrokerError::OutcomeUnknown { reason, .. })
             if reason == REMOTE_PROBE_OUTCOME_UNKNOWN
     ));
@@ -583,7 +586,7 @@ async fn t_f012_015_probe_untrusted_certificate_never_sends_the_request() -> Tes
     );
     assert!(!seen.second);
     assert!(matches!(
-        exchange.receipt,
+        exchange.execution.receipt,
         Err(ActionBrokerError::OutcomeUnknown { .. })
     ));
     assert!(persisted(&exchange.port).is_empty());
@@ -635,7 +638,7 @@ async fn t_f012_007_probe_without_its_permit_is_refused_before_any_request() -> 
     assert!(seen.request.is_empty());
     assert!(!seen.second);
     assert!(matches!(
-        exchange.receipt,
+        exchange.execution.receipt,
         Err(ActionBrokerError::ContractViolation { reason, .. })
             if reason == REMOTE_PROBE_PERMIT_UNAVAILABLE
     ));
@@ -663,10 +666,342 @@ async fn t_f012_015_probe_intent_diverging_from_the_frozen_body_is_rejected() ->
     assert!(seen.request.is_empty());
     assert!(!seen.second);
     assert!(matches!(
-        exchange.receipt,
+        exchange.execution.receipt,
         Err(ActionBrokerError::ContractViolation { reason, .. })
             if reason == "remote_probe_binding_rejected"
     ));
     assert!(exchange.permit.is_none());
+    Ok(())
+}
+
+async fn assert_http_refusal_case(
+    tls: &TlsFixture,
+    roots: &ProbeTlsRoots,
+    status: u16,
+    expected: ProviderRefusal,
+) -> TestResult {
+    let body = r#"{"error":{"message":"sensitive-backend-detail"}}"#;
+    let reply = format!(
+        "HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (seen, ex) = exchange(
+        tls,
+        RemoteProbeDialect::OpenaiResponses,
+        |_| reply,
+        roots,
+        None,
+        false,
+    )
+    .await?;
+    assert!(!seen.second, "aucune seconde tentative sur refus {status}");
+    assert!(matches!(
+        &ex.execution.receipt,
+        Err(ActionBrokerError::ContractViolation { reason, .. })
+            if reason == expected.reason()
+    ));
+    let refusal = ex
+        .execution
+        .diagnostics
+        .refusal?
+        .ok_or("refus fournisseur attendu")?;
+    assert_eq!(
+        refusal,
+        RefusedByProvider {
+            action_id: ACTION,
+            dispatch_id: refusal.dispatch_id,
+            status,
+            refusal: expected,
+        }
+    );
+    assert!(persisted(&ex.port).is_empty());
+    Ok(())
+}
+
+// F012-R02 : les refus avant génération (401/403/404/400) rendent un échec certain sans effet
+// ni corps brut ; 429 conserve `Retry-After` sans second POST et garde l'issue inconnue ;
+// 5xx et coupure après envoi restent inconnus.
+#[tokio::test]
+async fn t_f012_r02_probe_classifies_http_refusals_and_rate_limits_without_retry() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let roots = ProbeTlsRoots::pinned(std::slice::from_ref(&tls.ca_der))?;
+    let cases = [
+        (401, ProviderRefusal::AuthenticationRefused),
+        (403, ProviderRefusal::AccessRefused),
+        (404, ProviderRefusal::ModelUnavailable),
+        (400, ProviderRefusal::RequestRejected),
+    ];
+    for (status, expected) in cases {
+        assert_http_refusal_case(&tls, &roots, status, expected).await?;
+    }
+
+    // 429 : conserve `Retry-After` borné sans deuxième POST ; l'issue reste inconnue.
+    let (seen_429, ex_429) = exchange(
+        &tls,
+        RemoteProbeDialect::OpenaiResponses,
+        |_| "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+        &roots,
+        None,
+        false,
+    )
+    .await?;
+    assert!(!seen_429.second);
+    assert!(matches!(
+        &ex_429.execution.receipt,
+        Err(ActionBrokerError::OutcomeUnknown { reason, .. })
+            if reason == REMOTE_PROBE_RATE_LIMITED_UNMAPPED
+    ));
+    let rate_limit = ex_429
+        .execution
+        .diagnostics
+        .rate_limited?
+        .ok_or("observation 429 attendue")?;
+    assert_eq!(
+        rate_limit,
+        RateLimited {
+            action_id: ACTION,
+            dispatch_id: rate_limit.dispatch_id,
+            retry_after: RetryAfter::Seconds(42),
+        }
+    );
+
+    // 503 : garde l'issue inconnue sans classer comme refus certain.
+    let (seen_503, ex_503) = exchange(
+        &tls,
+        RemoteProbeDialect::OpenaiResponses,
+        |_| {
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned()
+        },
+        &roots,
+        None,
+        false,
+    )
+    .await?;
+    assert!(!seen_503.second);
+    assert!(matches!(
+        &ex_503.execution.receipt,
+        Err(ActionBrokerError::OutcomeUnknown { reason, .. })
+            if reason == REMOTE_PROBE_OUTCOME_UNKNOWN
+    ));
+    assert!(ex_503.execution.diagnostics.refusal?.is_none());
+
+    // Coupure au milieu d'un flux SSE 200 : reste inconnue.
+    let truncated_sse = RESPONSES
+        .split("event: response.completed")
+        .next()
+        .ok_or("fixture coupure")?;
+    let (seen_drop, ex_drop) = exchange(
+        &tls,
+        RemoteProbeDialect::OpenaiResponses,
+        |_| sse(truncated_sse),
+        &roots,
+        None,
+        false,
+    )
+    .await?;
+    assert!(!seen_drop.second);
+    assert!(matches!(
+        &ex_drop.execution.receipt,
+        Err(ActionBrokerError::OutcomeUnknown { reason, .. })
+            if reason == REMOTE_PROBE_OUTCOME_UNKNOWN
+    ));
+    Ok(())
+}
+
+// F012-R03 : OpenAI Responses soustrait `cached_tokens` de `input_tokens` ; Anthropic Messages garde
+// ses compteurs déjà disjoints ; un compteur OpenAI incohérent (`cached > input`) garde l'usage `None`
+// et signale `usage_incoherent`.
+#[tokio::test]
+async fn t_f012_r03_probe_normalizes_disjoint_cache_usage_per_provider() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let roots = ProbeTlsRoots::pinned(std::slice::from_ref(&tls.ca_der))?;
+
+    // OpenAI Responses : total 1000 dont 600 cachés -> normalisé à input=400, cached=600.
+    let openai_cached = RESPONSES
+        .replace("\"input_tokens\":0", "\"input_tokens\":1000")
+        .replace("\"output_tokens\":2", "\"output_tokens\":10")
+        .replace("\"cached_tokens\":0", "\"cached_tokens\":600")
+        .replace("\"reasoning_tokens\":1", "\"reasoning_tokens\":0");
+    let (_, ex_openai) = exchange(
+        &tls,
+        RemoteProbeDialect::OpenaiResponses,
+        |_| sse(&openai_cached),
+        &roots,
+        None,
+        false,
+    )
+    .await?;
+    ex_openai.execution.receipt?;
+    let obs_openai = persisted(&ex_openai.port)
+        .into_iter()
+        .next()
+        .ok_or("observation OpenAI attendue")?;
+    assert!(!obs_openai.usage_incoherent);
+    assert_eq!(
+        obs_openai.usage,
+        Some(ProbeUsage {
+            input: Some(400),
+            cached_input: Some(600),
+            cache_write: Some(0),
+            output: Some(10),
+            reasoning: Some(0),
+        })
+    );
+
+    // Anthropic Messages : input 400 + cache_read 600 + cache_creation 0 reste disjoint (400 / 600).
+    let anthropic_cached = MESSAGES
+        .replace("\"input_tokens\":0", "\"input_tokens\":400")
+        .replace(
+            "\"cache_read_input_tokens\":0",
+            "\"cache_read_input_tokens\":600,\"cache_creation_input_tokens\":0",
+        )
+        .replace("\"output_tokens\":3", "\"output_tokens\":10");
+    let (_, ex_anthropic) = exchange(
+        &tls,
+        RemoteProbeDialect::AnthropicMessages,
+        |_| sse(&anthropic_cached),
+        &roots,
+        None,
+        false,
+    )
+    .await?;
+    ex_anthropic.execution.receipt?;
+    let obs_anthropic = persisted(&ex_anthropic.port)
+        .into_iter()
+        .next()
+        .ok_or("observation Anthropic attendue")?;
+    assert!(!obs_anthropic.usage_incoherent);
+    assert_eq!(
+        obs_anthropic.usage,
+        Some(ProbeUsage {
+            input: Some(400),
+            cached_input: Some(600),
+            cache_write: Some(0),
+            output: Some(10),
+            reasoning: None,
+        })
+    );
+
+    // Compteurs OpenAI incohérents (cached 1200 > input 1000) : usage absent et incohérence signalée.
+    let openai_incoherent = RESPONSES
+        .replace("\"input_tokens\":0", "\"input_tokens\":1000")
+        .replace("\"cached_tokens\":0", "\"cached_tokens\":1200");
+    let (_, ex_bad) = exchange(
+        &tls,
+        RemoteProbeDialect::OpenaiResponses,
+        |_| sse(&openai_incoherent),
+        &roots,
+        None,
+        false,
+    )
+    .await?;
+    ex_bad.execution.receipt?;
+    let obs_bad = persisted(&ex_bad.port)
+        .into_iter()
+        .next()
+        .ok_or("observation incohérente attendue")?;
+    assert!(obs_bad.usage_incoherent);
+    assert_eq!(obs_bad.usage, None);
+    Ok(())
+}
+
+// F012-R04 : succès, refusal 2xx, troncature et divergence de modèle restent distincts sur la route probe.
+#[tokio::test]
+async fn t_f012_r04_probe_preserves_terminal_kind_and_reported_model_divergence() -> TestResult {
+    let tls = TlsFixture::new()?;
+    let roots = ProbeTlsRoots::pinned(std::slice::from_ref(&tls.ca_der))?;
+    let openai_refusal = include_str!("../fixtures/openai-responses-2026-11-18-refusal.sse");
+    let openai_truncated = include_str!("../fixtures/openai-responses-2026-11-18-incomplete.sse");
+    let openai_invalid = include_str!("../fixtures/openai-responses-2026-11-18-function.sse");
+    let diverged_success = RESPONSES.replace("\"fixture-model\"", "\"reported-snapshot-v2\"");
+
+    for (payload, expected_kind, expected_model) in [
+        (
+            RESPONSES,
+            ProbeTerminalKind::Complete,
+            Some("fixture-model"),
+        ),
+        (openai_refusal, ProbeTerminalKind::Refusal, None),
+        (openai_truncated, ProbeTerminalKind::Truncated, None),
+        (openai_invalid, ProbeTerminalKind::InvalidContract, None),
+        (
+            diverged_success.as_str(),
+            ProbeTerminalKind::Complete,
+            Some("reported-snapshot-v2"),
+        ),
+    ] {
+        let (_, ex) = exchange(
+            &tls,
+            RemoteProbeDialect::OpenaiResponses,
+            |_| sse(payload),
+            &roots,
+            None,
+            false,
+        )
+        .await?;
+        ex.execution.receipt?;
+        let obs = persisted(&ex.port)
+            .into_iter()
+            .next()
+            .ok_or("observation attendue")?;
+        assert_eq!(obs.terminal_kind, expected_kind);
+        assert_eq!(obs.reported_model.as_deref(), expected_model);
+        let divergence = ex.execution.diagnostics.divergence?;
+        if expected_model == Some("reported-snapshot-v2") {
+            assert_eq!(
+                divergence,
+                ModelDivergence::between("fixture-model", Some("reported-snapshot-v2"))
+            );
+        } else {
+            assert_eq!(divergence, None);
+        }
+    }
+
+    // Même distinction sur le dialecte Anthropic Messages, avec identité rapportée.
+    let anthropic_refusal = MESSAGES.replace(
+        "\"stop_reason\":\"end_turn\"",
+        "\"stop_reason\":\"refusal\"",
+    );
+    let anthropic_truncated = MESSAGES.replace(
+        "\"stop_reason\":\"end_turn\"",
+        "\"stop_reason\":\"max_tokens\"",
+    );
+    let anthropic_diverged = MESSAGES.replace("\"fixture-model\"", "\"claude-reported-snapshot\"");
+    for (payload, expected_kind, expected_model) in [
+        (MESSAGES, ProbeTerminalKind::Complete, Some("fixture-model")),
+        (
+            anthropic_refusal.as_str(),
+            ProbeTerminalKind::Refusal,
+            Some("fixture-model"),
+        ),
+        (
+            anthropic_truncated.as_str(),
+            ProbeTerminalKind::Truncated,
+            Some("fixture-model"),
+        ),
+        (
+            anthropic_diverged.as_str(),
+            ProbeTerminalKind::Complete,
+            Some("claude-reported-snapshot"),
+        ),
+    ] {
+        let (_, ex) = exchange(
+            &tls,
+            RemoteProbeDialect::AnthropicMessages,
+            |_| sse(payload),
+            &roots,
+            None,
+            false,
+        )
+        .await?;
+        ex.execution.receipt?;
+        let obs = persisted(&ex.port)
+            .into_iter()
+            .next()
+            .ok_or("observation Anthropic attendue")?;
+        assert_eq!(obs.terminal_kind, expected_kind);
+        assert_eq!(obs.reported_model.as_deref(), expected_model);
+    }
     Ok(())
 }

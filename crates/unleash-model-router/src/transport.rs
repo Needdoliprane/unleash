@@ -332,6 +332,19 @@ struct Staged {
     outcome: OpenAiOutcome,
 }
 
+/// Bounded interpretation of a provider's `Retry-After` header (integers up to 300s).
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> RetryAfter {
+    match headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        Some(value) if value <= 300 => RetryAfter::Seconds(value),
+        Some(_) => RetryAfter::BeyondLimit,
+        None => RetryAfter::Unavailable,
+    }
+}
+
 /// Bounded interpretation of a provider's `Retry-After` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryAfter {
@@ -687,16 +700,7 @@ impl ModelExecutor {
         let mut response = request.send().await.map_err(|_| unknown())?;
         let status = response.status().as_u16();
         if status == 429 {
-            let retry_after = match response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok())
-            {
-                Some(value) if value <= 300 => RetryAfter::Seconds(value),
-                Some(_) => RetryAfter::BeyondLimit,
-                None => RetryAfter::Unavailable,
-            };
+            let retry_after = parse_retry_after(response.headers());
             *self.rate_limit.lock().map_err(|_| unknown())? = Some(RateLimited {
                 action_id: self.action,
                 dispatch_id,
@@ -706,7 +710,7 @@ impl ModelExecutor {
             // result; retain uncertainty rather than report ContractViolation.
             return Err(ActionExecutionFailure::OutcomeUnknown {
                 dispatch_id,
-                reason: "provider_rate_limited_unmapped".into(),
+                reason: unleash_protocol::provider_probe::REMOTE_PROBE_RATE_LIMITED_UNMAPPED.into(),
             });
         }
         if let ProviderAnswer::Refused { refusal, .. } = classify_provider_answer(status) {

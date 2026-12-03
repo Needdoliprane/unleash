@@ -125,7 +125,9 @@ fn decode_source(envelope: &CommandEnvelope) -> Result<CreateRunSource, StoreErr
     let payload: VersionDraftPayload =
         serde_json::from_value(serde_json::Value::Object(envelope.payload.clone()))
             .map_err(|_| inconsistent_draft())?;
-    let CreateRunSource::WorkflowVersion { id, version, .. } = &payload.source;
+    let CreateRunSource::WorkflowVersion { id, version, .. } = &payload.source else {
+        return Err(inconsistent_draft());
+    };
     if id.trim().is_empty() || *version == 0 {
         return Err(inconsistent_draft());
     }
@@ -216,7 +218,10 @@ pub(crate) fn verify_published(
         id,
         version,
         digest,
-    } = &prepared.source;
+    } = &prepared.source
+    else {
+        return Err(inconsistent_draft());
+    };
     store.read_snapshot(|conn, _| {
         let publication = resolve_publication(conn, *digest, prepared.allowed_projects.as_ref())?;
         verify_workflow_version_identity(conn, store.config(), id, *version, *digest)
@@ -237,7 +242,10 @@ pub(crate) fn commit_tx(
         id,
         version,
         digest,
-    } = &prepared.source;
+    } = &prepared.source
+    else {
+        return Err(inconsistent_draft());
+    };
     ensure_creatable(
         tx,
         prepared.draft,

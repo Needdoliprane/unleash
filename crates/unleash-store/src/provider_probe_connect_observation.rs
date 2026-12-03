@@ -895,6 +895,7 @@ pub(crate) fn finish_projection(
             observed_at_ms: proof.observed_at,
             status: crate::provider_profile_validation::LocalValidationStatus::Connected,
             inventory: None,
+            generation: None,
         },
     )
 }

@@ -164,3 +164,37 @@ async fn t_f010_006_preserves_moved_target_when_given_old_oid() -> TestResult {
     assert_eq!(fixture.oid(TARGET).await?, candidate);
     Ok(())
 }
+
+#[tokio::test]
+async fn t_git02_post_cas_divergence_or_checkout_yields_outcome_unknown() -> TestResult {
+    use crate::git_inspector;
+    use crate::git_ref_adoption::apply_adoption_ref_cas_with_reobserver;
+
+    let fixture = GitFixture::initialize("workspace").await?;
+    let repo = fixture.repo.path().canonicalize()?;
+    let old = fixture.oid("HEAD").await?;
+    let candidate = fixture.commit_after(&old, "candidate").await?;
+    let divergent = fixture
+        .commit_after(&candidate, "external post-cas move")
+        .await?;
+    fixture.git(&["branch", "integration", &old.hex]).await?;
+
+    // Simule une mutation concurrente entre le succès CAS et la réobservation post-CAS.
+    let err = apply_adoption_ref_cas_with_reobserver(
+        &repo,
+        TARGET,
+        &old,
+        &candidate,
+        |r, _tref, _format| async move {
+            let inv = git_inspector::collect(&r, None).await.map_err(|_| {
+                unleash_protocol::IpcError::from_reason(ReasonCode::GitOutcomeUnknown, "inv")
+            })?;
+            Ok((divergent, inv))
+        },
+    )
+    .await
+    .expect_err("la divergence post-CAS doit refuser avec GitOutcomeUnknown");
+    assert_eq!(err.code, ErrorCode::OutcomeUnknown);
+    assert_eq!(err.reason_code, Some(ReasonCode::GitOutcomeUnknown));
+    Ok(())
+}

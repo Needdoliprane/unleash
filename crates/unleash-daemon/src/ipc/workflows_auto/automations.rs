@@ -2632,18 +2632,14 @@ fn build_q20_sample_and_claims(
                 }));
                 return (EvaluationSampleData::None, None, false);
             }
-            if sample_dr.profile.separator == CsvSeparator::Comma {
-                (
-                    EvaluationSampleData::ReplayRows {
-                        rows_csv: sample_dr.bytes.clone(),
-                    },
-                    None,
-                    true,
-                )
-            } else {
-                // Pour un profil point-virgule valide, le dry-run vérifie déjà parse_profile.
-                (EvaluationSampleData::None, None, true)
-            }
+            (
+                EvaluationSampleData::ReplayRowsProfiled {
+                    rows_csv: sample_dr.bytes.clone(),
+                    profile: sample_dr.profile.clone(),
+                },
+                None,
+                true,
+            )
         }
         _ => {
             if let Err(err) =

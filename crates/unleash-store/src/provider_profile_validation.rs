@@ -104,6 +104,32 @@ pub struct ProviderValidationSummary {
     /// Exact retained inventory, present only for an observed inventory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inventory: Option<ProviderInventoryView>,
+    /// Détail sémantique et identité rapportée d'une génération observée (F012-R04).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<ProviderGenerationOutcomeView>,
+}
+
+/// Détail projeté d'une observation de sonde de génération (F012-R04).
+///
+/// Ne confère jamais à lui seul une capacité qualifiée : il distingue l'issue sémantique
+/// (`complete`, `refusal`, `truncated`, `invalid_contract`) et signale une divergence éventuelle
+/// entre le modèle demandé et le modèle rapporté sans inventer les valeurs absentes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderGenerationOutcomeView {
+    /// Variante terminale fermée si conservée dans le fait durable, sinon `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_kind: Option<unleash_protocol::provider_probe::ProbeTerminalKind>,
+    /// Identité exacte du modèle demandé par le contexte figé.
+    pub requested_model: String,
+    /// Identité rapportée par le fournisseur quand elle est connue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
+    /// Vrai si le fournisseur a rapporté un autre identifiant que le modèle demandé.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_divergence: Option<bool>,
+    /// Usage normalisé rapporté quand il est disponible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<unleash_protocol::provider_probe::ProbeUsage>,
 }
 
 /// Read-only projection of the verified native pair.
@@ -560,6 +586,7 @@ pub(crate) fn finish_view(
             observed_at_ms: observed.observed_at_ms,
             status: observed.status,
             inventory: None,
+            generation: None,
         });
     }
     if let Some(connect) = connect {

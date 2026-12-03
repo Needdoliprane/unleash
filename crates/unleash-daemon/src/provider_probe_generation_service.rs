@@ -393,7 +393,10 @@ async fn run_start_job<Observation: Send + 'static>(
     if *state.drain_started_tx.borrow() {
         return Ok(());
     }
-    continue_staged_generation(state, command, caller, activity, placement, transport).await
+    Box::pin(continue_staged_generation(
+        state, command, caller, activity, placement, transport,
+    ))
+    .await
 }
 
 #[cfg(test)]

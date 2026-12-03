@@ -28,8 +28,9 @@ use crate::provider_answer::{
     ModelDivergence, ProviderAnswer, RefusedByProvider, classify_provider_answer,
 };
 use crate::transport::{
-    BrokerDispatch, MAX_EXPLICIT_BODY, ProfileRef, RateLimited, RetryAfter, TransportError,
+    BrokerDispatch, MAX_EXPLICIT_BODY, ProfileRef, RateLimited, TransportError,
     check_approved_remote_context, finalize_explicit_body, https_client_builder, parse_https_route,
+    parse_retry_after,
 };
 
 /// Distinct authority binding; a Responses authorization does not grant Messages.
@@ -445,16 +446,7 @@ impl MessagesExecutor {
             .map_err(|_| unknown())?;
         let status = response.status().as_u16();
         if status == 429 {
-            let retry_after = match response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok())
-            {
-                Some(value) if value <= 300 => RetryAfter::Seconds(value),
-                Some(_) => RetryAfter::BeyondLimit,
-                None => RetryAfter::Unavailable,
-            };
+            let retry_after = parse_retry_after(response.headers());
             self.observations.lock().map_err(|_| unknown())?.rate_limit = Some(RateLimited {
                 action_id: self.action,
                 dispatch_id,

@@ -5,7 +5,10 @@
 mod automations;
 mod common;
 mod data;
+mod replay_driver;
 mod workflows;
+
+pub(crate) use replay_driver::{spawn_mechanical_replay_for_run, wake_mechanical_replays};
 
 use std::sync::Arc;
 
@@ -97,7 +100,14 @@ async fn try_dispatch_command(
         "CreateRun" | "StartRun" => Some(
             match commit_workflow_run(Arc::clone(&state.store), session, cmd.clone()).await {
                 Ok((outcome, event_count)) => {
-                    Ok(finish_direct_command(state, outcome, event_count, false).await)
+                    let receipt = finish_direct_command(state, outcome, event_count, false).await;
+                    if cmd.command_type == "StartRun" {
+                        spawn_mechanical_replay_for_run(
+                            state,
+                            unleash_domain::RunId::from_uuid(cmd.aggregate_id),
+                        );
+                    }
+                    Ok(receipt)
                 }
                 Err(err) => Err(err),
             },

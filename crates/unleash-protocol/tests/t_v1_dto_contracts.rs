@@ -110,7 +110,10 @@ use unleash_protocol::dto::{
     WorkflowSimulationStatus, WorkflowVersionProjection, WorkspaceDiffEntry, WorkspaceKind,
     WorkspaceProjection, WorkspaceState,
 };
-use unleash_protocol::{GitObjectFormat, GitObjectId, OperationName, from_json_str_strict};
+use unleash_protocol::{
+    CreateRunPayload, CreateRunPurpose, CreateRunSource, GitObjectFormat, GitObjectId,
+    OperationName, from_json_str_strict,
+};
 
 fn sample_digest() -> Sha256Digest {
     Sha256Digest::from_bytes(b"unleash-v1-dto-contract-fixture")
@@ -1750,8 +1753,20 @@ fn domain_4_skills_reports_43_operations_roundtrip_and_deny_unknown() {
             freshness: String::from("fresh"),
             confidence: String::from("verified"),
             provenance_ref: String::from("snap-1"),
+            provenance: Some(unleash_protocol::dto::KnowledgeEntryProvenance {
+                source_kind: String::from("source_snapshot"),
+                source_ref: String::from("refs/heads/main"),
+                digest: Some(sample_digest().as_prefixed_str()),
+                observed_at_ms: Some(1_700_000_000_000),
+                consistency: Some(String::from("git_tree_coherent")),
+                method: Some(String::from("source_snapshot:git_snapshot")),
+                access_scope: Some(format!("project:{pid}")),
+            }),
         }],
         index_generation_id: Some(String::from("idx-1")),
+        coverage_status: Some(String::from("complete")),
+        freshness_status: Some(String::from("fresh")),
+        limitations: Vec::new(),
         next_cursor: None,
     });
 
@@ -2618,4 +2633,21 @@ fn normative_dossier_examples_and_gui_tui_payloads_deserialize_strictly() {
         tui_reconcile.outcome,
         Some(ReconcileActionOutcome::ObservationUnavailable)
     );
+
+    // 11. CreateRunSource::AutomationVersion (AUTO-01)
+    let auto_run = CreateRunPayload {
+        mission_id: MissionId::from_u128(102),
+        source: CreateRunSource::AutomationVersion {
+            id: String::from("av-demo-1"),
+            version: 1,
+            digest: sample_digest(),
+            automation_mode: AutomationMode::Replay,
+            data_revision_ref: String::from("dr-demo-1"),
+        },
+        purpose: CreateRunPurpose::Operational,
+        predecessor_run_id: None,
+        selection_reason: String::from("Déclenchement replay mécanique"),
+        scope_ref: sample_digest(),
+    };
+    assert_roundtrip_and_reject_unknown(&auto_run);
 }

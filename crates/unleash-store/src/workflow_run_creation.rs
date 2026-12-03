@@ -25,7 +25,7 @@ use crate::{
     },
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx, require_human_decider},
     workflow_publication::{self, RunPublicationProvenance},
-    workflow_run_plan::{self, PlanSource, RunPlan, invalid},
+    workflow_run_plan::{self, PlanSource, ResolvedAutomationRun, RunPlan, invalid},
 };
 
 const COMMAND: &str = "CreateRun";
@@ -71,33 +71,86 @@ impl Request {
         config: &StoreConfig,
         project: ProjectId,
         mission_revision: Revision,
-    ) -> Result<Inputs, StoreError> {
+    ) -> Result<(Inputs, Option<ResolvedAutomationRun>), StoreError> {
         match self {
-            Self::Prepared(request) => Ok(request.clone()),
-            Self::Operational(request) => {
-                let CreateRunSource::WorkflowVersion {
+            Self::Prepared(request) => Ok((request.clone(), None)),
+            Self::Operational(request) => match &request.source {
+                CreateRunSource::WorkflowVersion {
                     id,
                     version,
                     digest,
-                } = &request.source;
-                let workflow_version_id = workflow_run_plan::resolve_workflow_version(
-                    conn, config, project, id, *version, *digest,
-                )?;
-                Ok(Inputs {
-                    mission_id: request.mission_id,
-                    mission_revision,
-                    workflow_version_id,
-                    scope_manifest_hash: request.scope_ref,
-                    predecessor_run_id: request.predecessor_run_id,
-                    selection_reason: request.selection_reason.clone(),
-                })
-            }
+                } => {
+                    let workflow_version_id = workflow_run_plan::resolve_workflow_version(
+                        conn, config, project, id, *version, *digest,
+                    )?;
+                    Ok((
+                        Inputs {
+                            mission_id: request.mission_id,
+                            mission_revision,
+                            workflow_version_id,
+                            scope_manifest_hash: request.scope_ref,
+                            predecessor_run_id: request.predecessor_run_id,
+                            selection_reason: request.selection_reason.clone(),
+                        },
+                        None,
+                    ))
+                }
+                CreateRunSource::AutomationVersion {
+                    id,
+                    version,
+                    digest,
+                    automation_mode,
+                    data_revision_ref,
+                } => {
+                    let resolved = workflow_run_plan::resolve_automation_version(
+                        conn,
+                        config,
+                        project,
+                        id,
+                        *version,
+                        *digest,
+                        *automation_mode,
+                        data_revision_ref,
+                    )?;
+                    let workflow_version_id = resolved.workflow_version_id.clone();
+                    Ok((
+                        Inputs {
+                            mission_id: request.mission_id,
+                            mission_revision,
+                            workflow_version_id,
+                            scope_manifest_hash: request.scope_ref,
+                            predecessor_run_id: request.predecessor_run_id,
+                            selection_reason: request.selection_reason.clone(),
+                        },
+                        Some(resolved),
+                    ))
+                }
+            },
         }
     }
 
     fn has_selection(&self) -> bool {
         match self {
-            Self::Operational(payload) => !payload.selection_reason.trim().is_empty(),
+            Self::Operational(payload) => {
+                if payload.selection_reason.trim().is_empty() {
+                    return false;
+                }
+                match &payload.source {
+                    CreateRunSource::WorkflowVersion { id, version, .. } => {
+                        !id.trim().is_empty() && *version > 0
+                    }
+                    CreateRunSource::AutomationVersion {
+                        id,
+                        version,
+                        data_revision_ref,
+                        ..
+                    } => {
+                        !id.trim().is_empty()
+                            && *version > 0
+                            && !data_revision_ref.trim().is_empty()
+                    }
+                }
+            }
             Self::Prepared(payload) => {
                 !payload.workflow_version_id.trim().is_empty()
                     && !payload.selection_reason.trim().is_empty()
@@ -273,7 +326,8 @@ impl UnleashStore {
                 request.mission_id(),
                 request.expected_mission_revision(),
             )?;
-            let inputs = request.normalize(conn, self.config(), project, mission_revision)?;
+            let (inputs, automation) =
+                request.normalize(conn, self.config(), project, mission_revision)?;
             let source_provenance = workflow_publication::read_run_provenance(
                 conn,
                 project,
@@ -289,6 +343,7 @@ impl UnleashStore {
                     workflow_version_id: &inputs.workflow_version_id,
                     scope_manifest_hash: inputs.scope_manifest_hash,
                     publication: source_provenance.as_ref(),
+                    automation: automation.as_ref(),
                 },
             )?;
             Ok((inputs, plan, daemon.daemon_epoch, source_provenance))
@@ -482,6 +537,21 @@ pub(crate) fn commit_tx(
         &publication.reference,
         daemon.authority_generation,
     )?;
+    if let Some(auto) = &publication.plan.automation {
+        tx.execute(
+            "INSERT INTO automation_runs
+                (run_id,automation_version_id,data_revision_id,automation_mode,model_policy,driver_manifest_hash)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                run.to_string(),
+                auto.automation_version_id,
+                auto.data_revision_id,
+                auto.automation_mode,
+                auto.model_policy,
+                auto.driver_manifest_hash.as_prefixed_str(),
+            ],
+        )?;
+    }
     retain_sources(tx, config, run, &publication.plan)?;
     events.push(EventAppendSpec {
         event_type: "RunCreated".to_owned(),
@@ -519,7 +589,20 @@ fn retain_sources(
         ("definition_hash".to_owned(), plan.definition_hash),
         ("scope_manifest_hash".to_owned(), plan.scope_manifest_hash),
     ];
-    for (field, hash) in primary.into_iter().chain(version_refs) {
+    let auto_refs = plan.automation.as_ref().into_iter().flat_map(|auto| {
+        [
+            (
+                "automation_driver_manifest".to_owned(),
+                auto.driver_manifest_hash,
+            ),
+            (
+                "automation_contract_manifest".to_owned(),
+                auto.contract_manifest_hash,
+            ),
+            ("automation_data_content".to_owned(), auto.data_content_hash),
+        ]
+    });
+    for (field, hash) in primary.into_iter().chain(version_refs).chain(auto_refs) {
         tx.execute(
             "INSERT INTO object_references
                 (reference_id,object_hash,owner_kind,owner_id,source_field,state)

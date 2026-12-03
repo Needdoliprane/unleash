@@ -9,9 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unleash_domain::{ActionState, ModelPolicy, ReconcileOutcome, Sha256Digest};
 
-use crate::ast::{Definition, NodeKind};
+use crate::ast::{
+    ActionNode, ChoiceNode, Definition, ForEachNode, Join, Node, NodeKind, ParallelNode, RepeatNode,
+};
+use crate::engine::guard::{GuardTruth, ProjectionRead, evaluate_guard};
+use crate::engine::workflow::{ChoiceSelection, select_choice};
 use crate::profile::Profile;
 use crate::templates::{DuplicateKeyPolicy, MAX_TEMPLATE_ITEMS, compute_activation_bound};
+use crate::values::{ProjectionPath, Root};
 
 use super::csv::{
     AutomationDataRevision, ColumnType, CsvColumnSchema, CsvDataRow, CsvParseProfile, CsvSchema,
@@ -170,6 +175,68 @@ pub trait ReplayActionPort {
         step_id: &str,
         batch: &BatchSummary,
     ) -> Result<(), AutomationError>;
+
+    /// Contrôle coopératif d'interruption avant une activation (pause ou arrêt en cours).
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si le pilote doit interrompre et checkpointer l'exécution.
+    fn checkpoint_poll(&mut self) -> Result<(), AutomationError> {
+        Ok(())
+    }
+
+    /// Variante d'exécution d'élément recevant la clé d'effet logique calculée par l'AST.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si le port échoue à observer ou exécuter l'élément.
+    fn execute_item_with_key(
+        &mut self,
+        step_id: &str,
+        index: usize,
+        item: &Value,
+        scope_key: &str,
+        _effect_key: &str,
+    ) -> Result<ActionInvocationOutcome, AutomationError> {
+        self.execute_item(step_id, index, item, scope_key)
+    }
+
+    /// Variante d'exécution de `after_batch` recevant la clé d'effet logique calculée par l'AST.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si l'action de lot échoue.
+    fn execute_batch_hook_with_key(
+        &mut self,
+        step_id: &str,
+        batch: &BatchSummary,
+        _effect_key: &str,
+    ) -> Result<(), AutomationError> {
+        self.execute_batch_hook(step_id, batch)
+    }
+
+    /// Notifie le port qu'un élément complet du `for_each` a réussi son sous-arbre `body`.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si la persistance du curseur échoue.
+    fn on_for_each_item_completed(
+        &mut self,
+        _loop_id: &str,
+        _item_index: usize,
+        _batch_size: usize,
+        _has_after_batch: bool,
+    ) -> Result<(), AutomationError> {
+        Ok(())
+    }
+
+    /// Notifie le port que le sous-arbre `after_batch` complet d'un lot `for_each` a réussi.
+    ///
+    /// # Errors
+    /// Retourne [`AutomationError`] si la clôture du curseur de lot échoue.
+    fn on_for_each_batch_completed(
+        &mut self,
+        _loop_id: &str,
+        _batch: &BatchSummary,
+    ) -> Result<(), AutomationError> {
+        Ok(())
+    }
 }
 
 /// Registre des barrières d'effets logiques empêchant tout retry aveugle sur `OutcomeUnknown`
@@ -268,6 +335,11 @@ impl EffectBarrierRegistry {
         let _ = self
             .effects
             .insert(effect_key.into(), ActionState::ObservedSuccess);
+    }
+
+    /// Marque un effet comme abandonné/refusé (`abandon_effect`) afin d'interdire tout re-dispatch.
+    pub fn mark_abandoned(&mut self, effect_key: impl Into<String>) {
+        let _ = self.effects.insert(effect_key.into(), ActionState::Denied);
     }
 
     /// Retourne la clé logique préférée (ou la clé d'item à défaut) pour guider la réconciliation.
@@ -646,10 +718,6 @@ pub fn execute_for_each_replay<A: ReplayActionPort, P: ModelCallPort>(
 /// # Errors
 /// Retourne [`AutomationError`] si le mode/politique diverge, si une opération manque du registre
 /// `capabilities` (fail-closed) ou si une borne/contrat échoue.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Orchestre de façon atomique les contrôles d'itération, bornes, lots et barrières d'effets"
-)]
 pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCallPort>(
     definition: &Definition,
     items: &[Value],
@@ -664,10 +732,46 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
             reason: "l'itération for_each exige le profil unleash.workflow.v1.2".to_owned(),
         });
     }
+    if !contains_for_each(definition.body()) {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "le workflow de replay doit contenir au moins un nœud for_each".to_owned(),
+        });
+    }
+    execute_mechanical_replay_with_capabilities(
+        definition,
+        items,
+        budget,
+        action_port,
+        gate,
+        effect_barrier,
+        capabilities,
+    )
+}
+
+/// Exécute une procédure mécanique (`v1.1` ou `v1.2`) avec ou sans nœud `for_each`,
+/// sous `ModelPolicy::Forbidden`, barrière `EffectBarrierRegistry` et capacités qualifiées.
+///
+/// # Errors
+/// Retourne [`AutomationError`] si le mode/politique diverge, si une opération manque du registre
+/// `capabilities` (fail-closed) ou si une borne/contrat échoue.
+pub fn execute_mechanical_replay_with_capabilities<A: ReplayActionPort, P: ModelCallPort>(
+    definition: &Definition,
+    items: &[Value],
+    budget: &ReplayExecutionBudget,
+    action_port: &mut A,
+    gate: &mut ModelDispatchGate<'_, P>,
+    effect_barrier: &mut EffectBarrierRegistry,
+    capabilities: &[OperationCapability],
+) -> Result<ForEachExecutionResult, AutomationError> {
+    if !matches!(definition.profile(), Profile::V1_1 | Profile::V1_2) {
+        return Err(AutomationError::ModePolicyMismatch {
+            reason: "le replay mécanique exige le profil unleash.workflow.v1.1 ou v1.2".to_owned(),
+        });
+    }
     if gate.policy() != ModelPolicy::Forbidden || gate.mode() != ExecutionMode::DeterministicReplay
     {
         return Err(AutomationError::ModePolicyMismatch {
-            reason: "execute_for_each_replay exige un gate forbidden en mode replay".to_owned(),
+            reason: "execute_mechanical_replay exige un gate forbidden en mode replay".to_owned(),
         });
     }
     let max_template_items_usize = usize::try_from(MAX_TEMPLATE_ITEMS).unwrap_or(10_000);
@@ -689,65 +793,36 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
     }
     validate_workflow_for_mode(definition, ExecutionMode::DeterministicReplay, capabilities)?;
 
-    let NodeKind::ForEach(fe) = definition.body().kind() else {
-        return Err(AutomationError::ModePolicyMismatch {
-            reason: "le corps du workflow de replay doit être un nœud for_each".to_owned(),
-        });
-    };
+    let step_limit = budget
+        .max_steps
+        .min(definition.budget().max_step_activations().get());
+    let preflight_steps = precheck_replay_bounds(definition.body(), items, budget, step_limit)?;
+    let _ = preflight_steps;
 
-    let ast_max_items = usize::try_from(fe.max_items().get()).unwrap_or(usize::MAX);
-    let effective_max_items = budget.max_items.min(ast_max_items);
-    if items.len() > effective_max_items {
-        return Err(AutomationError::BoundExceeded {
-            resource: "for_each_items",
-            actual: u64::try_from(items.len()).unwrap_or(u64::MAX),
-            limit: u64::try_from(effective_max_items).unwrap_or(u64::MAX),
-        });
-    }
     check_items_byte_budget(items, budget.max_bytes)?;
 
-    let body_bound =
-        compute_activation_bound(fe.body()).map_err(|err| AutomationError::ContractViolation {
-            reason: err.to_string(),
-        })?;
-    let after_bound = match fe.after_batch() {
-        Some(after) => {
-            compute_activation_bound(after).map_err(|err| AutomationError::ContractViolation {
-                reason: err.to_string(),
-            })?
+    // Pré-contrôle strict (`REQ-AUTO-011`, R1) : tout effet du workflow encore
+    // `Dispatching`/`InFlight`/`OutcomeUnknown`/`CancelRequested` (item, feuille composite ou
+    // hook `after_batch`) bloque immédiatement avant la moindre invocation externe.
+    let wf_prefix = format!("{}:", definition.workflow_id().as_str());
+    for (effect_key, state) in &effect_barrier.effects {
+        if effect_key.starts_with(&wf_prefix)
+            && matches!(
+                state,
+                ActionState::Dispatching
+                    | ActionState::InFlight
+                    | ActionState::OutcomeUnknown
+                    | ActionState::CancelRequested
+            )
+        {
+            return Err(AutomationError::UnresolvedEffect {
+                effect_key: effect_barrier.preferred_reconcile_key(effect_key),
+            });
         }
-        None => 0,
-    };
-    let batch_size = usize::try_from(fe.batch_size().get()).unwrap_or(1);
-    let actual_items_u64 = u64::try_from(items.len()).unwrap_or(u64::MAX);
-    let planned_batches = if items.is_empty() {
-        0
-    } else {
-        actual_items_u64.div_ceil(fe.batch_size().get())
-    };
-    let required_steps = 1_u64
-        .saturating_add(actual_items_u64.saturating_mul(body_bound))
-        .saturating_add(planned_batches.saturating_mul(after_bound));
-    if required_steps > budget.max_steps
-        || required_steps > definition.budget().max_step_activations().get()
-    {
-        let limit = budget
-            .max_steps
-            .min(definition.budget().max_step_activations().get());
-        return Err(AutomationError::BoundExceeded {
-            resource: "step_activations",
-            actual: required_steps,
-            limit,
-        });
     }
 
-    let body_step_id = fe.body().id().as_str();
-    let scope_key = match fe.body().kind() {
-        NodeKind::Action(action) => action.scope_key().as_str(),
-        _ => "replay",
-    };
-
-    if items.is_empty() {
+    // Cas racine `for_each` vide sans enveloppe : conserve la sortie vide exacte à zéro activation.
+    if items.is_empty() && matches!(definition.body().kind(), NodeKind::ForEach(_)) {
         return Ok(ForEachExecutionResult {
             item_count: 0,
             completed_count: 0,
@@ -759,160 +834,901 @@ pub fn execute_for_each_replay_with_capabilities<A: ReplayActionPort, P: ModelCa
         });
     }
 
+    let mut ctx = ReplayAstContext {
+        workflow_id: definition.workflow_id().as_str(),
+        top_items: items,
+        top_items_value: Value::Array(items.to_vec()),
+        budget,
+        step_limit,
+        steps_used: 0,
+        action_port,
+        effect_barrier,
+        item_scopes: BTreeMap::new(),
+        results: BTreeMap::new(),
+        total_items: 0,
+        total_completed: 0,
+        all_items_completed: true,
+        batches: Vec::new(),
+        is_root_for_each: matches!(definition.body().kind(), NodeKind::ForEach(_)),
+    };
+
+    ctx.execute_node(definition.body(), &ExecutionFrame::Root)?;
+
+    Ok(ForEachExecutionResult {
+        item_count: ctx.total_items,
+        completed_count: ctx.total_completed,
+        batch_count: ctx.batches.len(),
+        all_items_completed: ctx.all_items_completed,
+        batches: ctx.batches,
+        model_dispatch_count: gate.dispatch_count(),
+        model_denied_attempt_count: gate.denied_attempt_count(),
+    })
+}
+
+fn contains_for_each(node: &Node) -> bool {
+    node.walk()
+        .any(|candidate| matches!(candidate.kind(), NodeKind::ForEach(_)))
+}
+
+fn precheck_replay_bounds(
+    node: &Node,
+    items: &[Value],
+    budget: &ReplayExecutionBudget,
+    step_limit: u64,
+) -> Result<u64, AutomationError> {
+    let required = estimate_node_steps(node, items, budget, true)?;
+    if required > step_limit {
+        return Err(AutomationError::BoundExceeded {
+            resource: "step_activations",
+            actual: required,
+            limit: step_limit,
+        });
+    }
+    Ok(required)
+}
+
+fn estimate_node_steps(
+    node: &Node,
+    items: &[Value],
+    budget: &ReplayExecutionBudget,
+    is_root_input_scope: bool,
+) -> Result<u64, AutomationError> {
+    match node.kind() {
+        NodeKind::Action(action) => Ok(action.max_attempts().get()),
+        NodeKind::Fail(_) | NodeKind::Task(_) => Ok(1),
+        NodeKind::Sequence(seq) => {
+            let mut total = 1_u64;
+            for child in seq.steps() {
+                total = total.saturating_add(estimate_node_steps(
+                    child,
+                    items,
+                    budget,
+                    is_root_input_scope,
+                )?);
+            }
+            Ok(total)
+        }
+        NodeKind::Parallel(par) => {
+            let mut total = 1_u64;
+            for branch in par.branches() {
+                total = total.saturating_add(estimate_node_steps(
+                    branch,
+                    items,
+                    budget,
+                    is_root_input_scope,
+                )?);
+            }
+            Ok(total)
+        }
+        NodeKind::Choice(choice) => {
+            let mut max_branch =
+                estimate_node_steps(choice.otherwise(), items, budget, is_root_input_scope)?;
+            for case in choice.cases() {
+                max_branch = max_branch.max(estimate_node_steps(
+                    case.then(),
+                    items,
+                    budget,
+                    is_root_input_scope,
+                )?);
+            }
+            Ok(1_u64.saturating_add(max_branch))
+        }
+        NodeKind::Repeat(repeat) => {
+            let body_steps =
+                estimate_node_steps(repeat.body(), items, budget, is_root_input_scope)?;
+            Ok(1_u64.saturating_add(repeat.max_iterations().get().saturating_mul(body_steps)))
+        }
+        NodeKind::ForEach(fe) => {
+            if is_root_input_scope && fe.items_path().root() == Root::Input {
+                let ast_max_items = usize::try_from(fe.max_items().get()).unwrap_or(usize::MAX);
+                let effective_max_items = budget.max_items.min(ast_max_items);
+                if items.len() > effective_max_items {
+                    return Err(AutomationError::BoundExceeded {
+                        resource: "for_each_items",
+                        actual: u64::try_from(items.len()).unwrap_or(u64::MAX),
+                        limit: u64::try_from(effective_max_items).unwrap_or(u64::MAX),
+                    });
+                }
+                let body_bound = compute_activation_bound(fe.body()).map_err(|err| {
+                    AutomationError::ContractViolation {
+                        reason: err.to_string(),
+                    }
+                })?;
+                let after_bound = match fe.after_batch() {
+                    Some(after) => compute_activation_bound(after).map_err(|err| {
+                        AutomationError::ContractViolation {
+                            reason: err.to_string(),
+                        }
+                    })?,
+                    None => 0,
+                };
+                let actual_items_u64 = u64::try_from(items.len()).unwrap_or(u64::MAX);
+                let planned_batches = if items.is_empty() {
+                    0
+                } else {
+                    actual_items_u64.div_ceil(fe.batch_size().get())
+                };
+                Ok(1_u64
+                    .saturating_add(actual_items_u64.saturating_mul(body_bound))
+                    .saturating_add(planned_batches.saturating_mul(after_bound)))
+            } else {
+                // Boucle imbriquée sur `/items/...` : la taille exacte est contrôlée au passage
+                // d'exécution ; ici on exige au moins 1 activation de structure.
+                Ok(1)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ExecutionFrame {
+    Root,
+    Item {
+        item_index: usize,
+        item: Value,
+        item_digest: Sha256Digest,
+        occurrence: usize,
+        nested_suffix: String,
+    },
+    AfterBatch {
+        summary: BatchSummary,
+        is_composite_after: bool,
+        nested_suffix: String,
+    },
+}
+
+impl ExecutionFrame {
+    fn with_repeat_iter(&self, iter: u64) -> Self {
+        let suffix_part = format!("@r{iter}");
+        match self {
+            Self::Root => Self::Item {
+                item_index: 0,
+                item: Value::Null,
+                item_digest: Sha256Digest::from_bytes(b"root"),
+                occurrence: 0,
+                nested_suffix: suffix_part,
+            },
+            Self::Item {
+                item_index,
+                item,
+                item_digest,
+                occurrence,
+                nested_suffix,
+            } => Self::Item {
+                item_index: *item_index,
+                item: item.clone(),
+                item_digest: *item_digest,
+                occurrence: *occurrence,
+                nested_suffix: format!("{nested_suffix}{suffix_part}"),
+            },
+            Self::AfterBatch {
+                summary,
+                is_composite_after,
+                nested_suffix,
+            } => Self::AfterBatch {
+                summary: summary.clone(),
+                is_composite_after: *is_composite_after,
+                nested_suffix: format!("{nested_suffix}{suffix_part}"),
+            },
+        }
+    }
+
+    fn item_barrier_key(&self, wf_id: &str, leaf_id: &str) -> String {
+        match self {
+            Self::Root => format!("{wf_id}:{leaf_id}:root"),
+            Self::Item {
+                item_digest,
+                occurrence,
+                nested_suffix,
+                ..
+            } => format!("{wf_id}:{leaf_id}:{item_digest}:{occurrence}{nested_suffix}"),
+            Self::AfterBatch {
+                summary,
+                nested_suffix,
+                ..
+            } => format!(
+                "{wf_id}:{leaf_id}:batch:{}{nested_suffix}",
+                summary.item_results_digest
+            ),
+        }
+    }
+}
+
+struct ForEachBatchContext<'a> {
+    loop_id: &'a str,
+    fe: &'a ForEachNode,
+    parent_nested_suffix: &'a str,
+    batch_idx: usize,
+    batch_size: usize,
+    total_batches: usize,
+    is_top_level: bool,
+    baseline_results: &'a BTreeMap<String, Value>,
+}
+
+fn prepare_for_each_item_meta(
+    loop_items: &[Value],
+) -> Result<Vec<(Sha256Digest, usize)>, AutomationError> {
     let mut item_occurrences: BTreeMap<Sha256Digest, usize> = BTreeMap::new();
-    let mut item_keys = Vec::with_capacity(items.len());
-    for item in items {
+    let mut item_meta = Vec::with_capacity(loop_items.len());
+    for item in loop_items {
         let item_digest = canonical_jcs_digest(item)?;
-        let occurrence = {
+        let occ = {
             let entry = item_occurrences.entry(item_digest).or_insert(0);
             let cur = *entry;
             *entry += 1;
             cur
         };
-        item_keys.push(format!(
-            "{}:{}:{}:{}",
-            definition.workflow_id().as_str(),
-            body_step_id,
-            item_digest,
-            occurrence
-        ));
+        item_meta.push((item_digest, occ));
+    }
+    Ok(item_meta)
+}
+
+struct ReplayAstContext<'a, A: ReplayActionPort> {
+    workflow_id: &'a str,
+    top_items: &'a [Value],
+    top_items_value: Value,
+    budget: &'a ReplayExecutionBudget,
+    step_limit: u64,
+    steps_used: u64,
+    action_port: &'a mut A,
+    effect_barrier: &'a mut EffectBarrierRegistry,
+    item_scopes: BTreeMap<String, Value>,
+    results: BTreeMap<String, Value>,
+    total_items: usize,
+    total_completed: usize,
+    all_items_completed: bool,
+    batches: Vec<BatchSummary>,
+    is_root_for_each: bool,
+}
+
+impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
+    fn account_step(&mut self) -> Result<(), AutomationError> {
+        let next = self.steps_used.saturating_add(1);
+        if next > self.step_limit {
+            return Err(AutomationError::BoundExceeded {
+                resource: "step_activations",
+                actual: next,
+                limit: self.step_limit,
+            });
+        }
+        self.steps_used = next;
+        Ok(())
     }
 
-    // Pré-contrôle strict : tout effet `OutcomeUnknown` / en vol sur le jeu fourni bloque
-    // immédiatement avant la moindre invocation externe (`REQ-AUTO-011`, R1).
-    for item_effect_key in &item_keys {
-        if matches!(
-            effect_barrier.state(item_effect_key),
-            Some(
-                ActionState::Dispatching
-                    | ActionState::InFlight
-                    | ActionState::OutcomeUnknown
-                    | ActionState::CancelRequested
-            )
-        ) {
-            return Err(AutomationError::UnresolvedEffect {
-                effect_key: effect_barrier.preferred_reconcile_key(item_effect_key),
-            });
+    fn read_projection<'p>(&'p self, path: &ProjectionPath) -> ProjectionRead<'p> {
+        let raw = path.as_str().strip_prefix('/').unwrap_or("");
+        let (root_seg, suffix) = raw.split_once('/').unwrap_or((raw, ""));
+        let base: Option<&Value> = match (path.root(), root_seg) {
+            (Root::Input, "input") => {
+                if suffix == "rows" {
+                    return ProjectionRead::Present(&self.top_items_value);
+                }
+                if let Some(sub) = suffix.strip_prefix("rows/") {
+                    return resolve_json_pointer(&self.top_items_value, sub)
+                        .map_or(ProjectionRead::Absent, ProjectionRead::Present);
+                }
+                None
+            }
+            (Root::Items, "items") => {
+                let (loop_id, rest) = suffix.split_once('/').unwrap_or((suffix, ""));
+                let Some(scope_val) = self.item_scopes.get(loop_id) else {
+                    return ProjectionRead::Absent;
+                };
+                if rest.is_empty() {
+                    return ProjectionRead::Present(scope_val);
+                }
+                resolve_json_pointer(scope_val, rest)
+            }
+            (Root::Results, "results") => {
+                let (node_id, rest) = suffix.split_once('/').unwrap_or((suffix, ""));
+                let Some(res_val) = self.results.get(node_id) else {
+                    return ProjectionRead::Absent;
+                };
+                if rest.is_empty() {
+                    return ProjectionRead::Present(res_val);
+                }
+                resolve_json_pointer(res_val, rest)
+            }
+            _ => None,
+        };
+        base.map_or(ProjectionRead::Absent, ProjectionRead::Present)
+    }
+
+    fn execute_node(
+        &mut self,
+        node: &Node,
+        frame: &ExecutionFrame,
+    ) -> Result<Value, AutomationError> {
+        match node.kind() {
+            NodeKind::Action(action) => self.execute_action_node(node.id().as_str(), action, frame),
+            NodeKind::Sequence(seq) => {
+                self.account_step()?;
+                let mut last_out = Value::Null;
+                for child in seq.steps() {
+                    last_out = self.execute_node(child, frame)?;
+                }
+                let val = serde_json::json!({"status": "succeeded", "outputs": last_out});
+                let _ = self
+                    .results
+                    .insert(node.id().as_str().to_owned(), val.clone());
+                Ok(val)
+            }
+            NodeKind::Parallel(par) => self.execute_parallel_node(node.id().as_str(), par, frame),
+            NodeKind::Choice(choice) => self.execute_choice_node(node.id().as_str(), choice, frame),
+            NodeKind::Repeat(repeat) => self.execute_repeat_node(node.id().as_str(), repeat, frame),
+            NodeKind::ForEach(fe) => self.execute_for_each_node(node.id().as_str(), fe, frame),
+            NodeKind::Fail(fail) => Err(AutomationError::ContractViolation {
+                reason: format!("{}: {}", fail.code(), fail.message().as_str()),
+            }),
+            NodeKind::Task(_) => Err(AutomationError::ModelCallsForbidden {
+                kind: crate::engine::automation::ModelRequestKind::TextGeneration,
+                caller: node.id().as_str().to_owned(),
+            }),
         }
     }
 
-    let mut batches = Vec::new();
-    let mut completed_count = 0_usize;
-    let total_batches = items.len().div_ceil(batch_size);
+    fn execute_parallel_node(
+        &mut self,
+        node_id: &str,
+        par: &ParallelNode,
+        frame: &ExecutionFrame,
+    ) -> Result<Value, AutomationError> {
+        self.account_step()?;
+        let pre_results = self.results.clone();
+        let pre_unknown: BTreeSet<String> = self
+            .effect_barrier
+            .pending_unknown_keys()
+            .into_iter()
+            .collect();
+        let mut branch_outputs = serde_json::Map::new();
+        let mut successes = 0_usize;
+        let mut first_err: Option<AutomationError> = None;
 
-    for (batch_idx, (chunk, key_chunk)) in items
-        .chunks(batch_size)
-        .zip(item_keys.chunks(batch_size))
-        .enumerate()
-    {
-        let start_index = batch_idx * batch_size;
+        for branch in par.branches() {
+            // Isolation par branche parallèle : chaque branche lit l'instantané pré-parallel.
+            self.results = pre_results.clone();
+            match self.execute_node(branch, frame) {
+                Ok(out) => {
+                    successes += 1;
+                    let _ = branch_outputs.insert(branch.id().as_str().to_owned(), out);
+                }
+                Err(err) => {
+                    let branch_recorded_unknown = self
+                        .effect_barrier
+                        .pending_unknown_keys()
+                        .into_iter()
+                        .any(|key| !pre_unknown.contains(&key));
+                    if branch_recorded_unknown
+                        || matches!(
+                            err,
+                            AutomationError::UnresolvedEffect { .. }
+                                | AutomationError::BusinessPostconditionFailed {
+                                    locked_effect_key: Some(_),
+                                    ..
+                                }
+                                | AutomationError::HumanStepRequired { .. }
+                                | AutomationError::PermissionDenied { .. }
+                                | AutomationError::ModelCallsForbidden { .. }
+                                | AutomationError::IsolationUnavailable { .. }
+                                | AutomationError::BoundExceeded { .. }
+                        )
+                    {
+                        self.results = pre_results;
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        self.results = pre_results;
+        if let Some(effect_key) = self
+            .effect_barrier
+            .pending_unknown_keys()
+            .into_iter()
+            .find(|key| !pre_unknown.contains(key))
+        {
+            return Err(AutomationError::UnresolvedEffect { effect_key });
+        }
+        let joined = match par.join() {
+            Join::All => successes == par.branches().len(),
+            Join::AnySuccess => successes >= 1,
+            Join::Quorum => {
+                let threshold = par
+                    .required_successes()
+                    .and_then(|c| usize::try_from(c.get()).ok())
+                    .unwrap_or(1);
+                successes >= threshold
+            }
+        };
+        if !joined {
+            return Err(
+                first_err.unwrap_or_else(|| AutomationError::ContractViolation {
+                    reason: format!("jointure parallèle non satisfaite pour `{node_id}`"),
+                }),
+            );
+        }
+        let val = serde_json::json!({
+            "status": "succeeded",
+            "outputs": { "branches": branch_outputs },
+        });
+        let _ = self.results.insert(node_id.to_owned(), val.clone());
+        Ok(val)
+    }
+
+    fn execute_choice_node(
+        &mut self,
+        node_id: &str,
+        choice: &ChoiceNode,
+        frame: &ExecutionFrame,
+    ) -> Result<Value, AutomationError> {
+        self.account_step()?;
+        let selection =
+            select_choice(choice, &|path| self.read_projection(path)).map_err(|err| {
+                AutomationError::ContractViolation {
+                    reason: err.to_string(),
+                }
+            })?;
+        let branch = match selection {
+            ChoiceSelection::Selected(node) => node,
+            ChoiceSelection::Suspended => {
+                return Err(AutomationError::ContractViolation {
+                    reason: format!("garde choice indéterminée pour `{node_id}`"),
+                });
+            }
+        };
+        let out = self.execute_node(branch, frame)?;
+        let _ = self.results.insert(node_id.to_owned(), out.clone());
+        Ok(out)
+    }
+
+    fn execute_repeat_node(
+        &mut self,
+        node_id: &str,
+        repeat: &RepeatNode,
+        frame: &ExecutionFrame,
+    ) -> Result<Value, AutomationError> {
+        self.account_step()?;
+        let max_iter = repeat.max_iterations().get();
+        let baseline_results = self.results.clone();
+        for iter in 0..max_iter {
+            self.results = baseline_results.clone();
+            let iter_frame = frame.with_repeat_iter(iter);
+            let last_out = self.execute_node(repeat.body(), &iter_frame)?;
+            match evaluate_guard(repeat.until(), &|path| self.read_projection(path)) {
+                Ok(GuardTruth::True) => {
+                    let out = serde_json::json!({
+                        "status": "succeeded",
+                        "outputs": {
+                            "iterations": iter + 1,
+                            "last_outputs": last_out,
+                        }
+                    });
+                    self.results = baseline_results;
+                    let _ = self.results.insert(node_id.to_owned(), out.clone());
+                    return Ok(out);
+                }
+                Ok(GuardTruth::False) => {}
+                Ok(GuardTruth::Unknown) => {
+                    return Err(AutomationError::ContractViolation {
+                        reason: format!("garde repeat indéterminée pour `{node_id}`"),
+                    });
+                }
+                Err(err) => {
+                    return Err(AutomationError::ContractViolation {
+                        reason: err.to_string(),
+                    });
+                }
+            }
+        }
+        Err(AutomationError::BoundExceeded {
+            resource: "repeat_iterations",
+            actual: max_iter,
+            limit: max_iter,
+        })
+    }
+
+    fn resolve_for_each_items(
+        &self,
+        fe: &ForEachNode,
+    ) -> Result<(Vec<Value>, bool), AutomationError> {
+        let path = fe.items_path();
+        if path.root() == Root::Input && self.item_scopes.is_empty() {
+            return Ok((self.top_items.to_vec(), true));
+        }
+        if path.root() == Root::Input && path.as_str() == "/input/rows" {
+            return Ok((self.top_items.to_vec(), true));
+        }
+        match self.read_projection(path) {
+            ProjectionRead::Present(Value::Array(arr)) => Ok((arr.clone(), false)),
+            ProjectionRead::Present(_) => Err(AutomationError::InputInvalid {
+                message: format!(
+                    "le chemin `{}` d'un bloc for_each doit désigner un tableau JSON",
+                    path.as_str()
+                ),
+            }),
+            ProjectionRead::Absent | ProjectionRead::Unknown => {
+                Err(AutomationError::InputInvalid {
+                    message: format!("collection introuvable au chemin `{}`", path.as_str()),
+                })
+            }
+        }
+    }
+
+    fn execute_for_each_node(
+        &mut self,
+        loop_id: &str,
+        fe: &ForEachNode,
+        outer_frame: &ExecutionFrame,
+    ) -> Result<Value, AutomationError> {
+        self.account_step()?;
+        let (loop_items, is_top_level) = self.resolve_for_each_items(fe)?;
+        let ast_max_items = usize::try_from(fe.max_items().get()).unwrap_or(usize::MAX);
+        let effective_max = self.budget.max_items.min(ast_max_items);
+        if loop_items.len() > effective_max {
+            return Err(AutomationError::BoundExceeded {
+                resource: "for_each_items",
+                actual: u64::try_from(loop_items.len()).unwrap_or(u64::MAX),
+                limit: u64::try_from(effective_max).unwrap_or(u64::MAX),
+            });
+        }
+        if is_top_level {
+            self.total_items = self.total_items.saturating_add(loop_items.len());
+        }
+        if loop_items.is_empty() {
+            let val = serde_json::json!({
+                "status": "succeeded",
+                "outputs": {
+                    "item_count": 0,
+                    "completed_count": 0,
+                    "batch_count": 0,
+                    "all_items_completed": true,
+                }
+            });
+            let _ = self.results.insert(loop_id.to_owned(), val.clone());
+            return Ok(val);
+        }
+
+        let parent_nested_suffix = match outer_frame {
+            ExecutionFrame::Root => String::new(),
+            ExecutionFrame::Item {
+                item_digest,
+                occurrence,
+                nested_suffix,
+                ..
+            } => format!("@parent:{item_digest}:{occurrence}{nested_suffix}"),
+            ExecutionFrame::AfterBatch {
+                summary,
+                nested_suffix,
+                ..
+            } => format!("@after:{}{nested_suffix}", summary.item_results_digest),
+        };
+
+        let item_meta = prepare_for_each_item_meta(&loop_items)?;
+        let batch_size = usize::try_from(fe.batch_size().get()).unwrap_or(1);
+        let total_batches = loop_items.len().div_ceil(batch_size);
+        let mut loop_completed = 0_usize;
+        let baseline_results = self.results.clone();
+
+        for (batch_idx, (chunk, meta_chunk)) in loop_items
+            .chunks(batch_size)
+            .zip(item_meta.chunks(batch_size))
+            .enumerate()
+        {
+            let ctx = ForEachBatchContext {
+                loop_id,
+                fe,
+                parent_nested_suffix: &parent_nested_suffix,
+                batch_idx,
+                batch_size,
+                total_batches,
+                is_top_level,
+                baseline_results: &baseline_results,
+            };
+            let summary = self.execute_for_each_batch(&ctx, chunk, meta_chunk)?;
+            loop_completed += chunk.len();
+            if is_top_level || !self.is_root_for_each {
+                self.batches.push(summary);
+            }
+        }
+
+        self.results = baseline_results;
+        let all_loop_ok = loop_completed == loop_items.len();
+        if is_top_level {
+            self.all_items_completed &= all_loop_ok;
+        }
+        let val = serde_json::json!({
+            "status": "succeeded",
+            "outputs": {
+                "item_count": loop_items.len(),
+                "completed_count": loop_completed,
+                "batch_count": total_batches,
+                "all_items_completed": all_loop_ok,
+            }
+        });
+        let _ = self.results.insert(loop_id.to_owned(), val.clone());
+        Ok(val)
+    }
+
+    fn execute_for_each_batch(
+        &mut self,
+        ctx: &ForEachBatchContext<'_>,
+        chunk: &[Value],
+        meta_chunk: &[(Sha256Digest, usize)],
+    ) -> Result<BatchSummary, AutomationError> {
+        let start_index = ctx.batch_idx * ctx.batch_size;
         let end_exclusive = start_index + chunk.len();
         let mut batch_digests = Vec::with_capacity(chunk.len());
 
-        for (offset, (item, item_effect_key)) in chunk.iter().zip(key_chunk.iter()).enumerate() {
+        for (offset, (item, (item_digest, occ))) in chunk.iter().zip(meta_chunk.iter()).enumerate()
+        {
             let item_index = start_index + offset;
-            match effect_barrier.state(item_effect_key) {
-                Some(ActionState::ObservedSuccess) => {
-                    completed_count += 1;
-                    batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
-                    continue;
-                }
-                Some(
-                    ActionState::Dispatching
-                    | ActionState::InFlight
-                    | ActionState::OutcomeUnknown
-                    | ActionState::CancelRequested,
-                ) => {
-                    return Err(AutomationError::UnresolvedEffect {
-                        effect_key: effect_barrier.preferred_reconcile_key(item_effect_key),
-                    });
-                }
-                Some(ActionState::Denied) => {
-                    return Err(AutomationError::PermissionDenied {
-                        reason: format!("effet `{item_effect_key}` formellement refusé"),
-                    });
-                }
-                None
-                | Some(
-                    ActionState::Prepared
-                    | ActionState::Authorizing
-                    | ActionState::ApprovalRequired
-                    | ActionState::Authorized
-                    | ActionState::ObservedFailure
-                    | ActionState::Cancelled,
-                ) => {}
+            self.action_port.checkpoint_poll()?;
+            self.results = ctx.baseline_results.clone();
+            let _ = self.item_scopes.insert(
+                ctx.loop_id.to_owned(),
+                serde_json::json!({
+                    "index": item_index,
+                    "value": item,
+                    "item_digest": item_digest.as_prefixed_str(),
+                }),
+            );
+            let item_frame = ExecutionFrame::Item {
+                item_index,
+                item: item.clone(),
+                item_digest: *item_digest,
+                occurrence: *occ,
+                nested_suffix: ctx.parent_nested_suffix.to_owned(),
+            };
+            let step_res = self.execute_node(ctx.fe.body(), &item_frame);
+            let _ = self.item_scopes.remove(ctx.loop_id);
+            step_res?;
+            self.action_port.on_for_each_item_completed(
+                ctx.loop_id,
+                item_index,
+                ctx.batch_size,
+                ctx.fe.after_batch().is_some(),
+            )?;
+            if ctx.is_top_level {
+                self.total_completed = self.total_completed.saturating_add(1);
             }
-
-            let outcome = action_port.execute_item(body_step_id, item_index, item, scope_key)?;
-
-            // R1 : évaluer EffectStatus::Unknown puis mutation_count > 0 AVANT validate_target_observation.
-            if let EffectStatus::Unknown { effect_key } = outcome.effect {
-                effect_barrier.mark_unknown_with_alias(item_effect_key.as_str(), &effect_key);
-                return Err(AutomationError::UnresolvedEffect { effect_key });
-            }
-            if let Err(target_err) = validate_target_observation(&outcome.target) {
-                if outcome.mutation_count > 0 {
-                    effect_barrier.mark_unknown(item_effect_key.as_str());
-                }
-                return Err(target_err);
-            }
-
-            match outcome.effect {
-                EffectStatus::Succeeded => {
-                    effect_barrier.mark_succeeded(item_effect_key.as_str());
-                    completed_count += 1;
-                    batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
-                }
-                EffectStatus::BusinessMismatch { detail } => {
-                    let locked_effect_key = if outcome.mutation_count > 0 {
-                        effect_barrier.mark_unknown(item_effect_key.as_str());
-                        Some(item_effect_key.clone())
-                    } else {
-                        None
-                    };
-                    return Err(AutomationError::BusinessPostconditionFailed {
-                        detail,
-                        locked_effect_key,
-                    });
-                }
-                EffectStatus::Unknown { effect_key } => {
-                    effect_barrier.mark_unknown_with_alias(item_effect_key.as_str(), &effect_key);
-                    return Err(AutomationError::UnresolvedEffect { effect_key });
-                }
-            }
+            batch_digests.push(canonical_jcs_digest(&(item_index, item))?);
         }
 
         let summary = BatchSummary {
             start_index,
             end_exclusive,
             completed_count: chunk.len(),
-            is_last: batch_idx + 1 == total_batches,
+            is_last: ctx.batch_idx + 1 == ctx.total_batches,
             item_results_digest: canonical_jcs_digest(&batch_digests)?,
         };
-        if let Some(after_node) = fe.after_batch() {
-            let batch_key = format!(
-                "{}:{}:batch:{}",
-                definition.workflow_id().as_str(),
-                after_node.id().as_str(),
-                summary.item_results_digest
+        if let Some(after_node) = ctx.fe.after_batch() {
+            self.action_port.checkpoint_poll()?;
+            self.results = ctx.baseline_results.clone();
+            let _ = self.item_scopes.insert(
+                ctx.loop_id.to_owned(),
+                serde_json::json!({
+                    "batch": {
+                        "start_index": summary.start_index,
+                        "end_exclusive": summary.end_exclusive,
+                        "completed_count": summary.completed_count,
+                        "is_last": summary.is_last,
+                    }
+                }),
             );
-            if effect_barrier.state(&batch_key) != Some(ActionState::ObservedSuccess) {
-                action_port.execute_batch_hook(after_node.id().as_str(), &summary)?;
-                effect_barrier.mark_succeeded(batch_key);
-            }
+            let after_frame = ExecutionFrame::AfterBatch {
+                summary: summary.clone(),
+                is_composite_after: !matches!(after_node.kind(), NodeKind::Action(_)),
+                nested_suffix: ctx.parent_nested_suffix.to_owned(),
+            };
+            let after_res = self.execute_node(after_node, &after_frame);
+            let _ = self.item_scopes.remove(ctx.loop_id);
+            after_res?;
+            self.action_port
+                .on_for_each_batch_completed(ctx.loop_id, &summary)?;
         }
-        batches.push(summary);
+        Ok(summary)
     }
 
-    Ok(ForEachExecutionResult {
-        item_count: items.len(),
-        completed_count,
-        batch_count: batches.len(),
-        all_items_completed: completed_count == items.len(),
-        batches,
-        model_dispatch_count: gate.dispatch_count(),
-        model_denied_attempt_count: gate.denied_attempt_count(),
-    })
+    fn execute_action_node(
+        &mut self,
+        leaf_id: &str,
+        action: &ActionNode,
+        frame: &ExecutionFrame,
+    ) -> Result<Value, AutomationError> {
+        self.account_step()?;
+        let key = frame.item_barrier_key(self.workflow_id, leaf_id);
+        match self.effect_barrier.state(&key) {
+            Some(ActionState::ObservedSuccess) => {
+                let out = serde_json::json!({
+                    "status": "succeeded",
+                    "outputs": { "replayed_confirmed": true },
+                });
+                let _ = self.results.insert(leaf_id.to_owned(), out.clone());
+                return Ok(out);
+            }
+            Some(
+                ActionState::Dispatching
+                | ActionState::InFlight
+                | ActionState::OutcomeUnknown
+                | ActionState::CancelRequested,
+            ) => {
+                return Err(AutomationError::UnresolvedEffect {
+                    effect_key: self.effect_barrier.preferred_reconcile_key(&key),
+                });
+            }
+            Some(ActionState::Denied) => {
+                return Err(AutomationError::PermissionDenied {
+                    reason: format!("effet `{key}` formellement refusé"),
+                });
+            }
+            None
+            | Some(
+                ActionState::Prepared
+                | ActionState::Authorizing
+                | ActionState::ApprovalRequired
+                | ActionState::Authorized
+                | ActionState::ObservedFailure
+                | ActionState::Cancelled,
+            ) => {}
+        }
+
+        match frame {
+            ExecutionFrame::AfterBatch {
+                summary,
+                is_composite_after,
+                ..
+            } => {
+                let _ = is_composite_after;
+                match self
+                    .action_port
+                    .execute_batch_hook_with_key(leaf_id, summary, &key)
+                {
+                    Ok(()) => {
+                        self.effect_barrier.mark_succeeded(key);
+                        let out = serde_json::json!({
+                            "status": "succeeded",
+                            "outputs": {
+                                "batch_start": summary.start_index,
+                                "batch_end": summary.end_exclusive,
+                            },
+                        });
+                        let _ = self.results.insert(leaf_id.to_owned(), out.clone());
+                        Ok(out)
+                    }
+                    Err(AutomationError::UnresolvedEffect { effect_key }) => {
+                        self.effect_barrier
+                            .mark_unknown_with_alias(key, &effect_key);
+                        Err(AutomationError::UnresolvedEffect { effect_key })
+                    }
+                    Err(AutomationError::BusinessPostconditionFailed {
+                        detail,
+                        locked_effect_key,
+                    }) => {
+                        if let Some(logical) = &locked_effect_key {
+                            self.effect_barrier.mark_unknown_with_alias(key, logical);
+                        }
+                        Err(AutomationError::BusinessPostconditionFailed {
+                            detail,
+                            locked_effect_key,
+                        })
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            ExecutionFrame::Root => self.dispatch_item_action(
+                leaf_id,
+                0,
+                &Value::Null,
+                action.scope_key().as_str(),
+                &key,
+            ),
+            ExecutionFrame::Item {
+                item_index, item, ..
+            } => self.dispatch_item_action(
+                leaf_id,
+                *item_index,
+                item,
+                action.scope_key().as_str(),
+                &key,
+            ),
+        }
+    }
+
+    fn dispatch_item_action(
+        &mut self,
+        leaf_id: &str,
+        item_index: usize,
+        item: &Value,
+        scope_key: &str,
+        key: &str,
+    ) -> Result<Value, AutomationError> {
+        let outcome = self
+            .action_port
+            .execute_item_with_key(leaf_id, item_index, item, scope_key, key)?;
+
+        // R1 : évaluer EffectStatus::Unknown puis mutation_count > 0 AVANT validate_target_observation.
+        if let EffectStatus::Unknown { effect_key } = outcome.effect {
+            self.effect_barrier
+                .mark_unknown_with_alias(key, &effect_key);
+            return Err(AutomationError::UnresolvedEffect { effect_key });
+        }
+        if let Err(target_err) = validate_target_observation(&outcome.target) {
+            if outcome.mutation_count > 0 {
+                self.effect_barrier.mark_unknown(key);
+            }
+            return Err(target_err);
+        }
+
+        match outcome.effect {
+            EffectStatus::Succeeded => {
+                self.effect_barrier.mark_succeeded(key);
+                let out = serde_json::json!({
+                    "status": "succeeded",
+                    "outputs": { "mutation_count": outcome.mutation_count },
+                });
+                let _ = self.results.insert(leaf_id.to_owned(), out.clone());
+                Ok(out)
+            }
+            EffectStatus::BusinessMismatch { detail } => {
+                let locked_effect_key = if outcome.mutation_count > 0 {
+                    self.effect_barrier.mark_unknown(key);
+                    Some(key.to_owned())
+                } else {
+                    None
+                };
+                Err(AutomationError::BusinessPostconditionFailed {
+                    detail,
+                    locked_effect_key,
+                })
+            }
+            EffectStatus::Unknown { effect_key } => {
+                self.effect_barrier
+                    .mark_unknown_with_alias(key, &effect_key);
+                Err(AutomationError::UnresolvedEffect { effect_key })
+            }
+        }
+    }
+}
+
+fn resolve_json_pointer<'a>(root: &'a Value, suffix: &str) -> Option<&'a Value> {
+    if suffix.is_empty() {
+        return Some(root);
+    }
+    let mut cur = root;
+    for raw_seg in suffix.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        match cur {
+            Value::Object(map) => cur = map.get(&seg)?,
+            Value::Array(arr) => {
+                let idx = seg.parse::<usize>().ok()?;
+                cur = arr.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
 }
 
 fn validate_target_observation(target: &TargetObservation) -> Result<(), AutomationError> {

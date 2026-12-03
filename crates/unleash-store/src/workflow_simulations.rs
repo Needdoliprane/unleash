@@ -762,7 +762,12 @@ impl UnleashStore {
             }
             ensure_command_write_mode(&daemon)?;
             let ctx = load_run_context_tx(tx, req.run_id)?;
-            ensure_scope_not_frozen_tx(tx, Some(ctx.project_id), None, Some(req.run_id))?;
+            crate::mechanical_replay::ensure_mechanical_scopes_not_frozen_tx(
+                tx,
+                &cfg,
+                Some(ctx.project_id),
+                req.run_id,
+            )?;
             if ctx.revision != req.expected_revision {
                 return Err(StoreError::RevisionConflict {
                     current_revision: ctx.revision,
@@ -853,7 +858,12 @@ impl UnleashStore {
             }
             ensure_command_write_mode(&daemon)?;
             let ctx = load_run_context_tx(tx, req.run_id)?;
-            ensure_scope_not_frozen_tx(tx, Some(ctx.project_id), None, Some(req.run_id))?;
+            crate::mechanical_replay::ensure_mechanical_scopes_not_frozen_tx(
+                tx,
+                &cfg,
+                Some(ctx.project_id),
+                req.run_id,
+            )?;
             if ctx.revision != req.expected_revision {
                 return Err(StoreError::RevisionConflict {
                     current_revision: ctx.revision,
@@ -894,6 +904,11 @@ impl UnleashStore {
                 "UPDATE workflow_runs SET state = ?1, revision = ?2 WHERE run_id = ?3",
                 params![next_state.to_string(), rev_to_i64(new_rev)?, run_id_str],
             )?;
+            if next_state == RunState::Running {
+                let _ = crate::mechanical_replay::requeue_paused_replay_worker_tx(
+                    tx, &cfg, &daemon, now, req.run_id,
+                )?;
+            }
             Ok(RunControlCommit {
                 run_id: req.run_id,
                 state: next_state,
@@ -933,7 +948,12 @@ impl UnleashStore {
             }
             ensure_command_write_mode(&daemon)?;
             let ctx = load_run_context_tx(tx, req.run_id)?;
-            ensure_scope_not_frozen_tx(tx, Some(ctx.project_id), None, Some(req.run_id))?;
+            crate::mechanical_replay::ensure_mechanical_scopes_not_frozen_tx(
+                tx,
+                &cfg,
+                Some(ctx.project_id),
+                req.run_id,
+            )?;
             if ctx.revision != req.expected_revision {
                 return Err(StoreError::RevisionConflict {
                     current_revision: ctx.revision,

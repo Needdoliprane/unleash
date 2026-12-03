@@ -316,6 +316,7 @@ pub(crate) fn finish_projection(
                     inventory_digest: proof.list,
                     models: list.models,
                 }),
+                generation: None,
             })
         },
     )

@@ -1,10 +1,10 @@
 //! Frontière de l'échange HTTP+SSE d'une sonde de génération : une requête, une réponse
 //! complète, jamais de reprise (REQ-MODEL-007, REQ-MODEL-015).
 //!
-//! Cette frontière est volontairement minimale : elle ne reprend rien sur un 429 et ne classe
-//! aucun refus 4xx. Tout statut non 2xx, toute réponse inexploitable, tronquée ou hors bornes
-//! rend une issue inconnue, jamais un succès ni un échec certain. La reprise bornée et le
-//! classement certain / inconnu des réponses appartiennent à l'échange commun de la crate.
+//! Classe les refus avant génération (400, 401, 403, 404, 413, 415, 422) en échecs certains
+//! sans effet, conserve l'indice borné de limitation 429 sans deuxième POST, préserve l'issue
+//! sémantique terminale, le modèle rapporté et des compteurs d'usage disjoints, et garde toute
+//! autre erreur ou interruption en issue inconnue à réconcilier.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -13,20 +13,33 @@ use reqwest::header::HeaderValue;
 use unleash_domain::Sha256Digest;
 use unleash_protocol::{
     canonical_sha256,
-    provider_probe::{ProbeUsage, REMOTE_PROBE_MAX_RESPONSE_BYTES, RemoteProbeDialect},
+    provider_probe::{
+        ProbeTerminalKind, ProbeUsage, REMOTE_PROBE_MAX_RESPONSE_BYTES, RemoteProbeDialect,
+    },
 };
 
 use crate::StreamError;
 use crate::anthropic::{AnthropicOutcome, AnthropicStream};
 use crate::anthropic_transport::ANTHROPIC_VERSION;
 use crate::openai::{OpenAiOutcome, OpenAiStream};
-use crate::transport::https_client_builder;
+use crate::provider_answer::{ProviderAnswer, ProviderRefusal, classify_provider_answer};
+use crate::transport::{RetryAfter, https_client_builder, parse_retry_after};
 
 use super::ProbeTlsRoots;
 
-/// L'échange n'a pas établi d'issue certaine ; l'effet reste à réconcilier.
+/// Résultat non achevé de l'échange HTTP+SSE d'une sonde.
 #[derive(Debug)]
-pub(super) struct Unknown;
+pub(super) enum ExchangeFailure {
+    /// Refus certain avant toute génération (400/401/403/404/413/415/422), sans corps brut.
+    Refused {
+        status: u16,
+        refusal: ProviderRefusal,
+    },
+    /// Limitation 429 observée avec délai borné ; issue reste inconnue et aucune reprise ici.
+    RateLimited { retry_after: RetryAfter },
+    /// Toute autre erreur réseau, 5xx, 3xx ou coupure de flux ; l'effet reste à réconcilier.
+    Unknown,
+}
 
 /// Ce que l'échange a réellement observé lorsqu'il se termine ; jamais la réponse elle-même.
 pub(super) struct Exchanged {
@@ -34,8 +47,14 @@ pub(super) struct Exchanged {
     pub(super) body_digest: Sha256Digest,
     /// Empreinte canonique de l'issue décodée.
     pub(super) outcome_digest: Sha256Digest,
-    /// Usage rapporté par le fournisseur ; `None` quand il ne l'a pas rapporté.
+    /// Issue sémantique fermée distincte du simple statut HTTP 200.
+    pub(super) terminal_kind: ProbeTerminalKind,
+    /// Identité de modèle rapportée par le fournisseur, si présente.
+    pub(super) reported_model: Option<String>,
+    /// Usage disjoint normalisé ; `None` quand non rapporté ou incohérent.
     pub(super) usage: Option<ProbeUsage>,
+    /// Vrai si le fournisseur a rapporté des compteurs arithmétiquement incohérents.
+    pub(super) usage_incoherent: bool,
 }
 
 /// Requête figée présentée à l'échange : route autorisée, corps natif, authentification et
@@ -61,7 +80,7 @@ pub(super) async fn exchange(
     frozen: FrozenExchange<'_>,
     remaining_ms: u64,
     roots: &ProbeTlsRoots,
-) -> Result<Exchanged, Unknown> {
+) -> Result<Exchanged, ExchangeFailure> {
     let FrozenExchange {
         url,
         dialect,
@@ -76,7 +95,7 @@ pub(super) async fn exchange(
                 .connect_timeout(Duration::from_millis(connect_ms)),
         )
         .build()
-        .map_err(|_| Unknown)?;
+        .map_err(|_| ExchangeFailure::Unknown)?;
     let request = client
         .post(url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -90,9 +109,18 @@ pub(super) async fn exchange(
             .header("x-api-key", credential),
     };
     // Une redirection n'est jamais suivie : le client la refuse et son issue reste inconnue.
-    let mut response = request.send().await.map_err(|_| Unknown)?;
+    let mut response = request.send().await.map_err(|_| ExchangeFailure::Unknown)?;
+    let status = response.status().as_u16();
+    if status == 429 {
+        return Err(ExchangeFailure::RateLimited {
+            retry_after: parse_retry_after(response.headers()),
+        });
+    }
+    if let ProviderAnswer::Refused { refusal, status } = classify_provider_answer(status) {
+        return Err(ExchangeFailure::Refused { status, refusal });
+    }
     if !response.status().is_success() {
-        return Err(Unknown);
+        return Err(ExchangeFailure::Unknown);
     }
     let event_stream = response
         .headers()
@@ -105,43 +133,72 @@ pub(super) async fn exchange(
             .content_length()
             .is_some_and(|length| length > REMOTE_PROBE_MAX_RESPONSE_BYTES as u64)
     {
-        return Err(Unknown);
+        return Err(ExchangeFailure::Unknown);
     }
-    let mut decoder = Decoder::new(dialect).map_err(|_| Unknown)?;
+    let mut decoder = Decoder::new(dialect).map_err(|_| ExchangeFailure::Unknown)?;
     let mut received = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Unknown)? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ExchangeFailure::Unknown)?
+    {
         if received.len().saturating_add(chunk.len()) > REMOTE_PROBE_MAX_RESPONSE_BYTES {
-            return Err(Unknown);
+            return Err(ExchangeFailure::Unknown);
         }
-        decoder.push(&chunk).map_err(|_| Unknown)?;
+        decoder.push(&chunk).map_err(|_| ExchangeFailure::Unknown)?;
         received.extend_from_slice(&chunk);
     }
-    let (outcome_digest, usage) = decoder.finish().map_err(|_| Unknown)?;
+    let outcome = decoder.finish()?;
     Ok(Exchanged {
         body_digest: Sha256Digest::from_bytes(&received),
-        outcome_digest,
-        usage,
+        outcome_digest: outcome.outcome_digest,
+        terminal_kind: outcome.terminal_kind,
+        reported_model: outcome.reported_model,
+        usage: outcome.usage,
+        usage_incoherent: outcome.usage_incoherent,
     })
 }
 
-/// Usage rapporté par un flux Responses ; `None` quand le fournisseur n'en a pas rapporté.
-fn responses_usage(outcome: &OpenAiOutcome) -> Option<ProbeUsage> {
-    let usage = match outcome {
+struct DecodedOutcome {
+    outcome_digest: Sha256Digest,
+    terminal_kind: ProbeTerminalKind,
+    reported_model: Option<String>,
+    usage: Option<ProbeUsage>,
+    usage_incoherent: bool,
+}
+
+/// Usage disjoint normalisé d'un flux `OpenAI Responses` ; `input_tokens` inclut `cached_tokens`
+/// sur le fil Responses : on soustrait `cached` pour obtenir l'entrée non cachée (F012-R03).
+/// Si `cached > input_tokens`, le compteur est incohérent (`usage_incoherent = true`, usage `None`).
+fn responses_usage(outcome: &OpenAiOutcome) -> (Option<ProbeUsage>, bool) {
+    let Some(usage) = (match outcome {
         OpenAiOutcome::Success { usage, .. }
         | OpenAiOutcome::Refusal { usage, .. }
         | OpenAiOutcome::Truncated { usage }
-        | OpenAiOutcome::InvalidSchema { usage } => usage.as_ref()?,
+        | OpenAiOutcome::InvalidSchema { usage } => usage.as_ref(),
+    }) else {
+        return (None, false);
     };
-    Some(ProbeUsage {
-        input: Some(usage.input),
-        cached_input: usage.cache,
-        cache_write: usage.cache_write,
-        output: Some(usage.output),
-        reasoning: usage.reasoning,
-    })
+    let uncached_input = match usage.cache {
+        Some(cached) => match usage.input.checked_sub(cached) {
+            Some(uncached) => uncached,
+            None => return (None, true),
+        },
+        None => usage.input,
+    };
+    (
+        Some(ProbeUsage {
+            input: Some(uncached_input),
+            cached_input: usage.cache,
+            cache_write: usage.cache_write,
+            output: Some(usage.output),
+            reasoning: usage.reasoning,
+        }),
+        false,
+    )
 }
 
-/// Compteurs d'un flux Messages ; absents quand le fournisseur ne les a pas rapportés.
+/// Compteurs d'un flux `Anthropic Messages` ; déjà disjoints des catégories de cache sur le fil.
 /// Ce dialecte ne rapporte pas de compteur de raisonnement : il reste absent, jamais zéro.
 fn messages_usage(outcome: &AnthropicOutcome) -> ProbeUsage {
     let usage = match outcome {
@@ -184,26 +241,67 @@ impl Decoder {
         }
     }
 
-    /// Issue finie de la réponse : son empreinte canonique et l'usage rapporté. Une réponse
-    /// sans issue finie est une issue inconnue.
-    fn finish(&mut self) -> Result<(Sha256Digest, Option<ProbeUsage>), Unknown> {
+    /// Issue finie de la réponse : son empreinte canonique, la variante terminale, le modèle
+    /// rapporté et l'usage disjoint normalisé. Une réponse sans issue finie est inconnue.
+    fn finish(&mut self) -> Result<DecodedOutcome, ExchangeFailure> {
         let decoded = match self {
-            Self::Responses(stream) => stream.finish().map_err(|_| Unknown)?.map(|outcome| {
-                (
-                    crate::transport::output_value(&outcome),
-                    responses_usage(&outcome),
-                )
-            }),
-            Self::Messages(stream) => stream.finish().map_err(|_| Unknown)?.map(|outcome| {
-                (
-                    crate::anthropic_transport::output_value(&outcome),
-                    Some(messages_usage(&outcome)),
-                )
-            }),
+            Self::Responses(stream) => {
+                let reported_model = stream.reported_model().map(str::to_owned);
+                stream
+                    .finish()
+                    .map_err(|_| ExchangeFailure::Unknown)?
+                    .map(|outcome| {
+                        let terminal_kind = match &outcome {
+                            OpenAiOutcome::Success { .. } => ProbeTerminalKind::Complete,
+                            OpenAiOutcome::Refusal { .. } => ProbeTerminalKind::Refusal,
+                            OpenAiOutcome::Truncated { .. } => ProbeTerminalKind::Truncated,
+                            OpenAiOutcome::InvalidSchema { .. } => {
+                                ProbeTerminalKind::InvalidContract
+                            }
+                        };
+                        let (usage, usage_incoherent) = responses_usage(&outcome);
+                        (
+                            crate::transport::output_value(&outcome),
+                            terminal_kind,
+                            reported_model,
+                            usage,
+                            usage_incoherent,
+                        )
+                    })
+            }
+            Self::Messages(stream) => {
+                let reported_model = stream.reported_model().map(str::to_owned);
+                stream
+                    .finish()
+                    .map_err(|_| ExchangeFailure::Unknown)?
+                    .map(|outcome| {
+                        let terminal_kind = match &outcome {
+                            AnthropicOutcome::Success { .. } => ProbeTerminalKind::Complete,
+                            AnthropicOutcome::Refusal { .. } => ProbeTerminalKind::Refusal,
+                            AnthropicOutcome::Truncated { .. } => ProbeTerminalKind::Truncated,
+                            AnthropicOutcome::InvalidSchema { .. } => {
+                                ProbeTerminalKind::InvalidContract
+                            }
+                        };
+                        (
+                            crate::anthropic_transport::output_value(&outcome),
+                            terminal_kind,
+                            reported_model,
+                            Some(messages_usage(&outcome)),
+                            false,
+                        )
+                    })
+            }
         };
-        let (value, usage) = decoded.ok_or(Unknown)?;
-        canonical_sha256(&value)
-            .map(|digest| (digest, usage))
-            .map_err(|_| Unknown)
+        let (value, terminal_kind, reported_model, usage, usage_incoherent) =
+            decoded.ok_or(ExchangeFailure::Unknown)?;
+        let outcome_digest = canonical_sha256(&value).map_err(|_| ExchangeFailure::Unknown)?;
+        Ok(DecodedOutcome {
+            outcome_digest,
+            terminal_kind,
+            reported_model,
+            usage,
+            usage_incoherent,
+        })
     }
 }

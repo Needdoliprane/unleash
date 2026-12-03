@@ -1,6 +1,8 @@
 //! Partial T-F012-014/017 coverage on synthetic native Ollama NDJSON.
 
-use crate::ollama::{OllamaOutcome, OllamaStream, OllamaToolProposal};
+use crate::ollama::{
+    OllamaDurationUnit, OllamaNativeDurations, OllamaOutcome, OllamaStream, OllamaToolProposal,
+};
 use crate::{MAX_EVENT, MAX_LINE, StreamError, Usage};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -72,6 +74,7 @@ fn t_f012_014_ollama_chat_is_invariant_under_byte_splits() -> Result<(), StreamE
                     cache: None,
                     reasoning: None,
                 },
+                durations: None,
             },
             "split {split}"
         );
@@ -108,9 +111,15 @@ fn t_f012_014_ollama_proposals_require_schema_and_normal_stop() -> Result<(), St
             reasoning: None,
         };
         let expected = if reason == "stop" {
-            OllamaOutcome::InvalidSchema { usage }
+            OllamaOutcome::InvalidSchema {
+                usage,
+                durations: None,
+            }
         } else {
-            OllamaOutcome::Truncated { usage }
+            OllamaOutcome::Truncated {
+                usage,
+                durations: None,
+            }
         };
         assert_eq!(decoded.finish(), Ok(expected));
     }
@@ -154,7 +163,73 @@ fn t_f012_017_ollama_does_not_invent_missing_usage() -> Result<(), StreamError> 
                 cache: None,
                 reasoning: None,
             },
+            durations: None,
         }
+    );
+    Ok(())
+}
+
+// F012-R05 / AC-F012-016 / REQ-MODEL-016 : préserver les durées natives en ns quand elles sont
+// présentes (y compris 0 explicite) et laisser `None` quand elles manquent.
+#[test]
+fn t_f012_r05_ollama_preserves_native_durations_and_keeps_missing_none() -> Result<(), StreamError>
+{
+    let mut with_durations: Value = serde_json::from_str(&chat(
+        &json!({"role":"assistant","content":"ok"}),
+        Some("stop"),
+    ))
+    .expect("frame json");
+    if let Some(obj) = with_durations.as_object_mut() {
+        obj.insert("total_duration".into(), json!(45_000_000));
+        obj.insert("load_duration".into(), json!(0));
+        obj.insert("prompt_eval_duration".into(), json!(12_000_000));
+        obj.insert("eval_duration".into(), json!(33_000_000));
+    }
+    let with_durations = format!("{with_durations}\n");
+    let mut decoded = OllamaStream::new(MODEL, BTreeMap::new())?;
+    decoded.push(with_durations.as_bytes())?;
+    assert_eq!(
+        decoded.finish()?,
+        OllamaOutcome::Completed {
+            text: "ok".into(),
+            tools: vec![],
+            usage: Usage {
+                input: Some(0),
+                output: Some(3),
+                cache: None,
+                reasoning: None,
+            },
+            durations: Some(OllamaNativeDurations {
+                unit: OllamaDurationUnit::Nanoseconds,
+                total_duration: Some(45_000_000),
+                load_duration: Some(0),
+                prompt_eval_duration: Some(12_000_000),
+                eval_duration: Some(33_000_000),
+            }),
+        }
+    );
+
+    // Durées partielles : seule la durée fournie est peuplée, les autres restent `None`.
+    let mut partial: Value = serde_json::from_str(&chat(
+        &json!({"role":"assistant","content":"hi"}),
+        Some("stop"),
+    ))
+    .expect("frame json");
+    if let Some(obj) = partial.as_object_mut() {
+        obj.insert("total_duration".into(), json!(1_000));
+    }
+    let partial = format!("{partial}\n");
+    let mut decoded_partial = OllamaStream::new(MODEL, BTreeMap::new())?;
+    decoded_partial.push(partial.as_bytes())?;
+    assert_eq!(
+        decoded_partial.finish()?.durations(),
+        Some(OllamaNativeDurations {
+            unit: OllamaDurationUnit::Nanoseconds,
+            total_duration: Some(1_000),
+            load_duration: None,
+            prompt_eval_duration: None,
+            eval_duration: None,
+        })
     );
     Ok(())
 }

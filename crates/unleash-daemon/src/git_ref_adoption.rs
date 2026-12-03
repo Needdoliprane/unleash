@@ -6,6 +6,7 @@
 
 use std::{
     env,
+    future::Future,
     path::Path,
     process::{Output, Stdio},
     time::Duration,
@@ -17,9 +18,19 @@ use unleash_protocol::{
     worktrees::{GitObjectFormat, GitObjectId, InventoryCoverageStatus, is_worktree_branch_ref},
 };
 
-use crate::git_inspector::{self, InventoryError};
+use crate::git_inspector::{self, InventoryError, WorktreeInventory};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn has_target_checkout_or_operation(inventory: &WorktreeInventory, target_ref: &str) -> bool {
+    inventory.items.iter().any(|item| {
+        item.branch_ref.as_deref() == Some(target_ref)
+            || item
+                .operation_branches
+                .iter()
+                .any(|operation| operation.branch_ref == target_ref)
+    })
+}
 
 pub(crate) async fn apply_adoption_ref_cas(
     repo: &Path,
@@ -27,6 +38,36 @@ pub(crate) async fn apply_adoption_ref_cas(
     old_oid: &GitObjectId,
     new_oid: &GitObjectId,
 ) -> Result<(), IpcError> {
+    apply_adoption_ref_cas_with_reobserver(
+        repo,
+        target_ref,
+        old_oid,
+        new_oid,
+        |r, tref, format| async move {
+            let oid = direct_ref_oid(&r, &tref, format).await?;
+            let inv = git_inspector::collect(&r, None).await.map_err(|err| {
+                IpcError::from_reason(
+                    ReasonCode::GitOutcomeUnknown,
+                    format!("Réobservation inventaire post-CAS impossible : {err}"),
+                )
+            })?;
+            Ok((oid, inv))
+        },
+    )
+    .await
+}
+
+pub(crate) async fn apply_adoption_ref_cas_with_reobserver<F, Fut>(
+    repo: &Path,
+    target_ref: &str,
+    old_oid: &GitObjectId,
+    new_oid: &GitObjectId,
+    reobserve: F,
+) -> Result<(), IpcError>
+where
+    F: FnOnce(std::path::PathBuf, String, GitObjectFormat) -> Fut,
+    Fut: Future<Output = Result<(GitObjectId, WorktreeInventory), IpcError>>,
+{
     if !is_worktree_branch_ref(target_ref) {
         return Err(invalid_argument(
             "La cible doit être une branche Git complète",
@@ -41,13 +82,7 @@ pub(crate) async fn apply_adoption_ref_cas(
             }
             _ => internal_failure(error.to_string()),
         })?;
-    if inventory.items.iter().any(|item| {
-        item.branch_ref.as_deref() == Some(target_ref)
-            || item
-                .operation_branches
-                .iter()
-                .any(|operation| operation.branch_ref == target_ref)
-    }) {
+    if has_target_checkout_or_operation(&inventory, target_ref) {
         return Err(IpcError::from_reason(
             ReasonCode::TargetCheckedOut,
             "La branche cible est checkout ou réservée par une opération Git",
@@ -90,6 +125,16 @@ pub(crate) async fn apply_adoption_ref_cas(
     .await
     .map_err(|_| unknown_outcome())?;
     if outcome.status.success() {
+        let (observed_oid, post_inventory) =
+            reobserve(repo.to_path_buf(), target_ref.to_owned(), format)
+                .await
+                .map_err(|_| unknown_outcome())?;
+        if post_inventory.coverage.status != InventoryCoverageStatus::Complete
+            || has_target_checkout_or_operation(&post_inventory, target_ref)
+            || &observed_oid != new_oid
+        {
+            return Err(unknown_outcome());
+        }
         return Ok(());
     }
 

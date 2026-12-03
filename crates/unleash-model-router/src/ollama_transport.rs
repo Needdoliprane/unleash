@@ -6,7 +6,7 @@ use crate::connect_transport::{
     FrozenConnectRequest, OwnedLoopbackPeer, SystemResolver, resolve_loopback_peer,
 };
 use crate::inventory_transport::http::read_ndjson_body;
-use crate::ollama::{OllamaOutcome, OllamaStream};
+use crate::ollama::{OllamaNativeDurations, OllamaOutcome, OllamaStream};
 use crate::transport::{BrokerDispatch, ProfileRef};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -283,6 +283,8 @@ pub struct OllamaChatObservation {
     pub response_digest: Sha256Digest,
     /// Canonical digest of the observed outcome.
     pub outcome_digest: Sha256Digest,
+    /// Native timing counters reported by Ollama on the terminal frame (F012-R05).
+    pub durations: Option<OllamaNativeDurations>,
     /// Local time at which the response was observed.
     pub observed_at_ms: TimestampMs,
 }
@@ -592,6 +594,7 @@ impl Executor<'_> {
             request_digest: self.request.digest,
             response_digest,
             outcome_digest,
+            durations: outcome.durations(),
             observed_at_ms: self.clock.now_ms(),
         };
         if !live() {

@@ -118,6 +118,41 @@ pub const REMOTE_PROBE_OUTCOME_UNKNOWN: &str = "remote_probe_outcome_unknown";
 /// Motif local d'un refus sans effet : le permis du dispatch n'a pas été pris avant l'échange.
 pub const REMOTE_PROBE_PERMIT_UNAVAILABLE: &str = "remote_probe_permit_unavailable";
 
+/// Motif d'une limitation HTTP 429 lors d'un échange de sonde distante (F012-R02) :
+/// aucune reprise implicite n'est effectuée ici et l'issue reste à réconcilier.
+pub const REMOTE_PROBE_RATE_LIMITED_UNMAPPED: &str = "provider_rate_limited_unmapped";
+
+/// Motifs fermés de refus fournisseur avant génération (`401`/`403`/`404`/`400`/`413`/`415`/`422`).
+pub const REMOTE_PROBE_REFUSAL_REASONS: [&str; 4] = [
+    "provider_authentication_refused",
+    "provider_access_refused",
+    "provider_model_unavailable",
+    "provider_request_rejected",
+];
+
+/// Indique si un motif appartient au jeu fermé des refus fournisseur certains avant génération.
+#[must_use]
+pub fn is_remote_probe_refusal_reason(reason: &str) -> bool {
+    REMOTE_PROBE_REFUSAL_REASONS.contains(&reason)
+}
+
+/// Issue sémantique terminale fermée d'une sonde de génération achevée (F012-R04).
+///
+/// Un flux `2xx` complet, un refus sémantique `2xx`, une troncature et un contrat invalide
+/// restent distincts dans toute observation et projection durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeTerminalKind {
+    /// Génération terminée normalement avec contenu ou appels valides.
+    Complete,
+    /// Refus sémantique explicite exprimé dans un flux `2xx`.
+    Refusal,
+    /// Sortie interrompue par une limite fournisseur (`length`/`max_tokens`).
+    Truncated,
+    /// Contrat d'appel outil ou schéma de sortie invalide.
+    InvalidContract,
+}
+
 /// Dialecte qualifié pour un placement distant approuvé (REQ-MODEL-015).
 ///
 /// Tout autre dialecte, ou toute autre version, n'a pas de transport distant qualifié : une sonde

@@ -3080,6 +3080,7 @@ impl UnleashStore {
                 tx_upsert_principal(tx, &local_principal, "user", &local_principal, now_ms)?;
                 for observer in [
                     crate::admission::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL,
+                    crate::REPLAY_ELIGIBILITY_OBSERVER_PRINCIPAL,
                     crate::CONNECT_OBSERVER_PRINCIPAL,
                     crate::INVENTORY_OBSERVER_PRINCIPAL,
                     crate::PLACEMENT_OBSERVER_PRINCIPAL,

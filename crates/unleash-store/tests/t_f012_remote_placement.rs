@@ -64,6 +64,10 @@ const DECISION_REF: &str = "remote-probe-fixture";
 const WAITING: &str = "provider_probe_transport_unqualified";
 /// (1200 × 1000 + 30 × 2000) / 1 000 000 = 1,26 → 2 micro-USD, arrondi vers le haut.
 const EXPECTED_COST_MICROS: u64 = 2;
+/// Borne calculée pré-dispatch pour le tarif par défaut (1000 / 2000), `max_calls=1`, `max_output_tokens=32`.
+fn computed_worst_case() -> MicrosAmount {
+    MicrosAmount::new(1)
+}
 
 struct Bench {
     store: UnleashStore,
@@ -1050,7 +1054,7 @@ fn t_f012_006_remote_probe_reserves_every_applicable_account_before_network() {
         max_request_hash: record.payload_digest(),
         charges: vec![BudgetAccountCharge {
             account_id: GLOBAL,
-            max_micros: allowance(),
+            max_micros: computed_worst_case(),
         }],
     };
     assert_eq!(
@@ -1088,7 +1092,7 @@ fn t_f012_006_remote_probe_reserves_every_applicable_account_before_network() {
     for id in [GLOBAL, PROVIDER] {
         assert_eq!(
             bench.store.budget_account(id).unwrap().reserved_micros,
-            allowance()
+            computed_worst_case()
         );
     }
     assert_eq!(resources(&bench.store, probe), Resources::held(2));
@@ -1144,7 +1148,7 @@ fn assert_refuses_missing_or_exhausted_budget(
         GLOBAL,
         BudgetScopeType::Global,
         "global",
-        allowance().as_u64() - 1,
+        computed_worst_case().as_u64() - 1,
     );
     decide(bench, command, probe);
     assert!(matches!(
@@ -1218,7 +1222,7 @@ fn t_f012_006_global_admission_ceiling_applies_to_remote_probes() {
     assert_eq!(resources(&bench.store, *sixth), Resources::free());
     assert_eq!(
         bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
-        MicrosAmount::new(500_000)
+        MicrosAmount::new(computed_worst_case().as_u64() * 5)
     );
     // Une place terminée libère la sienne : la sixième sonde est alors admise.
     let done = dispatch(&bench, admitted.first().unwrap().clone());
@@ -1265,7 +1269,7 @@ fn t_f012_006_remote_probe_observation_settles_the_budget_and_releases_the_place
     // La réservation demeure tenue pendant l'échange, jusqu'à l'observation engagée.
     assert_eq!(
         bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
-        allowance()
+        computed_worst_case()
     );
     let settled = i64::try_from(EXPECTED_COST_MICROS).unwrap();
     let commit = bench
@@ -1355,7 +1359,7 @@ fn t_f012_006_remote_probe_unknown_usage_keeps_the_budget_reservation() {
         let kept = store.budget_account(GLOBAL).unwrap();
         assert_eq!(
             (kept.reserved_micros, kept.spent_micros),
-            (allowance(), MicrosAmount::ZERO)
+            (computed_worst_case(), MicrosAmount::ZERO)
         );
     }
 }
@@ -1659,7 +1663,7 @@ fn assert_post_dispatch_refusal_blocked_and_outcome_unknown_preserved(
     assert_eq!(resources(&bench.store, probe), Resources::dispatched(1));
     assert_eq!(
         bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
-        allowance()
+        computed_worst_case()
     );
 }
 
@@ -1684,7 +1688,7 @@ fn assert_bound_pre_dispatch_refusal_releases_all(bench: &Bench, profile: &Remot
     assert_eq!(resources(&bench.store, probe), Resources::held(1));
     assert_eq!(
         bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
-        allowance()
+        computed_worst_case()
     );
     revoke_mandate(bench, grant);
     assert!(
@@ -1900,7 +1904,7 @@ fn t_f012_006_remote_probe_max_inflight_contention_never_orphans_waiting_probe()
     assert_eq!(resources(&bench.store, probe2), Resources::free());
     assert_eq!(
         bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
-        allowance()
+        computed_worst_case()
     );
     // Rejeu pendant la contention : même décision engagée, toujours bloquée, aucune preuve double.
     assert_eq!(decide(&bench, &cmd2, probe2), decision2);
@@ -1932,4 +1936,131 @@ fn t_f012_006_remote_probe_max_inflight_contention_never_orphans_waiting_probe()
     );
     // (c) Libération pré-dispatch débloque aussi une sonde distante bloquée par max_inflight = 1.
     assert_pre_dispatch_refusal_unblocks_waiting_remote_probe(&bench, &profile, grant);
+}
+
+// F012-R02 : un refus fournisseur avant génération (401) sur un dispatch réclamé d'une sonde
+// distante libère atomiquement la place, le bail et la réservation de budget.
+#[test]
+fn t_f012_r02_remote_probe_provider_refusal_after_claim_releases_budget_and_place() {
+    let (bench, _profile, placed) =
+        placed(ProviderDialectKind::OpenaiResponses, "openai", 0xf012_2f01);
+    let probe = placed.record.context.probe_id;
+    let mut done = dispatch(&bench, admit(&bench, probe).unwrap());
+    let identity = (
+        done.permit.commit().action_id,
+        done.permit.dispatch_id(),
+        done.permit.transport_digest(),
+    );
+    bench
+        .store
+        .claim_managed_generation_dispatch(&mut done.permit, identity.0, identity.1, identity.2)
+        .unwrap();
+    let fact = native(&bench, &done, None);
+    let refused = observation(
+        &bench,
+        &done,
+        &fact,
+        ActionState::ObservedFailure,
+        Some("provider_authentication_refused"),
+    );
+    bench
+        .store
+        .commit_managed_generation_observation(&done.permit, refused, None)
+        .unwrap();
+    let action = bench
+        .store
+        .inspect_broker_action(identity.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(action.state, ActionState::ObservedFailure);
+    assert_eq!(probe_state(&bench.store, probe), ("ended".to_owned(), None));
+    assert_eq!(
+        resources(&bench.store, probe),
+        Resources::ended("released", None)
+    );
+    let acct = bench.store.budget_account(GLOBAL).unwrap();
+    assert_eq!(
+        (acct.reserved_micros, acct.spent_micros),
+        (MicrosAmount::ZERO, MicrosAmount::ZERO)
+    );
+}
+
+// F012-R03 : les catégories disjointes normalisées (OpenAI 1000-600=400 vs Anthropic 400,
+// cache_read 600, cache_write 0, sortie 10) règlent exactement 1000 µUSD au tarif déclaré
+// (2_000_000 / 200_000 / 2_500_000 / 8_000_000) sans double comptage.
+#[test]
+fn t_f012_r03_disjoint_cache_categories_settle_exact_1000_micro_usd() {
+    let bench = open();
+    let pricing = json!({
+        "kind": "user_declared",
+        "entry": {
+            "currency": "USD",
+            "input_micros_per_million": 2_000_000,
+            "cached_input_micros_per_million": 200_000,
+            "cache_write_micros_per_million": 2_500_000,
+            "output_micros_per_million": 8_000_000,
+            "observed_at_ms": 0,
+            "valid_until_ms": 120_000,
+            "source_url": null
+        },
+        "stale_policy": "block"
+    });
+    let profile = remote_profile_with_pricing(
+        &bench.store,
+        "openai",
+        ProviderDialectKind::OpenaiResponses,
+        1,
+        pricing,
+    );
+    account(
+        &bench.store,
+        GLOBAL,
+        BudgetScopeType::Global,
+        "global",
+        10_000,
+    );
+    let grant = mandate(&bench, &profile);
+    let probe = ProviderProbeId::from_u128(0xf012_2f10);
+    let (cmd, _record) =
+        prepare(&bench, &profile, probe, DataLocality::ApprovedRemote, grant).unwrap();
+    decide(&bench, &cmd, probe);
+    let commit = admit(&bench, probe).unwrap();
+    let proposal = bench
+        .store
+        .provider_probe_budget_proposal(probe)
+        .unwrap()
+        .unwrap();
+    let expected_reserved = proposal.charges.first().unwrap().max_micros;
+    assert_eq!(
+        bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
+        expected_reserved
+    );
+    let mut done = dispatch(&bench, commit);
+    let identity = (
+        done.permit.commit().action_id,
+        done.permit.dispatch_id(),
+        done.permit.transport_digest(),
+    );
+    bench
+        .store
+        .claim_managed_generation_dispatch(&mut done.permit, identity.0, identity.1, identity.2)
+        .unwrap();
+    let disjoint = ProbeUsage {
+        input: Some(400),
+        cached_input: Some(600),
+        cache_write: Some(0),
+        output: Some(10),
+        reasoning: None,
+    };
+    let fact = native(&bench, &done, Some(disjoint));
+    let success = observation(&bench, &done, &fact, ActionState::ObservedSuccess, None);
+    bench
+        .store
+        .commit_managed_generation_observation(&done.permit, success, Some(fact))
+        .unwrap();
+    let acct = bench.store.budget_account(GLOBAL).unwrap();
+    assert_eq!(
+        (acct.reserved_micros, acct.spent_micros),
+        (MicrosAmount::ZERO, MicrosAmount::new(1_000))
+    );
 }
