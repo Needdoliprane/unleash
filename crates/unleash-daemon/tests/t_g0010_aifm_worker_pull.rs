@@ -126,7 +126,8 @@ impl PkiMaterial {
 
         std::fs::write(
             root.join("ext.cnf"),
-            "[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n\
+            "[req]\ndistinguished_name=dn\n[dn]\n\
+             [ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n\
              [server]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n\
              [client]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n",
         )
@@ -159,7 +160,9 @@ impl PkiMaterial {
             let der = format!("{name}.der");
             let subj = format!("/CN={name}");
             gen_key(&key);
-            run_openssl(&["req", "-new", "-key", &key, "-out", &csr, "-subj", &subj]);
+            run_openssl(&[
+                "req", "-new", "-key", &key, "-out", &csr, "-subj", &subj, "-config", "ext.cnf",
+            ]);
             run_openssl(&[
                 "x509",
                 "-req",
