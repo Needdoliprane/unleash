@@ -1,13 +1,13 @@
-# g0010-aifm-worker-pull — Tranche 1 : Bootstrap opt-in worker AIFM C12 (ADR-24)
+# g0010-aifm-worker-pull — Tranche 1 & Tranche 2 : Pull, claim-start atomique et revue opt-in worker AIFM C12 (`ADR-24`)
 
 - Statut : done
-- Demandé : 2026-12-02T21:12:42Z par l'utilisateur ; outil : Antigravity
-- Branche : task/g0010-aifm-worker-pull/slice1 ; base : dev@2cc63595453d02f26cd0a8c17d5e8a61de40f295
+- Demandé : 2026-12-02T21:12:42Z par l'utilisateur (Tranche 2 + Zéro-Drift : 2026-12-03) ; outil : Antigravity
+- Branche : task/g0010-aifm-worker-pull/slice2 ; base : dev@04e09bd1
 - Options : merge=non, dry-run=non
 
 ## Objectif reformulé
 
-Livrer la tranche 1 du bootstrap worker AIFM C12 strictement opt-in (`unleash worker bootstrap --aifm-config <chemin>`) dans la nouvelle crate `crates/unleash-aifm-bootstrap` sans modifier le fonctionnement 100 % autonome par défaut de `unleashd`, `unleash`, `unleash-tui` et `unleash-gui`, avec séparation stricte entre confiance d'installation et mission attribuée, épinglage `abc@7`/`abc@8`, reprise sur perte de réponse (`/acknowledgement`), gouvernance `.claude/` complète (ADR-24, spécification, 6 schémas Draft 2020-12, 6 exemples) et qualification E2E Docker.
+Livrer la Tranche 2 & Zéro-Drift de l'intégration opt-in AIFM C12 (`crates/unleash-aifm-bootstrap` + `crates/unleash-cli`) en préservant à 100 % le fonctionnement autonome par défaut d'Unleash (`unleashd`, `unleash-client`, `unleash-tui`, `unleash-gui` sans dépendance `unleash-aifm-bootstrap`), en corrigeant les deux écarts Tranche 1 (`chars().count() <= 256` pour `published_by`/`instance_id` et horloge déterministe `t_g0010_10` partie C sur macOS), en ajoutant la relecture dynamique du jeton porteur projeté à chaque `POST`, la consommation atomique `/claim-start` (`emit_once`) avec journal verrouillé `flock`/`0600` et démarrage unique `CreateRun`/`StartRun` épinglé, `review-context` + `review-report` + réconciliation `/review-report/read`, la gouvernance `.claude/` complète (13 schémas + exemples, `ADR-24`, `specs/aifm-worker-pull.md`, `slice2-handoff.md`) et la qualification E2E Docker.
 
 ## Rattachement
 
@@ -15,34 +15,31 @@ Jalon : Hors-série (post-M7 / pré-V1 opt-in AIFM) — Décision : ADR-24 (`pro
 
 ## Critères de terminé
 
-- [x] `cargo +1.94.1 fmt --all -- --check` → exit 0 dans le banc Docker `shared`
-- [x] `cargo +1.94.1 clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` → exit 0 (`unleash-gui` avec renderer construit)
-- [x] `RUSTDOCFLAGS="-D warnings" cargo +1.94.1 doc --workspace --no-deps --locked --offline` → exit 0 (`21` crates du workspace)
-- [x] `cargo +1.94.1 test -p unleash-aifm-bootstrap -p unleash-cli --all-features --locked --offline` → `72 passed, 0 failed` (`14` `unleash-aifm-bootstrap` + `58` `unleash-cli` dont `t_v1_parity_58_groups`)
-- [x] `cargo +1.94.1 test -p unleash-daemon --test t_g0010_aifm_worker_pull --test t_f001_008_rust_boundaries_no_claude_writes --all-features --locked --offline` → `11/11 passed` (+ `1 ignored`) et `1/1` frontières
-- [x] `UNLEASH_TEST_CLI_BIN=/cargo-target/debug/unleash cargo +1.94.1 test -p unleash-daemon --test t_g0010_aifm_worker_pull --all-features --locked --offline -- --ignored` → `1/1 passed` (`t_g0010_cli_binary_entrypoint_abc_v7_and_v8_pinning`)
-- [x] `cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast` → `1705 passed, 0 failed, 78 ignored` (`242` suites)
-- [x] `pnpm --dir apps/gui-renderer` (`install --frozen-lockfile --offline`, `typecheck`, `lint`, `test`, `build`) → `11` fichiers, `81/81` tests, exit 0
-- [x] `python3 -B tools/generate_sbom.py --check` & `python3 -B tools/test_sbom.py` → `1135` composants CycloneDX 1.5, `12/12` OK
-- [x] `uv run --offline --no-project --with jsonschema python3 tools/design-package/validate.py .` → `0 errors, 0 warnings` (`34` schémas, `75` documents valides, `33/33` `unittest`) & `current_state.py . --check` → exit 0
+- [x] `cargo +1.94.1 fmt --all -- --check` → exit 0 dans le banc Docker `unleash-bench-m4b-20261125`
+- [x] `cargo +1.94.1 clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` → exit 0
+- [x] `RUSTDOCFLAGS="-D warnings" cargo +1.94.1 doc --workspace --no-deps --locked --offline` → exit 0
+- [x] `cargo +1.94.1 test -p unleash-aifm-bootstrap -p unleash-cli --all-features --locked --offline` → `80 passed, 0 failed` (`21` `unleash-aifm-bootstrap` + `59` `unleash-cli` dont `t_v1_parity_58_groups`)
+- [x] `cargo +1.94.1 test -p unleash-daemon --test t_g0010_aifm_worker_pull --test t_f001_008_rust_boundaries_no_claude_writes --all-features --locked --offline` → `15/15 passed` (+ `2 ignored`) et `1/1` frontières
+- [x] `UNLEASH_TEST_CLI_BIN=/cargo-target/aifm2/debug/unleash cargo +1.94.1 test -p unleash-daemon --test t_g0010_aifm_worker_pull --all-features --locked --offline -- --ignored` → `2/2 passed` (`t_g0010_cli_binary_entrypoint_abc_v7_and_v8_pinning` & `t_g0010_cli_binary_tranche2_claim_start_run_and_resume_review`)
+- [x] `cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast -- --test-threads=4` → `1781 passed, 0 failed, 80 ignored` (`248` suites)
+- [x] `python3 -B tools/generate_sbom.py --check` & `python3 -B tools/test_sbom.py` → à jour (`12/12` OK)
+- [x] `uv run --offline --no-project --with jsonschema python3 -B tools/design-package/validate.py .` → `0 errors, 0 warnings` (`41` schémas, `82` documents valides, `33/33` `unittest`) & `current_state.py .` à jour
 
 ## Hors périmètre
 
-- Intégration côté Unleash du parcours post-acquittement (`POST /internal/v1/worker-missions/claim-start`, `review-context`, `review-report` — déjà livrés côté `ovpt-aifm` dans `worker_http.py`, `review_report.py` et `002_missions.sql`) et démarrage automatique `CreateRun`/`StartRun`, reportés à la tranche 2.
-- Finalisation côté AI-Guard / infrastructure Pod : façade HTTPS privée du gateway, exécuteur Kubernetes Job/Pod (gVisor `J05`, `--data-root >= 1 GiB`, `automountServiceAccountToken: false`, projection `audience: "aifm-c12"`, enrôlement par Pod UID) et qualification croisée sur infrastructure commune.
+- Finalisation côté AI-Guard / infrastructure Pod : façade HTTPS privée du gateway, exécuteur Kubernetes Job/Pod (gVisor `J05`, `--data-root >= 1 GiB`, `automountServiceAccountToken: false`, projection `audience: "aifm-c12"`, enrôlement par Pod UID) et qualification croisée sur infrastructure commune contre PostgreSQL 17.12 + `ovpt-aifm`.
 - Intégration réseau obligatoire d'AIFM ou AI-Guard dans le démarrage par défaut d'`unleashd`, `unleash`, `unleash-tui` et `unleash-gui`.
 
 ## Plan
 
 | Tâche | Objectif | Écriture exclusive | Dépend de | Rôle | Niveau / modèle | Vérification | Statut |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| slice1 | Crate `unleash-aifm-bootstrap`, CLI `worker bootstrap`, tests E2E `t_g0010_*`, ADR-24, spec, 6 schémas + exemples, SBOM et remise | `.claude/worktrees/g0010-aifm-worker-pull` | — | implementer | frontier | Docker `fmt`, `clippy --workspace`, `doc`, `test --workspace`, `t_g0010_01..11`, fixture `UNLEASH_TEST_CLI_BIN`, `validate.py`, `generate_sbom.py --check` | done |
+| slice1 | Tranche 1 bootstrap opt-in, CLI `worker bootstrap`, `t_g0010_01..11`, 6 schémas + exemples | `.claude/worktrees/g0010-aifm-worker-pull` | — | implementer | frontier | Docker `fmt`, `clippy`, `doc`, `test --workspace`, `validate.py` | done |
+| slice2 | Tranche 2 & zéro-drift (`ovpt-aifm@a89cd6e1`) : correctifs `wire.rs`/`t_g0010_10`, rotation Bearer, `claim-start` atomique + `CreateRun`/`StartRun`, `review-context`/`review-report`/`--resume-review`, 7 schémas + exemples, `slice2-handoff.md` | `.claude/worktrees/g0010-aifm-slice2` | slice1 | implementer | frontier | Docker `fmt`, `clippy`, `doc`, `unleash-aifm-bootstrap` (`21/21`), `unleash-cli` (`59/59`), `t_g0010` (`15/15` + `2/2` CLI), `test --workspace -- --test-threads=4` (`1781/1781`), `validate.py`, `generate_sbom.py --check` | done |
 
 ## Résultat
 
-Tranche 1 livrée sur `task/g0010-aifm-worker-pull/slice1` (base `dev@2cc63595453d02f26cd0a8c17d5e8a61de40f295`, code qualifié au commit `3fd86918a3c38761bc5fd2f75e7a8bab7bbc42fe`) :
-- Crate `crates/unleash-aifm-bootstrap` (`config.rs`, `wire.rs`, `client.rs`, `bootstrap.rs`, `error.rs`, `lib.rs`, `14` tests unitaires) + sous-commande optionnelle `unleash worker bootstrap --aifm-config <chemin> [--json]` (`crates/unleash-cli/src/worker_bootstrap.rs`), sans aucune dépendance sur `rusqlite`, `unleash-store` ou `unleash-daemon` et sans aucun appel réseau ni exigence AIFM/AI-Guard par défaut.
-- Durcissement post-revue appliqué : `fstat` avant lecture sur clé privée et jeton Bearer (`mode & 0o027 == 0`), refus des caractères de contrôle ASCII dans le jeton, `O_NOFOLLOW` + `fstat` UID/`0600`/`<= 64 KiB` avant lecture de `state_file_path`, `HeaderValue::set_sensitive(true)` + expurgation complète des erreurs de chunks, gestion des corps d'erreur vides, `503` réessayable limité à `MISSION_UNAVAILABLE` / `retryable: true`, sonde `/acknowledgement` prioritaire si `ack_dispatched && !ack_confirmed`, rejeu `/acknowledge` pré-commit distinct de `max_503_retries` et validation `1..=512` sur `issuer`/`subject`.
-- Suite E2E `crates/unleash-daemon/tests/t_g0010_aifm_worker_pull.rs` (`11/11 passed` par défaut + `1/1` test de fixture binaire `#[ignore]` avec `UNLEASH_TEST_CLI_BIN` selon `RETEX-002`) sur double HTTPS `mTLS` (`tokio-rustls`) fidèle à `ovpt-aifm/infra/orchestration/{worker_http.py,missions.py}` et vrai daemon `unleashd`.
-- Gouvernance R7 mise à jour : `ADR-24-aifm-worker-pull.md` (`proposé`) + index, `.claude/specs/aifm-worker-pull.md`, `.claude/README.md`, `.claude/architecture/rust-workspace.md`, `6` schémas Draft 2020-12 fermés + `6` exemples `.claude/examples/aifm-worker-*.json`, `qualification/aifm/slice1-handoff.md` et SBOM CycloneDX 1.5 (`1135` composants).
-- Vérifications Docker `shared` (`unleash-bench-m4b-20261125`, `CARGO_HOME=/cargo-home/unleash-f002-mysql-locked/cargo-home`) : `fmt`, `clippy --workspace`, `doc --workspace`, `unleash-aifm-bootstrap` (`14/14`), `unleash-cli` (`58/58`), `t_f001_008` (`1/1`), `t_g0010` (`11/11` + `1/1` fixture CLI) et `cargo test --workspace` (`1705 passed, 0 failed, 78 ignored` sur `242` suites) verts à `exit 0`.
+Tranches 1 & 2 livrées sur `task/g0010-aifm-worker-pull/slice2` (base `04e09bd1`), alignées sans dérive sur `/Volumes/personal_folder/ovpt-aifm@a89cd6e1` :
+- **Correctifs Tranche 1** : `crates/unleash-aifm-bootstrap/src/wire.rs` contrôle `published_by` et `instance_id` en caractères Unicode (`chars().count() <= 256`) ; `t_g0010_10` partie C capture `now` après `start_in_proc_daemon()` avec `clock_override` sur le mock afin d'éliminer la course d'horloge macOS CI #17.
+- **Tranche 2 bibliothèque & CLI opt-in** : `config.rs`/`client.rs` relisent `bearer_token_path` à chaque `POST` HTTPS avec confinement (`openat2` `BENEATH|NO_XDEV|NO_MAGICLINKS` sous Linux sans `unsafe`, `(st_dev, st_ino)` canonique ailleurs) et `Zeroizing<String>` ; `journal.rs` & `runner.rs` implémentent `flock`/`0600`, relecture fraîche daemon pré-`claim-start`, `emit_once` -> unique `AssignMission`/`CreateRun` épinglé (`abc@7` même après `abc@8`)/`StartRun`, `UncertainStartState` (`CliExit::Unknown = 7`), `review-context` (`task_digest` JSON ASCII canonique) et réconciliation durable `review-report` / `/review-report/read`. `unleash worker bootstrap` conserve 100 % son contrat Tranche 1 (`business_runs_started = 0`), complété par `unleash worker claim-start` et `unleash worker run [--review-report-file | --resume-review]`.
+- **Gouvernance & qualification** : `ADR-24-aifm-worker-pull.md`, `.claude/specs/aifm-worker-pull.md`, `.claude/schemas/aifm-worker-mission-error.v1.schema.json`, 7 nouveaux schémas fermés + 7 exemples `.claude/examples/aifm-worker-*.json`, `qualification/aifm/slice2-handoff.md` et `tools/design-package/validate.py` (`41` schémas, `82` documents, `0 errors, 0 warnings`).

@@ -7,10 +7,11 @@
 //! et ne divulgue jamais le jeton porteur ni la clé privée client dans `Debug` (`INV-052`).
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use unleash_domain::Sha256Digest;
@@ -316,6 +317,9 @@ impl AifmBootstrapConfig {
             })?;
         let unleash_revision =
             resolve_and_validate_unleash_revision(self.unleash_revision.as_deref())?;
+        if let Some(ref token_path) = self.bearer_token_path {
+            let _ = validate_bearer_token_path(token_path)?;
+        }
 
         Ok(InstallationTrustConfig {
             base_origin,
@@ -648,28 +652,290 @@ fn read_bounded_utf8_file(
     })
 }
 
-fn read_bearer_token_file(path: &Path) -> Result<Zeroizing<String>, BootstrapError> {
-    let raw_bytes =
-        read_bounded_bytes_checked(path, MAX_BEARER_TOKEN_BYTES + 4, "read_bearer_token", true)?;
-    let raw_str =
-        std::str::from_utf8(&raw_bytes).map_err(|_| BootstrapError::ConfigValidation {
-            reason: format!("jeton porteur dans '{}' non UTF-8", path.display()),
+/// Valide syntaxiquement un chemin de jeton Bearer projeté : hors `.claude/`, absolu,
+/// sans NUL, normalisé (aucun `.`, `..`, `//` ou `/` terminal) et doté d'un parent/nom valides.
+///
+/// # Errors
+/// Retourne [`BootstrapError::ConfigValidation`] ou [`BootstrapError::Platform`] si le chemin
+/// viole l'une des bornes de confinement.
+pub fn validate_bearer_token_path(path: &Path) -> Result<(&Path, &OsStr), BootstrapError> {
+    check_not_claude_path(path)?;
+    if !path.is_absolute() {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from("bearer_token_path doit être un chemin absolu"),
+        });
+    }
+    let encoded = path.as_os_str().as_encoded_bytes();
+    if encoded.contains(&0)
+        || encoded.ends_with(b"/")
+        || encoded.windows(2).any(|pair| pair == b"//")
+    {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from("bearer_token_path non normalisé ou mal formé"),
+        });
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from("bearer_token_path interdit les segments '.' et '..'"),
+        });
+    }
+    let Some(parent) = path.parent() else {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from("bearer_token_path sans répertoire parent"),
+        });
+    };
+    let Some(file_name) = path.file_name() else {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from("bearer_token_path sans nom de fichier"),
+        });
+    };
+    if parent.as_os_str().is_empty() || file_name == "." || file_name == ".." {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from("bearer_token_path invalide"),
+        });
+    }
+    Ok((parent, file_name))
+}
+
+#[cfg(target_os = "macos")]
+const fn raw_mode_to_u32(raw: rustix::fs::RawMode) -> u32 {
+    raw as u32
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const fn raw_mode_to_u32(raw: rustix::fs::RawMode) -> u32 {
+    raw
+}
+
+/// Lit et valide le jeton Bearer projeté à chaque requête HTTP sans jamais exposer le secret.
+///
+/// Sous Linux, utilise `rustix::fs::openat2` avec `RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS`
+/// pour confiner strictement la résolution au répertoire de montage (y compris les liens symboliques
+/// Kubernetes `..data/token`) sans aucun `unsafe`. Hors Linux sur Unix, vérifie la containment
+/// canonique parent/cible et l'identité `(dev, ino)` après `openat`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::ConfigValidation`] ou [`BootstrapError::Platform`] si le chemin,
+/// les liens symboliques, le type/nombre de liens (`nlink == 1`), le propriétaire, les
+/// permissions (`0400`/`0600`/`0440`/`0640`), la taille (`1..=8192`) ou l'encodage échouent.
+pub fn read_bearer_token_file(path: &Path) -> Result<Zeroizing<String>, BootstrapError> {
+    let (parent, file_name) = validate_bearer_token_path(path)?;
+
+    #[cfg(unix)]
+    let raw_bytes = read_bearer_bytes_confined_unix(parent, file_name, path)?;
+
+    #[cfg(not(unix))]
+    let raw_bytes = {
+        let _ = (parent, file_name);
+        read_bounded_bytes_checked(path, MAX_BEARER_TOKEN_BYTES + 4, "read_bearer_token", true)?
+    };
+
+    parse_and_validate_bearer_bytes(&raw_bytes)
+}
+
+#[cfg(unix)]
+fn read_bearer_bytes_confined_unix(
+    parent: &Path,
+    file_name: &OsStr,
+    full_path: &Path,
+) -> Result<Zeroizing<Vec<u8>>, BootstrapError> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+
+    let dir_fd = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| BootstrapError::ConfigValidation {
+        reason: format!(
+            "répertoire du jeton porteur inaccessible ou lien symbolique interdit : {}",
+            std::io::Error::from(err)
+        ),
+    })?;
+    let dir_stat = fstat(&dir_fd).map_err(|err| BootstrapError::ConfigValidation {
+        reason: format!(
+            "fstat du répertoire jeton impossible : {}",
+            std::io::Error::from(err)
+        ),
+    })?;
+    let expected_uid = unleash_platform::effective_uid();
+    if FileType::from_raw_mode(dir_stat.st_mode) != FileType::Directory
+        || (dir_stat.st_uid != expected_uid && dir_stat.st_uid != 0)
+    {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from("répertoire du jeton porteur invalide ou non propriétaire"),
+        });
+    }
+
+    let fd = open_confined_token_fd(&dir_fd, parent, file_name, full_path)?;
+    let st = fstat(&fd).map_err(|err| BootstrapError::ConfigValidation {
+        reason: format!(
+            "fstat du fichier jeton porteur impossible : {}",
+            std::io::Error::from(err)
+        ),
+    })?;
+    validate_bearer_file_stat(&st, expected_uid)?;
+
+    let mut buf = Zeroizing::new(Vec::new());
+    let limit = u64::try_from(MAX_BEARER_TOKEN_BYTES + 5).unwrap_or(u64::MAX);
+    File::from(fd)
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| BootstrapError::ConfigValidation {
+            reason: format!("lecture du jeton porteur impossible : {err}"),
         })?;
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn validate_bearer_file_stat(
+    st: &rustix::fs::Stat,
+    expected_uid: u32,
+) -> Result<(), BootstrapError> {
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from("bearer_token_path doit désigner un fichier régulier"),
+        });
+    }
+    if st.st_nlink != 1 {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from(
+                "bearer_token_path refuse les liens matériels multiples (nlink != 1)",
+            ),
+        });
+    }
+    if st.st_uid != expected_uid && st.st_uid != 0 {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!(
+                "propriétaire invalide sur bearer_token_path (UID {} != {expected_uid}/0)",
+                st.st_uid
+            ),
+        });
+    }
+    let mode = raw_mode_to_u32(st.st_mode) & 0o7777;
+    if !matches!(mode, 0o400 | 0o600 | 0o440 | 0o640) {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!(
+                "permissions refusées ({mode:04o}) sur bearer_token_path (attendu 0400/0600/0440/0640)"
+            ),
+        });
+    }
+    let max_file_len = i64::try_from(MAX_BEARER_TOKEN_BYTES + 4).unwrap_or(i64::MAX);
+    if st.st_size <= 0 || st.st_size > max_file_len {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!("jeton porteur vide ou supérieur à {MAX_BEARER_TOKEN_BYTES} octets"),
+        });
+    }
+    Ok(())
+}
+
+fn parse_and_validate_bearer_bytes(raw_bytes: &[u8]) -> Result<Zeroizing<String>, BootstrapError> {
+    let raw_str = std::str::from_utf8(raw_bytes).map_err(|_| BootstrapError::ConfigValidation {
+        reason: String::from("jeton porteur non UTF-8"),
+    })?;
     let trimmed = raw_str.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty()
         || trimmed.len() > MAX_BEARER_TOKEN_BYTES
-        || trimmed.bytes().any(|b| b.is_ascii_control())
-        || trimmed.chars().any(char::is_whitespace)
+        || !trimmed.is_ascii()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         return Err(BootstrapError::ConfigValidation {
             reason: format!(
-                "jeton porteur dans '{}' vide, > {MAX_BEARER_TOKEN_BYTES} octets \
-                 ou contenant un caractère de contrôle ou un blanc",
-                path.display()
+                "jeton porteur vide, non ASCII, > {MAX_BEARER_TOKEN_BYTES} octets \
+                 ou contenant un caractère de contrôle ou un blanc"
             ),
         });
     }
     Ok(Zeroizing::new(trimmed.to_owned()))
+}
+
+#[cfg(target_os = "linux")]
+fn open_confined_token_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    _parent: &Path,
+    file_name: &OsStr,
+    _full_path: &Path,
+) -> Result<rustix::fd::OwnedFd, BootstrapError> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+
+    openat2(
+        dir_fd,
+        file_name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|err| BootstrapError::ConfigValidation {
+        reason: format!(
+            "ouverture confinée openat2(BENEATH|NO_XDEV|NO_MAGICLINKS) du jeton porteur refusée : {}",
+            std::io::Error::from(err)
+        ),
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_confined_token_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    parent: &Path,
+    file_name: &OsStr,
+    full_path: &Path,
+) -> Result<rustix::fd::OwnedFd, BootstrapError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+
+    // Hors Linux (`openat2` indisponible), confiner par canonicalisation parent/cible et vérification (dev, ino).
+    let canon_parent =
+        std::fs::canonicalize(parent).map_err(|err| BootstrapError::ConfigValidation {
+            reason: format!("répertoire parent du jeton non résoluble : {err}"),
+        })?;
+    let canon_target =
+        std::fs::canonicalize(full_path).map_err(|err| BootstrapError::ConfigValidation {
+            reason: format!("jeton porteur non résoluble ou boucle de liens : {err}"),
+        })?;
+    if !canon_target.starts_with(&canon_parent) {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from(
+                "lien symbolique du jeton porteur sortant du répertoire de montage refusé",
+            ),
+        });
+    }
+    let expected_meta = std::fs::symlink_metadata(&canon_target).map_err(|err| {
+        BootstrapError::ConfigValidation {
+            reason: format!("stat du jeton porteur impossible : {err}"),
+        }
+    })?;
+    let fd = openat(
+        dir_fd,
+        file_name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|err| BootstrapError::ConfigValidation {
+        reason: format!(
+            "ouverture openat du jeton porteur refusée : {}",
+            std::io::Error::from(err)
+        ),
+    })?;
+    let st = fstat(&fd).map_err(|err| BootstrapError::ConfigValidation {
+        reason: format!(
+            "fstat du jeton porteur ouvert impossible : {}",
+            std::io::Error::from(err)
+        ),
+    })?;
+    let dev_actual = u64::try_from(st.st_dev).unwrap_or(u64::MAX);
+    let ino_actual = u64::try_from(st.st_ino).unwrap_or(u64::MAX);
+    if dev_actual != expected_meta.dev() || ino_actual != expected_meta.ino() {
+        return Err(BootstrapError::ConfigValidation {
+            reason: String::from("changement concurrent du jeton porteur détecté à l'ouverture"),
+        });
+    }
+    Ok(fd)
 }
 
 fn deserialize_uuid_strict<'de, D>(deserializer: D) -> Result<Uuid, D::Error>
@@ -867,5 +1133,69 @@ mod tests {
             cfg.validate_and_load().unwrap_err(),
             BootstrapError::ConfigValidation { .. }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn projected_bearer_token_supports_k8s_data_rotation_and_rejects_escapes_hardlinks_and_bad_paths()
+     {
+        let dir = local_test_dir("aifm-cfg-projected").unwrap();
+        let mount = dir.path().join("mount");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(mount.join("..version1")).unwrap();
+        std::fs::create_dir_all(mount.join("..version2")).unwrap();
+
+        let v1_tok = mount.join("..version1/token");
+        let v2_tok = mount.join("..version2/token");
+        std::fs::write(&v1_tok, b"synthetic.first.jwt").unwrap();
+        std::fs::write(&v2_tok, b"synthetic.second.jwt").unwrap();
+        std::fs::set_permissions(&v1_tok, std::fs::Permissions::from_mode(0o440)).unwrap();
+        std::fs::set_permissions(&v2_tok, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        std::os::unix::fs::symlink("..version1", mount.join("..data")).unwrap();
+        let token_link = mount.join("token");
+        std::os::unix::fs::symlink("..data/token", &token_link).unwrap();
+
+        assert_eq!(
+            read_bearer_token_file(&token_link).unwrap().as_str(),
+            "synthetic.first.jwt"
+        );
+
+        std::os::unix::fs::symlink("..version2", mount.join("..new")).unwrap();
+        std::fs::rename(mount.join("..new"), mount.join("..data")).unwrap();
+        assert_eq!(
+            read_bearer_token_file(&token_link).unwrap().as_str(),
+            "synthetic.second.jwt"
+        );
+
+        let outside_tok = outside.join("token");
+        std::fs::write(&outside_tok, b"synthetic.outside.jwt").unwrap();
+        std::fs::set_permissions(&outside_tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        std::os::unix::fs::symlink(&outside_tok, mount.join("abs-escape")).unwrap();
+        std::os::unix::fs::symlink("../outside/token", mount.join("rel-escape")).unwrap();
+        std::fs::hard_link(&outside_tok, mount.join("hardlink")).unwrap();
+        std::os::unix::fs::symlink("loop-link", mount.join("loop-link")).unwrap();
+        std::fs::create_dir_all(mount.join("subdir")).unwrap();
+        let non_ascii = mount.join("nonascii");
+        std::fs::write(&non_ascii, "é".as_bytes()).unwrap();
+        std::fs::set_permissions(&non_ascii, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        for bad in [
+            PathBuf::from("relative/token"),
+            mount.join("../mount/token"),
+            mount.join("abs-escape"),
+            mount.join("rel-escape"),
+            mount.join("hardlink"),
+            mount.join("loop-link"),
+            mount.join("subdir"),
+            non_ascii,
+            mount.join("missing"),
+        ] {
+            let err = read_bearer_token_file(&bad).unwrap_err();
+            assert!(!format!("{err}").contains("synthetic"));
+        }
     }
 }

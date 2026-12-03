@@ -129,6 +129,15 @@ pub enum BootstrapError {
         reason: String,
     },
 
+    /// État de réclamation, exécution ou revue incertain interdisant toute réémission implicite (`ADR-24`).
+    #[error("État incertain ({stage}) : {reason}")]
+    UncertainStartState {
+        /// Étape engagée au moment de l'interruption ou du refus (`claiming`, `starting`, `finished`, `reviewing`, `submitting`).
+        stage: String,
+        /// Motif interdisant tout redémarrage implicite sans réconciliation externe.
+        reason: String,
+    },
+
     /// Erreur I/O locale bornée lors du chargement d'un fichier de configuration ou de preuve.
     #[error("Erreur I/O lors de {operation} sur '{path}' : {source}")]
     Io {

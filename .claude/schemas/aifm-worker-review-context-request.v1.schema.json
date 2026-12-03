@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-review-context-request:1",
+  "title": "AIFM Worker Review Context Request v1",
+  "description": "Requête fermée d'obtention du contexte approuvé de revue sur POST /internal/v1/worker-missions/review-context après claim-start (ADR-24, Tranche 2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mission_id",
+    "attempt_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-review-context-request.v1"
+    },
+    "mission_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "attempt_id": { "$ref": "#/$defs/CanonicalUuid" }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  }
+}

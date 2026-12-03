@@ -7,7 +7,6 @@
 //! d'exécution métier ni créer de run.
 
 use std::fmt::Write as _;
-use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -19,8 +18,7 @@ use unleash_domain::{
     Sha256Digest,
 };
 use unleash_platform::{
-    MAX_UNIX_SOCKET_PATH_BYTES, SOCKET_FILENAME, assert_not_under_claude,
-    validate_unix_socket_path_len, write_private_file_atomic,
+    MAX_UNIX_SOCKET_PATH_BYTES, SOCKET_FILENAME, validate_unix_socket_path_len,
 };
 use unleash_protocol::dto::WorkflowVersionProjection;
 use unleash_protocol::workflow_validation::WorkflowValidationStatus;
@@ -34,18 +32,16 @@ use uuid::Uuid;
 use crate::client::{AifmHttpClient, EndpointOutcome};
 use crate::config::{AifmBootstrapConfig, ValidatedAifmBootstrapConfig};
 use crate::error::BootstrapError;
+use crate::journal::{
+    BootstrapStage, JournalLock, PersistedBootstrapState, SCHEMA_BOOTSTRAP_STATE_V1,
+    acquire_lock_blocking, load_bootstrap_state, save_bootstrap_state,
+};
 use crate::wire::{
     AppliedWorkflowReport, SCHEMA_ACK_RECEIPT_V1, STATUS_WORKER_DECLARATION_RECORDED,
     VerifiedAssignment, WorkerAcknowledgementReadRequest, WorkerAcknowledgementReceipt,
     WorkerAcknowledgementRequest, WorkerMissionManifest, WorkerMissionRequest,
     parse_canonical_uuid,
 };
-
-/// Version de schéma du fichier d'état de reprise `0600`.
-const SCHEMA_BOOTSTRAP_STATE_V1: &str = "unleash.aifm-bootstrap-state.v1";
-
-/// Taille maximale du fichier d'état de reprise `0600` (`64 KiB`).
-const MAX_STATE_FILE_BYTES: usize = 64 * 1024;
 
 /// Nombre maximal de rejeux `/acknowledge` sur coupure avant persistance serveur (`/acknowledgement` = `409`).
 const MAX_PRE_COMMIT_DROP_REPLAYS: u32 = 1;
@@ -175,26 +171,13 @@ impl BootstrapOutcome {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PersistedBootstrapState {
-    schema_version: String,
-    mission_id: String,
-    attempt_id: String,
-    admission_id: String,
-    acknowledgement_id: String,
-    ack_dispatched: bool,
-    ack_confirmed: bool,
-    report: Option<AppliedWorkflowReport>,
-}
-
 /// Exécute la séquence complète de bootstrap AIFM -> `unleashd` avec options par défaut.
 ///
 /// Ne démarre jamais de run métier (`business_runs_started == 0`).
 ///
 /// # Errors
 /// Retourne [`BootstrapError`] au moindre défaut de confiance, stockage, transport, intégrité,
-/// conflit ou refus d'admission/validation.
+/// conflit, état incertain ou refus d'admission/validation.
 pub async fn run_worker_bootstrap(
     cfg: &AifmBootstrapConfig,
     clock_now_secs: impl Fn() -> i64,
@@ -206,21 +189,65 @@ pub async fn run_worker_bootstrap(
 ///
 /// # Errors
 /// Retourne [`BootstrapError`] en cas d'échec de prévol, pull, application/relecture IPC,
-/// persistance ou acquittement.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Orchestration séquentielle stricte en 4 étapes traçables sans règle cachée"
-)]
+/// persistance, état postérieur déjà engagé (`UncertainStartState`) ou acquittement.
 pub async fn run_worker_bootstrap_with_options(
     cfg: &AifmBootstrapConfig,
     options: BootstrapOptions,
     clock_now_secs: impl Fn() -> i64,
 ) -> Result<BootstrapOutcome, BootstrapError> {
-    // Étape 1 : prévol strict (confiance, espace libre, .claude/, TLS mTLS, Hello unleashd).
     let (validated, material) = cfg.validate_and_load()?;
     let http_client = AifmHttpClient::new(&validated.trust, &material)?;
     drop(material);
 
+    let mut ipc = connect_and_preflight_daemon(&validated, &options, &clock_now_secs).await?;
+    let daemon_identity = extract_daemon_identity(&ipc)?;
+
+    let _lock: Option<JournalLock> = match validated.daemon.state_file_path {
+        Some(ref state_path) => Some(acquire_lock_blocking(state_path).await?),
+        None => None,
+    };
+
+    let existing_state = match validated.daemon.state_file_path {
+        Some(ref state_path) => load_bootstrap_state(
+            state_path,
+            validated.mission.mission_id,
+            validated.mission.attempt_id,
+        )?,
+        None => None,
+    };
+    if let Some(ref existing) = existing_state
+        && matches!(
+            existing.effective_stage(),
+            BootstrapStage::Claiming | BootstrapStage::Starting | BootstrapStage::Finished
+        )
+    {
+        return Err(BootstrapError::UncertainStartState {
+            stage: existing.effective_stage().as_str().to_owned(),
+            reason: String::from(
+                "démarrage déjà engagé pour cette tentative ; aucun redémarrage bootstrap implicite autorisé",
+            ),
+        });
+    }
+
+    let (outcome, _state) = execute_bootstrap_to_ack_confirmed(
+        &validated,
+        &http_client,
+        &mut ipc,
+        &daemon_identity,
+        existing_state.as_ref(),
+        &options,
+        &clock_now_secs,
+    )
+    .await?;
+
+    Ok(outcome)
+}
+
+pub(crate) async fn connect_and_preflight_daemon(
+    validated: &ValidatedAifmBootstrapConfig,
+    options: &BootstrapOptions,
+    clock_now_secs: &impl Fn() -> i64,
+) -> Result<UnleashClient, BootstrapError> {
     let now_preflight = clock_now_secs();
     if now_preflight <= 0 {
         return Err(BootstrapError::ConfigValidation {
@@ -241,19 +268,24 @@ pub async fn run_worker_bootstrap_with_options(
     let ipc_cfg = ClientConfig::new(socket_path, ClientKind::Cli, env!("CARGO_PKG_VERSION"))
         .with_timeouts(options.ipc_timeout, options.ipc_timeout);
     let mut ipc = UnleashClient::connect(ipc_cfg).await?;
-
-    let daemon_identity = extract_daemon_identity(&ipc)?;
+    let _daemon_identity = extract_daemon_identity(&ipc)?;
     verify_daemon_ready(&mut ipc, validated.mission.mission_id).await?;
+    Ok(ipc)
+}
 
-    let existing_state = match validated.daemon.state_file_path {
-        Some(ref state_path) => load_existing_state(
-            state_path,
-            validated.mission.mission_id,
-            validated.mission.attempt_id,
-        )?,
-        None => None,
-    };
-
+#[expect(
+    clippy::too_many_lines,
+    reason = "Chaîne séquentielle bootstrap -> fetch -> relectures IPC -> ack sans règle cachée"
+)]
+pub(crate) async fn execute_bootstrap_to_ack_confirmed(
+    validated: &ValidatedAifmBootstrapConfig,
+    http_client: &AifmHttpClient,
+    ipc: &mut UnleashClient,
+    daemon_identity: &DaemonBootstrapIdentity,
+    existing_state: Option<&PersistedBootstrapState>,
+    options: &BootstrapOptions,
+    clock_now_secs: &impl Fn() -> i64,
+) -> Result<(BootstrapOutcome, PersistedBootstrapState), BootstrapError> {
     tracing::info!(
         mission_id = %validated.mission.mission_id,
         attempt_id = %validated.mission.attempt_id,
@@ -264,8 +296,8 @@ pub async fn run_worker_bootstrap_with_options(
     // Étape 2 : fetch borné et vérifié auprès d'AIFM C12.
     let fetch_req =
         WorkerMissionRequest::new(validated.mission.mission_id, validated.mission.attempt_id);
-    let manifest = fetch_with_retry(&http_client, &fetch_req, &options, &clock_now_secs).await?;
-    verify_manifest_against_config(&manifest, &validated, &clock_now_secs)?;
+    let manifest = fetch_with_retry(http_client, &fetch_req, options, clock_now_secs).await?;
+    verify_manifest_against_config(&manifest, validated, clock_now_secs)?;
 
     let (workflow_text_utf8, raw_workflow_digest) = manifest.decode_and_verify_workflow_utf8()?;
     let local_doc_version =
@@ -273,8 +305,8 @@ pub async fn run_worker_bootstrap_with_options(
 
     // Étape 3 : application et relecture complètes sur le daemon local via IPC public.
     let applied = apply_and_reread_workflow(
-        &mut ipc,
-        &validated,
+        ipc,
+        validated,
         &manifest,
         &workflow_text_utf8,
         raw_workflow_digest,
@@ -297,7 +329,7 @@ pub async fn run_worker_bootstrap_with_options(
         }
     })?;
     let acknowledgement_id = resolve_acknowledgement_id(
-        existing_state.as_ref(),
+        existing_state,
         validated.mission.mission_id,
         validated.mission.attempt_id,
         admission_uuid,
@@ -332,7 +364,7 @@ pub async fn run_worker_bootstrap_with_options(
         publication_project_id: applied.project_id.as_uuid().hyphenated().to_string(),
     };
 
-    if let Some(ref existing) = existing_state
+    if let Some(existing) = existing_state
         && let Some(ref previous_report) = existing.report
         && previous_report != &report
     {
@@ -348,22 +380,28 @@ pub async fn run_worker_bootstrap_with_options(
         });
     }
 
-    let probe_acknowledgement_first = existing_state
-        .as_ref()
-        .is_some_and(|s| s.ack_dispatched && !s.ack_confirmed);
+    let probe_acknowledgement_first =
+        existing_state.is_some_and(|s| s.ack_dispatched && !s.ack_confirmed);
 
+    let dispatched_state = PersistedBootstrapState {
+        schema_version: String::from(SCHEMA_BOOTSTRAP_STATE_V1),
+        mission_id: validated.mission.mission_id.hyphenated().to_string(),
+        attempt_id: validated.mission.attempt_id.hyphenated().to_string(),
+        admission_id: admission_uuid.hyphenated().to_string(),
+        acknowledgement_id: acknowledgement_id.hyphenated().to_string(),
+        ack_dispatched: true,
+        ack_confirmed: false,
+        report: Some(report.clone()),
+        stage: Some(BootstrapStage::AckDispatched),
+        run_id: Some(manifest.mission.run_id.clone()),
+        tenant_id: Some(manifest.mission.tenant_id.clone()),
+        policy_digest: Some(manifest.mission.policy_digest.clone()),
+        claim_id: None,
+        pinned_workflow: Some(applied.clone()),
+        local_run_started: false,
+    };
     if let Some(ref state_path) = validated.daemon.state_file_path {
-        let state = PersistedBootstrapState {
-            schema_version: String::from(SCHEMA_BOOTSTRAP_STATE_V1),
-            mission_id: validated.mission.mission_id.hyphenated().to_string(),
-            attempt_id: validated.mission.attempt_id.hyphenated().to_string(),
-            admission_id: admission_uuid.hyphenated().to_string(),
-            acknowledgement_id: acknowledgement_id.hyphenated().to_string(),
-            ack_dispatched: true,
-            ack_confirmed: false,
-            report: Some(report.clone()),
-        };
-        persist_state_file(state_path, &state)?;
+        save_bootstrap_state(state_path, &dispatched_state)?;
     }
 
     // Étape 4 : acquittement durable avec reprise sur perte de réponse via /acknowledgement.
@@ -379,33 +417,28 @@ pub async fn run_worker_bootstrap_with_options(
     );
 
     let (receipt, recovered_via_read) = acknowledge_with_recovery(
-        &http_client,
+        http_client,
         &ack_req,
         &read_req,
         probe_acknowledgement_first,
         manifest.mission.expires_at,
-        &options,
-        &clock_now_secs,
+        options,
+        clock_now_secs,
     )
     .await?;
 
-    verify_acknowledgement_receipt(&receipt, &manifest, &validated, acknowledgement_id, &report)?;
+    verify_acknowledgement_receipt(&receipt, &manifest, validated, acknowledgement_id, &report)?;
 
+    let confirmed_state = PersistedBootstrapState {
+        ack_confirmed: true,
+        stage: Some(BootstrapStage::AckConfirmed),
+        ..dispatched_state
+    };
     if let Some(ref state_path) = validated.daemon.state_file_path {
-        let state = PersistedBootstrapState {
-            schema_version: String::from(SCHEMA_BOOTSTRAP_STATE_V1),
-            mission_id: validated.mission.mission_id.hyphenated().to_string(),
-            attempt_id: validated.mission.attempt_id.hyphenated().to_string(),
-            admission_id: admission_uuid.hyphenated().to_string(),
-            acknowledgement_id: acknowledgement_id.hyphenated().to_string(),
-            ack_dispatched: true,
-            ack_confirmed: true,
-            report: Some(report),
-        };
-        persist_state_file(state_path, &state)?;
+        save_bootstrap_state(state_path, &confirmed_state)?;
     }
 
-    Ok(BootstrapOutcome {
+    let outcome = BootstrapOutcome {
         schema_version: String::from(SCHEMA_BOOTSTRAP_OUTCOME_V1),
         status: String::from("bootstrapped"),
         mission_id: validated.mission.mission_id,
@@ -415,7 +448,7 @@ pub async fn run_worker_bootstrap_with_options(
         business_runs_started: 0,
         start_admission_required: true,
         pinned_workflow: applied,
-        daemon: daemon_identity,
+        daemon: *daemon_identity,
         acknowledgement: AcknowledgementSummary {
             acknowledgement_id,
             status: receipt.status.clone(),
@@ -423,10 +456,197 @@ pub async fn run_worker_bootstrap_with_options(
             recovered_via_read,
             receipt,
         },
+    };
+    Ok((outcome, confirmed_state))
+}
+
+/// Relit directement `GetDaemonStatus`, `GetWorkflowValidation` et `GetWorkflowVersion` sur
+/// `unleashd` et impose une égalité stricte avec l'`AppliedWorkflowReport` acquitté avant
+/// d'engager `/claim-start` (`ADR-24`).
+pub(crate) async fn verify_pinned_workflow_readback_matches_report(
+    ipc: &mut UnleashClient,
+    validated: &ValidatedAifmBootstrapConfig,
+    daemon_identity: &DaemonBootstrapIdentity,
+    report: &AppliedWorkflowReport,
+) -> Result<PinnedWorkflowBinding, BootstrapError> {
+    verify_daemon_identity_against_report(validated, daemon_identity, report)?;
+    verify_daemon_ready(ipc, validated.mission.mission_id).await?;
+
+    let project_uuid = parse_canonical_uuid(&report.publication_project_id).map_err(|reason| {
+        BootstrapError::IntegrityViolation {
+            reason: format!("publication_project_id invalide : {reason}"),
+        }
+    })?;
+    let project_id = ProjectId::from_uuid(project_uuid);
+    let validation_report_id =
+        parse_canonical_uuid(&report.validation_report_id).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("validation_report_id invalide : {reason}"),
+            }
+        })?;
+    let workflow_version_id =
+        parse_canonical_uuid(&report.workflow_version_id).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("workflow_version_id invalide : {reason}"),
+            }
+        })?;
+
+    let val_proj = reread_and_verify_validation(
+        ipc,
+        validated,
+        project_id,
+        validation_report_id,
+        workflow_version_id,
+        report,
+    )
+    .await?;
+    let ver_proj =
+        reread_and_verify_version(ipc, validated, project_id, workflow_version_id, report).await?;
+
+    Ok(PinnedWorkflowBinding {
+        project_id,
+        workflow_id: ver_proj.workflow_id,
+        local_version: ver_proj.version,
+        workflow_version_id,
+        draft_id: val_proj.draft_id,
+        validation_report_id,
+        raw_digest: val_proj.draft_digest,
+        normalized_digest: ver_proj.content_hash,
     })
 }
 
-fn extract_daemon_identity(ipc: &UnleashClient) -> Result<DaemonBootstrapIdentity, BootstrapError> {
+fn verify_daemon_identity_against_report(
+    validated: &ValidatedAifmBootstrapConfig,
+    daemon_identity: &DaemonBootstrapIdentity,
+    report: &AppliedWorkflowReport,
+) -> Result<(), BootstrapError> {
+    if report.unleash_revision != validated.trust.unleash_revision {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "unleash_revision du rapport acquitté diverge de la configuration",
+            ),
+        });
+    }
+    let expected_auth_gen = daemon_identity
+        .authority_generation
+        .as_uuid()
+        .hyphenated()
+        .to_string();
+    let expected_daemon_id = daemon_identity
+        .daemon_instance_id
+        .as_uuid()
+        .hyphenated()
+        .to_string();
+    if report.authority_generation != expected_auth_gen
+        || report.daemon_epoch != daemon_identity.daemon_epoch
+        || report.daemon_instance_id != expected_daemon_id
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("identité Hello du daemon local diverge du rapport acquitté"),
+        });
+    }
+    Ok(())
+}
+
+async fn reread_and_verify_validation(
+    ipc: &mut UnleashClient,
+    validated: &ValidatedAifmBootstrapConfig,
+    project_id: ProjectId,
+    validation_report_id: Uuid,
+    workflow_version_id: Uuid,
+    report: &AppliedWorkflowReport,
+) -> Result<WorkflowValidationProjection, BootstrapError> {
+    let val_query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_uuid(derive_uuid(
+            "req-recheck-validation",
+            &[
+                validated.mission.mission_id.as_bytes(),
+                validated.mission.attempt_id.as_bytes(),
+                workflow_version_id.as_bytes(),
+            ],
+        )),
+        query_type: String::from("GetWorkflowValidation"),
+        project_id: Some(project_id),
+        payload: object_from_value(json!({ "validation_report_id": validation_report_id }))?,
+    };
+    let val_resp = ipc.query(&val_query).await?;
+    let val_proj: WorkflowValidationProjection =
+        serde_json::from_value(val_resp.result).map_err(|err| {
+            BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "relecture GetWorkflowValidation avant claim-start invalide : {err}"
+                ),
+            }
+        })?;
+    if val_proj.project_id != project_id
+        || val_proj.validation_report_id != validation_report_id
+        || val_proj.status != WorkflowValidationStatus::Valid
+        || val_proj.draft_digest.as_prefixed_str() != report.draft_digest
+        || val_proj.draft_digest.as_prefixed_str() != report.digest
+        || val_proj
+            .normalized_digest
+            .as_ref()
+            .is_none_or(|d| d.as_prefixed_str() != report.normalized_digest)
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "relecture fraîche GetWorkflowValidation divergente du rapport acquitté",
+            ),
+        });
+    }
+    Ok(val_proj)
+}
+
+async fn reread_and_verify_version(
+    ipc: &mut UnleashClient,
+    validated: &ValidatedAifmBootstrapConfig,
+    project_id: ProjectId,
+    workflow_version_id: Uuid,
+    report: &AppliedWorkflowReport,
+) -> Result<WorkflowVersionProjection, BootstrapError> {
+    let ver_query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_uuid(derive_uuid(
+            "req-recheck-version",
+            &[
+                validated.mission.mission_id.as_bytes(),
+                validated.mission.attempt_id.as_bytes(),
+                workflow_version_id.as_bytes(),
+            ],
+        )),
+        query_type: String::from("GetWorkflowVersion"),
+        project_id: Some(project_id),
+        payload: object_from_value(json!({ "workflow_version_id": report.workflow_version_id }))?,
+    };
+    let ver_resp = ipc.query(&ver_query).await?;
+    let ver_proj: WorkflowVersionProjection =
+        serde_json::from_value(ver_resp.result).map_err(|err| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("relecture GetWorkflowVersion avant claim-start invalide : {err}"),
+            }
+        })?;
+    if ver_proj.workflow_version_id != report.workflow_version_id
+        || ver_proj.workflow_id != report.workflow_id
+        || ver_proj.version != report.version
+        || ver_proj.visibility != report.visibility
+        || ver_proj.content_hash.as_prefixed_str() != report.content_hash
+        || ver_proj.content_hash.as_prefixed_str() != report.normalized_digest
+        || ver_proj.validation_report_id.as_deref() != Some(report.validation_report_id.as_str())
+        || ver_proj.publication_project_id != Some(project_id)
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "relecture fraîche GetWorkflowVersion divergente du rapport acquitté",
+            ),
+        });
+    }
+    Ok(ver_proj)
+}
+
+pub(crate) fn extract_daemon_identity(
+    ipc: &UnleashClient,
+) -> Result<DaemonBootstrapIdentity, BootstrapError> {
     let hello = ipc.hello();
     let epoch_u64 = hello.daemon_epoch.as_u64();
     let daemon_epoch =
@@ -470,14 +690,14 @@ async fn verify_daemon_ready(ipc: &mut UnleashClient, seed: Uuid) -> Result<(), 
     Ok(())
 }
 
-struct UnavailableStatus {
-    status: u16,
-    code: String,
-    retry_after_secs: Option<u64>,
-    operation: &'static str,
+pub(crate) struct UnavailableStatus {
+    pub(crate) status: u16,
+    pub(crate) code: String,
+    pub(crate) retry_after_secs: Option<u64>,
+    pub(crate) operation: &'static str,
 }
 
-async fn wait_before_503_retry(
+pub(crate) async fn wait_before_503_retry(
     attempt: u32,
     unavailable: UnavailableStatus,
     expires_at: Option<i64>,
@@ -978,7 +1198,7 @@ async fn ensure_project_exists(
     Ok(())
 }
 
-async fn send_checked_command(
+pub(crate) async fn send_checked_command(
     ipc: &mut UnleashClient,
     envelope: &CommandEnvelope,
     operation: &'static str,
@@ -1197,155 +1417,6 @@ fn verify_acknowledgement_receipt(
     Ok(())
 }
 
-fn load_existing_state(
-    path: &Path,
-    mission_id: Uuid,
-    attempt_id: Uuid,
-) -> Result<Option<PersistedBootstrapState>, BootstrapError> {
-    assert_not_under_claude(path)?;
-    let Some(content) = read_verified_private_state_file(path)? else {
-        return Ok(None);
-    };
-    let parsed: PersistedBootstrapState =
-        from_json_str_strict(&content).map_err(|err| BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!("JSON d'état de reprise corrompu : {err}"),
-        })?;
-    if parsed.schema_version != SCHEMA_BOOTSTRAP_STATE_V1 {
-        return Err(BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!("schema_version inattendu '{}'", parsed.schema_version),
-        });
-    }
-    if parsed.mission_id != mission_id.hyphenated().to_string()
-        || parsed.attempt_id != attempt_id.hyphenated().to_string()
-    {
-        return Err(BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: String::from(
-                "state_file_path appartient à une autre paire (mission_id, attempt_id)",
-            ),
-        });
-    }
-    Ok(Some(parsed))
-}
-
-#[cfg(unix)]
-fn read_verified_private_state_file(path: &Path) -> Result<Option<String>, BootstrapError> {
-    use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-    use rustix::fs::{Mode, OFlags, open};
-    use rustix::io::Errno;
-
-    let fd = match open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(Errno::LOOP) => {
-            return Err(BootstrapError::StatePersistence {
-                path: path.display().to_string(),
-                reason: String::from("lien symbolique refusé sur state_file_path"),
-            });
-        }
-        Err(errno) => {
-            return Err(BootstrapError::StatePersistence {
-                path: path.display().to_string(),
-                reason: format!(
-                    "ouverture O_NOFOLLOW de state_file_path impossible : {}",
-                    std::io::Error::from(errno)
-                ),
-            });
-        }
-    };
-
-    let file = std::fs::File::from(fd);
-    let meta = file
-        .metadata()
-        .map_err(|err| BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!("fstat state_file_path impossible : {err}"),
-        })?;
-    if !meta.is_file() {
-        return Err(BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: String::from("state_file_path doit être un fichier régulier"),
-        });
-    }
-    let expected_uid = unleash_platform::effective_uid();
-    if meta.uid() != expected_uid {
-        return Err(BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!(
-                "propriétaire state_file_path invalide : attendu UID {expected_uid}, observé {}",
-                meta.uid()
-            ),
-        });
-    }
-    let raw_mode = meta.permissions().mode();
-    let mode_perm = raw_mode & 0o777;
-    let mode_full = raw_mode & 0o7777;
-    if mode_perm != 0o600 || mode_full != 0o600 {
-        return Err(BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!(
-                "permissions attendues 0600 sur state_file_path, observées {mode_full:04o}"
-            ),
-        });
-    }
-    let max_u64 = u64::try_from(MAX_STATE_FILE_BYTES).unwrap_or(u64::MAX);
-    if meta.len() > max_u64 {
-        return Err(BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!(
-                "state_file_path dépasse le plafond de {MAX_STATE_FILE_BYTES} octets ({})",
-                meta.len()
-            ),
-        });
-    }
-
-    let mut bytes = Vec::new();
-    file.take(max_u64.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!("lecture bornée state_file_path impossible : {err}"),
-        })?;
-    if bytes.len() > MAX_STATE_FILE_BYTES {
-        return Err(BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!("state_file_path dépasse le plafond de {MAX_STATE_FILE_BYTES} octets"),
-        });
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|err| BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!("state_file_path non UTF-8 : {err}"),
-        })
-}
-
-#[cfg(not(unix))]
-fn read_verified_private_state_file(path: &Path) -> Result<Option<String>, BootstrapError> {
-    Err(BootstrapError::StatePersistence {
-        path: path.display().to_string(),
-        reason: String::from("persistance POSIX 0600 non prise en charge hors Unix"),
-    })
-}
-
-fn persist_state_file(path: &Path, state: &PersistedBootstrapState) -> Result<(), BootstrapError> {
-    let serialized =
-        serde_json::to_vec_pretty(state).map_err(|err| BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!("sérialisation state_file_path impossible : {err}"),
-        })?;
-    write_private_file_atomic(path, &serialized)?;
-    Ok(())
-}
-
 fn resolve_acknowledgement_id(
     existing: Option<&PersistedBootstrapState>,
     mission_id: Uuid,
@@ -1386,7 +1457,7 @@ fn resolve_acknowledgement_id(
     Ok(deterministic)
 }
 
-fn derive_uuid(tag: &str, parts: &[&[u8]]) -> Uuid {
+pub(crate) fn derive_uuid(tag: &str, parts: &[&[u8]]) -> Uuid {
     let mut hasher = Sha256::new();
     hasher.update(b"unleash.aifm.bootstrap.v1:");
     hasher.update(tag.as_bytes());
@@ -1404,7 +1475,7 @@ fn derive_uuid(tag: &str, parts: &[&[u8]]) -> Uuid {
     uuid::Builder::from_random_bytes(raw).into_uuid()
 }
 
-fn object_from_value(value: Value) -> Result<Map<String, Value>, BootstrapError> {
+pub(crate) fn object_from_value(value: Value) -> Result<Map<String, Value>, BootstrapError> {
     match value {
         Value::Object(map) => Ok(map),
         _ => Err(BootstrapError::IntegrityViolation {
@@ -1433,6 +1504,7 @@ pub fn format_human_summary(outcome: &BootstrapOutcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::MAX_STATE_FILE_BYTES;
 
     #[test]
     fn deterministic_uuid_is_stable_and_domain_separated() {
@@ -1486,7 +1558,7 @@ mod tests {
 
         let missing = dir.path().join("missing-state.json");
         assert!(
-            load_existing_state(&missing, mission_id, attempt_id)
+            load_bootstrap_state(&missing, mission_id, attempt_id)
                 .unwrap()
                 .is_none()
         );
@@ -1500,10 +1572,17 @@ mod tests {
             ack_dispatched: true,
             ack_confirmed: false,
             report: None,
+            stage: Some(BootstrapStage::AckDispatched),
+            run_id: None,
+            tenant_id: None,
+            policy_digest: None,
+            claim_id: None,
+            pinned_workflow: None,
+            local_run_started: false,
         };
         let state_path = dir.path().join("state.json");
-        persist_state_file(&state_path, &state).unwrap();
-        let loaded = load_existing_state(&state_path, mission_id, attempt_id)
+        save_bootstrap_state(&state_path, &state).unwrap();
+        let loaded = load_bootstrap_state(&state_path, mission_id, attempt_id)
             .unwrap()
             .expect("valid state loaded");
         assert!(loaded.ack_dispatched && !loaded.ack_confirmed);
@@ -1512,23 +1591,23 @@ mod tests {
         let symlink_path = dir.path().join("state-link.json");
         std::os::unix::fs::symlink(&state_path, &symlink_path).unwrap();
         assert!(matches!(
-            load_existing_state(&symlink_path, mission_id, attempt_id).unwrap_err(),
+            load_bootstrap_state(&symlink_path, mission_id, attempt_id).unwrap_err(),
             BootstrapError::StatePersistence { .. }
         ));
 
         // Permissions 0644 refusées avant lecture.
         std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
-            load_existing_state(&state_path, mission_id, attempt_id).unwrap_err(),
+            load_bootstrap_state(&state_path, mission_id, attempt_id).unwrap_err(),
             BootstrapError::StatePersistence { .. }
         ));
 
-        // Taille > 64 KiB refusée sur fstat avant allocation/lecture complète.
+        // Taille > 256 KiB refusée sur fstat avant allocation/lecture complète.
         let oversized = dir.path().join("oversized.json");
         std::fs::write(&oversized, vec![b' '; MAX_STATE_FILE_BYTES + 1]).unwrap();
         std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(matches!(
-            load_existing_state(&oversized, mission_id, attempt_id).unwrap_err(),
+            load_bootstrap_state(&oversized, mission_id, attempt_id).unwrap_err(),
             BootstrapError::StatePersistence { .. }
         ));
     }

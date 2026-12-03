@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-review-report-read:1",
+  "title": "AIFM Worker Review Report Read Request v1",
+  "description": "Requête fermée de relecture/réconciliation d'un rapport sur POST /internal/v1/worker-missions/review-report/read (ADR-24, Tranche 2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mission_id",
+    "attempt_id",
+    "acknowledgement_id",
+    "claim_id",
+    "report_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-review-report-read.v1"
+    },
+    "mission_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "attempt_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "acknowledgement_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "claim_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "report_id": { "$ref": "#/$defs/CanonicalUuid" }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  }
+}

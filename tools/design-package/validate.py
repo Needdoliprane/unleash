@@ -440,7 +440,13 @@ if cat and ops:
                     err(f"undefined identifier {m} in {rel}")
 
 # ------------------------------------------------------------------ revision coherence
-revs = Counter(d["revision"] for d in jsons.values() if isinstance(d, dict) and "revision" in d)
+# Only design-package JSON projections carry package revision tags (e.g. R7);
+# wire/fixture examples under examples/ or schemas/ may carry numeric `revision` fields.
+revs = Counter(
+    d["revision"]
+    for rel, d in jsons.items()
+    if not rel.startswith(("examples/", "schemas/")) and isinstance(d, dict) and "revision" in d
+)
 if len(revs) > 1:
     err(f"inconsistent revisions in JSON projections: {dict(revs)}")
 info.append(f"revisions={dict(revs)}")

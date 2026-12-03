@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-review-report:1",
+  "title": "AIFM Worker Review Report Receipt v1",
+  "description": "Reçu durable immuable retourné par /review-report et /review-report/read, vérifié par X-AIFM-Receipt-SHA256 (ADR-24, Tranche 2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "status",
+    "context",
+    "acknowledgement_id",
+    "claim_id",
+    "report_id",
+    "step_id",
+    "report_markdown"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-review-report.v1"
+    },
+    "status": {
+      "const": "WORKER_REVIEW_RECORDED"
+    },
+    "context": {
+      "$ref": "urn:ovpt:unleash:aifm-worker-review-context:1"
+    },
+    "acknowledgement_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "claim_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "report_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "step_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "report_markdown": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32768,
+      "pattern": ".*\\S.*"
+    }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  }
+}

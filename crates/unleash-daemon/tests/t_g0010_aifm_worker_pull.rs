@@ -1,22 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-//! T-G0010 — Suite de qualification AIFM Worker Pull (Tranche 1, `ADR-24`).
+//! T-G0010 — Suite de qualification AIFM Worker Pull (Tranche 1 & Tranche 2, `ADR-24`).
 //!
 //! Vérifie de bout en bout avec un double HTTPS `mTLS` (`tokio-rustls`) fidèle au contrat
-//! `/Volumes/personal_folder/ovpt-aifm/infra/orchestration/{worker_http,missions}.py`, le vrai
-//! daemon `unleashd` et le vrai binaire CLI `unleash` :
-//! 1. Autonomie complète par défaut sans configuration AIFM ni AI-Guard.
-//! 2. Pull réel au démarrage + application + relecture + acquittement `abc@7`, épinglage après
-//!    publication de `abc@8` + version locale 2, 0 run avant confirmation et <= 1 effet au départ.
-//! 3. `503 MISSION_UNAVAILABLE` avec `Retry-After: 1` (transitoire puis persistant).
-//! 4. Digest workflow divergent et en-tête `X-AIFM-Manifest-SHA256` falsifié.
-//! 5. Rejet `403 MISSION_NOT_ADMITTED` avant toute mutation daemon.
-//! 6. Deux Pods du même `ServiceAccount` (`pod-one` admis vs `pod-two` refusé `403`).
-//! 7. Révocation en vol entre `/fetch` et `/acknowledge`.
-//! 8. Reprise sur perte de réponse `/acknowledge` via `/acknowledgement` + fichier d'état `0600`.
-//! 9. Conflit `409 ACKNOWLEDGEMENT_CONFLICT`, origines hors allowlist, URL non conformes, `.claude/` et permissions `0644`.
-//! 10. Coupure avant persistance serveur + rejeu identique avec `max_503_retries = 0`, `503` sur `/acknowledgement` et échéance.
-//! 11. Fetch `abc@7` quand `abc@8` est déjà publié et sonde `/acknowledgement` prioritaire sur état `ack_dispatched && !ack_confirmed`.
-//! 12. Entrée binaire CLI réelle (`#[ignore]`, `UNLEASH_TEST_CLI_BIN` + `CARGO_BIN_EXE_unleashd`).
+//! `/Volumes/personal_folder/ovpt-aifm/infra/orchestration/{worker_http,missions,review_report}.py`,
+//! le vrai daemon `unleashd` et le vrai binaire CLI `unleash` :
+//! 1..11. Autonomie par défaut, bootstrap/ack, `abc@7`/`abc@8`, 503, digests, 403 multi-Pod,
+//!        révocation en vol, perte `/acknowledgement`, 409, pré-commit drop et `probe-first`.
+//! 12. Rotation dynamique du jeton porteur via lien `..data` entre `/fetch`, `/acknowledge`,
+//!     `/claim-start`, `/review-context` et `/review-report`.
+//! 13. `/claim-start` (`emit_once`) + `CreateRun`/`StartRun` épinglé sur `abc@7` après `abc@8` et
+//!     verrouillage `finished`.
+//! 14. Refus `already_consumed`, `409 START_CLAIM_CONFLICT`, expiration post-`emit_once`, divergence
+//!     de relecture et états incertains `claiming`/`starting`.
+//! 15. `review-context`, `review-report` et réconciliation `/review-report/read` (pertes de réponse,
+//!     `--resume-review`, `409 REVIEW_REPORT_CONFLICT`, crash `reviewing`, digest/commit).
+//! 16. Entrées binaires CLI réelles (`#[ignore]`, `UNLEASH_TEST_CLI_BIN` + `CARGO_BIN_EXE_unleashd`).
 
 #![allow(
     clippy::unwrap_used,
@@ -33,6 +31,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -51,7 +50,13 @@ use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 use unleash_aifm_bootstrap::{
     AifmBootstrapConfig, AppliedWorkflowReport, BootstrapError, BootstrapOptions,
-    run_worker_bootstrap_with_options,
+    ERR_REVIEW_REPORT_CONFLICT, ERR_REVIEW_REPORT_NOT_RECORDED, ERR_START_CLAIM_CONFLICT,
+    ReviewReportInput, ReviewRunOptions, SCHEMA_REVIEW_CONTEXT_V1, SCHEMA_REVIEW_REPORT_V1,
+    SCHEMA_START_CLAIM_V1, STATUS_WORKER_REVIEW_RECORDED, StartClaimDisposition, WorkerReviewTask,
+    canonical_ascii_json_bytes, resume_worker_review_with_options,
+    run_worker_bootstrap_with_options, run_worker_claim_start_with_options,
+    run_worker_pipeline_with_options, run_worker_review_after_claim_with_options,
+    validate_git_revision_40, validate_report_markdown, validate_ticket_ref,
 };
 use unleash_client::{ClientConfig, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
@@ -280,12 +285,72 @@ struct StoredMockReceipt {
     raw_bytes: Vec<u8>,
 }
 
+#[derive(Clone)]
+struct MockStartClaim {
+    mission_id: Uuid,
+    acknowledgement_id: String,
+    claim_id: String,
+    recorded_by_fp: String,
+    recorded_admission_id: String,
+}
+
+#[derive(Clone)]
+struct MockReviewTarget {
+    dispatch_operation_id: Uuid,
+    ticket_ref: String,
+    source_commit: String,
+    task: WorkerReviewTask,
+}
+
+impl Default for MockReviewTarget {
+    fn default() -> Self {
+        Self {
+            dispatch_operation_id: Uuid::from_u128(0xD150_0000_0000_4000_8000_0000_0000_0001),
+            ticket_ref: String::from("AIFM-023"),
+            source_commit: String::from("0123456789abcdef0123456789abcdef01234567"),
+            task: WorkerReviewTask {
+                agent_role: String::from("code_reviewer"),
+                objective: String::from(
+                    "Examiner le commit épinglé et produire un rapport Markdown",
+                ),
+                inputs: vec![String::from("git_diff")],
+                tools: vec![String::from("git_show")],
+                limits: BTreeMap::from([
+                    (String::from("network"), Value::Bool(false)),
+                    (String::from("max_duration_secs"), Value::from(120)),
+                ]),
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StoredMockReviewReport {
+    acknowledgement_id: String,
+    claim_id: String,
+    report_id: String,
+    ticket_ref: String,
+    source_commit: String,
+    report_markdown: String,
+    raw_bytes: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct MockTokenRotation {
+    token_dir: PathBuf,
+    next_tokens: Vec<String>,
+    step: usize,
+}
+
 #[derive(Debug, Clone)]
 struct RequestAuditEntry {
     path: String,
     peer_fp: String,
     status: u16,
     acknowledgement_id: Option<String>,
+    claim_id: Option<String>,
+    report_id: Option<String>,
+    bearer_token: Option<String>,
     dropped_without_response: bool,
 }
 
@@ -303,14 +368,26 @@ struct MockAifmState {
     peers: BTreeMap<String, String>, // cert_fp -> instance_id ("pod-one" / "pod-two")
     admitted_peer_fp: String,
     expected_bearer: String,
+    token_rotation: Option<MockTokenRotation>,
+    clock_override: Option<i64>,
     fetch_503_remaining: u32,
     ack_503_remaining: u32,
     read_ack_503_remaining: u32,
+    claim_503_remaining: u32,
+    review_ctx_503_remaining: u32,
+    review_report_503_remaining: u32,
+    review_read_503_remaining: u32,
     tamper_manifest_sha: bool,
     tamper_workflow_digest: bool,
+    tamper_review_task_digest: bool,
     ack_drop_mode: AckDropMode,
+    claim_drop_mode: AckDropMode,
+    review_drop_mode: AckDropMode,
     auto_withdraw_after_fetch: BTreeSet<Uuid>,
     receipts: BTreeMap<Uuid, StoredMockReceipt>,
+    start_claims: BTreeMap<Uuid, MockStartClaim>,
+    review_targets: BTreeMap<Uuid, MockReviewTarget>,
+    review_reports: BTreeMap<Uuid, StoredMockReviewReport>,
     audit: Vec<RequestAuditEntry>,
 }
 
@@ -326,14 +403,26 @@ impl MockAifmState {
             peers,
             admitted_peer_fp: pki.pod_one_fp.clone(),
             expected_bearer: String::from(BEARER_TOKEN),
+            token_rotation: None,
+            clock_override: None,
             fetch_503_remaining: 0,
             ack_503_remaining: 0,
             read_ack_503_remaining: 0,
+            claim_503_remaining: 0,
+            review_ctx_503_remaining: 0,
+            review_report_503_remaining: 0,
+            review_read_503_remaining: 0,
             tamper_manifest_sha: false,
             tamper_workflow_digest: false,
+            tamper_review_task_digest: false,
             ack_drop_mode: AckDropMode::None,
+            claim_drop_mode: AckDropMode::None,
+            review_drop_mode: AckDropMode::None,
             auto_withdraw_after_fetch: BTreeSet::new(),
             receipts: BTreeMap::new(),
+            start_claims: BTreeMap::new(),
+            review_targets: BTreeMap::new(),
+            review_reports: BTreeMap::new(),
             audit: Vec::new(),
         }
     }
@@ -354,6 +443,29 @@ impl MockAifmState {
 
     fn assign(&mut self, assignment: MockAssignment) {
         self.assignments.insert(assignment.mission_id, assignment);
+    }
+
+    fn rotate_bearer_if_configured(&mut self) {
+        let Some(rot) = self.token_rotation.as_mut() else {
+            return;
+        };
+        if rot.step >= rot.next_tokens.len() {
+            return;
+        }
+        let next = rot.next_tokens[rot.step].clone();
+        rot.step += 1;
+        let rev_name = format!("..rev_rot_{}", rot.step);
+        let rev_dir = rot.token_dir.join(&rev_name);
+        std::fs::create_dir_all(&rev_dir).unwrap();
+        std::fs::set_permissions(&rev_dir, PermissionsExt::from_mode(0o700)).unwrap();
+        let tok_file = rev_dir.join("token");
+        std::fs::write(&tok_file, format!("{next}\n")).unwrap();
+        std::fs::set_permissions(&tok_file, PermissionsExt::from_mode(0o400)).unwrap();
+        let tmp_link = rot.token_dir.join("..data.tmp");
+        let _ = std::fs::remove_file(&tmp_link);
+        std::os::unix::fs::symlink(&rev_name, &tmp_link).unwrap();
+        std::fs::rename(&tmp_link, rot.token_dir.join("..data")).unwrap();
+        self.expected_bearer = next;
     }
 }
 
@@ -458,6 +570,10 @@ async fn handle_mock_connection(
         "/internal/v1/worker-missions/fetch"
             | "/internal/v1/worker-missions/acknowledge"
             | "/internal/v1/worker-missions/acknowledgement"
+            | "/internal/v1/worker-missions/claim-start"
+            | "/internal/v1/worker-missions/review-context"
+            | "/internal/v1/worker-missions/review-report"
+            | "/internal/v1/worker-missions/review-report/read"
     ) {
         let _ = send_problem(&mut stream, 404, "NOT_FOUND").await;
         return;
@@ -490,7 +606,12 @@ async fn handle_mock_connection(
         let _ = send_problem(&mut stream, 400, "INVALID_REQUEST").await;
         return;
     };
-    if body_len == 0 || body_len > 4_096 {
+    let max_body = if path == "/internal/v1/worker-missions/review-report" {
+        65_536
+    } else {
+        4_096
+    };
+    if body_len == 0 || body_len > max_body {
         let _ = send_problem(&mut stream, 413, "BODY_TOO_LARGE").await;
         return;
     }
@@ -568,7 +689,8 @@ fn push_audit(
     audit: &mut Vec<RequestAuditEntry>,
     path: &str,
     peer_fp: &str,
-    ack_id_in_req: Option<&str>,
+    doc: &Value,
+    bearer: Option<&str>,
     status: u16,
     dropped: bool,
 ) {
@@ -576,7 +698,19 @@ fn push_audit(
         path: path.to_owned(),
         peer_fp: peer_fp.to_owned(),
         status,
-        acknowledgement_id: ack_id_in_req.map(str::to_owned),
+        acknowledgement_id: doc
+            .get("acknowledgement_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        claim_id: doc
+            .get("claim_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        report_id: doc
+            .get("report_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        bearer_token: bearer.map(str::to_owned),
         dropped_without_response: dropped,
     });
 }
@@ -589,117 +723,53 @@ fn process_mock_request(
     doc: &Value,
 ) -> MockAction {
     let mut state = state_mutex.lock().unwrap();
-    let now = unix_now_secs();
-    let ack_id_in_req = doc
-        .get("acknowledgement_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let now = state.clock_override.unwrap_or_else(unix_now_secs);
 
-    if path == "/internal/v1/worker-missions/fetch" && state.fetch_503_remaining > 0 {
-        state.fetch_503_remaining -= 1;
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            503,
-            false,
-        );
-        return mock_err_action(503, "MISSION_UNAVAILABLE");
-    }
-    if path == "/internal/v1/worker-missions/acknowledge" && state.ack_503_remaining > 0 {
-        state.ack_503_remaining -= 1;
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            503,
-            false,
-        );
-        return mock_err_action(503, "MISSION_UNAVAILABLE");
-    }
-    if path == "/internal/v1/worker-missions/acknowledgement" && state.read_ack_503_remaining > 0 {
-        state.read_ack_503_remaining -= 1;
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            503,
-            false,
-        );
+    let pending_503 = match path {
+        "/internal/v1/worker-missions/fetch" => &mut state.fetch_503_remaining,
+        "/internal/v1/worker-missions/acknowledge" => &mut state.ack_503_remaining,
+        "/internal/v1/worker-missions/acknowledgement" => &mut state.read_ack_503_remaining,
+        "/internal/v1/worker-missions/claim-start" => &mut state.claim_503_remaining,
+        "/internal/v1/worker-missions/review-context" => &mut state.review_ctx_503_remaining,
+        "/internal/v1/worker-missions/review-report" => &mut state.review_report_503_remaining,
+        "/internal/v1/worker-missions/review-report/read" => &mut state.review_read_503_remaining,
+        _ => {
+            push_audit(&mut state.audit, path, peer_fp, doc, token, 404, false);
+            return mock_err_action(404, "NOT_FOUND");
+        }
+    };
+    if *pending_503 > 0 {
+        *pending_503 -= 1;
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 503, false);
         return mock_err_action(503, "MISSION_UNAVAILABLE");
     }
 
     let Some(instance_id) = state.peers.get(peer_fp).cloned() else {
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            403,
-            false,
-        );
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 403, false);
         return mock_err_action(403, "MISSION_NOT_ADMITTED");
     };
     if token != Some(state.expected_bearer.as_str()) {
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            403,
-            false,
-        );
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 403, false);
         return mock_err_action(403, "MISSION_NOT_ADMITTED");
     }
 
     let Some(mission_str) = doc.get("mission_id").and_then(Value::as_str) else {
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            400,
-            false,
-        );
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
         return mock_err_action(400, "INVALID_REQUEST");
     };
     let Some(attempt_str) = doc.get("attempt_id").and_then(Value::as_str) else {
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            400,
-            false,
-        );
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
         return mock_err_action(400, "INVALID_REQUEST");
     };
     let (Ok(mission_uuid), Ok(attempt_uuid)) =
         (Uuid::parse_str(mission_str), Uuid::parse_str(attempt_str))
     else {
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            400,
-            false,
-        );
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
         return mock_err_action(400, "INVALID_REQUEST");
     };
 
     let Some(assignment) = state.assignments.get(&mission_uuid).cloned() else {
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            403,
-            false,
-        );
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 403, false);
         return mock_err_action(403, "MISSION_NOT_ADMITTED");
     };
     if assignment.attempt_id != attempt_uuid
@@ -707,14 +777,7 @@ fn process_mock_request(
         || state.withdrawn_missions.contains(&mission_uuid)
         || peer_fp != state.admitted_peer_fp
     {
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            403,
-            false,
-        );
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 403, false);
         return mock_err_action(403, "MISSION_NOT_ADMITTED");
     }
 
@@ -723,15 +786,13 @@ fn process_mock_request(
         .get(&(assignment.workflow.clone(), assignment.revision))
         .cloned()
     else {
-        push_audit(
-            &mut state.audit,
-            path,
-            peer_fp,
-            ack_id_in_req.as_deref(),
-            403,
-            false,
-        );
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 403, false);
         return mock_err_action(403, "MISSION_NOT_ADMITTED");
+    };
+
+    let respond_err = |state: &mut MockAifmState, status: u16, code: &str| {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, status, false);
+        mock_err_action(status, code)
     };
 
     match path {
@@ -739,15 +800,7 @@ fn process_mock_request(
             if doc.get("schema_version").and_then(Value::as_str)
                 != Some("aifm.worker-mission-request.v1")
             {
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    400,
-                    false,
-                );
-                return mock_err_action(400, "INVALID_REQUEST");
+                return respond_err(&mut state, 400, "INVALID_REQUEST");
             }
             let digest_out = if state.tamper_workflow_digest {
                 format!("sha256:{}", "0".repeat(64))
@@ -779,7 +832,7 @@ fn process_mock_request(
                 },
                 "admission_id": assignment.admission_id.hyphenated().to_string(),
             });
-            let body = serde_json::to_vec(&manifest).unwrap();
+            let body = canonical_ascii_json_bytes(&manifest).unwrap();
             let sha_hdr = if state.tamper_manifest_sha {
                 format!("sha256:{}", "f".repeat(64))
             } else {
@@ -788,14 +841,8 @@ fn process_mock_request(
             if state.auto_withdraw_after_fetch.contains(&mission_uuid) {
                 state.withdrawn_missions.insert(mission_uuid);
             }
-            push_audit(
-                &mut state.audit,
-                path,
-                peer_fp,
-                ack_id_in_req.as_deref(),
-                200,
-                false,
-            );
+            state.rotate_bearer_if_configured();
+            push_audit(&mut state.audit, path, peer_fp, doc, token, 200, false);
             MockAction::Send {
                 status: 200,
                 headers: vec![(String::from("X-AIFM-Manifest-SHA256"), sha_hdr)],
@@ -806,39 +853,20 @@ fn process_mock_request(
             if doc.get("schema_version").and_then(Value::as_str)
                 != Some("aifm.worker-acknowledgement-request.v1")
             {
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    400,
-                    false,
-                );
-                return mock_err_action(400, "INVALID_REQUEST");
+                return respond_err(&mut state, 400, "INVALID_REQUEST");
             }
-            let Some(ack_id) = ack_id_in_req.clone() else {
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    400,
-                    false,
-                );
-                return mock_err_action(400, "INVALID_REQUEST");
+            let Some(ack_id) = doc
+                .get("acknowledgement_id")
+                .and_then(Value::as_str)
+                .filter(|s| Uuid::parse_str(s).is_ok())
+                .map(str::to_owned)
+            else {
+                return respond_err(&mut state, 400, "INVALID_REQUEST");
             };
             let Ok(report) = serde_json::from_value::<AppliedWorkflowReport>(
                 doc.get("report").cloned().unwrap_or(Value::Null),
             ) else {
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    400,
-                    false,
-                );
-                return mock_err_action(400, "INVALID_REQUEST");
+                return respond_err(&mut state, 400, "INVALID_REQUEST");
             };
             if report.revision != assignment.revision
                 || report.generation != assignment.generation
@@ -849,15 +877,7 @@ fn process_mock_request(
                 || report.draft_digest != pub_entry.digest
                 || report.normalized_digest != report.content_hash
             {
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    409,
-                    false,
-                );
-                return mock_err_action(409, "ACKNOWLEDGEMENT_CONFLICT");
+                return respond_err(&mut state, 409, "ACKNOWLEDGEMENT_CONFLICT");
             }
 
             if let Some(existing) = state.receipts.get(&mission_uuid).cloned() {
@@ -865,24 +885,10 @@ fn process_mock_request(
                     || existing.worker_report != report
                     || existing.recorded_by_fp != peer_fp
                 {
-                    push_audit(
-                        &mut state.audit,
-                        path,
-                        peer_fp,
-                        ack_id_in_req.as_deref(),
-                        409,
-                        false,
-                    );
-                    return mock_err_action(409, "ACKNOWLEDGEMENT_CONFLICT");
+                    return respond_err(&mut state, 409, "ACKNOWLEDGEMENT_CONFLICT");
                 }
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    200,
-                    false,
-                );
+                state.rotate_bearer_if_configured();
+                push_audit(&mut state.audit, path, peer_fp, doc, token, 200, false);
                 let sha_hdr = prefixed_sha256(&existing.raw_bytes);
                 return MockAction::Send {
                     status: 200,
@@ -893,14 +899,7 @@ fn process_mock_request(
 
             if state.ack_drop_mode == AckDropMode::BeforePersist {
                 state.ack_drop_mode = AckDropMode::None;
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    0,
-                    true,
-                );
+                push_audit(&mut state.audit, path, peer_fp, doc, token, 0, true);
                 return MockAction::DropConnection;
             }
 
@@ -938,7 +937,7 @@ fn process_mock_request(
                 },
                 "worker_report": report,
             });
-            let body = serde_json::to_vec(&receipt_val).unwrap();
+            let body = canonical_ascii_json_bytes(&receipt_val).unwrap();
             let sha_hdr = prefixed_sha256(&body);
             state.receipts.insert(
                 mission_uuid,
@@ -953,24 +952,11 @@ fn process_mock_request(
 
             if state.ack_drop_mode == AckDropMode::AfterPersist {
                 state.ack_drop_mode = AckDropMode::None;
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    200,
-                    true,
-                );
+                push_audit(&mut state.audit, path, peer_fp, doc, token, 200, true);
                 return MockAction::DropConnection;
             }
-            push_audit(
-                &mut state.audit,
-                path,
-                peer_fp,
-                ack_id_in_req.as_deref(),
-                200,
-                false,
-            );
+            state.rotate_bearer_if_configured();
+            push_audit(&mut state.audit, path, peer_fp, doc, token, 200, false);
             MockAction::Send {
                 status: 200,
                 headers: vec![(String::from("X-AIFM-Receipt-SHA256"), sha_hdr)],
@@ -981,49 +967,19 @@ fn process_mock_request(
             if doc.get("schema_version").and_then(Value::as_str)
                 != Some("aifm.worker-acknowledgement-read.v1")
             {
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    400,
-                    false,
-                );
-                return mock_err_action(400, "INVALID_REQUEST");
+                return respond_err(&mut state, 400, "INVALID_REQUEST");
             }
             let Some(existing) = state.receipts.get(&mission_uuid).cloned() else {
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    409,
-                    false,
-                );
-                return mock_err_action(409, "ACKNOWLEDGEMENT_CONFLICT");
+                return respond_err(&mut state, 409, "ACKNOWLEDGEMENT_CONFLICT");
             };
             if existing.recorded_by_fp != peer_fp
                 || existing.recorded_admission_id
                     != assignment.admission_id.hyphenated().to_string()
             {
-                push_audit(
-                    &mut state.audit,
-                    path,
-                    peer_fp,
-                    ack_id_in_req.as_deref(),
-                    403,
-                    false,
-                );
-                return mock_err_action(403, "MISSION_NOT_ADMITTED");
+                return respond_err(&mut state, 403, "MISSION_NOT_ADMITTED");
             }
-            push_audit(
-                &mut state.audit,
-                path,
-                peer_fp,
-                ack_id_in_req.as_deref(),
-                200,
-                false,
-            );
+            state.rotate_bearer_if_configured();
+            push_audit(&mut state.audit, path, peer_fp, doc, token, 200, false);
             let sha_hdr = prefixed_sha256(&existing.raw_bytes);
             MockAction::Send {
                 status: 200,
@@ -1031,7 +987,420 @@ fn process_mock_request(
                 body: existing.raw_bytes,
             }
         }
+        "/internal/v1/worker-missions/claim-start" => {
+            process_mock_claim_start(&mut state, path, peer_fp, token, doc, &assignment)
+        }
+        "/internal/v1/worker-missions/review-context" => process_mock_review_context(
+            &mut state,
+            path,
+            peer_fp,
+            token,
+            doc,
+            &assignment,
+            &pub_entry,
+        ),
+        "/internal/v1/worker-missions/review-report" => process_mock_review_report(
+            &mut state,
+            path,
+            peer_fp,
+            token,
+            doc,
+            &assignment,
+            &pub_entry,
+        ),
+        "/internal/v1/worker-missions/review-report/read" => {
+            process_mock_review_report_read(&mut state, path, peer_fp, token, doc, &assignment)
+        }
         _ => mock_err_action(404, "NOT_FOUND"),
+    }
+}
+
+fn mock_review_context_value(
+    state: &MockAifmState,
+    assignment: &MockAssignment,
+    pub_entry: &MockPublication,
+    claim: &MockStartClaim,
+) -> Value {
+    let target = state
+        .review_targets
+        .get(&assignment.mission_id)
+        .cloned()
+        .unwrap_or_default();
+    let task_digest = if state.tamper_review_task_digest {
+        format!("sha256:{}", "0".repeat(64))
+    } else {
+        target.task.canonical_ascii_digest().unwrap()
+    };
+    json!({
+        "schema_version": SCHEMA_REVIEW_CONTEXT_V1,
+        "mission_id": assignment.mission_id.hyphenated().to_string(),
+        "attempt_id": assignment.attempt_id.hyphenated().to_string(),
+        "run_id": assignment.run_id.hyphenated().to_string(),
+        "generation": assignment.generation,
+        "tenant_id": assignment.tenant_id.hyphenated().to_string(),
+        "project_id": assignment.project_id.hyphenated().to_string(),
+        "installation_id": assignment.installation_id.hyphenated().to_string(),
+        "workflow_id": assignment.workflow,
+        "revision": assignment.revision,
+        "workflow_digest": pub_entry.digest,
+        "policy_digest": assignment.policy_digest,
+        "expires_at": assignment.expires_at,
+        "admission_id": assignment.admission_id.hyphenated().to_string(),
+        "dispatch_operation_id": target.dispatch_operation_id.hyphenated().to_string(),
+        "ticket_ref": target.ticket_ref,
+        "source_commit": target.source_commit,
+        "acknowledgement_id": claim.acknowledgement_id,
+        "claim_id": claim.claim_id,
+        "task": target.task,
+        "task_digest": task_digest,
+    })
+}
+
+fn process_mock_claim_start(
+    state: &mut MockAifmState,
+    path: &str,
+    peer_fp: &str,
+    token: Option<&str>,
+    doc: &Value,
+    assignment: &MockAssignment,
+) -> MockAction {
+    let Some(obj) = doc.as_object() else {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    };
+    if obj.len() != 5
+        || doc.get("schema_version").and_then(Value::as_str)
+            != Some("aifm.worker-start-claim-request.v1")
+    {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    }
+    let (Some(ack_str), Some(claim_str)) = (
+        doc.get("acknowledgement_id").and_then(Value::as_str),
+        doc.get("claim_id").and_then(Value::as_str),
+    ) else {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    };
+    if Uuid::parse_str(ack_str).is_err() || Uuid::parse_str(claim_str).is_err() {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    }
+    let Some(receipt) = state.receipts.get(&assignment.mission_id).cloned() else {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 409, false);
+        return mock_err_action(409, "ACKNOWLEDGEMENT_CONFLICT");
+    };
+    if receipt.acknowledgement_id != ack_str {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 409, false);
+        return mock_err_action(409, "ACKNOWLEDGEMENT_CONFLICT");
+    }
+    if receipt.recorded_by_fp != peer_fp
+        || receipt.recorded_admission_id != assignment.admission_id.hyphenated().to_string()
+    {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 403, false);
+        return mock_err_action(403, "MISSION_NOT_ADMITTED");
+    }
+    if state
+        .start_claims
+        .values()
+        .any(|c| c.claim_id == claim_str && c.mission_id != assignment.mission_id)
+    {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 409, false);
+        return mock_err_action(409, ERR_START_CLAIM_CONFLICT);
+    }
+    if state.claim_drop_mode == AckDropMode::BeforePersist {
+        state.claim_drop_mode = AckDropMode::None;
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 0, true);
+        return MockAction::DropConnection;
+    }
+
+    let disposition = if let Some(existing) = state.start_claims.get(&assignment.mission_id) {
+        if existing.acknowledgement_id != ack_str || existing.claim_id != claim_str {
+            push_audit(&mut state.audit, path, peer_fp, doc, token, 409, false);
+            return mock_err_action(409, ERR_START_CLAIM_CONFLICT);
+        }
+        "already_consumed"
+    } else {
+        state.start_claims.insert(
+            assignment.mission_id,
+            MockStartClaim {
+                mission_id: assignment.mission_id,
+                acknowledgement_id: ack_str.to_owned(),
+                claim_id: claim_str.to_owned(),
+                recorded_by_fp: peer_fp.to_owned(),
+                recorded_admission_id: assignment.admission_id.hyphenated().to_string(),
+            },
+        );
+        "emit_once"
+    };
+
+    let resp_val = json!({
+        "schema_version": SCHEMA_START_CLAIM_V1,
+        "mission_id": assignment.mission_id.hyphenated().to_string(),
+        "attempt_id": assignment.attempt_id.hyphenated().to_string(),
+        "acknowledgement_id": ack_str,
+        "claim_id": claim_str,
+        "disposition": disposition,
+    });
+    let body = canonical_ascii_json_bytes(&resp_val).unwrap();
+    let sha_hdr = prefixed_sha256(&body);
+    if state.claim_drop_mode == AckDropMode::AfterPersist {
+        state.claim_drop_mode = AckDropMode::None;
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 200, true);
+        return MockAction::DropConnection;
+    }
+    state.rotate_bearer_if_configured();
+    push_audit(&mut state.audit, path, peer_fp, doc, token, 200, false);
+    MockAction::Send {
+        status: 200,
+        headers: vec![(String::from("X-AIFM-Receipt-SHA256"), sha_hdr)],
+        body,
+    }
+}
+
+fn require_valid_claim_for_review(
+    state: &MockAifmState,
+    assignment: &MockAssignment,
+    peer_fp: &str,
+) -> Result<MockStartClaim, (u16, &'static str)> {
+    let Some(claim) = state.start_claims.get(&assignment.mission_id).cloned() else {
+        return Err((409, ERR_REVIEW_REPORT_NOT_RECORDED));
+    };
+    if claim.recorded_by_fp != peer_fp
+        || claim.recorded_admission_id != assignment.admission_id.hyphenated().to_string()
+    {
+        return Err((403, "MISSION_NOT_ADMITTED"));
+    }
+    Ok(claim)
+}
+
+fn process_mock_review_context(
+    state: &mut MockAifmState,
+    path: &str,
+    peer_fp: &str,
+    token: Option<&str>,
+    doc: &Value,
+    assignment: &MockAssignment,
+    pub_entry: &MockPublication,
+) -> MockAction {
+    if doc.as_object().map_or(0, Map::len) != 3
+        || doc.get("schema_version").and_then(Value::as_str)
+            != Some("aifm.worker-review-context-request.v1")
+    {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    }
+    let claim = match require_valid_claim_for_review(state, assignment, peer_fp) {
+        Ok(c) => c,
+        Err((status, code)) => {
+            push_audit(&mut state.audit, path, peer_fp, doc, token, status, false);
+            return mock_err_action(status, code);
+        }
+    };
+    let ctx_val = mock_review_context_value(state, assignment, pub_entry, &claim);
+    let body = canonical_ascii_json_bytes(&ctx_val).unwrap();
+    let sha_hdr = prefixed_sha256(&body);
+    state.rotate_bearer_if_configured();
+    push_audit(&mut state.audit, path, peer_fp, doc, token, 200, false);
+    MockAction::Send {
+        status: 200,
+        headers: vec![(String::from("X-AIFM-Receipt-SHA256"), sha_hdr)],
+        body,
+    }
+}
+
+fn process_mock_review_report(
+    state: &mut MockAifmState,
+    path: &str,
+    peer_fp: &str,
+    token: Option<&str>,
+    doc: &Value,
+    assignment: &MockAssignment,
+    pub_entry: &MockPublication,
+) -> MockAction {
+    if doc.as_object().map_or(0, Map::len) != 9
+        || doc.get("schema_version").and_then(Value::as_str)
+            != Some("aifm.worker-review-report-request.v1")
+    {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    }
+    let (
+        Some(ack_id),
+        Some(claim_id),
+        Some(report_id),
+        Some(ticket_ref),
+        Some(source_commit),
+        Some(report_markdown),
+    ) = (
+        doc.get("acknowledgement_id").and_then(Value::as_str),
+        doc.get("claim_id").and_then(Value::as_str),
+        doc.get("report_id").and_then(Value::as_str),
+        doc.get("ticket_ref").and_then(Value::as_str),
+        doc.get("source_commit").and_then(Value::as_str),
+        doc.get("report_markdown").and_then(Value::as_str),
+    )
+    else {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    };
+    if Uuid::parse_str(ack_id).is_err()
+        || Uuid::parse_str(claim_id).is_err()
+        || Uuid::parse_str(report_id).is_err()
+        || validate_ticket_ref(ticket_ref).is_err()
+        || validate_git_revision_40(source_commit).is_err()
+        || validate_report_markdown(report_markdown).is_err()
+    {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    }
+
+    let claim = match require_valid_claim_for_review(state, assignment, peer_fp) {
+        Ok(c) => c,
+        Err((status, code)) => {
+            push_audit(&mut state.audit, path, peer_fp, doc, token, status, false);
+            return mock_err_action(status, code);
+        }
+    };
+    let target = state
+        .review_targets
+        .get(&assignment.mission_id)
+        .cloned()
+        .unwrap_or_default();
+    if ack_id != claim.acknowledgement_id
+        || claim_id != claim.claim_id
+        || ticket_ref != target.ticket_ref
+        || source_commit != target.source_commit
+    {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 409, false);
+        return mock_err_action(409, ERR_REVIEW_REPORT_CONFLICT);
+    }
+
+    if let Some(existing) = state.review_reports.get(&assignment.mission_id).cloned() {
+        if existing.report_id != report_id
+            || existing.acknowledgement_id != ack_id
+            || existing.claim_id != claim_id
+            || existing.ticket_ref != ticket_ref
+            || existing.source_commit != source_commit
+            || existing.report_markdown != report_markdown
+        {
+            push_audit(&mut state.audit, path, peer_fp, doc, token, 409, false);
+            return mock_err_action(409, ERR_REVIEW_REPORT_CONFLICT);
+        }
+        state.rotate_bearer_if_configured();
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 200, false);
+        let sha_hdr = prefixed_sha256(&existing.raw_bytes);
+        return MockAction::Send {
+            status: 200,
+            headers: vec![(String::from("X-AIFM-Receipt-SHA256"), sha_hdr)],
+            body: existing.raw_bytes,
+        };
+    }
+
+    if state.review_drop_mode == AckDropMode::BeforePersist {
+        state.review_drop_mode = AckDropMode::None;
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 0, true);
+        return MockAction::DropConnection;
+    }
+
+    let ctx_val = mock_review_context_value(state, assignment, pub_entry, &claim);
+    let receipt_val = json!({
+        "schema_version": SCHEMA_REVIEW_REPORT_V1,
+        "status": STATUS_WORKER_REVIEW_RECORDED,
+        "context": ctx_val,
+        "acknowledgement_id": ack_id,
+        "claim_id": claim_id,
+        "report_id": report_id,
+        "step_id": assignment.mission_id.hyphenated().to_string(),
+        "report_markdown": report_markdown,
+    });
+    let body = canonical_ascii_json_bytes(&receipt_val).unwrap();
+    let sha_hdr = prefixed_sha256(&body);
+    state.review_reports.insert(
+        assignment.mission_id,
+        StoredMockReviewReport {
+            acknowledgement_id: ack_id.to_owned(),
+            claim_id: claim_id.to_owned(),
+            report_id: report_id.to_owned(),
+            ticket_ref: ticket_ref.to_owned(),
+            source_commit: source_commit.to_owned(),
+            report_markdown: report_markdown.to_owned(),
+            raw_bytes: body.clone(),
+        },
+    );
+
+    if state.review_drop_mode == AckDropMode::AfterPersist {
+        state.review_drop_mode = AckDropMode::None;
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 200, true);
+        return MockAction::DropConnection;
+    }
+    state.rotate_bearer_if_configured();
+    push_audit(&mut state.audit, path, peer_fp, doc, token, 200, false);
+    MockAction::Send {
+        status: 200,
+        headers: vec![(String::from("X-AIFM-Receipt-SHA256"), sha_hdr)],
+        body,
+    }
+}
+
+fn process_mock_review_report_read(
+    state: &mut MockAifmState,
+    path: &str,
+    peer_fp: &str,
+    token: Option<&str>,
+    doc: &Value,
+    assignment: &MockAssignment,
+) -> MockAction {
+    if doc.as_object().map_or(0, Map::len) != 6
+        || doc.get("schema_version").and_then(Value::as_str)
+            != Some("aifm.worker-review-report-read.v1")
+    {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    }
+    let (Some(ack_id), Some(claim_id), Some(report_id)) = (
+        doc.get("acknowledgement_id").and_then(Value::as_str),
+        doc.get("claim_id").and_then(Value::as_str),
+        doc.get("report_id").and_then(Value::as_str),
+    ) else {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    };
+    if Uuid::parse_str(ack_id).is_err()
+        || Uuid::parse_str(claim_id).is_err()
+        || Uuid::parse_str(report_id).is_err()
+    {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 400, false);
+        return mock_err_action(400, "INVALID_REQUEST");
+    }
+
+    let claim = match require_valid_claim_for_review(state, assignment, peer_fp) {
+        Ok(c) => c,
+        Err((status, code)) => {
+            push_audit(&mut state.audit, path, peer_fp, doc, token, status, false);
+            return mock_err_action(status, code);
+        }
+    };
+    if ack_id != claim.acknowledgement_id || claim_id != claim.claim_id {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 409, false);
+        return mock_err_action(409, ERR_REVIEW_REPORT_CONFLICT);
+    }
+    let Some(stored) = state.review_reports.get(&assignment.mission_id).cloned() else {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 409, false);
+        return mock_err_action(409, ERR_REVIEW_REPORT_NOT_RECORDED);
+    };
+    if stored.report_id != report_id {
+        push_audit(&mut state.audit, path, peer_fp, doc, token, 409, false);
+        return mock_err_action(409, ERR_REVIEW_REPORT_CONFLICT);
+    }
+
+    state.rotate_bearer_if_configured();
+    push_audit(&mut state.audit, path, peer_fp, doc, token, 200, false);
+    let sha_hdr = prefixed_sha256(&stored.raw_bytes);
+    MockAction::Send {
+        status: 200,
+        headers: vec![(String::from("X-AIFM-Receipt-SHA256"), sha_hdr)],
+        body: stored.raw_bytes,
     }
 }
 
@@ -2115,16 +2484,19 @@ async fn t_g0010_10_pre_commit_drop_and_acknowledgement_503_recovery() {
         .unwrap();
 
     // C) Garde d'échéance sur /acknowledgement 503 : si clock_now + Retry-After >= expires_at, échec immédiat sans dormir.
+    // Le daemon est démarré AVANT de capturer `now` et le mock utilise `clock_override = Some(now)` afin
+    // qu'un démarrage macOS > 1s n'expire pas la mission en 403 avant d'atteindre /acknowledgement 503.
+    let (data_c, rdv_c, daemon_c, _cc) = start_in_proc_daemon().await;
     let now = unix_now_secs();
     let c = default_assignment(12, now + 1);
     {
         let mut st = mock.state.lock().unwrap();
         st.assign(c.clone());
         st.audit.clear();
+        st.clock_override = Some(now);
         st.ack_drop_mode = AckDropMode::AfterPersist;
         st.read_ack_503_remaining = 2;
     }
-    let (data_c, rdv_c, daemon_c, _cc) = start_in_proc_daemon().await;
     let cfg_c = config_for(&pki, mock.base_url(), &c, rdv_c.path(), data_c.path(), None);
     let started_at = Instant::now();
     let err_c = run_worker_bootstrap_with_options(
@@ -2137,6 +2509,16 @@ async fn t_g0010_10_pre_commit_drop_and_acknowledgement_503_recovery() {
     )
     .await
     .unwrap_err();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.clock_override = None;
+        assert!(
+            st.audit.iter().any(
+                |e| e.path == "/internal/v1/worker-missions/acknowledgement" && e.status == 503
+            ),
+            "la garde d'échéance doit observer le 503 sur /acknowledgement"
+        );
+    }
     assert!(started_at.elapsed() < Duration::from_secs(1));
     assert!(matches!(
         err_c,
@@ -2420,4 +2802,1097 @@ async fn t_g0010_cli_binary_entrypoint_abc_v7_and_v8_pinning() {
         .unwrap();
     assert!(stop_conflict.status.success());
     assert!(daemon_conflict.wait().unwrap().success());
+}
+
+fn setup_projected_bearer_token(initial: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = local_test_dir("g0010-projected-tok").unwrap();
+    std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    let rev1 = dir.path().join("..rev_rot_0");
+    std::fs::create_dir_all(&rev1).unwrap();
+    std::fs::set_permissions(&rev1, PermissionsExt::from_mode(0o700)).unwrap();
+    let tok1 = rev1.join("token");
+    std::fs::write(&tok1, format!("{initial}\n")).unwrap();
+    std::fs::set_permissions(&tok1, PermissionsExt::from_mode(0o400)).unwrap();
+    std::os::unix::fs::symlink("..rev_rot_0", dir.path().join("..data")).unwrap();
+    let projected = dir.path().join("bearer-token");
+    std::os::unix::fs::symlink("..data/token", &projected).unwrap();
+    (dir, projected)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_g0010_12_bearer_token_rotation_between_fetch_ack_and_claim_start() {
+    let pki = PkiMaterial::generate();
+    let (tok_dir, projected_tok) = setup_projected_bearer_token("tok-1");
+    let mock = MockAifmServer::start(&pki).await;
+    let a = default_assignment(14, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.publish("abc", 7, FIXTURE_ABC_V7_CONTENT.as_bytes());
+        st.assign(a.clone());
+        st.expected_bearer = String::from("tok-1");
+        st.token_rotation = Some(MockTokenRotation {
+            token_dir: tok_dir.path().to_path_buf(),
+            next_tokens: vec![
+                String::from("tok-2"),
+                String::from("tok-3"),
+                String::from("tok-4"),
+                String::from("tok-5"),
+            ],
+            step: 0,
+        });
+    }
+
+    let (data, rdv, daemon, _client) = start_in_proc_daemon().await;
+    let state_dir = local_test_dir("g0010-rot-state").unwrap();
+    let state_file = state_dir.path().join("bootstrap-state.json");
+    let mut cfg = config_for(
+        &pki,
+        mock.base_url(),
+        &a,
+        rdv.path(),
+        data.path(),
+        Some(state_file),
+    );
+    cfg.bearer_token_path = Some(projected_tok);
+
+    let outcome = run_worker_pipeline_with_options(
+        &cfg,
+        ReviewRunOptions::default(),
+        |ctx| {
+            Ok(ReviewReportInput {
+                source_commit: ctx.source_commit.clone(),
+                report_markdown: String::from("# Rotation OK\nRapport post-rotation."),
+            })
+        },
+        unix_now_secs,
+    )
+    .await
+    .expect("pipeline complet avec rotation de jeton entre chaque POST");
+    assert_eq!(outcome.status, "completed");
+
+    let tokens_seen: Vec<(String, String)> = {
+        let st = mock.state.lock().unwrap();
+        st.audit
+            .iter()
+            .filter(|e| e.status == 200)
+            .map(|e| (e.path.clone(), e.bearer_token.clone().unwrap_or_default()))
+            .collect()
+    };
+    assert_eq!(
+        tokens_seen,
+        vec![
+            (
+                String::from("/internal/v1/worker-missions/fetch"),
+                String::from("tok-1")
+            ),
+            (
+                String::from("/internal/v1/worker-missions/acknowledge"),
+                String::from("tok-2")
+            ),
+            (
+                String::from("/internal/v1/worker-missions/claim-start"),
+                String::from("tok-3")
+            ),
+            (
+                String::from("/internal/v1/worker-missions/review-context"),
+                String::from("tok-4")
+            ),
+            (
+                String::from("/internal/v1/worker-missions/review-report"),
+                String::from("tok-5")
+            ),
+        ]
+    );
+
+    daemon.shutdown_graceful("rotation done").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_g0010_13_claim_start_emit_once_pins_abc_7_after_abc_8_and_single_run() {
+    let pki = PkiMaterial::generate();
+    let mock = MockAifmServer::start(&pki).await;
+    let a7 = default_assignment(15, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.publish("abc", 7, FIXTURE_ABC_V7_CONTENT.as_bytes());
+        st.assign(a7.clone());
+    }
+
+    let (data, rdv, daemon, _client) = start_in_proc_daemon().await;
+    let state_dir = local_test_dir("g0010-claim-pin").unwrap();
+    let state_file = state_dir.path().join("state.json");
+    let cfg = config_for(
+        &pki,
+        mock.base_url(),
+        &a7,
+        rdv.path(),
+        data.path(),
+        Some(state_file.clone()),
+    );
+
+    // 1. Tranche 1 bootstrap abc@7 -> 0 run métier.
+    let boot = run_worker_bootstrap_with_options(&cfg, BootstrapOptions::default(), unix_now_secs)
+        .await
+        .expect("bootstrap abc@7");
+    assert_eq!(boot.business_runs_started, 0);
+    assert_eq!(count_sqlite_rows(data.path()), (1, 1, 1, 0, 0));
+
+    // 2. Publier abc@8 local v2 sur le même daemon AVANT claim-start de a7.
+    let a8 = MockAssignment {
+        mission_id: Uuid::from_u128(0xA1F0_0000_0000_0000_0000_0000_0000_0F88),
+        attempt_id: Uuid::from_u128(0x2222_2222_2222_4222_8222_2222_2222_0F88),
+        run_id: Uuid::from_u128(0x0000_0003_ABCD_4ABC_8123_0000_0000_0F88),
+        revision: 8,
+        admission_id: Uuid::from_u128(0x4444_4444_4444_4444_8444_4444_4444_0F88),
+        ..a7.clone()
+    };
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.publish("abc", 8, FIXTURE_ABC_V8_LOCAL_V2_CONTENT.as_bytes());
+        st.assign(a8.clone());
+    }
+    let cfg_v8 = config_for(&pki, mock.base_url(), &a8, rdv.path(), data.path(), None);
+    let boot_v8 =
+        run_worker_bootstrap_with_options(&cfg_v8, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .expect("bootstrap abc@8");
+    assert_eq!(boot_v8.pinned_workflow.local_version, 2);
+    assert_eq!(count_sqlite_rows(data.path()), (1, 2, 2, 0, 0));
+
+    // 3. claim-start sur a7 -> emit_once + unique CreateRun/StartRun épinglé sur abc@7 (v1).
+    let claimed =
+        run_worker_claim_start_with_options(&cfg, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .expect("claim-start abc@7 doit démarrer exactement 1 run v1");
+    assert_eq!(claimed.disposition, StartClaimDisposition::EmitOnce);
+    assert_eq!(claimed.business_runs_started, 1);
+    assert_eq!(claimed.aifm_revision, 7);
+    assert_eq!(claimed.pinned_workflow.local_version, 1);
+    assert_eq!(
+        claimed.pinned_workflow.workflow_version_id,
+        boot.pinned_workflow.workflow_version_id
+    );
+    assert_eq!(
+        claimed.definition_hash.as_prefixed_str(),
+        EXPECTED_ABC_V7_NORMALIZED_DIGEST
+    );
+    assert_eq!(claimed.local_run_state, "failed");
+
+    let (_p, _d, _v, runs, actions) = count_sqlite_rows(data.path());
+    assert_eq!(runs, 1);
+    assert!(actions <= 1);
+    let db = Connection::open_with_flags(
+        data.path().join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (model_calls_count, invocations): (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM model_calls), (SELECT count(*) FROM invocations)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((model_calls_count, invocations), (0, 0));
+
+    // 4. Relancer claim-start alors que le journal est `finished` -> refuse immédiatement sans hit /claim-start.
+    {
+        mock.state.lock().unwrap().audit.clear();
+    }
+    let second =
+        run_worker_claim_start_with_options(&cfg, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .unwrap_err();
+    assert!(matches!(
+        second,
+        BootstrapError::UncertainStartState { ref stage, .. } if stage == "finished"
+    ));
+    {
+        let st = mock.state.lock().unwrap();
+        assert_eq!(
+            st.audit
+                .iter()
+                .filter(|e| e.path == "/internal/v1/worker-missions/claim-start")
+                .count(),
+            0
+        );
+    }
+    assert_eq!(count_sqlite_rows(data.path()).3, 1);
+
+    daemon
+        .shutdown_graceful("claim-start pin done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_g0010_14_claim_start_already_consumed_conflict_expiry_and_crash_states() {
+    let pki = PkiMaterial::generate();
+    let mock = MockAifmServer::start(&pki).await;
+
+    // A) already_consumed sur réessai avec copie de journal pré-claim (0 second départ métier).
+    let a1 = default_assignment(16, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.publish("abc", 7, FIXTURE_ABC_V7_CONTENT.as_bytes());
+        st.assign(a1.clone());
+    }
+    let (data_a1, rdv_a1, daemon_a1, _c1) = start_in_proc_daemon().await;
+    let state_dir = local_test_dir("g0010-claim-guards").unwrap();
+    let state_a1 = state_dir.path().join("state-a1.json");
+    let cfg_a1 = config_for(
+        &pki,
+        mock.base_url(),
+        &a1,
+        rdv_a1.path(),
+        data_a1.path(),
+        Some(state_a1.clone()),
+    );
+    run_worker_bootstrap_with_options(&cfg_a1, BootstrapOptions::default(), unix_now_secs)
+        .await
+        .unwrap();
+    let saved_ack_confirmed = std::fs::read(&state_a1).unwrap();
+    let out_once =
+        run_worker_claim_start_with_options(&cfg_a1, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .unwrap();
+    assert_eq!(out_once.business_runs_started, 1);
+
+    // Copier l'état AckConfirmed sur un autre fichier pour simuler une perte locale pré-commit après emit_once.
+    let state_a1_replay = state_dir.path().join("state-a1-replay.json");
+    std::fs::write(&state_a1_replay, &saved_ack_confirmed).unwrap();
+    std::fs::set_permissions(&state_a1_replay, PermissionsExt::from_mode(0o600)).unwrap();
+    let cfg_a1_replay = config_for(
+        &pki,
+        mock.base_url(),
+        &a1,
+        rdv_a1.path(),
+        data_a1.path(),
+        Some(state_a1_replay),
+    );
+    let err_consumed = run_worker_claim_start_with_options(
+        &cfg_a1_replay,
+        BootstrapOptions::default(),
+        unix_now_secs,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err_consumed,
+        BootstrapError::UncertainStartState { ref stage, .. } if stage == "claiming"
+    ));
+    assert_eq!(count_sqlite_rows(data_a1.path()).3, 1);
+
+    // B) 409 START_CLAIM_CONFLICT -> 0 départ métier.
+    let a_conflict = default_assignment(17, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_conflict.clone());
+    }
+    let (data_b, rdv_b, daemon_b, _cb) = start_in_proc_daemon().await;
+    let state_b = state_dir.path().join("state-b.json");
+    let cfg_b = config_for(
+        &pki,
+        mock.base_url(),
+        &a_conflict,
+        rdv_b.path(),
+        data_b.path(),
+        Some(state_b.clone()),
+    );
+    let boot_b =
+        run_worker_bootstrap_with_options(&cfg_b, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .unwrap();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.start_claims.insert(
+            a_conflict.mission_id,
+            MockStartClaim {
+                mission_id: a_conflict.mission_id,
+                acknowledgement_id: boot_b
+                    .acknowledgement
+                    .acknowledgement_id
+                    .hyphenated()
+                    .to_string(),
+                claim_id: Uuid::from_u128(0x9999_8888_7777).hyphenated().to_string(),
+                recorded_by_fp: pki.pod_one_fp.clone(),
+                recorded_admission_id: a_conflict.admission_id.hyphenated().to_string(),
+            },
+        );
+    }
+    let err_409 =
+        run_worker_claim_start_with_options(&cfg_b, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .unwrap_err();
+    assert!(matches!(
+        err_409,
+        BootstrapError::AifmConflict {
+            status: 409,
+            ref code,
+            ..
+        } if code == ERR_START_CLAIM_CONFLICT
+    ));
+    assert_eq!(count_sqlite_rows(data_b.path()).3, 0);
+
+    // C) Expiration juste après emit_once avant CreateRun/StartRun -> UncertainStartState, 0 départ métier.
+    let base_now = unix_now_secs();
+    let a_exp = default_assignment(18, base_now + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_exp.clone());
+    }
+    let (data_c, rdv_c, daemon_c, _cc) = start_in_proc_daemon().await;
+    let state_c = state_dir.path().join("state-c.json");
+    let cfg_c = config_for(
+        &pki,
+        mock.base_url(),
+        &a_exp,
+        rdv_c.path(),
+        data_c.path(),
+        Some(state_c.clone()),
+    );
+    run_worker_bootstrap_with_options(&cfg_c, BootstrapOptions::default(), move || base_now)
+        .await
+        .unwrap();
+    let mock_state_ref = Arc::clone(&mock.state);
+    let mission_exp = a_exp.mission_id;
+    let err_exp =
+        run_worker_claim_start_with_options(&cfg_c, BootstrapOptions::default(), move || {
+            if mock_state_ref
+                .lock()
+                .unwrap()
+                .start_claims
+                .contains_key(&mission_exp)
+            {
+                a_exp.expires_at
+            } else {
+                base_now
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_exp,
+        BootstrapError::UncertainStartState { ref stage, .. } if stage == "claiming"
+    ));
+    assert_eq!(count_sqlite_rows(data_c.path()).3, 0);
+
+    // D) Divergence relecture fraîche vs rapport acquitté AVANT /claim-start -> 0 hit /claim-start, 0 départ.
+    let a_div = default_assignment(19, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_div.clone());
+    }
+    let (data_d, rdv_d, daemon_d, _cd) = start_in_proc_daemon().await;
+    let state_d = state_dir.path().join("state-d.json");
+    let cfg_d = config_for(
+        &pki,
+        mock.base_url(),
+        &a_div,
+        rdv_d.path(),
+        data_d.path(),
+        Some(state_d.clone()),
+    );
+    run_worker_bootstrap_with_options(&cfg_d, BootstrapOptions::default(), unix_now_secs)
+        .await
+        .unwrap();
+    let mut sv_div: Value = serde_json::from_slice(&std::fs::read(&state_d).unwrap()).unwrap();
+    sv_div["report"]["normalized_digest"] = Value::String(format!("sha256:{}", "0".repeat(64)));
+    std::fs::write(&state_d, serde_json::to_vec_pretty(&sv_div).unwrap()).unwrap();
+    std::fs::set_permissions(&state_d, PermissionsExt::from_mode(0o600)).unwrap();
+    {
+        mock.state.lock().unwrap().audit.clear();
+    }
+    let err_div =
+        run_worker_claim_start_with_options(&cfg_d, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .unwrap_err();
+    assert!(matches!(err_div, BootstrapError::IntegrityViolation { .. }));
+    {
+        let st = mock.state.lock().unwrap();
+        assert_eq!(
+            st.audit
+                .iter()
+                .filter(|e| e.path == "/internal/v1/worker-missions/claim-start")
+                .count(),
+            0
+        );
+    }
+    assert_eq!(count_sqlite_rows(data_d.path()).3, 0);
+
+    // E) Crash en `claiming`, `starting` et perte TCP AfterPersist sur /claim-start -> UncertainStartState, 0 départ.
+    for crash_stage in ["claiming", "starting"] {
+        let mut sv_crash: Value = serde_json::from_slice(&saved_ack_confirmed).unwrap();
+        sv_crash["stage"] = json!(crash_stage);
+        let crash_path = state_dir.path().join(format!("crash-{crash_stage}.json"));
+        std::fs::write(&crash_path, serde_json::to_vec_pretty(&sv_crash).unwrap()).unwrap();
+        std::fs::set_permissions(&crash_path, PermissionsExt::from_mode(0o600)).unwrap();
+        let cfg_crash = config_for(
+            &pki,
+            mock.base_url(),
+            &a1,
+            rdv_d.path(),
+            data_d.path(),
+            Some(crash_path),
+        );
+        let err_crash = run_worker_claim_start_with_options(
+            &cfg_crash,
+            BootstrapOptions::default(),
+            unix_now_secs,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err_crash,
+            BootstrapError::UncertainStartState { ref stage, .. } if stage == crash_stage
+        ));
+    }
+
+    let a_drop = default_assignment(190, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_drop.clone());
+        st.claim_drop_mode = AckDropMode::AfterPersist;
+    }
+    let (data_e, rdv_e, daemon_e, _ce) = start_in_proc_daemon().await;
+    let state_e = state_dir.path().join("state-e.json");
+    let cfg_e = config_for(
+        &pki,
+        mock.base_url(),
+        &a_drop,
+        rdv_e.path(),
+        data_e.path(),
+        Some(state_e),
+    );
+    let err_drop =
+        run_worker_claim_start_with_options(&cfg_e, BootstrapOptions::default(), unix_now_secs)
+            .await
+            .unwrap_err();
+    assert!(matches!(
+        err_drop,
+        BootstrapError::UncertainStartState { ref stage, .. } if stage == "claiming"
+    ));
+    assert_eq!(count_sqlite_rows(data_e.path()).3, 0);
+
+    daemon_a1.shutdown_graceful("a1 done").await.unwrap();
+    daemon_b.shutdown_graceful("b done").await.unwrap();
+    daemon_c.shutdown_graceful("c done").await.unwrap();
+    daemon_d.shutdown_graceful("d done").await.unwrap();
+    daemon_e.shutdown_graceful("e done").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_g0010_15_review_pipeline_drop_recovery_and_conflicts() {
+    let pki = PkiMaterial::generate();
+    let mock = MockAifmServer::start(&pki).await;
+    let state_dir = local_test_dir("g0010-review-e2e").unwrap();
+
+    // A) Falsification task_digest refusée avant callback (0 appel), puis parcours nominal complet.
+    let a_nom = default_assignment(200, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.publish("abc", 7, FIXTURE_ABC_V7_CONTENT.as_bytes());
+        st.assign(a_nom.clone());
+        st.tamper_review_task_digest = true;
+    }
+    let (data_a, rdv_a, daemon_a, _ca) = start_in_proc_daemon().await;
+    let cfg_a = config_for(
+        &pki,
+        mock.base_url(),
+        &a_nom,
+        rdv_a.path(),
+        data_a.path(),
+        Some(state_dir.path().join("nom-state.json")),
+    );
+    let calls_bad = Arc::new(AtomicUsize::new(0));
+    let calls_bad_ref = Arc::clone(&calls_bad);
+    let err_bad_digest = run_worker_pipeline_with_options(
+        &cfg_a,
+        ReviewRunOptions {
+            review_journal_path: Some(state_dir.path().join("bad-digest-review.json")),
+            ..ReviewRunOptions::default()
+        },
+        move |ctx| {
+            calls_bad_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(ReviewReportInput {
+                source_commit: ctx.source_commit.clone(),
+                report_markdown: String::from("# Ne doit pas être appelé"),
+            })
+        },
+        unix_now_secs,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err_bad_digest,
+        BootstrapError::IntegrityViolation { .. }
+    ));
+    assert_eq!(calls_bad.load(Ordering::SeqCst), 0);
+
+    // Maintenant la reprise de la phase revue seule (`run_worker_review_after_claim_with_options`) réussit sans relancer de run.
+    {
+        mock.state.lock().unwrap().tamper_review_task_digest = false;
+    }
+    let after_claim_out = run_worker_review_after_claim_with_options(
+        &cfg_a,
+        ReviewRunOptions {
+            review_journal_path: Some(state_dir.path().join("bad-digest-review.json")),
+            ..ReviewRunOptions::default()
+        },
+        move |ctx| {
+            Ok(ReviewReportInput {
+                source_commit: ctx.source_commit.clone(),
+                report_markdown: String::from("# Revue après claim\nOK."),
+            })
+        },
+        unix_now_secs,
+    )
+    .await
+    .expect("run_worker_review_after_claim doit réussir après correction digest");
+    assert_eq!(
+        after_claim_out.review_receipt.status,
+        "WORKER_REVIEW_RECORDED"
+    );
+    assert_eq!(count_sqlite_rows(data_a.path()).3, 1);
+
+    // Et un pipeline complet nominal `run_worker_pipeline_with_options` sur daemon vierge.
+    let a_ok = default_assignment(201, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_ok.clone());
+    }
+    let (data_ok, rdv_ok, daemon_ok, _cok) = start_in_proc_daemon().await;
+    let state_ok = state_dir.path().join("ok-state.json");
+    let review_ok = state_dir.path().join("ok-review.json");
+    let cfg_ok = config_for(
+        &pki,
+        mock.base_url(),
+        &a_ok,
+        rdv_ok.path(),
+        data_ok.path(),
+        Some(state_ok),
+    );
+    let calls_ok = Arc::new(AtomicUsize::new(0));
+    let calls_ok_ref = Arc::clone(&calls_ok);
+    let ok_out = run_worker_pipeline_with_options(
+        &cfg_ok,
+        ReviewRunOptions {
+            review_journal_path: Some(review_ok.clone()),
+            ..ReviewRunOptions::default()
+        },
+        move |ctx| {
+            calls_ok_ref.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(ctx.ticket_ref, "AIFM-023");
+            Ok(ReviewReportInput {
+                source_commit: ctx.source_commit.clone(),
+                report_markdown: String::from("# Revue OK\nTout vérifié."),
+            })
+        },
+        unix_now_secs,
+    )
+    .await
+    .expect("pipeline nominal complet");
+    assert_eq!(ok_out.status, "completed");
+    assert!(!ok_out.recovered_via_read);
+    assert_eq!(calls_ok.load(Ordering::SeqCst), 1);
+    assert_eq!(ok_out.review_receipt.status, "WORKER_REVIEW_RECORDED");
+    assert_eq!(
+        review_ok.metadata().unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+
+    // B) Perte de réponse AfterPersist sur /review-report -> auto-réconciliation /review-report/read sans réexécuter review_fn.
+    let a_after = default_assignment(202, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_after.clone());
+        st.review_drop_mode = AckDropMode::AfterPersist;
+    }
+    let (data_b, rdv_b, daemon_b, _cb) = start_in_proc_daemon().await;
+    let cfg_b = config_for(
+        &pki,
+        mock.base_url(),
+        &a_after,
+        rdv_b.path(),
+        data_b.path(),
+        Some(state_dir.path().join("after-state.json")),
+    );
+    let calls_after = Arc::new(AtomicUsize::new(0));
+    let calls_after_ref = Arc::clone(&calls_after);
+    let after_out = run_worker_pipeline_with_options(
+        &cfg_b,
+        ReviewRunOptions::default(),
+        move |ctx| {
+            calls_after_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(ReviewReportInput {
+                source_commit: ctx.source_commit.clone(),
+                report_markdown: String::from("# AfterPersist\nRéconcilié automatiquement."),
+            })
+        },
+        unix_now_secs,
+    )
+    .await
+    .expect("AfterPersist doit se réconcilier par /review-report/read");
+    assert!(after_out.recovered_via_read);
+    assert_eq!(calls_after.load(Ordering::SeqCst), 1);
+
+    // C) Perte BeforePersist sur /review-report -> UncertainStartState(submitting), puis resume_worker_review_with_options
+    //    sonde /review-report/read (409 REVIEW_REPORT_NOT_RECORDED) puis réémet /review-report sans ré-exécuter review_fn.
+    let a_before = default_assignment(203, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_before.clone());
+        st.review_drop_mode = AckDropMode::BeforePersist;
+        st.audit.clear();
+    }
+    let (data_c, rdv_c, daemon_c, _cc) = start_in_proc_daemon().await;
+    let state_c = state_dir.path().join("before-state.json");
+    let cfg_c = config_for(
+        &pki,
+        mock.base_url(),
+        &a_before,
+        rdv_c.path(),
+        data_c.path(),
+        Some(state_c),
+    );
+    let calls_before = Arc::new(AtomicUsize::new(0));
+    let calls_before_ref = Arc::clone(&calls_before);
+    let err_before = run_worker_pipeline_with_options(
+        &cfg_c,
+        ReviewRunOptions::default(),
+        move |ctx| {
+            calls_before_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(ReviewReportInput {
+                source_commit: ctx.source_commit.clone(),
+                report_markdown: String::from("# BeforePersist\nRepris via resume."),
+            })
+        },
+        unix_now_secs,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err_before,
+        BootstrapError::UncertainStartState { ref stage, .. } if stage == "submitting"
+    ));
+    assert_eq!(calls_before.load(Ordering::SeqCst), 1);
+    assert_eq!(count_sqlite_rows(data_c.path()).3, 1);
+
+    let resumed =
+        resume_worker_review_with_options(&cfg_c, ReviewRunOptions::default(), unix_now_secs)
+            .await
+            .expect("resume_review doit déposer le rapport conservé après 409 NOT_RECORDED");
+    assert_eq!(resumed.status, "review_reconciled");
+    assert!(!resumed.recovered_via_read);
+    assert_eq!(calls_before.load(Ordering::SeqCst), 1);
+    assert_eq!(count_sqlite_rows(data_c.path()).3, 1);
+    {
+        let st = mock.state.lock().unwrap();
+        let report_calls: Vec<_> = st
+            .audit
+            .iter()
+            .filter(|e| e.path == "/internal/v1/worker-missions/review-report")
+            .collect();
+        assert_eq!(report_calls.len(), 2);
+        assert!(report_calls[0].dropped_without_response);
+        assert_eq!(report_calls[1].status, 200);
+        assert_eq!(report_calls[0].claim_id, report_calls[1].claim_id);
+        assert_eq!(report_calls[0].report_id, report_calls[1].report_id);
+    }
+
+    // Second resume sur journal `finished` -> relecture via `/review-report/read`.
+    let resumed_twice =
+        resume_worker_review_with_options(&cfg_c, ReviewRunOptions::default(), unix_now_secs)
+            .await
+            .unwrap();
+    assert!(resumed_twice.recovered_via_read);
+    assert_eq!(
+        resumed_twice.review_receipt.report_id,
+        resumed.review_receipt.report_id
+    );
+
+    // D) Interruption pendant `reviewing` -> UncertainStartState(reviewing) ; conflit 409 REVIEW_REPORT_CONFLICT.
+    let a_int = default_assignment(204, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_int.clone());
+    }
+    let (data_d, rdv_d, daemon_d, _cd) = start_in_proc_daemon().await;
+    let cfg_d = config_for(
+        &pki,
+        mock.base_url(),
+        &a_int,
+        rdv_d.path(),
+        data_d.path(),
+        Some(state_dir.path().join("int-state.json")),
+    );
+    let err_int = run_worker_pipeline_with_options(
+        &cfg_d,
+        ReviewRunOptions::default(),
+        |_ctx| {
+            Err(BootstrapError::IntegrityViolation {
+                reason: String::from("crash simulé pendant la revue locale"),
+            })
+        },
+        unix_now_secs,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err_int,
+        BootstrapError::UncertainStartState { ref stage, .. } if stage == "reviewing"
+    ));
+    let err_resume_int =
+        resume_worker_review_with_options(&cfg_d, ReviewRunOptions::default(), unix_now_secs)
+            .await
+            .unwrap_err();
+    assert!(matches!(
+        err_resume_int,
+        BootstrapError::UncertainStartState { ref stage, .. } if stage == "reviewing"
+    ));
+
+    // 409 REVIEW_REPORT_CONFLICT lorsque le serveur possède un autre report_id pour cette mission.
+    let a_conf = default_assignment(205, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_conf.clone());
+        st.review_reports.insert(
+            a_conf.mission_id,
+            StoredMockReviewReport {
+                acknowledgement_id: Uuid::from_u128(0x1111).hyphenated().to_string(),
+                claim_id: Uuid::from_u128(0x2222).hyphenated().to_string(),
+                report_id: Uuid::from_u128(0x3333).hyphenated().to_string(),
+                ticket_ref: String::from("AIFM-023"),
+                source_commit: MockReviewTarget::default().source_commit,
+                report_markdown: String::from("# Concurrent"),
+                raw_bytes: b"{}".to_vec(),
+            },
+        );
+    }
+    let (data_f, rdv_f, daemon_f, _cf) = start_in_proc_daemon().await;
+    let cfg_f = config_for(
+        &pki,
+        mock.base_url(),
+        &a_conf,
+        rdv_f.path(),
+        data_f.path(),
+        Some(state_dir.path().join("conf-review-state.json")),
+    );
+    let err_rep_conflict = run_worker_pipeline_with_options(
+        &cfg_f,
+        ReviewRunOptions::default(),
+        |ctx| {
+            Ok(ReviewReportInput {
+                source_commit: ctx.source_commit.clone(),
+                report_markdown: String::from("# Mon rapport"),
+            })
+        },
+        unix_now_secs,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err_rep_conflict,
+        BootstrapError::AifmConflict {
+            status: 409,
+            ref code,
+            ..
+        } if code == ERR_REVIEW_REPORT_CONFLICT
+    ));
+
+    daemon_a.shutdown_graceful("nom done").await.unwrap();
+    daemon_ok.shutdown_graceful("ok done").await.unwrap();
+    daemon_b.shutdown_graceful("after done").await.unwrap();
+    daemon_c.shutdown_graceful("before done").await.unwrap();
+    daemon_d.shutdown_graceful("int done").await.unwrap();
+    daemon_f.shutdown_graceful("conf done").await.unwrap();
+
+    // E) Commit examiné divergent du source_commit approuvé -> rejeté avant tout POST /review-report.
+    let a_bad_commit = default_assignment(206, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_bad_commit.clone());
+        st.audit.clear();
+    }
+    let (data_g, rdv_g, daemon_g, _cg) = start_in_proc_daemon().await;
+    let cfg_g = config_for(
+        &pki,
+        mock.base_url(),
+        &a_bad_commit,
+        rdv_g.path(),
+        data_g.path(),
+        Some(state_dir.path().join("bad-commit-state.json")),
+    );
+    let err_bad_commit = run_worker_pipeline_with_options(
+        &cfg_g,
+        ReviewRunOptions::default(),
+        |_ctx| {
+            Ok(ReviewReportInput {
+                source_commit: "f".repeat(40),
+                report_markdown: String::from("# Mauvais commit"),
+            })
+        },
+        unix_now_secs,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err_bad_commit,
+        BootstrapError::IntegrityViolation { .. }
+    ));
+    {
+        let st = mock.state.lock().unwrap();
+        assert_eq!(
+            st.audit
+                .iter()
+                .filter(|e| e.path == "/internal/v1/worker-missions/review-report")
+                .count(),
+            0
+        );
+    }
+    daemon_g.shutdown_graceful("bad commit done").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "fournir UNLEASH_TEST_CLI_BIN construit depuis le même arbre que unleashd"]
+async fn t_g0010_cli_binary_tranche2_claim_start_run_and_resume_review() {
+    let cli_bin = strict_cli_fixture_bin();
+    let pki = PkiMaterial::generate();
+    let mock = MockAifmServer::start(&pki).await;
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.publish("abc", 7, FIXTURE_ABC_V7_CONTENT.as_bytes());
+    }
+
+    let state_dir = local_test_dir("g0010-cli2-state").unwrap();
+    let report_path = state_dir.path().join("review-report.md");
+    std::fs::write(&report_path, "# Rapport CLI Tranche 2\nOK.\n").unwrap();
+    std::fs::set_permissions(&report_path, PermissionsExt::from_mode(0o600)).unwrap();
+
+    // 1. `unleash worker claim-start` puis refus de second démarrage (`exit 7 Unknown`).
+    let a_claim = default_assignment(210, unix_now_secs() + 600);
+    {
+        mock.state.lock().unwrap().assign(a_claim.clone());
+    }
+    let rdv1 = local_test_dir("g0010-cli2-rdv1").unwrap();
+    std::fs::set_permissions(rdv1.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    let data1 = local_test_dir("g0010-cli2-data1").unwrap();
+    let (mut daemon1, _ready1) = spawn_unleashd(data1.path(), rdv1.path());
+    let sock1 = rdv1.path().join("daemon.sock");
+    let cfg1_path = state_dir.path().join("cfg1.json");
+    let cfg1 = config_for(
+        &pki,
+        mock.base_url(),
+        &a_claim,
+        rdv1.path(),
+        data1.path(),
+        Some(state_dir.path().join("state1.json")),
+    );
+    std::fs::write(&cfg1_path, serde_json::to_vec_pretty(&cfg1).unwrap()).unwrap();
+
+    let bin_c1 = cli_bin.clone();
+    let arg_c1 = cfg1_path.clone();
+    let out_c1 = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_c1)
+            .args(["--json", "worker", "claim-start", "--aifm-config"])
+            .arg(&arg_c1)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_c1.status.success(),
+        "worker claim-start a échoué : stderr={}",
+        String::from_utf8_lossy(&out_c1.stderr)
+    );
+    let c1_json: Value = serde_json::from_slice(&out_c1.stdout).unwrap();
+    assert_eq!(c1_json["status"], json!("started"));
+    assert_eq!(c1_json["disposition"], json!("emit_once"));
+    assert_eq!(c1_json["business_runs_started"], json!(1));
+    assert_eq!(c1_json["local_run_state"], json!("failed"));
+    assert_eq!(count_sqlite_rows(data1.path()).3, 1);
+
+    let bin_c1_dup = cli_bin.clone();
+    let arg_c1_dup = cfg1_path.clone();
+    let out_c1_dup = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_c1_dup)
+            .args(["--json", "worker", "claim-start", "--aifm-config"])
+            .arg(&arg_c1_dup)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out_c1_dup.status.code(), Some(7));
+    let err_dup: Value = serde_json::from_slice(&out_c1_dup.stderr).unwrap();
+    assert_eq!(err_dup["stage"], json!("finished"));
+    assert_eq!(count_sqlite_rows(data1.path()).3, 1);
+
+    let stop1 = Command::new(&cli_bin)
+        .arg("--socket")
+        .arg(&sock1)
+        .args(["--json", "daemon", "stop"])
+        .output()
+        .unwrap();
+    assert!(stop1.status.success());
+    assert!(daemon1.wait().unwrap().success());
+
+    // 2. `unleash worker run --review-report-file` avec coupure BeforePersist -> exit 7, puis `--resume-review` -> exit 0.
+    let a_run = default_assignment(211, unix_now_secs() + 600);
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.assign(a_run.clone());
+        st.review_drop_mode = AckDropMode::BeforePersist;
+    }
+    let rdv2 = local_test_dir("g0010-cli2-rdv2").unwrap();
+    std::fs::set_permissions(rdv2.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    let data2 = local_test_dir("g0010-cli2-data2").unwrap();
+    let (mut daemon2, _ready2) = spawn_unleashd(data2.path(), rdv2.path());
+    let sock2 = rdv2.path().join("daemon.sock");
+    let cfg2_path = state_dir.path().join("cfg2.json");
+    let cfg2 = config_for(
+        &pki,
+        mock.base_url(),
+        &a_run,
+        rdv2.path(),
+        data2.path(),
+        Some(state_dir.path().join("state2.json")),
+    );
+    std::fs::write(&cfg2_path, serde_json::to_vec_pretty(&cfg2).unwrap()).unwrap();
+
+    let bin_r1 = cli_bin.clone();
+    let arg_r1 = cfg2_path.clone();
+    let rep_r1 = report_path.clone();
+    let out_r1 = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_r1)
+            .args(["--json", "worker", "run", "--aifm-config"])
+            .arg(&arg_r1)
+            .arg("--review-report-file")
+            .arg(&rep_r1)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        out_r1.status.code(),
+        Some(7),
+        "BeforePersist doit sortir en 7 (Unknown) : stderr={}",
+        String::from_utf8_lossy(&out_r1.stderr)
+    );
+    let r1_err: Value = serde_json::from_slice(&out_r1.stderr).unwrap();
+    assert_eq!(r1_err["stage"], json!("submitting"));
+    assert_eq!(count_sqlite_rows(data2.path()).3, 1);
+
+    let bin_r2 = cli_bin.clone();
+    let arg_r2 = cfg2_path.clone();
+    let out_r2 = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_r2)
+            .args(["--json", "worker", "run", "--aifm-config"])
+            .arg(&arg_r2)
+            .arg("--resume-review")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_r2.status.success(),
+        "--resume-review a échoué : stderr={}",
+        String::from_utf8_lossy(&out_r2.stderr)
+    );
+    let r2_json: Value = serde_json::from_slice(&out_r2.stdout).unwrap();
+    assert_eq!(r2_json["status"], json!("review_reconciled"));
+    assert_eq!(
+        r2_json["review_receipt"]["status"],
+        json!("WORKER_REVIEW_RECORDED")
+    );
+    assert_eq!(count_sqlite_rows(data2.path()).3, 1);
+
+    let stop2 = Command::new(&cli_bin)
+        .arg("--socket")
+        .arg(&sock2)
+        .args(["--json", "daemon", "stop"])
+        .output()
+        .unwrap();
+    assert!(stop2.status.success());
+    assert!(daemon2.wait().unwrap().success());
+
+    // 3. Conflit `409 START_CLAIM_CONFLICT` via binaire CLI -> exit code 4 (CliExit::Conflict), 0 run.
+    let a_c409 = default_assignment(212, unix_now_secs() + 600);
+    {
+        mock.state.lock().unwrap().assign(a_c409.clone());
+    }
+    let rdv3 = local_test_dir("g0010-cli2-rdv3").unwrap();
+    std::fs::set_permissions(rdv3.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    let data3 = local_test_dir("g0010-cli2-data3").unwrap();
+    let (mut daemon3, _ready3) = spawn_unleashd(data3.path(), rdv3.path());
+    let sock3 = rdv3.path().join("daemon.sock");
+    let cfg3_path = state_dir.path().join("cfg3.json");
+    let cfg3 = config_for(
+        &pki,
+        mock.base_url(),
+        &a_c409,
+        rdv3.path(),
+        data3.path(),
+        Some(state_dir.path().join("state3.json")),
+    );
+    std::fs::write(&cfg3_path, serde_json::to_vec_pretty(&cfg3).unwrap()).unwrap();
+
+    let bin_b3 = cli_bin.clone();
+    let arg_b3 = cfg3_path.clone();
+    let out_b3 = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_b3)
+            .args(["--json", "worker", "bootstrap", "--aifm-config"])
+            .arg(&arg_b3)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out_b3.status.success());
+    let b3_json: Value = serde_json::from_slice(&out_b3.stdout).unwrap();
+    assert_eq!(b3_json["business_runs_started"], json!(0));
+    {
+        mock.state.lock().unwrap().start_claims.insert(
+            a_c409.mission_id,
+            MockStartClaim {
+                mission_id: a_c409.mission_id,
+                acknowledgement_id: b3_json["acknowledgement"]["acknowledgement_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                claim_id: Uuid::from_u128(0xABCD_1234_5678).hyphenated().to_string(),
+                recorded_by_fp: pki.pod_one_fp.clone(),
+                recorded_admission_id: a_c409.admission_id.hyphenated().to_string(),
+            },
+        );
+    }
+
+    let bin_c3 = cli_bin.clone();
+    let arg_c3 = cfg3_path.clone();
+    let out_c3 = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_c3)
+            .args(["--json", "worker", "claim-start", "--aifm-config"])
+            .arg(&arg_c3)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out_c3.status.code(), Some(4));
+    let c3_err: Value = serde_json::from_slice(&out_c3.stderr).unwrap();
+    assert_eq!(c3_err["http_status"], json!(409));
+    assert_eq!(c3_err["aifm_code"], json!(ERR_START_CLAIM_CONFLICT));
+    assert_eq!(count_sqlite_rows(data3.path()).3, 0);
+
+    let stop3 = Command::new(&cli_bin)
+        .arg("--socket")
+        .arg(&sock3)
+        .args(["--json", "daemon", "stop"])
+        .output()
+        .unwrap();
+    assert!(stop3.status.success());
+    assert!(daemon3.wait().unwrap().success());
 }

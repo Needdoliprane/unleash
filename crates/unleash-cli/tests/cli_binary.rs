@@ -270,4 +270,52 @@ fn cli_binary_exposes_worker_bootstrap_and_rejects_missing_or_claude_config() {
             .and_then(Value::as_str)
             .is_some_and(|s| s.contains(".claude"))
     );
+
+    let claim_help = Command::new(bin)
+        .args(["worker", "claim-start", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("exécution `unleash worker claim-start --help`");
+    assert!(claim_help.status.success());
+    assert!(String::from_utf8_lossy(&claim_help.stdout).contains("--aifm-config"));
+
+    let run_help = Command::new(bin)
+        .args(["worker", "run", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("exécution `unleash worker run --help`");
+    assert!(run_help.status.success());
+    let run_help_str = String::from_utf8_lossy(&run_help.stdout);
+    for flag in [
+        "--aifm-config",
+        "--review-journal",
+        "--review-report-file",
+        "--examined-commit",
+        "--resume-review",
+    ] {
+        assert!(
+            run_help_str.contains(flag),
+            "missing worker run flag {flag}"
+        );
+    }
+
+    let missing_report = Command::new(bin)
+        .args(["worker", "run", "--aifm-config", "/tmp/nonexistent.json"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("`unleash worker run` exige --review-report-file ou --resume-review");
+    assert!(!missing_report.status.success());
+
+    let claude_report = Command::new(bin)
+        .args([
+            "--json",
+            "worker",
+            "claim-start",
+            "--aifm-config",
+            "/tmp/test/.claude/aifm.json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("`unleash worker claim-start` doit rejeter .claude/");
+    assert_eq!(claude_report.status.code(), Some(2));
 }

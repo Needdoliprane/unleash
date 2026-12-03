@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Client HTTPS `mTLS` strict vers AIFM C12 (`reqwest` + `rustls`, `ADR-24`).
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use reqwest::header::{
@@ -10,18 +11,26 @@ use reqwest::{Certificate, Client, Identity, StatusCode};
 use unleash_platform::redact_url_for_audit;
 use zeroize::Zeroizing;
 
-use crate::config::{InstallationTrustConfig, LoadedTrustMaterial};
+use crate::config::{InstallationTrustConfig, LoadedTrustMaterial, read_bearer_token_file};
 use crate::error::BootstrapError;
 use crate::wire::{
     HEADER_MANIFEST_SHA256, HEADER_RECEIPT_SHA256, MAX_MANIFEST_BYTES, MAX_RECEIPT_BYTES,
-    MAX_REQUEST_BYTES, WorkerAcknowledgementReadRequest, WorkerAcknowledgementReceipt,
-    WorkerAcknowledgementRequest, WorkerMissionManifest, WorkerMissionRequest, decode_error_strict,
-    decode_manifest_strict, decode_receipt_strict, encode_bounded_request, verify_sha256_header,
+    MAX_REQUEST_BYTES, MAX_REVIEW_BYTES, WorkerAcknowledgementReadRequest,
+    WorkerAcknowledgementReceipt, WorkerAcknowledgementRequest, WorkerMissionManifest,
+    WorkerMissionRequest, WorkerReviewContext, WorkerReviewContextRequest,
+    WorkerReviewReportReadRequest, WorkerReviewReportReceipt, WorkerReviewReportRequest,
+    WorkerStartClaim, WorkerStartClaimRequest, decode_error_strict, decode_manifest_strict,
+    decode_receipt_strict, decode_review_context_strict, decode_review_report_strict,
+    decode_start_claim_strict, encode_bounded_request_with_limit, verify_sha256_header,
 };
 
 const FETCH_PATH: &str = "/internal/v1/worker-missions/fetch";
 const ACKNOWLEDGE_PATH: &str = "/internal/v1/worker-missions/acknowledge";
 const ACKNOWLEDGEMENT_READ_PATH: &str = "/internal/v1/worker-missions/acknowledgement";
+const CLAIM_START_PATH: &str = "/internal/v1/worker-missions/claim-start";
+const REVIEW_CONTEXT_PATH: &str = "/internal/v1/worker-missions/review-context";
+const REVIEW_REPORT_PATH: &str = "/internal/v1/worker-missions/review-report";
+const REVIEW_REPORT_READ_PATH: &str = "/internal/v1/worker-missions/review-report/read";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,7 +51,8 @@ pub(crate) enum EndpointOutcome<T> {
 pub struct AifmHttpClient {
     http: Client,
     base_origin: String,
-    bearer_token: Option<Zeroizing<String>>,
+    bearer_token_path: Option<PathBuf>,
+    fallback_bearer_token: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for AifmHttpClient {
@@ -50,8 +60,16 @@ impl std::fmt::Debug for AifmHttpClient {
         f.debug_struct("AifmHttpClient")
             .field("base_origin", &redact_url_for_audit(&self.base_origin))
             .field(
+                "bearer_token_path",
+                &self.bearer_token_path.as_ref().map(|_| "<REDACTED_PATH>"),
+            )
+            .field(
                 "bearer_token",
-                &self.bearer_token.as_ref().map(|_| "<REDACTED>"),
+                &self
+                    .bearer_token_path
+                    .as_ref()
+                    .map(|_| "<DYNAMIC_REDACTED>")
+                    .or(self.fallback_bearer_token.as_ref().map(|_| "<REDACTED>")),
             )
             .finish_non_exhaustive()
     }
@@ -100,7 +118,12 @@ impl AifmHttpClient {
         Ok(Self {
             http,
             base_origin: trust.base_origin.clone(),
-            bearer_token: material.bearer_token.clone(),
+            bearer_token_path: trust.bearer_token_path.clone(),
+            fallback_bearer_token: if trust.bearer_token_path.is_some() {
+                None
+            } else {
+                material.bearer_token.clone()
+            },
         })
     }
 
@@ -176,6 +199,103 @@ impl AifmHttpClient {
         }
     }
 
+    /// Exécute `POST /internal/v1/worker-missions/claim-start` pour consommer au plus une fois
+    /// la permission atomique de démarrage métier.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas d'échec transport, conflit `409 START_CLAIM_CONFLICT`,
+    /// rejet HTTP, `503` ou défaut d'intégrité du reçu.
+    pub async fn claim_start(
+        &self,
+        req: &WorkerStartClaimRequest,
+    ) -> Result<WorkerStartClaim, BootstrapError> {
+        match self.claim_start_attempt(req).await? {
+            EndpointOutcome::Ok(claim) => Ok(claim),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::AifmUnavailable {
+                attempts: 1,
+                last_status: Some(status),
+                code: Some(code),
+                reason: String::from("réponse 503 reçue sur /claim-start"),
+            }),
+        }
+    }
+
+    /// Exécute `POST /internal/v1/worker-missions/review-context` pour obtenir le mandat métier figé.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas d'échec transport, rejet HTTP, `503` ou divergence de
+    /// `task_digest` / `X-AIFM-Receipt-SHA256`.
+    pub async fn fetch_review_context(
+        &self,
+        req: &WorkerReviewContextRequest,
+    ) -> Result<WorkerReviewContext, BootstrapError> {
+        match self.fetch_review_context_attempt(req).await? {
+            EndpointOutcome::Ok(ctx) => Ok(ctx),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::AifmUnavailable {
+                attempts: 1,
+                last_status: Some(status),
+                code: Some(code),
+                reason: String::from("réponse 503 reçue sur /review-context"),
+            }),
+        }
+    }
+
+    /// Exécute `POST /internal/v1/worker-missions/review-report` (`<= 64 KiB` JSON canonique).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] en cas de dépassement de taille, conflit `409`, rejet HTTP ou
+    /// défaut d'intégrité du reçu.
+    pub async fn submit_review_report(
+        &self,
+        req: &WorkerReviewReportRequest,
+    ) -> Result<WorkerReviewReportReceipt, BootstrapError> {
+        match self.submit_review_report_attempt(req).await? {
+            EndpointOutcome::Ok(receipt) => Ok(receipt),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::AifmUnavailable {
+                attempts: 1,
+                last_status: Some(status),
+                code: Some(code),
+                reason: String::from("réponse 503 reçue sur /review-report"),
+            }),
+        }
+    }
+
+    /// Exécute `POST /internal/v1/worker-missions/review-report/read` pour réconcilier un reçu.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError`] si aucun rapport n'est encore enregistré (`REVIEW_REPORT_NOT_RECORDED`),
+    /// en cas de conflit, de rejet HTTP ou de défaut d'intégrité.
+    pub async fn read_review_report(
+        &self,
+        req: &WorkerReviewReportReadRequest,
+    ) -> Result<WorkerReviewReportReceipt, BootstrapError> {
+        match self.read_review_report_attempt(req).await? {
+            EndpointOutcome::Ok(receipt) => Ok(receipt),
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs: _,
+            } => Err(BootstrapError::AifmUnavailable {
+                attempts: 1,
+                last_status: Some(status),
+                code: Some(code),
+                reason: String::from("réponse 503 reçue sur /review-report/read"),
+            }),
+        }
+    }
+
     pub(crate) async fn fetch_manifest_attempt(
         &self,
         req: &WorkerMissionRequest,
@@ -185,6 +305,7 @@ impl AifmHttpClient {
                 "fetch",
                 FETCH_PATH,
                 req,
+                MAX_REQUEST_BYTES,
                 HEADER_MANIFEST_SHA256,
                 MAX_MANIFEST_BYTES,
             )
@@ -212,6 +333,7 @@ impl AifmHttpClient {
                 "acknowledge",
                 ACKNOWLEDGE_PATH,
                 req,
+                MAX_REQUEST_BYTES,
                 HEADER_RECEIPT_SHA256,
                 MAX_RECEIPT_BYTES,
             )
@@ -239,6 +361,7 @@ impl AifmHttpClient {
                 "acknowledgement",
                 ACKNOWLEDGEMENT_READ_PATH,
                 req,
+                MAX_REQUEST_BYTES,
                 HEADER_RECEIPT_SHA256,
                 MAX_RECEIPT_BYTES,
             )
@@ -257,24 +380,159 @@ impl AifmHttpClient {
         }
     }
 
+    pub(crate) async fn claim_start_attempt(
+        &self,
+        req: &WorkerStartClaimRequest,
+    ) -> Result<EndpointOutcome<WorkerStartClaim>, BootstrapError> {
+        match self
+            .post_json(
+                "claim-start",
+                CLAIM_START_PATH,
+                req,
+                MAX_REQUEST_BYTES,
+                HEADER_RECEIPT_SHA256,
+                MAX_RECEIPT_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => {
+                decode_start_claim_strict(&bytes).map(EndpointOutcome::Ok)
+            }
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
+            } => Ok(EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
+            }),
+        }
+    }
+
+    pub(crate) async fn fetch_review_context_attempt(
+        &self,
+        req: &WorkerReviewContextRequest,
+    ) -> Result<EndpointOutcome<WorkerReviewContext>, BootstrapError> {
+        match self
+            .post_json(
+                "review-context",
+                REVIEW_CONTEXT_PATH,
+                req,
+                MAX_REQUEST_BYTES,
+                HEADER_RECEIPT_SHA256,
+                MAX_REVIEW_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => {
+                decode_review_context_strict(&bytes).map(EndpointOutcome::Ok)
+            }
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
+            } => Ok(EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
+            }),
+        }
+    }
+
+    pub(crate) async fn submit_review_report_attempt(
+        &self,
+        req: &WorkerReviewReportRequest,
+    ) -> Result<EndpointOutcome<WorkerReviewReportReceipt>, BootstrapError> {
+        req.validate()?;
+        match self
+            .post_json(
+                "review-report",
+                REVIEW_REPORT_PATH,
+                req,
+                MAX_REVIEW_BYTES,
+                HEADER_RECEIPT_SHA256,
+                MAX_REVIEW_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => {
+                decode_review_report_strict(&bytes).map(EndpointOutcome::Ok)
+            }
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
+            } => Ok(EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
+            }),
+        }
+    }
+
+    pub(crate) async fn read_review_report_attempt(
+        &self,
+        req: &WorkerReviewReportReadRequest,
+    ) -> Result<EndpointOutcome<WorkerReviewReportReceipt>, BootstrapError> {
+        match self
+            .post_json(
+                "review-report/read",
+                REVIEW_REPORT_READ_PATH,
+                req,
+                MAX_REQUEST_BYTES,
+                HEADER_RECEIPT_SHA256,
+                MAX_REVIEW_BYTES,
+            )
+            .await?
+        {
+            EndpointOutcome::Ok(bytes) => {
+                decode_review_report_strict(&bytes).map(EndpointOutcome::Ok)
+            }
+            EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
+            } => Ok(EndpointOutcome::Unavailable {
+                status,
+                code,
+                retry_after_secs,
+            }),
+        }
+    }
+
     async fn post_json<T: serde::Serialize>(
         &self,
         operation: &'static str,
         path: &str,
         payload: &T,
+        max_request_bytes: usize,
         sha_header_name: &str,
         max_success_bytes: usize,
     ) -> Result<EndpointOutcome<Vec<u8>>, BootstrapError> {
-        let body_bytes = encode_bounded_request(payload)?;
+        let body_bytes = encode_bounded_request_with_limit(payload, max_request_bytes)?;
         let content_len = body_bytes.len();
         let url = format!("{}{}", self.base_origin, path);
+
+        // Relire dynamiquement le jeton porteur projeté à chaque requête POST (`ADR-24`).
+        let dynamic_token = if let Some(ref token_path) = self.bearer_token_path {
+            let path_owned = token_path.clone();
+            let token = tokio::task::spawn_blocking(move || read_bearer_token_file(&path_owned))
+                .await
+                .map_err(|err| BootstrapError::ConfigValidation {
+                    reason: format!("lecture du jeton porteur interrompue : {err}"),
+                })??;
+            Some(token)
+        } else {
+            self.fallback_bearer_token.clone()
+        };
 
         let mut builder = self
             .http
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, content_len);
-        if let Some(ref token) = self.bearer_token {
+        if let Some(ref token) = dynamic_token {
             builder = builder.header(AUTHORIZATION, build_sensitive_bearer_header(token)?);
         }
         let mut response =

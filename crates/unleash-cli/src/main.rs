@@ -216,7 +216,8 @@ fn bootstrap_error_exit(error: &BootstrapError) -> CliExit {
         BootstrapError::Client(client) => client_error_exit(client, false),
         BootstrapError::HttpTransport {
             timed_out: true, ..
-        } => CliExit::Unknown,
+        }
+        | BootstrapError::UncertainStartState { .. } => CliExit::Unknown,
         BootstrapError::AifmRejected {
             status: 401 | 403, ..
         } => CliExit::Denied,
@@ -327,6 +328,11 @@ fn error_json(error: &CliError) -> Value {
             "attempts": attempts,
             "http_status": last_status,
             "aifm_code": code,
+        }),
+        CliError::Bootstrap(BootstrapError::UncertainStartState { stage, reason }) => json!({
+            "error": error.to_string(),
+            "stage": stage,
+            "reason": reason,
         }),
         _ => json!({ "error": error.to_string() }),
     };
@@ -844,5 +850,48 @@ mod tests {
             assert_ne!(expected as u8, 1);
             assert_exit(&CliError::Bootstrap(err), expected);
         }
+    }
+
+    #[test]
+    fn f015_tranche2_bootstrap_uncertain_and_conflict_exit_codes() {
+        let cases: Vec<(BootstrapError, CliExit)> = vec![
+            (
+                BootstrapError::UncertainStartState {
+                    stage: "claiming".into(),
+                    reason: "already_consumed".into(),
+                },
+                CliExit::Unknown,
+            ),
+            (
+                BootstrapError::AifmConflict {
+                    status: 409,
+                    code: "START_CLAIM_CONFLICT".into(),
+                    reason: "conflict".into(),
+                },
+                CliExit::Conflict,
+            ),
+            (
+                BootstrapError::AifmConflict {
+                    status: 409,
+                    code: "REVIEW_REPORT_CONFLICT".into(),
+                    reason: "conflict".into(),
+                },
+                CliExit::Conflict,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_exit(&CliError::Bootstrap(err), expected);
+        }
+
+        let uncertain_payload =
+            error_json(&CliError::Bootstrap(BootstrapError::UncertainStartState {
+                stage: "submitting".into(),
+                reason: "network drop".into(),
+            }));
+        assert_eq!(uncertain_payload.get("stage"), Some(&json!("submitting")));
+        assert_eq!(
+            uncertain_payload.get("reason"),
+            Some(&json!("network drop"))
+        );
     }
 }

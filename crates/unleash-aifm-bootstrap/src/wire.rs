@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Structures wire fermées et validation cryptographique du protocole AIFM C12 (`ADR-24`).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use unleash_domain::Sha256Digest;
 use unleash_protocol::from_json_str_strict;
@@ -29,13 +31,49 @@ pub const SCHEMA_ACK_READ_REQUEST_V1: &str = "aifm.worker-acknowledgement-read.v
 /// Version de schéma du reçu durable retourné par `/acknowledge` et `/acknowledgement`.
 pub const SCHEMA_ACK_RECEIPT_V1: &str = "aifm.worker-acknowledgement.v1";
 
+/// Version de schéma de la requête `/internal/v1/worker-missions/claim-start`.
+pub const SCHEMA_START_CLAIM_REQUEST_V1: &str = "aifm.worker-start-claim-request.v1";
+
+/// Version de schéma de la réponse atomique de `/claim-start`.
+pub const SCHEMA_START_CLAIM_V1: &str = "aifm.worker-start-claim.v1";
+
+/// Version de schéma de la requête `/internal/v1/worker-missions/review-context`.
+pub const SCHEMA_REVIEW_CONTEXT_REQUEST_V1: &str = "aifm.worker-review-context-request.v1";
+
+/// Version de schéma du contexte approuvé retourné par `/review-context`.
+pub const SCHEMA_REVIEW_CONTEXT_V1: &str = "aifm.worker-review-context.v1";
+
+/// Version de schéma de la requête `/internal/v1/worker-missions/review-report`.
+pub const SCHEMA_REVIEW_REPORT_REQUEST_V1: &str = "aifm.worker-review-report-request.v1";
+
+/// Version de schéma de la requête `/internal/v1/worker-missions/review-report/read`.
+pub const SCHEMA_REVIEW_REPORT_READ_V1: &str = "aifm.worker-review-report-read.v1";
+
+/// Version de schéma du reçu durable retourné par `/review-report` et `/review-report/read`.
+pub const SCHEMA_REVIEW_REPORT_V1: &str = "aifm.worker-review-report.v1";
+
 /// Version de schéma des erreurs structurées AIFM C12.
 pub const SCHEMA_ERROR_V1: &str = "aifm.worker-mission-error.v1";
 
 /// Statut nominal du reçu durable AIFM confirmant l'enregistrement de la déclaration worker.
 pub const STATUS_WORKER_DECLARATION_RECORDED: &str = "WORKER_DECLARATION_RECORDED";
 
-/// Plafond strict en octets pour les requêtes JSON envoyées à AIFM C12 (`4 KiB`).
+/// Statut nominal du reçu durable AIFM confirmant l'enregistrement d'un rapport de revue.
+pub const STATUS_WORKER_REVIEW_RECORDED: &str = "WORKER_REVIEW_RECORDED";
+
+/// Code de conflit sur `/acknowledge` ou `/acknowledgement`.
+pub const ERR_ACKNOWLEDGEMENT_CONFLICT: &str = "ACKNOWLEDGEMENT_CONFLICT";
+
+/// Code de conflit sur `/claim-start` (`start_claim` consommé différemment).
+pub const ERR_START_CLAIM_CONFLICT: &str = "START_CLAIM_CONFLICT";
+
+/// Code `409` retourné par `/review-report/read` quand aucun rapport n'est encore enregistré.
+pub const ERR_REVIEW_REPORT_NOT_RECORDED: &str = "REVIEW_REPORT_NOT_RECORDED";
+
+/// Code `409` retourné par `/review-report` ou `/review-report/read` en cas de divergence durable.
+pub const ERR_REVIEW_REPORT_CONFLICT: &str = "REVIEW_REPORT_CONFLICT";
+
+/// Plafond strict en octets pour les requêtes JSON ordinaires envoyées à AIFM C12 (`4 KiB`).
 pub const MAX_REQUEST_BYTES: usize = 4_096;
 
 /// Plafond strict en octets pour la réponse manifeste de `/fetch` (`2 MiB`).
@@ -44,8 +82,17 @@ pub const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 /// Plafond strict en octets des octets bruts décodés du workflow (`1 MiB`).
 pub const MAX_WORKFLOW_BYTES: usize = 1_048_576;
 
-/// Plafond strict en octets pour la réponse reçu de `/acknowledge` et `/acknowledgement` (`16 KiB`).
+/// Plafond strict en octets pour la réponse reçu de `/acknowledge`, `/acknowledgement` et `/claim-start` (`16 KiB`).
 pub const MAX_RECEIPT_BYTES: usize = 16 * 1024;
+
+/// Plafond strict en octets pour `/review-context`, `/review-report` et `/review-report/read` (`64 KiB`).
+pub const MAX_REVIEW_BYTES: usize = 65_536;
+
+/// Plafond strict en octets JSON ASCII canoniques pour `report_markdown` (`32 KiB`).
+pub const MAX_REVIEW_MARKDOWN_JSON_BYTES: usize = 32_768;
+
+/// Plafond strict en octets JSON ASCII canoniques pour `task` (`16 KiB`).
+pub const MAX_REVIEW_TASK_JSON_BYTES: usize = 16_384;
 
 /// Longueur maximale encodée en Base64 pour `MAX_WORKFLOW_BYTES`.
 const MAX_WORKFLOW_BASE64_BYTES: usize = MAX_WORKFLOW_BYTES.div_ceil(3) * 4;
@@ -474,23 +521,572 @@ pub struct WorkerMissionError {
     pub retryable: bool,
 }
 
-/// Sérialise une requête vers JSON compact en appliquant le plafond strict `MAX_REQUEST_BYTES`.
+/// Décision atomique retournée par `POST /internal/v1/worker-missions/claim-start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StartClaimDisposition {
+    /// Première consommation atomique accordée pour cette admission.
+    #[serde(rename = "emit_once")]
+    EmitOnce,
+    /// Permission de démarrage déjà consommée antérieurement (`at-most-once`).
+    #[serde(rename = "already_consumed")]
+    AlreadyConsumed,
+}
+
+/// Requête fermée pour `POST /internal/v1/worker-missions/claim-start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerStartClaimRequest {
+    /// Identifiant de contrat (`aifm.worker-start-claim-request.v1`).
+    pub schema_version: String,
+    /// UUID canonique minuscule de la mission attribuée.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub mission_id: String,
+    /// UUID canonique minuscule de la tentative attribuée.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+    /// UUID canonique minuscule de l'acquittement durable enregistré.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub acknowledgement_id: String,
+    /// UUID canonique minuscule déterministe de la réclamation au départ.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub claim_id: String,
+}
+
+impl WorkerStartClaimRequest {
+    /// Construit une requête `/claim-start` fermée.
+    #[must_use]
+    pub fn new(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        acknowledgement_id: Uuid,
+        claim_id: Uuid,
+    ) -> Self {
+        Self {
+            schema_version: String::from(SCHEMA_START_CLAIM_REQUEST_V1),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            acknowledgement_id: acknowledgement_id.hyphenated().to_string(),
+            claim_id: claim_id.hyphenated().to_string(),
+        }
+    }
+}
+
+/// Réponse fermée retournée par `POST /internal/v1/worker-missions/claim-start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerStartClaim {
+    /// Identifiant de contrat (`aifm.worker-start-claim.v1`).
+    pub schema_version: String,
+    /// UUID canonique minuscule de la mission.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub mission_id: String,
+    /// UUID canonique minuscule de la tentative.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+    /// UUID canonique minuscule de l'acquittement.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub acknowledgement_id: String,
+    /// UUID canonique minuscule de la réclamation.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub claim_id: String,
+    /// Disposition atomique (`emit_once` ou `already_consumed`).
+    pub disposition: StartClaimDisposition,
+}
+
+/// Requête fermée pour `POST /internal/v1/worker-missions/review-context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerReviewContextRequest {
+    /// Identifiant de contrat (`aifm.worker-review-context-request.v1`).
+    pub schema_version: String,
+    /// UUID canonique minuscule de la mission.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub mission_id: String,
+    /// UUID canonique minuscule de la tentative.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+}
+
+impl WorkerReviewContextRequest {
+    /// Construit une requête `/review-context` fermée.
+    #[must_use]
+    pub fn new(mission_id: Uuid, attempt_id: Uuid) -> Self {
+        Self {
+            schema_version: String::from(SCHEMA_REVIEW_CONTEXT_REQUEST_V1),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+        }
+    }
+}
+
+/// Mandat métier fermé et approuvé d'une tâche de revue (`review-context.task`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerReviewTask {
+    /// Rôle agent autorisé (`1..=2048` caractères Unicode).
+    #[serde(deserialize_with = "deserialize_review_task_text")]
+    pub agent_role: String,
+    /// Objectif fermé de revue (`1..=2048` caractères Unicode).
+    #[serde(deserialize_with = "deserialize_review_task_text")]
+    pub objective: String,
+    /// Entrées autorisées (`1..=64` chaînes de `1..=512` caractères).
+    #[serde(deserialize_with = "deserialize_review_task_items")]
+    pub inputs: Vec<String>,
+    /// Outils autorisés (`1..=64` chaînes de `1..=512` caractères).
+    #[serde(deserialize_with = "deserialize_review_task_items")]
+    pub tools: Vec<String>,
+    /// Plafonds et bornes opérationnelles non vides.
+    #[serde(deserialize_with = "deserialize_non_empty_limits")]
+    pub limits: BTreeMap<String, Value>,
+}
+
+impl WorkerReviewTask {
+    /// Sérialise `self` en JSON ASCII canonique (`sort_keys=True, ensure_ascii=True`) et vérifie
+    /// la borne stricte `<= 16 384` octets.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si la sérialisation échoue ou dépasse
+    /// `MAX_REVIEW_TASK_JSON_BYTES`.
+    pub fn canonical_ascii_bytes(&self) -> Result<Vec<u8>, BootstrapError> {
+        let value =
+            serde_json::to_value(self).map_err(|err| BootstrapError::IntegrityViolation {
+                reason: format!("sérialisation task JSON impossible : {err}"),
+            })?;
+        let encoded = canonical_ascii_json_bytes(&value)?;
+        if encoded.len() > MAX_REVIEW_TASK_JSON_BYTES {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "taille de review-context.task hors bornes ({} octets, max {MAX_REVIEW_TASK_JSON_BYTES})",
+                    encoded.len()
+                ),
+            });
+        }
+        Ok(encoded)
+    }
+
+    /// Calcule l'empreinte `sha256:<64hex>` sur les octets JSON ASCII canoniques de `self`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si la sérialisation canonique ou le plafond
+    /// échoue.
+    pub fn canonical_ascii_digest(&self) -> Result<String, BootstrapError> {
+        let bytes = self.canonical_ascii_bytes()?;
+        Ok(prefixed_sha256(&bytes))
+    }
+}
+
+/// Contexte métier approuvé retourné par `POST /internal/v1/worker-missions/review-context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerReviewContext {
+    /// Identifiant de contrat (`aifm.worker-review-context.v1`).
+    pub schema_version: String,
+    /// UUID de la mission.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub mission_id: String,
+    /// UUID de la tentative.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+    /// UUID du run AIFM.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub run_id: String,
+    /// Génération C12 active (`>= 1`).
+    #[serde(deserialize_with = "deserialize_positive_i64")]
+    pub generation: i64,
+    /// UUID du tenant.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub tenant_id: String,
+    /// UUID du projet.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub project_id: String,
+    /// UUID de l'installation Guard.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub installation_id: String,
+    /// Identifiant logique du workflow (`[a-z0-9][a-z0-9._-]{0,127}`).
+    #[serde(deserialize_with = "deserialize_workflow_name")]
+    pub workflow_id: String,
+    /// Révision immuable AIFM (`>= 1`).
+    #[serde(deserialize_with = "deserialize_positive_i64")]
+    pub revision: i64,
+    /// Empreinte SHA-256 des octets bruts publiés dans AIFM.
+    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
+    pub workflow_digest: String,
+    /// Empreinte SHA-256 de la politique AI-Guard.
+    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
+    pub policy_digest: String,
+    /// Échéance Unix en secondes de l'attribution (`>= 1`).
+    #[serde(deserialize_with = "deserialize_positive_i64")]
+    pub expires_at: i64,
+    /// UUID de l'admission Guard courante.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub admission_id: String,
+    /// UUID de l'opération de dispatch AI-Guard.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub dispatch_operation_id: String,
+    /// Référence de ticket sans blanc (`^[!-~]{1,128}$`).
+    #[serde(deserialize_with = "deserialize_ticket_ref")]
+    pub ticket_ref: String,
+    /// Commit Git source sur 40 hexadécimaux minuscules (`^[0-9a-f]{40}$`).
+    #[serde(deserialize_with = "deserialize_git_revision_40")]
+    pub source_commit: String,
+    /// UUID de l'acquittement durable.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub acknowledgement_id: String,
+    /// UUID de la réclamation atomique au départ.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub claim_id: String,
+    /// Tâche de revue approuvée.
+    pub task: WorkerReviewTask,
+    /// Empreinte `sha256:<64hex>` du JSON ASCII canonique de `task`.
+    #[serde(deserialize_with = "deserialize_prefixed_sha256")]
+    pub task_digest: String,
+}
+
+impl WorkerReviewContext {
+    /// Vérifie les invariants internes de contrat (`schema_version`, `task` <= `16 KiB` et `task_digest`).
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si un champ ou `task_digest` diverge.
+    pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.schema_version != SCHEMA_REVIEW_CONTEXT_V1 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "schema_version contexte de revue inattendu '{}' (attendu '{SCHEMA_REVIEW_CONTEXT_V1}')",
+                    self.schema_version
+                ),
+            });
+        }
+        let expected_task_digest = self.task.canonical_ascii_digest()?;
+        if self.task_digest != expected_task_digest {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "task_digest divergent : reçu {}, calculé {expected_task_digest}",
+                    self.task_digest
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Requête fermée pour `POST /internal/v1/worker-missions/review-report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerReviewReportRequest {
+    /// Identifiant de contrat (`aifm.worker-review-report-request.v1`).
+    pub schema_version: String,
+    /// UUID de la mission.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub mission_id: String,
+    /// UUID de la tentative.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+    /// UUID de l'acquittement durable.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub acknowledgement_id: String,
+    /// UUID de la réclamation au départ.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub claim_id: String,
+    /// UUID unique du rapport produit.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub report_id: String,
+    /// Référence de ticket liée au contexte (`^[!-~]{1,128}$`).
+    #[serde(deserialize_with = "deserialize_ticket_ref")]
+    pub ticket_ref: String,
+    /// Commit source examiné (`^[0-9a-f]{40}$`).
+    #[serde(deserialize_with = "deserialize_git_revision_40")]
+    pub source_commit: String,
+    /// Contenu Markdown du rapport (non blanc, `<= 32 768` octets JSON ASCII canoniques).
+    #[serde(deserialize_with = "deserialize_report_markdown")]
+    pub report_markdown: String,
+}
+
+impl WorkerReviewReportRequest {
+    /// Construit et valide une requête fermée `/review-report`.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] si `ticket_ref`, `source_commit`,
+    /// `report_markdown` ou la taille totale `<= 65 536` est hors bornes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "9 champs exacts exigés par le contrat fermé aifm.worker-review-report-request.v1"
+    )]
+    pub fn new(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        acknowledgement_id: Uuid,
+        claim_id: Uuid,
+        report_id: Uuid,
+        ticket_ref: String,
+        source_commit: String,
+        report_markdown: String,
+    ) -> Result<Self, BootstrapError> {
+        validate_ticket_ref(&ticket_ref).map_err(|reason| BootstrapError::IntegrityViolation {
+            reason: format!("ticket_ref invalide : {reason}"),
+        })?;
+        validate_git_revision_40(&source_commit).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("source_commit invalide : {reason}"),
+            }
+        })?;
+        validate_report_markdown(&report_markdown)?;
+        let req = Self {
+            schema_version: String::from(SCHEMA_REVIEW_REPORT_REQUEST_V1),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            acknowledgement_id: acknowledgement_id.hyphenated().to_string(),
+            claim_id: claim_id.hyphenated().to_string(),
+            report_id: report_id.hyphenated().to_string(),
+            ticket_ref,
+            source_commit,
+            report_markdown,
+        };
+        req.validate()?;
+        Ok(req)
+    }
+
+    /// Valide les bornes fermées et la taille sérialisée `<= 65 536` octets.
+    ///
+    /// # Errors
+    /// Retourne [`BootstrapError::IntegrityViolation`] en cas de dépassement ou format invalide.
+    pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.schema_version != SCHEMA_REVIEW_REPORT_REQUEST_V1 {
+            return Err(BootstrapError::IntegrityViolation {
+                reason: format!(
+                    "schema_version review-report-request inattendu '{}'",
+                    self.schema_version
+                ),
+            });
+        }
+        validate_ticket_ref(&self.ticket_ref).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("ticket_ref invalide : {reason}"),
+            }
+        })?;
+        validate_git_revision_40(&self.source_commit).map_err(|reason| {
+            BootstrapError::IntegrityViolation {
+                reason: format!("source_commit invalide : {reason}"),
+            }
+        })?;
+        validate_report_markdown(&self.report_markdown)?;
+        let _ = encode_bounded_request_with_limit(self, MAX_REVIEW_BYTES)?;
+        Ok(())
+    }
+}
+
+/// Requête fermée pour `POST /internal/v1/worker-missions/review-report/read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerReviewReportReadRequest {
+    /// Identifiant de contrat (`aifm.worker-review-report-read.v1`).
+    pub schema_version: String,
+    /// UUID de la mission.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub mission_id: String,
+    /// UUID de la tentative.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub attempt_id: String,
+    /// UUID de l'acquittement durable.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub acknowledgement_id: String,
+    /// UUID de la réclamation au départ.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub claim_id: String,
+    /// UUID du rapport recherché.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub report_id: String,
+}
+
+impl WorkerReviewReportReadRequest {
+    /// Construit une requête `/review-report/read` fermée.
+    #[must_use]
+    pub fn new(
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        acknowledgement_id: Uuid,
+        claim_id: Uuid,
+        report_id: Uuid,
+    ) -> Self {
+        Self {
+            schema_version: String::from(SCHEMA_REVIEW_REPORT_READ_V1),
+            mission_id: mission_id.hyphenated().to_string(),
+            attempt_id: attempt_id.hyphenated().to_string(),
+            acknowledgement_id: acknowledgement_id.hyphenated().to_string(),
+            claim_id: claim_id.hyphenated().to_string(),
+            report_id: report_id.hyphenated().to_string(),
+        }
+    }
+}
+
+/// Reçu durable retourné par `/review-report` et `/review-report/read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerReviewReportReceipt {
+    /// Identifiant de contrat (`aifm.worker-review-report.v1`).
+    pub schema_version: String,
+    /// Statut nominal attendu (`"WORKER_REVIEW_RECORDED"`).
+    pub status: String,
+    /// Contexte complet de revue figé côté serveur.
+    pub context: WorkerReviewContext,
+    /// UUID de l'acquittement lié.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub acknowledgement_id: String,
+    /// UUID de la réclamation liée.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub claim_id: String,
+    /// UUID du rapport persisté.
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub report_id: String,
+    /// Identifiant d'étape côté checkpoint AIFM (`== mission_id`).
+    #[serde(deserialize_with = "deserialize_canonical_uuid")]
+    pub step_id: String,
+    /// Contenu Markdown persisté côté AIFM.
+    #[serde(deserialize_with = "deserialize_report_markdown")]
+    pub report_markdown: String,
+}
+
+/// Sérialise une valeur JSON au format ASCII canonique strict (`sort_keys=True`, sans espaces,
+/// `ensure_ascii=True` avec paires de substitution UTF-16 minuscules comme Python `json.dumps`).
 ///
 /// # Errors
-/// Retourne [`BootstrapError::IntegrityViolation`] si la sérialisation échoue ou dépasse `4 KiB`.
-pub fn encode_bounded_request<T: Serialize>(value: &T) -> Result<Vec<u8>, BootstrapError> {
-    let encoded = serde_json::to_vec(value).map_err(|err| BootstrapError::IntegrityViolation {
-        reason: format!("sérialisation requête JSON impossible : {err}"),
-    })?;
-    if encoded.is_empty() || encoded.len() > MAX_REQUEST_BYTES {
+/// Retourne [`BootstrapError::IntegrityViolation`] si l'imbrication dépasse `128` niveaux ou si un
+/// nombre non fini est rencontré.
+pub fn canonical_ascii_json_bytes(value: &Value) -> Result<Vec<u8>, BootstrapError> {
+    let mut out = String::new();
+    write_canonical_ascii_json(value, &mut out, 0)?;
+    Ok(out.into_bytes())
+}
+
+fn write_canonical_ascii_json(
+    value: &Value,
+    out: &mut String,
+    depth: usize,
+) -> Result<(), BootstrapError> {
+    if depth > 128 {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("profondeur JSON canonique supérieure à 128 niveaux"),
+        });
+    }
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                let _ = write!(out, "{i}");
+            } else if let Some(u) = num.as_u64() {
+                let _ = write!(out, "{u}");
+            } else if let Some(f) = num.as_f64() {
+                if !f.is_finite() {
+                    return Err(BootstrapError::IntegrityViolation {
+                        reason: String::from("nombre non fini interdit en JSON canonique"),
+                    });
+                }
+                let _ = write!(out, "{num}");
+            } else {
+                let _ = write!(out, "{num}");
+            }
+        }
+        Value::String(text) => write_canonical_ascii_string(text, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_ascii_json(item, out, depth + 1)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            // Trier explicitement les clés indépendamment d'un éventuel `preserve_order` du workspace.
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            out.push('{');
+            for (idx, (key, val)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_ascii_string(key, out);
+                out.push(':');
+                write_canonical_ascii_json(val, out, depth + 1)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn write_canonical_ascii_string(text: &str, out: &mut String) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f || !c.is_ascii() => {
+                let code = c as u32;
+                if code <= 0xFFFF {
+                    let _ = write!(out, "\\u{code:04x}");
+                } else {
+                    let adj = code - 0x1_0000;
+                    let high = 0xD800 + (adj >> 10);
+                    let low = 0xDC00 + (adj & 0x3FF);
+                    let _ = write!(out, "\\u{high:04x}\\u{low:04x}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Sérialise une requête au format JSON ASCII canonique borné par `max_bytes`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si la sérialisation échoue ou dépasse `max_bytes`.
+pub fn encode_bounded_request_with_limit<T: Serialize>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BootstrapError> {
+    let json_val =
+        serde_json::to_value(value).map_err(|err| BootstrapError::IntegrityViolation {
+            reason: format!("conversion JSON requête impossible : {err}"),
+        })?;
+    let encoded = canonical_ascii_json_bytes(&json_val)?;
+    if encoded.is_empty() || encoded.len() > max_bytes {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(
-                "taille de requête hors bornes ({} octets, max {MAX_REQUEST_BYTES})",
+                "taille de requête hors bornes ({} octets, max {max_bytes})",
                 encoded.len()
             ),
         });
     }
     Ok(encoded)
+}
+
+/// Sérialise une requête vers JSON ASCII canonique en appliquant le plafond strict `MAX_REQUEST_BYTES`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si la sérialisation échoue ou dépasse `4 KiB`.
+pub fn encode_bounded_request<T: Serialize>(value: &T) -> Result<Vec<u8>, BootstrapError> {
+    encode_bounded_request_with_limit(value, MAX_REQUEST_BYTES)
+}
+
+/// Sérialise une requête `/review-report` vers JSON ASCII canonique borné par `MAX_REVIEW_BYTES` (`64 KiB`).
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le corps est invalide ou dépasse `64 KiB`.
+pub fn encode_bounded_review_report_request(
+    req: &WorkerReviewReportRequest,
+) -> Result<Vec<u8>, BootstrapError> {
+    req.validate()?;
+    encode_bounded_request_with_limit(req, MAX_REVIEW_BYTES)
 }
 
 /// Décode strictement un manifeste `/fetch` après validation UTF-8, taille et clés uniques.
@@ -511,6 +1107,70 @@ pub fn decode_receipt_strict(
     raw_bytes: &[u8],
 ) -> Result<WorkerAcknowledgementReceipt, BootstrapError> {
     decode_strict_bounded(raw_bytes, MAX_RECEIPT_BYTES, "reçu")
+}
+
+/// Décode strictement la réponse atomique de `/claim-start`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le corps dépasse `MAX_RECEIPT_BYTES`,
+/// contient une clé dupliquée/inconnue ou a un `schema_version` inattendu.
+pub fn decode_start_claim_strict(raw_bytes: &[u8]) -> Result<WorkerStartClaim, BootstrapError> {
+    let claim: WorkerStartClaim =
+        decode_strict_bounded(raw_bytes, MAX_RECEIPT_BYTES, "claim-start")?;
+    if claim.schema_version != SCHEMA_START_CLAIM_V1 {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "schema_version claim-start inattendu '{}' (attendu '{SCHEMA_START_CLAIM_V1}')",
+                claim.schema_version
+            ),
+        });
+    }
+    Ok(claim)
+}
+
+/// Décode strictement la réponse `/review-context` et vérifie `task` + `task_digest`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le corps dépasse `MAX_REVIEW_BYTES`,
+/// viole le schéma fermé ou présente un `task_digest` divergent.
+pub fn decode_review_context_strict(
+    raw_bytes: &[u8],
+) -> Result<WorkerReviewContext, BootstrapError> {
+    let ctx: WorkerReviewContext =
+        decode_strict_bounded(raw_bytes, MAX_REVIEW_BYTES, "review-context")?;
+    ctx.validate()?;
+    Ok(ctx)
+}
+
+/// Décode strictement le reçu durable de `/review-report` ou `/review-report/read`.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si le corps dépasse `MAX_REVIEW_BYTES`,
+/// viole le schéma fermé, n'a pas le statut `WORKER_REVIEW_RECORDED` ou diverge sur `task_digest`.
+pub fn decode_review_report_strict(
+    raw_bytes: &[u8],
+) -> Result<WorkerReviewReportReceipt, BootstrapError> {
+    let receipt: WorkerReviewReportReceipt =
+        decode_strict_bounded(raw_bytes, MAX_REVIEW_BYTES, "review-report")?;
+    if receipt.schema_version != SCHEMA_REVIEW_REPORT_V1 {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "schema_version review-report inattendu '{}' (attendu '{SCHEMA_REVIEW_REPORT_V1}')",
+                receipt.schema_version
+            ),
+        });
+    }
+    if receipt.status != STATUS_WORKER_REVIEW_RECORDED {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "statut review-report inattendu '{}' (attendu '{STATUS_WORKER_REVIEW_RECORDED}')",
+                receipt.status
+            ),
+        });
+    }
+    receipt.context.validate()?;
+    validate_report_markdown(&receipt.report_markdown)?;
+    Ok(receipt)
 }
 
 /// Décode strictement un corps d'erreur `aifm.worker-mission-error.v1`.
@@ -640,6 +1300,42 @@ pub fn validate_workflow_name(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Valide une référence de ticket fermée sans espace (`^[!-~]{1,128}$`).
+///
+/// # Errors
+/// Retourne une description statique si la référence est vide, dépasse `128` octets ou contient un
+/// caractère hors ASCII imprimable visible (`0x21..=0x7E`).
+pub fn validate_ticket_ref(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() || raw.len() > 128 || !raw.bytes().all(|byte| matches!(byte, 0x21..=0x7e)) {
+        return Err("ticket_ref doit comporter entre 1 et 128 octets ASCII visibles [!-~]");
+    }
+    Ok(())
+}
+
+/// Valide `report_markdown` selon `review_report.py::validate_report` : non blanc et taille JSON
+/// ASCII canonique `<= 32 768` octets.
+///
+/// # Errors
+/// Retourne [`BootstrapError::IntegrityViolation`] si la chaîne est vide/blanche ou dépasse le
+/// plafond JSON ASCII canonique (`MAX_REVIEW_MARKDOWN_JSON_BYTES`).
+pub fn validate_report_markdown(raw: &str) -> Result<(), BootstrapError> {
+    if raw.trim().is_empty() {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("report_markdown ne peut pas être vide ou uniquement blanc"),
+        });
+    }
+    let encoded_len = canonical_ascii_json_bytes(&Value::String(raw.to_owned()))?.len();
+    if encoded_len > MAX_REVIEW_MARKDOWN_JSON_BYTES {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!(
+                "report_markdown dépasse {MAX_REVIEW_MARKDOWN_JSON_BYTES} octets JSON ASCII canoniques \
+                 ({encoded_len} octets)"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn decode_strict_bounded<T>(
     raw_bytes: &[u8],
     max_bytes: usize,
@@ -728,9 +1424,10 @@ where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    if raw.is_empty() || raw.len() > 256 {
+    let char_len = raw.chars().count();
+    if char_len == 0 || char_len > 256 {
         return Err(de::Error::custom(
-            "published_by doit contenir entre 1 et 256 octets",
+            "published_by doit contenir entre 1 et 256 caractères",
         ));
     }
     Ok(raw)
@@ -763,7 +1460,8 @@ where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    if raw.is_empty() || raw.len() > 256 || raw.chars().all(char::is_whitespace) {
+    let char_len = raw.chars().count();
+    if char_len == 0 || char_len > 256 || raw.chars().all(char::is_whitespace) {
         return Err(de::Error::custom(
             "instance_id doit être une chaîne non vide d'au plus 256 caractères",
         ));
@@ -782,6 +1480,74 @@ where
             "issuer et subject doivent contenir entre 1 et 512 caractères",
         ));
     }
+    Ok(raw)
+}
+
+fn deserialize_ticket_ref<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    validate_ticket_ref(&raw).map_err(de::Error::custom)?;
+    Ok(raw)
+}
+
+fn deserialize_review_task_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    let char_len = raw.chars().count();
+    if char_len == 0 || char_len > 2_048 {
+        return Err(de::Error::custom(
+            "agent_role et objective doivent contenir entre 1 et 2048 caractères",
+        ));
+    }
+    Ok(raw)
+}
+
+fn deserialize_review_task_items<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let items = Vec::<String>::deserialize(deserializer)?;
+    if items.is_empty() || items.len() > 64 {
+        return Err(de::Error::custom(
+            "inputs et tools doivent contenir entre 1 et 64 éléments",
+        ));
+    }
+    for item in &items {
+        let char_len = item.chars().count();
+        if char_len == 0 || char_len > 512 {
+            return Err(de::Error::custom(
+                "chaque entrée de inputs/tools doit contenir entre 1 et 512 caractères",
+            ));
+        }
+    }
+    Ok(items)
+}
+
+fn deserialize_non_empty_limits<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let map = BTreeMap::<String, Value>::deserialize(deserializer)?;
+    if map.is_empty() {
+        return Err(de::Error::custom(
+            "review-context.task.limits doit être un objet JSON non vide",
+        ));
+    }
+    Ok(map)
+}
+
+fn deserialize_report_markdown<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    validate_report_markdown(&raw).map_err(de::Error::custom)?;
     Ok(raw)
 }
 
@@ -961,5 +1727,246 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn multibyte_unicode_ids_enforce_256_chars_not_256_bytes() {
+        let encoded = BASE64_STANDARD.encode(FIXTURE_WORKFLOW.as_bytes());
+        let unicode_200 = "é".repeat(200);
+        let unicode_256 = "é".repeat(256);
+        let unicode_257 = "é".repeat(257);
+
+        let build_manifest = |published_by: &str| {
+            serde_json::json!({
+                "schema_version": SCHEMA_MANIFEST_V1,
+                "mission": {
+                    "mission_id": "11111111-1111-4111-8111-111111111111",
+                    "tenant_id": "00000001-abcd-4abc-8123-000000000001",
+                    "project_id": "00000002-abcd-4abc-8123-000000000001",
+                    "run_id": "00000003-abcd-4abc-8123-000000000001",
+                    "attempt_id": "22222222-2222-4222-8222-222222222222",
+                    "generation": 1,
+                    "workflow": "abc",
+                    "revision": 7,
+                    "installation_id": "00000004-abcd-4abc-8123-000000000001",
+                    "policy_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "image_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "expires_at": 1_893_456_000
+                },
+                "workflow": {
+                    "name": "abc",
+                    "revision": 7,
+                    "digest": FIXTURE_RAW_DIGEST,
+                    "content_base64": encoded,
+                    "published_by": published_by
+                },
+                "admission_id": "44444444-4444-4444-8444-444444444444"
+            })
+            .to_string()
+        };
+
+        assert!(decode_manifest_strict(build_manifest(&unicode_200).as_bytes()).is_ok());
+        assert!(decode_manifest_strict(build_manifest(&unicode_256).as_bytes()).is_ok());
+        assert!(decode_manifest_strict(build_manifest(&unicode_257).as_bytes()).is_err());
+
+        let build_identity = |instance_id: &str| {
+            serde_json::json!({
+                "issuer": "https://issuer.example.invalid",
+                "subject": "system:serviceaccount:ns:sa",
+                "tenant_id": "00000001-abcd-4abc-8123-000000000001",
+                "installation_id": "00000004-abcd-4abc-8123-000000000001",
+                "instance_id": instance_id
+            })
+        };
+        assert!(
+            serde_json::from_value::<VerifiedWorkloadIdentity>(build_identity(&unicode_200))
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<VerifiedWorkloadIdentity>(build_identity(&unicode_256))
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<VerifiedWorkloadIdentity>(build_identity(&unicode_257))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn canonical_ascii_json_matches_python_and_enforces_markdown_and_task_bounds() {
+        let sample = serde_json::json!({
+            "b": 1,
+            "a": {
+                "z": true,
+                "m": [null, 42, -7]
+            }
+        });
+        assert_eq!(
+            std::str::from_utf8(&canonical_ascii_json_bytes(&sample).unwrap()).unwrap(),
+            r#"{"a":{"m":[null,42,-7],"z":true},"b":1}"#
+        );
+
+        let tricky = Value::String(String::from("hello\"\\/\x08\x0c\n\r\t\x00\x1f\x7fé😀<>"));
+        assert_eq!(
+            std::str::from_utf8(&canonical_ascii_json_bytes(&tricky).unwrap()).unwrap(),
+            r#""hello\"\\/\b\f\n\r\t\u0000\u001f\u007f\u00e9\ud83d\ude00<>""#
+        );
+
+        assert!(validate_report_markdown(&"x".repeat(32_766)).is_ok());
+        assert!(validate_report_markdown(&"x".repeat(32_767)).is_err());
+        assert!(validate_report_markdown(&"é".repeat(5_461)).is_ok());
+        assert!(validate_report_markdown(&"é".repeat(5_462)).is_err());
+        assert!(validate_report_markdown("  \n\t").is_err());
+    }
+
+    #[test]
+    fn tranche2_start_claim_and_review_context_codecs_validate_bounds_and_task_digest() {
+        let m = Uuid::from_u128(0x1111);
+        let a = Uuid::from_u128(0x2222);
+        let ack = Uuid::from_u128(0x3333);
+        let claim = Uuid::from_u128(0x4444);
+
+        let claim_req = WorkerStartClaimRequest::new(m, a, ack, claim);
+        assert!(encode_bounded_request(&claim_req).is_ok());
+
+        let claim_resp_bytes = serde_json::json!({
+            "schema_version": SCHEMA_START_CLAIM_V1,
+            "mission_id": m.hyphenated().to_string(),
+            "attempt_id": a.hyphenated().to_string(),
+            "acknowledgement_id": ack.hyphenated().to_string(),
+            "claim_id": claim.hyphenated().to_string(),
+            "disposition": "emit_once"
+        })
+        .to_string();
+        let decoded_claim = decode_start_claim_strict(claim_resp_bytes.as_bytes()).unwrap();
+        assert_eq!(decoded_claim.disposition, StartClaimDisposition::EmitOnce);
+
+        let task = WorkerReviewTask {
+            agent_role: String::from("reviewer"),
+            objective: String::from("Review commit é"),
+            inputs: vec![String::from("commit")],
+            tools: vec![String::from("read")],
+            limits: BTreeMap::from([(String::from("network"), Value::Bool(false))]),
+        };
+        let task_digest = task.canonical_ascii_digest().unwrap();
+        let commit = "a".repeat(40);
+        let ctx_val = serde_json::json!({
+            "schema_version": SCHEMA_REVIEW_CONTEXT_V1,
+            "mission_id": m.hyphenated().to_string(),
+            "attempt_id": a.hyphenated().to_string(),
+            "run_id": Uuid::from_u128(0x6666).hyphenated().to_string(),
+            "generation": 1,
+            "tenant_id": Uuid::from_u128(0x7777).hyphenated().to_string(),
+            "project_id": Uuid::from_u128(0x8888).hyphenated().to_string(),
+            "installation_id": Uuid::from_u128(0x9999).hyphenated().to_string(),
+            "workflow_id": "abc",
+            "revision": 7,
+            "workflow_digest": format!("sha256:{}", "c".repeat(64)),
+            "policy_digest": format!("sha256:{}", "d".repeat(64)),
+            "expires_at": 1_893_456_000,
+            "admission_id": Uuid::from_u128(0xAAAA).hyphenated().to_string(),
+            "dispatch_operation_id": Uuid::from_u128(0xBBBB).hyphenated().to_string(),
+            "ticket_ref": "AIFM-023",
+            "source_commit": commit,
+            "acknowledgement_id": ack.hyphenated().to_string(),
+            "claim_id": claim.hyphenated().to_string(),
+            "task": serde_json::to_value(&task).unwrap(),
+            "task_digest": task_digest,
+        });
+        let ctx_bytes = canonical_ascii_json_bytes(&ctx_val).unwrap();
+        let ctx = decode_review_context_strict(&ctx_bytes).unwrap();
+        assert_eq!(ctx.ticket_ref, "AIFM-023");
+
+        let mut bad_digest_val = ctx_val;
+        bad_digest_val.as_object_mut().unwrap().insert(
+            String::from("task_digest"),
+            Value::String(format!("sha256:{}", "0".repeat(64))),
+        );
+        assert!(matches!(
+            decode_review_context_strict(&canonical_ascii_json_bytes(&bad_digest_val).unwrap())
+                .unwrap_err(),
+            BootstrapError::IntegrityViolation { .. }
+        ));
+    }
+
+    #[test]
+    fn tranche2_review_report_and_error_codecs_validate_round_trip() {
+        let m = Uuid::from_u128(0x1111);
+        let a = Uuid::from_u128(0x2222);
+        let ack = Uuid::from_u128(0x3333);
+        let claim = Uuid::from_u128(0x4444);
+        let report_id = Uuid::from_u128(0x5555);
+        let commit = "a".repeat(40);
+        let task = WorkerReviewTask {
+            agent_role: String::from("reviewer"),
+            objective: String::from("Review commit é"),
+            inputs: vec![String::from("commit")],
+            tools: vec![String::from("read")],
+            limits: BTreeMap::from([(String::from("network"), Value::Bool(false))]),
+        };
+        let ctx_val = serde_json::json!({
+            "schema_version": SCHEMA_REVIEW_CONTEXT_V1,
+            "mission_id": m.hyphenated().to_string(),
+            "attempt_id": a.hyphenated().to_string(),
+            "run_id": Uuid::from_u128(0x6666).hyphenated().to_string(),
+            "generation": 1,
+            "tenant_id": Uuid::from_u128(0x7777).hyphenated().to_string(),
+            "project_id": Uuid::from_u128(0x8888).hyphenated().to_string(),
+            "installation_id": Uuid::from_u128(0x9999).hyphenated().to_string(),
+            "workflow_id": "abc",
+            "revision": 7,
+            "workflow_digest": format!("sha256:{}", "c".repeat(64)),
+            "policy_digest": format!("sha256:{}", "d".repeat(64)),
+            "expires_at": 1_893_456_000,
+            "admission_id": Uuid::from_u128(0xAAAA).hyphenated().to_string(),
+            "dispatch_operation_id": Uuid::from_u128(0xBBBB).hyphenated().to_string(),
+            "ticket_ref": "AIFM-023",
+            "source_commit": commit,
+            "acknowledgement_id": ack.hyphenated().to_string(),
+            "claim_id": claim.hyphenated().to_string(),
+            "task": serde_json::to_value(&task).unwrap(),
+            "task_digest": task.canonical_ascii_digest().unwrap(),
+        });
+
+        let rep_req = WorkerReviewReportRequest::new(
+            m,
+            a,
+            ack,
+            claim,
+            report_id,
+            String::from("AIFM-023"),
+            commit,
+            String::from("# Revue\nOK."),
+        )
+        .unwrap();
+        assert!(encode_bounded_review_report_request(&rep_req).is_ok());
+
+        let rep_resp_val = serde_json::json!({
+            "schema_version": SCHEMA_REVIEW_REPORT_V1,
+            "status": STATUS_WORKER_REVIEW_RECORDED,
+            "context": ctx_val,
+            "acknowledgement_id": ack.hyphenated().to_string(),
+            "claim_id": claim.hyphenated().to_string(),
+            "report_id": report_id.hyphenated().to_string(),
+            "step_id": m.hyphenated().to_string(),
+            "report_markdown": "# Revue\nOK.",
+        });
+        let rep = decode_review_report_strict(&canonical_ascii_json_bytes(&rep_resp_val).unwrap())
+            .unwrap();
+        assert_eq!(rep.report_id, report_id.hyphenated().to_string());
+
+        for code in [
+            ERR_START_CLAIM_CONFLICT,
+            ERR_REVIEW_REPORT_NOT_RECORDED,
+            ERR_REVIEW_REPORT_CONFLICT,
+        ] {
+            let err_json = serde_json::json!({
+                "schema_version": SCHEMA_ERROR_V1,
+                "code": code,
+                "retryable": false,
+            })
+            .to_string();
+            assert_eq!(decode_error_strict(err_json.as_bytes()).unwrap().code, code);
+        }
     }
 }

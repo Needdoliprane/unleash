@@ -46,7 +46,7 @@ use configuration::{ConfigurationArgs, ConfigurationTarget};
 use provider::ProviderCommand;
 use terminal::ProcessCommand;
 use update::UpdateCommand;
-use worker_bootstrap::WorkerBootstrapArgs;
+use worker_bootstrap::{WorkerBootstrapArgs, WorkerRunArgs};
 
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -248,9 +248,9 @@ pub enum Commands {
         #[command(subcommand)]
         action: UpdateCommand,
     },
-    /// Opérations worker opt-in (bootstrap AIFM C12 explicite uniquement, `ADR-24`).
+    /// Opérations worker opt-in (AIFM C12 explicite uniquement, `ADR-24`).
     Worker {
-        /// Action worker (`bootstrap`).
+        /// Action worker (`bootstrap`, `claim-start` ou `run`).
         #[command(subcommand)]
         action: WorkerCommand,
     },
@@ -261,6 +261,10 @@ pub enum Commands {
 pub enum WorkerCommand {
     /// Initialise le daemon local à partir d'une configuration AIFM explicite, sans démarrer de run.
     Bootstrap(WorkerBootstrapArgs),
+    /// Consomme `/claim-start` (`emit_once`) et lance exactement un `CreateRun`/`StartRun` épinglé.
+    ClaimStart(WorkerBootstrapArgs),
+    /// Exécute le parcours complet `claim-start` -> `CreateRun`/`StartRun` -> `review-report` (ou `--resume-review`).
+    Run(WorkerRunArgs),
 }
 
 /// Sous-commandes `unleash dev`.
@@ -485,6 +489,10 @@ async fn run_worker_command(
 ) -> Result<Value, CliError> {
     match action {
         WorkerCommand::Bootstrap(args) => worker_bootstrap::run(args, socket, timeout).await,
+        WorkerCommand::ClaimStart(args) => {
+            worker_bootstrap::run_claim_start(args, socket, timeout).await
+        }
+        WorkerCommand::Run(args) => worker_bootstrap::run_pipeline(args, socket, timeout).await,
     }
 }
 

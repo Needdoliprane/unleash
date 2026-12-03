@@ -1,0 +1,38 @@
+{
+  "schema_version": "aifm.worker-review-context.v1",
+  "mission_id": "11111111-1111-4111-8111-111111111111",
+  "attempt_id": "22222222-2222-4222-8222-222222222222",
+  "run_id": "00000003-abcd-4abc-8123-000000000001",
+  "generation": 1,
+  "tenant_id": "00000001-abcd-4abc-8123-000000000001",
+  "project_id": "00000002-abcd-4abc-8123-000000000001",
+  "installation_id": "00000004-abcd-4abc-8123-000000000001",
+  "workflow_id": "abc",
+  "revision": 7,
+  "workflow_digest": "sha256:47b8b4ac6ba49097d669aaa4856c7ca886422b8797260c3da623cf1411b47e73",
+  "policy_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "expires_at": 1893456000,
+  "admission_id": "44444444-4444-4444-8444-444444444444",
+  "dispatch_operation_id": "77777777-7777-4777-8777-777777777777",
+  "ticket_ref": "AIFM-023",
+  "source_commit": "0123456789abcdef0123456789abcdef01234567",
+  "acknowledgement_id": "33333333-3333-4333-8333-333333333333",
+  "claim_id": "55555555-5555-4555-8555-555555555555",
+  "task": {
+    "agent_role": "code_reviewer",
+    "objective": "Examiner le commit epingle et produire un rapport de revue",
+    "inputs": [
+      "git_diff",
+      "commit_metadata"
+    ],
+    "tools": [
+      "git_show",
+      "read_file"
+    ],
+    "limits": {
+      "network": false,
+      "max_duration_seconds": 120
+    }
+  },
+  "task_digest": "sha256:c5ca9c351fda18b0bec807b07538b6b5bc9834d3cda439e50e1b605ef3408880"
+}
