@@ -2,17 +2,46 @@
   "evidence_id": "EV-F002-001",
   "test_id": "T-F002-001",
   "requirement_id": "REQ-PERSIST-001",
-  "commit": "54a94288eb6c2f35be59482f0d66a351488560ec",
-  "command": "cargo test -p unleash-store --all-features --no-fail-fast",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "os": "macOS 27.2.1 arm64",
-    "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)",
-    "sqlite": "3.54.1"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "passed",
-  "observed_at": "2026-11-17T20:29:53Z",
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
-    "crates/unleash-store/tests/t_f002_001_atomic_commit.rs"
+    "crates/unleash-store/tests/t_f002_001_atomic_commit.rs",
+    "crates/unleash-store/tests/t_f002_recovery_classification.rs",
+    "crates/unleash-daemon/tests/t_f001_006_startup_barrier.rs",
+    "crates/unleash-testkit/tests/crash_recovery.rs"
   ],
-  "limits": "Preuve interne passée sur SQLite locale APFS macOS 27.2.1 arm64 sous $TMPDIR (t001_child_crash_entrypoint, test_t_f002_001_c0_c1_c2_atomic_commit_and_cutpoints, test_t_f002_001_sigkill_at_c1_and_c2_real_child : coupures C0/C1/C2 et SIGKILL processus enfant réel avec oracle indépendant). Partial/blocked pour EXT-OS : ne qualifie ni une panne matérielle d'alimentation (power loss) ni ext4 sur Linux Ubuntu 24.04/26.04."
+  "verified_tests": [
+    "crates/unleash-store/tests/t_f002_001_atomic_commit.rs::t001_child_crash_entrypoint",
+    "crates/unleash-store/tests/t_f002_001_atomic_commit.rs::test_t_f002_001_c0_c1_c2_atomic_commit_and_cutpoints",
+    "crates/unleash-store/tests/t_f002_001_atomic_commit.rs::test_t_f002_001_sigkill_at_c1_and_c2_real_child",
+    "crates/unleash-store/tests/t_f002_recovery_classification.rs::t_f002_001_finishes_daemon_recovery_with_the_started_event",
+    "crates/unleash-store/tests/t_f002_recovery_classification.rs::t_f002_001_persists_daemon_shutdown_events_once",
+    "crates/unleash-daemon/tests/t_f001_006_startup_barrier.rs::t_f002_001_explicit_mysql_does_not_open_sqlite",
+    "crates/unleash-daemon/tests/t_f001_006_startup_barrier.rs::t_f002_001_startup_principals_are_atomic",
+    "crates/unleash-testkit/tests/crash_recovery.rs::child_worker_entrypoint",
+    "crates/unleash-testkit/tests/crash_recovery.rs::test_child_crash_c4_abort_process_has_zero_external_effects",
+    "crates/unleash-testkit/tests/crash_recovery.rs::test_child_crash_c4_sigkill_has_zero_external_effects_without_sleep",
+    "crates/unleash-testkit/tests/crash_recovery.rs::test_child_crash_c5_abort_process_records_single_external_effect",
+    "crates/unleash-testkit/tests/crash_recovery.rs::test_child_crash_c5_sigkill_records_single_external_effect_without_sleep",
+    "crates/unleash-testkit/tests/crash_recovery.rs::test_oracle_lives_in_local_tmp_and_rejects_claude_dir"
+  ],
+  "clauses_verified": [
+    "SQLite single-writer atomic commit invariants verified across C0/C1/C2 cutpoints and SIGKILL child crashes",
+    "Explicit MySQL flag refused without silently opening SQLite; startup principals initialized atomically"
+  ],
+  "clauses_not_run": [
+    "All 23 ignored t_f002_mysql_* SQLite/MySQL parity & recovery suite tests requiring a live MySQL 8.4 TLS server",
+    "Bare-metal Ubuntu ext4 power-loss / fsync hardware verification"
+  ],
+  "external_gates": [
+    "EXT-MYSQL",
+    "EXT-OS"
+  ],
+  "limits": "SQLite atomic commit & crash recovery verified; 23 MySQL integration tests skipped offline under EXT-MYSQL and real ext4 host tests under EXT-OS."
 }

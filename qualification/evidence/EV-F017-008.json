@@ -2,17 +2,50 @@
   "evidence_id": "EV-F017-008",
   "test_id": "T-F017-008",
   "requirement_id": "REQ-SEC-008",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-01T13:56:10Z",
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
     "crates/unleash-action-broker/tests/t_f017_008_guard_modes_and_effects.rs",
-    "crates/unleash-action-broker/tests/t_f017_regressions.rs"
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs",
+    "crates/unleash-guard-adapter/tests/t_f017_guard_adapter.rs",
+    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (nom du test) : 9, dont 9 « ok » en campagne CI. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 9 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 9 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F017-008 du dossier (tests.md) demande : « T-F017-008 | AC-F017-008 ; REQ-SEC-008 | Timeout, réponse malformée et version incompatible ; guard_optional + Deny ou obligation non imposable → refus ; RequireApproval approuvée, refusée et non prise en charge ; classe d’effet inconnue refusée avant GuardPort. | EV-F017-008 : assertions, journal causal, versions et artefacts ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "verified_tests": [
+    "crates/unleash-action-broker/tests/t_f017_008_guard_modes_and_effects.rs::t_f017_008_guard_modes_fallbacks_approvals_and_closed_effects_class",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_008_cancelled_guard_keeps_the_original_retry_bound_through_ack_loss",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_008_deserialization_cannot_create_a_replay_with_a_fake_agent",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_008_guard_reconfiguration_invalidates_existing_local_decisions",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_008_human_resolution_is_distinct_and_its_uncertain_commit_replays_exactly",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_008_negotiation_cannot_promote_the_none_accepted_profile",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_008_retry_has_a_new_evaluation_only_after_durable_unavailable_and_backoff",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_008_same_action_retries_only_after_backoff",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_008_unavailable_ack_loss_must_be_resolved_before_a_new_evaluation",
+    "crates/unleash-guard-adapter/tests/t_f017_guard_adapter.rs::t_f017_guard_adapter_check_health_states_and_fail_closed",
+    "crates/unleash-guard-adapter/tests/t_f017_guard_adapter.rs::t_f017_guard_adapter_fail_closed_on_faults_and_no_retries",
+    "crates/unleash-guard-adapter/tests/t_f017_guard_adapter.rs::t_f017_guard_adapter_guard_optional_cannot_bypass_sensitive_or_constrained_allow",
+    "crates/unleash-guard-adapter/tests/t_f017_guard_adapter.rs::t_f017_guard_adapter_manifest_has_no_store_or_daemon_deps",
+    "crates/unleash-guard-adapter/tests/t_f017_guard_adapter.rs::t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac",
+    "crates/unleash-guard-adapter/tests/t_f017_guard_adapter.rs::t_f017_guard_adapter_redacts_secrets_in_debug_display_and_errors",
+    "crates/unleash-guard-adapter/tests/t_f017_guard_adapter.rs::t_f017_guard_adapter_rejects_invalid_endpoints_and_secrets_before_network",
+    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs::t_audit_w3b_sec003_guard_config_health_and_backup_enforcement",
+    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs::t_audit_w3b_terminal_denial_cleans_volatile_secrets_and_renewal_approval_not_disposed",
+    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs::t_audit_w3b_terminal_guard_approval_canary_and_sqlite_arg_redaction"
+  ],
+  "clauses_verified": [
+    "GuardMode fallback, timeout/malformed/incompatible-version fail-closed, RequireApproval resolution, closed EffectsClass",
+    "HttpGuardAdapter HMAC-SHA-256 verification & daemon ReadGuardHealth / ResolveActionApproval on loopback double (W3B)"
+  ],
+  "clauses_not_run": [
+    "Compatibility, latency, credentials, and revocation testing against real production OVPT AI-Guard endpoint"
+  ],
+  "external_gates": [
+    "EXT-GUARD"
+  ],
+  "limits": "HttpGuardAdapter & daemon W3B Guard wiring verified against loopback HTTP double; live endpoint under EXT-GUARD."
 }

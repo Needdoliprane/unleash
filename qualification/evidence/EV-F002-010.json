@@ -2,17 +2,55 @@
   "evidence_id": "EV-F002-010",
   "test_id": "T-F002-010",
   "requirement_id": "REQ-PERSIST-010",
-  "commit": "54a94288eb6c2f35be59482f0d66a351488560ec",
-  "command": "cargo test -p unleash-store --all-features --no-fail-fast",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "os": "macOS 27.2.1 arm64",
-    "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)",
-    "sqlite": "3.54.1"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "passed",
-  "observed_at": "2026-11-17T20:29:53Z",
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
-    "crates/unleash-store/tests/t_f002_010_backup_restore.rs"
+    "crates/unleash-store/tests/t_f002_010_backup_restore.rs",
+    "crates/unleash-store/tests/t_f002_010_backup_destination.rs",
+    "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs",
+    "crates/unleash-daemon/tests/t_audit_w1d_reliability.rs",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_a.rs",
+    "crates/unleash-daemon/tests/e2e_m1_restore_lineage.rs"
   ],
-  "limits": "Preuve interne passée sur fixture SQLite locale APFS macOS 27.2.1 arm64 (test_t_f002_010_backup_c11_rotation_event_tombstone_and_hostile_restore et prop_store_fences_budgets_and_receipts_never_regress : Online Backup API, C11a..d, rotation 7+4, restore offline hostile avec neutralisation synthétique, capsule inbox/actions/budgets, rollback C11RestoreBeforeActivate, RestorationBlocked, tombstone). Partial/blocked pour M2/M7 EXT-OS : neutralisation sur vrais processus process-host distribués et matrice Linux ext4."
+  "verified_tests": [
+    "crates/unleash-store/tests/t_f002_010_backup_restore.rs::prop_store_fences_budgets_and_receipts_never_regress",
+    "crates/unleash-store/tests/t_f002_010_backup_restore.rs::t_f002_010_refuses_a_backup_of_another_schema_number_before_restore_writes",
+    "crates/unleash-store/tests/t_f002_010_backup_restore.rs::t_f002_010_refuses_a_backup_with_incompatible_catalogue_before_restore_writes",
+    "crates/unleash-store/tests/t_f002_010_backup_restore.rs::t_f002_010_refuses_a_readable_source_with_incompatible_catalogue",
+    "crates/unleash-store/tests/t_f002_010_backup_restore.rs::t_f002_010_refuses_an_existing_target_with_incompatible_catalogue",
+    "crates/unleash-store/tests/t_f002_010_backup_restore.rs::t_f002_010_requires_a_self_contained_backup_snapshot",
+    "crates/unleash-store/tests/t_f002_010_backup_restore.rs::test_t_f002_010_backup_c11_rotation_event_tombstone_and_hostile_restore",
+    "crates/unleash-store/tests/t_f002_010_backup_restore.rs::w1_b_rotation_unlink_failure_marks_cleanup_pending_and_resumes_after_reopen",
+    "crates/unleash-store/tests/t_f002_010_backup_destination.rs::t_f002_010_destination_collision_after_c11a_preserves_target_and_durable_job",
+    "crates/unleash-store/tests/t_f002_010_backup_destination.rs::t_f002_010_existing_directory_is_untouched_without_acquiring_a_barrier",
+    "crates/unleash-store/tests/t_f002_010_backup_destination.rs::t_f002_010_existing_or_dangling_symlink_is_untouched_without_a_barrier",
+    "crates/unleash-store/tests/t_f002_010_backup_destination.rs::t_f002_010_new_leaf_is_private_complete_and_validated",
+    "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs::fun001_nominal_restore_passes_and_is_readable_by_another_client",
+    "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs::fun001_restore_accepted_from_read_only_recovery_after_blocked_and_rejects_after_handover",
+    "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs::fun001_restore_blocks_on_inflight_sqlite_action_dispatch_without_early_snapshot",
+    "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs::fun001_restore_blocks_on_unneutralized_worker_without_early_snapshot",
+    "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs::fun001_restore_waits_for_active_worker_before_snapshotting_and_captures_committed_outcome",
+    "crates/unleash-daemon/tests/t_audit_w1d_reliability.rs::fun010_periodic_backup_scheduler_cadence_restart_rotation_and_deferrals",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_a.rs::b1_restore_blocked_persisted_in_source_and_quarantined_ipc",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_a.rs::security_recovery_validate_and_restore_backup_ipc",
+    "crates/unleash-daemon/tests/e2e_m1_restore_lineage.rs::e2e_m1_restore_preserves_lineage_receipt_and_prevents_second_effect"
+  ],
+  "clauses_verified": [
+    "Online step(-1) backup, integrity_check & foreign_key_check, pre-restore snapshot, symlink/dir destination guards",
+    "7+4 rotation with physical-before-catalog unlink cleanup (FUN-010/W1-B), W1-R fail-closed restore barrier retention",
+    "Broker/worker drain before restore snapshot and ReadOnlyRecovery fallback on blocked worker (FUN-001)"
+  ],
+  "clauses_not_run": [
+    "Cross-OS physical ext4 vs APFS fsync/volume restore verification and launchd/systemd host neutralization"
+  ],
+  "external_gates": [
+    "EXT-OS"
+  ],
+  "limits": "Verified across C11 cutpoints, FUN-001, FUN-010, and W1-R on Docker Linux; physical ext4/APFS host matrix under EXT-OS."
 }

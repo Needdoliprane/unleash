@@ -2,16 +2,57 @@
   "evidence_id": "EV-F019-016",
   "test_id": "T-F019-016",
   "requirement_id": "REQ-AUTO-016",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "apps/gui-renderer: pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test && pnpm run build ; sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16_renderer": "pnpm 10.34.9, Vite 7.3.8, Vitest (jsdom) in apps/gui-renderer — 12/12 files, 92/92 tests passed",
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-01T13:56:10Z",
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
+    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs",
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs",
+    "crates/unleash-tui/tests/t_audit_fun002_fun004.rs",
+    "crates/unleash-tui/tests/t_audit_w3e_ux_tui.rs",
+    "apps/gui-renderer/src/__tests__/guidedSetup.test.tsx",
+    "apps/gui-renderer/src/__tests__/uxAuditFixes.test.tsx",
     "crates/unleash-harness/tests/t_f019_automations.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (nom du test) : 1, dont 1 « ok » en campagne CI. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 1 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 1 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F019-016 du dossier (tests.md) demande : « T-F019-016 → AC-F019-016 → EV-F019-016 | Exécuter les opérations de conception/registre/données/run/repair depuis les trois clients ; casser transport après commit et reconnecter. Comparer commandes, receipts et projections normalisées ; une clé répétée ne crée ni nouveau run ni nouvelle publication. ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "verified_tests": [
+    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs::e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore",
+    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs::e2e_v1_parcours_q20_client_upload_segment_and_parity_204",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs::t_3bc_automations_full_lifecycle_q20_and_guards",
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs::t_auto01_interrupt_after_row_zero_and_resume_across_restart_renewed_fence_no_duplicate",
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs::t_auto01_pause_run_resume_run_unblocks_waiting_durable_and_completes_e2e",
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs::t_auto01_publish_import_create_run_start_and_execute_two_rows_via_ipc",
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs::t_auto01_resolve_action_outcome_confirm_and_abandon_e2e",
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs::t_auto01_synthetic_workflow_version_for_each_zero_agents_starts_cleanly",
+    "crates/unleash-tui/tests/t_audit_fun002_fun004.rs::fun002_fail_closed_when_create_fails_or_validation_non_valid_or_refused_or_blocked",
+    "crates/unleash-tui/tests/t_audit_fun002_fun004.rs::fun002_guided_setup_daemon_refusal_recovery_and_overview_capacity",
+    "crates/unleash-tui/tests/t_audit_fun002_fun004.rs::fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply",
+    "crates/unleash-tui/tests/t_audit_fun002_fun004.rs::fun002_palette_apply_guided_setup_enforces_preconditions_and_never_uses_fake_defaults",
+    "crates/unleash-tui/tests/t_audit_w3e_ux_tui.rs::v1_06_s01_q20_french_steps_80x24_first_refusal_recovery_and_draft_resume",
+    "apps/gui-renderer/src/__tests__/guidedSetup.test.tsx::exécute Create -> Save -> Validate -> Preview -> Apply avec payload complet et recharge la projection",
+    "apps/gui-renderer/src/__tests__/guidedSetup.test.tsx::gère un refus preview obsolète / ValidationMissing via l'action unique « Revalider et prévisualiser »",
+    "apps/gui-renderer/src/__tests__/guidedSetup.test.tsx::invalide validation_id et preview_digest dès la moindre édition après aperçu et bloque Apply",
+    "apps/gui-renderer/src/__tests__/guidedSetup.test.tsx::ne transitionne pas vers applied et n'appelle pas onApplied si ApplyGuidedSetup retourne blocked ou rejected",
+    "apps/gui-renderer/src/__tests__/guidedSetup.test.tsx::échoue fermé sur GetGuidedSetupValidation (invalid, needs_prerequisites, statut inconnu, erreur IPC) et n'invalide pas sur OutcomeUnknown",
+    "apps/gui-renderer/src/__tests__/uxAuditFixes.test.tsx::S-01 : distingue validation_receipt_id vs validation_id via GetGuidedSetupValidation, invalide les preuves périmées et isole deux brouillons consécutifs",
+    "apps/gui-renderer/src/__tests__/uxAuditFixes.test.tsx::V1-06 & S-01 : Q-20 focus immédiat, divulgation progressive, reprise brouillon après fermeture/réouverture et Recharger",
+    "crates/unleash-harness/tests/t_f019_automations.rs::t_f019_016_harness_dry_run_evaluation_report_digest_and_contradiction_gate"
+  ],
+  "clauses_verified": [
+    "IPC automation design/data/run/repair lifecycle + exact SubscribeEvents reconnect oracle (DOC-005 fixed)",
+    "TUI (FUN-002, W3E v1_06) and GUI Vitest (guidedSetup, uxAuditFixes V1-06/S-01) flows + harness dry-run evaluation"
+  ],
+  "clauses_not_run": [
+    "Live interactive 3-client E2E simultaneously driving design/registry/data/run/repair across native GUI WebView + real PTY TUI + CLI with transport cut mid-commit (DOC-001)"
+  ],
+  "external_gates": [
+    "EXT-OS"
+  ],
+  "limits": "DOC-001/DOC-005 reconciled: misattributed harness-only claim replaced with real E2E IPC, TUI FUN-002/W3E, GUI Vitest & gapless SubscribeEvents reconnect proofs; live 3-surface WebView+PTY reconnect under EXT-OS."
 }

@@ -2,16 +2,33 @@
   "evidence_id": "EV-F015-009",
   "test_id": "T-F015-009",
   "requirement_id": "REQ-CLI-009",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-01T13:56:10Z",
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
-    "crates/unleash-tui/tests/t_f015_ten_spaces_parity.rs"
+    "crates/unleash-tui/tests/t_f015_ten_spaces_parity.rs",
+    "crates/unleash-tui/tests/t_audit_w3e_ux_tui.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (nom du test) : 1, dont 1 « ok » en campagne CI. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 1 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 1 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F015-009 du dossier (tests.md) demande : « T-F015-009 | AC-F015-009 ; REQ-CLI-009 | Dix espaces en états vide/chargement/partiel/erreur, palette, panneaux, texte long et navigation causale. | EV-F015-009 : snapshots de widgets et captures terminal 120×40/80×24, revue des parcours. ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "verified_tests": [
+    "crates/unleash-tui/tests/t_f015_ten_spaces_parity.rs::t_f015_009_all_10_spaces_render_80x24_and_120x40_across_states",
+    "crates/unleash-tui/tests/t_audit_w3e_ux_tui.rs::v1_05_ascii_mode_zero_unicode_box_drawing_preserving_french_business_text",
+    "crates/unleash-tui/tests/t_audit_w3e_ux_tui.rs::v1_05_command_form_long_utf8_path_cursor_window_80x24_and_140x40_color_and_no_color",
+    "crates/unleash-tui/tests/t_audit_w3e_ux_tui.rs::v1_07_v1_08_shortcuts_parity_literal_typing_esc_focus_ovpt_theme_and_no_color",
+    "crates/unleash-tui/tests/t_audit_w3e_ux_tui.rs::v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_events"
+  ],
+  "clauses_verified": [
+    "All 10 spaces in empty/loading/partial/error states, palette, OVPT colors, NO_COLOR & ASCII pure border modes at 80x24 / 120x40 / 140x40"
+  ],
+  "clauses_not_run": [
+    "Visual capture & ergonomic review on real OS terminal emulators"
+  ],
+  "external_gates": [
+    "EXT-OS"
+  ],
+  "limits": "DOC-001/002 reconciled: TestBackend TUI (incl. FUN-002/004 & W3E) and real unleash binary CLI suites verified; OS terminal matrix / PTY signals under EXT-OS."
 }

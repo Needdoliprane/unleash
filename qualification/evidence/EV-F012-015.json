@@ -2,25 +2,21 @@
   "evidence_id": "EV-F012-015",
   "test_id": "T-F012-015",
   "requirement_id": "REQ-MODEL-015",
-  "commit": "e4b6c70227f4abf2859927760f10fce42e9b9f3f",
-  "command": "banc Docker partagé, journal de campagne ; commande de test attendue d'après tools/bench/gates.sh au commit contrôlé (non retranscrite dans le journal) : cargo \"+1.94.1\" test --workspace --all-features --locked --offline --no-fail-fast ; journal : .claude/evidence/g0000-v1/m2-exit-final-e4b6c70227f4abf2859927760f10fce42e9b9f3f/intm2-test.log ; étape « tests à binaires de fixture » (tools/bench/gates.sh, portée fixture : tests #[ignore] exécutés avec les binaires unleash, unleash-process-host et unleash-agent-worker construits de la même source) ; commande attendue d'après gates.sh (non retranscrite dans le journal) : $fixture_env cargo \"+1.94.1\" test --workspace --all-features --locked --offline --no-fail-fast -- --ignored, plus 16 options --skip de gates.sh (tests payants « live_ » et entrées de fixture fille), avec UNLEASH_TEST_AGENT_WORKER_BIN, UNLEASH_TEST_PROCESS_HOST_BIN, UNLEASH_F012_CLI_BIN, UNLEASH_TEST_CLI_BIN posés sur les binaires construits et UNLEASH_LIVE_TESTS retiré ; journal : .claude/evidence/g0000-v1/m2-exit-final-e4b6c70227f4abf2859927760f10fce42e9b9f3f/intm2-fixture-test.log ; CI GitHub Actions, exécution 46538405567 sur e4b6c70227f4abf2859927760f10fce42e9b9f3f : journaux des jobs Rust (ubuntu-latest) (142270375052), Rust (macos-latest) (142270375165)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "os": "conteneur Docker du banc partagé (système non relevé dans le journal)",
-    "rustc": "non relevé dans le journal",
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux (journal du job 142270375052)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain non relevé dans le journal (journal du job 142270375165)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "passed",
-  "observed_at": "2026-11-30T23:56:18Z",
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
     "crates/unleash-action-broker/tests/t_f017_regressions.rs",
     "crates/unleash-daemon/src/broker_journal_sqlite_tests.rs",
     "crates/unleash-daemon/src/provider_probe_generation_service/tests.rs",
-    "crates/unleash-model-router/src/connect_transport_tests.rs",
-    "crates/unleash-model-router/src/inventory_transport_tests.rs",
+    "crates/unleash-model-router/src/probe_transport_tests.rs",
     "crates/unleash-model-router/src/ollama_transport_tests.rs",
     "crates/unleash-model-router/src/owned_loopback_socket.rs",
-    "crates/unleash-model-router/src/probe_transport_tests.rs",
     "crates/unleash-process-host/tests/explicit_environment.rs",
     "crates/unleash-process-host/tests/explicit_environment/strict_service.rs",
     "crates/unleash-protocol/tests/t_f012_015_ollama_preparation.rs",
@@ -29,5 +25,52 @@
     "crates/unleash-store/tests/t_f012_probe_preparation.rs",
     "crates/unleash-store/tests/t_f012_remote_placement.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Campagne du banc Docker sur le commit e4b6c70227f4abf2859927760f10fce42e9b9f3f (169 sorties de suite, 1082 réussites, 0 échec(s), 42 ignoré(s)) ; étape « tests à binaires de fixture » du même banc (31 tests exécutés, 31 réussites, 0 échec(s), 0 ignoré(s)). Témoins rattachés par la convention de nommage (nom du test) : 43, dont 35 « ok » dans la campagne du banc, 8 absent(s) des journaux du banc. Environnements : banc Docker (conteneur Linux sans réseau) et CI hébergée, exécution 46538405567 sur e4b6c70227f4abf2859927760f10fce42e9b9f3f (arbre Rust identique à celui du commit contrôlé) ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (31 tests, 0 échec(s)) ; témoin(s) de la ligne : 35 « ok », 8 non exécuté(s) sur ce runner ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (36 tests, 1 échec(s)) ; témoin(s) de la ligne : 43 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F012-015 du dossier (tests.md) demande : « T-F012-015 | AC-F012-015 / REQ-MODEL-015 | Cloud via loopback, LM Link distant, proxy inconnu, fallback autorisé/interdit ; dérivé local dans une nouvelle invocation distante. | EV-F012-015 : politiques héritées, preuves de placement, canaris, refus, destinations et manifests distincts ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte. Rattachements proposés hors convention, non comptés : 3 (voir le rapport latéral)."
+  "verified_tests": [
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f012_015_generation_authorizes_the_existing_evaluation_after_broker_reconstruction",
+    "crates/unleash-daemon/src/broker_journal_sqlite_tests.rs::broker_journal::sqlite_tests::t_f012_015_sqlite_journal_loads_the_exact_pending_generation_authorization",
+    "crates/unleash-daemon/src/provider_probe_generation_service/tests.rs::provider_probe_generation_service::tests::t_f012_015_reuses_staged_generation_after_wait",
+    "crates/unleash-daemon/src/provider_probe_generation_service/tests.rs::provider_probe_generation_service::tests::t_f012_015_start_hands_off_the_same_prepared_probe_once",
+    "crates/unleash-model-router/src/probe_transport_tests.rs::probe_transport_tests::t_f012_015_local_only_authority_refuses_the_remote_probe_before_any_socket",
+    "crates/unleash-model-router/src/probe_transport_tests.rs::probe_transport_tests::t_f012_015_messages_probe_uses_its_own_dialect_route_and_credential",
+    "crates/unleash-model-router/src/probe_transport_tests.rs::probe_transport_tests::t_f012_015_probe_intent_diverging_from_the_frozen_body_is_rejected",
+    "crates/unleash-model-router/src/probe_transport_tests.rs::probe_transport_tests::t_f012_015_probe_redirect_never_forwards_body_or_credential",
+    "crates/unleash-model-router/src/probe_transport_tests.rs::probe_transport_tests::t_f012_015_probe_untrusted_certificate_never_sends_the_request",
+    "crates/unleash-model-router/src/probe_transport_tests.rs::probe_transport_tests::t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_credential",
+    "crates/unleash-model-router/src/ollama_transport_tests.rs::ollama_transport_tests::t_f012_015_managed_probe_transfers_the_admitted_body_once",
+    "crates/unleash-model-router/src/owned_loopback_socket.rs::owned_loopback_socket::tests::t_f012_015_owned_socket_closes_on_a_qualified_refusal",
+    "crates/unleash-model-router/src/owned_loopback_socket.rs::owned_loopback_socket::tests::t_f012_015_owned_socket_ends_at_the_deadline_when_no_read_qualifies",
+    "crates/unleash-model-router/src/owned_loopback_socket.rs::owned_loopback_socket::tests::t_f012_015_owned_socket_keeps_the_same_socket_across_unqualified_reads",
+    "crates/unleash-model-router/src/owned_loopback_socket.rs::owned_loopback_socket::tests::t_f012_015_owned_socket_rereads_a_moved_descriptor_table",
+    "crates/unleash-model-router/src/owned_loopback_socket.rs::owned_loopback_socket::tests::t_f012_015_owned_socket_waits_for_the_accepted_socket",
+    "crates/unleash-process-host/tests/explicit_environment.rs::t_f012_015_same_uid_socket_still_requires_the_exact_host_incarnation",
+    "crates/unleash-protocol/tests/t_f012_015_ollama_preparation.rs::t_f012_015_refusal_requires_exact_admission",
+    "crates/unleash-store/src/provider_probe_generation/disposition/tests.rs::provider_probe_generation::disposition::tests::t_f012_015_preparation_disposition_releases_the_reservation_once",
+    "crates/unleash-store/src/provider_probe_generation/disposition/tests.rs::provider_probe_generation::disposition::tests::t_f012_015_waiting_generation_reads_its_attested_launch_dispatch",
+    "crates/unleash-store/tests/support/provider_probe_generation_placement/outcome.rs::generation_placement::outcome::t_f012_015_launch_refusal_replays_exactly_and_cannot_be_replaced",
+    "crates/unleash-store/tests/support/provider_probe_generation_placement/outcome.rs::generation_placement::outcome::t_f012_015_launch_refused_before_any_process_is_a_certain_failure",
+    "crates/unleash-store/tests/support/provider_probe_generation_placement/outcome.rs::generation_placement::outcome::t_f012_015_managed_generation_completion_requires_fact_before_receipt",
+    "crates/unleash-store/tests/support/provider_probe_generation_placement/outcome.rs::generation_placement::outcome::t_f012_015_managed_generation_observation_refuses_generic_or_divergent_facts",
+    "crates/unleash-store/tests/support/provider_probe_generation_placement/outcome.rs::generation_placement::outcome::t_f012_015_managed_generation_observed_success_commits_once_through_its_port",
+    "crates/unleash-store/tests/support/provider_probe_generation_placement/outcome.rs::generation_placement::outcome::t_f012_015_managed_generation_success_releases_its_execution_once",
+    "crates/unleash-store/tests/support/provider_probe_generation_placement/outcome.rs::generation_placement::outcome::t_f012_015_managed_generation_unknown_outcome_is_recorded_without_a_native_fact",
+    "crates/unleash-store/tests/support/provider_probe_generation_placement/outcome.rs::generation_placement::outcome::t_f012_015_managed_generation_unknown_with_reason_keeps_the_lease",
+    "crates/unleash-store/tests/support/provider_probe_generation_placement/outcome.rs::generation_placement::outcome::t_f012_015_managed_launch_and_generation_types_implement_debug",
+    "crates/unleash-store/tests/t_f012_probe_preparation.rs::t_f012_015_remote_priced_probe_waits_for_a_placement_the_current_port_cannot_attest",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_015_approved_remote_probe_on_a_local_profile_keeps_the_local_placement",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_015_messages_probe_freezes_its_native_body_and_route",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_015_remote_probe_receives_an_approved_remote_placement_for_the_profile_destination",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_015_unverified_destination_or_transport_never_receives_context"
+  ],
+  "clauses_verified": [
+    "Placement & loopback vs local_only enforcement, StrictServiceV1 loopback fd & proxy blocking"
+  ],
+  "clauses_not_run": [
+    "macOS-gated explicit_environment/strict_service.rs tests, owned_connect / owned_inventory socket tests and ignored generation_ipc Q-19 managed Ollama fixture",
+    "Real LM Studio Link / local engine network egress isolation tests on reference hardware H1/H2"
+  ],
+  "external_gates": [
+    "EXT-MODEL-LOCAL",
+    "EXT-OS"
+  ],
+  "limits": "Linux placement, egress, and probe transport tests passed; macOS-only owned_connect/inventory & live local engines await macOS/EXT-MODEL-LOCAL."
 }

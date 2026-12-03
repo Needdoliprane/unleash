@@ -2,21 +2,48 @@
   "evidence_id": "EV-F012-006",
   "test_id": "T-F012-006",
   "requirement_id": "REQ-MODEL-006",
-  "commit": "e4b6c70227f4abf2859927760f10fce42e9b9f3f",
-  "command": "banc Docker partagé, journal de campagne ; commande de test attendue d'après tools/bench/gates.sh au commit contrôlé (non retranscrite dans le journal) : cargo \"+1.94.1\" test --workspace --all-features --locked --offline --no-fail-fast ; journal : .claude/evidence/g0000-v1/m2-exit-final-e4b6c70227f4abf2859927760f10fce42e9b9f3f/intm2-test.log ; étape « tests à binaires de fixture » (tools/bench/gates.sh, portée fixture : tests #[ignore] exécutés avec les binaires unleash, unleash-process-host et unleash-agent-worker construits de la même source) ; commande attendue d'après gates.sh (non retranscrite dans le journal) : $fixture_env cargo \"+1.94.1\" test --workspace --all-features --locked --offline --no-fail-fast -- --ignored, plus 16 options --skip de gates.sh (tests payants « live_ » et entrées de fixture fille), avec UNLEASH_TEST_AGENT_WORKER_BIN, UNLEASH_TEST_PROCESS_HOST_BIN, UNLEASH_F012_CLI_BIN, UNLEASH_TEST_CLI_BIN posés sur les binaires construits et UNLEASH_LIVE_TESTS retiré ; journal : .claude/evidence/g0000-v1/m2-exit-final-e4b6c70227f4abf2859927760f10fce42e9b9f3f/intm2-fixture-test.log ; CI GitHub Actions, exécution 46538405567 sur e4b6c70227f4abf2859927760f10fce42e9b9f3f : journaux des jobs Rust (ubuntu-latest) (142270375052), Rust (macos-latest) (142270375165)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "os": "conteneur Docker du banc partagé (système non relevé dans le journal)",
-    "rustc": "non relevé dans le journal",
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux (journal du job 142270375052)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain non relevé dans le journal (journal du job 142270375165)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
   "result": "passed",
-  "observed_at": "2026-11-30T23:56:18Z",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
     "crates/unleash-daemon/tests/t_f012_remote_placement_ipc.rs",
     "crates/unleash-store/src/provider_probes/budget_tests.rs",
     "crates/unleash-store/tests/t_f012_probe_preparation.rs",
     "crates/unleash-store/tests/t_f012_remote_placement.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Campagne du banc Docker sur le commit e4b6c70227f4abf2859927760f10fce42e9b9f3f (169 sorties de suite, 1082 réussites, 0 échec(s), 42 ignoré(s)) ; étape « tests à binaires de fixture » du même banc (31 tests exécutés, 31 réussites, 0 échec(s), 0 ignoré(s)). Témoins rattachés par la convention de nommage (nom du test) : 18, dont 18 « ok » dans la campagne du banc. Environnements : banc Docker (conteneur Linux sans réseau) et CI hébergée, exécution 46538405567 sur e4b6c70227f4abf2859927760f10fce42e9b9f3f (arbre Rust identique à celui du commit contrôlé) ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (31 tests, 0 échec(s)) ; témoin(s) de la ligne : 18 « ok » ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (36 tests, 1 échec(s)) ; témoin(s) de la ligne : 18 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F012-006 du dossier (tests.md) demande : « T-F012-006 | AC-F012-006 / REQ-MODEL-006 | Barrière simultanée et panne entre dispatch et usage. | EV-F012-006 : reçu, journal causal, assertions et versions du test ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "verified_tests": [
+    "crates/unleash-daemon/tests/t_f012_remote_placement_ipc.rs::t_f012_006_remote_probe_is_placed_admitted_dispatched_observed_then_replayed",
+    "crates/unleash-daemon/tests/t_f012_remote_placement_ipc.rs::t_f012_r01_remote_probe_ipc_refuses_envelope_below_worst_case_cost_before_dispatch",
+    "crates/unleash-store/src/provider_probes/budget_tests.rs::provider_probes::budget_tests::t_f012_006_generation_budget_equals_the_applicable_accounts_exactly",
+    "crates/unleash-store/src/provider_probes/budget_tests.rs::provider_probes::budget_tests::t_f012_006_generation_budget_failure_reserves_nothing_on_any_account",
+    "crates/unleash-store/src/provider_probes/budget_tests.rs::provider_probes::budget_tests::t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts",
+    "crates/unleash-store/src/provider_probes/budget_tests.rs::provider_probes::budget_tests::t_f012_006_generation_budget_refuses_every_divergence_from_the_frozen_price",
+    "crates/unleash-store/src/provider_probes/budget_tests.rs::provider_probes::budget_tests::t_f012_006_local_configured_probe_is_admitted_at_zero_cost",
+    "crates/unleash-store/src/provider_probes/budget_tests.rs::provider_probes::budget_tests::t_f012_006_local_configured_probe_refuses_an_account_already_beyond_its_limit",
+    "crates/unleash-store/src/provider_probes/budget_tests.rs::provider_probes::budget_tests::t_f012_r01_nonzero_input_rate_cache_rates_and_checked_overflow",
+    "crates/unleash-store/src/provider_probes/budget_tests.rs::provider_probes::budget_tests::t_f012_r01_worst_case_cost_bound_enforced_before_dispatch_and_under_concurrency",
+    "crates/unleash-store/tests/t_f012_probe_preparation.rs::t_f012_006_local_probe_capacity_exists_only_after_the_admission_port_without_budget_reservation",
+    "crates/unleash-store/tests/t_f012_probe_preparation.rs::t_f012_006_local_unpriced_probe_cannot_skip_an_existing_budget_overrun",
+    "crates/unleash-store/tests/t_f012_probe_preparation.rs::t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget",
+    "crates/unleash-store/tests/t_f012_probe_preparation.rs::t_f012_006_project_account_beyond_its_limit_withholds_the_local_probe_admission",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_006_global_admission_ceiling_applies_to_remote_probes",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_006_remote_probe_blocks_unknown_or_non_usd_pricing_before_network",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_006_remote_probe_max_inflight_contention_never_orphans_waiting_probe",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_006_remote_probe_observation_settles_the_budget_and_releases_the_place",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_006_remote_probe_pre_dispatch_refusal_releases_slot_inflight_lease_and_budget",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_006_remote_probe_reserves_every_applicable_account_before_network",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_006_remote_probe_unknown_usage_keeps_the_budget_reservation"
+  ],
+  "clauses_verified": [
+    "Pre-dispatch worst-case cost bound enforcement (F012-R01), multi-account concurrent reservations & pre-exchange rollback",
+    "Unknown usage holds budget reservation cleanly; post-dispatch settlement releases pool & budget delta"
+  ],
+  "clauses_not_run": [],
+  "external_gates": [],
+  "limits": "Includes new F012-R01 worst-case bound checks across unit and live daemon IPC tests."
 }

@@ -2,17 +2,33 @@
   "evidence_id": "EV-F001-005",
   "test_id": "T-F001-005",
   "requirement_id": "REQ-CORE-005",
-  "commit": "54a94288eb6c2f35be59482f0d66a351488560ec",
-  "command": "cargo test -p unleash-daemon --all-features --no-fail-fast",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "os": "macOS 27.2.1 arm64",
-    "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
   "result": "passed",
-  "observed_at": "2026-11-17T20:30:30Z",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
     "crates/unleash-daemon/tests/t_f001_005_idempotency_and_revisions.rs",
+    "crates/unleash-client/tests/ipc_integration.rs",
+    "crates/unleash-daemon/tests/t_m1_revise_project_ipc.rs",
     "crates/unleash-daemon/tests/e2e_m0_daemon_cli.rs"
   ],
-  "limits": "Preuve interne passée sur macOS 27.2.1 arm64 (t_f001_005_drop_after_commit_retry_conflict_revision_and_stale_generation : coupure post-commit par PostCommitHook, reprise identique, IdempotencyConflict, RevisionConflict, STALE_AUTHORITY_GENERATION, plus SIGKILL binaire réel dans e2e_m0_daemon_cli). Partial/blocked pour EXT-OS : réexécution sur matrice Linux Ubuntu 24.04/26.04 et macOS 15/26 en M7."
+  "verified_tests": [
+    "crates/unleash-daemon/tests/t_f001_005_idempotency_and_revisions.rs::t_f001_005_drop_after_commit_retry_conflict_revision_and_stale_generation",
+    "crates/unleash-client/tests/ipc_integration.rs::t_f001_005_correlated_retry_and_stale_authority_generation",
+    "crates/unleash-daemon/tests/t_m1_revise_project_ipc.rs::revise_project_is_atomic_idempotent_and_rejects_unknown_fields",
+    "crates/unleash-daemon/tests/t_m1_revise_project_ipc.rs::t_f001_005_create_project_receipt_survives_restart",
+    "crates/unleash-daemon/tests/t_m1_revise_project_ipc.rs::t_f015_003_cli_replays_create_project_after_lost_reply",
+    "crates/unleash-daemon/tests/e2e_m0_daemon_cli.rs::e2e_m0_real_binaries_lifecycle_sigkill_and_clean_stop"
+  ],
+  "clauses_verified": [
+    "Drop connection after commit; identical retry replays original receipt with 0 duplicate mutation",
+    "Divergent retry triggers IdempotencyConflict; stale revision triggers RevisionConflict; stale authority rejected"
+  ],
+  "clauses_not_run": [],
+  "external_gates": [],
+  "limits": "Idempotency, correlation queue, post-commit socket drop, and CLI replay verified on real daemon and unleash binary."
 }

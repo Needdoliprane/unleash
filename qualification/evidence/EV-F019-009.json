@@ -2,17 +2,33 @@
   "evidence_id": "EV-F019-009",
   "test_id": "T-F019-009",
   "requirement_id": "REQ-AUTO-009",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-01T13:56:10Z",
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
+    "crates/unleash-harness/tests/t_f019_automations.rs",
     "crates/unleash-browser/tests/browser_integration.rs",
-    "crates/unleash-harness/tests/t_f019_automations.rs"
+    "crates/unleash-browser/src/locator.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (nom du test) : 2, dont 2 « ok » en campagne CI. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 2 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 2 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F019-009 du dossier (tests.md) demande : « T-F019-009 → AC-F019-009 → EV-F019-009 | Fixture DOM réordonnée avec identifiant stable, puis doublon de nom, disparition de cible et même CSS appliqué au mauvais SKU. Vérifier identité/cardinalité et compteur de mutation ; seule la cible conforme est actionnée, sinon blocked, sans nth arbitraire ni réparation LLM. ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "verified_tests": [
+    "crates/unleash-harness/tests/t_f019_automations.rs::t_f019_009_target_resolution_blocks_missing_ambiguous_and_business_drift",
+    "crates/unleash-browser/tests/browser_integration.rs::t_f019_009_cardinality_ambiguous_missing_drift_and_reordered_identity",
+    "crates/unleash-browser/src/locator.rs::locator::tests::cardinality_and_identity_checks_block_missing_ambiguous_and_drift",
+    "crates/unleash-browser/src/locator.rs::locator::tests::raw_locator_rejects_xpath_coordinates_and_model_script"
+  ],
+  "clauses_verified": [
+    "Reordered stable-id match vs duplicate-name/missing/CSS SKU-drift -> blocked without nth guessing or LLM repair (WebDriver double)"
+  ],
+  "clauses_not_run": [
+    "Real HTML DOM fixture rendered inside paired Chrome for Testing + chromedriver (Q-18)"
+  ],
+  "external_gates": [
+    "EXT-BROWSER"
+  ],
+  "limits": "Verified on W3C WebDriver fixture double; live Chromium DOM execution awaits paired chromedriver (EXT-BROWSER)."
 }

@@ -2,7 +2,7 @@
 
 - Statut : blocked
 - Responsable : ROOT, programme V1
-- Branche : intégrée sur `dev@f4122395e4fc45180173c4296d53972e8767bb90` (CI `46656756009` 5/5 `success`) ; rapport [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md)
+- Branche : intégrée sur `goal/g0009-audit/pub16@d68ec0ffb6ec76f8132fa4f43492fec42805d255` (banc Docker `pub16`) ; rapport [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md)
 
 ## Objectif
 
@@ -10,18 +10,18 @@ Adapter le moteur durable et les clients aux contrats F005, F008, F006, F007, F0
 
 ## Critères de sortie
 
-- [x] Workflows bornés sur les profils v1, v1.1 et v1.2, contrats versionnés, compétences et rôles résolus (vérifiés par tests CI sur SQLite et UDS).
+- [x] Workflows bornés sur les profils v1, v1.1 et v1.2, compilateur d'intention (`W2A`), contrats versionnés/parseurs (`W2C`), compétences et rôles résolus (vérifiés en Docker `pub16` sur SQLite et UDS).
 - [x] Replay sans modèle (`model_policy=forbidden`), supervision bornée par checkpoints, publication immuable et révision causale.
-- [ ] Couverture nominative `EV-*` des `34/48` lignes encore `not_run` (`F005..F008`) et scénarios E2E `B, I, J, K` complets sur gates externes (`EXT-OS`, `EXT-MODEL`, `EXT-MODEL-LOCAL`, MySQL distant multi-hôtes).
+- [ ] Couverture nominative `EV-*` des lignes encore `not_run` (`6/48`) / `partial` (`28/48` dont `T-F007-016` niveau seul, `EV-F006-005` `BoundOverflow`), `EXT-MYSQL` (`23` tests `t_f002_mysql_*`) et scénarios E2E `B, I, J, K` complets sur gates externes (`EXT-OS`, `EXT-MODEL`, `EXT-MODEL-LOCAL`).
 
 ## Actions de clôture ouvertes
 
-Socle technique intégré sur `dev@f4122395e4fc45180173c4296d53972e8767bb90` avec CI GitHub Actions [`46656756009`](https://github.com/Needdoliprane/unleash/actions/runs/46656756009) `5/5` verte (`1 526` Ubuntu / `1 558` macOS tests Rust, `73` tests GUI Renderer dont `14` `workflowRun`, `t_v1_ipc_3b_c/d`, `t_v1_store_2d/2f`). Preuves [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md) : **`14 passed, 34 not_run, 0 failed`** (`F005` `5/10`, `F006` `6/10`, `F007` `1/18`, `F008` `2/10`) ; `F004` (`0/12`) et `F019` (`18/18`) suivies dans [M5](../g0006-m5/goal.md).
+Socle technique intégré sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` avec banc Docker `pub16` vert (`1 769` campagne + `44` `--ignored` + `92` Vitest GUI dont `14` `workflowRun`, `t_audit_w2a_intent_compiler` `7`, `t_audit_w2c_contract_truth` `17`, `t_audit_w2c_worker_contracts` `10`, `t_v1_ipc_3b_c/d`, `t_v1_store_2d/2f`). Preuves réconciliées [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md) : **`14 passed, 28 partial, 6 not_run, 0 failed`** (`F005` `4/5/1`, `F006` `6/3/1`, `F007` `0/14/4`, `F008` `4/6/0`) ; `F004` (`0/10/2`) et `F019` (`6/12/0`) suivies dans [M5](../g0006-m5/goal.md).
 
 | Périmètre ouvert | Prochain résultat observable | Blocage / Dépendance |
 | --- | --- | --- |
-| Témoins `EV-F005..F008` `not_run` (`34/48`) | Raccordement nominatif `t_fnnn_mmm_*` pour lever les `not_run` malgré les suites globales `t_v1_store_2d/2f` et `t_v1_ipc_3b_c/d` | À compléter / confirmer par ROOT si campagne nominative demandée |
-| MySQL distant & E2E `B, I, J, K` | Reprise inter-hôtes MySQL et scénarios complets avec modèles intelligents et serveurs locaux Q-19 | `EXT-OS`, `EXT-MODEL`, `EXT-MODEL-LOCAL` |
+| Témoins `EV-F005..F008` `not_run`/`partial` (`6` + `28`) | Tests dédiés pour `EV-F005-007`, `EV-F006-005` (`BoundOverflow`), `EV-F007-004/007/011/015` et matrice complète `T-F007-016` | À compléter avant clôture V1 |
+| MySQL distant, macOS & E2E `B, I, J, K` | `t_f002_mysql_*` (`EXT-MYSQL`), `Rust (macos-latest)` sur `d68ec0ff` et scénarios complets modèles réels | `EXT-MYSQL`, `EXT-OS`, `EXT-MODEL`, `EXT-MODEL-LOCAL` |
 
 ## État au 23 novembre
 

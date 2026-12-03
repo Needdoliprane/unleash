@@ -2,17 +2,42 @@
   "evidence_id": "EV-F017-002",
   "test_id": "T-F017-002",
   "requirement_id": "REQ-SEC-002",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
   "result": "passed",
-  "observed_at": "2026-12-01T13:56:10Z",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
     "crates/unleash-action-broker/tests/t_f017_002_broker_mediation.rs",
-    "crates/unleash-action-broker/tests/t_f017_regressions.rs"
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (nom du test) : 3, dont 3 « ok » en campagne CI. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 3 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 3 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F017-002 du dossier (tests.md) demande : « T-F017-002 | AC-F017-002 ; REQ-SEC-002 | Chemin secondaire d’adaptateur et appel direct d’outil. | EV-F017-002 : assertions, journal causal, versions et artefacts ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "verified_tests": [
+    "crates/unleash-action-broker/tests/t_f017_002_broker_mediation.rs::t_f017_002_all_effect_classes_produce_intent_decision_receipt_and_direct_bypass_fails",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_002_journal_commits_all_four_phases_in_order",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_002_journal_failures_before_dispatch_prevent_every_effect",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::authorized_cache_source_is_refused_without_attested_monotonic_ttl",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::broker_commit_boundaries_are_atomic_and_uncertain_dispatch_is_not_replayed",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::cached_authorization_cannot_cite_a_failed_evaluation",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::exact_intention_authorization_dispatch_observation_and_replay_refusal",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::failure_requiring_refresh_is_retained_without_terminal_denial_or_new_evaluation",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::real_cause_cannot_be_reused_by_another_actor_or_project",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::restart_after_dispatch_never_authorizes_a_second_effect",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::restored_action_cannot_observe_or_replay_when_numeric_epoch_matches_new_lineage",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::retryable_evaluation_requires_durable_result_backoff_and_explicit_predecessor",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::source_receipt_must_exist_before_any_intention_row",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::unverified_reconciliation_and_mismatched_observations_cannot_publish_success",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::writer_rechecks_changed_scope_and_durable_freeze_before_dispatch",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::writer_rejects_wrong_fence_decision_and_digest_even_with_current_cas",
+    "crates/unleash-store/tests/t_f018_012_broker_phases.rs::writer_revalidates_principal_and_exact_guard_snapshot_before_marker"
+  ],
+  "clauses_verified": [
+    "Every closed effect class produces durable intent -> decision -> dispatch -> observation; direct adapter bypass fails"
+  ],
+  "clauses_not_run": [],
+  "external_gates": [],
+  "limits": "Broker mediation & bypass defense verified."
 }

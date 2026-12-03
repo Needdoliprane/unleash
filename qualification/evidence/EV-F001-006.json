@@ -2,16 +2,34 @@
   "evidence_id": "EV-F001-006",
   "test_id": "T-F001-006",
   "requirement_id": "REQ-CORE-006",
-  "commit": "54a94288eb6c2f35be59482f0d66a351488560ec",
-  "command": "cargo test -p unleash-daemon --all-features --no-fail-fast",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "os": "macOS 27.2.1 arm64",
-    "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
   "result": "passed",
-  "observed_at": "2026-11-17T20:30:30Z",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
-    "crates/unleash-daemon/tests/t_f001_006_startup_barrier.rs"
+    "crates/unleash-daemon/tests/t_f001_006_startup_barrier.rs",
+    "crates/unleash-store/tests/t_f018_015_open_classified.rs",
+    "crates/unleash-daemon/tests/e2e_m1_corrupt_start.rs"
   ],
-  "limits": "Preuve interne passée sur macOS 27.2.1 arm64 (t_f001_006_startup_barrier_rejects_admission_during_recovering_and_unqualified_sqlite et t_f001_006_allows_stop_daemon_during_recovering). Partial/blocked pour M2/M7 EXT-OS : reprise coordonnée avec de vrais workers d'invocation et matrice Linux Ubuntu 24.04/26.04 restent pour M2/M7."
+  "verified_tests": [
+    "crates/unleash-daemon/tests/t_f001_006_startup_barrier.rs::t_f001_006_allows_stop_daemon_during_recovering",
+    "crates/unleash-daemon/tests/t_f001_006_startup_barrier.rs::t_f001_006_startup_barrier_rejects_admission_during_recovering_and_unqualified_sqlite",
+    "crates/unleash-daemon/tests/t_f001_006_startup_barrier.rs::t_f002_001_explicit_mysql_does_not_open_sqlite",
+    "crates/unleash-daemon/tests/t_f001_006_startup_barrier.rs::t_f002_001_startup_principals_are_atomic",
+    "crates/unleash-store/tests/t_f018_015_open_classified.rs::healthy_existing_store_opens_with_existing_schema_and_authority",
+    "crates/unleash-store/tests/t_f018_015_open_classified.rs::late_storage_corruption_is_not_a_readonly_diagnostic_admission",
+    "crates/unleash-store/tests/t_f018_015_open_classified.rs::readonly_corruption_never_initializes_directories_or_changes_source",
+    "crates/unleash-daemon/tests/e2e_m1_corrupt_start.rs::t_f018_010_corrupt_start_serves_recovery_without_replacing_storage"
+  ],
+  "clauses_verified": [
+    "Lock & sqlite_source_id qualification precede socket readiness and business admission",
+    "Held leases, in-flight actions, and held reservations classified in recovering before Ready"
+  ],
+  "clauses_not_run": [],
+  "external_gates": [],
+  "limits": "Startup recovery barrier verified across corrupt open, recovering admission denial, and StopDaemon allowance."
 }

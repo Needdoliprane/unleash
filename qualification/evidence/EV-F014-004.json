@@ -2,14 +2,49 @@
   "evidence_id": "EV-F014-004",
   "test_id": "T-F014-004",
   "requirement_id": "REQ-UI-004",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "apps/gui-renderer: pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test && pnpm run build ; sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16_renderer": "pnpm 10.34.9, Vite 7.3.8, Vitest (jsdom) in apps/gui-renderer — 12/12 files, 92/92 tests passed",
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "not_run",
-  "observed_at": "2026-12-01T13:56:10Z",
-  "artifacts": [],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Résultat not_run : aucun test rattaché à cette ligne par la convention de nommage ne figure dans les journaux. Information, pas un échec. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : aucun ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : aucun. La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F014-004 du dossier (tests.md) demande : « T-F014-004 | AC-F014-004 ; REQ-UI-004 | Perte connexion après acceptation du message. | EV-F014-004 : assertions, journal causal, versions et artefacts ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
+  "artifacts": [
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx",
+    "apps/gui-renderer/src/__tests__/appConnection.test.tsx",
+    "apps/gui-renderer/src/__tests__/contract.test.ts",
+    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx"
+  ],
+  "verified_tests": [
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::délivre à l'abonnement la notification initiale du flux configuré, puis son curseur",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::efface le journal et reprend les rangs à zéro",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::expose l'état de connexion, connecté par défaut, et le laisse changer sans l'interpréter",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::ferme un abonnement fermé sans toucher aux autres",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::journalise chaque appel dans son ordre d'arrivée, avec son rang et sa requête",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::laisse une lecture en attente en chargement, sans la déclarer acquise, jusqu'à sa libération",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::libère tous les appels en attente d'une opération, et seulement les siens",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::ne règle jamais un appel mis en attente tant que l'opération n'est pas libérée",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::pousse à chaque abonné ouvert les notifications dans l'ordre, sans contrôler séquence ni flux",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::rejette un appel sans réponse configurée et le journalise quand même",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::retarde la réponse d'une opération mise en attente jusqu'à sa libération",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::sert par opération une réponse préparée telle quelle, ou le résultat de sa fonction",
+    "apps/gui-renderer/src/test/fixtureTransport.test.tsx::simule une coupure : un motif disconnected délivré une fois, puis plus rien jusqu'à un nouvel abonnement",
+    "apps/gui-renderer/src/__tests__/appConnection.test.tsx::attend une réponse du daemon avant d'afficher la connexion IPC",
+    "apps/gui-renderer/src/__tests__/appConnection.test.tsx::distingue les statuts dégradés et garde le badge visible dans Workflows et Settings",
+    "apps/gui-renderer/src/__tests__/contract.test.ts::refuse Hello, RecordClaim, RecordObservation et RecordJudgment côté renderer",
+    "apps/gui-renderer/src/__tests__/contract.test.ts::refuse sans pont Tauri hors mode démo, puis expose subscribeEvents sur Channel Tauri ordonné sans dupliquer les DTOs",
+    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx::ParityOperationDrawer : exige confirmation explicite sur commandes destructives et gère SubscribeEvents proprement"
+  ],
+  "clauses_verified": [
+    "Degraded connection/disconnect UI state without synthetic receipts, Channel subscription recovery & transport queuing"
+  ],
+  "clauses_not_run": [
+    "Socket drop after message acceptance against live Tauri WebView host binary"
+  ],
+  "external_gates": [
+    "EXT-OS"
+  ],
+  "limits": "DOC-001/002 reconciled: Vitest jsdom (92/92) and Tauri MockRuntime Rust host tests verified; live native OS WebView/accessibility/signing remain open."
 }

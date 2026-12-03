@@ -2,17 +2,49 @@
   "evidence_id": "EV-F006-002",
   "test_id": "T-F006-002",
   "requirement_id": "REQ-COMP-002",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
   "result": "passed",
-  "observed_at": "2026-12-01T13:56:10Z",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
     "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs",
     "crates/unleash-store/tests/t_f006_workflow_draft.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (fichier t_f006_002_ast_decodes_the_design_examples_strictly.rs, nom du test) : 24, dont 24 « ok » en campagne CI. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 24 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 24 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F006-002 du dossier (tests.md) demande : « T-F006-002 | AC-F006-002 | Corpus JSON malformé, doublons, limites taille/profondeur. | EV-F006-002 : diagnostics et bornes de consommation. ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "verified_tests": [
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::decodes_feature_workflow_on_profile_v1",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::decodes_merge_only_workflow_on_profile_v1",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::decodes_reconciliation_workflow_on_profile_v1_1",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::decodes_rows_workflow_on_profile_v1_2",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::decodes_supervised_workflow_on_profile_v1_1",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::decodes_version_written_as_decimal_integer",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::decodes_version_written_as_integer_with_exponent",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_array_role_reference",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_document_above_byte_cap",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_duplicate_key_in_literal_input",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_excessive_guard_depth",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_excessive_node_depth",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_excessive_raw_json_depth",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_fractional_guard_value_even_when_close_to_integer",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_malformed_json",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_more_than_256_nodes",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_object_node_kind",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_object_schema_version",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_unknown_action_input_field",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_unknown_schema_and_out_of_profile_node",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::rejects_version_above_safe_integer_limit",
+    "crates/unleash-harness/tests/t_f006_002_ast_decodes_the_design_examples_strictly.rs::reports_exact_pointer_for_duplicate_json_keys",
+    "crates/unleash-store/tests/t_f006_workflow_draft.rs::t_f006_002_valid_report_retains_exact_normalized_cas_bytes_with_receipt",
+    "crates/unleash-store/tests/t_f006_workflow_draft.rs::t_f006_002_validation_report_keeps_exact_draft_and_receipt_after_reopen"
+  ],
+  "clauses_verified": [
+    "Strict decoding of R7 v1/v1.1/v1.2 examples, duplicate JSON key pointer rejection, depth/node/byte/safe-int bounds",
+    "Immutable validation reports tied to draft revision + project watermark across restart"
+  ],
+  "clauses_not_run": [],
+  "external_gates": [],
+  "limits": "All 24 decoding, strict JSON, and validation persistence tests verified."
 }

@@ -2,18 +2,17 @@
   "evidence_id": "EV-F012-007",
   "test_id": "T-F012-007",
   "requirement_id": "REQ-MODEL-007",
-  "commit": "e4b6c70227f4abf2859927760f10fce42e9b9f3f",
-  "command": "banc Docker partagé, journal de campagne ; commande de test attendue d'après tools/bench/gates.sh au commit contrôlé (non retranscrite dans le journal) : cargo \"+1.94.1\" test --workspace --all-features --locked --offline --no-fail-fast ; journal : .claude/evidence/g0000-v1/m2-exit-final-e4b6c70227f4abf2859927760f10fce42e9b9f3f/intm2-test.log ; étape « tests à binaires de fixture » (tools/bench/gates.sh, portée fixture : tests #[ignore] exécutés avec les binaires unleash, unleash-process-host et unleash-agent-worker construits de la même source) ; commande attendue d'après gates.sh (non retranscrite dans le journal) : $fixture_env cargo \"+1.94.1\" test --workspace --all-features --locked --offline --no-fail-fast -- --ignored, plus 16 options --skip de gates.sh (tests payants « live_ » et entrées de fixture fille), avec UNLEASH_TEST_AGENT_WORKER_BIN, UNLEASH_TEST_PROCESS_HOST_BIN, UNLEASH_F012_CLI_BIN, UNLEASH_TEST_CLI_BIN posés sur les binaires construits et UNLEASH_LIVE_TESTS retiré ; journal : .claude/evidence/g0000-v1/m2-exit-final-e4b6c70227f4abf2859927760f10fce42e9b9f3f/intm2-fixture-test.log ; CI GitHub Actions, exécution 46538405567 sur e4b6c70227f4abf2859927760f10fce42e9b9f3f : journaux des jobs Rust (ubuntu-latest) (142270375052), Rust (macos-latest) (142270375165)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "os": "conteneur Docker du banc partagé (système non relevé dans le journal)",
-    "rustc": "non relevé dans le journal",
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux (journal du job 142270375052)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain non relevé dans le journal (journal du job 142270375165)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
   "result": "passed",
-  "observed_at": "2026-11-30T23:56:18Z",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
     "crates/unleash-daemon/src/provider_probe_generation_service/tests.rs",
+    "crates/unleash-daemon/tests/t_f012_remote_placement_ipc.rs",
     "crates/unleash-model-router/src/anthropic_transport_tests.rs",
     "crates/unleash-model-router/src/connect_transport_tests.rs",
     "crates/unleash-model-router/src/ollama_transport_tests.rs",
@@ -22,5 +21,27 @@
     "crates/unleash-model-router/src/transport_tests.rs",
     "crates/unleash-store/tests/t_f012_remote_placement.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Campagne du banc Docker sur le commit e4b6c70227f4abf2859927760f10fce42e9b9f3f (169 sorties de suite, 1082 réussites, 0 échec(s), 42 ignoré(s)) ; étape « tests à binaires de fixture » du même banc (31 tests exécutés, 31 réussites, 0 échec(s), 0 ignoré(s)). Témoins rattachés par la convention de nommage (nom du test) : 13, dont 13 « ok » dans la campagne du banc. Environnements : banc Docker (conteneur Linux sans réseau) et CI hébergée, exécution 46538405567 sur e4b6c70227f4abf2859927760f10fce42e9b9f3f (arbre Rust identique à celui du commit contrôlé) ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (31 tests, 0 échec(s)) ; témoin(s) de la ligne : 13 « ok » ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (36 tests, 1 échec(s)) ; témoin(s) de la ligne : 13 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F012-007 du dossier (tests.md) demande : « T-F012-007 | AC-F012-007 / REQ-MODEL-007 | Horloge virtuelle, backoff seed et retrait d’autorisation. | EV-F012-007 : reçu, journal causal, assertions et versions du test ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "verified_tests": [
+    "crates/unleash-daemon/src/provider_probe_generation_service/tests.rs::provider_probe_generation_service::tests::t_f012_007_distinguishes_permit_refusal_from_unknown_generation",
+    "crates/unleash-daemon/tests/t_f012_remote_placement_ipc.rs::t_f012_r02_live_daemon_remote_probe_401_refusal_and_429_rate_limited_unknown",
+    "crates/unleash-model-router/src/anthropic_transport_tests.rs::anthropic_transport_tests::t_f012_007_messages_cut_and_timeout_keep_partial_usage_without_second_post",
+    "crates/unleash-model-router/src/anthropic_transport_tests.rs::anthropic_transport_tests::t_f012_007_messages_rate_limit_is_typed_and_never_retried",
+    "crates/unleash-model-router/src/anthropic_transport_tests.rs::anthropic_transport_tests::t_f012_007_messages_untrusted_ca_and_wrong_name_have_no_post",
+    "crates/unleash-model-router/src/connect_transport_tests.rs::connect_transport_tests::t_f012_007_connect_tls_deadline_closes_without_http_or_retry",
+    "crates/unleash-model-router/src/ollama_transport_tests.rs::ollama_transport_tests::t_f012_007_expired_managed_placement_reaches_permit_refusal",
+    "crates/unleash-model-router/src/probe_transport_tests.rs::probe_transport_tests::t_f012_007_probe_without_its_permit_is_refused_before_any_request",
+    "crates/unleash-model-router/src/probe_transport_tests.rs::probe_transport_tests::t_f012_r02_probe_classifies_http_refusals_and_rate_limits_without_retry",
+    "crates/unleash-model-router/src/provider_answer_tests.rs::provider_answer_tests::t_f012_007_every_other_status_after_sending_remains_unknown",
+    "crates/unleash-model-router/src/provider_answer_tests.rs::provider_answer_tests::t_f012_007_provider_status_classification_is_closed",
+    "crates/unleash-model-router/src/transport_tests.rs::transport_tests::t_f012_007_rate_limit_and_interruption_do_not_retry",
+    "crates/unleash-model-router/src/transport_tests.rs::transport_tests::t_f012_007_unknown_ca_and_wrong_name_never_send_post",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_007_remote_probe_refused_before_exchange_releases_everything",
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_007_remote_probe_unknown_outcome_keeps_the_place_and_the_budget"
+  ],
+  "clauses_verified": [
+    "Deterministic timeout/429 backoff classification (F012-R02), zero automatic retry on uncertain dispatch, pre-dispatch permit enforcement"
+  ],
+  "clauses_not_run": [],
+  "external_gates": [],
+  "limits": "Covers F012-R02 live daemon 401/429 observation and full router non-retry posture."
 }

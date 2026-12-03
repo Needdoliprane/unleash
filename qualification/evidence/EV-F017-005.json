@@ -2,17 +2,72 @@
   "evidence_id": "EV-F017-005",
   "test_id": "T-F017-005",
   "requirement_id": "REQ-SEC-005",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-01T13:56:10Z",
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
     "crates/unleash-action-broker/tests/t_f017_005_scopes_isolation.rs",
-    "crates/unleash-action-broker/tests/t_f017_regressions.rs"
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs",
+    "crates/unleash-action-broker/tests/t_audit_w3a_strict_isolation.rs",
+    "crates/unleash-platform/tests/t_audit_w3a_strict_isolation.rs",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs",
+    "crates/unleash-daemon/tests/e2e_m6_security_audit.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (nom du test) : 6, dont 6 « ok » en campagne CI. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 6 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 6 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F017-005 du dossier (tests.md) demande : « T-F017-005 | AC-F017-005 ; REQ-SEC-005 | TOCTOU, parent traversal et backend incomplet ; mode strict sans backend → IsolationUnavailable avant lancement ; mode standard affiché non confiné. | EV-F017-005 : assertions, journal causal, versions et artefacts ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte. Rattachements proposés hors convention, non comptés : 6 (voir le rapport latéral)."
+  "verified_tests": [
+    "crates/unleash-action-broker/tests/t_f017_005_scopes_isolation.rs::t_f017_005_scopes_toctou_strict_isolation_and_r6_obligations",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_005_action_cannot_remove_authority_isolation_requirements",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_005_broker_policy_cannot_be_downgraded_by_supplied_authority",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_005_host_binary_presence_does_not_prove_enforced_isolation",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_005_qualified_host_isolation_probe_combines_real_preflight_and_bound_proxy",
+    "crates/unleash-action-broker/tests/t_f017_regressions.rs::t_f017_005_resource_references_round_trip_without_panicking",
+    "crates/unleash-action-broker/tests/t_audit_w3a_strict_isolation.rs::t_sec_002_qualified_probe_dynamically_qualifies_linux_with_seccomp_and_proxy",
+    "crates/unleash-platform/tests/t_audit_w3a_strict_isolation.rs::t_sec_002_egress_revoke_immediately_aborts_open_connect_tunnel_and_keepalive",
+    "crates/unleash-platform/tests/t_audit_w3a_strict_isolation.rs::t_sec_002_egress_unix_bridge_relays_http_and_connect_and_aborts_on_revoke",
+    "crates/unleash-platform/tests/t_audit_w3a_strict_isolation.rs::t_sec_002_linux_bwrap_plan_binds_egress_bridge_and_seccomp_pipe_delivers_exact_bpf",
+    "crates/unleash-platform/tests/t_audit_w3a_strict_isolation.rs::t_sec_002_linux_bwrap_plan_preflight_validates_prepared_plan_and_cleans_bridge_dir",
+    "crates/unleash-platform/tests/t_audit_w3a_strict_isolation.rs::t_sec_002_linux_bwrap_preflight_proves_seccomp_or_fails_closed",
+    "crates/unleash-platform/tests/t_audit_w3a_strict_isolation.rs::t_sec_002_sync_egress_unix_bridge_relays_and_aborts_connect_on_revoke_without_hang",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs::linux_strict_e2e::t_sec_002_linux_pty_strict_fails_closed_without_manifest",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs::linux_strict_e2e::t_sec_002_linux_real_os_backend_enforces_or_fails_closed",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs::linux_strict_e2e::t_sec_002_linux_service_env_clear_attestation_and_descendant_group_stop",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs::linux_strict_e2e::t_sec_002_linux_strict_launch_wires_seccomp_fd_and_egress_bridge_end_to_end",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs::linux_strict_e2e::t_sec_002_linux_sync_egress_proxy_revoke_through_process_host_bridge",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs::t_sec_002_env_clear_determinism_and_binary_strict_service_attestation",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs::t_sec_002_strict_profiles_validation_and_fail_closed_without_downgrade",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs::t_sec_002_strict_service_v1_inspect_and_probe_respect_real_host_capability",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_egress_policy_blocks_all_ssrf_targets_by_default",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_egress_proxy_blocks_ssrf_redirects_and_revoked_mandate",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_egress_proxy_connect_allows_mandate_and_denies_unlisted",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_egress_proxy_enforces_host_header_stripping_304_redaction_and_liveness",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_host_isolation_preflight_is_fail_closed",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_linux_bwrap_masks_claude_and_home_deterministically_without_symlinks",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_linux_bwrap_plan_enforces_unshare_net_seccomp_and_proxy_bridge",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_macos_seatbelt_profile_is_deterministic_and_denies_sensitive_paths",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_macos_seatbelt_re_denies_claude_after_nested_worktree_and_rejects_case_variants",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_secret_prompt_redacts_zeroizes_and_supports_scripted_begin_secret_import",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_strict_isolation_rejects_empty_relative_traversal_claude_and_overlaps",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_strict_isolation_rejects_invalid_proxy_ports_and_profile_roles",
+    "crates/unleash-platform/tests/t_f017_strict_isolation_and_egress.rs::t_f017_tty_secret_buffer_handles_backspace_cancel_empty_and_overflow",
+    "crates/unleash-daemon/tests/e2e_m6_security_audit.rs::m6_audit_05_file_confinement_and_anti_traversal",
+    "crates/unleash-daemon/tests/e2e_m6_security_audit.rs::m6_audit_06_strict_os_isolation_and_ai_guard_fail_closed"
+  ],
+  "clauses_verified": [
+    "W3A QualifiedHostIsolationProbe dynamic Linux bwrap + --seccomp <fd> + EgressUnixBridge/SyncEgressUnixBridge wiring (no hardcoded Unenforceable)",
+    "TOCTOU/symlink confinement, fail-closed IsolationUnavailable without downgrade to standard, SSRF egress proxy blocking"
+  ],
+  "clauses_not_run": [
+    "Real bare-metal/VM Ubuntu 24.04/26.04 host enforcing unprivileged bwrap --unshare-net --seccomp (blocked by container userns in Docker/CI runners)",
+    "macOS Seatbelt live strict-sandbox test (t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative) pending macOS runner"
+  ],
+  "external_gates": [
+    "EXT-LINUX-ISOLATION",
+    "EXT-OS"
+  ],
+  "limits": "W3A Linux bwrap+seccomp+egress wiring verified on mocked/host preflight; live bare-metal Ubuntu userns host (EXT-LINUX-ISOLATION) & macOS CI (EXT-OS) open."
 }

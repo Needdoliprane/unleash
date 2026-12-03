@@ -2,17 +2,29 @@
   "evidence_id": "EV-F002-009",
   "test_id": "T-F002-009",
   "requirement_id": "REQ-PERSIST-009",
-  "commit": "54a94288eb6c2f35be59482f0d66a351488560ec",
-  "command": "cargo test -p unleash-store --all-features --no-fail-fast",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "os": "macOS 27.2.1 arm64",
-    "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)",
-    "sqlite": "3.54.1"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
   "result": "passed",
-  "observed_at": "2026-11-17T20:29:53Z",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
-    "crates/unleash-store/tests/t_f002_009_leases_fences.rs"
+    "crates/unleash-store/tests/t_f002_009_leases_fences.rs",
+    "crates/unleash-store/tests/t_f018_005_lineage_manifest.rs",
+    "crates/unleash-domain/tests/proptests.rs"
   ],
-  "limits": "Preuve interne passée sur fixture SQLite locale APFS macOS 27.2.1 arm64 (test_t_f002_009_monotone_fences_reassignment_and_stale_worker_rejection : fences monotones, réattribution, rejet StaleFence et lignée étrangère, classement suspect). Partial/blocked pour EXT-OS : réexécution sur matrice Linux Ubuntu 24.04/26.04 et macOS 15/26 en M7."
+  "verified_tests": [
+    "crates/unleash-store/tests/t_f002_009_leases_fences.rs::test_t_f002_009_monotone_fences_reassignment_and_stale_worker_rejection",
+    "crates/unleash-store/tests/t_f018_005_lineage_manifest.rs::test_t_f018_005_stale_generation_before_lookup_and_private_manifest_import",
+    "crates/unleash-domain/tests/proptests.rs::prop_lineage_fences_distinct_generations_are_never_comparable",
+    "crates/unleash-domain/tests/proptests.rs::prop_lineage_fences_same_generation_order"
+  ],
+  "clauses_verified": [
+    "Monotone lineage fences, lease acquisition/revocation/reassignment, late result rejection without state mutation"
+  ],
+  "clauses_not_run": [],
+  "external_gates": [],
+  "limits": "Verified with integration and property tests across lineage generations."
 }

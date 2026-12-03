@@ -2,14 +2,40 @@
   "evidence_id": "EV-F016-012",
   "test_id": "T-F016-012",
   "requirement_id": "REQ-OBS-012",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "not_run",
-  "observed_at": "2026-12-01T13:56:10Z",
-  "artifacts": [],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Résultat not_run : aucun test rattaché à cette ligne par la convention de nommage ne figure dans les journaux. Information, pas un échec. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : aucun ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : aucun. La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F016-012 du dossier (tests.md) demande : « T-F016-012 | REQ-OBS-012 / AC-F016-012 | Suppression d'archive, export autorisé/interdit et rétention d'un contrat actif ; balayage Q-12 sous horloge incertaine, réduction de durée avec délai de 24 h, objet protégé par run non terminal ou version publiée, inventaire des sauvegardes après purge | EV-F016-012 : manifeste d'export, tombstones et octets réellement retirés ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
+  "artifacts": [
+    "crates/unleash-store/tests/t_f018_010_retention_q12.rs",
+    "crates/unleash-store/tests/t_f018_010_purge_commit_boundaries.rs",
+    "crates/unleash-daemon/tests/t_m1_purge_history_ipc.rs",
+    "crates/unleash-store/tests/t_v1_store_2d.rs"
+  ],
+  "verified_tests": [
+    "crates/unleash-store/tests/t_f018_010_retention_q12.rs::test_t_f018_010_retention_q12_delayed_shortening_protections_and_wal_truncate",
+    "crates/unleash-store/tests/t_f018_010_purge_commit_boundaries.rs::automatic_retention_command_with_uncertain_clock_is_explicitly_suspended",
+    "crates/unleash-store/tests/t_f018_010_purge_commit_boundaries.rs::busy_retention_checkpoint_does_not_claim_truncation",
+    "crates/unleash-store/tests/t_f018_010_purge_commit_boundaries.rs::direct_retention_crash_is_finished_by_existing_recovery_without_client_retry",
+    "crates/unleash-store/tests/t_f018_010_purge_commit_boundaries.rs::purge_creation_requires_initial_revision_and_global_aggregate_uniqueness",
+    "crates/unleash-store/tests/t_f018_010_purge_commit_boundaries.rs::quarantined_retention_object_never_becomes_success_on_replay",
+    "crates/unleash-store/tests/t_f018_010_purge_commit_boundaries.rs::recovery_repeats_final_checkpoint_even_when_prior_audit_is_true",
+    "crates/unleash-store/tests/t_f018_010_purge_commit_boundaries.rs::retention_async_command_finishes_deletion_and_checkpoint",
+    "crates/unleash-store/tests/t_f018_010_purge_commit_boundaries.rs::retention_command_crash_boundaries_preserve_durable_deletion",
+    "crates/unleash-store/tests/t_f018_010_purge_commit_boundaries.rs::unlink_before_directory_sync_is_retried_even_when_path_is_absent",
+    "crates/unleash-daemon/tests/t_m1_purge_history_ipc.rs::purge_is_authorized_and_reports_actual_deletion",
+    "crates/unleash-store/tests/t_v1_store_2d.rs::t_f016_reports_activity_evidence_events_9_ops"
+  ],
+  "clauses_verified": [
+    "Q-12 delayed retention shortening, uncertain-clock purge suspension, tombstones, real byte deletion & ExportReport"
+  ],
+  "clauses_not_run": [
+    "Protected published-version / non-terminal-run retention sweep plus post-purge backup inventory audit (R6 T-F016-012)"
+  ],
+  "external_gates": [],
+  "limits": "Promoted from not_run -> partial using verified Store 2D, IPC 3B-D, W2C, D016, DOC-005 Q20, and Q-12 suites at d68ec0ff."
 }

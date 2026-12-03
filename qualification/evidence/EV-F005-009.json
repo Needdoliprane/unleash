@@ -2,16 +2,34 @@
   "evidence_id": "EV-F005-009",
   "test_id": "T-F005-009",
   "requirement_id": "REQ-WF-009",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "apps/gui-renderer: pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test && pnpm run build ; sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16_renderer": "pnpm 10.34.9, Vite 7.3.8, Vitest (jsdom) in apps/gui-renderer — 12/12 files, 92/92 tests passed",
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-01T13:56:10Z",
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
-    "crates/unleash-daemon/tests/t_f006_publish_workflow_ipc.rs"
+    "crates/unleash-daemon/tests/t_f006_publish_workflow_ipc.rs",
+    "apps/gui-renderer/src/__tests__/workflowRun.test.tsx",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (nom du test) : 2, dont 1 « ok » en campagne CI, 1 ignoré(s) de la campagne et « ok » à l'étape « tests à binaires de fixture » CI. Témoins restés ignorés, non exécutés : « t_f005_009_starts_queued_native_workers_after_ready_without_another_command » (requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN ; Rust (macos-latest), campagne); « t_f005_009_starts_queued_native_workers_after_ready_without_another_command » (requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN ; Rust (ubuntu-latest), campagne). Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 2 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 2 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F005-009 du dossier (tests.md) demande : « T-F005-009 | AC-F005-009 | Coupures avant/après commit et notification outbox. | EV-F005-009 : récupération sans perte logique et déduplication. ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte. Rattachements proposés hors convention, non comptés : 1 (voir le rapport latéral)."
+  "verified_tests": [
+    "crates/unleash-daemon/tests/t_f006_publish_workflow_ipc.rs::t_f005_009_signals_reobservation_when_a_native_snapshot_expires_between_reads",
+    "crates/unleash-daemon/tests/t_f006_publish_workflow_ipc.rs::t_f005_009_starts_queued_native_workers_after_ready_without_another_command",
+    "apps/gui-renderer/src/__tests__/workflowRun.test.tsx::T-F005-009 (renderer) — conserve l’identité d’une reprise autorisée et affiche le refus",
+    "apps/gui-renderer/src/__tests__/workflowRun.test.tsx::T-F005-009 (renderer) — isole une préparation incertaine et relit le même run",
+    "apps/gui-renderer/src/__tests__/workflowRun.test.tsx::T-F005-009 (renderer) — relit un démarrage incertain sans renvoyer de commande",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs::t_3bc_runs_lifecycle_pause_resume_cancel_accept_step_outcome_unknown"
+  ],
+  "clauses_verified": [
+    "Native snapshot expiry re-observation signal, queued native wakeup after ready, uncertain run creation/start UI recovery"
+  ],
+  "clauses_not_run": [
+    "Workflow reducer transition cutpoints before/after commit + outbox notification crash deduplication (base R4 T-F005-009)"
+  ],
+  "external_gates": [],
+  "limits": "Reconciled honestly (DOC-001): R6 native wakeup/expiry & renderer uncertainty recovery verified; reducer outbox cutpoint crash pending."
 }

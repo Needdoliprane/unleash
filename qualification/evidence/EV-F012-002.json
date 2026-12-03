@@ -2,16 +2,14 @@
   "evidence_id": "EV-F012-002",
   "test_id": "T-F012-002",
   "requirement_id": "REQ-MODEL-002",
-  "commit": "e4b6c70227f4abf2859927760f10fce42e9b9f3f",
-  "command": "banc Docker partagé, journal de campagne ; commande de test attendue d'après tools/bench/gates.sh au commit contrôlé (non retranscrite dans le journal) : cargo \"+1.94.1\" test --workspace --all-features --locked --offline --no-fail-fast ; journal : .claude/evidence/g0000-v1/m2-exit-final-e4b6c70227f4abf2859927760f10fce42e9b9f3f/intm2-test.log ; étape « tests à binaires de fixture » (tools/bench/gates.sh, portée fixture : tests #[ignore] exécutés avec les binaires unleash, unleash-process-host et unleash-agent-worker construits de la même source) ; commande attendue d'après gates.sh (non retranscrite dans le journal) : $fixture_env cargo \"+1.94.1\" test --workspace --all-features --locked --offline --no-fail-fast -- --ignored, plus 16 options --skip de gates.sh (tests payants « live_ » et entrées de fixture fille), avec UNLEASH_TEST_AGENT_WORKER_BIN, UNLEASH_TEST_PROCESS_HOST_BIN, UNLEASH_F012_CLI_BIN, UNLEASH_TEST_CLI_BIN posés sur les binaires construits et UNLEASH_LIVE_TESTS retiré ; journal : .claude/evidence/g0000-v1/m2-exit-final-e4b6c70227f4abf2859927760f10fce42e9b9f3f/intm2-fixture-test.log ; CI GitHub Actions, exécution 46538405567 sur e4b6c70227f4abf2859927760f10fce42e9b9f3f : journaux des jobs Rust (ubuntu-latest) (142270375052), Rust (macos-latest) (142270375165)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "os": "conteneur Docker du banc partagé (système non relevé dans le journal)",
-    "rustc": "non relevé dans le journal",
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux (journal du job 142270375052)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain non relevé dans le journal (journal du job 142270375165)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
   "result": "passed",
-  "observed_at": "2026-11-30T23:56:18Z",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
     "crates/unleash-daemon/tests/t_f012_profile_service_ipc.rs",
     "crates/unleash-store/src/role_model_policy.rs",
@@ -19,5 +17,48 @@
     "crates/unleash-store/tests/t_f012_profile_object_preparation.rs",
     "crates/unleash-store/tests/t_f012_profile_versions.rs"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Campagne du banc Docker sur le commit e4b6c70227f4abf2859927760f10fce42e9b9f3f (169 sorties de suite, 1082 réussites, 0 échec(s), 42 ignoré(s)) ; étape « tests à binaires de fixture » du même banc (31 tests exécutés, 31 réussites, 0 échec(s), 0 ignoré(s)). Témoins rattachés par la convention de nommage (nom du test) : 35, dont 35 « ok » dans la campagne du banc. Environnements : banc Docker (conteneur Linux sans réseau) et CI hébergée, exécution 46538405567 sur e4b6c70227f4abf2859927760f10fce42e9b9f3f (arbre Rust identique à celui du commit contrôlé) ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (31 tests, 0 échec(s)) ; témoin(s) de la ligne : 35 « ok » ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (36 tests, 1 échec(s)) ; témoin(s) de la ligne : 35 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F012-002 du dossier (tests.md) demande : « T-F012-002 | AC-F012-002 / REQ-MODEL-002 | Permutation de maps ; bindings exacts par scope/version ; homonymes ; suppression ; mise à jour en file ; effort natif incompatible. | EV-F012-002 : snapshot de configuration, références de bindings/profils épinglées, provenance, conflit et zéro réseau interdit ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte. Rattachements proposés hors convention, non comptés : 11 (voir le rapport latéral)."
+  "verified_tests": [
+    "crates/unleash-daemon/tests/t_f012_profile_service_ipc.rs::t_f012_002_ipc_cas_race_leaves_one_v2_and_no_live_candidate_reference",
+    "crates/unleash-daemon/tests/t_f012_profile_service_ipc.rs::t_f012_002_ipc_lost_reply_then_missing_object_does_not_repeat_commit",
+    "crates/unleash-daemon/tests/t_f012_profile_service_ipc.rs::t_f012_002_ipc_profile_receipt_replays_before_missing_object_preparation",
+    "crates/unleash-daemon/tests/t_f012_profile_service_ipc.rs::t_f012_002_ipc_same_wire_concurrent_calls_have_one_configuration",
+    "crates/unleash-daemon/tests/t_f012_profile_service_ipc.rs::t_f012_profile_list_latest_versions_in_scope",
+    "crates/unleash-store/src/role_model_policy.rs::role_model_policy::tests::t_f012_002_checks_the_same_limits_and_authority_for_a_published_bundle",
+    "crates/unleash-store/tests/t_f012_model_policy_versions.rs::t_f012_002_publishes_a_model_policy_in_the_user_settings",
+    "crates/unleash-store/tests/t_f012_model_policy_versions.rs::t_f012_002_publishes_a_model_policy_version_and_reads_it_after_reopen",
+    "crates/unleash-store/tests/t_f012_model_policy_versions.rs::t_f012_002_publishes_the_next_version_and_revokes_an_exact_version",
+    "crates/unleash-store/tests/t_f012_model_policy_versions.rs::t_f012_002_refuses_out_of_contract_limits_and_non_human_authority",
+    "crates/unleash-store/tests/t_f012_model_policy_versions.rs::t_f012_002_refuses_out_of_scope_profiles_divergent_digests_and_outsides",
+    "crates/unleash-store/tests/t_f012_profile_object_preparation.rs::t_f012_002_publishing_one_candidate_does_not_release_another_producer_pin",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_authenticated_command_lookup_needs_no_preparation",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_c1_rolls_back_configuration_receipt_reference_and_event",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_c2_returns_original_receipt_without_new_version",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_concurrent_cas_commits_one_version_and_one_event",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_configured_probe_identity_cannot_be_substituted_by_an_unconfigured_reference",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_current_schema_keeps_no_unqualified_profile_readable_after_reopen",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_current_schema_refuses_incomplete_identity_and_mutation_of_a_configured_version",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_failed_object_preflight_rechecks_a_concurrently_committed_receipt",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_keeps_the_preference_for_a_deprecated_pinned_skill",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_probe_cannot_stand_for_a_profile_row_without_configured_identity",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_probe_cannot_substitute_configured_uuid_version_model_or_scope",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_probe_identity_must_be_the_configured_uuid_and_version",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_probe_timeout_cannot_exceed_configured_generation_bound",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_project_scope_is_persisted_and_cannot_be_moved_by_a_new_actor",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_provider_profile_row_without_configured_identity_is_refused_at_write",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_refuses_an_assignment_with_a_role_from_another_slot",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_rejects_non_uuid_generation_profile_without_effects",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_replay_returns_receipt_when_original_configuration_bytes_are_missing",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_resolves_the_preference_of_the_assigned_primary_skill",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_restore_preserves_historical_command_key_without_reactivating_receipt",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_retiring_one_candidate_preserves_committed_profile_and_other_attempt",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_same_wire_command_replays_despite_recalculated_server_preparation",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_scope_actor_generation_and_object_are_not_payload_grants",
+    "crates/unleash-store/tests/t_f012_profile_versions.rs::t_f012_002_versions_receipts_exact_resolution_and_immutability"
+  ],
+  "clauses_verified": [
+    "Immutable versioned provider profiles & model policies, CAS races, revocation, and skill model preferences"
+  ],
+  "clauses_not_run": [],
+  "external_gates": [],
+  "limits": "All profile/policy Store & IPC version immutability tests verified."
 }

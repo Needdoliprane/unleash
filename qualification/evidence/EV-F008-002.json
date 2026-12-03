@@ -2,14 +2,32 @@
   "evidence_id": "EV-F008-002",
   "test_id": "T-F008-002",
   "requirement_id": "REQ-CONTRACT-002",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "not_run",
-  "observed_at": "2026-12-01T13:56:10Z",
-  "artifacts": [],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Résultat not_run : aucun test rattaché à cette ligne par la convention de nommage ne figure dans les journaux. Information, pas un échec. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : aucun ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : aucun. La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F008-002 du dossier (tests.md) demande : « T-F008-002 | AC-F008-002 | Validateur non catalogué, code dans paramètres, excès taille ; changement evaluator entre checkpoint et reprise. | EV-F008-002 : refus, zéro exécution libre, versions préépinglées conservées ou blocage explicite. ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
+  "artifacts": [
+    "crates/unleash-harness/tests/t_audit_w2c_contract_truth.rs",
+    "crates/unleash-daemon/tests/t_audit_w2c_worker_contracts.rs"
+  ],
+  "verified_tests": [
+    "crates/unleash-harness/tests/t_audit_w2c_contract_truth.rs::t_definition_enforces_size_depth_and_rule_bounds",
+    "crates/unleash-harness/tests/t_audit_w2c_contract_truth.rs::t_definition_rejects_duplicate_json_keys_and_duplicate_required_rules",
+    "crates/unleash-harness/tests/t_audit_w2c_contract_truth.rs::t_definition_rejects_pointer_slots_predicates_and_unsafe_pointers",
+    "crates/unleash-harness/tests/t_audit_w2c_contract_truth.rs::t_definition_rejects_unknown_validators_and_bad_phases",
+    "crates/unleash-harness/tests/t_audit_w2c_contract_truth.rs::t_definition_validates_examples_and_profile_digest",
+    "crates/unleash-daemon/tests/t_audit_w2c_worker_contracts.rs::t_audit_w2c_01_workflow_catalogue_retains_truth_rules_and_gates_catalog_v2"
+  ],
+  "clauses_verified": [
+    "Uncatalogued validators, oversized AST/parameters, unsafe pointers, duplicate rules/keys rejected; catalog_v2 gating verified"
+  ],
+  "clauses_not_run": [
+    "Changing evaluator catalog mid-run between checkpoint and crash recovery verifying pre-pinned evaluator retention or explicit block"
+  ],
+  "external_gates": [],
+  "limits": "All static validator bounds & catalog_v2 checks verified; mid-checkpoint evaluator upgrade crash recovery remains partial."
 }

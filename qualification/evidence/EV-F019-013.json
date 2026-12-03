@@ -2,16 +2,29 @@
   "evidence_id": "EV-F019-013",
   "test_id": "T-F019-013",
   "requirement_id": "REQ-AUTO-013",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "apps/gui-renderer: pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test && pnpm run build ; sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16_renderer": "pnpm 10.34.9, Vite 7.3.8, Vitest (jsdom) in apps/gui-renderer — 12/12 files, 92/92 tests passed",
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
   "result": "passed",
-  "observed_at": "2026-12-01T13:56:10Z",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
-    "crates/unleash-harness/tests/t_f019_automations.rs"
+    "crates/unleash-harness/tests/t_f019_automations.rs",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs",
+    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx"
   ],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Témoins rattachés par la convention de nommage (nom du test) : 1, dont 1 « ok » en campagne CI. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : 1 « ok » ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : 1 « ok ». La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F019-013 du dossier (tests.md) demande : « T-F019-013 → AC-F019-013 → EV-F019-013 | Dérive v1 ; tester absence de mandat, commande humaine et politique préautorisée bornée. Seuls les deux derniers créent job/draft ; v2 n'altère ni AST ni données du run v1. Les coûts et décisions de conception sont attribués séparément et visibles au niveau mission. ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "verified_tests": [
+    "crates/unleash-harness/tests/t_f019_automations.rs::t_f019_013_repair_mandate_isolation_keeps_pinned_v1_run_immutable",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs::t_3bc_automations_full_lifecycle_q20_and_guards",
+    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx::ReportsSpace : lit les rapports, compare et soumet RepairAutomation"
+  ],
+  "clauses_verified": [
+    "Drift v1 creates v2 draft/job only via human command or bounded mandate; pinned v1 AST/data stay immutable & costs separately attributed"
+  ],
+  "clauses_not_run": [],
+  "external_gates": [],
+  "limits": "All repair mandate, v1 immutability, IPC RepairAutomation & renderer payload checks verified."
 }

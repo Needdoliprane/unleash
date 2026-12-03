@@ -2,17 +2,42 @@
   "evidence_id": "EV-F002-007",
   "test_id": "T-F002-007",
   "requirement_id": "REQ-PERSIST-007",
-  "commit": "54a94288eb6c2f35be59482f0d66a351488560ec",
-  "command": "cargo test -p unleash-store --all-features --no-fail-fast",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "os": "macOS 27.2.1 arm64",
-    "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)",
-    "sqlite": "3.54.1"
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "passed",
-  "observed_at": "2026-11-17T20:29:53Z",
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
   "artifacts": [
-    "crates/unleash-store/tests/t_f002_007_storage_faults.rs"
+    "crates/unleash-store/tests/t_f002_007_storage_faults.rs",
+    "crates/unleash-store/tests/t_f018_015_open_classified.rs",
+    "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs",
+    "crates/unleash-daemon/tests/t_audit_w1d_reliability.rs"
   ],
-  "limits": "Preuve interne passée sur fixture SQLite locale APFS macOS 27.2.1 arm64 (test_t_f002_007_busy_low_space_full_ioerr_and_corrupt et test_t_f002_007_maintenance_and_object_unlink_faults : contention SQLITE_BUSY, FixedDiskSpaceProbe < 1 GiB, max_page_count SQLITE_FULL, injecteur StorageFaultInjector pour IOERR et corruption NOTADB). Partial/blocked pour EXT-OS : faute matérielle/FUSE Linux réelle et matrice ext4 restent pour M7."
+  "verified_tests": [
+    "crates/unleash-store/tests/t_f002_007_storage_faults.rs::test_t_f002_007_busy_low_space_full_ioerr_and_corrupt",
+    "crates/unleash-store/tests/t_f002_007_storage_faults.rs::test_t_f002_007_maintenance_and_object_unlink_faults",
+    "crates/unleash-store/tests/t_f018_015_open_classified.rs::healthy_existing_store_opens_with_existing_schema_and_authority",
+    "crates/unleash-store/tests/t_f018_015_open_classified.rs::late_storage_corruption_is_not_a_readonly_diagnostic_admission",
+    "crates/unleash-store/tests/t_f018_015_open_classified.rs::readonly_corruption_never_initializes_directories_or_changes_source",
+    "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs::corrupt_store_starts_locked_diagnostic_without_touching_database",
+    "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs::corruption_after_readonly_preflight_does_not_start_diagnostic",
+    "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs::diagnostic_recovery_refuses_project_scoped_session_even_with_proof",
+    "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs::unqualified_sqlite_build_is_not_reported_as_corruption",
+    "crates/unleash-daemon/tests/t_audit_w1d_reliability.rs::fun009_local_mount_qualification_rejects_network_fs_before_mkdir_or_sqlite_rw_and_allows_local"
+  ],
+  "clauses_verified": [
+    "SQLite BUSY, low disk space guard, injected FULL/IOERR, corrupt DB isolation & ReadOnlyRecovery diagnostic mode",
+    "FUN-009 mount qualification blocking network filesystems before directory creation or SQLite RW open"
+  ],
+  "clauses_not_run": [
+    "Real OS mount-level ENOSPC / I/O fault test on Linux ext4 and macOS APFS",
+    "macOS-only open_refuses_simulated_network_mount_before_creating_dirs_or_db pending macOS runner"
+  ],
+  "external_gates": [
+    "EXT-OS"
+  ],
+  "limits": "Verified with deterministic storage fault injectors and mount qualifiers in Docker; physical ext4/APFS fault runs under EXT-OS."
 }

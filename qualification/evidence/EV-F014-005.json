@@ -2,14 +2,37 @@
   "evidence_id": "EV-F014-005",
   "test_id": "T-F014-005",
   "requirement_id": "REQ-UI-005",
-  "commit": "f4122395e4fc45180173c4296d53972e8767bb90",
-  "command": "CI GitHub Actions, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 : journaux des jobs Rust (macos-latest) (142675209050), Rust (ubuntu-latest) (142675209238)",
+  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
+  "command": "apps/gui-renderer: pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test && pnpm run build ; sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
   "environment": {
-    "ci Rust (ubuntu-latest)": "GitHub Actions, image ubuntu-26.04 20261122.9.1, toolchain 1.94.1-x86_64-unknown-linux-gnu (journal du job 142675209238)",
-    "ci Rust (macos-latest)": "GitHub Actions, image macos-26-arm64 20261123.0526.1, toolchain 1.94.1-aarch64-apple-darwin (journal du job 142675209050)"
+    "docker_bench_pub16_renderer": "pnpm 10.34.9, Vite 7.3.8, Vitest (jsdom) in apps/gui-renderer — 12/12 files, 92/92 tests passed",
+    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
+    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
   },
-  "result": "not_run",
-  "observed_at": "2026-12-01T13:56:10Z",
-  "artifacts": [],
-  "limits": "Preuve lue dans des journaux d'exécution CI par tools/qualification/gen_m2_evidence.py ; aucun test n'a été relancé pour l'écrire. Exécution CI 46656756009 sur le commit f4122395e4fc45180173c4296d53972e8767bb90 (Rust (ubuntu-latest) : campagne 226 sorties de suite, 1526 réussites, 0 échec(s), 77 ignoré(s) ; fixture 43 exécuté(s), 43 réussites, 0 échec(s) ; Rust (macos-latest) : campagne 226 sorties de suite, 1558 réussites, 0 échec(s), 86 ignoré(s) ; fixture 47 exécuté(s), 47 réussites, 0 échec(s)). Résultat not_run : aucun test rattaché à cette ligne par la convention de nommage ne figure dans les journaux. Information, pas un échec. Environnements : CI hébergée uniquement, exécution 46656756009 sur f4122395e4fc45180173c4296d53972e8767bb90 (arbre Rust identique à celui du commit contrôlé) ; Rust (macos-latest) : success, étape « tests à binaires de fixture » exécutée (47 tests, 0 échec(s)) ; témoin(s) de la ligne : aucun ; Rust (ubuntu-latest) : success, étape « tests à binaires de fixture » exécutée (43 tests, 0 échec(s)) ; témoin(s) de la ligne : aucun. La CI n'exécute que les tests non ignorés et les tests à binaires de fixture : les autres tests ignorés n'y tournent sur aucun runner. La ligne T-F014-005 du dossier (tests.md) demande : « T-F014-005 | AC-F014-005 ; REQ-UI-005 | Rétention, permissions et payload natif opaque. | EV-F014-005 : assertions, journal causal, versions et artefacts ». Comparaison entre cette ligne et ses témoins non rédigée : à faire avant de compter la ligne comme couverte."
+  "result": "partial",
+  "observed_at": "2026-12-03T02:13:50Z",
+  "artifacts": [
+    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx",
+    "apps/gui-renderer/src/__tests__/uxAuditFixes.test.tsx",
+    "crates/unleash-gui/tests/t_m7_gui_bridges.rs",
+    "crates/unleash-gui/tests/t_audit_w3b_keyring.rs"
+  ],
+  "verified_tests": [
+    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx::StudioSpace : registre versionné Skills / Rôles / Contrats (brouillon, validation, publication, révocation)",
+    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx::TerminalsSpace : contrats daemon réels, OutcomeUnknown sans retry auto et inspection GetCommandReceipt",
+    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx::TerminalsSpace : désactive ReconcileAction / ReconcileProcess / ResolveActionOutcome sans cible réelle",
+    "apps/gui-renderer/src/__tests__/uxAuditFixes.test.tsx::V1-02 : unifie un seul contrôle Envoyer au terminal avec contrat exact, conservation texte et focus au refus",
+    "crates/unleash-gui/tests/t_m7_gui_bridges.rs::t_m7_gui_native_secret_import_persists_in_keyring_zero_canary_leakage_and_bounds",
+    "crates/unleash-gui/tests/t_audit_w3b_keyring.rs::t_audit_w3b_gui_os_native_keyring_and_session_binding_enforced"
+  ],
+  "clauses_verified": [
+    "Native terminal input form preserving draft on refusal, Studio contract controls, OS Keyring bridge session binding"
+  ],
+  "clauses_not_run": [
+    "Native OS GUI modal password prompt replacing NoInteractiveChannel outside TTY + live PTY byte render"
+  ],
+  "external_gates": [
+    "EXT-OS"
+  ],
+  "limits": "DOC-001/002 reconciled: Vitest jsdom (92/92) and Tauri MockRuntime Rust host tests verified; live native OS WebView/accessibility/signing remain open."
 }
