@@ -12,7 +12,7 @@ Workflows, contrats, compétences, hiérarchie & automatisations : F005, F008, F
 
 [Fiche](goals/g0004-m3/goal.md) · [Journal](goals/g0004-m3/journal.md)
 
-Socle technique intégré sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` avec banc Docker `pub16` vert (`1 769` campagne + `44` `--ignored` + `92` Vitest GUI dont `14` `workflowRun`, `t_audit_w2a_intent_compiler` `7`, `t_audit_w2c_contract_truth` `17`, `t_audit_w2c_worker_contracts` `10`, `t_v1_ipc_3b_c/d`, `t_v1_store_2d/2f`). Preuves réconciliées [`qualification/m3/exit.md`](../../qualification/m3/exit.md) : **`14 passed, 28 partial, 6 not_run, 0 failed`** (`F005` `4/5/1`, `F006` `6/3/1`, `F007` `0/14/4`, `F008` `4/6/0`) ; `F004` (`0/10/2`) et `F019` (`6/12/0`) suivies dans [M5](goals/g0006-m5/goal.md).
+Socle technique intégré sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` avec banc Docker `pub16` vert (`1 769` campagne + `44` `--ignored` + `92` Vitest GUI dont `14` `workflowRun`, `t_audit_w2a_intent_compiler` `7`, `t_audit_w2c_contract_truth` `17`, `t_audit_w2c_worker_contracts` `10`, `t_v1_ipc_3b_c/d`, `t_v1_store_2d/2f`). Preuves réconciliées [`qualification/m3/exit.md`](../../qualification/m3/exit.md) : **`14 passed, 28 partial, 6 not_run, 0 failed`** (`F005` `4/5/1`, `F006` `6/3/1`, `F007` `0/14/4`, `F008` `4/6/0`) ; `F004` (`0/10/2`) et `F019` (`5/13/0`) suivies dans [M5](goals/g0006-m5/goal.md).
 
 | Périmètre ouvert | Prochain résultat observable | Blocage / Dépendance |
 | --- | --- | --- |
@@ -38,7 +38,7 @@ Expérience complète & connecteurs : F013, F014 (10 espaces), F015 (10 espaces)
 
 [Fiche](goals/g0006-m5/goal.md) · [Journal](goals/g0006-m5/journal.md)
 
-Socle complet M5 intégré sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` (`8 passed, 77 partial, 2 not_run, 0 failed` dans [`qualification/m5/exit.md`](../../qualification/m5/exit.md)). Restent bloqués hors périmètre local :
+Socle complet M5 intégré sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` (`7 passed, 78 partial, 2 not_run, 0 failed` dans [`qualification/m5/exit.md`](../../qualification/m5/exit.md)). Restent bloqués hors périmètre local :
 
 | Porte / Périmètre | État | Prochaine action attendue |
 | --- | --- | --- |

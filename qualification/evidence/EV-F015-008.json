@@ -48,5 +48,5 @@
   ],
   "clauses_not_run": [],
   "external_gates": [],
-  "limits": "DOC-001/002 reconciled: TestBackend TUI (incl. FUN-002/004 & W3E) and real unleash binary CLI suites verified; OS terminal matrix / PTY signals under EXT-OS."
+  "limits": "All REQ-CLI-008 documented CLI exit codes (0 and 2..=8 across absent daemon, quota/denied, closed pipe, non-TTY, wait/timeout, and updater errors) verified on the real unleash binary."
 }

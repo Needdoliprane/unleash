@@ -12,7 +12,7 @@ Livrer le pipeline d'updater signé `unleash-update` (`Q-16`, `ADR-14`), les pon
 
 - [x] `unleash-update` (Ed25519/JCS RFC 8785, rollback, orphelins, `20` tests), `GuiUpdaterPolicy::from_compile_time_env` (`SEC-006`, `3` unitaires + `t_m7_gui_bridges`), `unleash update` CLI (`t_m7_update_cli`) et `unleash-aifm-bootstrap` (`14` unitaires + `12` tests `t_g0010_aifm_worker_pull`).
 - [x] SBOM CycloneDX 1.5 (`1 135` composants dont `21` crates workspace), `THIRD-PARTY-LICENSES`, `tools/source-package.py` reproductible octet par octet (`16` tests `unittest` packaging/SBOM) et [`.github/workflows/release-package.yml`](../../../../.github/workflows/release-package.yml) épinglé SHA-40 fail-closed.
-- [x] Preuves réconciliées `qualification/evidence/` (`67 passed, 152 partial, 21 not_run, 0 failed` ; `1 500` références de tests uniques vérifiées), rapports `m3..m7/exit.md` et `RETEX-017` consignés, dossier `validate.py` (`0 errors, 0 warnings`).
+- [x] Preuves réconciliées `qualification/evidence/` (`66 passed, 153 partial, 21 not_run, 0 failed` ; `1 500` références de tests uniques vérifiées), rapports `m3..m7/exit.md` et `RETEX-017` consignés, dossier `validate.py` (`0 errors, 0 warnings`).
 - [ ] Portes externes de release V1 (`EXT-GUARD`, `EXT-DOC`, `EXT-LINUX-ISOLATION`, `EXT-MYSQL`, `EXT-OS`, `EXT-DIST`, `EXT-OSS`, `EXT-BROWSER`, `EXT-MODEL`, `EXT-MODEL-LOCAL`, `GATE-GUIDED`), `21` `EV-*` `not_run` + relance CI `Rust (macos-latest)` & `cargo-deny` sur `dev`.
 
 ## Actions de clôture ouvertes

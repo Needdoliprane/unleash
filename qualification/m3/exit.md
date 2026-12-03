@@ -30,10 +30,10 @@ Réconciliées sémantiquement sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` da
 
 | Feature | `passed` | `partial` | `not_run` | `failed` | Total | Observations exactes (`d68ec0ff`) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `F005` (`workflow-engine`) | `4` | `5` | `1` | `0` | `10` | `EV-F005-001,003,004,009 passed` ; `EV-F005-002,005,006,008,010 partial` ; `EV-F005-007 not_run` (cas combiné merge-only + permission révoquée). |
+| `F005` (`workflow-engine`) | `4` | `5` | `1` | `0` | `10` | `EV-F005-001,002,003,004 passed` ; `EV-F005-005,006,008,009,010 partial` ; `EV-F005-007 not_run` (cas combiné merge-only + permission révoquée). |
 | `F006` (`workflow-compiler`) | `6` | `3` | `1` | `0` | `10` | `EV-F006-002,003,004,007,009,010 passed` ; `EV-F006-001,006,008 partial` ; `EV-F006-005 not_run` (`BoundOverflow` présent dans le compilateur sans test de multiplication en débordement). |
 | `F007` (`skills-registry-studio`) | `0` | `14` | `4` | `0` | `18` | Studio (`22` ops), `t_v1_ipc_3b_d`, `t_f005_worker_skill_delivery` & `t_f007_016` (retrogradé `passed -> partial` : vérifie la compatibilité de niveau seul) ; `EV-F007-004,007,011,015 not_run`. |
-| `F008` (`contracts-and-checks`) | `4` | `6` | `0` | `0` | `10` | `EV-F008-001,003,005,006 passed` (portés par `t_audit_w2c_contract_truth` `17` & `t_audit_w2c_worker_contracts` `10`) ; `002,004,007..010 partial`. |
+| `F008` (`contracts-and-checks`) | `4` | `6` | `0` | `0` | `10` | `EV-F008-004,005,006,007 passed` (portés par `t_audit_w2c_contract_truth` `17` & `t_audit_w2c_worker_contracts` `10`) ; `001,002,003,008,009,010 partial`. |
 | **Total M3 (`4` features)** | **`14`** | **`28`** | **`6`** | **`0`** | **`48`** | **`0 failed`** ; chaque fichier `EV-*` ne référence que des fonctions de test vérifiées dans `d68ec0ff`. |
 
 ## Portes externes et limites explicites (`not_run` / ouverts)

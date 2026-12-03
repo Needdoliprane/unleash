@@ -26,10 +26,10 @@
 | `F004` (`hierarchy-and-missions`) | `0` | `10` | `2` | `0` | `12` | `EV-F004-001..008,011,012 partial` (Store 2D / IPC 3B-B / W2B / TUI/GUI Q-20) ; `EV-F004-009,010 not_run`. |
 | `F013` (`document-connectors`) | `0` | `12` | `0` | `0` | `12` | Reclassée `passed -> partial` : `t_f013_connectors` & W2D utilisent des doubles loopback/PKCE ; comptes réels & `ovpt_official` sous `EXT-DOC`. |
 | `F014` (`desktop-gui-tauri`) | `0` | `16` | `0` | `0` | `16` | Promue `not_run -> partial` (`92/92` Vitest + `unleash-gui` Rust + `SEC-006`) ; WebView OS, `VoiceOver`/`Orca`, signature & `GATE-GUIDED` ouverts. |
-| `F015` (`terminal-ui-and-cli`) | `2` | `15` | `0` | `0` | `17` | `EV-F015-003,008 passed` (`unleash op` réel) ; `15` `partial` (`TestBackend` vs vrai PTY multi-OS / `EXT-OS` / `EXT-*`). |
+| `F015` (`terminal-ui-and-cli`) | `2` | `15` | `0` | `0` | `17` | `EV-F015-002,008 passed` (`unleash` / `unleash op` CLI) ; `15` `partial` (`003` avec `EXT-OS`, `TestBackend` vs vrai PTY multi-OS / `EXT-OS` / `EXT-DOC` / `EXT-GUARD` / `GATE-GUIDED`). |
 | `F016` (`observability-reports`) | `0` | `12` | `0` | `0` | `12` | Promue `not_run -> partial` via Store 2D/2F, IPC 3B-D, W2C, W3F `t_d016_*`, Q-12 & `DOC-005` `e2e_v1_parcours_q20`. |
-| `F019` (`guided-automations-and-replay`) | `6` | `12` | `0` | `0` | `18` | `6` `passed` purs (`001,004,005,007,013,015`) ; `12` `partial` (`EV-F019-006,012,016` expurgées de toute surestimation `DOC-001` sous `EXT-BROWSER` / `EXT-OS` / `GATE-GUIDED` / `EXT-LINUX-ISOLATION`). |
-| **Total M5 (`6` features)** | **`8`** | **`77`** | **`2`** | **`0`** | **`87`** | **`0 failed`** ; parité statique acquise, parité interactive native et gates externes maintenues ouvertes sans dissimulation. |
+| `F019` (`guided-automations-and-replay`) | `5` | `13` | `0` | `0` | `18` | `5` `passed` purs (`001,003,004,013,015`) ; `13` `partial` (`005` formulaire GUI/TUI & `018` internes ; `007` sous `EXT-BROWSER` ; `EV-F019-006,012,016` expurgées `DOC-001` ; `11` sous `EXT-BROWSER`/`EXT-OS`/`EXT-LINUX-ISOLATION`/`EXT-MODEL-LOCAL`). |
+| **Total M5 (`6` features)** | **`7`** | **`78`** | **`2`** | **`0`** | **`87`** | **`0 failed`** ; parité statique acquise, parité interactive native et gates externes maintenues ouvertes sans dissimulation. |
 
 ## Portes externes et limites explicites (`not_run` / ouverts)
 

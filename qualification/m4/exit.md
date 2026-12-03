@@ -24,7 +24,7 @@ Réconciliées sémantiquement sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` da
 | Feature | `passed` | `partial` | `not_run` | `failed` | Total | Observations exactes (`d68ec0ff`) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `F009` (`knowledge-index`) | `1` | `8` | `3` | `0` | `12` | `EV-F009-005 passed` ; `001..004, 008..011 partial` (Store 2C / IPC 3B-D / W2A / W2C) ; `EV-F009-006,007,012 not_run`. |
-| `F010` (`git-worktree-orchestrator`) | `1` | `6` | `5` | `0` | `12` | `EV-F010-001 passed` (incluant `FUN-008` `t_audit_w1d_reliability`) ; `003,004,006,009,011,012 partial` (`EXT-OS` sur `003,004,009,011`) ; `EV-F010-002,005,007,008,010 not_run`. |
+| `F010` (`git-worktree-orchestrator`) | `1` | `6` | `5` | `0` | `12` | `EV-F010-004 passed` (`PrepareIntegration` CAS/reopen) ; `001,003,006,009,011,012 partial` (dont `001` avec `FUN-008` `t_audit_w1d_reliability` ; `EXT-OS` sur `001,006,012`) ; `EV-F010-002,005,007,008,010 not_run`. |
 | **Total M4 (`2` features)** | **`2`** | **`14`** | **`8`** | **`0`** | **`24`** | **`0 failed`** ; promotion honnête de `12` lignes couvertes partiellement (`t_v1_store_2c`, `t_v1_ipc_3b_d`, `W1D`, `git_inspector`) sans effacer les `8` trous réels. |
 
 ## Portes externes et limites explicites (`not_run` / ouverts)

@@ -16,7 +16,7 @@ Livrer F004, F013, F014, F015, F016 et F019 : `204/204` opérations IPC routées
 
 ## Actions de clôture ouvertes
 
-Socle complet M5 intégré sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` (`8 passed, 77 partial, 2 not_run, 0 failed` dans [`qualification/m5/exit.md`](../../../../qualification/m5/exit.md)). Restent bloqués hors périmètre local :
+Socle complet M5 intégré sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` (`7 passed, 78 partial, 2 not_run, 0 failed` dans [`qualification/m5/exit.md`](../../../../qualification/m5/exit.md)). Restent bloqués hors périmètre local :
 
 | Porte / Périmètre | État | Prochaine action attendue |
 | --- | --- | --- |

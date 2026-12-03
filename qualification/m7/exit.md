@@ -35,8 +35,8 @@ Chaque fichier `EV-*.json` a été réconcilié contre l'arbre réel et les jour
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `F001` | M0 | `7` | `3` | `0` | `0` | `10` | IPC/autorité/backpressure/reconnexion `DOC-005` (`EV-001..003` sous `EXT-OS`). |
 | `F002` | M0 | `5` | `5` | `0` | `0` | `10` | SQLite WAL/backup `FUN-001/009/010` + `W1-R` (`EXT-MYSQL` 23 tests & `EXT-OS`). |
-| `F003` | M2 | `7` | `4` | `0` | `0` | `11` | Admission 5/50, worker binaire, `FUN-007` EOF (`002,008,010,011` `partial`). |
-| `F011` | M2 | `7` | `1` | `2` | `0` | `10` | PTY/reconcile/c5 (`005` `partial` `EXT-OS` ; `007,009` `not_run`). |
+| `F003` | M2 | `7` | `4` | `0` | `0` | `11` | Admission 5/50, worker binaire, `FUN-007` EOF (`008` `passed` ; `002,009,010,011` `partial` dont `009` `EXT-MODEL`). |
+| `F011` | M2 | `7` | `1` | `2` | `0` | `10` | PTY/reconcile/c5 (`005` `passed` ; `002` `partial` `EXT-OS` ; `007,009` `not_run`). |
 | `F012` | M2 | `8` | `10` | `0` | `0` | `18` | Routeur/Context v2/`R01..R05` sur doubles (`EXT-MODEL` / `EXT-MODEL-LOCAL` ouverts). |
 | `F005` | M3 | `4` | `5` | `1` | `0` | `10` | Workflows/gardes/Q-20 runtime (`EV-F005-007` `not_run`). |
 | `F006` | M3 | `6` | `3` | `1` | `0` | `10` | Compilateur `W2A`/AST/publication (`EV-F006-005` `BoundOverflow` `not_run`). |
@@ -51,13 +51,13 @@ Chaque fichier `EV-*.json` a été réconcilié contre l'arbre réel et les jour
 | `F016` | M5 | `0` | `12` | `0` | `0` | `12` | Rapports/coûts `D016`/Q-12/`DOC-005` (`W3F`, Store 2D/2F, IPC 3B-D). |
 | `F017` | M6 | `6` | `6` | `0` | `0` | `12` | Broker/W3A `bwrap+seccomp`/W3B `HttpGuardAdapter` & `OsNativeKeyring` (`EXT-GUARD`/`EXT-OS`/`EXT-LINUX-ISOLATION`). |
 | `F018` | M6 | `3` | `4` | `3` | `0` | `10` | Capsule/`FUN-001/009/010`/`W1-R` (`003,006,008` `not_run`). |
-| `F019` | M5 | `6` | `12` | `0` | `0` | `18` | Automatisations/replay/`forbidden`/`AUTO-01..04` (`EXT-BROWSER`/`EXT-OS`/`GATE-GUIDED` sur `12` `partial`). |
-| **Total V1** | **M0–M7** | **`67`** | **`152`** | **`21`** | **`0`** | **`240`** | **`0 failed` ; 100 % des `verified_tests` exécutés et tracés à `d68ec0ff`** |
+| `F019` | M5 | `5` | `13` | `0` | `0` | `18` | Automatisations/replay/`forbidden`/`AUTO-01..04` (`001,003,004,013,015 passed` ; `005` formulaire GUI/TUI & `018` `partial` internes ; `11` `partial` sous `EXT-BROWSER`/`EXT-OS`/`EXT-LINUX-ISOLATION`/`EXT-MODEL-LOCAL`). |
+| **Total V1** | **M0–M7** | **`66`** | **`153`** | **`21`** | **`0`** | **`240`** | **`0 failed` ; 100 % des `verified_tests` exécutés et tracés à `d68ec0ff`** |
 
 ## Séparation explicite des restes à faire avant release V1
 
 ### A. Travaux internes restants (hors portes externes)
-1. **Couverture nominative & cas limites (`21` `EV-*` `not_run` + sous-clauses `partial`)** : tests unitaires/E2E dédiés pour `F005-007`, `F006-005` (`BoundOverflow`), `F007-004/007/011/015`, `F009-006/007/012`, `F010-002/005/007/008/010`, `F011-007/009`, `F004-009/010`, `F018-003/006/008`, et compléments `F003-002/010/011` / `F007-016` / `F002-005` (cas table unique manquante & surface d'erreur CLI).
+1. **Couverture nominative & cas limites (`21` `EV-*` `not_run` + sous-clauses `partial`)** : tests unitaires/E2E dédiés pour `F005-007`, `F006-005` (`BoundOverflow`), `F007-004/007/011/015`, `F009-006/007/012`, `F010-002/005/007/008/010`, `F011-007/009`, `F004-009/010`, `F018-003/006/008`, et compléments internes sur les lignes `partial` (dont `F002-005` table unique manquante & surface d'erreur CLI, `F003-002/010/011`, `F007-016` matrice rôle/skill, `F018-001/009`, `F019-005` formulaire GUI/TUI quantité négative, `F019-018` et sous-clauses internes de `F004`/`F005`/`F006`/`F008`/`F009`/`F010`/`F012`/`F015`/`F016`).
 2. **Dialogue natif GUI de saisie de secret** : raccorder un dialogue mot de passe OS natif dans `crates/unleash-gui/src/secret_bridge.rs` hors TTY (levant `NativeSecretImportState::NoInteractiveChannel` sous `EXT-OS`), et nettoyer l'ancien commentaire doc mentionnant `UnavailableOsKeyring`.
 3. **Relance CI `dev` post-fusion Pub #16** : vérifier le passage vert de `Rust (macos-latest)` (dont `45` tests `[cfg(target_os = "macos")]` + Seatbelt et stabilité des timeouts élargis CI #15) ainsi que `cargo-deny check` et `actionlint` sur workflows.
 

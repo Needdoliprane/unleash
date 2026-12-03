@@ -37,5 +37,5 @@
   ],
   "clauses_not_run": [],
   "external_gates": [],
-  "limits": "DOC-001/002 reconciled: TestBackend TUI (incl. FUN-002/004 & W3E) and real unleash binary CLI suites verified; OS terminal matrix / PTY signals under EXT-OS."
+  "limits": "All REQ-CLI-002 CLI UTF-8/JSON, >8 MiB payload rejection, watch backpressure interrupt/resume, clean stderr, and non-ANSI pipeline checks verified on the real unleash binary."
 }

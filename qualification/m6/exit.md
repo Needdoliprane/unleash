@@ -18,8 +18,8 @@
 
 | Feature | `passed` | `partial` | `not_run` | `failed` | Total | Observations exactes (`d68ec0ff`) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `F017` (`security-sandbox-broker-guard`) | `6` | `6` | `0` | `0` | `12` | `EV-F017-001,002,004,006,009,011 passed` ; `EV-F017-003,005,007,008,010,012 partial` (reclassées honnêtement : doubles loopback AI-Guard vs `EXT-GUARD`, trousseau déverrouillé & dialogue GUI / Seatbelt macOS vs `EXT-OS`, hôte userns Linux nu vs `EXT-LINUX-ISOLATION`). |
-| `F018` (`recovery-backup-maintenance`) | `3` | `4` | `3` | `0` | `10` | `EV-F018-004,005,009 passed` ; `EV-F018-001,002,007,010 partial` (incl. `FUN-001/009/010`, `W1-R`, `EXT-OS`) ; `EV-F018-003,006,008 not_run`. |
+| `F017` (`security-sandbox-broker-guard`) | `6` | `6` | `0` | `0` | `12` | `EV-F017-001,002,004,006,007,009 passed` ; `EV-F017-003,005,008,010,011,012 partial` (doubles loopback AI-Guard vs `EXT-GUARD`, `011` `EXT-GUARD` & `EXT-MODEL`, trousseau déverrouillé & dialogue GUI / Seatbelt macOS vs `EXT-OS`, hôte userns Linux nu vs `EXT-LINUX-ISOLATION`). |
+| `F018` (`recovery-backup-maintenance`) | `3` | `4` | `3` | `0` | `10` | `EV-F018-002,004,007 passed` ; `EV-F018-001,005,009,010 partial` (`001,009` avec `clauses_not_run` internes ; `005,010` sous `EXT-OS` avec `FUN-001/009/010` et `W1-R`) ; `EV-F018-003,006,008 not_run`. |
 | **Total M6 (`2` features)** | **`9`** | **`10`** | **`3`** | **`0`** | **`22`** | **`0 failed`** ; fin de la fausse uniformité `12/12 passed` F017 tout en intégrant les vraies suites W3A/W3B/W1A/W1D. |
 
 ## Portes externes et limites explicites (`not_run` / ouverts)
