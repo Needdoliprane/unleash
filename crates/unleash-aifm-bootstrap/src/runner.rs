@@ -376,6 +376,22 @@ pub async fn run_worker_pipeline_with_options(
         }
     }
 
+    // A03-002 : si le bootstrap/claim-start est déjà `finished` avec `local_run_started` mais
+    // qu'aucun journal de revue n'a encore été créé (ex. coupure `/review-context` ou après
+    // `worker claim-start`), reprendre directement sur `/review-context` sans relancer de run.
+    let resume_from_finished = {
+        let _state_lock = acquire_lock_blocking(&state_path).await?;
+        matches!(
+            load_bootstrap_state(&state_path, cfg.mission_id, cfg.attempt_id)?,
+            Some(prev)
+                if prev.effective_stage() == BootstrapStage::Finished && prev.local_run_started
+        )
+    };
+    if resume_from_finished {
+        return run_worker_review_after_claim_with_options(cfg, options, review_fn, clock_now_secs)
+            .await;
+    }
+
     let claim_outcome =
         run_worker_claim_start_with_options(cfg, options.bootstrap, &clock_now_secs).await?;
 

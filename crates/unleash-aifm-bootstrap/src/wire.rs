@@ -509,14 +509,70 @@ pub struct WorkerAcknowledgementReceipt {
     pub worker_report: AppliedWorkflowReport,
 }
 
+/// Code d'erreur public fermé retourné dans `aifm.worker-mission-error.v1` (`R7-011`).
+///
+/// Correspond exactement aux onze valeurs énumérées par `.claude/schemas/aifm-worker-mission-error.v1.schema.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AifmErrorCode {
+    /// Requête malformée ou en dehors des bornes (`400`).
+    InvalidRequest,
+    /// Mission, admission ou identité workload non admise (`403`).
+    MissionNotAdmitted,
+    /// Endpoint inexistant (`404`).
+    NotFound,
+    /// Méthode HTTP non autorisée (`405`).
+    MethodNotAllowed,
+    /// Conflit sur l'acquittement durable (`/acknowledge` ou `/acknowledgement`, `409`).
+    AcknowledgementConflict,
+    /// Permission `/claim-start` déjà consommée différemment (`409`).
+    StartClaimConflict,
+    /// Rapport de revue non encore enregistré lors d'un `/review-report/read` (`409`).
+    ReviewReportNotRecorded,
+    /// Conflit durable sur le dépôt ou la lecture de revue (`409`).
+    ReviewReportConflict,
+    /// Corps de requête dépassant le plafond autorisé (`413`).
+    BodyTooLarge,
+    /// Type de média HTTP différent de `application/json` (`415`).
+    UnsupportedMediaType,
+    /// Service AIFM ou base de données momentanément indisponible (`503`).
+    MissionUnavailable,
+}
+
+impl AifmErrorCode {
+    /// Représentation filaire canonique `SCREAMING_SNAKE_CASE`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "INVALID_REQUEST",
+            Self::MissionNotAdmitted => "MISSION_NOT_ADMITTED",
+            Self::NotFound => "NOT_FOUND",
+            Self::MethodNotAllowed => "METHOD_NOT_ALLOWED",
+            Self::AcknowledgementConflict => "ACKNOWLEDGEMENT_CONFLICT",
+            Self::StartClaimConflict => "START_CLAIM_CONFLICT",
+            Self::ReviewReportNotRecorded => "REVIEW_REPORT_NOT_RECORDED",
+            Self::ReviewReportConflict => "REVIEW_REPORT_CONFLICT",
+            Self::BodyTooLarge => "BODY_TOO_LARGE",
+            Self::UnsupportedMediaType => "UNSUPPORTED_MEDIA_TYPE",
+            Self::MissionUnavailable => "MISSION_UNAVAILABLE",
+        }
+    }
+}
+
+impl std::fmt::Display for AifmErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Corps d'erreur fermé retourné par les endpoints AIFM C12.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerMissionError {
     /// Identifiant de contrat (`aifm.worker-mission-error.v1`).
     pub schema_version: String,
-    /// Code d'erreur public stable.
-    pub code: String,
+    /// Code d'erreur public stable issu du catalogue fermé (`R7-011`).
+    pub code: AifmErrorCode,
     /// Indique si la requête peut être retentée à l'identique (`503`).
     pub retryable: bool,
 }
@@ -977,14 +1033,11 @@ fn write_canonical_ascii_json(
             } else if let Some(u) = num.as_u64() {
                 let _ = write!(out, "{u}");
             } else if let Some(f) = num.as_f64() {
-                if !f.is_finite() {
-                    return Err(BootstrapError::IntegrityViolation {
-                        reason: String::from("nombre non fini interdit en JSON canonique"),
-                    });
-                }
-                let _ = write!(out, "{num}");
+                format_cpython_float(f, out)?;
             } else {
-                let _ = write!(out, "{num}");
+                return Err(BootstrapError::IntegrityViolation {
+                    reason: format!("représentation numérique JSON non supportée : {num}"),
+                });
             }
         }
         Value::String(text) => write_canonical_ascii_string(text, out),
@@ -1014,6 +1067,124 @@ fn write_canonical_ascii_json(
             }
             out.push('}');
         }
+    }
+    Ok(())
+}
+
+fn extract_shortest_decimal(abs_f: f64) -> Result<(String, i32), BootstrapError> {
+    // `serde_json::Number::from_f64` (zmij/ryu) produit la représentation IEEE-754 la plus courte
+    // avec arrondi du milieu au pair (identique à CPython `_Py_dg_dtoa`), contrairement à `flt2dec`.
+    let abs_num =
+        serde_json::Number::from_f64(abs_f).ok_or_else(|| BootstrapError::IntegrityViolation {
+            reason: String::from("nombre non fini interdit en JSON canonique"),
+        })?;
+    let serialized = abs_num.to_string();
+    let (mantissa, explicit_exp) = match serialized.split_once('e') {
+        Some((m, e)) => (
+            m,
+            e.parse::<i32>()
+                .map_err(|_| BootstrapError::IntegrityViolation {
+                    reason: format!("exposant décimal invalide : {e}"),
+                })?,
+        ),
+        None => (serialized.as_str(), 0),
+    };
+
+    let mut raw_digits = String::with_capacity(20);
+    let mut dot_pos: Option<usize> = None;
+    for ch in mantissa.chars() {
+        if ch == '.' {
+            dot_pos = Some(raw_digits.len());
+        } else {
+            raw_digits.push(ch);
+        }
+    }
+    let int_digits = dot_pos.unwrap_or(raw_digits.len());
+    let first_nz = raw_digits.find(|ch: char| ch != '0').ok_or_else(|| {
+        BootstrapError::IntegrityViolation {
+            reason: format!("mantisse flottante sans chiffre non nul : {serialized}"),
+        }
+    })?;
+    let sig_slice = raw_digits
+        .get(first_nz..)
+        .unwrap_or_default()
+        .trim_end_matches('0');
+    let digits = if sig_slice.is_empty() {
+        String::from("0")
+    } else {
+        sig_slice.to_owned()
+    };
+    let int_i32 = i32::try_from(int_digits).map_err(|_| BootstrapError::IntegrityViolation {
+        reason: String::from("longueur de mantisse flottante hors bornes"),
+    })?;
+    let nz_i32 = i32::try_from(first_nz).map_err(|_| BootstrapError::IntegrityViolation {
+        reason: String::from("indice de mantisse flottante hors bornes"),
+    })?;
+    Ok((digits, explicit_exp + (int_i32 - nz_i32 - 1)))
+}
+
+fn format_cpython_float(f: f64, out: &mut String) -> Result<(), BootstrapError> {
+    if !f.is_finite() {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("nombre non fini interdit en JSON canonique"),
+        });
+    }
+    if f == 0.0 {
+        out.push_str(if f.is_sign_negative() { "-0.0" } else { "0.0" });
+        return Ok(());
+    }
+    if f.is_sign_negative() {
+        out.push('-');
+    }
+
+    let (digits, exp10) = extract_shortest_decimal(f.abs())?;
+    let Some(first_digit) = digits.chars().next() else {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("mantisse flottante vide"),
+        });
+    };
+
+    // Règle exacte de CPython (`PyOS_double_to_string` mode `'r'` + `Py_DTSF_ADD_DOT_0`) :
+    // notation scientifique si `|x| < 1e-4` (`exp10 < -4`) ou `|x| >= 1e16` (`exp10 >= 16`).
+    if !(-4..16).contains(&exp10) {
+        out.push(first_digit);
+        if let Some(rest) = digits.get(1..)
+            && !rest.is_empty()
+        {
+            out.push('.');
+            out.push_str(rest);
+        }
+        out.push('e');
+        out.push(if exp10 >= 0 { '+' } else { '-' });
+        let _ = write!(out, "{:02}", exp10.unsigned_abs());
+        return Ok(());
+    }
+
+    if exp10 < 0 {
+        let zero_count = usize::try_from(-1 - exp10).unwrap_or(0);
+        out.push_str("0.");
+        for _ in 0..zero_count {
+            out.push('0');
+        }
+        out.push_str(&digits);
+        return Ok(());
+    }
+
+    let decpt = usize::try_from(exp10 + 1).unwrap_or(1);
+    if decpt >= digits.len() {
+        out.push_str(&digits);
+        for _ in 0..(decpt - digits.len()) {
+            out.push('0');
+        }
+        out.push_str(".0");
+    } else if let (Some(int_part), Some(frac_part)) = (digits.get(..decpt), digits.get(decpt..)) {
+        out.push_str(int_part);
+        out.push('.');
+        out.push_str(frac_part);
+    } else {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: format!("découpage décimal impossible pour flottant : {digits}"),
+        });
     }
     Ok(())
 }
@@ -1312,6 +1483,10 @@ pub fn validate_ticket_ref(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+const fn is_python_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\u{001C}'..='\u{001F}')
+}
+
 /// Valide `report_markdown` selon `review_report.py::validate_report` : non blanc et taille JSON
 /// ASCII canonique `<= 32 768` octets.
 ///
@@ -1319,7 +1494,7 @@ pub fn validate_ticket_ref(raw: &str) -> Result<(), &'static str> {
 /// Retourne [`BootstrapError::IntegrityViolation`] si la chaîne est vide/blanche ou dépasse le
 /// plafond JSON ASCII canonique (`MAX_REVIEW_MARKDOWN_JSON_BYTES`).
 pub fn validate_report_markdown(raw: &str) -> Result<(), BootstrapError> {
-    if raw.trim().is_empty() {
+    if raw.chars().all(is_python_whitespace) {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("report_markdown ne peut pas être vide ou uniquement blanc"),
         });
@@ -1461,7 +1636,7 @@ where
 {
     let raw = String::deserialize(deserializer)?;
     let char_len = raw.chars().count();
-    if char_len == 0 || char_len > 256 || raw.chars().all(char::is_whitespace) {
+    if char_len == 0 || char_len > 256 || raw.chars().all(is_python_whitespace) {
         return Err(de::Error::custom(
             "instance_id doit être une chaîne non vide d'au plus 256 caractères",
         ));
@@ -1955,18 +2130,147 @@ mod tests {
             .unwrap();
         assert_eq!(rep.report_id, report_id.hyphenated().to_string());
 
-        for code in [
-            ERR_START_CLAIM_CONFLICT,
-            ERR_REVIEW_REPORT_NOT_RECORDED,
-            ERR_REVIEW_REPORT_CONFLICT,
+        for (variant, expected_code) in [
+            (AifmErrorCode::InvalidRequest, "INVALID_REQUEST"),
+            (AifmErrorCode::MissionNotAdmitted, "MISSION_NOT_ADMITTED"),
+            (AifmErrorCode::NotFound, "NOT_FOUND"),
+            (AifmErrorCode::MethodNotAllowed, "METHOD_NOT_ALLOWED"),
+            (
+                AifmErrorCode::AcknowledgementConflict,
+                ERR_ACKNOWLEDGEMENT_CONFLICT,
+            ),
+            (AifmErrorCode::StartClaimConflict, ERR_START_CLAIM_CONFLICT),
+            (
+                AifmErrorCode::ReviewReportNotRecorded,
+                ERR_REVIEW_REPORT_NOT_RECORDED,
+            ),
+            (
+                AifmErrorCode::ReviewReportConflict,
+                ERR_REVIEW_REPORT_CONFLICT,
+            ),
+            (AifmErrorCode::BodyTooLarge, "BODY_TOO_LARGE"),
+            (
+                AifmErrorCode::UnsupportedMediaType,
+                "UNSUPPORTED_MEDIA_TYPE",
+            ),
+            (AifmErrorCode::MissionUnavailable, "MISSION_UNAVAILABLE"),
         ] {
             let err_json = serde_json::json!({
                 "schema_version": SCHEMA_ERROR_V1,
-                "code": code,
+                "code": expected_code,
+                "retryable": variant == AifmErrorCode::MissionUnavailable,
+            })
+            .to_string();
+            let decoded = decode_error_strict(err_json.as_bytes()).unwrap();
+            assert_eq!(decoded.code, variant);
+            assert_eq!(decoded.code.as_str(), expected_code);
+        }
+    }
+
+    #[test]
+    fn canonical_ascii_json_matches_cpython_float_and_int_matrix() {
+        let cases: &[(&str, &str)] = &[
+            ("0.0", "0.0"),
+            ("-0.0", "-0.0"),
+            ("1.0", "1.0"),
+            ("-1.0", "-1.0"),
+            ("0.0001", "0.0001"),
+            ("0.00009999999999999999", "9.999999999999999e-05"),
+            ("1e-4", "0.0001"),
+            ("1e-5", "1e-05"),
+            ("1e-7", "1e-07"),
+            ("1e-10", "1e-10"),
+            ("1e15", "1000000000000000.0"),
+            ("999999999999999.0", "999999999999999.0"),
+            ("9999999999999998.0", "9999999999999998.0"),
+            ("1e16", "1e+16"),
+            ("1e20", "1e+20"),
+            ("1.5e-7", "1.5e-07"),
+            ("-3.141592653589793", "-3.141592653589793"),
+            ("1.23456789e+100", "1.23456789e+100"),
+            ("5e-324", "5e-324"),
+            ("1.7976931348623157e+308", "1.7976931348623157e+308"),
+            ("999999999999998.25", "999999999999998.2"),
+            ("0.0000000298023223876953125", "2.9802322387695312e-08"),
+            ("-949656766633959.25", "-949656766633959.2"),
+            ("0", "0"),
+            ("-1", "-1"),
+            ("9223372036854775807", "9223372036854775807"),
+            ("-9223372036854775808", "-9223372036854775808"),
+            ("18446744073709551615", "18446744073709551615"),
+        ];
+        for (input_json, expected_python) in cases {
+            let val: Value = serde_json::from_str(input_json).unwrap();
+            let got = String::from_utf8(canonical_ascii_json_bytes(&val).unwrap()).unwrap();
+            assert_eq!(got, *expected_python, "input={input_json}");
+        }
+
+        let task_json = r#"{
+            "agent_role": "code_reviewer",
+            "objective": "Examiner le commit epingle avec limites flottantes Python",
+            "inputs": ["git_diff"],
+            "tools": ["git_show"],
+            "limits": {
+                "small": 1e-7,
+                "big": 1e20,
+                "neg_zero": -0.0,
+                "threshold_low": 0.00009999999999999999,
+                "threshold_high": 1e16,
+                "tiny_subnormal": 5e-324,
+                "network": false,
+                "max_duration_secs": 120
+            }
+        }"#;
+        let task: WorkerReviewTask = from_json_str_strict(task_json).unwrap();
+        assert_eq!(
+            task.canonical_ascii_digest().unwrap(),
+            "sha256:3235607939c1a231831f3edf1608c8591f9e592d95cc135c3d909b1154902fc1"
+        );
+    }
+
+    #[test]
+    fn error_decoder_rejects_unknown_error_code_outside_11_contract_codes() {
+        for bad_code in ["GATEWAY_DISABLED", "UNKNOWN_CODE", ""] {
+            let payload = serde_json::json!({
+                "schema_version": SCHEMA_ERROR_V1,
+                "code": bad_code,
                 "retryable": false,
             })
             .to_string();
-            assert_eq!(decode_error_strict(err_json.as_bytes()).unwrap().code, code);
+            assert!(
+                matches!(
+                    decode_error_strict(payload.as_bytes()),
+                    Err(BootstrapError::IntegrityViolation { .. })
+                ),
+                "code hors contrat '{bad_code}' doit être rejeté"
+            );
+        }
+    }
+
+    #[test]
+    fn python_whitespace_rejects_ascii_group_separators_001c_to_001f() {
+        for ws in [
+            "\u{001c}",
+            "\u{001d}",
+            "\u{001e}",
+            "\u{001f}",
+            " \u{001c}\u{001d}\u{001e}\u{001f}\n",
+        ] {
+            assert!(
+                validate_report_markdown(ws).is_err(),
+                "validate_report_markdown doit refuser séparateur Python {ws:?}"
+            );
+            let identity = serde_json::json!({
+                "issuer": "https://issuer.example.invalid",
+                "subject": "system:serviceaccount:ns:sa",
+                "tenant_id": "00000001-abcd-4abc-8123-000000000001",
+                "installation_id": "00000004-abcd-4abc-8123-000000000001",
+                "instance_id": ws,
+            });
+            assert!(
+                serde_json::from_value::<VerifiedWorkloadIdentity>(identity).is_err(),
+                "instance_id composé de {ws:?} doit être refusé"
+            );
         }
     }
 }

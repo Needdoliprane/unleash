@@ -447,11 +447,10 @@ pub(crate) fn save_review_state(
     path: &Path,
     state: &PersistedReviewState,
 ) -> Result<(), BootstrapError> {
-    let serialized =
-        serde_json::to_vec_pretty(state).map_err(|err| BootstrapError::StatePersistence {
-            path: path.display().to_string(),
-            reason: format!("sérialisation journal de revue impossible : {err}"),
-        })?;
+    let serialized = serde_json::to_vec(state).map_err(|err| BootstrapError::StatePersistence {
+        path: path.display().to_string(),
+        reason: format!("sérialisation journal de revue impossible : {err}"),
+    })?;
     if serialized.len() > MAX_STATE_FILE_BYTES {
         return Err(BootstrapError::StatePersistence {
             path: path.display().to_string(),
@@ -789,5 +788,91 @@ mod tests {
             ..base
         };
         assert_eq!(claiming.effective_stage(), BootstrapStage::Claiming);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_review_state_stores_deeply_nested_16k_task_compactly_under_256kib() {
+        use serde_json::Value;
+        use std::collections::BTreeMap;
+        use unleash_testkit::local_test_dir;
+
+        use crate::wire::{
+            SCHEMA_REVIEW_CONTEXT_V1, SCHEMA_REVIEW_REPORT_REQUEST_V1, WorkerReviewContext,
+            WorkerReviewReportRequest, WorkerReviewTask,
+        };
+
+        // Reproduit le motif d'imbrication profond (~100 niveaux, <= 16 KiB canoniques)
+        // qui explose à ~977 KiB avec `serde_json::to_vec_pretty` (A03-006).
+        let mut branch = Value::Array(vec![Value::from(1); 10]);
+        for _ in 0..95 {
+            branch = Value::Array(vec![branch]);
+        }
+        let limits = BTreeMap::from([(String::from("deep"), Value::Array(vec![branch; 60]))]);
+        let task = WorkerReviewTask {
+            agent_role: String::from("reviewer"),
+            objective: String::from("Check deeply nested limits"),
+            inputs: vec![String::from("commit")],
+            tools: vec![String::from("read")],
+            limits,
+        };
+        let canonical_task = task.canonical_ascii_bytes().expect("task <= 16 KiB");
+        assert!(canonical_task.len() <= crate::wire::MAX_REVIEW_TASK_JSON_BYTES);
+        assert!(canonical_task.len() > 10_000);
+        let task_digest = task.canonical_ascii_digest().unwrap();
+
+        let dir = local_test_dir("aifm-review-compact").unwrap();
+        let review_path = dir.path().join("state.review.json");
+        let u = |v: u128| Uuid::from_u128(v).hyphenated().to_string();
+        let context = WorkerReviewContext {
+            schema_version: String::from(SCHEMA_REVIEW_CONTEXT_V1),
+            mission_id: u(1),
+            attempt_id: u(2),
+            run_id: u(3),
+            generation: 1,
+            tenant_id: u(4),
+            project_id: u(5),
+            installation_id: u(6),
+            workflow_id: String::from("abc"),
+            revision: 7,
+            workflow_digest: format!("sha256:{}", "a".repeat(64)),
+            policy_digest: format!("sha256:{}", "b".repeat(64)),
+            expires_at: 1_893_456_000,
+            admission_id: u(7),
+            dispatch_operation_id: u(8),
+            ticket_ref: String::from("AIFM-023"),
+            source_commit: "c".repeat(40),
+            acknowledgement_id: u(9),
+            claim_id: u(10),
+            task,
+            task_digest,
+        };
+        let request = WorkerReviewReportRequest {
+            schema_version: String::from(SCHEMA_REVIEW_REPORT_REQUEST_V1),
+            mission_id: u(1),
+            attempt_id: u(2),
+            acknowledgement_id: u(9),
+            claim_id: u(10),
+            report_id: u(11),
+            ticket_ref: String::from("AIFM-023"),
+            source_commit: "c".repeat(40),
+            report_markdown: String::from("# OK"),
+        };
+        let state = PersistedReviewState {
+            schema_version: String::from(SCHEMA_REVIEW_JOURNAL_V1),
+            binding_key: format!("sha256:{}", "e".repeat(64)),
+            stage: ReviewStage::Ready,
+            context,
+            request: Some(request),
+            receipt: None,
+        };
+
+        save_review_state(&review_path, &state).expect("compact serialization stays <= 256 KiB");
+        let saved_len = std::fs::metadata(&review_path).unwrap().len();
+        assert!(saved_len <= MAX_STATE_FILE_BYTES as u64);
+        let reloaded = load_review_state(&review_path, &state.binding_key)
+            .unwrap()
+            .expect("reloaded review state");
+        assert_eq!(reloaded.stage, ReviewStage::Ready);
     }
 }
