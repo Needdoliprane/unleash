@@ -553,6 +553,20 @@ class SbomGeneratorTests(unittest.TestCase):
         self.assertIn("ADR-14", text)
         self.assertIn("EXT-OSS", text)
         self.assertIn("EXT-DIST", text)
+        # SEC-006: all GitHub Actions uses must be pinned to 40-char commit SHAs, permissions read-only,
+        # persist-credentials disabled, and code signing/notarization explicitly gated fail-closed.
+        uses_refs = re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*([^\s#]+)", text)
+        self.assertGreaterEqual(len(uses_refs), 3)
+        for ref in uses_refs:
+            self.assertRegex(ref, r"^[^@]+@[0-9a-f]{40}$", f"unpinned GitHub Action ref: {ref}")
+        self.assertIn("persist-credentials: false", text)
+        self.assertIn("contents: read", text)
+        self.assertIn("require_signed_release", text)
+        self.assertIn("APPLE_DEVELOPER_ID_CERT_B64", text)
+        self.assertIn("APPLE_NOTARIZATION_APPLE_ID", text)
+        self.assertIn("WINDOWS_AUTHENTICODE_PFX_B64", text)
+        self.assertIn("UNLEASH_RELEASE_MANIFEST_URL", text)
+        self.assertIn("UNLEASH_RELEASE_PUBLIC_KEY_HEX", text)
         # M5: no nonexistent REQ-DIST-* identifiers in packaging scripts or workflow
         for check_path in (GENERATOR_PATH, WORKFLOW_PATH):
             self.assertNotIn("REQ-DIST-", check_path.read_text(encoding="utf-8"))

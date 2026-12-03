@@ -47,10 +47,11 @@ pub use secret_bridge::{
 };
 pub use state::{GuiAppState, GuiStreamNotification};
 pub use update_bridge::{
-    DEFAULT_GUI_MAX_ARTIFACT_BYTES, DEFAULT_GUI_UPDATE_TIMEOUT_MS, GuiUpdateApplyRequest,
-    GuiUpdateApplyResponse, GuiUpdateApplyStatus, GuiUpdateCheckRequest, GuiUpdateCheckResponse,
-    GuiUpdateCheckStatus, GuiUpdaterPolicy, MAX_GUI_MANIFEST_BYTES, apply_release_update,
-    check_release_update, current_platform_triple, gui_apply_update, gui_check_update,
+    DEFAULT_GUI_MAX_ARTIFACT_BYTES, DEFAULT_GUI_UPDATE_TIMEOUT_MS, DEFAULT_RELEASE_KEY_ID,
+    GuiUpdateApplyRequest, GuiUpdateApplyResponse, GuiUpdateApplyStatus, GuiUpdateCheckRequest,
+    GuiUpdateCheckResponse, GuiUpdateCheckStatus, GuiUpdaterPolicy, MAX_GUI_MANIFEST_BYTES,
+    apply_release_update, check_release_update, current_platform_triple, gui_apply_update,
+    gui_check_update, parse_ed25519_public_key_hex,
 };
 
 use unleash_client::ClientConfig;

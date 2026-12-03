@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Candidate distribution packaging workflow (ADR-14 Q-06 / Q-16, INV-046, INV-049, INV-055, EXT-OSS, EXT-DIST).
 #
-# External gate notice (EXT-DIST):
-#   This workflow produces UNSIGNED, reproducible source/SBOM release candidates only,
-#   using zero secrets. Official macOS Developer ID signing, Hardened Runtime, notarization,
-#   Ubuntu .deb packaging, and signed release tags are governed separately by gate EXT-DIST
-#   (see .claude/architecture/adr/ADR-14-local-data-oss.md and readiness-checklist.md).
+# External gate notice (EXT-DIST / EXT-OSS):
+#   By default, this workflow produces UNSIGNED, reproducible source/SBOM release candidates only,
+#   using zero secrets. Official macOS Developer ID signing, Hardened Runtime, Apple notarization,
+#   Windows Authenticode signing, Ubuntu .deb packaging, and Ed25519 updater trust anchors are
+#   strictly gated behind EXT-DIST / EXT-OSS secrets and fail closed if requested without credentials.
 name: release-package
 
 on:
@@ -16,6 +16,11 @@ on:
         required: false
         default: ""
         type: string
+      require_signed_release:
+        description: "Require EXT-DIST / EXT-OSS signing & notarization credentials (fails closed if missing)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -24,12 +29,16 @@ jobs:
   source-candidate:
     name: Reproducible source & SBOM candidate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@8d9ed9ac5c53483de85588cdf95a591a75ab59f9 # v5.5.0
         with:
           python-version: "3.12"
 
@@ -85,11 +94,59 @@ jobs:
           printf 'artifact_name=ovpt-unleash-candidate-%s\n' "$ARTIFACT_SUFFIX" >> "$GITHUB_OUTPUT"
           printf 'bundle_dir=%s\n' "$BUNDLE_DIR" >> "$GITHUB_OUTPUT"
 
+      # External gates EXT-DIST / EXT-OSS: fail closed whenever signed distribution is requested
+      # without provisioned Apple Developer ID / notarization, Windows Authenticode, Ed25519
+      # updater trust anchors, and EXT-OSS notice/trademark attestation. Never fake signatures.
+      - name: Enforce fail-closed EXT-DIST / EXT-OSS signing gate
+        if: ${{ inputs.require_signed_release == true }}
+        shell: bash
+        env:
+          APPLE_DEVELOPER_ID_CERT_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_B64 }}
+          APPLE_NOTARIZATION_APPLE_ID: ${{ secrets.APPLE_NOTARIZATION_APPLE_ID }}
+          APPLE_NOTARIZATION_TEAM_ID: ${{ secrets.APPLE_NOTARIZATION_TEAM_ID }}
+          APPLE_NOTARIZATION_PASSWORD: ${{ secrets.APPLE_NOTARIZATION_PASSWORD }}
+          WINDOWS_AUTHENTICODE_PFX_B64: ${{ secrets.WINDOWS_AUTHENTICODE_PFX_B64 }}
+          WINDOWS_AUTHENTICODE_PASSWORD: ${{ secrets.WINDOWS_AUTHENTICODE_PASSWORD }}
+          UNLEASH_RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.UNLEASH_RELEASE_SIGNING_PRIVATE_KEY }}
+          UNLEASH_RELEASE_MANIFEST_URL: ${{ secrets.UNLEASH_RELEASE_MANIFEST_URL }}
+          UNLEASH_RELEASE_PUBLIC_KEY_HEX: ${{ secrets.UNLEASH_RELEASE_PUBLIC_KEY_HEX }}
+          EXT_OSS_ATTESTED: ${{ secrets.EXT_OSS_ATTESTED }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in \
+            APPLE_DEVELOPER_ID_CERT_B64 \
+            APPLE_NOTARIZATION_APPLE_ID \
+            APPLE_NOTARIZATION_TEAM_ID \
+            APPLE_NOTARIZATION_PASSWORD \
+            WINDOWS_AUTHENTICODE_PFX_B64 \
+            WINDOWS_AUTHENTICODE_PASSWORD \
+            UNLEASH_RELEASE_SIGNING_PRIVATE_KEY \
+            UNLEASH_RELEASE_MANIFEST_URL \
+            UNLEASH_RELEASE_PUBLIC_KEY_HEX \
+            EXT_OSS_ATTESTED; do
+            if [[ -z "${!var:-}" ]]; then
+              missing+=("$var")
+            fi
+          done
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::EXT-DIST / EXT-OSS signing gate failed closed: missing required credentials (${missing[*]}). Refusing unsigned or synthetic signature."
+            exit 1
+          fi
+          echo "::error::Signed binary & notarization pipeline requires dedicated macOS/Windows signing runners under EXT-DIST."
+          exit 1
+
+      - name: Record unsigned candidate status (EXT-DIST / EXT-OSS gated)
+        if: ${{ inputs.require_signed_release != true }}
+        shell: bash
+        run: |
+          echo "::notice::Produced UNSIGNED reproducible source + SBOM candidate only; code signing, Apple notarization, Windows Authenticode, and binary release require EXT-DIST / EXT-OSS."
+
       # External gate EXT-DIST: uploaded artifacts are unsigned reproducible candidates.
       # Official release signing, Apple notarization, and .deb publication occur only
       # after EXT-DIST credentials and platform identifiers are provisioned by OVPT.
       - name: Upload candidate distribution artifacts (unsigned — EXT-DIST gated)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.package.outputs.artifact_name }}
           path: ${{ steps.package.outputs.bundle_dir }}

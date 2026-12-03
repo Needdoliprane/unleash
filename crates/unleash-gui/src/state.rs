@@ -151,7 +151,7 @@ impl GuiAppState {
             secret_import_sessions: Arc::new(std::sync::Mutex::new(
                 SecretImportSessionRegistry::default(),
             )),
-            updater_policy: None,
+            updater_policy: GuiUpdaterPolicy::from_compile_time_env(),
         }
     }
 

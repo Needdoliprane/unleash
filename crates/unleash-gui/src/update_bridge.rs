@@ -36,6 +36,31 @@ pub const DEFAULT_GUI_MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 /// Délai par défaut en millisecondes d'une requête de mise à jour.
 pub const DEFAULT_GUI_UPDATE_TIMEOUT_MS: u64 = 30_000;
 
+/// Identifiant par défaut de la clé publique Ed25519 de release épinglée à la compilation (`SEC-006`).
+pub const DEFAULT_RELEASE_KEY_ID: &str = "ovpt-unleash-release-v1";
+
+/// Décode et valide une clé publique Ed25519 encodée en hexadécimal (64 chiffres hex, 32 octets).
+///
+/// Refuse toute chaîne vide, entourée d'espaces ou de longueur différente de 64 chiffres hexadécimaux.
+///
+/// # Errors
+/// Retourne [`GuiError::InvalidInput`] si l'encodage hexadécimal ou la longueur est invalide.
+pub fn parse_ed25519_public_key_hex(raw: &str) -> Result<[u8; 32], GuiError> {
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(GuiError::InvalidInput {
+            detail: String::from(
+                "la clé publique Ed25519 doit contenir exactement 64 chiffres hexadécimaux (32 octets)",
+            ),
+        });
+    }
+    let decoded = hex::decode(raw).map_err(|err| GuiError::InvalidInput {
+        detail: format!("clé publique Ed25519 hexadécimale invalide : {err}"),
+    })?;
+    decoded.try_into().map_err(|_| GuiError::InvalidInput {
+        detail: String::from("la clé publique Ed25519 doit décoder exactement 32 octets"),
+    })
+}
+
 /// Politique de mise à jour épinglée exclusivement côté hôte Rust (`ADR-14`, `Q-16`, `EXT-DIST`).
 ///
 /// Aucun champ de cette politique n'est désérialisable ni modifiable depuis la `WebView`.
@@ -95,6 +120,93 @@ impl GuiUpdaterPolicy {
             allow_insecure_loopback_http: false,
             timeout: Duration::from_millis(DEFAULT_GUI_UPDATE_TIMEOUT_MS),
         })
+    }
+
+    /// Construit et valide strictement une politique hôte à partir d'ancres de confiance de release
+    /// (`manifest_url` HTTPS exclusif et `public_key_hex` Ed25519 sur 32 octets).
+    ///
+    /// Refuse toute URL non HTTPS (y compris `http://127.0.0.1` et `http://localhost`), toute
+    /// autorité contenant des identifiants, tout fragment `#`, tout `key_id` vide ou entouré
+    /// d'espaces, toute clé hexadécimale malformée et tout `target_bin` vide.
+    ///
+    /// # Errors
+    /// Retourne [`GuiError::InvalidInput`] ou [`GuiError::Update`] en cas d'ancre invalide.
+    pub fn from_trusted_anchors(
+        manifest_url: &str,
+        public_key_hex: &str,
+        key_id: Option<&str>,
+        target_bin: impl Into<PathBuf>,
+    ) -> Result<Self, GuiError> {
+        let target_bin = target_bin.into();
+        if target_bin.as_os_str().is_empty() {
+            return Err(GuiError::InvalidInput {
+                detail: String::from("target_bin hôte ne doit pas être vide"),
+            });
+        }
+        let parsed = validate_asset_url(manifest_url, false)?;
+        if parsed.scheme() != "https" {
+            return Err(GuiError::Update(UpdateError::InsecureUrlRejected(
+                manifest_url.to_owned(),
+            )));
+        }
+        let pub_bytes = parse_ed25519_public_key_hex(public_key_hex)?;
+        let resolved_key_id = match key_id {
+            None => DEFAULT_RELEASE_KEY_ID,
+            Some(id) => {
+                if id.is_empty() || id.trim() != id || id.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(GuiError::InvalidInput {
+                        detail: String::from(
+                            "key_id de release invalide (vide, entouré d'espaces ou caractère de contrôle)",
+                        ),
+                    });
+                }
+                id
+            }
+        };
+        let trusted_key = TrustedPublicKey::from_bytes(resolved_key_id, pub_bytes)?;
+        Self::new(manifest_url, vec![trusted_key], target_bin)
+    }
+
+    /// Résout de façon *fail-closed* les ancres de compilation optionnelles (`option_env!`).
+    ///
+    /// Retourne `None` (`GuiError::UpdaterNotConfigured`) dès qu'une ancre requise manque ou
+    /// échoue à la validation stricte (`https://`, clé publique Ed25519 32 octets, `target_bin`).
+    #[must_use]
+    pub fn resolve_compile_time_anchors(
+        manifest_url: Option<&str>,
+        public_key_hex: Option<&str>,
+        key_id: Option<&str>,
+        target_bin: Option<PathBuf>,
+    ) -> Option<Self> {
+        let (Some(url), Some(key_hex), Some(bin)) = (manifest_url, public_key_hex, target_bin)
+        else {
+            return None;
+        };
+        match Self::from_trusted_anchors(url, key_hex, key_id, bin) {
+            Ok(policy) => Some(policy),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Ancres de mise à jour compilées invalides : updater désactivé (fail-closed)"
+                );
+                None
+            }
+        }
+    }
+
+    /// Lit exclusivement les ancres de confiance intégrées à la compilation via `option_env!`.
+    ///
+    /// Ne consulte jamais de variable d'environnement runtime (`std::env::var`) afin qu'aucun
+    /// environnement processus non fiable ne puisse détourner l'URL de manifeste ou la clé Ed25519.
+    /// Reste strictement `None` (*fail-closed* `UpdaterNotConfigured`) si non configuré ou invalide.
+    #[must_use]
+    pub fn from_compile_time_env() -> Option<Self> {
+        Self::resolve_compile_time_anchors(
+            option_env!("UNLEASH_RELEASE_MANIFEST_URL"),
+            option_env!("UNLEASH_RELEASE_PUBLIC_KEY_HEX"),
+            option_env!("UNLEASH_RELEASE_KEY_ID"),
+            std::env::current_exe().ok(),
+        )
     }
 
     /// Remplace la version `SemVer` courante épinglée par l'hôte.
@@ -620,4 +732,193 @@ pub async fn gui_apply_update(
         .updater_policy()
         .ok_or(GuiError::UpdaterNotConfigured)?;
     apply_release_update(policy, &input).await
+}
+
+#[cfg(test)]
+mod tests {
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+    use super::*;
+
+    fn sample_ed25519_public_key_hex() -> String {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+            .unwrap_or_else(|err| unreachable!("génération Ed25519 de test : {err}"));
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+            .unwrap_or_else(|err| unreachable!("lecture PKCS#8 de test : {err}"));
+        hex::encode(pair.public_key().as_ref())
+    }
+
+    #[test]
+    fn unset_compile_time_anchors_remain_fail_closed_updater_not_configured() {
+        assert!(GuiUpdaterPolicy::from_compile_time_env().is_none());
+        let state = GuiAppState::new(None);
+        assert!(state.updater_policy().is_none());
+
+        let valid_hex = sample_ed25519_public_key_hex();
+        let target = PathBuf::from("/opt/ovpt/unleash-gui");
+        assert!(
+            GuiUpdaterPolicy::resolve_compile_time_anchors(None, None, None, Some(target.clone()))
+                .is_none()
+        );
+        assert!(
+            GuiUpdaterPolicy::resolve_compile_time_anchors(
+                Some("https://releases.ovpt.example/manifest.json"),
+                None,
+                None,
+                Some(target.clone()),
+            )
+            .is_none()
+        );
+        assert!(
+            GuiUpdaterPolicy::resolve_compile_time_anchors(
+                None,
+                Some(&valid_hex),
+                None,
+                Some(target),
+            )
+            .is_none()
+        );
+        assert!(
+            GuiUpdaterPolicy::resolve_compile_time_anchors(
+                Some("https://releases.ovpt.example/manifest.json"),
+                Some(&valid_hex),
+                None,
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn invalid_url_or_malformed_key_fails_closed_updater_not_configured() {
+        let valid_hex = sample_ed25519_public_key_hex();
+        let target = PathBuf::from("/opt/ovpt/unleash-gui");
+
+        for bad_url in [
+            "",
+            "   ",
+            "http://releases.ovpt.example/manifest.json",
+            "http://127.0.0.1:8080/manifest.json",
+            "http://localhost:8080/manifest.json",
+            "ftp://releases.ovpt.example/manifest.json",
+            "file:///tmp/manifest.json",
+            "https://user:pass@releases.ovpt.example/manifest.json",
+            "https://releases.ovpt.example/manifest.json#fragment",
+            " https://releases.ovpt.example/manifest.json",
+            "not-a-url",
+        ] {
+            assert!(
+                GuiUpdaterPolicy::from_trusted_anchors(bad_url, &valid_hex, None, &target).is_err(),
+                "URL invalide ou non HTTPS doit être rejetée : {bad_url:?}"
+            );
+            assert!(
+                GuiUpdaterPolicy::resolve_compile_time_anchors(
+                    Some(bad_url),
+                    Some(&valid_hex),
+                    None,
+                    Some(target.clone()),
+                )
+                .is_none(),
+                "resolve_compile_time_anchors doit rester None pour {bad_url:?}"
+            );
+        }
+
+        let too_short = "aa".repeat(31);
+        let too_long = "aa".repeat(33);
+        let non_hex = "zz".repeat(32);
+        let padded = format!(" {valid_hex}");
+        for bad_key in ["", "deadbeef", &too_short, &too_long, &non_hex, &padded] {
+            assert!(
+                GuiUpdaterPolicy::from_trusted_anchors(
+                    "https://releases.ovpt.example/manifest.json",
+                    bad_key,
+                    None,
+                    &target,
+                )
+                .is_err(),
+                "clé publique Ed25519 malformée doit être rejetée : {bad_key:?}"
+            );
+            assert!(
+                GuiUpdaterPolicy::resolve_compile_time_anchors(
+                    Some("https://releases.ovpt.example/manifest.json"),
+                    Some(bad_key),
+                    None,
+                    Some(target.clone()),
+                )
+                .is_none(),
+                "resolve_compile_time_anchors doit rester None pour clé malformée"
+            );
+        }
+
+        for bad_key_id in ["", "   ", " key-padded", "key\nnewline"] {
+            assert!(
+                GuiUpdaterPolicy::resolve_compile_time_anchors(
+                    Some("https://releases.ovpt.example/manifest.json"),
+                    Some(&valid_hex),
+                    Some(bad_key_id),
+                    Some(target.clone()),
+                )
+                .is_none(),
+                "key_id invalide doit rester fail-closed : {bad_key_id:?}"
+            );
+        }
+
+        assert!(
+            GuiUpdaterPolicy::resolve_compile_time_anchors(
+                Some("https://releases.ovpt.example/manifest.json"),
+                Some(&valid_hex),
+                None,
+                Some(PathBuf::new()),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn valid_https_url_and_ed25519_hex_key_constructs_verified_policy() {
+        let valid_hex = sample_ed25519_public_key_hex();
+        let target = PathBuf::from("/opt/ovpt/unleash-gui");
+        let url = "https://releases.ovpt.example/unleash/v1/manifest.json";
+
+        let policy = GuiUpdaterPolicy::resolve_compile_time_anchors(
+            Some(url),
+            Some(&valid_hex),
+            None,
+            Some(target.clone()),
+        )
+        .unwrap_or_else(|| {
+            unreachable!("ancre HTTPS + Ed25519 valide doit construire la politique")
+        });
+
+        assert_eq!(policy.manifest_url, url);
+        assert_eq!(policy.target_bin, target);
+        assert!(!policy.allow_insecure_loopback_http);
+        assert_eq!(policy.trusted_keys.len(), 1);
+        let expected_bytes =
+            hex::decode(&valid_hex).unwrap_or_else(|err| unreachable!("hex valide : {err}"));
+        assert_eq!(
+            policy
+                .trusted_keys
+                .first()
+                .map(|k| (k.key_id(), k.as_bytes().as_slice())),
+            Some((DEFAULT_RELEASE_KEY_ID, expected_bytes.as_slice()))
+        );
+
+        let custom = GuiUpdaterPolicy::from_trusted_anchors(
+            url,
+            &valid_hex.to_ascii_uppercase(),
+            Some("release-key-2026-12"),
+            &target,
+        )
+        .unwrap_or_else(|err| unreachable!("ancre valide avec key_id explicite : {err}"));
+        assert_eq!(
+            custom.trusted_keys.first().map(TrustedPublicKey::key_id),
+            Some("release-key-2026-12")
+        );
+
+        let state = GuiAppState::new(None).with_updater_policy(policy);
+        assert!(state.updater_policy().is_some());
+    }
 }

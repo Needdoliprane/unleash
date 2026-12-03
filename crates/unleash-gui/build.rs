@@ -211,6 +211,9 @@ const EXPOSED_TAURI_COMMANDS: &[&str] = &[
 ];
 
 fn main() -> tauri_build::Result<()> {
+    println!("cargo:rerun-if-env-changed=UNLEASH_RELEASE_MANIFEST_URL");
+    println!("cargo:rerun-if-env-changed=UNLEASH_RELEASE_PUBLIC_KEY_HEX");
+    println!("cargo:rerun-if-env-changed=UNLEASH_RELEASE_KEY_ID");
     let attributes = tauri_build::Attributes::new()
         .app_manifest(tauri_build::AppManifest::new().commands(EXPOSED_TAURI_COMMANDS));
     tauri_build::try_build(attributes)
