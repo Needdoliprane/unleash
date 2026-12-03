@@ -8,12 +8,15 @@
 //! mémoire et ne retourne à la `WebView` que les métadonnées [`NativeSecretImportOutcome`].
 //!
 //! ## Frontière OS (`EXT-OS` / `EXT-DIST`)
-//! Le lecteur par défaut [`PlatformSecretPromptReader<TtySecretPrompt>`] retourne
-//! [`NativeSecretImportState::NoInteractiveChannel`] en l'absence de terminal interactif (`TTY`) ;
-//! l'intégration d'un dialogue natif desktop GUI relève de `EXT-OS`, sans jamais retomber sur
-//! une saisie dans la `WebView`. De même, le coffre par défaut [`unleash_platform::UnavailableOsKeyring`]
-//! échoue *fail-closed* tant qu'aucun backend trousseau OS signé (`EXT-DIST`) n'est configuré,
+//! Côté trousseau, [`GuiAppState`] câble désormais par défaut
+//! [`unleash_platform::keyring::OsNativeKeyring::detect_default`] (trousseau macOS Keychain ou
+//! Linux Secret Service, avec repli *fail-closed* sur
+//! [`unleash_platform::UnavailableOsKeyring`] lorsqu'aucun backend OS actif n'est disponible),
 //! garantissant qu'aucun état `Completed` factice n'est jamais renvoyé sans persistance réelle.
+//! Seul le lecteur par défaut [`PlatformSecretPromptReader<TtySecretPrompt>`] reste dépendant
+//! d'un terminal interactif (`TTY`) : il retourne [`NativeSecretImportState::NoInteractiveChannel`]
+//! hors TTY en l'absence d'un dialogue natif desktop GUI (`EXT-OS`), sans jamais retomber sur
+//! une saisie dans la `WebView`.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};

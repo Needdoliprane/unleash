@@ -153,6 +153,22 @@ pub(crate) fn schedule_invocation_execution(
     })
 }
 
+/// Admet une sonde connect/inventory précise dans le pool global partagé (`5`/`50`)
+/// en conservant son rang lorsqu'une autre unité prioritaire est sélectionnée.
+///
+/// # Errors
+/// Refuse une snapshot périmée, une indisponibilité de stockage ou un dépassement de capacité.
+pub(crate) fn schedule_probe_execution(
+    store: &UnleashStore,
+    pool: PoolId,
+    token: AdmissionSnapshotToken,
+    probe_id: unleash_domain::ProviderProbeId,
+    inputs: ExecutionSchedulingInputs,
+) -> Result<(AdmissionOutcome, Decision), StoreError> {
+    let target = AdmissionUnit::Probe(probe_id);
+    schedule_where(store, pool, token, inputs, move |_, unit| unit == target)
+}
+
 /// Run one automatic turn for the invocation units whose exact accounts are prepared.
 ///
 /// The policy still ranks the whole pool under the same order. A selected unit that has
