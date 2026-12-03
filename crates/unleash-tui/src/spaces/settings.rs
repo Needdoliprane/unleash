@@ -533,6 +533,24 @@ impl SettingsState {
         }
     }
 
+    fn abort_secret_import_local(state: &mut TuiState, clear_any_tracked: bool, msg: &str) {
+        let ascii = state.capabilities.ascii_only;
+        state.spaces.settings.secret_buffer.wipe();
+        state.spaces.settings.pending_secret_import = None;
+        let preserve_in_flight = !clear_any_tracked
+            && state
+                .spaces
+                .settings
+                .tracked_command
+                .as_ref()
+                .is_some_and(|t| t.is_awaiting_receipt() || t.is_outcome_unknown());
+        if !preserve_in_flight {
+            state.spaces.settings.tracked_command = None;
+        }
+        state.spaces.settings.last_secret_error = Some(msg.to_owned());
+        state.status_line = ascii_fold_opt(ascii, msg);
+    }
+
     /// Soumet `BeginSecretImport` avec les seules métadonnées (`namespace`, `purpose`, `secret_kind`,
     /// `target_kind`, `target_id`), sans JAMAIS inclure d'octet secret dans `CommandEnvelope`, les
     /// logs ou l'état TUI.
@@ -540,25 +558,20 @@ impl SettingsState {
         let Some(prompt) = state.spaces.settings.secret_prompt.take() else {
             return;
         };
-        let ascii = state.capabilities.ascii_only;
         if state.secret_vault.backend_kind() == "unavailable" {
-            state.spaces.settings.secret_buffer.wipe();
-            state.spaces.settings.pending_secret_import = None;
-            state.spaces.settings.tracked_command = None;
-            let msg = String::from(
+            Self::abort_secret_import_local(
+                state,
+                true,
                 "[BLOQUE] Import secret refuse (fail-closed) : coffre OS indisponible — BeginSecretImport non emis",
             );
-            state.spaces.settings.last_secret_error = Some(msg.clone());
-            state.status_line = ascii_fold_opt(ascii, &msg);
             return;
         }
         if state.spaces.settings.secret_buffer.is_empty() {
-            state.spaces.settings.pending_secret_import = None;
-            let msg = String::from(
+            Self::abort_secret_import_local(
+                state,
+                false,
                 "[BLOQUE] Import secret impossible : aucun octet secret saisi — BeginSecretImport non emis",
             );
-            state.spaces.settings.last_secret_error = Some(msg.clone());
-            state.status_line = ascii_fold_opt(ascii, &msg);
             return;
         }
         let mut payload = Map::new();
@@ -614,11 +627,7 @@ impl SettingsState {
                 state.spaces.settings.tracked_command = Some(*tracked);
             }
             crate::spaces::theme::DispatchAttempt::Blocked(reason) => {
-                state.spaces.settings.secret_buffer.wipe();
-                state.spaces.settings.pending_secret_import = None;
-                let msg = format!("[BLOQUE] {reason}");
-                state.spaces.settings.last_secret_error = Some(msg.clone());
-                state.status_line = ascii_fold_opt(ascii, &msg);
+                Self::abort_secret_import_local(state, false, &format!("[BLOQUE] {reason}"));
             }
         }
     }
@@ -2323,7 +2332,8 @@ fn guard_and_secrets_lines(state: &TuiState, secret_entry: bool) -> Vec<Line<'st
     }
     if let Some(tracked) = &cfg.tracked_command {
         lines.push(Line::from(tracked.status_line_for(ascii)));
-    } else if let Some(secret_err) = &cfg.last_secret_error {
+    }
+    if let Some(secret_err) = &cfg.last_secret_error {
         lines.push(Line::from(ascii_fold_opt(ascii, secret_err)));
     }
     lines.extend(crate::spaces::terminals::approval_lines(

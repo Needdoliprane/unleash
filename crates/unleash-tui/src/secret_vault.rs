@@ -14,6 +14,7 @@ use std::sync::Mutex;
 
 use thiserror::Error;
 use unleash_domain::SecretRef;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Taille maximale en octets acceptée pour un secret saisi en TUI (16 KiB).
 pub const MAX_TUI_SECRET_BYTES: usize = 16 * 1024;
@@ -26,20 +27,13 @@ const DEFAULT_OS_KEYRING_SERVICE: &str = OS_KEYRING_SERVICE;
 #[cfg(any(target_os = "macos", test))]
 const MACOS_KEYCHAIN_B64_PREFIX: &str = "ovpt-b64v1:";
 
-fn zeroize_bytes(bytes: &mut Vec<u8>) {
-    for b in bytes.iter_mut() {
-        *b = 0;
-    }
-    std::hint::black_box(&*bytes);
-    bytes.clear();
-}
-
 /// Tampon mémoire rédigé pour la saisie masquée en TUI à capacité fixe pré-allouée
-/// (`MAX_TUI_SECRET_BYTES`) afin de ne jamais réallouer ni laisser de copies résiduelles sur le tas.
+/// (`MAX_TUI_SECRET_BYTES`) et protégé par RAII [`Zeroizing`] afin de garantir le zéroïsage
+/// sans réallocation ni copies résiduelles sur le tas.
 ///
 /// Son implémentation [`fmt::Debug`] ne révèle jamais la longueur ni les octets du secret.
 pub struct RedactedSecretBuffer {
-    bytes: Vec<u8>,
+    bytes: Zeroizing<Vec<u8>>,
 }
 
 impl Default for RedactedSecretBuffer {
@@ -50,7 +44,7 @@ impl Default for RedactedSecretBuffer {
 
 impl Clone for RedactedSecretBuffer {
     fn clone(&self) -> Self {
-        let mut bytes = Vec::with_capacity(MAX_TUI_SECRET_BYTES);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_TUI_SECRET_BYTES));
         bytes.extend_from_slice(&self.bytes);
         Self { bytes }
     }
@@ -62,18 +56,12 @@ impl fmt::Debug for RedactedSecretBuffer {
     }
 }
 
-impl Drop for RedactedSecretBuffer {
-    fn drop(&mut self) {
-        self.wipe();
-    }
-}
-
 impl RedactedSecretBuffer {
     /// Crée un tampon secret vide à capacité fixe pré-allouée (`MAX_TUI_SECRET_BYTES`).
     #[must_use]
     pub fn new() -> Self {
         Self {
-            bytes: Vec::with_capacity(MAX_TUI_SECRET_BYTES),
+            bytes: Zeroizing::new(Vec::with_capacity(MAX_TUI_SECRET_BYTES)),
         }
     }
 
@@ -140,18 +128,16 @@ impl RedactedSecretBuffer {
         };
         let keep = self.bytes.len().saturating_sub(last_len);
         if let Some(tail) = self.bytes.get_mut(keep..) {
-            for b in tail.iter_mut() {
-                *b = 0;
-            }
-            std::hint::black_box(&*tail);
+            tail.zeroize();
         }
         self.bytes.truncate(keep);
         true
     }
 
-    /// Réécrit immédiatement à zéro tout le tampon et le vide.
+    /// Réécrit immédiatement à zéro tout le tampon et le vide tout en préservant sa capacité fixe.
     pub fn wipe(&mut self) {
-        zeroize_bytes(&mut self.bytes);
+        self.bytes.as_mut_slice().zeroize();
+        self.bytes.clear();
     }
 }
 
@@ -239,10 +225,10 @@ impl SecretVaultBackend for UnavailableSecretVault {
     }
 }
 
-/// Double testable en mémoire conservant uniquement les octets réécrits à zéro à la destruction.
+/// Double testable en mémoire conservant uniquement des tampons protégés par RAII [`Zeroizing`].
 #[derive(Default)]
 pub struct InMemorySecretVault {
-    entries: Mutex<BTreeMap<String, Vec<u8>>>,
+    entries: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>>,
     locked: Mutex<bool>,
 }
 
@@ -255,16 +241,6 @@ impl fmt::Debug for InMemorySecretVault {
             .field("locked", &locked)
             .field("entries", &"[REDACTED]")
             .finish()
-    }
-}
-
-impl Drop for InMemorySecretVault {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.entries.lock() {
-            for (_, mut v) in std::mem::take(&mut *guard) {
-                zeroize_bytes(&mut v);
-            }
-        }
     }
 }
 
@@ -331,11 +307,10 @@ impl SecretVaultBackend for InMemorySecretVault {
                 reason: String::from("Verrou interne du coffre empoisonné"),
             });
         };
-        if let Some(mut old) =
-            guard.insert(reference.as_opaque_str().to_owned(), secret_utf8.to_vec())
-        {
-            zeroize_bytes(&mut old);
-        }
+        guard.insert(
+            reference.as_opaque_str().to_owned(),
+            Zeroizing::new(secret_utf8.to_vec()),
+        );
         Ok(())
     }
 }
@@ -448,9 +423,11 @@ impl OsSecretVault {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn encode_b64_bytes(bytes: &[u8]) -> Vec<u8> {
+fn encode_b64_bytes(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        bytes.len().div_ceil(3).saturating_mul(4),
+    ));
     for chunk in bytes.chunks(3) {
         let b0 = u32::from(chunk.first().copied().unwrap_or(0));
         let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
@@ -495,25 +472,32 @@ fn append_hex_lower(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
-/// Construit le script `security -i` à capacité exacte pré-allouée (zéro réallocation de tampons secrets).
+/// Construit le script `security -i` à capacité exacte pré-allouée protégé par RAII [`Zeroizing`]
+/// (zéro réallocation de tampons secrets, zéroïsage garanti même sur erreur `spawn()?`).
 #[cfg(any(target_os = "macos", test))]
-fn build_macos_keychain_script(service: &str, account: &str, secret_utf8: &[u8]) -> Vec<u8> {
-    let mut b64 = encode_b64_bytes(secret_utf8);
-    let mut wrapped = Vec::with_capacity(MACOS_KEYCHAIN_B64_PREFIX.len().saturating_add(b64.len()));
+fn build_macos_keychain_script(
+    service: &str,
+    account: &str,
+    secret_utf8: &[u8],
+) -> Zeroizing<Vec<u8>> {
+    let b64 = encode_b64_bytes(secret_utf8);
+    let mut wrapped = Zeroizing::new(Vec::with_capacity(
+        MACOS_KEYCHAIN_B64_PREFIX.len().saturating_add(b64.len()),
+    ));
     wrapped.extend_from_slice(MACOS_KEYCHAIN_B64_PREFIX.as_bytes());
     wrapped.extend_from_slice(&b64);
-    zeroize_bytes(&mut b64);
+    drop(b64);
 
     let prefix = format!("add-generic-password -U -a {account} -s {service} -X ");
-    let mut script = Vec::with_capacity(
+    let mut script = Zeroizing::new(Vec::with_capacity(
         prefix
             .len()
             .saturating_add(wrapped.len().saturating_mul(2))
             .saturating_add(1),
-    );
+    ));
     script.extend_from_slice(prefix.as_bytes());
     append_hex_lower(&mut script, &wrapped);
-    zeroize_bytes(&mut wrapped);
+    drop(wrapped);
     script.push(b'\n');
     script
 }
@@ -574,12 +558,12 @@ fn store_secret_macos(
         })?;
     if let Some(mut stdin) = child.stdin.take() {
         let write_res = stdin.write_all(&script);
-        zeroize_bytes(&mut script);
+        script.zeroize();
         write_res.map_err(|e| SecretVaultError::Io {
             reason: format!("Écriture stdin `/usr/bin/security` : {}", e.kind()),
         })?;
     } else {
-        zeroize_bytes(&mut script);
+        script.zeroize();
     }
     let output = child.wait_with_output().map_err(|e| SecretVaultError::Io {
         reason: format!("Attente `/usr/bin/security` : {}", e.kind()),
@@ -685,6 +669,17 @@ mod tests {
             "clone garde capacité fixe pré-allouée"
         );
         buf.wipe();
+        assert!(buf.is_empty());
+        assert_eq!(
+            buf.bytes.capacity(),
+            cap0,
+            "wipe preserve capacite fixe sans reallouer"
+        );
+        assert!(buf.push_char('z'));
+        assert_eq!(buf.bytes.capacity(), cap0);
+
+        let b64 = encode_b64_bytes(b"sk-test-secret");
+        assert_eq!(b64.len(), b64.capacity(), "zéro réallocation base64");
 
         let script = build_macos_keychain_script(OS_KEYRING_SERVICE, "acct-1", b"sk-test-secret");
         assert_eq!(
@@ -692,7 +687,7 @@ mod tests {
             script.capacity(),
             "zéro réallocation script macOS"
         );
-        let text = String::from_utf8(script).unwrap_or_default();
+        let text = String::from_utf8(script.to_vec()).unwrap_or_default();
         assert!(text.starts_with("add-generic-password -U -a acct-1 -s ovpt.unleash -X "));
         assert!(!text.contains("sk-test-secret"));
     }

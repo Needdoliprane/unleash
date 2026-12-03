@@ -2104,3 +2104,116 @@ async fn t_live_backend_io_worker_cancel_safe_reader_and_transient_subscription_
     let _ = worker.await;
     let _ = server.await;
 }
+
+#[test]
+fn t_tui_010_empty_secret_and_blocked_dispatch_clear_completed_tracker() {
+    let vault = Arc::new(InMemorySecretVault::new());
+    let mut state = connected_with_snapshot();
+    state.set_secret_vault(
+        Arc::clone(&vault) as Arc<dyn unleash_tui::secret_vault::SecretVaultBackend>
+    );
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+    // 1. Effectuer un import réussi jusqu'à SetSecretReference `[OK] reçu completed`.
+    handle_terminal_event(&mut state, key(KeyCode::Char('0')), transport);
+    let _ = drain(&mut cmd_rx);
+    handle_terminal_event(&mut state, key(KeyCode::Char('s')), transport);
+    handle_terminal_event(&mut state, paste("tok_first_ok"), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    let cmds1 = drain(&mut cmd_rx);
+    let begin_env = send_commands(&cmds1)
+        .into_iter()
+        .find(|e| e.command_type == "BeginSecretImport")
+        .expect("BeginSecretImport attendu")
+        .clone();
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x9010),
+                command_id: begin_env.command_id,
+                accepted_at: "2026-12-03T12:00:00Z".parse().unwrap(),
+                aggregate_id: begin_env.aggregate_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: cursor(90),
+                result_ref: Some(format!("secret-import-session:{}", begin_env.aggregate_id)),
+            },
+        },
+        transport,
+    );
+    let cmds2 = drain(&mut cmd_rx);
+    let set_env = send_commands(&cmds2)
+        .into_iter()
+        .find(|e| e.command_type == "SetSecretReference")
+        .expect("SetSecretReference attendu")
+        .clone();
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x9011),
+                command_id: set_env.command_id,
+                accepted_at: "2026-12-03T12:00:01Z".parse().unwrap(),
+                aggregate_id: set_env.aggregate_id,
+                new_revision: Revision::new(1),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: cursor(91),
+                result_ref: None,
+            },
+        },
+        transport,
+    );
+    assert!(
+        state
+            .spaces
+            .settings
+            .tracked_command
+            .as_ref()
+            .is_some_and(|t| t.status_line().contains("[OK] reçu completed")),
+        "précondition : SetSecretReference terminé"
+    );
+    let completed_tracker = state.spaces.settings.tracked_command.clone();
+
+    // 2. Rejet local sur tampon vide : l'ancien `[OK] reçu completed` doit disparaître
+    //    et `last_secret_error` doit s'afficher dans Settings.
+    handle_terminal_event(&mut state, key(KeyCode::Char('s')), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    render_once(&mut term, &mut state).unwrap();
+    let empty_screen = buffer_text(&term);
+    assert!(
+        state.spaces.settings.tracked_command.is_none(),
+        "tampon vide doit effacer l'ancien tracked_command"
+    );
+    assert!(
+        !empty_screen.contains("[OK] reçu completed") && empty_screen.contains("[BLOQUE]"),
+        "tampon vide : Settings ne doit pas conserver [OK] reçu completed et doit afficher [BLOQUE] :\n{empty_screen}"
+    );
+
+    // 3. Rejet sur DispatchAttempt::Blocked (hors ligne après saisie) : même garantie.
+    state.spaces.settings.tracked_command = completed_tracker;
+    handle_terminal_event(&mut state, key(KeyCode::Char('s')), transport);
+    handle_terminal_event(&mut state, paste("tok_offline_99"), transport);
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::Disconnected {
+            reason: String::from("daemon absent"),
+        },
+        transport,
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    render_once(&mut term, &mut state).unwrap();
+    let blocked_screen = buffer_text(&term);
+    assert!(
+        state.spaces.settings.tracked_command.is_none(),
+        "DispatchAttempt::Blocked doit effacer l'ancien tracked_command"
+    );
+    assert!(
+        !blocked_screen.contains("[OK] reçu completed") && blocked_screen.contains("[BLOQUE]"),
+        "DispatchAttempt::Blocked : Settings ne doit pas conserver [OK] reçu completed et doit afficher [BLOQUE] :\n{blocked_screen}"
+    );
+}
