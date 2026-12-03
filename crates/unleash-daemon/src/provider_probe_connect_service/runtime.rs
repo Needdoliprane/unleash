@@ -182,7 +182,7 @@ fn freeze_request(claim: &TransportOwner) -> Result<FrozenTransport, ()> {
     Ok(frozen)
 }
 
-fn claim_authority(claim: &TransportOwner) -> EffectiveAuthority {
+pub(super) fn claim_authority(claim: &TransportOwner) -> EffectiveAuthority {
     let context = claim.context();
     compute_effective_authority(
         context.project_id,
@@ -216,7 +216,7 @@ fn claim_authority(claim: &TransportOwner) -> EffectiveAuthority {
     )
 }
 
-fn claim_intent(
+pub(super) fn claim_intent(
     claim: &TransportOwner,
     authority: &EffectiveAuthority,
     control_fence: LineageFence,

@@ -794,8 +794,13 @@ pub(crate) fn record_eligibility(
     if observation.valid_until.as_i64() <= now.as_i64() {
         return Err(invalid("observation éligibilité expirée"));
     }
-    if revision(tx)? != observation.source_revision {
-        return Err(invalid("préconditions admission modifiées"));
+    let current_source = revision(tx)?;
+    if current_source != observation.source_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision: current_source,
+            expected_revision: observation.source_revision,
+            command_id: None,
+        });
     }
     let (table, key) = observation.unit.table();
     let current: i64 = tx.query_row(
