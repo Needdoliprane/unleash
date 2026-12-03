@@ -14,18 +14,18 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "dc078ecfe141afe0432aec4651031e7e7492b732bfdc57999de888ab4a98d2be",
+  "source_tree_digest": "f2604c251e763c00c74dff7f105df40499422dcc395144e41112ab11f631e41f",
   "files": [
     {
       "path": "INDEX.md",
-      "sha256": "f5877b620596eddd4f9d7632409b420ec93bda4b7823f5999b0a582a8d585b29",
-      "bytes": 49023,
+      "sha256": "ade03e1991ef0cd674716d934e2a6f2b276fdacb293d385da73e4b31c6ffc513",
+      "bytes": 50510,
       "media_type": "text/markdown"
     },
     {
       "path": "README.md",
-      "sha256": "6edb7ee39bdc4d9881af08d5cd0a98c6c4ec4e05f9f0e5b98762a70a3a36daf1",
-      "bytes": 12028,
+      "sha256": "4e1b3f11fe7cfe44456a5ff7ad72d3fe03d819d4f8b8fbe6033d13936769d213",
+      "bytes": 12258,
       "media_type": "text/markdown"
     },
     {
@@ -305,9 +305,15 @@
       "media_type": "text/markdown"
     },
     {
+      "path": "architecture/adr/ADR-24-aifm-worker-pull.md",
+      "sha256": "dd7694bbddaebc1dfcffc81de04f456ee8f0cce4a4eb4553cd904de432c82e3b",
+      "bytes": 4808,
+      "media_type": "text/markdown"
+    },
+    {
       "path": "architecture/adr/README.md",
-      "sha256": "371ffaf45de4851d7591566e98a2642ae45c36026d6303138d0b53c0a776055a",
-      "bytes": 5314,
+      "sha256": "b10b4d70e7905935359a040ff543221c3c966391754fa6445e5dd5bdfaeedfd0",
+      "bytes": 5665,
       "media_type": "text/markdown"
     },
     {
@@ -390,8 +396,8 @@
     },
     {
       "path": "architecture/rust-workspace.md",
-      "sha256": "17668d332bfeeda9da41e452962f6b387b878abf8b1477e10b184b0196774e78",
-      "bytes": 12935,
+      "sha256": "0eb6fb7808c54b9a8ecd2dbb50f73259131f603e5812e9dcaaa398ff459a4f7b",
+      "bytes": 13482,
       "media_type": "text/markdown"
     },
     {
@@ -750,8 +756,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "797627a1bb0fac88f750993c2086c3c5670b24ebfe397d08787ac8f5468ccdd6",
-      "bytes": 264656,
+      "sha256": "5aa74974ad08d692ab280ebd803760d01c142060a36267ada50271dfbd8da0ab",
+      "bytes": 264965,
       "media_type": "application/json"
     },
     {
@@ -903,6 +909,42 @@
       "sha256": "44f0cbbe516e74cec67d76ca3c3ed677518ffa36da6ec81241b23b03fc0af8dd",
       "bytes": 5070,
       "media_type": "text/markdown"
+    },
+    {
+      "path": "examples/aifm-worker-acknowledgement-read.json",
+      "sha256": "30aef5b1183a18f114e8564bc5bd1b91473997fdaf1a9da0ec47bc816281c450",
+      "bytes": 174,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/aifm-worker-acknowledgement-request.json",
+      "sha256": "2222acc883fb9b1f6476ec4b92913af93ce82b223df9c763736f949c85be442e",
+      "bytes": 1273,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/aifm-worker-acknowledgement.json",
+      "sha256": "7d2dd6e9f61b5f72d43d2e580bd92a0a2d2d6bc612bcacd6f0fe9727e191ef99",
+      "bytes": 2412,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/aifm-worker-mission-error.json",
+      "sha256": "b6369e230ecf74c3e405e48f597637a65ad02b890f05ccd63a2a12f0096cbc29",
+      "bytes": 111,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/aifm-worker-mission-request.json",
+      "sha256": "4aaca49de29c135c1ba861d08d66322ce3d93cb949429c22d08628bda1d27325",
+      "bytes": 169,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/aifm-worker-mission.json",
+      "sha256": "1471684e75179dbb0b8c37a43839fdf752e46884e9675eaf8bbf65c3c4a211c2",
+      "bytes": 1899,
+      "media_type": "application/json"
     },
     {
       "path": "examples/automation-observation.json",
@@ -2238,9 +2280,45 @@
     },
     {
       "path": "schemas/README.md",
-      "sha256": "ca610e29f6befe24697ddf24b9cae618bf4f4b867a5fbae09f58d90763b83620",
-      "bytes": 7664,
+      "sha256": "790bdc000acbfab6aed312efd7f6453098f3872131cd1b09be9a5df5466835ce",
+      "bytes": 8843,
       "media_type": "text/markdown"
+    },
+    {
+      "path": "schemas/aifm-worker-acknowledgement-read.v1.schema.json",
+      "sha256": "e88c623543aeec20b375d5ad39a4e40bbcbc9152221c841129bbb2c2525092df",
+      "bytes": 886,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/aifm-worker-acknowledgement-request.v1.schema.json",
+      "sha256": "c61775c9223337e17efd834f7151491ebfd1d349794ff22a3a0c968506fdad8d",
+      "bytes": 3174,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/aifm-worker-acknowledgement.v1.schema.json",
+      "sha256": "9687a5fcf50e8c58ed67acae3cfc70ffb647caecf5949070d6f317a8bb6c4dba",
+      "bytes": 5880,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/aifm-worker-mission-error.v1.schema.json",
+      "sha256": "7c4baf14b149a9edeb0defcea6597e6f245dad9118096809177cd10a1bf5e9d8",
+      "bytes": 877,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/aifm-worker-mission-request.v1.schema.json",
+      "sha256": "ecd98c6d6c5594267fe9af6ac78160aeb140a8a16f9c14354a8b2336b260f677",
+      "bytes": 843,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/aifm-worker-mission.v1.schema.json",
+      "sha256": "26c4a7816187832f699bc0fa906124e20637393b7bf5e5b71fdcf949a1a24186",
+      "bytes": 2863,
+      "media_type": "application/json"
     },
     {
       "path": "schemas/automation-observation.schema.json",
@@ -2444,6 +2522,12 @@
       "path": "specs/ai-guard.md",
       "sha256": "7e0060d02b2539a4ddf3dbfb74cb12eb77e3a023a47af044014655c7e62223b8",
       "bytes": 13691,
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "specs/aifm-worker-pull.md",
+      "sha256": "63302fe6a32501719c1e6f950b515d79ea5d5dd2b1226107d370848845708bf0",
+      "bytes": 8385,
       "media_type": "text/markdown"
     },
     {

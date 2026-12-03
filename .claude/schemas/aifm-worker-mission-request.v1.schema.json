@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-mission-request:1",
+  "title": "AIFM Worker Mission Fetch Request v1",
+  "description": "Requête fermée de lecture d'attribution de mission depuis POST /internal/v1/worker-missions/fetch (ADR-24).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mission_id",
+    "attempt_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-mission-request.v1"
+    },
+    "mission_id": {
+      "$ref": "#/$defs/CanonicalUuid"
+    },
+    "attempt_id": {
+      "$ref": "#/$defs/CanonicalUuid"
+    }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  }
+}

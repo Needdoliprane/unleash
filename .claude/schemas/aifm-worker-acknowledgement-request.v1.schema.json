@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:aifm-worker-acknowledgement-request:1",
+  "title": "AIFM Worker Acknowledgement Request v1",
+  "description": "Déclaration fermée transmise à POST /internal/v1/worker-missions/acknowledge après relecture dans unleashd (ADR-24).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mission_id",
+    "attempt_id",
+    "acknowledgement_id",
+    "report"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "aifm.worker-acknowledgement-request.v1"
+    },
+    "mission_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "attempt_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "acknowledgement_id": { "$ref": "#/$defs/CanonicalUuid" },
+    "report": { "$ref": "#/$defs/AppliedWorkflowReport" }
+  },
+  "$defs": {
+    "CanonicalUuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "PrefixedSha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "WorkflowName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+    },
+    "PositiveInt64": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "AppliedWorkflowReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "revision",
+        "digest",
+        "admission_id",
+        "generation",
+        "expires_at",
+        "unleash_revision",
+        "authority_generation",
+        "daemon_epoch",
+        "daemon_instance_id",
+        "workflow_id",
+        "workflow_version_id",
+        "version",
+        "visibility",
+        "draft_digest",
+        "normalized_digest",
+        "content_hash",
+        "validation_report_id",
+        "publication_project_id"
+      ],
+      "properties": {
+        "revision": { "$ref": "#/$defs/PositiveInt64" },
+        "digest": { "$ref": "#/$defs/PrefixedSha256" },
+        "admission_id": { "$ref": "#/$defs/CanonicalUuid" },
+        "generation": { "$ref": "#/$defs/PositiveInt64" },
+        "expires_at": { "$ref": "#/$defs/PositiveInt64" },
+        "unleash_revision": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "authority_generation": { "$ref": "#/$defs/CanonicalUuid" },
+        "daemon_epoch": { "$ref": "#/$defs/PositiveInt64" },
+        "daemon_instance_id": { "$ref": "#/$defs/CanonicalUuid" },
+        "workflow_id": { "$ref": "#/$defs/WorkflowName" },
+        "workflow_version_id": { "$ref": "#/$defs/CanonicalUuid" },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "visibility": {
+          "const": "published"
+        },
+        "draft_digest": { "$ref": "#/$defs/PrefixedSha256" },
+        "normalized_digest": { "$ref": "#/$defs/PrefixedSha256" },
+        "content_hash": { "$ref": "#/$defs/PrefixedSha256" },
+        "validation_report_id": { "$ref": "#/$defs/CanonicalUuid" },
+        "publication_project_id": { "$ref": "#/$defs/CanonicalUuid" }
+      }
+    }
+  }
+}

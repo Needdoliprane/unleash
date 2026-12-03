@@ -30,7 +30,7 @@
     "properties": [
       {
         "name": "unleash:lockfile:Cargo.lock:sha256",
-        "value": "903e7dcff93f895eee33e61a5c1de0b2fad9de876f7e4ccc3b1ff76ef49ea5f5"
+        "value": "8deac463d4c3d9d47f906dfc63564040a039d3283704790e54bae5620b8b5f92"
       },
       {
         "name": "unleash:lockfile:apps/gui-renderer/pnpm-lock.yaml:sha256",
@@ -38,7 +38,7 @@
       },
       {
         "name": "unleash:components:cargo:workspace",
-        "value": "20"
+        "value": "21"
       },
       {
         "name": "unleash:components:cargo:external",
@@ -16007,6 +16007,31 @@
       "version": "0.1.0",
       "scope": "required",
       "purl": "pkg:cargo/unleash-agent-worker@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "unleash:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "unleash:scope",
+          "value": "workspace"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/unleash-aifm-bootstrap@0.1.0",
+      "name": "unleash-aifm-bootstrap",
+      "version": "0.1.0",
+      "scope": "required",
+      "purl": "pkg:cargo/unleash-aifm-bootstrap@0.1.0",
       "licenses": [
         {
           "license": {

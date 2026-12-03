@@ -1,0 +1,26 @@
+{
+  "schema_version": "aifm.worker-acknowledgement-request.v1",
+  "mission_id": "11111111-1111-4111-8111-111111111111",
+  "attempt_id": "22222222-2222-4222-8222-222222222222",
+  "acknowledgement_id": "33333333-3333-4333-8333-333333333333",
+  "report": {
+    "revision": 7,
+    "digest": "sha256:47b8b4ac6ba49097d669aaa4856c7ca886422b8797260c3da623cf1411b47e73",
+    "admission_id": "44444444-4444-4444-8444-444444444444",
+    "generation": 1,
+    "expires_at": 1893456000,
+    "unleash_revision": "2cc63595453d02f26cd0a8c17d5e8a61de40f295",
+    "authority_generation": "18ed83d9-c56a-4bd3-8000-000000000001",
+    "daemon_epoch": 1,
+    "daemon_instance_id": "18ed83d9-c56a-4bd3-8000-000000000005",
+    "workflow_id": "abc",
+    "workflow_version_id": "18ed83d9-c56a-4bd3-8000-00000000000e",
+    "version": 1,
+    "visibility": "published",
+    "draft_digest": "sha256:47b8b4ac6ba49097d669aaa4856c7ca886422b8797260c3da623cf1411b47e73",
+    "normalized_digest": "sha256:6023892fc2e316a13c44758dbc965fb51af40fa04543999222fad1028b003b35",
+    "content_hash": "sha256:6023892fc2e316a13c44758dbc965fb51af40fa04543999222fad1028b003b35",
+    "validation_report_id": "abc00000-0000-4000-8000-000000000003",
+    "publication_project_id": "00000002-abcd-4abc-8123-000000000001"
+  }
+}

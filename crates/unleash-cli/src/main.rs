@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches};
 use serde_json::{Value, json};
+use unleash_aifm_bootstrap::BootstrapError;
 use unleash_cli::dev_seed::DevSeedError;
 use unleash_cli::{Cli, CliError, Commands, run_cli};
 use unleash_client::ClientError;
@@ -197,6 +198,43 @@ fn update_error_exit(error: &UpdateError) -> CliExit {
     }
 }
 
+fn bootstrap_error_exit(error: &BootstrapError) -> CliExit {
+    match error {
+        BootstrapError::ConfigValidation { .. }
+        | BootstrapError::InsufficientStorage { .. }
+        | BootstrapError::TlsConfiguration { .. }
+        | BootstrapError::AifmRejected {
+            status: 400 | 404 | 405 | 413 | 415,
+            ..
+        } => CliExit::Usage,
+        BootstrapError::DataRootUnavailable { .. }
+        | BootstrapError::AifmUnavailable { .. }
+        | BootstrapError::HttpTransport {
+            timed_out: false, ..
+        } => CliExit::Unavailable,
+        BootstrapError::Platform(platform) => platform_error_exit(platform),
+        BootstrapError::Client(client) => client_error_exit(client, false),
+        BootstrapError::HttpTransport {
+            timed_out: true, ..
+        } => CliExit::Unknown,
+        BootstrapError::AifmRejected {
+            status: 401 | 403, ..
+        } => CliExit::Denied,
+        BootstrapError::AifmRejected { .. }
+        | BootstrapError::IntegrityViolation { .. }
+        | BootstrapError::DaemonCommandRejected { .. } => CliExit::BusinessFailure,
+        BootstrapError::AifmConflict { .. } | BootstrapError::StatePersistence { .. } => {
+            CliExit::Conflict
+        }
+        BootstrapError::Io { source, .. } => match source.kind() {
+            std::io::ErrorKind::NotFound => CliExit::Usage,
+            std::io::ErrorKind::PermissionDenied => CliExit::Denied,
+            _ => CliExit::Busy,
+        },
+        _ => CliExit::Busy,
+    }
+}
+
 fn cli_error_exit(error: &CliError) -> CliExit {
     match error {
         CliError::Platform(platform) => platform_error_exit(platform),
@@ -205,6 +243,7 @@ fn cli_error_exit(error: &CliError) -> CliExit {
         | CliError::TerminalReceiptMissing { source, .. }
         | CliError::ConfigurationReceiptMissing { source, .. } => client_error_exit(source, true),
         CliError::Update(source) => update_error_exit(source),
+        CliError::Bootstrap(source) => bootstrap_error_exit(source),
         CliError::InvalidArgument(_)
         | CliError::Io(_)
         | CliError::Tui(TerminalLifecycleError::NotATty) => CliExit::Usage,
@@ -261,10 +300,40 @@ fn error_json(error: &CliError) -> Value {
             "operation": operation,
             "command_id": command_id,
         }),
+        CliError::Bootstrap(BootstrapError::AifmRejected {
+            status,
+            code,
+            retryable,
+            retry_after_secs,
+        }) => json!({
+            "error": error.to_string(),
+            "http_status": status,
+            "aifm_code": code,
+            "retryable": retryable,
+            "retry_after_secs": retry_after_secs,
+        }),
+        CliError::Bootstrap(BootstrapError::AifmConflict { status, code, .. }) => json!({
+            "error": error.to_string(),
+            "http_status": status,
+            "aifm_code": code,
+        }),
+        CliError::Bootstrap(BootstrapError::AifmUnavailable {
+            attempts,
+            last_status,
+            code,
+            ..
+        }) => json!({
+            "error": error.to_string(),
+            "attempts": attempts,
+            "http_status": last_status,
+            "aifm_code": code,
+        }),
         _ => json!({ "error": error.to_string() }),
     };
     let client_error = match error {
-        CliError::Client(source) => Some(source),
+        CliError::Client(source) | CliError::Bootstrap(BootstrapError::Client(source)) => {
+            Some(source)
+        }
         CliError::DevSeed(dev_seed) => dev_seed.client_error(),
         CliError::BackupReceiptMissing { source, .. }
         | CliError::TerminalReceiptMissing { source, .. }
@@ -673,6 +742,107 @@ mod tests {
         for (err, expected) in cases {
             assert_ne!(expected as u8, 1);
             assert_exit(&CliError::Update(err), expected);
+        }
+    }
+
+    #[test]
+    fn f015_bootstrap_errors_map_to_documented_exit_codes_never_1() {
+        let cases: Vec<(BootstrapError, CliExit)> = vec![
+            (
+                BootstrapError::ConfigValidation {
+                    reason: "bad url".into(),
+                },
+                CliExit::Usage,
+            ),
+            (
+                BootstrapError::InsufficientStorage {
+                    path: "/data".into(),
+                    available_bytes: 10,
+                    required_bytes: 100,
+                },
+                CliExit::Usage,
+            ),
+            (
+                BootstrapError::DataRootUnavailable {
+                    path: "/data".into(),
+                    reason: "ro".into(),
+                },
+                CliExit::Unavailable,
+            ),
+            (
+                BootstrapError::TlsConfiguration {
+                    reason: "bad ca".into(),
+                },
+                CliExit::Usage,
+            ),
+            (
+                BootstrapError::HttpTransport {
+                    operation: "acknowledge",
+                    timed_out: true,
+                    reason: "eof".into(),
+                },
+                CliExit::Unknown,
+            ),
+            (
+                BootstrapError::HttpTransport {
+                    operation: "fetch",
+                    timed_out: false,
+                    reason: "connect".into(),
+                },
+                CliExit::Unavailable,
+            ),
+            (
+                BootstrapError::AifmRejected {
+                    status: 403,
+                    code: "MISSION_NOT_ADMITTED".into(),
+                    retryable: false,
+                    retry_after_secs: None,
+                },
+                CliExit::Denied,
+            ),
+            (
+                BootstrapError::AifmRejected {
+                    status: 400,
+                    code: "INVALID_REQUEST".into(),
+                    retryable: false,
+                    retry_after_secs: None,
+                },
+                CliExit::Usage,
+            ),
+            (
+                BootstrapError::AifmConflict {
+                    status: 409,
+                    code: "ACKNOWLEDGEMENT_CONFLICT".into(),
+                    reason: "conflict".into(),
+                },
+                CliExit::Conflict,
+            ),
+            (
+                BootstrapError::AifmUnavailable {
+                    attempts: 4,
+                    last_status: Some(503),
+                    code: Some("MISSION_UNAVAILABLE".into()),
+                    reason: "503".into(),
+                },
+                CliExit::Unavailable,
+            ),
+            (
+                BootstrapError::IntegrityViolation {
+                    reason: "digest".into(),
+                },
+                CliExit::BusinessFailure,
+            ),
+            (
+                BootstrapError::StatePersistence {
+                    path: "/tmp/s".into(),
+                    reason: "mismatch".into(),
+                },
+                CliExit::Conflict,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_ne!(expected as u8, 1);
+            assert_exit(&CliError::Bootstrap(err), expected);
         }
     }
 }

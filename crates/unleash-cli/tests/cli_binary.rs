@@ -225,3 +225,49 @@ fn cli_binary_returns_exit_5_when_daemon_socket_is_absent() {
         serde_json::from_slice(&output.stderr).expect("diagnostic JSON attendu sur stderr");
     assert!(err_json.get("error").and_then(Value::as_str).is_some());
 }
+
+#[test]
+fn cli_binary_exposes_worker_bootstrap_and_rejects_missing_or_claude_config() {
+    let bin = env!("CARGO_BIN_EXE_unleash");
+
+    let help = Command::new(bin)
+        .args(["worker", "bootstrap", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("exécution `unleash worker bootstrap --help`");
+    assert!(
+        help.status.success(),
+        "worker bootstrap --help doit réussir : stderr={}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("--aifm-config"));
+
+    let missing_flag = Command::new(bin)
+        .args(["worker", "bootstrap"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("exécution `unleash worker bootstrap` sans flag");
+    assert!(!missing_flag.status.success());
+
+    let claude_path = Command::new(bin)
+        .args([
+            "--json",
+            "worker",
+            "bootstrap",
+            "--aifm-config",
+            "/tmp/test/.claude/aifm.json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("exécution `unleash worker bootstrap` sous .claude/");
+    assert_eq!(claude_path.status.code(), Some(2));
+    let err_json: Value =
+        serde_json::from_slice(&claude_path.stderr).expect("diagnostic JSON attendu");
+    assert!(
+        err_json
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains(".claude"))
+    );
+}

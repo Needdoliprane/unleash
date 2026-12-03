@@ -40,11 +40,13 @@ pub mod dev_seed;
 pub mod provider;
 pub mod terminal;
 pub mod update;
+pub mod worker_bootstrap;
 
 use configuration::{ConfigurationArgs, ConfigurationTarget};
 use provider::ProviderCommand;
 use terminal::ProcessCommand;
 use update::UpdateCommand;
+use worker_bootstrap::WorkerBootstrapArgs;
 
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -130,6 +132,10 @@ pub enum CliError {
     /// Erreur du pipeline de mise à jour signée (`unleash update`, `ADR-14`, `Q-16`).
     #[error("Erreur de mise à jour : {0}")]
     Update(#[from] unleash_update::UpdateError),
+
+    /// Erreur du bootstrap worker opt-in AIFM (`unleash worker bootstrap`, `ADR-24`).
+    #[error("Erreur de bootstrap worker AIFM : {0}")]
+    Bootstrap(#[from] unleash_aifm_bootstrap::BootstrapError),
 }
 
 /// Options et sous-commandes de la CLI `unleash`.
@@ -242,6 +248,19 @@ pub enum Commands {
         #[command(subcommand)]
         action: UpdateCommand,
     },
+    /// Opérations worker opt-in (bootstrap AIFM C12 explicite uniquement, `ADR-24`).
+    Worker {
+        /// Action worker (`bootstrap`).
+        #[command(subcommand)]
+        action: WorkerCommand,
+    },
+}
+
+/// Sous-commandes `unleash worker`.
+#[derive(Debug, Subcommand)]
+pub enum WorkerCommand {
+    /// Initialise le daemon local à partir d'une configuration AIFM explicite, sans démarrer de run.
+    Bootstrap(WorkerBootstrapArgs),
 }
 
 /// Sous-commandes `unleash dev`.
@@ -411,9 +430,14 @@ pub enum DaemonCommand {
 /// Retourne [`CliError`] en cas d'erreur de transport, protocole ou argument.
 pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
     let timeout = Duration::from_millis(cli.timeout_ms.max(100));
-    if let Commands::Update { action } = &cli.command {
-        return update::run_update_command(action, timeout).await;
+    match &cli.command {
+        Commands::Update { action } => return update::run_update_command(action, timeout).await,
+        Commands::Worker { action } => {
+            return run_worker_command(action, cli.socket.as_deref(), timeout).await;
+        }
+        _ => {}
     }
+
     let explicit_socket = cli.socket.clone();
     let socket_path =
         tokio::task::spawn_blocking(move || resolve_socket_path(explicit_socket.as_deref()))
@@ -441,32 +465,70 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
         return dev_seed::run(seed, timeout).await;
     }
 
+    match connect_cli_or_diagnostic(&cli.command, socket_path, timeout).await? {
+        CliSession::Client(mut client) => {
+            dispatch_connected_command(&cli.command, &mut client).await
+        }
+        CliSession::Diagnostic(value) => Ok(value),
+    }
+}
+
+enum CliSession {
+    Client(Box<UnleashClient>),
+    Diagnostic(Value),
+}
+
+async fn run_worker_command(
+    action: &WorkerCommand,
+    socket: Option<&Path>,
+    timeout: Duration,
+) -> Result<Value, CliError> {
+    match action {
+        WorkerCommand::Bootstrap(args) => worker_bootstrap::run(args, socket, timeout).await,
+    }
+}
+
+async fn connect_cli_or_diagnostic(
+    command: &Commands,
+    socket_path: PathBuf,
+    timeout: Duration,
+) -> Result<CliSession, CliError> {
     let client_cfg = ClientConfig::new(socket_path, ClientKind::Cli, env!("CARGO_PKG_VERSION"))
         .with_timeouts(timeout, timeout);
-    let mut client = match UnleashClient::connect(client_cfg.clone()).await {
-        Ok(client) => client,
+    match UnleashClient::connect(client_cfg.clone()).await {
+        Ok(client) => Ok(CliSession::Client(Box::new(client))),
         Err(ClientError::Remote(error))
             if error.reason_code == Some(ReasonCode::StorageCorrupt)
-                && matches!(&cli.command, Commands::Status | Commands::Recovery) =>
+                && matches!(command, Commands::Status | Commands::Recovery) =>
         {
             let mut diagnostic = DiagnosticClient::connect(client_cfg).await?;
             let request_id = RequestId::from_uuid(next_uuid());
-            if matches!(&cli.command, Commands::Status) {
-                return Ok(diagnostic.status(request_id).await?.result);
+            if matches!(command, Commands::Status) {
+                return Ok(CliSession::Diagnostic(
+                    diagnostic.status(request_id).await?.result,
+                ));
             }
             let response = diagnostic.inspect_recovery(request_id).await?;
-            return Ok(json!({"watermark": response.watermark, "result": response.result}));
+            Ok(CliSession::Diagnostic(json!({
+                "watermark": response.watermark,
+                "result": response.result
+            })))
         }
-        Err(error) => return Err(error.into()),
-    };
+        Err(error) => Err(error.into()),
+    }
+}
 
-    match &cli.command {
+async fn dispatch_connected_command(
+    command: &Commands,
+    client: &mut UnleashClient,
+) -> Result<Value, CliError> {
+    match command {
         Commands::Status => {
-            let resp = query_simple(&mut client, "GetDaemonStatus", None, Map::new()).await?;
+            let resp = query_simple(client, "GetDaemonStatus", None, Map::new()).await?;
             Ok(resp.result)
         }
         Commands::Health => {
-            let resp = query_simple(&mut client, "GetHealth", None, Map::new()).await?;
+            let resp = query_simple(client, "GetHealth", None, Map::new()).await?;
             Ok(resp.result)
         }
         Commands::Snapshot { project_id } => {
@@ -486,28 +548,22 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
             command_id,
             project_id,
             result_ref,
-        } => {
-            run_receipt_command(&mut client, *command_id, *project_id, result_ref.as_deref()).await
-        }
+        } => run_receipt_command(client, *command_id, *project_id, result_ref.as_deref()).await,
         Commands::Recovery => {
-            let resp = query_simple(&mut client, "InspectRecovery", None, Map::new()).await?;
+            let resp = query_simple(client, "InspectRecovery", None, Map::new()).await?;
             Ok(json!({"watermark": resp.watermark, "result": resp.result}))
         }
-        Commands::Backup { action } => run_backup_command(&mut client, action).await,
-        Commands::Project { action } => run_project_command(&mut client, action).await,
-        Commands::Process { action } => terminal::run_process_command(&mut client, action).await,
-        Commands::Provider { action } => provider::run_provider_command(&mut client, action).await,
-        Commands::Mission { action } => run_mission_command(&mut client, action).await,
-        Commands::Daemon { action } => run_daemon_command(&mut client, action).await,
+        Commands::Backup { action } => run_backup_command(client, action).await,
+        Commands::Project { action } => run_project_command(client, action).await,
+        Commands::Process { action } => terminal::run_process_command(client, action).await,
+        Commands::Provider { action } => provider::run_provider_command(client, action).await,
+        Commands::Mission { action } => run_mission_command(client, action).await,
+        Commands::Daemon { action } => run_daemon_command(client, action).await,
         Commands::Tui { .. } => Ok(json!({ "status": "exited" })),
-        // L'amorçage est traité avant toute connexion : il lance son propre daemon.
-        Commands::Dev { .. } => Err(CliError::InvalidArgument(String::from(
-            "action de développement inconnue",
-        ))),
-        // Les mises à jour sont exécutées hors daemon avant toute résolution de socket.
-        Commands::Update { .. } => Err(CliError::InvalidArgument(String::from(
-            "action de mise à jour inconnue",
-        ))),
+        // L'amorçage, les mises à jour et le bootstrap worker sont dispatchés avant connexion.
+        Commands::Dev { .. } | Commands::Update { .. } | Commands::Worker { .. } => Err(
+            CliError::InvalidArgument(String::from("sous-commande hors ligne inattendue")),
+        ),
     }
 }
 

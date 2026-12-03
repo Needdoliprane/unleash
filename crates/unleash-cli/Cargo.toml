@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 unleash-client.workspace = true
+unleash-aifm-bootstrap.workspace = true
 unleash-tui.workspace = true
 unleash-update.workspace = true
 # Dépendances DTO/chemins transitoires tant que `unleash-client` ne réexporte pas
