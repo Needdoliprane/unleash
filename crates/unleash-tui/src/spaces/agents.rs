@@ -1018,10 +1018,10 @@ fn context_lines(
         )));
     }
     if let Some(confirm) = &ag.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &ag.tracked_command {
-        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     lines
 }

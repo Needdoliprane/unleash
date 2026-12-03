@@ -163,13 +163,13 @@ impl SpaceLoadState {
             Self::Error(detail) => format!(
                 "{} : {}",
                 ascii_fold_opt(ascii_only, "Erreur"),
-                format_ui_text(detail, ascii_only)
+                ascii_fold_opt(ascii_only, detail)
             ),
             Self::Disconnected(reason) => {
                 format!(
                     "{} : {} ({})",
                     ascii_fold_opt(ascii_only, "Déconnecté"),
-                    format_ui_text(reason, ascii_only),
+                    ascii_fold_opt(ascii_only, reason),
                     ascii_fold_opt(ascii_only, "brouillons préservés")
                 )
             }
@@ -177,7 +177,7 @@ impl SpaceLoadState {
                 format!(
                     "{} : {}",
                     ascii_fold_opt(ascii_only, "Resync requise"),
-                    format_ui_text(reason, ascii_only)
+                    ascii_fold_opt(ascii_only, reason)
                 )
             }
         }
@@ -224,6 +224,12 @@ impl TrackedMutation {
     /// Libellé textuel complet de l'état courant du reçu.
     #[must_use]
     pub fn status_line(&self) -> String {
+        self.status_line_for(false)
+    }
+
+    /// Libellé textuel du reçu adapté à `--ascii` (chrome replié sans altérer `target_label`).
+    #[must_use]
+    pub fn status_line_for(&self, ascii_only: bool) -> String {
         let outcome_text = match &self.outcome {
             CommandOutcome::AwaitingReceipt => String::from("[ATTENTE] reçu en attente"),
             CommandOutcome::Receipted(receipt) => match receipt.state {
@@ -268,9 +274,10 @@ impl TrackedMutation {
             }
         };
         format!(
-            "{} ({}) : {outcome_text}",
+            "{} ({}) : {}",
             sanitize_single_line(&self.operation),
-            sanitize_single_line(&self.target_label)
+            sanitize_single_line(&self.target_label),
+            ascii_fold_opt(ascii_only, &outcome_text),
         )
     }
 
@@ -418,11 +425,18 @@ impl PendingConfirmation {
     /// Résumé synthétique `Opération sur cible — conséquence`.
     #[must_use]
     pub fn banner_line(&self) -> String {
+        self.banner_line_for(false)
+    }
+
+    /// Résumé synthétique adapté à `--ascii` (chrome replié sans altérer `target.label`).
+    #[must_use]
+    pub fn banner_line_for(&self, ascii_only: bool) -> String {
+        let sep = if ascii_only { "-" } else { "—" };
         format!(
-            "[CONFIRMATION] {} sur {} ({}) — y/Entree: executer | n/Esc: annuler",
+            "[CONFIRMATION] {} sur {} ({}) {sep} y/Entree: executer | n/Esc: annuler",
             self.target.operation.as_str(),
             sanitize_single_line(&self.target.label),
-            sanitize_single_line(&self.consequence),
+            ascii_fold_opt(ascii_only, &self.consequence),
         )
     }
 }
@@ -798,32 +812,16 @@ pub(crate) fn ascii_fold_opt(ascii_only: bool, text: &str) -> String {
     }
 }
 
-/// Remplace les ponctuations typographiques de séparation (`·`, `…`, `•`, `–`, `—`) lorsque `--ascii` est actif
-/// tout en préservant l'UTF-8 des données utilisateur.
-pub(crate) fn format_ui_text(text: &str, ascii_only: bool) -> String {
-    let clean = sanitize_single_line(text);
-    if ascii_only {
-        clean
-            .replace('·', "|")
-            .replace('…', "...")
-            .replace('•', "-")
-            .replace(['–', '—'], "-")
-            .replace(['’', '‘'], "'")
-            .replace(['«', '»', '“', '”'], "\"")
-    } else {
-        clean
-    }
-}
-
-/// Assainit toutes les lignes et leurs spans avant rendu Ratatui (`B1`, `REQ-CLI-007`).
-pub(crate) fn sanitize_lines(lines: Vec<Line<'static>>, ascii_only: bool) -> Vec<Line<'static>> {
+/// Assainit toutes les lignes et leurs spans avant rendu Ratatui (`B1`, `REQ-CLI-007`) sans
+/// jamais modifier les caractères UTF-8 des données métier.
+pub(crate) fn sanitize_lines(lines: Vec<Line<'static>>, _ascii_only: bool) -> Vec<Line<'static>> {
     lines
         .into_iter()
         .map(|line| {
             let clean_spans: Vec<Span<'static>> = line
                 .spans
                 .into_iter()
-                .map(|span| Span::styled(format_ui_text(&span.content, ascii_only), span.style))
+                .map(|span| Span::styled(sanitize_single_line(&span.content), span.style))
                 .collect();
             Line::from(clean_spans).style(line.style)
         })
@@ -966,7 +964,7 @@ pub fn draw_selectable_list(
                 } else {
                     Style::default()
                 };
-                let clean = format_ui_text(row, caps.ascii_only);
+                let clean = sanitize_single_line(row);
                 ListItem::new(fit(&format!("{prefix}{clean}"), inner.width, caps)).style(style)
             })
             .collect()
@@ -1030,7 +1028,7 @@ pub fn draw_confirmation_overlay(
         )),
         Line::from(format!(
             "Cible : {}",
-            format_ui_text(&confirm.target.label, caps.ascii_only)
+            sanitize_single_line(&confirm.target.label)
         )),
         Line::from(format!(
             "Consequence : {}",

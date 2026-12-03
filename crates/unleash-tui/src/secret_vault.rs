@@ -19,9 +19,11 @@ use unleash_domain::SecretRef;
 pub const MAX_TUI_SECRET_BYTES: usize = 16 * 1024;
 /// Plafond visuel des astérisques affichés à l'écran.
 pub const MAX_MASKED_ASTERISKS: usize = 64;
+/// Nom canonique du service trousseau OS aligné sur `OsNativeKeyring` (`unleash-platform`).
+pub const OS_KEYRING_SERVICE: &str = "ovpt.unleash";
 
-const DEFAULT_OS_KEYRING_SERVICE: &str = "ovpt-unleash";
-#[cfg(target_os = "macos")]
+const DEFAULT_OS_KEYRING_SERVICE: &str = OS_KEYRING_SERVICE;
+#[cfg(any(target_os = "macos", test))]
 const MACOS_KEYCHAIN_B64_PREFIX: &str = "ovpt-b64v1:";
 
 fn zeroize_bytes(bytes: &mut Vec<u8>) {
@@ -32,12 +34,26 @@ fn zeroize_bytes(bytes: &mut Vec<u8>) {
     bytes.clear();
 }
 
-/// Tampon mémoire rédigé pour la saisie masquée en TUI.
+/// Tampon mémoire rédigé pour la saisie masquée en TUI à capacité fixe pré-allouée
+/// (`MAX_TUI_SECRET_BYTES`) afin de ne jamais réallouer ni laisser de copies résiduelles sur le tas.
 ///
 /// Son implémentation [`fmt::Debug`] ne révèle jamais la longueur ni les octets du secret.
-#[derive(Clone, Default)]
 pub struct RedactedSecretBuffer {
     bytes: Vec<u8>,
+}
+
+impl Default for RedactedSecretBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for RedactedSecretBuffer {
+    fn clone(&self) -> Self {
+        let mut bytes = Vec::with_capacity(MAX_TUI_SECRET_BYTES);
+        bytes.extend_from_slice(&self.bytes);
+        Self { bytes }
+    }
 }
 
 impl fmt::Debug for RedactedSecretBuffer {
@@ -53,10 +69,12 @@ impl Drop for RedactedSecretBuffer {
 }
 
 impl RedactedSecretBuffer {
-    /// Crée un tampon secret vide.
+    /// Crée un tampon secret vide à capacité fixe pré-allouée (`MAX_TUI_SECRET_BYTES`).
     #[must_use]
-    pub const fn new() -> Self {
-        Self { bytes: Vec::new() }
+    pub fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(MAX_TUI_SECRET_BYTES),
+        }
     }
 
     /// Indique si le tampon est vide.
@@ -344,15 +362,38 @@ impl OsSecretVault {
     pub fn detect_default() -> std::sync::Arc<dyn SecretVaultBackend> {
         #[cfg(target_os = "macos")]
         {
-            if std::path::Path::new("/usr/bin/security").is_file() {
-                return std::sync::Arc::new(Self {
+            if !std::path::Path::new("/usr/bin/security").is_file() {
+                return std::sync::Arc::new(UnavailableSecretVault::new(
+                    "/usr/bin/security absent sur ce poste macOS",
+                ));
+            }
+            match Command::new("/usr/bin/security")
+                .arg("show-keychain-info")
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(out) if out.status.success() => std::sync::Arc::new(Self {
                     driver: OsVaultDriver::MacosSecurity,
                     service: String::from(DEFAULT_OS_KEYRING_SERVICE),
-                });
+                }),
+                Ok(out) => {
+                    let stderr_lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                    if stderr_lower.contains("locked")
+                        || stderr_lower.contains("interaction is not allowed")
+                    {
+                        std::sync::Arc::new(UnavailableSecretVault::new(
+                            "Trousseau OS macOS indisponible ou verrouillé en session courante",
+                        ))
+                    } else {
+                        std::sync::Arc::new(UnavailableSecretVault::new(
+                            "Trousseau OS macOS par défaut indisponible",
+                        ))
+                    }
+                }
+                Err(_) => std::sync::Arc::new(UnavailableSecretVault::new(
+                    "Trousseau OS macOS indisponible",
+                )),
             }
-            std::sync::Arc::new(UnavailableSecretVault::new(
-                "/usr/bin/security absent sur ce poste macOS",
-            ))
         }
         #[cfg(target_os = "linux")]
         {
@@ -406,7 +447,7 @@ impl OsSecretVault {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn encode_b64_bytes(bytes: &[u8]) -> Vec<u8> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
@@ -441,7 +482,7 @@ fn encode_b64_bytes(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn append_hex_lower(out: &mut Vec<u8>, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for &b in bytes {
@@ -452,6 +493,29 @@ fn append_hex_lower(out: &mut Vec<u8>, bytes: &[u8]) {
             out.push(lo);
         }
     }
+}
+
+/// Construit le script `security -i` à capacité exacte pré-allouée (zéro réallocation de tampons secrets).
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_keychain_script(service: &str, account: &str, secret_utf8: &[u8]) -> Vec<u8> {
+    let mut b64 = encode_b64_bytes(secret_utf8);
+    let mut wrapped = Vec::with_capacity(MACOS_KEYCHAIN_B64_PREFIX.len().saturating_add(b64.len()));
+    wrapped.extend_from_slice(MACOS_KEYCHAIN_B64_PREFIX.as_bytes());
+    wrapped.extend_from_slice(&b64);
+    zeroize_bytes(&mut b64);
+
+    let prefix = format!("add-generic-password -U -a {account} -s {service} -X ");
+    let mut script = Vec::with_capacity(
+        prefix
+            .len()
+            .saturating_add(wrapped.len().saturating_mul(2))
+            .saturating_add(1),
+    );
+    script.extend_from_slice(prefix.as_bytes());
+    append_hex_lower(&mut script, &wrapped);
+    zeroize_bytes(&mut wrapped);
+    script.push(b'\n');
+    script
 }
 
 impl SecretVaultBackend for OsSecretVault {
@@ -497,15 +561,7 @@ fn store_secret_macos(
     account: &str,
     secret_utf8: &[u8],
 ) -> Result<(), SecretVaultError> {
-    let mut b64 = encode_b64_bytes(secret_utf8);
-    let mut wrapped = MACOS_KEYCHAIN_B64_PREFIX.as_bytes().to_vec();
-    wrapped.extend_from_slice(&b64);
-    zeroize_bytes(&mut b64);
-
-    let mut script = format!("add-generic-password -U -a {account} -s {service} -X ").into_bytes();
-    append_hex_lower(&mut script, &wrapped);
-    zeroize_bytes(&mut wrapped);
-    script.push(b'\n');
+    let mut script = build_macos_keychain_script(service, account, secret_utf8);
 
     let mut child = Command::new("/usr/bin/security")
         .arg("-i")
@@ -600,4 +656,44 @@ fn store_secret_linux(
     Err(SecretVaultError::Unavailable {
         reason: String::from("Échec d'enregistrement via `secret-tool`"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_service_matches_ovpt_unleash_and_buffers_never_reallocate() {
+        assert_eq!(OS_KEYRING_SERVICE, "ovpt.unleash");
+
+        let mut buf = RedactedSecretBuffer::new();
+        let cap0 = buf.bytes.capacity();
+        assert!(cap0 >= MAX_TUI_SECRET_BYTES);
+        for i in 0..512 {
+            let offset = u8::try_from(i % 26).unwrap_or(0);
+            assert!(buf.push_char(char::from(b'a' + offset)));
+        }
+        assert_eq!(
+            buf.bytes.capacity(),
+            cap0,
+            "zéro réallocation RedactedSecretBuffer"
+        );
+        let cloned = buf.clone();
+        assert_eq!(
+            cloned.bytes.capacity(),
+            cap0,
+            "clone garde capacité fixe pré-allouée"
+        );
+        buf.wipe();
+
+        let script = build_macos_keychain_script(OS_KEYRING_SERVICE, "acct-1", b"sk-test-secret");
+        assert_eq!(
+            script.len(),
+            script.capacity(),
+            "zéro réallocation script macOS"
+        );
+        let text = String::from_utf8(script).unwrap_or_default();
+        assert!(text.starts_with("add-generic-password -U -a acct-1 -s ovpt.unleash -X "));
+        assert!(!text.contains("sk-test-secret"));
+    }
 }

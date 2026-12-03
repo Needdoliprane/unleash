@@ -81,6 +81,9 @@ fn drain(rx: &mut mpsc::Receiver<BackendCommand>) -> Vec<BackendCommand> {
 
 fn connected_state(caps: TerminalCapabilities) -> TuiState {
     let mut state = TuiState::new(caps);
+    state.set_secret_vault(std::sync::Arc::new(
+        unleash_tui::secret_vault::InMemorySecretVault::new(),
+    ));
     apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
     apply_backend_update(
         &mut state,
@@ -605,9 +608,28 @@ fn t_f015_013_linear_accessible_mode_and_keyboard_navigation_across_10_spaces() 
         render_once(&mut term, &mut state).expect("rendu linéaire");
         let text = buffer_text(&term);
         assert!(text.contains("Mode lecture lineaire"));
-        let non_ascii_chrome: Vec<char> = text.chars().filter(|c| !c.is_ascii()).collect();
+        // TUI-005 : en --ascii, le chrome UI des 10 espaces doit être 100 % ASCII ;
+        // les seules données métier accentuées connues de la fixture restent intactes.
+        let mut chrome_only = text.clone();
+        for fixture_business in [
+            "Cible checkout protégée",
+            "vérification",
+            "manifeste vérifié",
+            "Décision architecture TUI",
+            "Valider la parité 58/58",
+            "[stdout] démon prêt",
+            "coupure réseau",
+            "pages partagées uniquement",
+            "Extrait borné",
+        ] {
+            chrome_only = chrome_only.replace(fixture_business, "");
+        }
+        let non_ascii_chrome: Vec<char> = chrome_only.chars().filter(|c| !c.is_ascii()).collect();
+        assert!(
+            non_ascii_chrome.is_empty(),
+            "TUI-005 {expected_space:?} chrome non-ASCII détecté : {non_ascii_chrome:?}\n{text}"
+        );
         assert!(text.contains(&format!("Espace: {}", expected_space.label())));
-        let _ = non_ascii_chrome;
     }
     state.capabilities.ascii_only = false;
     render_once(&mut term, &mut state).expect("rendu linéaire standard");

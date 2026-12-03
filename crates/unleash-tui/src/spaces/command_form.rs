@@ -29,8 +29,7 @@ use crate::spaces::settings::{
 use crate::spaces::theme::{
     CommandTarget, ConfirmStep, DispatchAttempt, PendingConfirmation, TrackedMutation,
     ascii_fold_opt, dispatch_tracked_command, draw_confirmation_overlay, format_ipc_error,
-    format_ui_text, ovpt_accent_style, ovpt_muted_style, request_query, sanitize_lines,
-    step_confirmation,
+    ovpt_accent_style, ovpt_muted_style, request_query, sanitize_lines, step_confirmation,
 };
 use crate::spaces::{KeyFlow, Transport, fit};
 use crate::state::TuiState;
@@ -230,78 +229,6 @@ impl CommandFormState {
     /// Ouvre le formulaire d'édition locale d'un brouillon guidé (`Overview -> 'e'`).
     #[must_use]
     pub fn open_guided_draft_edit(draft: &GuidedSetupDraftState) -> Self {
-        let params_val = draft.parameters.as_ref().map_or_else(String::new, |p| {
-            serde_json::to_string(&Value::Object(p.clone())).unwrap_or_default()
-        });
-        let budget_val = draft
-            .budget_micros
-            .map_or_else(String::new, |b| b.to_string());
-        let fields = vec![
-            txt(
-                "name",
-                "Nom du brouillon",
-                &draft.name,
-                true,
-                "Libellé lisible",
-            ),
-            txt(
-                "goal",
-                "Objectif (goal)",
-                &draft.goal,
-                true,
-                "Obligatoire pour ValidateGuidedSetup",
-            ),
-            csv_f(
-                "completion_criteria",
-                "Critères de fin",
-                &draft.completion_criteria.join(", "),
-                true,
-                "Séparés par des virgules",
-            ),
-            csv_f(
-                "sources",
-                "Sources déclarées",
-                &draft.sources.join(", "),
-                false,
-                "Chemins/connecteurs séparés par virgules",
-            ),
-            enum_f(
-                "model_policy",
-                "Politique modèle",
-                &draft.model_policy,
-                &["forbidden", "allowed_bounded"],
-                "forbidden = Replay sans appel modèle",
-            ),
-            json_f(
-                "parameters",
-                "Paramètres (JSON)",
-                &params_val,
-                false,
-                "Objet JSON {} (vide = aucun)",
-            ),
-            txt(
-                "provider_profile_ref",
-                "Profil fournisseur",
-                draft.provider_profile_ref.as_deref().unwrap_or(""),
-                false,
-                "Référence profil si modèle autorisé",
-            ),
-            opt_int_f(
-                "budget_micros",
-                "Budget (µUSD)",
-                &budget_val,
-                0,
-                i64::MAX,
-                "Plafond micro-USD >= 0 ou vide",
-            ),
-            csv_f(
-                "policy_refs",
-                "Politiques (policy_refs)",
-                &draft.policy_refs.join(", "),
-                false,
-                "Références séparées par des virgules",
-            ),
-        ];
         Self {
             target: CommandFormTarget::GuidedDraftEdit,
             title: format!("Édition brouillon guidé ({})", draft.template_id),
@@ -312,7 +239,7 @@ impl CommandFormState {
             aggregate_id: draft.draft_id.unwrap_or_else(Uuid::nil),
             expected_revision: draft.expected_revision,
             requires_confirmation: false,
-            fields,
+            fields: guided_draft_content_fields(Some(draft)),
             focused_field: 0,
             editing_field: false,
             dirty: false,
@@ -613,13 +540,19 @@ impl CommandFormState {
     /// Rendu linéaire accessible du tiroir d'exécution clavier.
     #[must_use]
     pub fn linear_lines(&self) -> Vec<Line<'static>> {
+        self.linear_lines_for(false)
+    }
+
+    /// Rendu linéaire accessible adapté à `--ascii` (chrome replié, valeurs utilisateur intactes).
+    #[must_use]
+    pub fn linear_lines_for(&self, ascii: bool) -> Vec<Line<'static>> {
         let mut lines = vec![
             Line::from(format!(
                 "Formulaire : {} (rev {})",
-                self.title,
+                ascii_fold_opt(ascii, &self.title),
                 self.expected_revision.as_u64()
             )),
-            Line::from(self.summary.clone()),
+            Line::from(ascii_fold_opt(ascii, &self.summary)),
         ];
         for (idx, field) in self.fields.iter().enumerate() {
             let mark = if idx == self.focused_field {
@@ -634,9 +567,9 @@ impl CommandFormState {
             };
             lines.push(Line::from(format!(
                 "{mark}{}{}: {}{}",
-                field.label,
+                ascii_fold_opt(ascii, field.label),
                 if field.required { "*" } else { "" },
-                field.value,
+                sanitize_single_line(&field.value),
                 edit
             )));
         }
@@ -647,16 +580,22 @@ impl CommandFormState {
         };
         lines.push(Line::from(format!("{submit_mark}[Soumettre Ctrl+S]")));
         if let Some(err) = &self.validation_error {
-            lines.push(Line::from(format!("[BLOQUE] Validation : {err}")));
+            lines.push(Line::from(format!(
+                "[BLOQUE] Validation : {}",
+                ascii_fold_opt(ascii, err)
+            )));
         }
         if let Some(err) = &self.last_ipc_error {
-            lines.push(Line::from(format!("[BLOQUE] Refus daemon : {err}")));
+            lines.push(Line::from(format!(
+                "[BLOQUE] Refus daemon : {}",
+                ascii_fold_opt(ascii, err)
+            )));
         }
         if let Some(tracked) = &self.tracked_command {
-            lines.push(Line::from(tracked.status_line()));
+            lines.push(Line::from(tracked.status_line_for(ascii)));
         }
         if let Some(confirm) = &self.pending_confirm {
-            lines.push(Line::from(confirm.banner_line()));
+            lines.push(Line::from(confirm.banner_line_for(ascii)));
         }
         lines
     }
@@ -952,12 +891,12 @@ fn window_field_value(
     cursor: usize,
     budget: usize,
     editing: bool,
-    ascii_only: bool,
+    _ascii_only: bool,
 ) -> String {
     if budget == 0 {
         return String::new();
     }
-    let clean = format_ui_text(value, ascii_only);
+    let clean = sanitize_single_line(value);
     let graphemes: Vec<&str> = clean.graphemes(true).collect();
     let clamped = cursor.min(graphemes.len());
 
@@ -1119,11 +1058,7 @@ fn drawer_footer_lines(
             caps,
         ))
     } else if let Some(tracked) = &drawer.tracked_command {
-        Line::from(fit(
-            &ascii_fold_opt(ascii, &tracked.status_line()),
-            width,
-            caps,
-        ))
+        Line::from(fit(&tracked.status_line_for(ascii), width, caps))
     } else {
         let help = drawer
             .fields
@@ -2675,6 +2610,93 @@ fn spec_guided_setup_create(state: &TuiState, op: OperationName) -> Option<Comma
     })
 }
 
+fn guided_draft_content_fields(draft: Option<&GuidedSetupDraftState>) -> Vec<CommandFormField> {
+    let params_val = draft
+        .and_then(|d| d.parameters.as_ref())
+        .map_or_else(String::new, |p| {
+            serde_json::to_string(&Value::Object(p.clone())).unwrap_or_default()
+        });
+    let budget_val = draft
+        .and_then(|d| d.budget_micros)
+        .map_or_else(String::new, |b| b.to_string());
+    let criteria_val = draft
+        .filter(|d| !d.completion_criteria.is_empty())
+        .map_or_else(
+            || String::from("Preuves enregistrées"),
+            |d| d.completion_criteria.join(", "),
+        );
+    let sources_val = draft.map_or_else(String::new, |d| d.sources.join(", "));
+    let policies_val = draft.map_or_else(String::new, |d| d.policy_refs.join(", "));
+    vec![
+        txt(
+            "name",
+            "Nom du brouillon",
+            draft.map_or("Rapprocher deux CSV", |d| d.name.as_str()),
+            true,
+            "Libellé lisible",
+        ),
+        txt(
+            "goal",
+            "Objectif (goal)",
+            draft.map_or("Rapprocher deux CSV", |d| d.goal.as_str()),
+            true,
+            "Obligatoire pour ValidateGuidedSetup",
+        ),
+        csv_f(
+            "completion_criteria",
+            "Critères de fin",
+            &criteria_val,
+            true,
+            "Séparés par des virgules",
+        ),
+        csv_f(
+            "sources",
+            "Sources déclarées",
+            &sources_val,
+            false,
+            "Chemins/connecteurs séparés par virgules",
+        ),
+        enum_f(
+            "model_policy",
+            "Politique modèle",
+            draft.map_or("forbidden", |d| d.model_policy.as_str()),
+            &["forbidden", "allowed_bounded"],
+            "forbidden = Replay sans appel modèle",
+        ),
+        json_f(
+            "parameters",
+            "Paramètres (JSON)",
+            &params_val,
+            false,
+            "Objet JSON {} (vide = aucun)",
+        ),
+        txt(
+            "provider_profile_ref",
+            "Profil fournisseur",
+            draft
+                .and_then(|d| d.provider_profile_ref.as_deref())
+                .unwrap_or(""),
+            false,
+            "Référence profil si modèle autorisé",
+        ),
+        opt_int_f(
+            "budget_micros",
+            "Budget (micro-USD)",
+            &budget_val,
+            0,
+            i64::MAX,
+            "Plafond micro-USD >= 0 ou vide",
+        ),
+        csv_f(
+            "policy_refs",
+            "Politiques (policy_refs)",
+            &policies_val,
+            false,
+            "Références séparées par des virgules",
+        ),
+    ]
+}
+
 fn spec_guided_setup_save(state: &TuiState, op: OperationName) -> Option<CommandSpec> {
     if op != OperationName::SaveGuidedSetupDraft {
         return None;
@@ -2682,6 +2704,14 @@ fn spec_guided_setup_save(state: &TuiState, op: OperationName) -> Option<Command
     let draft = state.spaces.overview_meta.guided_draft.as_ref();
     let did = draft.and_then(|d| d.draft_id);
     let rev = draft.map_or(Revision::new(1), |d| d.expected_revision);
+    let mut fields = vec![uuid_f(
+        "draft_id",
+        "ID brouillon",
+        &opt_uuid_str(did),
+        true,
+        "UUID du brouillon",
+    )];
+    fields.extend(guided_draft_content_fields(draft));
     Some(CommandSpec {
         summary: "Enregistrer une révision du brouillon guidé (invalide validation/aperçu)",
         project_id: draft
@@ -2690,43 +2720,7 @@ fn spec_guided_setup_save(state: &TuiState, op: OperationName) -> Option<Command
         aggregate_id: did.unwrap_or_else(Uuid::nil),
         expected_revision: rev,
         requires_confirmation: false,
-        fields: vec![
-            uuid_f(
-                "draft_id",
-                "ID brouillon",
-                &opt_uuid_str(did),
-                true,
-                "UUID du brouillon",
-            ),
-            txt(
-                "name",
-                "Nom",
-                draft.map_or("Rapprocher deux CSV", |d| d.name.as_str()),
-                true,
-                "Libellé",
-            ),
-            txt(
-                "goal",
-                "Objectif",
-                draft.map_or("Rapprocher deux CSV", |d| d.goal.as_str()),
-                true,
-                "Objectif",
-            ),
-            csv_f(
-                "completion_criteria",
-                "Critères de fin",
-                "Preuves enregistrées",
-                true,
-                "Critères",
-            ),
-            enum_f(
-                "model_policy",
-                "Politique modèle",
-                draft.map_or("forbidden", |d| d.model_policy.as_str()),
-                &["forbidden", "allowed_bounded"],
-                "Politique modèle",
-            ),
-        ],
+        fields,
     })
 }
 
@@ -6277,6 +6271,12 @@ fn payload_guided_setup(
         }
         OperationName::SaveGuidedSetupDraft => {
             *aggregate_id = uuid_or(map, "draft_id", *aggregate_id);
+            let model_policy = str_or(map, "model_policy", "forbidden");
+            let mode = if model_policy == "forbidden" {
+                "replay"
+            } else {
+                "supervised"
+            };
             payload.insert(
                 String::from("name"),
                 Value::String(str_or(map, "name", "Brouillon guidé")),
@@ -6293,8 +6293,27 @@ fn payload_guided_setup(
                 )),
             );
             payload.insert(
-                String::from("model_policy"),
-                Value::String(str_or(map, "model_policy", "forbidden")),
+                String::from("sources"),
+                json!(parse_csv(map.get("sources").map_or("", String::as_str))),
+            );
+            payload.insert(String::from("mode"), Value::String(String::from(mode)));
+            payload.insert(String::from("model_policy"), Value::String(model_policy));
+            if let Some(raw_params) = opt_str(map, "parameters")
+                && let Ok(obj) = serde_json::from_str::<Map<String, Value>>(&raw_params)
+            {
+                payload.insert(String::from("parameters"), Value::Object(obj));
+            }
+            if let Some(pref) = opt_str(map, "provider_profile_ref") {
+                payload.insert(String::from("provider_profile_ref"), Value::String(pref));
+            }
+            if let Some(raw_budget) = opt_str(map, "budget_micros")
+                && let Ok(budget) = raw_budget.parse::<u64>()
+            {
+                payload.insert(String::from("budget_micros"), Value::from(budget));
+            }
+            payload.insert(
+                String::from("policy_refs"),
+                json!(parse_csv(map.get("policy_refs").map_or("", String::as_str))),
             );
         }
         OperationName::ValidateGuidedSetup => {
@@ -8045,10 +8064,14 @@ fn sync_guided_after_completed(
         }
         OperationName::SaveGuidedSetupDraft => {
             if let Some(draft) = state.spaces.overview_meta.guided_draft.as_mut() {
+                sync_saved_guided_payload(draft, &envelope.payload);
                 draft.expected_revision = rev;
                 draft.dirty = false;
+                draft.dirty_fields.clear();
+                draft.conflicting_fields.clear();
                 draft.invalidate_verification();
             }
+            state.spaces.overview_meta.server_draft_conflict = None;
         }
         OperationName::ValidateGuidedSetup => {
             if let Some(draft) = state.spaces.overview_meta.guided_draft.as_mut() {
@@ -8073,6 +8096,51 @@ fn sync_guided_after_completed(
         _ => return,
     }
     state.spaces.overview_meta.sync_guided_draft_cache();
+}
+
+fn sync_saved_guided_payload(draft: &mut GuidedSetupDraftState, payload: &Map<String, Value>) {
+    if let Some(n) = payload.get("name").and_then(Value::as_str) {
+        draft.name = sanitize_single_line(n);
+    }
+    if let Some(g) = payload.get("goal").and_then(Value::as_str) {
+        draft.goal = sanitize_single_line(g);
+    }
+    if let Some(arr) = payload.get("completion_criteria").and_then(Value::as_array) {
+        draft.completion_criteria = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sanitize_single_line)
+            .collect();
+    }
+    if let Some(arr) = payload.get("sources").and_then(Value::as_array) {
+        draft.sources = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sanitize_single_line)
+            .collect();
+    }
+    if let Some(m) = payload.get("mode").and_then(Value::as_str) {
+        draft.mode = sanitize_single_line(m);
+    }
+    if let Some(mp) = payload.get("model_policy").and_then(Value::as_str) {
+        draft.model_policy = sanitize_single_line(mp);
+    }
+    if let Some(obj) = payload.get("parameters").and_then(Value::as_object) {
+        draft.parameters = Some(obj.clone());
+    }
+    if let Some(pref) = payload.get("provider_profile_ref").and_then(Value::as_str) {
+        draft.provider_profile_ref = Some(sanitize_single_line(pref));
+    }
+    if let Some(b) = payload.get("budget_micros").and_then(Value::as_u64) {
+        draft.budget_micros = Some(b);
+    }
+    if let Some(arr) = payload.get("policy_refs").and_then(Value::as_array) {
+        draft.policy_refs = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sanitize_single_line)
+            .collect();
+    }
 }
 
 fn sync_context_after_completed(

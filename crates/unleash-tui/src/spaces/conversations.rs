@@ -722,7 +722,7 @@ fn message_lines(
         }
     }
     if let Some(tracked) = &conv.tracked_command {
-        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     lines
 }
@@ -745,7 +745,7 @@ fn decision_alert_lines(conv: &ConversationsState, ascii: bool) -> Vec<Line<'sta
         )));
     }
     if let Some(confirm) = &conv.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     lines.push(Line::from(format!(
         "Alertes actives : {}",

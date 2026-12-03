@@ -282,12 +282,23 @@ fn handle_csv_repair_key(
             };
             envelope.authority_generation = gen_val;
             if let Some(tx) = backend_tx {
+                let target_label = state
+                    .csv_repair_modal
+                    .as_ref()
+                    .map_or_else(|| String::from("csv"), |m| m.source_label.clone());
                 let cmd_res = tx.try_send(BackendCommand::UploadAndSendCommand {
-                    envelope: *envelope,
+                    envelope: (*envelope).clone(),
                     payload_bytes,
                 });
                 if cmd_res.is_ok() {
                     let prefix: String = sha256_hex.chars().take(12).collect();
+                    let tracked = crate::spaces::theme::TrackedMutation {
+                        operation: String::from("ImportAutomationData"),
+                        target_label,
+                        envelope: *envelope,
+                        outcome: crate::spaces::overview::CommandOutcome::AwaitingReceipt,
+                    };
+                    state.spaces.automations.tracked_command = Some(tracked);
                     state.csv_repair_modal = None;
                     state.mode = InputMode::Navigation;
                     state.status_line = ascii_fold_opt(
@@ -418,7 +429,7 @@ fn handle_palette_enter(state: &mut TuiState, backend_tx: Option<&mpsc::Sender<B
         state.csv_repair_modal = Some(CsvRepairModalState::open_path_prompt(
             state.spaces.overview.selected_project,
             "",
-            state.spaces.automations.csv_revision_digest.clone(),
+            state.spaces.automations.csv_revision_id.clone(),
         ));
         state.mode = InputMode::CsvRepair;
         state.status_line = ascii_fold_opt(
@@ -1853,12 +1864,23 @@ const fn sigcont_raw() -> i32 {
 }
 
 #[cfg(unix)]
-fn suspend_self_stop() -> bool {
+async fn run_stop_signal_command(program: &str, args: &[&str]) -> bool {
+    let program = program.to_owned();
+    let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&program)
+            .args(&owned_args)
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+    .await
+    .is_ok_and(|succeeded| succeeded)
+}
+
+#[cfg(unix)]
+async fn suspend_self_stop() -> bool {
     let pid = std::process::id().to_string();
-    std::process::Command::new("kill")
-        .args(["-s", "STOP", &pid])
-        .status()
-        .is_ok()
+    run_stop_signal_command("kill", &["-s", "STOP", &pid]).await
 }
 
 #[cfg(unix)]
@@ -1897,7 +1919,7 @@ where
         if state.suspend_requested {
             state.suspend_requested = false;
             let _ = guard.restore();
-            if suspend_self_stop()
+            if suspend_self_stop().await
                 && let Some(sc) = sig_cont.as_mut()
             {
                 let _ = sc.recv().await;
@@ -1931,7 +1953,7 @@ where
             }
             () = recv_unix_signal(sig_tstp.as_mut()) => {
                 let _ = guard.restore();
-                if suspend_self_stop()
+                if suspend_self_stop().await
                     && let Some(sc) = sig_cont.as_mut()
                 {
                     let _ = sc.recv().await;
@@ -1999,4 +2021,16 @@ pub fn render_once<B: Backend>(
 ) -> Result<(), B::Error> {
     terminal.draw(|frame| draw(frame, state))?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::run_stop_signal_command;
+
+    #[tokio::test]
+    async fn suspend_command_checks_exit_status_strictly() {
+        assert!(run_stop_signal_command("true", &[]).await);
+        assert!(!run_stop_signal_command("false", &[]).await);
+        assert!(!run_stop_signal_command("/nonexistent/unleash-missing-kill", &[]).await);
+    }
 }

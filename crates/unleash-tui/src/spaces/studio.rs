@@ -712,10 +712,10 @@ fn contracts_lines(studio: &StudioState, ascii: bool) -> Vec<Line<'static>> {
         )));
     }
     if let Some(confirm) = &studio.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &studio.tracked_command {
-        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     if !studio.diff_lines.is_empty() {
         lines.push(Line::from(ascii_fold_opt(ascii, "--- Diff versionné ---")));

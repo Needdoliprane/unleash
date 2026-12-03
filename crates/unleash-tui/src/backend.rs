@@ -714,12 +714,124 @@ async fn open_live_subscription(
     }
 }
 
-async fn poll_live_event_frame(
-    reader: &mut Option<EventStreamReader>,
-) -> Result<Option<SubscribeEventsFrame>, ClientError> {
-    match reader.as_mut() {
-        Some(r) => r.next_frame().await,
-        None => std::future::pending().await,
+type LiveReaderFrame = (u64, Result<Option<SubscribeEventsFrame>, ClientError>);
+
+struct LiveReaderSlot {
+    task: Option<tokio::task::JoinHandle<()>>,
+    tx: mpsc::Sender<LiveReaderFrame>,
+    rx: mpsc::Receiver<LiveReaderFrame>,
+    epoch: u64,
+    sub_backoff_ms: u64,
+    next_retry_at: Option<tokio::time::Instant>,
+}
+
+impl Drop for LiveReaderSlot {
+    fn drop(&mut self) {
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl LiveReaderSlot {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel(64);
+        Self {
+            task: None,
+            tx,
+            rx,
+            epoch: 0,
+            sub_backoff_ms: 200,
+            next_retry_at: None,
+        }
+    }
+
+    const fn is_active(&self) -> bool {
+        self.task.is_some()
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn reset_backoff(&mut self) {
+        self.sub_backoff_ms = 200;
+        self.next_retry_at = None;
+    }
+
+    fn schedule_retry(&mut self) {
+        self.next_retry_at =
+            Some(tokio::time::Instant::now() + Duration::from_millis(self.sub_backoff_ms));
+        self.sub_backoff_ms = (self.sub_backoff_ms.saturating_mul(2)).min(2_000);
+    }
+
+    fn attach(&mut self, mut reader: EventStreamReader) {
+        self.abort();
+        self.reset_backoff();
+        let tx = self.tx.clone();
+        let epoch = self.epoch;
+        // Tâche dédiée propriétaire de `EventStreamReader` : `next_frame()` n'est JAMAIS annulée
+        // à mi-trame par un autre bras du `tokio::select!` (`mpsc::Receiver::recv()` est cancel-safe).
+        self.task = Some(tokio::spawn(async move {
+            loop {
+                let res = reader.next_frame().await;
+                let keep_reading = matches!(&res, Ok(Some(SubscribeEventsFrame::Events { .. })));
+                if tx.send((epoch, res)).await.is_err() || !keep_reading {
+                    break;
+                }
+            }
+        }));
+    }
+
+    async fn try_open(
+        &mut self,
+        config: &ClientConfig,
+        session: &mut Session,
+        last_cursor: &mut Option<EventCursor>,
+        respect_backoff: bool,
+    ) {
+        if self.is_active() {
+            return;
+        }
+        if respect_backoff
+            && self
+                .next_retry_at
+                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+        {
+            return;
+        }
+        let Some(client) = session.client.as_mut() else {
+            return;
+        };
+        if let Some(reader) = open_live_subscription(config, client, last_cursor).await {
+            self.attach(reader);
+        } else {
+            self.schedule_retry();
+        }
+    }
+
+    async fn recv_active(&mut self) -> Result<Option<SubscribeEventsFrame>, ClientError> {
+        if self.task.is_none() {
+            return std::future::pending().await;
+        }
+        loop {
+            match self.rx.recv().await {
+                Some((frame_epoch, res)) if frame_epoch == self.epoch => {
+                    if !matches!(&res, Ok(Some(SubscribeEventsFrame::Events { .. }))) {
+                        self.task = None;
+                    }
+                    return res;
+                }
+                Some(_) => {}
+                None => {
+                    self.task = None;
+                    return Ok(None);
+                }
+            }
+        }
     }
 }
 
@@ -728,8 +840,8 @@ async fn poll_live_event_frame(
 /// d'événements poussés (`A05-001`, `A05-002`, `TUI-008`).
 ///
 /// # Sûreté à l'annulation
-/// Toutes les futures d'écoute (`EventStreamReader`, timer de reconnexion) sont annulées proprement
-/// dès la fermeture de `cmd_rx` ou de `upd_tx`.
+/// `EventStreamReader::next_frame()` s'exécute dans une tâche dédiée communicant via canal borné ;
+/// l'annulation d'autres bras du `tokio::select!` ne corrompt jamais le cadrage des trames.
 pub async fn run_live_backend_io_worker(
     client_config: Option<ClientConfig>,
     mut cmd_rx: mpsc::Receiver<BackendCommand>,
@@ -742,11 +854,10 @@ pub async fn run_live_backend_io_worker(
 
     let mut session = connect(&config, &upd_tx).await;
     let mut last_cursor: Option<EventCursor> = None;
-    let mut event_reader = if let Some(client) = session.client.as_mut() {
-        open_live_subscription(&config, client, &mut last_cursor).await
-    } else {
-        None
-    };
+    let mut reader_slot = LiveReaderSlot::new();
+    reader_slot
+        .try_open(&config, &mut session, &mut last_cursor, false)
+        .await;
     let mut backoff_ms: u64 = 200;
     let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -756,6 +867,7 @@ pub async fn run_live_backend_io_worker(
             break;
         }
         if !session.is_open() {
+            reader_slot.abort();
             let sleep_fut = tokio::time::sleep(Duration::from_millis(backoff_ms));
             tokio::select! {
                 biased;
@@ -767,9 +879,12 @@ pub async fn run_live_backend_io_worker(
                 }
                 () = sleep_fut => {
                     session = connect(&config, &upd_tx).await;
-                    if let Some(client) = session.client.as_mut() {
+                    if session.is_open() {
                         backoff_ms = 200;
-                        event_reader = open_live_subscription(&config, client, &mut last_cursor).await;
+                        reader_slot.reset_backoff();
+                        reader_slot
+                            .try_open(&config, &mut session, &mut last_cursor, false)
+                            .await;
                     } else {
                         backoff_ms = (backoff_ms.saturating_mul(2)).min(2_000);
                     }
@@ -786,23 +901,28 @@ pub async fn run_live_backend_io_worker(
                 };
                 dispatch(Some(&config), &mut session, &upd_tx, cmd).await;
                 if !session.is_open() {
-                    event_reader = None;
+                    reader_slot.abort();
                 }
             }
-            frame_res = poll_live_event_frame(&mut event_reader) => {
+            frame_res = reader_slot.recv_active() => {
                 handle_live_event_frame(
                     &config,
                     &mut session,
                     &upd_tx,
-                    &mut event_reader,
+                    &mut reader_slot,
                     &mut last_cursor,
                     frame_res,
                 )
                 .await;
             }
             _ = heartbeat.tick() => {
-                if event_reader.is_none() {
+                if !reader_slot.is_active() {
                     poll_heartbeat(&mut session, &upd_tx).await;
+                    if session.is_open() {
+                        reader_slot
+                            .try_open(&config, &mut session, &mut last_cursor, true)
+                            .await;
+                    }
                 }
             }
         }
@@ -869,7 +989,7 @@ async fn handle_live_event_frame(
     config: &ClientConfig,
     session: &mut Session,
     upd_tx: &mpsc::Sender<BackendUpdate>,
-    event_reader: &mut Option<EventStreamReader>,
+    reader_slot: &mut LiveReaderSlot,
     last_cursor: &mut Option<EventCursor>,
     frame_res: Result<Option<SubscribeEventsFrame>, ClientError>,
 ) {
@@ -893,32 +1013,38 @@ async fn handle_live_event_frame(
             ..
         })) => {
             *last_cursor = Some(current_watermark);
-            *event_reader = None;
-            resync_live_subscription(config, session, upd_tx, event_reader, last_cursor, &reason)
+            reader_slot.abort();
+            resync_live_subscription(config, session, upd_tx, reader_slot, last_cursor, &reason)
                 .await;
         }
         Ok(Some(_)) => {}
         Ok(None) => {
-            *event_reader = None;
+            reader_slot.abort();
             let eof_err = ClientError::Disconnected {
                 operation: "SubscribeEvents",
             };
             cut(session, upd_tx, &eof_err).await;
         }
         Err(ClientError::Remote(ipc_err)) if ipc_err.code == ErrorCode::ResyncRequired => {
-            *event_reader = None;
+            reader_slot.abort();
             resync_live_subscription(
                 config,
                 session,
                 upd_tx,
-                event_reader,
+                reader_slot,
                 last_cursor,
                 &ipc_err.message,
             )
             .await;
         }
+        Err(ClientError::Remote(_)) => {
+            // Rejet transitoire du flux SubscribeEvents sans coupure du transport principal :
+            // réessayer l'abonnement sur backoff borné tout en vérifiant la santé via heartbeat.
+            reader_slot.abort();
+            reader_slot.schedule_retry();
+        }
         Err(err) => {
-            *event_reader = None;
+            reader_slot.abort();
             cut(session, upd_tx, &err).await;
         }
     }
@@ -928,7 +1054,7 @@ async fn resync_live_subscription(
     config: &ClientConfig,
     session: &mut Session,
     upd_tx: &mpsc::Sender<BackendUpdate>,
-    event_reader: &mut Option<EventStreamReader>,
+    reader_slot: &mut LiveReaderSlot,
     last_cursor: &mut Option<EventCursor>,
     _reason: &str,
 ) {
@@ -950,7 +1076,10 @@ async fn resync_live_subscription(
                 },
             )
             .await;
-            *event_reader = open_live_subscription(config, client, last_cursor).await;
+            reader_slot.reset_backoff();
+            reader_slot
+                .try_open(config, session, last_cursor, false)
+                .await;
         }
         Err(err) => cut(session, upd_tx, &err).await,
     }

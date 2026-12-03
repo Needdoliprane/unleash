@@ -20,7 +20,9 @@ use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
-use crate::secret_vault::{RedactedSecretBuffer, SecretVaultBackend, UnavailableSecretVault};
+use crate::secret_vault::{
+    OS_KEYRING_SERVICE, RedactedSecretBuffer, SecretVaultBackend, UnavailableSecretVault,
+};
 use crate::spaces::command_form::CommandFormState;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
@@ -297,6 +299,8 @@ pub struct SettingsState {
     pub(crate) secret_buffer: RedactedSecretBuffer,
     /// Métadonnées de l'import en cours en attente de `BeginSecretImport` (`TUI-010`).
     pub(crate) pending_secret_import: Option<PendingSecretImport>,
+    /// Dernière erreur explicite de l'import de secret (affichée à la place d'un faux `[OK]`).
+    pub last_secret_error: Option<String>,
     /// Mutation sensible en attente de confirmation clavier explicite (`y`/`Entrée`).
     pub pending_confirm: Option<PendingConfirmation>,
     /// Dernière commande suivie.
@@ -328,6 +332,7 @@ impl Default for SettingsState {
             secret_prompt: None,
             secret_buffer: RedactedSecretBuffer::default(),
             pending_secret_import: None,
+            last_secret_error: None,
             pending_confirm: None,
             tracked_command: None,
         }
@@ -418,6 +423,7 @@ impl SettingsState {
         self.pane = SettingsPane::SecretsAndRecovery;
         self.secret_buffer.wipe();
         self.pending_secret_import = None;
+        self.last_secret_error = None;
         self.secret_prompt = Some(SecretImportPrompt {
             namespace: sanitize_single_line(namespace),
             purpose: sanitize_single_line(purpose),
@@ -534,6 +540,27 @@ impl SettingsState {
         let Some(prompt) = state.spaces.settings.secret_prompt.take() else {
             return;
         };
+        let ascii = state.capabilities.ascii_only;
+        if state.secret_vault.backend_kind() == "unavailable" {
+            state.spaces.settings.secret_buffer.wipe();
+            state.spaces.settings.pending_secret_import = None;
+            state.spaces.settings.tracked_command = None;
+            let msg = String::from(
+                "[BLOQUE] Import secret refuse (fail-closed) : coffre OS indisponible — BeginSecretImport non emis",
+            );
+            state.spaces.settings.last_secret_error = Some(msg.clone());
+            state.status_line = ascii_fold_opt(ascii, &msg);
+            return;
+        }
+        if state.spaces.settings.secret_buffer.is_empty() {
+            state.spaces.settings.pending_secret_import = None;
+            let msg = String::from(
+                "[BLOQUE] Import secret impossible : aucun octet secret saisi — BeginSecretImport non emis",
+            );
+            state.spaces.settings.last_secret_error = Some(msg.clone());
+            state.status_line = ascii_fold_opt(ascii, &msg);
+            return;
+        }
         let mut payload = Map::new();
         payload.insert(
             String::from("namespace"),
@@ -575,6 +602,7 @@ impl SettingsState {
             payload,
         ) {
             crate::spaces::theme::DispatchAttempt::Sent(tracked) => {
+                state.spaces.settings.last_secret_error = None;
                 state.status_line = tracked.status_line();
                 state.spaces.settings.pending_secret_import = Some(PendingSecretImport {
                     command_id: tracked.envelope.command_id,
@@ -588,7 +616,9 @@ impl SettingsState {
             crate::spaces::theme::DispatchAttempt::Blocked(reason) => {
                 state.spaces.settings.secret_buffer.wipe();
                 state.spaces.settings.pending_secret_import = None;
-                state.status_line = reason;
+                let msg = format!("[BLOQUE] {reason}");
+                state.spaces.settings.last_secret_error = Some(msg.clone());
+                state.status_line = ascii_fold_opt(ascii, &msg);
             }
         }
     }
@@ -737,7 +767,7 @@ impl SettingsState {
             .and_then(|r| r.strip_prefix("secret-import-session:"))
             .filter(|s| !s.is_empty())
             .map_or_else(|| receipt.aggregate_id.to_string(), str::to_owned);
-        let opaque_ref = format!("keyring://ovpt-unleash/{session_id_str}");
+        let opaque_ref = format!("keyring://{OS_KEYRING_SERVICE}/{session_id_str}");
 
         let store_result = if self.secret_buffer.is_empty() {
             Err(crate::secret_vault::SecretVaultError::InvalidInput {
@@ -754,16 +784,23 @@ impl SettingsState {
         self.secret_buffer.wipe();
 
         if let Err(err) = store_result {
-            return format!(
+            let msg = format!(
                 "[BLOQUE] Import secret incomplet ({session_id_str}) — persistance coffre {} echouee ({err}) ; SetSecretReference non emis",
                 vault.backend_kind()
             );
+            // Ne jamais conserver BeginSecretImport `[OK] reçu completed` dans Settings après échec coffre.
+            self.tracked_command = None;
+            self.last_secret_error = Some(msg.clone());
+            return msg;
         }
 
         let Some(meta) = pending else {
-            return format!(
+            let msg = format!(
                 "[BLOQUE] Import secret incomplet ({session_id_str}) — cible SetSecretReference absente"
             );
+            self.tracked_command = None;
+            self.last_secret_error = Some(msg.clone());
+            return msg;
         };
 
         let effective_proj = meta.project_id.or(project_id);
@@ -803,16 +840,22 @@ impl SettingsState {
             payload,
         ) {
             crate::spaces::theme::DispatchAttempt::Sent(next_tracked) => {
+                self.last_secret_error = None;
                 self.tracked_command = Some(*next_tracked);
                 format!(
                     "[ATTENTE] Secret persiste dans coffre {} ; SetSecretReference emis ({session_id_str})",
                     vault.backend_kind()
                 )
             }
-            crate::spaces::theme::DispatchAttempt::Blocked(reason) => format!(
-                "[BLOQUE] Secret stocke dans coffre {} mais SetSecretReference non emis : {reason}",
-                vault.backend_kind()
-            ),
+            crate::spaces::theme::DispatchAttempt::Blocked(reason) => {
+                let msg = format!(
+                    "[BLOQUE] Secret stocke dans coffre {} mais SetSecretReference non emis : {reason}",
+                    vault.backend_kind()
+                );
+                self.tracked_command = None;
+                self.last_secret_error = Some(msg.clone());
+                msg
+            }
         }
     }
 
@@ -2279,7 +2322,9 @@ fn guard_and_secrets_lines(state: &TuiState, secret_entry: bool) -> Vec<Line<'st
         lines.push(Line::from(ascii_fold_opt(ascii, &confirm.banner_line())));
     }
     if let Some(tracked) = &cfg.tracked_command {
-        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
+    } else if let Some(secret_err) = &cfg.last_secret_error {
+        lines.push(Line::from(ascii_fold_opt(ascii, secret_err)));
     }
     lines.extend(crate::spaces::terminals::approval_lines(
         &state.spaces.terminals.approvals,

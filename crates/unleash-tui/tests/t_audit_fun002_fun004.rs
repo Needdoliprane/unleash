@@ -149,6 +149,9 @@ fn completed_receipt(
 
 fn connected_empty_state() -> TuiState {
     let mut state = TuiState::new(TerminalCapabilities::default());
+    state.set_secret_vault(std::sync::Arc::new(
+        unleash_tui::secret_vault::InMemorySecretVault::new(),
+    ));
     apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::Connected { cursor: None },

@@ -2076,22 +2076,32 @@ fn queue_create_guided_draft(state: &mut TuiState) {
 }
 
 fn open_guided_draft_editor(state: &mut TuiState) {
+    let ascii = state.capabilities.ascii_only;
     let meta = &mut state.spaces.overview_meta;
     if meta.guided_draft.is_none() {
         let Some(tpl) = meta.templates.get(meta.selected_template).cloned() else {
             state.status_line = String::from("Aucun gabarit Q-20 à éditer");
             return;
         };
-        meta.guided_draft = Some(GuidedSetupDraftState::from_template(
-            &tpl,
-            state.spaces.overview.selected_project,
-        ));
+        let mut draft =
+            GuidedSetupDraftState::from_template(&tpl, state.spaces.overview.selected_project);
+        if ascii
+            && crate::spaces::automations::Q20_CATALOG
+                .iter()
+                .any(|c| c.id == tpl.id && c.summary == tpl.title)
+        {
+            draft.name = ascii_fold_opt(true, &draft.name);
+            draft.goal = ascii_fold_opt(true, &draft.goal);
+            draft.capture_base_snapshot();
+        }
+        meta.guided_draft = Some(draft);
     }
     let Some(draft) = meta.guided_draft.as_ref() else {
         return;
     };
     let form = CommandFormState::open_guided_draft_edit(draft);
-    state.status_line = String::from(
+    state.status_line = ascii_fold_opt(
+        ascii,
         "Édition brouillon Q-20 (Haut/Bas: champ · Entrée: modifier · Esc: fermer · w: enregistrer)",
     );
     state.command_drawer = Some(form);
@@ -2512,11 +2522,7 @@ fn dashboard_summary_lines(
         caps,
     );
     let line2 = if let Some(confirm) = &meta.pending_confirm {
-        fit(
-            &ascii_fold_opt(ascii, &confirm.banner_line()),
-            inner_width,
-            caps,
-        )
+        fit(&confirm.banner_line_for(ascii), inner_width, caps)
     } else if meta.server_draft_conflict.is_some()
         && meta.guided_draft.as_ref().is_some_and(|d| d.dirty)
     {
@@ -2571,7 +2577,7 @@ fn dashboard_summary_lines(
                 caps,
             )
         },
-        |t| fit(&ascii_fold_opt(ascii, &t.status_line()), inner_width, caps),
+        |t| fit(&t.status_line_for(ascii), inner_width, caps),
     );
     vec![Line::from(line1), Line::from(line2), Line::from(line3)]
 }
@@ -2978,10 +2984,10 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         }
     }
     if let Some(confirm) = &meta.pending_confirm {
-        lines.push(Line::from(ascii_fold_opt(ascii, &confirm.banner_line())));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &meta.tracked_command {
-        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     lines
 }

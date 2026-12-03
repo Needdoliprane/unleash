@@ -2086,10 +2086,10 @@ fn reconciliation_lines(term: &TerminalsState, ascii: bool) -> Vec<Line<'static>
         )));
     }
     if let Some(confirm) = &term.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &term.tracked_command {
-        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     lines
 }

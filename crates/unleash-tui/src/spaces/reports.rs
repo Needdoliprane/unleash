@@ -534,10 +534,10 @@ fn evidence_lines(rep: &ReportsState, ascii: bool) -> Vec<Line<'static>> {
         lines.push(Line::from(format!("  - {ev}")));
     }
     if let Some(confirm) = &rep.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &rep.tracked_command {
-        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     lines
 }

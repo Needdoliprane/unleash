@@ -469,6 +469,7 @@ fn t_tui_010_secret_entry_without_vault_must_not_claim_completed_ok() {
     let mut state = connected_with_snapshot();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
     let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
 
     handle_terminal_event(&mut state, key(KeyCode::Char('0')), transport);
     let _ = drain(&mut cmd_rx);
@@ -478,40 +479,88 @@ fn t_tui_010_secret_entry_without_vault_must_not_claim_completed_ok() {
     handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
 
     let cmds = drain(&mut cmd_rx);
+    assert!(
+        send_commands(&cmds).is_empty(),
+        "TUI-010 : sans coffre disponible, BeginSecretImport ne doit même pas être émis : {cmds:?}"
+    );
+    assert!(
+        state.spaces.settings.secret_prompt.is_none()
+            && !format!("{:?}", state.spaces.settings).contains("tok_test"),
+        "TUI-010 : le tampon secret doit être zéroïsé après refus fail-closed"
+    );
+    assert!(
+        !state.status_line.contains("[OK] reçu completed")
+            && (state.status_line.contains("BLOQUE") || state.status_line.contains("coffre")),
+        "TUI-010 : refus fail-closed explicite attendu sans faux [OK] : {}",
+        state.status_line
+    );
+
+    render_once(&mut term, &mut state).unwrap();
+    let screen = buffer_text(&term);
+    assert!(
+        !screen.contains("[OK] reçu completed") && screen.contains("BLOQUE"),
+        "TUI-010 : Settings ne doit jamais afficher [OK] reçu completed sur coffre indisponible :\n{screen}"
+    );
+}
+
+#[test]
+fn t_tui_010_locked_vault_failure_clears_completed_status_and_reports_blocked() {
+    let vault = Arc::new(InMemorySecretVault::new());
+    let mut state = connected_with_snapshot();
+    state.set_secret_vault(
+        Arc::clone(&vault) as Arc<dyn unleash_tui::secret_vault::SecretVaultBackend>
+    );
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('0')), transport);
+    let _ = drain(&mut cmd_rx);
+    handle_terminal_event(&mut state, key(KeyCode::Char('s')), transport);
+    handle_terminal_event(&mut state, paste("tok_locked_canary_99"), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+
+    let cmds = drain(&mut cmd_rx);
     let env = send_commands(&cmds)
         .into_iter()
         .find(|e| e.command_type == "BeginSecretImport")
-        .expect("BeginSecretImport attendu");
+        .expect("BeginSecretImport attendu avec coffre disponible")
+        .clone();
 
+    // Verrouiller le coffre entre BeginSecretImport et la réception du reçu
+    vault.set_locked(true);
     apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::Receipt {
             receipt: CommandReceipt {
-                receipt_id: ReceiptId::from_u128(0x9001),
+                receipt_id: ReceiptId::from_u128(0x9002),
                 command_id: env.command_id,
-                accepted_at: "2026-12-01T12:00:00Z".parse().unwrap(),
+                accepted_at: "2026-12-03T12:00:00Z".parse().unwrap(),
                 aggregate_id: env.aggregate_id,
                 new_revision: Revision::new(1),
                 operation_id: None,
                 state: ReceiptState::Completed,
-                event_cursor: cursor(50),
+                event_cursor: cursor(51),
                 result_ref: Some(format!("secret-import-session:{}", env.aggregate_id)),
             },
         },
         transport,
     );
 
-    // Le coffre par défaut en test sans backend OS doit refuser de prétendre `[OK] reçu completed` !
+    render_once(&mut term, &mut state).unwrap();
+    let screen = buffer_text(&term);
     assert!(
-        !state.status_line.contains("[OK] reçu completed"),
-        "TUI-010 : sans persistance réelle dans le coffre OS ni SetSecretReference, ne jamais afficher [OK] reçu completed : {}",
-        state.status_line
+        !screen.contains("[OK] reçu completed"),
+        "TUI-010 : après échec store_secret, Settings ne doit JAMAIS afficher '[OK] reçu completed' :\n{screen}"
     );
     assert!(
-        state.status_line.contains("BLOQUE")
-            || state.status_line.contains("coffre")
-            || state.status_line.contains("SecretRef"),
-        "TUI-010 : l'indisponibilité du coffre/étape restante doit être explicite : {}",
+        screen.contains("[BLOQUE]"),
+        "TUI-010 : l'échec coffre verrouillé doit apparaître en [BLOQUE] dans Settings :\n{screen}"
+    );
+    assert!(
+        !state.status_line.contains("[OK] reçu completed")
+            && state.status_line.contains("[BLOQUE]"),
+        "TUI-010 : status_line attendue en [BLOQUE] : {}",
         state.status_line
     );
 }
@@ -1532,4 +1581,526 @@ fn t_a05_005_and_018_ctrl_z_request_and_term_dumb_capabilities() {
         state.should_quit,
         "A05-005 : Ctrl+C demande arrêt propre avec restauration TTY"
     );
+}
+
+#[test]
+fn t_ux_csv_001_parser_profile_bounds_tracking_and_data_revision_projection() {
+    use unleash_protocol::dto::ImportAutomationDataPayload;
+    use unleash_tui::spaces::csv_repair::{CsvModalAction, CsvRepairModalState};
+
+    let pid = ProjectId::from_u128(PROJECT_A);
+
+    // 1. Profil rfc4180 + max_rows >= 1 même sans ligne de données
+    let mut empty_modal =
+        CsvRepairModalState::from_csv_str(Some(pid), "vide.csv", "sku,quantite\n", None).unwrap();
+    let CsvModalAction::SubmitUpload {
+        envelope: empty_env,
+        ..
+    } = empty_modal.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+    else {
+        panic!("SubmitUpload attendu sur CSV sans anomalie");
+    };
+    let parsed_empty: ImportAutomationDataPayload =
+        serde_json::from_value(serde_json::Value::Object(empty_env.payload.clone()))
+            .expect("ImportAutomationDataPayload valide");
+    assert_eq!(parsed_empty.parser_profile.as_deref(), Some("rfc4180"));
+    assert_eq!(parsed_empty.max_rows, Some(1));
+
+    // 2. Séparateur ';' -> parser_profile csv_semicolon
+    let mut semi_modal =
+        CsvRepairModalState::from_csv_str(Some(pid), "semi.csv", "sku;quantite\nitem-1;4\n", None)
+            .unwrap();
+    let CsvModalAction::SubmitUpload {
+        envelope: semi_env,
+        payload_bytes: semi_bytes,
+        ..
+    } = semi_modal.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+    else {
+        panic!("SubmitUpload attendu pour CSV point-virgule");
+    };
+    let parsed_semi: ImportAutomationDataPayload =
+        serde_json::from_value(serde_json::Value::Object(semi_env.payload))
+            .expect("ImportAutomationDataPayload semicolon valide");
+    assert_eq!(parsed_semi.parser_profile.as_deref(), Some("csv_semicolon"));
+    assert_eq!(
+        String::from_utf8(semi_bytes).unwrap(),
+        "sku;quantite\nitem-1;4\n"
+    );
+
+    // 3. Bornes locales daemon (> 64 colonnes, > 10_000 lignes, > 64 KiB cellule)
+    let too_many_cols = (0..65)
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(
+        CsvRepairModalState::from_csv_str(
+            Some(pid),
+            "wide.csv",
+            &format!("{too_many_cols}\n"),
+            None
+        )
+        .is_err()
+    );
+    let mut too_many_rows = String::from("sku\n");
+    for i in 0..10_001 {
+        let _ = std::fmt::Write::write_fmt(&mut too_many_rows, format_args!("r{i}\n"));
+    }
+    assert!(
+        CsvRepairModalState::from_csv_str(Some(pid), "tall.csv", &too_many_rows, None).is_err()
+    );
+    let huge_cell = format!("sku,note\n1,{}\n", "x".repeat(65 * 1024));
+    assert!(CsvRepairModalState::from_csv_str(Some(pid), "cell.csv", &huge_cell, None).is_err());
+
+    // 4. Projection GetAutomationDataRevision (content_hash + data_revision_id) et TrackedMutation
+    let mut state = connected_with_snapshot();
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetAutomationDataRevision,
+            result: json!({
+                "data_revision_id": "dr-daemon-42",
+                "source_binding_id": "sb-1",
+                "parent_data_revision_id": null,
+                "correction_provenance_ref": null,
+                "schema_hash": ZERO_DIGEST,
+                "parser_profile_hash": ZERO_DIGEST,
+                "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "row_count": 12,
+                "validation_receipt_id": null,
+                "validation_report_id": null,
+                "created_at_ms": 100
+            }),
+            watermark: Some(cursor(70)),
+        },
+        None,
+    );
+    assert_eq!(
+        state.spaces.automations.csv_revision_id.as_deref(),
+        Some("dr-daemon-42")
+    );
+    assert_eq!(
+        state.spaces.automations.csv_revision_digest.as_deref(),
+        Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(8);
+    state.csv_repair_modal = Some(
+        CsvRepairModalState::from_csv_str(
+            Some(pid),
+            "ok.csv",
+            "sku,quantite\na,2\n",
+            state.spaces.automations.csv_revision_id.clone(),
+        )
+        .unwrap(),
+    );
+    state.mode = InputMode::CsvRepair;
+    handle_terminal_event(&mut state, ctrl('s'), Some(&cmd_tx));
+    let sent = drain(&mut cmd_rx);
+    assert_eq!(sent.len(), 1);
+    assert!(
+        state.spaces.automations.tracked_command.is_some(),
+        "UX-CSV-001 : UploadAndSendCommand CSV doit enregistrer un TrackedMutation dans Automations"
+    );
+    let tracked_id = state
+        .spaces
+        .automations
+        .tracked_command
+        .as_ref()
+        .unwrap()
+        .envelope
+        .command_id;
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::CommandRefused {
+            command_id: tracked_id,
+            error: IpcError::new(
+                ErrorCode::InvalidArgument,
+                None,
+                String::from("refus import CSV test"),
+                RetryClass::Never,
+            )
+            .with_command_id(tracked_id),
+        },
+        Some(&cmd_tx),
+    );
+    assert!(
+        state.status_line.contains("refus import CSV test"),
+        "le refus daemon sur l'import CSV doit être affiché à l'utilisateur : {}",
+        state.status_line
+    );
+}
+
+#[test]
+fn t_tui_005_ascii_preserves_utf8_business_punctuation_while_folding_chrome() {
+    let biz = "Synthèse — flux • détail… · UTF-8";
+    let mut state = connected_with_snapshot();
+    state.capabilities.ascii_only = true;
+    state.spaces.overview.projects[0].name = String::from(biz);
+    state.spaces.workspaces.diff_lines = vec![format!("+ // {biz}")];
+    state.spaces.workspaces.worktrees = vec![unleash_tui::spaces::workspaces::WorktreeEntry {
+        worktree_id: String::from("wt-utf8"),
+        branch: String::from("task/utf8"),
+        path: String::from(".claude/worktrees/utf8"),
+        dirty: unleash_tui::spaces::workspaces::WorktreeCleanliness::Clean,
+        head_oid: None,
+        ownership: String::from("managed"),
+        operations: Vec::new(),
+        active_process: false,
+        revision: Revision::new(1),
+    }];
+    state.spaces.workspaces.pane = unleash_tui::spaces::workspaces::WorkspacesPane::Diff;
+    state.spaces.conversations.messages = vec![unleash_tui::spaces::conversations::MessageEntry {
+        message_id: String::from("m1"),
+        author: String::from("agent"),
+        body: String::from(biz),
+        citations: Vec::new(),
+    }];
+    state.spaces.conversations.pane =
+        unleash_tui::spaces::conversations::ConversationsPane::Messages;
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+    // 1. Overview : nom projet avec `—`, `…`, `•`, `·` intact, status_line footer 100 % ASCII
+    state.status_line = String::from("État prêt — confirmation requise… · step");
+    render_once(&mut term, &mut state).unwrap();
+    let ov_screen = buffer_text(&term);
+    assert!(
+        ov_screen.contains(biz),
+        "TUI-005 : le nom métier UTF-8 avec — … • · doit rester intact sous --ascii :\n{ov_screen}"
+    );
+    assert!(
+        ov_screen.contains("Etat pret - confirmation requise... | step"),
+        "TUI-005 : status_line du footer doit être repliée en ASCII pur :\n{ov_screen}"
+    );
+
+    // 2. Workspaces Diff + Integrations : diff avec `—`, `…`, `•`, `·` intact + confirmation 100 % ASCII
+    handle_terminal_event(&mut state, key(KeyCode::Char('2')), None);
+    state.inspector_open = true;
+    handle_terminal_event(&mut state, key(KeyCode::Char('x')), None);
+    render_once(&mut term, &mut state).unwrap();
+    let ws_screen = buffer_text(&term);
+    assert!(
+        ws_screen.contains(biz),
+        "TUI-005 : le diff Git contenant — … • · doit rester intact :\n{ws_screen}"
+    );
+    assert!(
+        ws_screen.contains("Retirer le worktree gere")
+            && !ws_screen.contains("Retirer le worktree géré"),
+        "TUI-005 : PendingConfirmation dans integration_lines/footer doit être ASCII pur :\n{ws_screen}"
+    );
+
+    // 3. Conversations message UTF-8 intact en mode linéaire + formulaire CommandForm ASCII
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), None);
+    handle_terminal_event(&mut state, key(KeyCode::Char('4')), None);
+    state.capabilities.linear_reader_mode = true;
+    render_once(&mut term, &mut state).unwrap();
+    let conv_lin = buffer_text(&term);
+    assert!(
+        conv_lin.contains(biz),
+        "TUI-005 : le message métier — … • · doit rester intact en lecture linéaire :\n{conv_lin}"
+    );
+
+    // Ouvrir CreateProject en mode linéaire : chrome formulaire ASCII, valeur saisie UTF-8 intacte
+    handle_terminal_event(&mut state, ctrl('p'), None);
+    type_str(&mut state, "CreateProject", None);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), None);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), None);
+    handle_terminal_event(&mut state, paste("Nom — spécial • test…"), None);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), None);
+    handle_terminal_event(&mut state, key(KeyCode::Down), None);
+    render_once(&mut term, &mut state).unwrap();
+    let form_lin = buffer_text(&term);
+    assert!(
+        form_lin.contains("Nom — spécial • test…"),
+        "TUI-005 : la valeur utilisateur du formulaire avec — … • doit rester intacte :\n{form_lin}"
+    );
+    assert!(
+        !form_lin.contains("Créer") && !form_lin.contains("Libellé"),
+        "TUI-005 : le chrome du formulaire linéaire doit être ASCII pur :\n{form_lin}"
+    );
+}
+
+#[test]
+fn t_tui_003_palette_save_guided_draft_preserves_all_9_fields_and_syncs_state() {
+    let mut state = connected_with_snapshot();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+    let draft_id = Uuid::from_u128(0xFEED_7777);
+
+    let mut params = Map::new();
+    params.insert(String::from("threshold"), json!(42));
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetGuidedSetupDraft,
+            result: json!({
+                "draft_id": draft_id.to_string(),
+                "template_id": "template.reconcile-csv",
+                "name": "Nom initial CAS",
+                "goal": "Objectif initial CAS",
+                "completion_criteria": ["crit1", "crit2"],
+                "sources": ["src_a.csv", "src_b.csv"],
+                "model_policy": "allowed_bounded",
+                "parameters": params,
+                "provider_profile_ref": "prof-1",
+                "budget_micros": 50000,
+                "policy_refs": ["pol-1", "pol-2"],
+                "revision": 3
+            }),
+            watermark: Some(cursor(71)),
+        },
+        transport,
+    );
+
+    // Ouvrir SaveGuidedSetupDraft directement depuis la Palette (Ctrl+P)
+    handle_terminal_event(&mut state, ctrl('p'), transport);
+    type_str(&mut state, "SaveGuidedSetupDraft", transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    let drawer = state
+        .command_drawer
+        .as_ref()
+        .expect("Tiroir SaveGuidedSetupDraft attendu");
+    for expected_key in [
+        "draft_id",
+        "name",
+        "goal",
+        "completion_criteria",
+        "sources",
+        "model_policy",
+        "parameters",
+        "provider_profile_ref",
+        "budget_micros",
+        "policy_refs",
+    ] {
+        assert!(
+            drawer.fields.iter().any(|f| f.key == expected_key),
+            "TUI-003 : le formulaire Palette SaveGuidedSetupDraft doit exposer {expected_key}"
+        );
+    }
+
+    // Modifier `name` (champ 1) sans perdre les 8 autres champs, puis soumettre (Ctrl+S)
+    handle_terminal_event(&mut state, key(KeyCode::Down), transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    for _ in 0..20 {
+        handle_terminal_event(&mut state, key(KeyCode::Backspace), transport);
+    }
+    type_str(&mut state, "Nom Palette Maj", transport);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    handle_terminal_event(&mut state, ctrl('s'), transport);
+
+    let cmds = drain(&mut cmd_rx);
+    let save_env = send_commands(&cmds)
+        .into_iter()
+        .find(|e| e.command_type == "SaveGuidedSetupDraft")
+        .expect("SaveGuidedSetupDraft attendu")
+        .clone();
+    assert_eq!(
+        save_env.payload.get("name"),
+        Some(&json!("Nom Palette Maj"))
+    );
+    assert_eq!(
+        save_env.payload.get("completion_criteria"),
+        Some(&json!(["crit1", "crit2"]))
+    );
+    assert_eq!(
+        save_env.payload.get("sources"),
+        Some(&json!(["src_a.csv", "src_b.csv"]))
+    );
+    assert_eq!(
+        save_env.payload.get("parameters"),
+        Some(&json!({"threshold": 42}))
+    );
+    assert_eq!(
+        save_env.payload.get("provider_profile_ref"),
+        Some(&json!("prof-1"))
+    );
+    assert_eq!(save_env.payload.get("budget_micros"), Some(&json!(50000)));
+    assert_eq!(
+        save_env.payload.get("policy_refs"),
+        Some(&json!(["pol-1", "pol-2"]))
+    );
+
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: CommandReceipt {
+                receipt_id: ReceiptId::from_u128(0x9003),
+                command_id: save_env.command_id,
+                accepted_at: "2026-12-03T12:00:00Z".parse().unwrap(),
+                aggregate_id: draft_id,
+                new_revision: Revision::new(4),
+                operation_id: None,
+                state: ReceiptState::Completed,
+                event_cursor: cursor(72),
+                result_ref: None,
+            },
+        },
+        transport,
+    );
+    let synced = state.spaces.overview_meta.guided_draft.as_ref().unwrap();
+    assert_eq!(synced.name, "Nom Palette Maj");
+    assert_eq!(synced.completion_criteria, vec!["crit1", "crit2"]);
+    assert_eq!(synced.sources, vec!["src_a.csv", "src_b.csv"]);
+    assert_eq!(synced.budget_micros, Some(50000));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_live_backend_io_worker_cancel_safe_reader_and_transient_subscription_retry() {
+    let dir = local_test_dir("g0011-e-sub-retry").expect("local_test_dir");
+    let rdv = dir.path().join("rdv");
+    unleash_platform::ensure_private_rendezvous_dir(&rdv).expect("rdv");
+    let socket_path = rdv.join("daemon.sock");
+    let listener = tokio::net::UnixListener::from_std({
+        let l = bind_private_unix_listener(&socket_path).expect("listener");
+        l.set_nonblocking(true).unwrap();
+        l
+    })
+    .unwrap();
+
+    let sub_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sub_attempts_srv = Arc::clone(&sub_attempts);
+    let shutdown = Arc::new(Notify::new());
+    let shutdown_srv = Arc::clone(&shutdown);
+
+    let server = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = shutdown_srv.notified() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else {
+                        break;
+                    };
+                    let attempts = Arc::clone(&sub_attempts_srv);
+                    let shut = Arc::clone(&shutdown_srv);
+                    tokio::spawn(async move {
+                        let Some(raw_hello) = read_ipc_frame(&mut stream).await else {
+                            return;
+                        };
+                        let _hello: HelloRequest = from_json_str_strict(&raw_hello).unwrap();
+                        write_ipc_frame(&mut stream, serde_json::to_vec(&mock_hello_response()).unwrap()).await;
+
+                        while let Some(raw) = read_ipc_frame(&mut stream).await {
+                            if let Ok(q) = from_json_str_strict::<QueryEnvelope>(&raw) {
+                                let resp = QueryResponse {
+                                    request_id: q.request_id,
+                                    result: json!({"status": "ok", "projects": [], "missions": []}),
+                                    watermark: Some(cursor(80)),
+                                };
+                                write_ipc_frame(&mut stream, serde_json::to_vec(&resp).unwrap()).await;
+                            } else if from_json_str_strict::<SubscribeEventsRequest>(&raw).is_ok() {
+                                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                if attempt == 1 {
+                                    // Échec transitoire sur la 1ère ouverture de souscription
+                                    let err = IpcError::new(
+                                        ErrorCode::InvalidArgument,
+                                        None,
+                                        String::from("subscribe transitoire"),
+                                        RetryClass::AfterBackoff,
+                                    );
+                                    write_ipc_frame(&mut stream, serde_json::to_vec(&err).unwrap()).await;
+                                    break;
+                                }
+                                // Sur la 2e ouverture, scinder la 1ère trame (4 octets de taille d'abord,
+                                // puis pause 700ms pendant que Query & heartbeat tournent) pour prouver
+                                // l'absence de corruption à mi-trame via la tâche dédiée cancel-safe.
+                                for (idx, seq) in [81u64, 82u64].into_iter().enumerate() {
+                                    let frame = SubscribeEventsFrame::Events {
+                                        events: vec![EventEnvelope {
+                                            event_id: Uuid::from_u128(0xCAFE_0000 + u128::from(seq)),
+                                            stream_id: StreamId::from_u128(STREAM),
+                                            sequence: Sequence::new(seq),
+                                            event_type: String::from("MissionResumed"),
+                                            schema_version: 1,
+                                            occurred_at: "2026-12-03T12:00:00Z".parse().unwrap(),
+                                            recorded_at: "2026-12-03T12:00:00Z".parse().unwrap(),
+                                            project_id: None,
+                                            aggregate_id: Uuid::from_u128(MISSION_A),
+                                            aggregate_revision: Revision::new(2),
+                                            actor_ref: String::from("daemon"),
+                                            correlation_id: Uuid::from_u128(0xC001),
+                                            causation: EventCausation::from_command_receipt(ReceiptId::from_u128(0x9100)),
+                                            command_id: None,
+                                            payload_hash: Sha256Digest::from_raw_bytes([0u8; 32]),
+                                            sensitivity: Sensitivity::Public,
+                                            payload: Map::new(),
+                                        }],
+                                        cursor: cursor(seq),
+                                    };
+                                    let bytes = serde_json::to_vec(&frame).unwrap();
+                                    if idx == 0 {
+                                        let len = u32::try_from(bytes.len()).unwrap();
+                                        let _ = stream.write_all(&len.to_be_bytes()).await;
+                                        let _ = stream.flush().await;
+                                        tokio::time::sleep(Duration::from_millis(700)).await;
+                                        let _ = stream.write_all(&bytes).await;
+                                        let _ = stream.flush().await;
+                                    } else {
+                                        write_ipc_frame(&mut stream, bytes).await;
+                                    }
+                                }
+                                shut.notified().await;
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let cfg = ClientConfig::new(socket_path, ClientKind::Tui, "0.1.0");
+    let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let (upd_tx, mut upd_rx) = mpsc::channel::<BackendUpdate>(64);
+    let worker = tokio::spawn(run_live_backend_io_worker(Some(cfg), cmd_rx, upd_tx));
+
+    // Attendre Connected, puis envoyer plusieurs Query pendant le backoff & l'attente de trame
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(BackendUpdate::Connected { .. }) = upd_rx.recv().await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Connected attendu");
+
+    for _ in 0..3 {
+        let _ = cmd_tx
+            .send(BackendCommand::Query {
+                operation: OperationName::GetOverview,
+                project_id: None,
+                payload: Map::new(),
+            })
+            .await;
+    }
+
+    let mut received_batches = 0usize;
+    let mut disconnected_count = 0usize;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while received_batches < 2 {
+            match upd_rx.recv().await {
+                Some(BackendUpdate::EventsBatch { event_types, .. }) => {
+                    assert_eq!(event_types, vec![String::from("MissionResumed")]);
+                    received_batches += 1;
+                }
+                Some(BackendUpdate::Disconnected { .. }) => disconnected_count += 1,
+                Some(_) => {}
+                None => panic!("canal fermé prématurément"),
+            }
+        }
+    })
+    .await
+    .expect("A05-001/002 : la réouverture auto après échec transitoire doit livrer les 2 lots sans corruption de cadrage");
+    assert_eq!(
+        disconnected_count, 0,
+        "A05-001 : un échec transitoire de SubscribeEvents ne doit pas déconnecter le transport principal"
+    );
+    assert!(
+        sub_attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "au moins 2 tentatives SubscribeEvents attendues après échec transitoire"
+    );
+
+    shutdown.notify_waiters();
+    drop(cmd_tx);
+    let _ = worker.await;
+    let _ = server.await;
 }

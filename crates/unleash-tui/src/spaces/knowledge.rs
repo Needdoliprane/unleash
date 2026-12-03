@@ -742,10 +742,10 @@ fn scope_lines(kn: &KnowledgeState, ascii: bool) -> Vec<Line<'static>> {
         lines.push(Line::from(format!("Recherche : {qid}")));
     }
     if let Some(confirm) = &kn.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &kn.tracked_command {
-        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     lines
 }

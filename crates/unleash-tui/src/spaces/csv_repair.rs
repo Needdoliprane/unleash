@@ -26,6 +26,15 @@ use uuid::Uuid;
 use super::theme::{Palette, ascii_fold_opt, border_type};
 use crate::terminal::TerminalCapabilities;
 
+/// Nombre maximal de lignes de données d'un import CSV (aligné daemon `MAX_CSV_ROWS`).
+pub const MAX_CSV_ROWS: usize = 10_000;
+/// Nombre maximal de colonnes d'un import CSV (aligné daemon `MAX_CSV_COLUMNS`).
+pub const MAX_CSV_COLUMNS: usize = 64;
+/// Taille maximale d'une cellule CSV en octets (alignée daemon `MAX_CSV_CELL_BYTES`).
+pub const MAX_CSV_CELL_BYTES: usize = 64 * 1024;
+/// Taille maximale d'une référence textuelle transmise au daemon (`MAX_TEXT_REF_BYTES`).
+pub const MAX_TEXT_REF_BYTES: usize = 4096;
+
 /// Anomalie détectée sur une cellule CSV.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvCellIssue {
@@ -63,6 +72,8 @@ pub struct CsvRepairModalState {
     pub source_label: String,
     /// Référence parente éventuelle de révision de données.
     pub parent_data_revision_ref: Option<String>,
+    /// Séparateur explicite détecté (`','` -> `"rfc4180"` ou `';'` -> `"csv_semicolon"`).
+    pub separator: char,
     /// Colonnes d'en-tête.
     pub headers: Vec<String>,
     /// Lignes éditables en mémoire.
@@ -162,11 +173,28 @@ fn delete_grapheme(buf: &mut String, cursor: &mut usize) -> bool {
     false
 }
 
-/// Analyse une chaîne CSV RFC 4180 complète et retourne en-têtes + lignes normalisées.
+/// Analyse une chaîne CSV RFC 4180 (virgule) complète et retourne en-têtes + lignes normalisées.
 ///
 /// # Errors
 /// Retourne une erreur si le CSV est vide, comporte des guillemets non fermés ou une ligne sans colonnes.
 pub fn parse_rfc4180_csv(raw: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    parse_csv_with_separator(raw, ',')
+}
+
+fn detect_csv_separator(raw: &str) -> char {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let first_line = text.lines().next().unwrap_or("");
+    if first_line.contains(';') && !first_line.contains(',') {
+        ';'
+    } else {
+        ','
+    }
+}
+
+fn parse_csv_with_separator(
+    raw: &str,
+    separator: char,
+) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut records: Vec<Vec<String>> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
@@ -191,7 +219,7 @@ pub fn parse_rfc4180_csv(raw: &str) -> Result<(Vec<String>, Vec<Vec<String>>), S
                 '"' if current_cell.is_empty() => {
                     in_quotes = true;
                 }
-                ',' => {
+                c if c == separator => {
                     current_row.push(std::mem::take(&mut current_cell));
                 }
                 '\r' => {
@@ -243,7 +271,43 @@ pub fn parse_rfc4180_csv(raw: &str) -> Result<(Vec<String>, Vec<Vec<String>>), S
         }
         rows.push(row);
     }
+    validate_csv_bounds(&headers, &rows)?;
     Ok((headers, rows))
+}
+
+fn validate_csv_bounds(headers: &[String], rows: &[Vec<String>]) -> Result<(), String> {
+    if headers.len() > MAX_CSV_COLUMNS {
+        return Err(format!(
+            "Nombre de colonnes CSV ({}) dépasse la borne {MAX_CSV_COLUMNS}",
+            headers.len()
+        ));
+    }
+    if rows.len() > MAX_CSV_ROWS {
+        return Err(format!(
+            "Nombre de lignes CSV ({}) dépasse la borne {MAX_CSV_ROWS}",
+            rows.len()
+        ));
+    }
+    for (col_idx, h) in headers.iter().enumerate() {
+        if h.len() > MAX_CSV_CELL_BYTES {
+            return Err(format!(
+                "En-tête colonne {} dépasse la borne {MAX_CSV_CELL_BYTES} octets",
+                col_idx + 1
+            ));
+        }
+    }
+    for (row_idx, row) in rows.iter().enumerate() {
+        for (col_idx, cell) in row.iter().enumerate() {
+            if cell.len() > MAX_CSV_CELL_BYTES {
+                return Err(format!(
+                    "Cellule L{} C{} dépasse la borne {MAX_CSV_CELL_BYTES} octets",
+                    row_idx + 1,
+                    col_idx + 1
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn header_requires_non_negative_number(header: &str) -> bool {
@@ -369,25 +433,48 @@ pub fn validate_csv_cells(headers: &[String], rows: &[Vec<String>]) -> Vec<CsvCe
     issues
 }
 
-/// Analyse et valide un contenu CSV complet.
+/// Analyse et valide un contenu CSV complet (virgule RFC 4180 ou `;` si détecté dans l'en-tête).
 ///
 /// # Errors
-/// Propage les erreurs de structure RFC 4180 de [`parse_rfc4180_csv`].
+/// Propage les erreurs de structure RFC 4180 et bornes daemon.
 pub fn parse_and_validate_csv(raw: &str) -> Result<ParsedCsvDocument, String> {
-    let (headers, rows) = parse_rfc4180_csv(raw)?;
-    let issues = validate_csv_cells(&headers, &rows);
-    Ok(ParsedCsvDocument {
-        headers,
-        rows,
-        issues,
-    })
+    parse_and_validate_csv_with_separator(raw, ',').map(|(doc, _)| doc)
 }
 
-/// Sérialise les en-têtes et lignes au format canonique RFC 4180 (LF).
+fn parse_and_validate_csv_with_separator(
+    raw: &str,
+    default_sep: char,
+) -> Result<(ParsedCsvDocument, char), String> {
+    let sep = if default_sep == ',' {
+        detect_csv_separator(raw)
+    } else {
+        default_sep
+    };
+    let (headers, rows) = parse_csv_with_separator(raw, sep)?;
+    let issues = validate_csv_cells(&headers, &rows);
+    Ok((
+        ParsedCsvDocument {
+            headers,
+            rows,
+            issues,
+        },
+        sep,
+    ))
+}
+
+/// Sérialise les en-têtes et lignes au format canonique RFC 4180 (LF, séparateur `,`).
 #[must_use]
 pub fn serialize_rfc4180_csv(headers: &[String], rows: &[Vec<String>]) -> Vec<u8> {
-    fn write_cell(out: &mut String, cell: &str) {
-        let needs_quote = cell.contains([',', '"', '\n', '\r']);
+    serialize_csv_with_separator(headers, rows, ',')
+}
+
+fn serialize_csv_with_separator(
+    headers: &[String],
+    rows: &[Vec<String>],
+    separator: char,
+) -> Vec<u8> {
+    fn write_cell(out: &mut String, cell: &str, separator: char) {
+        let needs_quote = cell.contains([separator, '"', '\n', '\r']);
         if !needs_quote {
             out.push_str(cell);
             return;
@@ -405,21 +492,35 @@ pub fn serialize_rfc4180_csv(headers: &[String], rows: &[Vec<String>]) -> Vec<u8
     let mut out = String::new();
     for (idx, h) in headers.iter().enumerate() {
         if idx > 0 {
-            out.push(',');
+            out.push(separator);
         }
-        write_cell(&mut out, h);
+        write_cell(&mut out, h, separator);
     }
     out.push('\n');
     for row in rows {
         for (idx, cell) in row.iter().enumerate() {
             if idx > 0 {
-                out.push(',');
+                out.push(separator);
             }
-            write_cell(&mut out, cell);
+            write_cell(&mut out, cell, separator);
         }
         out.push('\n');
     }
     out.into_bytes()
+}
+
+fn bounded_provenance_ref(source_label: &str, prefix: &str) -> String {
+    let head = "tui:csv-repair:";
+    let tail = format!(":{prefix}");
+    let max_label_bytes = MAX_TEXT_REF_BYTES.saturating_sub(head.len() + tail.len());
+    let mut trimmed = String::new();
+    for ch in source_label.chars() {
+        if trimmed.len().saturating_add(ch.len_utf8()) > max_label_bytes {
+            break;
+        }
+        trimmed.push(ch);
+    }
+    format!("{head}{trimmed}{tail}")
 }
 
 impl CsvRepairModalState {
@@ -437,6 +538,7 @@ impl CsvRepairModalState {
             source_path: None,
             source_label: String::from("fichier-csv"),
             parent_data_revision_ref,
+            separator: ',',
             headers: Vec::new(),
             rows: Vec::new(),
             issues: Vec::new(),
@@ -465,12 +567,13 @@ impl CsvRepairModalState {
         raw_csv: &str,
         parent_data_revision_ref: Option<String>,
     ) -> Result<Self, String> {
-        let doc = parse_and_validate_csv(raw_csv)?;
+        let (doc, sep) = parse_and_validate_csv_with_separator(raw_csv, ',')?;
         let mut st = Self {
             project_id,
             source_path: None,
             source_label: source_label.into(),
             parent_data_revision_ref,
+            separator: sep,
             headers: doc.headers,
             rows: doc.rows,
             issues: doc.issues,
@@ -506,12 +609,13 @@ impl CsvRepairModalState {
         }
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("Lecture UTF-8 de `{}` impossible : {e}", path.display()))?;
-        let doc = parse_and_validate_csv(&raw)?;
+        let (doc, sep) = parse_and_validate_csv_with_separator(&raw, ',')?;
         self.source_path = Some(path.to_path_buf());
         self.source_label = path.file_name().map_or_else(
             || path.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
+        self.separator = sep;
         self.headers = doc.headers;
         self.rows = doc.rows;
         self.issues = doc.issues;
@@ -520,6 +624,16 @@ impl CsvRepairModalState {
         self.last_error = None;
         self.focus_first_issue();
         Ok(())
+    }
+
+    /// Retourne le nom de profil parser attendu par le daemon (`"rfc4180"` ou `"csv_semicolon"`).
+    #[must_use]
+    pub const fn parser_profile_name(&self) -> &'static str {
+        if self.separator == ';' {
+            "csv_semicolon"
+        } else {
+            "rfc4180"
+        }
     }
 
     /// Place le curseur sur la première cellule en anomalie s'il en existe.
@@ -786,7 +900,21 @@ impl CsvRepairModalState {
             return CsvModalAction::Stay(Some(msg));
         };
 
-        let payload_bytes = serialize_rfc4180_csv(&self.headers, &self.rows);
+        if let Err(err) = validate_csv_bounds(&self.headers, &self.rows) {
+            self.last_error = Some(err.clone());
+            return CsvModalAction::Stay(Some(err));
+        }
+        if let Some(parent_ref) = &self.parent_data_revision_ref
+            && parent_ref.len() > MAX_TEXT_REF_BYTES
+        {
+            let msg = format!(
+                "Envoi bloqué : parent_data_revision_ref dépasse {MAX_TEXT_REF_BYTES} octets"
+            );
+            self.last_error = Some(msg.clone());
+            return CsvModalAction::Stay(Some(msg));
+        }
+
+        let payload_bytes = serialize_csv_with_separator(&self.headers, &self.rows, self.separator);
         let command_id = CommandId::from_uuid(crate::backend::fresh_uuid());
         let (_segs, summary) =
             match build_upload_segments(command_id, &payload_bytes, 1_048_576, 262_144) {
@@ -800,7 +928,11 @@ impl CsvRepairModalState {
 
         let sha256_hex = summary.sha256.to_string();
         let prefix: String = sha256_hex.chars().take(12).collect();
-        let correction_provenance_ref = format!("tui:csv-repair:{}:{prefix}", self.source_label);
+        let correction_provenance_ref = bounded_provenance_ref(&self.source_label, &prefix);
+        let row_limit = u64::from(
+            u32::try_from(self.rows.len().max(1))
+                .unwrap_or_else(|_| u32::try_from(MAX_CSV_ROWS).unwrap_or(10_000)),
+        );
 
         let payload = ImportAutomationDataPayload {
             source: AutomationDataSource::ClientUpload {
@@ -811,8 +943,8 @@ impl CsvRepairModalState {
             parent_data_revision_ref: self.parent_data_revision_ref.clone(),
             correction_provenance_ref: Some(correction_provenance_ref.clone()),
             schema_ref: None,
-            parser_profile: Some(String::from("csv-rfc4180")),
-            max_rows: Some(u64::try_from(self.rows.len()).unwrap_or(u64::MAX)),
+            parser_profile: Some(String::from(self.parser_profile_name())),
+            max_rows: Some(row_limit),
         };
 
         let Ok(serde_json::Value::Object(payload_map)) = serde_json::to_value(&payload) else {

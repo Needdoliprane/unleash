@@ -24,8 +24,8 @@ use uuid::Uuid;
 use crate::backend::{BackendCommand, BackendUpdate, mission_transition_envelope};
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    ascii_fold_opt, format_ui_text, ovpt_accent_style, ovpt_muted_style, request_query,
-    sanitize_lines, step_list_navigation,
+    ascii_fold_opt, ovpt_accent_style, ovpt_muted_style, request_query, sanitize_lines,
+    step_list_navigation,
 };
 use crate::spaces::{Emission, KeyFlow, Transport, emit, fit};
 use crate::state::{ConnectionBanner, TuiState};
@@ -858,7 +858,7 @@ fn read_line(state: &TuiState) -> String {
             OverviewRead::Failed { detail } => format!(
                 "{} : {} {sep} {} : {}",
                 ascii_fold_opt(ascii, "[BLOQUE] Lecture en échec"),
-                detail,
+                ascii_fold_opt(ascii, detail),
                 ascii_fold_opt(ascii, "affichage"),
                 ascii_fold_opt(ascii, &last_read(ov))
             ),
@@ -1350,7 +1350,7 @@ fn draw_rows(frame: &mut Frame<'_>, area: Rect, view: Rows<'_>, caps: &TerminalC
                     Style::default()
                 };
                 ListItem::new(fit(
-                    &format_ui_text(&format!("{prefix}{row}"), caps.ascii_only),
+                    &sanitize_single_line(&format!("{prefix}{row}")),
                     inner.width,
                     caps,
                 ))
@@ -1520,12 +1520,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
     let caps = &state.capabilities;
     frame.render_widget(
-        Paragraph::new(fit(
-            &format_ui_text(&read_line(state), caps.ascii_only),
-            read_area.width,
-            caps,
-        ))
-        .style(read_style(state)),
+        Paragraph::new(fit(&read_line(state), read_area.width, caps)).style(read_style(state)),
         read_area,
     );
     draw_lists(frame, lists_area, state, compact);

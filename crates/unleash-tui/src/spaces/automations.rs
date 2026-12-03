@@ -372,7 +372,9 @@ pub struct AutomationsState {
     pub selected_template: usize,
     /// Procédures publiées lues par `SearchAutomations`.
     pub published_automations: Vec<String>,
-    /// Résumé de révision de données `CSV` (`GetAutomationDataRevision`).
+    /// Identifiant immuable de la dernière révision de données `CSV` (`data_revision_id`, `GetAutomationDataRevision`).
+    pub csv_revision_id: Option<String>,
+    /// Résumé/empreinte de contenu de la révision de données `CSV` (`content_hash`).
     pub csv_revision_digest: Option<String>,
     /// Diagnostics de lignes/colonnes `CSV` (sans correction LLM cachée).
     pub csv_diagnostics: Vec<String>,
@@ -394,6 +396,7 @@ impl Default for AutomationsState {
             templates: default_q20_templates(),
             selected_template: 0,
             published_automations: Vec::new(),
+            csv_revision_id: None,
             csv_revision_digest: None,
             csv_diagnostics: Vec::new(),
             dry_run: None,
@@ -531,12 +534,24 @@ impl AutomationsState {
         if let Some(tracked) = self.tracked_command.as_mut()
             && tracked.apply_backend_update(update)
         {
-            if let BackendUpdate::Receipt { receipt } = update
-                && (tracked.operation == OperationName::CreateWorkflowDraft.as_str()
-                    || tracked.operation == OperationName::SaveWorkflowDraft.as_str())
-            {
-                self.workflow_draft.draft_id = Some(receipt.aggregate_id.to_string());
-                self.workflow_draft.draft_revision = receipt.new_revision;
+            if let BackendUpdate::Receipt { receipt } = update {
+                if tracked.operation == OperationName::CreateWorkflowDraft.as_str()
+                    || tracked.operation == OperationName::SaveWorkflowDraft.as_str()
+                {
+                    self.workflow_draft.draft_id = Some(receipt.aggregate_id.to_string());
+                    self.workflow_draft.draft_revision = receipt.new_revision;
+                } else if tracked.operation == OperationName::ImportAutomationData.as_str()
+                    && receipt.state == unleash_protocol::ReceiptState::Completed
+                    && let Some(dr_id) = receipt
+                        .result_ref
+                        .as_deref()
+                        .and_then(|r| r.strip_prefix("automation-data:"))
+                        .filter(|s| !s.is_empty())
+                {
+                    let clean_dr = sanitize_single_line(dr_id);
+                    self.csv_revision_id = Some(clean_dr.clone());
+                    self.csv_revision_digest = Some(clean_dr);
+                }
             }
             return Some(tracked.status_line());
         }
@@ -616,8 +631,13 @@ impl AutomationsState {
     }
 
     fn project_data_revision(&mut self, result: &Value) {
+        self.csv_revision_id = result
+            .get("data_revision_id")
+            .and_then(Value::as_str)
+            .map(sanitize_single_line);
         self.csv_revision_digest = result
-            .get("digest")
+            .get("content_hash")
+            .or_else(|| result.get("data_revision_id"))
             .and_then(Value::as_str)
             .map(sanitize_single_line);
         if let Some(errs) = result.get("errors").and_then(Value::as_array) {
@@ -964,7 +984,7 @@ fn open_csv_repair_modal(state: &mut TuiState) {
     state.csv_repair_modal = Some(CsvRepairModalState::open_path_prompt(
         state.spaces.overview.selected_project,
         "",
-        state.spaces.automations.csv_revision_digest.clone(),
+        state.spaces.automations.csv_revision_id.clone(),
     ));
     state.mode = InputMode::CsvRepair;
     state.status_line = ascii_fold_opt(
@@ -1222,10 +1242,10 @@ fn dry_run_lines(auto: &AutomationsState, ascii: bool) -> Vec<Line<'static>> {
         )));
     }
     if let Some(confirm) = &auto.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
+        lines.push(Line::from(confirm.banner_line_for(ascii)));
     }
     if let Some(tracked) = &auto.tracked_command {
-        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
+        lines.push(Line::from(tracked.status_line_for(ascii)));
     }
     lines
 }
