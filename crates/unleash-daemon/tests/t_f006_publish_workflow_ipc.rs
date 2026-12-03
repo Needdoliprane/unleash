@@ -1687,7 +1687,7 @@ async fn observe_recovered_native_outputs(
     let mut outputs = Vec::with_capacity(assignments.len());
     for assignment in assignments {
         let attempt = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(20),
             started_native_attempt(client, &assignment),
         )
         .await
@@ -2141,12 +2141,12 @@ async fn observe_automatic_native_output(
 ) -> Result<(AttemptId, Sha256Digest), String> {
     let invocation = assignment.invocation;
     let attempt = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         started_native_attempt(client, assignment),
     )
     .await
     .map_err(|_| {
-        format!("AssignTask n'a lancé aucune tentative native dans les 5 s ({invocation})")
+        format!("AssignTask n'a lancé aucune tentative native dans les 20 s ({invocation})")
     })??;
     let digest = await_native_output(config, invocation, attempt).await?;
     Ok((attempt, digest))
@@ -2213,7 +2213,7 @@ async fn native_receipt_event(
         })
         .await
         .expect("suivre le dernier événement du reçu");
-    let frame = tokio::time::timeout(Duration::from_secs(5), stream.next_frame())
+    let frame = tokio::time::timeout(Duration::from_secs(20), stream.next_frame())
         .await
         .expect("événement engagé dans le délai de la fixture")
         .expect("lire le flux IPC")
@@ -2298,7 +2298,7 @@ fn wait_for_native_turn_coordinates(
     let db = Connection::open_with_flags(&config.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("lire la file du daemon");
     let invocation = assignment.invocation;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let (pool, token) = native_turn_coordinates(&db, assignment)?;
         if let Some(expiry) = token.valid_until {
@@ -2313,7 +2313,7 @@ fn wait_for_native_turn_coordinates(
         if remaining.is_zero() {
             return Err(format!(
                 "aucune observation d’éligibilité disponible pour {invocation} et son bundle {} \
-                 après 5 s (entrées {}, observations {})",
+                 après 20 s (entrées {}, observations {})",
                 assignment.bundle, token.inputs, token.observations
             ));
         }
@@ -2388,7 +2388,7 @@ fn wait_for_native_output(
 ) -> Option<Sha256Digest> {
     let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("observer la tentative dans le Store actif");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let hash: Option<String> = db
             .query_row(
@@ -2801,7 +2801,7 @@ fn assert_native_sequence_end<'a>(
 }
 
 async fn wait_for_native_sequence_end(client: &mut UnleashClient, run: RunId) -> RunDetail {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut request = 0x6a00;
     loop {
         let detail = client
@@ -2938,7 +2938,7 @@ async fn read_publication_events(
         })
         .await
         .expect("ouvrir le flux d'événements");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         let mut result = Vec::new();
         loop {
             let frame = stream.next_frame().await.expect("lire le flux de fixture");

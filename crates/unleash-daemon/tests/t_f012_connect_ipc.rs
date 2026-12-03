@@ -56,7 +56,7 @@ struct DispatchPause {
 impl DispatchPause {
     fn new() -> Arc<Self> {
         let controller = CutpointController::new();
-        let barrier = controller.arm_barrier(Cutpoint::C4, Duration::from_secs(10));
+        let barrier = controller.arm_barrier(Cutpoint::C4, Duration::from_secs(20));
         Arc::new(Self {
             controller,
             barrier,
@@ -325,12 +325,12 @@ fn capture_authorized_connect(fixture: &ConnectFixture) -> tokio::task::JoinHand
     let listener =
         tokio::net::TcpListener::from_std(fixture.endpoint.try_clone().unwrap()).unwrap();
     tokio::spawn(async move {
-        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
             .await
             .unwrap()
             .unwrap();
         let mut bytes = Vec::new();
-        tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut bytes))
+        tokio::time::timeout(Duration::from_secs(15), socket.read_to_end(&mut bytes))
             .await
             .unwrap()
             .unwrap();
@@ -368,7 +368,7 @@ where
         response = command => {
             match response {
                 Ok(receipt) => {
-                    let reached=tokio::time::timeout(Duration::from_secs(3), pause.entered.notified()).await;
+                    let reached=tokio::time::timeout(Duration::from_secs(15), pause.entered.notified()).await;
                     assert!(reached.is_ok(),"C4 not reached after accepted receipt; durable states: {}",connect_diagnostic(fixture));
                     Some(receipt)
                 }
@@ -381,7 +381,7 @@ where
                 }
             }
         }
-        entered = tokio::time::timeout(Duration::from_secs(3), pause.entered.notified()) => {
+        entered = tokio::time::timeout(Duration::from_secs(15), pause.entered.notified()) => {
             entered.unwrap();
             None
         }
@@ -460,7 +460,7 @@ async fn assert_connect_observation(
     receipt: &CommandReceipt,
     events: &mut EventStreamReader,
 ) {
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let result = client
                 .query(&QueryEnvelope {

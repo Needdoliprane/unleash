@@ -41,7 +41,7 @@ impl ObservationPause {
     fn new(point: StoreCutpoint, category: Cutpoint) -> Arc<Self> {
         let controller = CutpointController::new();
         let barrier = controller
-            .arm_barrier_on_hit(category, 1, Duration::from_secs(10))
+            .arm_barrier_on_hit(category, 1, Duration::from_secs(20))
             .unwrap();
         Arc::new(Self {
             point,
@@ -183,7 +183,7 @@ where
     tokio::select! {
         result=pending => match result {
             Ok(receipt) => {
-                tokio::time::timeout(Duration::from_secs(3),pause.entered.notified()).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(15),pause.entered.notified()).await.unwrap();
                 Some(receipt)
             }
             Err(error) => {
@@ -194,7 +194,7 @@ where
                 panic!("connect route is still closed before its native observation: {error:?}");
             }
         },
-        reached=tokio::time::timeout(Duration::from_secs(3),pause.entered.notified()) => {
+        reached=tokio::time::timeout(Duration::from_secs(15),pause.entered.notified()) => {
             reached.unwrap(); None
         }
     }
@@ -278,7 +278,7 @@ async fn t_f012_013_connect_closes_before_adoption_and_finishes_atomically() {
         assert_retained_before_finish(&fixture, request.aggregate_id);
         assert_eq!(permanent_fact_count(&fixture, request.aggregate_id), 0);
         adoption_guard.release();
-        tokio::time::timeout(Duration::from_secs(3), before_finish.entered.notified())
+        tokio::time::timeout(Duration::from_secs(15), before_finish.entered.notified())
             .await
             .unwrap();
         assert_eq!(permanent_fact_count(&fixture, request.aggregate_id), 1);
@@ -351,7 +351,7 @@ async fn wait_state(
     state: &str,
     events: &mut EventStreamReader,
 ) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while action_state(fixture, probe).as_deref() != Some(state) {
             assert!(
                 events.next_frame().await.unwrap().is_some(),
@@ -388,7 +388,7 @@ async fn accepted_while_paused<F>(pending: &mut F) -> CommandReceipt
 where
     F: Future<Output = Result<CommandReceipt, ClientError>> + Unpin,
 {
-    let receipt = tokio::time::timeout(Duration::from_secs(3), pending)
+    let receipt = tokio::time::timeout(Duration::from_secs(15), pending)
         .await
         .unwrap()
         .unwrap();

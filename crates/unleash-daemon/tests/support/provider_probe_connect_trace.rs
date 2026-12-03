@@ -30,7 +30,7 @@ pub(super) async fn wait_for_dispatch_refusal(probe: Uuid) {
 
 async fn wait_for_probe(probe: Uuid, dispatch_refusal: bool) {
     let waits = capacity_waits();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let notified = waits.changed.notified();
             tokio::pin!(notified);

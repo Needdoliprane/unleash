@@ -107,11 +107,19 @@ impl SequentialUuidGenerator {
     }
 }
 
+static DEFAULT_PREFIX_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 impl Default for SequentialUuidGenerator {
     fn default() -> Self {
         let nanos =
             u64::try_from(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)).unwrap_or(1);
-        Self::new(nanos)
+        let instance = DEFAULT_PREFIX_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        // Combine a monotonic per-process counter (top 24 bits) with nanosecond + PID
+        // entropy (bottom 40 bits) so concurrent `StoreConfig::new` calls within the
+        // same clock tick never derive identical prefixes or `DaemonInstanceId` values.
+        let pid_mix = u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let entropy = (nanos ^ pid_mix) & 0x0000_00FF_FFFF_FFFF;
+        Self::new((instance << 40) | entropy)
     }
 }
 
@@ -455,5 +463,35 @@ impl StoreConfig {
             cutpoints: Arc::new(NoopCutpointObserver),
             fault_injector: Arc::new(NoopFaultInjector),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn default_sequential_uuid_generators_are_distinct_across_concurrent_threads() {
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..32)
+                        .map(|_| SequentialUuidGenerator::default().new_uuid())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut seen = BTreeSet::new();
+        for handle in handles {
+            for id in handle.join().expect("thread join") {
+                assert!(
+                    seen.insert(id),
+                    "duplicate UUID emitted by default SequentialUuidGenerator: {id}"
+                );
+            }
+        }
+        assert_eq!(seen.len(), 16 * 32);
     }
 }
