@@ -887,7 +887,7 @@ fn open_confined_token_fd(
 ) -> Result<rustix::fd::OwnedFd, BootstrapError> {
     use std::os::unix::fs::MetadataExt as _;
 
-    use rustix::fs::{Mode, OFlags, fstat, openat};
+    use rustix::fs::{Mode, OFlags, openat};
 
     // Hors Linux (`openat2` indisponible), confiner par canonicalisation parent/cible et vérification (dev, ino).
     let canon_parent =
@@ -922,20 +922,18 @@ fn open_confined_token_fd(
             std::io::Error::from(err)
         ),
     })?;
-    let st = fstat(&fd).map_err(|err| BootstrapError::ConfigValidation {
-        reason: format!(
-            "fstat du jeton porteur ouvert impossible : {}",
-            std::io::Error::from(err)
-        ),
-    })?;
-    let dev_actual = u64::try_from(st.st_dev).unwrap_or(u64::MAX);
-    let ino_actual = u64::try_from(st.st_ino).unwrap_or(u64::MAX);
-    if dev_actual != expected_meta.dev() || ino_actual != expected_meta.ino() {
+    let file = std::fs::File::from(fd);
+    let actual_meta = file
+        .metadata()
+        .map_err(|err| BootstrapError::ConfigValidation {
+            reason: format!("fstat du jeton porteur ouvert impossible : {err}"),
+        })?;
+    if actual_meta.dev() != expected_meta.dev() || actual_meta.ino() != expected_meta.ino() {
         return Err(BootstrapError::ConfigValidation {
             reason: String::from("changement concurrent du jeton porteur détecté à l'ouverture"),
         });
     }
-    Ok(fd)
+    Ok(rustix::fd::OwnedFd::from(file))
 }
 
 fn deserialize_uuid_strict<'de, D>(deserializer: D) -> Result<Uuid, D::Error>

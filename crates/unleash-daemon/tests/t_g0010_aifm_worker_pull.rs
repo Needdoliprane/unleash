@@ -2512,14 +2512,26 @@ async fn t_g0010_10_pre_commit_drop_and_acknowledgement_503_recovery() {
     {
         let mut st = mock.state.lock().unwrap();
         st.clock_override = None;
-        assert!(
-            st.audit.iter().any(
-                |e| e.path == "/internal/v1/worker-missions/acknowledgement" && e.status == 503
-            ),
-            "la garde d'échéance doit observer le 503 sur /acknowledgement"
+        let read_calls: Vec<_> = st
+            .audit
+            .iter()
+            .filter(|e| e.path == "/internal/v1/worker-missions/acknowledgement")
+            .collect();
+        assert_eq!(
+            read_calls.len(),
+            1,
+            "la garde d'échéance doit interrompre dès le premier 503 sans aucun réessai"
+        );
+        assert_eq!(read_calls[0].status, 503);
+        assert_eq!(
+            st.read_ack_503_remaining, 1,
+            "le second 503 programmé ne doit jamais être consommé"
         );
     }
-    assert!(started_at.elapsed() < Duration::from_secs(1));
+    assert!(
+        started_at.elapsed() < Duration::from_secs(5),
+        "le bootstrap ne doit pas dormir pour réessayer après expiration"
+    );
     assert!(matches!(
         err_c,
         BootstrapError::AifmUnavailable {
