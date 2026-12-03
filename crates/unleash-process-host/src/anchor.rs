@@ -445,6 +445,11 @@ impl std::fmt::Debug for OwnedChildAnchor {
     }
 }
 
+const COOPERATIVE_STOP_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+const KILL_SETTLE_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(450);
+const POST_REAP_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+const STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
 impl OwnedChildAnchor {
     /// Capture l'ancrage d'un enfant direct immédiatement après son spawn avec `setsid()`.
     ///
@@ -730,13 +735,74 @@ impl OwnedChildAnchor {
 
         let mut group_signaled = send_group_signal_checked(target_pgid, leader_pid, Signal::TERM)?;
 
-        // Envoyer SIGKILL au groupe AVANT la récolte pour préserver l'ancrage PGID non réutilisable.
-        if escalate_to_sigkill && child_or_group_alive(&guard, self.inspector.as_ref(), target_pgid)
+        // Phase coopérative bornée : vérifier sans récolter afin de conserver l'ancrage PGID intact.
+        let coop_deadline = std::time::Instant::now() + COOPERATIVE_STOP_WAIT_BUDGET;
+        while child_or_group_alive(&guard, self.inspector.as_ref(), target_pgid)
+            && std::time::Instant::now() < coop_deadline
         {
+            std::thread::sleep(STOP_POLL_INTERVAL);
+        }
+
+        if !escalate_to_sigkill {
+            let direct_exited =
+                guard.exit_status.is_some() || is_direct_child_zombie_without_reaping(leader_pid);
+            let direct_exit = if direct_exited
+                && non_leader_group_members_empty(self.inspector.as_ref(), target_pgid, leader_pid)
+            {
+                Some(reap_locked(&mut guard)?)
+            } else {
+                // Conserver l'ancrage non récolté si l'enfant ou un membre du groupe résiste à SIGTERM.
+                None
+            };
+            return Ok(self.collect_stop_observation(
+                &guard,
+                direct_exit,
+                group_signaled,
+                pre_members.len(),
+                known_descendant_pids,
+            ));
+        }
+
+        // Envoyer SIGKILL au groupe AVANT la récolte pour préserver l'ancrage PGID non réutilisable.
+        if child_or_group_alive(&guard, self.inspector.as_ref(), target_pgid) {
             group_signaled |= send_group_signal_checked(target_pgid, leader_pid, Signal::KILL)?;
+            let kill_deadline = std::time::Instant::now() + KILL_SETTLE_WAIT_BUDGET;
+            while child_or_group_alive(&guard, self.inspector.as_ref(), target_pgid)
+                && std::time::Instant::now() < kill_deadline
+            {
+                if !self
+                    .inspector
+                    .list_group_members(target_pgid)
+                    .iter()
+                    .all(|m| m.pid == leader_pid)
+                {
+                    let _ = send_group_signal_checked(target_pgid, leader_pid, Signal::KILL);
+                }
+                std::thread::sleep(STOP_POLL_INTERVAL);
+            }
         }
 
         let direct_exit = Some(reap_locked(&mut guard)?);
+
+        // Lecture seule après récolte : laisser au noyau / init du conteneur un court battement pour
+        // achever le retrait des descendants du même PGID déjà tués avant la photo finale.
+        let post_deadline = std::time::Instant::now() + POST_REAP_SETTLE_BUDGET;
+        while std::time::Instant::now() < post_deadline {
+            let members = self.inspector.list_group_members(target_pgid);
+            let has_group_members = members.iter().any(|m| m.pid != leader_pid);
+            let has_in_group_known_desc = known_descendant_pids.iter().any(|&desc_pid| {
+                desc_pid != leader_pid
+                    && self
+                        .inspector
+                        .inspect_pid(desc_pid)
+                        .is_ok_and(|desc_id| desc_id.pgid == target_pgid)
+            });
+            if !has_group_members && !has_in_group_known_desc {
+                break;
+            }
+            std::thread::sleep(STOP_POLL_INTERVAL);
+        }
+
         Ok(self.collect_stop_observation(
             &guard,
             direct_exit,
@@ -925,6 +991,17 @@ fn send_group_signal_checked(
     }
 }
 
+fn non_leader_group_members_empty(
+    inspector: &dyn ProcessInspector,
+    target_pgid: u32,
+    leader_pid: u32,
+) -> bool {
+    inspector
+        .list_group_members(target_pgid)
+        .iter()
+        .all(|m| m.pid == leader_pid)
+}
+
 fn child_or_group_alive(
     guard: &AnchorInner,
     inspector: &dyn ProcessInspector,
@@ -935,7 +1012,11 @@ fn child_or_group_alive(
     let direct_still_running = !guard.reaped
         && guard.exit_status.is_none()
         && !is_direct_child_zombie_without_reaping(guard.expected_identity.pid);
-    let group_has_live = !inspector.list_group_members(target_pgid).is_empty();
+    let leader_pid = guard.expected_identity.pid;
+    let group_has_live = inspector
+        .list_group_members(target_pgid)
+        .iter()
+        .any(|m| m.pid != leader_pid);
     direct_still_running || group_has_live
 }
 
@@ -1301,5 +1382,61 @@ mod tests {
             OsProcessInspector.verify_identity(&grandchild_id),
             Ok(ProcessVerification::Exited)
         ));
+    }
+
+    #[test]
+    fn stop_without_sigkill_returns_within_cooperative_budget_and_allows_later_escalation() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "trap '' TERM; printf 'READY\\n'; exec /bin/cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_setsid_pre_exec(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let child_stdin = child.stdin.take();
+        let mut child_stdout = child.stdout.take().unwrap();
+
+        let sigchld = ensure_sigchld_qualified().unwrap();
+        let anchor = Arc::new(
+            OwnedChildAnchor::capture_direct_child(
+                OwnedChildHandle::Service(child),
+                sigchld,
+                Box::new(OsProcessInspector),
+            )
+            .unwrap(),
+        );
+
+        let mut ready_buf = [0_u8; 6];
+        std::io::Read::read_exact(&mut child_stdout, &mut ready_buf).unwrap();
+        assert_eq!(&ready_buf, b"READY\n");
+
+        // Cooperative stop (`escalate_to_sigkill = false`) on a TERM-ignoring child MUST return
+        // within a bounded deadline without deadlocking the anchor.
+        let anc_clone = Arc::clone(&anchor);
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let stopper = std::thread::spawn(move || {
+            let res = anc_clone.stop_and_observe(false, &[]);
+            let _ = tx.send(res);
+        });
+        let partial_obs = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop_and_observe(false) deadlocked on TERM-ignoring child (ENG-ASYNC-002)")
+            .unwrap();
+        stopper.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(partial_obs.direct_exit.is_none());
+        assert!(!partial_obs.confirmed_group_clear);
+        assert!(!anchor.is_reaped());
+
+        // Subsequent escalating Stop MUST succeed immediately, kill, and reap the direct child.
+        let full_obs = anchor.stop_and_observe(true, &[]).unwrap();
+        assert!(full_obs.direct_exit.is_some());
+        assert!(full_obs.confirmed_group_clear);
+        assert!(anchor.is_reaped());
+        drop(child_stdin);
     }
 }

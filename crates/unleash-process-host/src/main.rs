@@ -5,10 +5,10 @@
 //! ligne de commande (`argv`), s'isole dans sa propre session (`setsid`) afin de survivre à un
 //! `SIGKILL` du daemon, et sert le canal de contrôle privé jusqu'à fermeture propre.
 
-use std::fs;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -19,6 +19,7 @@ use unleash_process_host::{
     HOST_READY_PREFIX, HostBootstrapSpec, OsIsolationBackendProbe, OsProcessInspector,
     ProcessHostError, ProcessHostServer, StdioBarrierCutpointObserver,
 };
+use zeroize::Zeroizing;
 
 fn main() -> ExitCode {
     match run() {
@@ -50,14 +51,18 @@ fn run() -> Result<(), ProcessHostError> {
         ));
     }
 
-    let raw = read_private_file_to_string(&bootstrap_path)?.ok_or_else(|| {
-        ProcessHostError::InvalidArgument {
-            reason: format!("fichier bootstrap absent : '{}'", bootstrap_path.display()),
-        }
-    })?;
+    let raw = Zeroizing::new(
+        read_private_file_to_string(&bootstrap_path)?.ok_or_else(|| {
+            ProcessHostError::InvalidArgument {
+                reason: format!("fichier bootstrap absent : '{}'", bootstrap_path.display()),
+            }
+        })?,
+    );
     // Contrat courant obligatoire : un bootstrap incomplet est refusé ici, avant toute session,
     // tout manifeste, tout socket et tout enfant (`REQ-TERM-009`).
     let spec = HostBootstrapSpec::decode(raw.as_bytes())?;
+    drop(raw);
+    scrub_and_remove_bootstrap(&bootstrap_path);
 
     // S'isoler dans sa propre session pour survivre à la mort brutale (SIGKILL) du daemon parent.
     // Ignore EPERM si le parent a déjà appelé setsid() dans pre_exec.
@@ -108,4 +113,25 @@ where
         });
     }
     Ok(PathBuf::from(path))
+}
+
+fn scrub_and_remove_bootstrap(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    let len = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(4 * 1024 * 1024);
+    if len > 0
+        && let Ok(mut file) = OpenOptions::new().write(true).open(path)
+    {
+        let zeros = vec![0_u8; len];
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.write_all(&zeros);
+        let _ = file.sync_data();
+    }
+    let _ = fs::remove_file(path);
 }

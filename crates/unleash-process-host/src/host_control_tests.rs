@@ -434,3 +434,67 @@ fn t_f011_control_repeated_host_observation_keeps_durable_unknown_inputs() {
         "a repeated observation cannot erase an existing ambiguity"
     );
 }
+
+#[test]
+fn t_eng_async_001_conn_handles_stay_bounded_across_sequential_connections() {
+    let fixture = fixture_with_observer(None);
+    let spec = &fixture.spec;
+    let sock_path = spec.runtime_dir.join(HOST_SOCKET_FILENAME);
+
+    for i in 1_u128..=80 {
+        let mut client = HostClient::connect(
+            &sock_path,
+            spec.process_run_uuid,
+            spec.authority_generation,
+            spec.daemon_epoch,
+            spec.resource_fence,
+        )
+        .unwrap();
+        let header = client.make_header(
+            CommandId::from_u128(10_000 + i),
+            spec.action_id,
+            Sha256Digest::from_bytes(b"read-log"),
+        );
+        let resp = client
+            .call(&HostRequest::ReadLog {
+                header,
+                secret: SECRET.into(),
+                after_offset: 0,
+                max_bytes: 256,
+                strict_cursor: false,
+            })
+            .unwrap();
+        assert!(matches!(resp, HostResponse::LogChunk { .. }));
+    }
+
+    // Give finished connection threads a brief window to finish cleanly before the next accept cycle.
+    std::thread::sleep(Duration::from_millis(20));
+    let mut final_client = HostClient::connect(
+        &sock_path,
+        spec.process_run_uuid,
+        spec.authority_generation,
+        spec.daemon_epoch,
+        spec.resource_fence,
+    )
+    .unwrap();
+    let header = final_client.make_header(
+        CommandId::from_u128(10_099),
+        spec.action_id,
+        Sha256Digest::from_bytes(b"read-log"),
+    );
+    let _ = final_client
+        .call(&HostRequest::ReadLog {
+            header,
+            secret: SECRET.into(),
+            after_offset: 0,
+            max_bytes: 256,
+            strict_cursor: false,
+        })
+        .unwrap();
+
+    let tracked = fixture.server.tracked_conn_handle_count();
+    assert!(
+        tracked <= MAX_CONCURRENT_CONNECTIONS,
+        "ENG-ASYNC-001 violated: conn_handles grew unbounded to {tracked} across 81 connections"
+    );
+}

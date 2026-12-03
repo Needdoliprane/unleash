@@ -77,33 +77,139 @@ impl std::fmt::Debug for SecretRedactor {
     }
 }
 
+const MAX_ANSI_CSI_PER_CANARY: usize = 16;
+const MAX_ANSI_CSI_PARAM_BYTES: usize = 48;
+const MAX_INDEX_GAPS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanaryMatch {
+    Complete(usize),
+    Prefix,
+    Mismatch,
+}
+
+fn normalize_canary_newlines(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut idx = 0;
+    while let Some(&b) = raw.get(idx) {
+        if b == b'\r' && raw.get(idx.saturating_add(1)) == Some(&b'\n') {
+            out.push(b'\n');
+            idx = idx.saturating_add(2);
+        } else {
+            out.push(b);
+            idx = idx.saturating_add(1);
+        }
+    }
+    out
+}
+
+enum CsiSkip {
+    Skipped(usize),
+    Incomplete,
+    NotCsi,
+}
+
+fn try_skip_ansi_csi(slice: &[u8]) -> CsiSkip {
+    if slice == [0x1b] {
+        return CsiSkip::Incomplete;
+    }
+    if slice.get(..2) != Some(&[0x1b, b'['][..]) {
+        return CsiSkip::NotCsi;
+    }
+    let mut offset = 2_usize;
+    while offset < 2 + MAX_ANSI_CSI_PARAM_BYTES {
+        let Some(&b) = slice.get(offset) else {
+            return CsiSkip::Incomplete;
+        };
+        if (0x20..=0x3f).contains(&b) {
+            offset = offset.saturating_add(1);
+            continue;
+        }
+        if (0x40..=0x7e).contains(&b) {
+            return CsiSkip::Skipped(offset.saturating_add(1));
+        }
+        return CsiSkip::NotCsi;
+    }
+    CsiSkip::NotCsi
+}
+
+fn match_canary_streaming(rest: &[u8], needle: &[u8]) -> CanaryMatch {
+    let mut ri = 0_usize;
+    let mut ni = 0_usize;
+    let mut csi_skipped = 0_usize;
+
+    while let Some(&nb) = needle.get(ni) {
+        if ni > 0 && csi_skipped < MAX_ANSI_CSI_PER_CANARY && nb != 0x1b {
+            match try_skip_ansi_csi(rest.get(ri..).unwrap_or(&[])) {
+                CsiSkip::Skipped(step) => {
+                    ri = ri.saturating_add(step);
+                    csi_skipped = csi_skipped.saturating_add(1);
+                    continue;
+                }
+                CsiSkip::Incomplete => return CanaryMatch::Prefix,
+                CsiSkip::NotCsi => {}
+            }
+        }
+
+        let Some(&rb) = rest.get(ri) else {
+            return CanaryMatch::Prefix;
+        };
+
+        if nb == b'\n' {
+            if rb == b'\n' {
+                ri = ri.saturating_add(1);
+                ni = ni.saturating_add(1);
+                continue;
+            }
+            if rb == b'\r' {
+                match rest.get(ri.saturating_add(1)) {
+                    None => return CanaryMatch::Prefix,
+                    Some(&b'\n') => {
+                        ri = ri.saturating_add(2);
+                        ni = ni.saturating_add(1);
+                        continue;
+                    }
+                    Some(&b'\r') => match rest.get(ri.saturating_add(2)) {
+                        None => return CanaryMatch::Prefix,
+                        Some(&b'\n') => {
+                            ri = ri.saturating_add(3);
+                            ni = ni.saturating_add(1);
+                            continue;
+                        }
+                        Some(_) => return CanaryMatch::Mismatch,
+                    },
+                    Some(_) => return CanaryMatch::Mismatch,
+                }
+            }
+            return CanaryMatch::Mismatch;
+        }
+
+        if rb == nb {
+            ri = ri.saturating_add(1);
+            ni = ni.saturating_add(1);
+        } else {
+            return CanaryMatch::Mismatch;
+        }
+    }
+
+    CanaryMatch::Complete(ri)
+}
+
 impl SecretRedactor {
     /// Construit un filtre de redaction à partir des secrets canaris fournis.
     ///
-    /// Pour chaque canari multi-ligne contenant `\n`, ajoute également la variante `\r\n` afin
-    /// de couvrir la discipline de ligne PTY (`ONLCR`).
+    /// Normalise les fins de ligne (`\r\n` -> `\n`) et reconnait au fil de l'eau les variantes
+    /// LF, CRLF et double-CR (`\r\r\n` sous discipline `ONLCR`), ainsi que les séquences ANSI CSI
+    /// insérées au milieu d'un secret.
     #[must_use]
     pub fn new(secrets: &[SecretString]) -> Self {
         let mut canaries: Vec<Vec<u8>> = Vec::new();
         for secret in secrets {
-            let raw = secret.expose_secret().as_bytes();
-            if raw.is_empty() {
+            let norm = normalize_canary_newlines(secret.expose_secret().as_bytes());
+            if norm.is_empty() {
                 continue;
             }
-            canaries.push(raw.to_vec());
-            let has_lone_lf = raw.iter().enumerate().any(|(idx, &b)| {
-                b == b'\n' && (idx == 0 || raw.get(idx.saturating_sub(1)) != Some(&b'\r'))
-            });
-            if has_lone_lf {
-                let mut crlf = Vec::with_capacity(raw.len().saturating_add(8));
-                for (idx, &b) in raw.iter().enumerate() {
-                    if b == b'\n' && (idx == 0 || raw.get(idx.saturating_sub(1)) != Some(&b'\r')) {
-                        crlf.push(b'\r');
-                    }
-                    crlf.push(b);
-                }
-                canaries.push(crlf);
-            }
+            canaries.push(norm);
         }
         // Trier du plus long au plus court pour masquer prioritairement le secret le plus complet.
         canaries.sort_by_key(|c| std::cmp::Reverse(c.len()));
@@ -170,16 +276,31 @@ impl SecretRedactor {
                 break;
             };
 
-            if let Some(matched_len) = self.find_match_at_start(rest) {
+            let mut best_complete: Option<usize> = None;
+            let mut any_prefix = false;
+            for needle in &self.canaries {
+                match match_canary_streaming(rest, needle) {
+                    CanaryMatch::Complete(consumed) => {
+                        best_complete =
+                            Some(best_complete.map_or(consumed, |cur| cur.max(consumed)));
+                    }
+                    CanaryMatch::Prefix => {
+                        any_prefix = true;
+                    }
+                    CanaryMatch::Mismatch => {}
+                }
+            }
+
+            if !is_eof && any_prefix {
+                self.holdback.extend_from_slice(rest);
+                break;
+            }
+
+            if let Some(matched_len) = best_complete {
                 out.extend_from_slice(REDACTED_MARKER);
                 self.redaction_count = self.redaction_count.saturating_add(1);
                 pos = pos.saturating_add(matched_len);
                 continue;
-            }
-
-            if !is_eof && rest.len() < self.max_canary_len && self.is_strict_prefix_of_any(rest) {
-                self.holdback.extend_from_slice(rest);
-                break;
             }
 
             if let Some(&b) = work.get(pos) {
@@ -190,24 +311,6 @@ impl SecretRedactor {
 
         work.zeroize();
         out
-    }
-
-    fn find_match_at_start(&self, rest: &[u8]) -> Option<usize> {
-        for needle in &self.canaries {
-            if rest.starts_with(needle) {
-                return Some(needle.len());
-            }
-        }
-        None
-    }
-
-    fn is_strict_prefix_of_any(&self, tail: &[u8]) -> bool {
-        if tail.is_empty() {
-            return false;
-        }
-        self.canaries
-            .iter()
-            .any(|needle| tail.len() < needle.len() && needle.starts_with(tail))
     }
 }
 
@@ -759,14 +862,34 @@ fn enforce_total_quota_locked(guard: &mut SpoolInner) {
     }
 
     if let Some(from_seq) = dropped_from_seq {
-        guard.index.gaps.push(LogGap {
-            from_segment_seq: from_seq,
-            to_segment_seq: dropped_to_seq,
-            from_offset: dropped_from_off,
-            to_offset: dropped_to_off,
-            dropped_bytes: dropped_sum,
-            reason: String::from("quota_rotation"),
-        });
+        if let Some(last) = guard.index.gaps.last_mut()
+            && last.reason == "quota_rotation"
+            && last.to_segment_seq.saturating_add(1) == from_seq
+            && last.to_offset == dropped_from_off
+        {
+            last.to_segment_seq = dropped_to_seq;
+            last.to_offset = dropped_to_off;
+            last.dropped_bytes = last.dropped_bytes.saturating_add(dropped_sum);
+        } else {
+            guard.index.gaps.push(LogGap {
+                from_segment_seq: from_seq,
+                to_segment_seq: dropped_to_seq,
+                from_offset: dropped_from_off,
+                to_offset: dropped_to_off,
+                dropped_bytes: dropped_sum,
+                reason: String::from("quota_rotation"),
+            });
+        }
+        while guard.index.gaps.len() > MAX_INDEX_GAPS {
+            let second = guard.index.gaps.remove(1);
+            if let Some(first) = guard.index.gaps.first_mut() {
+                first.from_segment_seq = first.from_segment_seq.min(second.from_segment_seq);
+                first.to_segment_seq = first.to_segment_seq.max(second.to_segment_seq);
+                first.from_offset = first.from_offset.min(second.from_offset);
+                first.to_offset = first.to_offset.max(second.to_offset);
+                first.dropped_bytes = first.dropped_bytes.saturating_add(second.dropped_bytes);
+            }
+        }
     }
 }
 
@@ -1027,5 +1150,117 @@ mod tests {
         let mut out = redactor.push_chunk(b"pty hdr\r\nmid\r\nfoot done");
         out.extend_from_slice(&redactor.flush());
         assert_eq!(String::from_utf8_lossy(&out), "pty [REDACTED] done");
+    }
+
+    #[test]
+    fn redactor_masks_mixed_crlf_lf_and_onlcr_double_cr_multiline_canaries() {
+        // S10 / K3b: LF secret emitted with mixed CRLF and LF across line breaks, chunked byte-by-byte
+        let lf_secret = SecretString::from("LINE_A\nLINE_B\nLINE_C".to_owned());
+        let mut red_lf = SecretRedactor::new(&[lf_secret]);
+        let mixed_stream = b"out=LINE_A\r\nLINE_B\nLINE_C ok";
+        let mut out_lf = Vec::new();
+        for ch in mixed_stream.chunks(2) {
+            out_lf.extend_from_slice(&red_lf.push_chunk(ch));
+        }
+        out_lf.extend_from_slice(&red_lf.flush());
+        assert_eq!(String::from_utf8_lossy(&out_lf), "out=[REDACTED] ok");
+
+        // K4: CRLF secret passed through ONLCR PTY (\r\n -> \r\r\n)
+        let crlf_secret = SecretString::from("K4_A\r\nK4_B\r\nK4_C".to_owned());
+        let mut red_k4 = SecretRedactor::new(&[crlf_secret]);
+        let onlcr_stream = b"pre K4_A\r\r\nK4_B\r\r\nK4_C post";
+        let mut out_k4 = Vec::new();
+        for ch in onlcr_stream.chunks(1) {
+            out_k4.extend_from_slice(&red_k4.push_chunk(ch));
+        }
+        out_k4.extend_from_slice(&red_k4.flush());
+        assert_eq!(String::from_utf8_lossy(&out_k4), "pre [REDACTED] post");
+    }
+
+    #[test]
+    fn redactor_masks_ansi_csi_split_canaries_without_corrupting_normal_ansi() {
+        let canary = SecretString::from("CANARI_ANSI_998877".to_owned());
+        // K1/K2: grep --color CSI sequences inside + around secret, chunked at 1..=3 bytes
+        let colored = b"\x1b[32mnorm\x1b[0m \x1b[01;31m\x1b[KCANARI_\x1b[0mANSI_\x1b[01;31m\x1b[K998877\x1b[m\x1b[K tail";
+        for chunk_sz in [1_usize, 2, 3] {
+            let mut red = SecretRedactor::new(std::slice::from_ref(&canary));
+            let mut out = Vec::new();
+            for ch in colored.chunks(chunk_sz) {
+                out.extend_from_slice(&red.push_chunk(ch));
+            }
+            out.extend_from_slice(&red.flush());
+            let text = String::from_utf8_lossy(&out);
+            assert!(
+                !text.contains("CANARI") && !text.contains("998877"),
+                "chunk_sz={chunk_sz} leaked fragment: {text:?}"
+            );
+            assert!(
+                text.contains("\x1b[32mnorm\x1b[0m ") && text.contains("[REDACTED]"),
+                "chunk_sz={chunk_sz} corrupted normal ANSI or missed redaction: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redactor_holds_prefix_canary_until_longer_canary_resolves_across_chunks() {
+        let canaries = vec![
+            SecretString::from("CANARY_PREFIX".to_owned()),
+            SecretString::from("CANARY_PREFIX_LONGER_999".to_owned()),
+        ];
+
+        // S13: short canary ends chunk 1 while full longer canary finishes in chunk 2
+        let mut r1 = SecretRedactor::new(&canaries);
+        let mut out1 = Vec::new();
+        out1.extend_from_slice(&r1.push_chunk(b"val=CANARY_PREFIX"));
+        out1.extend_from_slice(&r1.push_chunk(b"_LONGER_999 end"));
+        out1.extend_from_slice(&r1.flush());
+        assert_eq!(String::from_utf8_lossy(&out1), "val=[REDACTED] end");
+
+        // Short canary alone followed by unrelated bytes must still redact short canary cleanly
+        let mut r2 = SecretRedactor::new(&canaries);
+        let mut out2 = Vec::new();
+        out2.extend_from_slice(&r2.push_chunk(b"val=CANARY_PREFIX"));
+        out2.extend_from_slice(&r2.push_chunk(b" end"));
+        out2.extend_from_slice(&r2.flush());
+        assert_eq!(String::from_utf8_lossy(&out2), "val=[REDACTED] end");
+    }
+
+    #[test]
+    fn spool_bounds_gaps_index_growth_across_many_rotations() {
+        let dir = local_test_dir("ph-spool-gap-cap").unwrap();
+        let spool_dir = dir.path().join("spool");
+        let cfg = SpoolConfig {
+            max_segment_bytes: 32,
+            max_total_bytes: 96,
+            max_volatile_bytes: 64,
+        };
+        let spool = LogSpool::open(&spool_dir, cfg, &[]).unwrap();
+        for i in 0..400_u32 {
+            let line = format!("rotation-flood-line-{i:04}-abcdefghijkl\n");
+            spool.append_raw_chunk(line.as_bytes()).unwrap();
+        }
+        spool.flush_and_sync_durable().unwrap();
+
+        let verified = LogSpool::verify_durable_segments(&spool_dir).unwrap();
+        assert!(
+            verified.gaps.len() <= 16,
+            "SpoolIndex.gaps grew unbounded across rotations: {}",
+            verified.gaps.len()
+        );
+        assert!(verified.oldest_available_offset > 0);
+        assert_eq!(
+            verified.gaps.first().unwrap().from_offset,
+            0,
+            "first gap must still anchor dropped history from byte 0"
+        );
+        assert_eq!(
+            verified.gaps.last().unwrap().to_offset,
+            verified.oldest_available_offset,
+            "coalesced gaps must remain contiguous up to oldest_available_offset"
+        );
+        assert!(matches!(
+            spool.read_log(0, 1024, true),
+            Err(ProcessHostError::LogCursorExpired { .. })
+        ));
     }
 }
