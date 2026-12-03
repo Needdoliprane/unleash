@@ -592,7 +592,12 @@ fn validate_external_guard_config(
     if trimmed_ep.is_empty()
         || trimmed_ep.len() > 1024
         || (config.transport == unleash_store::GuardTransport::HttpsMtls
-            && !trimmed_ep.starts_with("https://"))
+            && (!trimmed_ep.starts_with("https://")
+                || config
+                    .secret_ref_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)))
         || (http_transport_alias && !trimmed_ep.starts_with("http://"))
     {
         return Err(invalid());
@@ -2238,6 +2243,56 @@ fn check_backup_preflight_conn(
     }
 }
 
+fn ensure_backup_terminal_args_redacted(backup_dir: &Path) -> Result<(), StoreError> {
+    use zeroize::Zeroize as _;
+    let db_path = backup_dir.join("db.sqlite");
+    let conn = Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(StoreError::from_rusqlite)?;
+    let mut stmt = conn
+        .prepare("SELECT context_json FROM terminal_allocations")
+        .map_err(StoreError::from_rusqlite)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(StoreError::from_rusqlite)?;
+    for row in rows {
+        let mut raw = row.map_err(StoreError::from_rusqlite)?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+            raw.zeroize();
+            StoreError::StorageCorrupt(
+                "context_json illisible dans terminal_allocations de la sauvegarde".to_owned(),
+            )
+        })?;
+        raw.zeroize();
+        if let Some(arr) = parsed
+            .get("preparation")
+            .and_then(|p| p.get("process_spec"))
+            .and_then(|s| s.get("arguments"))
+            .and_then(serde_json::Value::as_array)
+        {
+            let args: Vec<String> = arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let redacted =
+                unleash_store::terminal_allocations::redact_sensitive_cli_arguments_with_canaries(
+                    &args,
+                    &[],
+                );
+            if redacted != args {
+                return Err(StoreError::StorageCorrupt(
+                    "la sauvegarde contient des arguments de terminal non expurgés dans terminal_allocations"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_backup_dir_and_digest(
     cid: CommandId,
     backup_id: BackupId,
@@ -2247,6 +2302,8 @@ fn validate_backup_dir_and_digest(
     check_fk: bool,
 ) -> Result<(ValidateBackupReport, Sha256Digest), IpcError> {
     let report = UnleashStore::validate_backup(backup_dir, cfg)
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+    ensure_backup_terminal_args_redacted(backup_dir)
         .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
     if report.backup_id != backup_id {
         return Err(store_error_to_ipc_error(
@@ -3839,6 +3896,30 @@ fn resolve_action_project_conn(
     Ok(Ok(entity_proj))
 }
 
+async fn reject_if_terminal_lease_expired_before_approval(
+    state: &Arc<DaemonRuntimeState>,
+    action_id: ActionId,
+    cid: CommandId,
+) -> Result<(), IpcError> {
+    let store_exp = Arc::clone(&state.store);
+    let expired_tid = tokio::task::spawn_blocking(move || {
+        store_exp.expire_terminal_approval_if_lease_expired(action_id)
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Vérification échéance approbation interrompue", Some(cid)))?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+    if let Some(tid) = expired_tid {
+        crate::guard_runtime::cleanup_terminal_session_secrets(state, tid);
+        return Err(store_error_to_ipc_error(
+            &StoreError::StaleFence {
+                message: "Le bail du terminal a expiré avant l'approbation ; l'action a été annulée et la capacité libérée".to_owned(),
+            },
+            Some(cid),
+        ));
+    }
+    Ok(())
+}
+
 async fn handle_resolve_action_approval(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -3890,6 +3971,10 @@ async fn handle_resolve_action_approval(
         }
     };
 
+    if decision == ApprovalDecision::Approve {
+        reject_if_terminal_lease_expired_before_approval(state, aid, cid).await?;
+    }
+
     let prepared = simple_prepared_command(
         session,
         cmd.clone(),
@@ -3909,7 +3994,24 @@ async fn handle_resolve_action_approval(
         },
         Vec::new(),
     );
-    let receipt = run_prepared_command(state, session, prepared).await?;
+    let receipt = match run_prepared_command(state, session, prepared).await {
+        Ok(rcpt) => rcpt,
+        Err(ipc_err) => {
+            if decision == ApprovalDecision::Approve
+                && ipc_err.reason_code == Some(ReasonCode::StaleEpoch)
+            {
+                let store_exp = Arc::clone(&state.store);
+                if let Ok(Ok(Some(tid))) = tokio::task::spawn_blocking(move || {
+                    store_exp.expire_terminal_approval_if_lease_expired(aid)
+                })
+                .await
+                {
+                    crate::guard_runtime::cleanup_terminal_session_secrets(state, tid);
+                }
+            }
+            return Err(ipc_err);
+        }
+    };
     if receipt.state == ReceiptState::Completed {
         match decision {
             ApprovalDecision::Approve => {

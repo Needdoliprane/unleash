@@ -951,6 +951,47 @@ pub(crate) fn tx_resolve_action_approval(
         });
     }
 
+    if decision == ApprovalDecision::Approve {
+        let expired_terminal_lease: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT l.expires_at_ms, l.state
+                 FROM terminal_allocations t
+                 JOIN resource_leases l ON l.lease_id = t.lease_id
+                 WHERE t.action_id = ?1",
+                [action_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::from_rusqlite)?;
+        if let Some((expires_at_ms, lease_state)) = expired_terminal_lease
+            && (expires_at_ms <= now_ms.as_i64() || lease_state != "held")
+        {
+            return Err(StoreError::StaleFence {
+                message: "bail du terminal expiré ou déjà libéré avant approbation".to_owned(),
+            });
+        }
+        let expired_renewal_lease: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT l.expires_at_ms, l.state
+                 FROM terminal_renewal_intents r
+                 JOIN terminal_sessions s ON s.terminal_id = r.terminal_id
+                 JOIN resource_leases l ON l.lease_id = s.lease_id
+                 WHERE r.action_id = ?1",
+                [action_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::from_rusqlite)?;
+        if let Some((expires_at_ms, lease_state)) = expired_renewal_lease
+            && (expires_at_ms <= now_ms.as_i64() || lease_state != "held")
+        {
+            return Err(StoreError::StaleFence {
+                message: "bail de session terminal expiré avant approbation de renouvellement"
+                    .to_owned(),
+            });
+        }
+    }
+
     let resolution_id = id_gen.new_uuid().to_string();
     let (next_state, auth_ref, event_type) = match decision {
         ApprovalDecision::Approve => (

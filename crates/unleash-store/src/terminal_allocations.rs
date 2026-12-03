@@ -449,6 +449,325 @@ impl crate::UnleashStore {
         }
         Ok(committed)
     }
+
+    /// Retire atomiquement une allocation de terminal jamais dispatchée (`state = 'allocated'`,
+    /// `dispatch_id IS NULL`) avec preuve CAS causale (`terminal_disposition_observations` +
+    /// `evidence`), libère le bail et les trois réservations de capacité auxiliaires.
+    ///
+    /// Si `cancel_if_active` est vrai, bascule également une action encore non terminale
+    /// (`prepared`, `authorizing`, `approval_required`, `authorized`) vers `cancelled`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la préparation CAS ou la transaction atomique échoue.
+    pub fn dispose_undispatched_terminal_allocation_by_action(
+        &self,
+        action_id: ActionId,
+        cancel_if_active: bool,
+        reason: &str,
+    ) -> Result<Option<TerminalId>, StoreError> {
+        dispose_undispatched_terminal_allocation_inner(
+            self,
+            action_id,
+            cancel_if_active,
+            reason,
+            false,
+        )
+    }
+
+    /// Vérifie si une allocation de terminal associée à `action_id` a dépassé l'échéance de son
+    /// bail ; le cas échéant, annule l'action et libère atomiquement l'allocation, son bail et
+    /// ses trois réservations de capacité, puis retourne `Some(terminal_id)`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la lecture, la préparation CAS ou la transaction échoue.
+    pub fn expire_terminal_approval_if_lease_expired(
+        &self,
+        action_id: ActionId,
+    ) -> Result<Option<TerminalId>, StoreError> {
+        dispose_undispatched_terminal_allocation_inner(
+            self,
+            action_id,
+            true,
+            "lease_expired_before_approval",
+            true,
+        )
+    }
+}
+
+const DISPOSITION_PRODUCER_ID: &str = "system:terminal-disposition";
+
+fn dispose_undispatched_terminal_allocation_inner(
+    store: &crate::UnleashStore,
+    action_id: ActionId,
+    cancel_if_active: bool,
+    reason: &str,
+    require_lease_expired: bool,
+) -> Result<Option<TerminalId>, StoreError> {
+    let Some(prepared) =
+        prepare_undispatched_disposition_proof(store, action_id, reason, require_lease_expired)?
+    else {
+        return Ok(None);
+    };
+    let cfg = store.config().clone();
+    let reason_owned = reason.to_owned();
+    store.execute_in_writer_tx(crate::WriteCriticality::Normal, move |tx, now| {
+        tx_retire_undispatched_allocation(
+            tx,
+            &cfg,
+            now,
+            action_id,
+            &prepared,
+            cancel_if_active,
+            &reason_owned,
+            require_lease_expired,
+        )
+    })
+}
+
+fn prepare_undispatched_disposition_proof(
+    store: &crate::UnleashStore,
+    action_id: ActionId,
+    reason: &str,
+    require_lease_expired: bool,
+) -> Result<Option<crate::PreparedObjectHandle>, StoreError> {
+    let now_check = store.config().clock.now_ms();
+    let pre = store.read_snapshot(move |conn, _| {
+        let Some(rec) = for_action(conn, action_id)? else {
+            return Ok(None);
+        };
+        if rec.state != TerminalAllocationState::Allocated || rec.dispatch_id.is_some() {
+            return Ok(None);
+        }
+        let lease_row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT expires_at_ms, state FROM resource_leases WHERE lease_id = ?1",
+                [rec.context.lease_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(Some((rec, lease_row)))
+    })?;
+    let Some((record, lease_row)) = pre else {
+        return Ok(None);
+    };
+    if require_lease_expired {
+        let expired = lease_row.is_none_or(|(exp, st)| exp <= now_check.as_i64() || st != "held")
+            || record.context.lease_expires_at <= now_check;
+        if !expired {
+            return Ok(None);
+        }
+    }
+
+    let proof = json!({
+        "schema_version": 1,
+        "kind": "undispatched_terminal_disposition",
+        "terminal_id": record.context.terminal_id,
+        "action_id": record.context.action_id,
+        "context_digest": record.context_digest,
+        "reason": reason,
+    });
+    let proof_bytes = unleash_protocol::canonicalize_to_vec(&proof)?;
+    let proof_hash = Sha256Digest::from_bytes(&proof_bytes);
+    let prepared = store.prepare_object(crate::PrepareObjectRequest {
+        object_hash: proof_hash,
+        byte_length: u64::try_from(proof_bytes.len()).unwrap_or(u64::MAX),
+        media_type: "application/json".into(),
+        owner_kind: "terminal_disposition_observation".into(),
+        owner_id: record.context.terminal_id.to_string(),
+    })?;
+    store.write_prepared_object_bytes(&prepared, &proof_bytes)?;
+    Ok(Some(prepared))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Transaction atomique fermée de retrait d'une allocation de terminal jamais dispatchée"
+)]
+fn tx_retire_undispatched_allocation(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    action_id: ActionId,
+    prepared: &crate::PreparedObjectHandle,
+    cancel_if_active: bool,
+    reason: &str,
+    require_lease_expired: bool,
+) -> Result<Option<TerminalId>, StoreError> {
+    let release_unused_pin = |tx: &Transaction<'_>| -> Result<(), StoreError> {
+        tx.execute(
+            "UPDATE object_pins SET state = 'released', released_at_ms = ?2
+             WHERE pin_id = ?1 AND state IN ('held', 'reconciling')",
+            params![prepared.pin_id, now.as_i64()],
+        )?;
+        Ok(())
+    };
+    let Some(r) = for_action(tx, action_id)? else {
+        release_unused_pin(tx)?;
+        return Ok(None);
+    };
+    if r.state != TerminalAllocationState::Allocated || r.dispatch_id.is_some() {
+        release_unused_pin(tx)?;
+        return Ok(None);
+    }
+    let has_dispatch: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id = ?1)
+             OR EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id = ?1)",
+        [action_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if has_dispatch {
+        release_unused_pin(tx)?;
+        return Ok(None);
+    }
+
+    let c = &r.context;
+    let lease_state_and_exp: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT expires_at_ms, state FROM resource_leases WHERE lease_id = ?1",
+            [c.lease_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if require_lease_expired
+        && lease_state_and_exp
+            .as_ref()
+            .is_some_and(|(exp, st)| st == "held" && *exp > now.as_i64())
+        && c.lease_expires_at > now
+    {
+        release_unused_pin(tx)?;
+        return Ok(None);
+    }
+
+    record_undispatched_disposition_evidence_tx(
+        tx,
+        cfg,
+        now,
+        &r,
+        prepared,
+        cancel_if_active,
+        reason,
+    )?;
+
+    if let Some((_, ref lease_st)) = lease_state_and_exp
+        && matches!(lease_st.as_str(), "held" | "suspect" | "reconciling")
+    {
+        crate::leases::tx_release_lease(tx, c.lease_id)?;
+    }
+    release_held_terminal_reservations(tx, now, c)?;
+    Ok(Some(c.terminal_id))
+}
+
+fn record_undispatched_disposition_evidence_tx(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    now: TimestampMs,
+    r: &TerminalAllocationRecord,
+    prepared: &crate::PreparedObjectHandle,
+    cancel_if_active: bool,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let c = &r.context;
+    tx.execute(
+        "INSERT INTO principals (principal_id, principal_kind, actor_id, state, created_at_ms)
+         VALUES (?1, 'system', ?1, 'active', ?2)
+         ON CONFLICT(principal_id) DO UPDATE SET
+           principal_kind = 'system',
+           state = 'active'",
+        params![DISPOSITION_PRODUCER_ID, now.as_i64()],
+    )?;
+    crate::objects::tx_publish_object_reference(
+        tx,
+        &*cfg.id_generator,
+        now,
+        &crate::PublishObjectReferenceRequest {
+            pin_id: prepared.pin_id.clone(),
+            object_hash: prepared.object_hash,
+            object_generation: prepared.object_generation,
+            owner_kind: "terminal_disposition_observation".into(),
+            owner_id: c.terminal_id.to_string(),
+            source_field: format!("undispatched:{reason}"),
+        },
+    )?;
+
+    if cancel_if_active {
+        tx.execute(
+            "UPDATE actions
+             SET state = 'cancelled', authorization_ref = NULL, revision = revision + 1,
+                 updated_at_ms = ?2
+             WHERE action_id = ?1
+               AND state IN ('prepared', 'authorizing', 'approval_required', 'authorized')",
+            params![c.action_id.to_string(), now.as_i64()],
+        )?;
+    }
+
+    let evidence_id = cfg.id_generator.new_uuid().to_string();
+    tx.execute(
+        "INSERT INTO terminal_disposition_observations
+         (evidence_id, terminal_id, context_digest, observation_object_hash, dispatch_id)
+         VALUES (?1, ?2, ?3, ?4, NULL)",
+        params![
+            evidence_id,
+            c.terminal_id.to_string(),
+            r.context_digest.to_string(),
+            prepared.object_hash.to_string(),
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO evidence
+         (evidence_id, kind, action_id, snapshot_ref, object_hash, producer_id,
+          observed_at_ms, schema_version, availability)
+         VALUES (?1, 'observation', ?2, ?3, ?4, ?5, ?6, 1, 'available')",
+        params![
+            evidence_id,
+            c.action_id.to_string(),
+            format!("terminal-disposition:v1:{}", r.context_digest),
+            prepared.object_hash.to_string(),
+            DISPOSITION_PRODUCER_ID,
+            now.as_i64(),
+        ],
+    )?;
+    let updated = tx.execute(
+        "UPDATE terminal_allocations
+         SET state = 'retired', revision = revision + 1,
+             retirement_evidence_id = ?2, retired_at_ms = ?3
+         WHERE terminal_id = ?1 AND state = 'allocated' AND revision = ?4",
+        params![
+            c.terminal_id.to_string(),
+            evidence_id,
+            now.as_i64(),
+            integer(r.revision.as_u64())?,
+        ],
+    )?;
+    if updated != 1 {
+        return Err(invalid(
+            "terminal allocation modified concurrently during retirement",
+        ));
+    }
+    Ok(())
+}
+
+fn release_held_terminal_reservations(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    c: &TerminalAllocationContext,
+) -> Result<(), StoreError> {
+    for res_id in [
+        c.host_reservation_id,
+        c.child_reservation_id,
+        c.pty_reservation_id,
+    ] {
+        let res_st: Option<String> = tx
+            .query_row(
+                "SELECT state FROM capacity_reservations WHERE reservation_id = ?1",
+                [res_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if matches!(res_st.as_deref(), Some("held" | "reconciling")) {
+            crate::budgets::tx_release_capacity_reservation_verified(tx, now, res_id)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_control_live(
@@ -2620,9 +2939,55 @@ mod arg_redaction {
         Vec::new()
     }
 
+    fn push_secret(secrets: &mut Option<&mut Vec<String>>, val: &str) {
+        if let Some(vec) = secrets.as_deref_mut() {
+            let trimmed = val.trim();
+            if trimmed.len() >= 4 && trimmed != REDACTED && !trimmed.contains(REDACTED) {
+                vec.push(trimmed.to_owned());
+            }
+        }
+    }
+
     pub(super) fn redact_arguments_with_refs(
         arguments: &[String],
         canaries: &[&str],
+    ) -> Vec<String> {
+        scan_or_redact_arguments_with_refs(arguments, canaries, None)
+    }
+
+    pub(super) fn extract_sensitive_cli_values(arguments: &[String]) -> Vec<String> {
+        let mut collected = Vec::new();
+        let _ = scan_or_redact_arguments_with_refs(arguments, &[], Some(&mut collected));
+        collected.sort();
+        collected.dedup();
+        collected
+    }
+
+    pub(super) fn extract_sensitive_env_values<'a>(
+        variables: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Vec<String> {
+        let mut collected = Vec::new();
+        for (k, v) in variables {
+            let trimmed = v.trim();
+            if trimmed.len() < 4 {
+                continue;
+            }
+            if is_sensitive_kv_key(k) {
+                collected.push(trimmed.to_owned());
+            } else {
+                let mut per_val = Some(&mut collected);
+                let _ = redact_single_arg(v, &[], &mut per_val);
+            }
+        }
+        collected.sort();
+        collected.dedup();
+        collected
+    }
+
+    fn scan_or_redact_arguments_with_refs(
+        arguments: &[String],
+        canaries: &[&str],
+        mut secrets: Option<&mut Vec<String>>,
     ) -> Vec<String> {
         let mut sorted_canaries: Vec<&str> =
             canaries.iter().copied().filter(|s| !s.is_empty()).collect();
@@ -2632,7 +2997,11 @@ mod arg_redaction {
         let mut out = Vec::with_capacity(arguments.len());
         let mut idx = 0;
         while let Some(arg) = arguments.get(idx) {
-            if is_two_arg_secret_flag(arg) && arguments.get(idx.saturating_add(1)).is_some() {
+            if is_two_arg_secret_flag(arg)
+                && let Some(val) = arguments.get(idx.saturating_add(1))
+            {
+                let (inner, _) = strip_matching_quotes(val);
+                push_secret(&mut secrets, inner);
                 out.push(arg.clone());
                 out.push(REDACTED.to_owned());
                 idx = idx.saturating_add(2);
@@ -2642,7 +3011,11 @@ mod arg_redaction {
                 && let Some(header_val) = arguments.get(idx.saturating_add(1))
             {
                 out.push(arg.clone());
-                out.push(redact_header_argument(header_val, &sorted_canaries));
+                out.push(redact_header_argument(
+                    header_val,
+                    &sorted_canaries,
+                    &mut secrets,
+                ));
                 idx = idx.saturating_add(2);
                 continue;
             }
@@ -2650,11 +3023,27 @@ mod arg_redaction {
                 && let Some(user_val) = arguments.get(idx.saturating_add(1))
             {
                 out.push(arg.clone());
-                out.push(redact_user_credential_arg(user_val, &sorted_canaries));
+                out.push(redact_user_credential_arg(
+                    user_val,
+                    &sorted_canaries,
+                    &mut secrets,
+                ));
                 idx = idx.saturating_add(2);
                 continue;
             }
-            out.push(redact_single_arg(arg, &sorted_canaries));
+            if is_cookie_flag(arg)
+                && let Some(cookie_val) = arguments.get(idx.saturating_add(1))
+            {
+                out.push(arg.clone());
+                out.push(redact_cookie_arg(
+                    cookie_val,
+                    &sorted_canaries,
+                    &mut secrets,
+                ));
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            out.push(redact_single_arg(arg, &sorted_canaries, &mut secrets));
             idx = idx.saturating_add(1);
         }
         out
@@ -2670,7 +3059,14 @@ mod arg_redaction {
     }
 
     fn is_user_flag(arg: &str) -> bool {
-        arg == "-u" || arg.eq_ignore_ascii_case("--user")
+        arg == "-u"
+            || arg == "-U"
+            || arg.eq_ignore_ascii_case("--user")
+            || arg.eq_ignore_ascii_case("--proxy-user")
+    }
+
+    fn is_cookie_flag(arg: &str) -> bool {
+        arg == "-b" || arg.eq_ignore_ascii_case("--cookie")
     }
 
     fn is_two_arg_secret_flag(arg: &str) -> bool {
@@ -2685,8 +3081,11 @@ mod arg_redaction {
                 | "--password"
                 | "--passwd"
                 | "--pass"
+                | "--passphrase"
                 | "--secret"
                 | "--secret-key"
+                | "--signing-key"
+                | "--encryption-key"
                 | "--api-key"
                 | "--apikey"
                 | "--access-token"
@@ -2694,34 +3093,76 @@ mod arg_redaction {
                 | "--client-secret"
                 | "--private-key"
                 | "--bearer"
+                | "--bearer-token"
+                | "--oauth2-bearer"
                 | "--authorization"
                 | "--auth"
+                | "--auth-key"
                 | "--credential"
                 | "--credentials"
+                | "--pin"
+                | "--session-token"
+                | "--session-key"
+                | "--proxy-password"
+                | "--proxy-pass"
         )
     }
 
     fn is_sensitive_header_name(name: &str) -> bool {
         let norm = name.trim().to_ascii_lowercase().replace('_', "-");
-        matches!(
+        if matches!(
             norm.as_str(),
-            "authorization"
-                | "proxy-authorization"
-                | "x-api-key"
-                | "x-api-token"
-                | "x-access-token"
-                | "x-auth-key"
-                | "api-key"
-                | "x-auth-token"
-                | "x-secret"
-                | "x-token"
-                | "private-token"
-                | "cookie"
-                | "set-cookie"
-        )
+            "content-type"
+                | "accept"
+                | "accept-encoding"
+                | "accept-language"
+                | "host"
+                | "user-agent"
+                | "cache-control"
+                | "content-length"
+                | "content-encoding"
+                | "connection"
+                | "origin"
+                | "referer"
+                | "x-request-id"
+                | "x-correlation-id"
+                | "x-trace-id"
+                | "idempotency-key"
+                | "if-match"
+                | "if-none-match"
+        ) {
+            return false;
+        }
+        norm.split('-').any(|tok| {
+            matches!(
+                tok,
+                "auth"
+                    | "authorization"
+                    | "token"
+                    | "secret"
+                    | "password"
+                    | "passwd"
+                    | "passphrase"
+                    | "cookie"
+                    | "cookies"
+                    | "credential"
+                    | "credentials"
+                    | "bearer"
+                    | "session"
+                    | "signature"
+                    | "sig"
+                    | "apikey"
+                    | "jwt"
+                    | "key"
+            )
+        })
     }
 
-    fn redact_header_argument(raw: &str, canaries: &[&str]) -> String {
+    fn redact_header_argument(
+        raw: &str,
+        canaries: &[&str],
+        secrets: &mut Option<&mut Vec<String>>,
+    ) -> String {
         if let Some((name, rhs)) = raw.split_once(':')
             && is_sensitive_header_name(name)
         {
@@ -2732,21 +3173,78 @@ mod arg_redaction {
             for scheme in ["bearer ", "basic ", "token ", "apikey ", "digest "] {
                 if lower_rhs.starts_with(scheme) {
                     let matched_scheme = trimmed_rhs.get(..scheme.len()).unwrap_or(scheme);
+                    let secret_part = trimmed_rhs.get(scheme.len()..).unwrap_or("");
+                    push_secret(secrets, secret_part);
                     return format!("{name}:{ws}{matched_scheme}{REDACTED}");
                 }
             }
+            push_secret(secrets, trimmed_rhs);
             return format!("{name}:{ws}{REDACTED}");
         }
-        redact_single_arg(raw, canaries)
+        redact_single_arg(raw, canaries, secrets)
     }
 
-    fn redact_user_credential_arg(raw: &str, canaries: &[&str]) -> String {
+    fn redact_user_credential_arg(
+        raw: &str,
+        canaries: &[&str],
+        secrets: &mut Option<&mut Vec<String>>,
+    ) -> String {
         if let Some((user, pass)) = raw.split_once(':')
             && !pass.is_empty()
         {
+            push_secret(secrets, pass);
             return format!("{user}:{REDACTED}");
         }
-        redact_single_arg(raw, canaries)
+        redact_single_arg(raw, canaries, secrets)
+    }
+
+    fn is_cookie_file_path_like(raw: &str) -> bool {
+        raw.starts_with('/')
+            || raw.starts_with("./")
+            || raw.starts_with("../")
+            || raw.starts_with("~/")
+            || raw.contains('/')
+            || raw.contains('\\')
+            || [
+                ".txt", ".jar", ".db", ".sqlite", ".cookie", ".cookies", ".json",
+            ]
+            .iter()
+            .any(|ext| raw.to_ascii_lowercase().ends_with(ext))
+    }
+
+    fn redact_cookie_arg(
+        raw: &str,
+        canaries: &[&str],
+        secrets: &mut Option<&mut Vec<String>>,
+    ) -> String {
+        if raw.contains('=') {
+            let parts: Vec<String> = raw
+                .split(';')
+                .map(|part| {
+                    if let Some((k, v)) = part.split_once('=')
+                        && !k.trim().is_empty()
+                        && !v.trim().is_empty()
+                    {
+                        let (inner, quote) = strip_matching_quotes(v.trim());
+                        push_secret(secrets, inner);
+                        let mut out_val = String::new();
+                        wrap_optional_quotes(&mut out_val, quote, REDACTED);
+                        format!("{k}={out_val}")
+                    } else {
+                        redact_single_arg(part, canaries, secrets)
+                    }
+                })
+                .collect();
+            return parts.join(";");
+        }
+        if !is_cookie_file_path_like(raw) && !raw.trim().is_empty() {
+            let (inner, quote) = strip_matching_quotes(raw.trim());
+            push_secret(secrets, inner);
+            let mut out = String::new();
+            wrap_optional_quotes(&mut out, quote, REDACTED);
+            return out;
+        }
+        redact_single_arg(raw, canaries, secrets)
     }
 
     fn is_sensitive_kv_key(key: &str) -> bool {
@@ -2762,6 +3260,7 @@ mod arg_redaction {
                 | "password"
                 | "passwd"
                 | "pass"
+                | "passphrase"
                 | "api_key"
                 | "apikey"
                 | "authorization"
@@ -2769,36 +3268,91 @@ mod arg_redaction {
                 | "credential"
                 | "credentials"
                 | "bearer"
+                | "bearer_token"
+                | "oauth2_bearer"
                 | "cookie"
                 | "code_verifier"
                 | "auth_code"
                 | "private_key"
                 | "secret_key"
+                | "signing_key"
+                | "encryption_key"
                 | "access_token"
                 | "refresh_token"
                 | "client_secret"
+                | "proxy_password"
+                | "proxy_pass"
+                | "pgpassword"
+                | "mysql_pwd"
+                | "session_id"
+                | "session_token"
+                | "session_key"
+                | "pin"
+                | "aws_secret_access_key"
+                | "aws_session_token"
         ) || [
             "_token",
             "_secret",
             "_password",
             "_passwd",
+            "_passphrase",
             "_api_key",
             "_apikey",
             "_key",
             "_credential",
             "_credentials",
             "_auth",
+            "_bearer",
+            "_session",
+            "_pwd",
         ]
         .iter()
         .any(|suffix| norm.ends_with(suffix))
+            || [
+                "password",
+                "passwd",
+                "passphrase",
+                "secret",
+                "token",
+                "apikey",
+                "bearer",
+            ]
+            .iter()
+            .any(|suf| norm.len() > suf.len() && norm.ends_with(suf))
     }
 
-    fn redact_single_arg(raw: &str, canaries: &[&str]) -> String {
+    fn looks_like_bare_positional_secret(raw: &str) -> bool {
+        if raw.len() < 8
+            || raw.starts_with('-')
+            || raw.contains('/')
+            || raw.contains('\\')
+            || raw.contains("::")
+            || raw.contains('.')
+            || raw.contains('=')
+            || raw.contains(':')
+            || raw.bytes().any(|b| !b.is_ascii_graphic())
+            || uuid::Uuid::parse_str(raw).is_ok()
+        {
+            return false;
+        }
+        let upper = raw.bytes().filter(u8::is_ascii_uppercase).count();
+        let lower = raw.bytes().filter(u8::is_ascii_lowercase).count();
+        let digit = raw.bytes().filter(u8::is_ascii_digit).count();
+        (upper > 0 && digit > 0 && raw.len() >= 10)
+            || (upper > 0 && lower > 0 && digit > 0 && raw.len() >= 8)
+            || (digit >= 4 && (upper + lower) >= 4 && raw.len() >= 16 && !raw.starts_with("t_"))
+    }
+
+    fn redact_single_arg(
+        raw: &str,
+        canaries: &[&str],
+        secrets: &mut Option<&mut Vec<String>>,
+    ) -> String {
         if let Some(prefix) = raw.get(..9)
             && prefix.eq_ignore_ascii_case("--header=")
             && let Some(rhs) = raw.get(9..)
         {
-            return format!("{prefix}{}", redact_header_argument(rhs, canaries));
+            return format!("{prefix}{}", redact_header_argument(rhs, canaries, secrets));
         }
         if let Some(rhs) = raw.strip_prefix("-H")
             && !rhs.is_empty()
@@ -2809,41 +3363,76 @@ mod arg_redaction {
                 .is_some_and(|(name, _)| is_sensitive_header_name(name))
             {
                 let mut out = String::from("-H");
-                wrap_optional_quotes(&mut out, quote, &redact_header_argument(inner, canaries));
+                wrap_optional_quotes(
+                    &mut out,
+                    quote,
+                    &redact_header_argument(inner, canaries, secrets),
+                );
                 return out;
             }
         }
-        if let Some(prefix) = raw.get(..7)
-            && prefix.eq_ignore_ascii_case("--user=")
-            && let Some(rhs) = raw.get(7..)
-            && let Some((user, pass)) = rhs.split_once(':')
-            && !pass.is_empty()
-        {
-            return format!("{prefix}{user}:{REDACTED}");
+        for eq_prefix_len in [7_usize, 13_usize] {
+            if let Some(prefix) = raw.get(..eq_prefix_len)
+                && (prefix.eq_ignore_ascii_case("--user=")
+                    || prefix.eq_ignore_ascii_case("--proxy-user="))
+                && let Some(rhs) = raw.get(eq_prefix_len..)
+                && let Some((user, pass)) = rhs.split_once(':')
+                && !pass.is_empty()
+            {
+                push_secret(secrets, pass);
+                return format!("{prefix}{user}:{REDACTED}");
+            }
         }
-        if let Some(rhs) = raw.strip_prefix("-u")
+        if let Some(prefix) = raw.get(..9)
+            && prefix.eq_ignore_ascii_case("--cookie=")
+            && let Some(rhs) = raw.get(9..)
+        {
+            return format!("{prefix}{}", redact_cookie_arg(rhs, canaries, secrets));
+        }
+        if let Some(rhs) = raw.strip_prefix("-u").or_else(|| raw.strip_prefix("-U"))
             && !rhs.is_empty()
         {
+            let flag = raw.get(..2).unwrap_or("-u");
             let (inner, quote) = strip_matching_quotes(rhs);
             if let Some((user, pass)) = inner.split_once(':')
                 && !pass.is_empty()
             {
-                let mut out = String::from("-u");
+                push_secret(secrets, pass);
+                let mut out = String::from(flag);
                 wrap_optional_quotes(&mut out, quote, &format!("{user}:{REDACTED}"));
                 return out;
             }
         }
+        if let Some(rhs) = raw.strip_prefix("-b")
+            && !rhs.is_empty()
+        {
+            let (inner, quote) = strip_matching_quotes(rhs);
+            let mut out = String::from("-b");
+            wrap_optional_quotes(
+                &mut out,
+                quote,
+                &redact_cookie_arg(inner, canaries, secrets),
+            );
+            return out;
+        }
         if let Some(rhs) = raw.strip_prefix("-p")
             && !rhs.is_empty()
         {
+            let (inner, _) = strip_matching_quotes(rhs);
+            push_secret(secrets, inner);
             return format!("-p{REDACTED}");
         }
         let s0 = redact_canaries(raw, canaries);
         let s1 = redact_pem_blocks(&s0);
-        let s2 = redact_url_credentials(&s1);
-        let s3 = redact_inline_kv_and_flags(&s2, canaries);
-        let s4 = redact_auth_schemes(&s3);
-        redact_prefixed_tokens(&s4)
+        let s2 = redact_url_credentials(&s1, secrets);
+        let s3 = redact_inline_kv_and_flags(&s2, canaries, secrets);
+        let s4 = redact_auth_schemes(&s3, secrets);
+        let s5 = redact_prefixed_tokens(&s4, secrets);
+        if s5 == raw && looks_like_bare_positional_secret(raw) {
+            push_secret(secrets, raw);
+            return REDACTED.to_owned();
+        }
+        s5
     }
 
     fn redact_canaries(input: &str, canaries: &[&str]) -> String {
@@ -2879,7 +3468,7 @@ mod arg_redaction {
         out
     }
 
-    fn redact_url_credentials(input: &str) -> String {
+    fn redact_url_credentials(input: &str, secrets: &mut Option<&mut Vec<String>>) -> String {
         let mut out = String::with_capacity(input.len());
         let mut rest = input;
         while let Some(scheme_pos) = rest.find("://") {
@@ -2899,6 +3488,13 @@ mod arg_redaction {
                     .get(at_pos.saturating_add(1)..)
                     .is_some_and(|h| !h.is_empty())
             {
+                if let Some(userinfo) = authority.get(..at_pos) {
+                    if let Some((_, pass)) = userinfo.split_once(':') {
+                        push_secret(secrets, pass);
+                    } else {
+                        push_secret(secrets, userinfo);
+                    }
+                }
                 out.push_str(REDACTED);
                 out.push_str(authority.get(at_pos..).unwrap_or(""));
             } else {
@@ -2911,8 +3507,7 @@ mod arg_redaction {
     }
 
     fn find_kv_value_end(after_eq: &str) -> usize {
-        let mut iter = after_eq.char_indices().peekable();
-        if let Some((_, quote @ ('"' | '\''))) = iter.peek().copied() {
+        if let Some((_, quote @ ('"' | '\''))) = after_eq.char_indices().next() {
             let mut escaped = false;
             for (pos, ch) in after_eq.char_indices().skip(1) {
                 if escaped {
@@ -2929,11 +3524,24 @@ mod arg_redaction {
             }
             return after_eq.len();
         }
-        after_eq
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, ';' | '&' | ',' | '"' | '\'' | ')' | '}' | ']')
-            })
-            .unwrap_or(after_eq.len())
+        let mut idx = 0_usize;
+        while let Some(rest) = after_eq.get(idx..) {
+            if rest.is_empty() {
+                break;
+            }
+            if rest.starts_with(REDACTED) {
+                idx += REDACTED.len();
+                continue;
+            }
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            if ch.is_whitespace() || matches!(ch, ';' | '&' | ',' | '"' | '\'' | ')' | '}' | ']') {
+                break;
+            }
+            idx += ch.len_utf8();
+        }
+        idx
     }
 
     fn strip_matching_quotes(raw: &str) -> (&str, Option<char>) {
@@ -2976,16 +3584,20 @@ mod arg_redaction {
         after_eq: &str,
         canaries: &[&str],
         out: &mut String,
+        secrets: &mut Option<&mut Vec<String>>,
     ) -> Option<usize> {
         let val_end = find_kv_value_end(after_eq);
         let val_slice = after_eq.get(..val_end).unwrap_or("");
         let (inner, quote) = strip_matching_quotes(val_slice);
         let redacted = if is_sensitive_kv_key(key) {
+            push_secret(secrets, inner);
             REDACTED.to_owned()
         } else if key.eq_ignore_ascii_case("--header") {
-            redact_header_argument(inner, canaries)
-        } else if key.eq_ignore_ascii_case("--user") {
-            redact_user_credential_arg(inner, canaries)
+            redact_header_argument(inner, canaries, secrets)
+        } else if key.eq_ignore_ascii_case("--user") || key.eq_ignore_ascii_case("--proxy-user") {
+            redact_user_credential_arg(inner, canaries, secrets)
+        } else if key.eq_ignore_ascii_case("--cookie") {
+            redact_cookie_arg(inner, canaries, secrets)
         } else {
             return None;
         };
@@ -3000,6 +3612,7 @@ mod arg_redaction {
         after_key: &str,
         canaries: &[&str],
         out: &mut String,
+        secrets: &mut Option<&mut Vec<String>>,
     ) -> Option<usize> {
         let rhs = key.strip_prefix("-H")?;
         if rhs.is_empty() {
@@ -3025,7 +3638,7 @@ mod arg_redaction {
             .saturating_add(scheme_prefix_len)
             .saturating_add(val_end);
         let combined_raw = format!("{rhs}:{}", after_colon.get(..consumed).unwrap_or(""));
-        let red = redact_header_argument(&combined_raw, canaries);
+        let red = redact_header_argument(&combined_raw, canaries, secrets);
         out.push_str("-H");
         out.push_str(&red);
         Some(1 + consumed)
@@ -3035,8 +3648,15 @@ mod arg_redaction {
         key: &str,
         after_key: &str,
         out: &mut String,
+        secrets: &mut Option<&mut Vec<String>>,
     ) -> Option<usize> {
-        let user = key.strip_prefix("-u")?;
+        let (flag, user) = if let Some(u) = key.strip_prefix("-u") {
+            ("-u", u)
+        } else if let Some(u) = key.strip_prefix("-U") {
+            ("-U", u)
+        } else {
+            return None;
+        };
         if user.is_empty() {
             return None;
         }
@@ -3045,11 +3665,71 @@ mod arg_redaction {
         if val_end == 0 {
             return None;
         }
-        out.push_str("-u");
+        if let Some(pass) = after_colon.get(..val_end) {
+            let (inner, _) = strip_matching_quotes(pass);
+            push_secret(secrets, inner);
+        }
+        out.push_str(flag);
         out.push_str(user);
         out.push(':');
         out.push_str(REDACTED);
         Some(1 + val_end)
+    }
+
+    fn current_segment_takes_attached_p(head: &str) -> bool {
+        let seg = head
+            .rsplit([';', '|', '&', '(', '`', '\n'])
+            .next()
+            .unwrap_or(head);
+        for word in seg.split_whitespace() {
+            if matches!(
+                word,
+                "env" | "sudo" | "command" | "exec" | "time" | "timeout"
+            ) || word.contains('=')
+            {
+                continue;
+            }
+            let base = word.rsplit('/').next().unwrap_or(word);
+            return matches!(
+                base,
+                "mysql"
+                    | "mariadb"
+                    | "mysqldump"
+                    | "mysqladmin"
+                    | "sshpass"
+                    | "redis-cli"
+                    | "mongo"
+                    | "mongosh"
+                    | "7z"
+                    | "7za"
+                    | "zip"
+                    | "unzip"
+                    | "sqlcmd"
+            );
+        }
+        false
+    }
+
+    fn try_redact_inline_attached_p(
+        key: &str,
+        takes_attached_p: bool,
+        out: &mut String,
+        secrets: &mut Option<&mut Vec<String>>,
+    ) -> Option<usize> {
+        let rhs = key.strip_prefix("-p")?;
+        if rhs.is_empty() {
+            return None;
+        }
+        let looks_secret = rhs
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        if !takes_attached_p && !looks_secret {
+            return None;
+        }
+        push_secret(secrets, rhs);
+        out.push_str("-p");
+        out.push_str(REDACTED);
+        Some(0)
     }
 
     fn try_redact_inline_quoted_flag(
@@ -3057,8 +3737,9 @@ mod arg_redaction {
         after_key: &str,
         canaries: &[&str],
         out: &mut String,
+        secrets: &mut Option<&mut Vec<String>>,
     ) -> Option<usize> {
-        if !matches!(key, "-H" | "-u")
+        if !matches!(key, "-H" | "-u" | "-U" | "-p" | "-b")
             || !(after_key.starts_with('"') || after_key.starts_with('\''))
         {
             return None;
@@ -3069,10 +3750,15 @@ mod arg_redaction {
         }
         let val_slice = after_key.get(..val_end).unwrap_or("");
         let (inner, quote) = strip_matching_quotes(val_slice);
-        let redacted = if key == "-H" {
-            redact_header_argument(inner, canaries)
-        } else {
-            redact_user_credential_arg(inner, canaries)
+        let redacted = match key {
+            "-H" => redact_header_argument(inner, canaries, secrets),
+            "-u" | "-U" => redact_user_credential_arg(inner, canaries, secrets),
+            "-b" => redact_cookie_arg(inner, canaries, secrets),
+            "-p" => {
+                push_secret(secrets, inner);
+                REDACTED.to_owned()
+            }
+            _ => return None,
         };
         out.push_str(key);
         wrap_optional_quotes(out, quote, &redacted);
@@ -3084,6 +3770,7 @@ mod arg_redaction {
         after_key: &str,
         canaries: &[&str],
         out: &mut String,
+        secrets: &mut Option<&mut Vec<String>>,
     ) -> Option<usize> {
         let first_ws = after_key.chars().next().filter(char::is_ascii_whitespace)?;
         let ws_len = after_key
@@ -3098,14 +3785,17 @@ mod arg_redaction {
         let val_slice = after_ws.get(..val_end).unwrap_or("");
         let (inner, quote) = strip_matching_quotes(val_slice);
         let redacted = if is_two_arg_secret_flag(key) {
+            push_secret(secrets, inner);
             out.push_str(key);
             out.push_str(after_key.get(..ws_len).unwrap_or(" "));
-            out.push_str(REDACTED);
+            wrap_optional_quotes(out, quote, REDACTED);
             return Some(ws_len + val_end);
         } else if is_header_flag(key) {
-            redact_header_argument(inner, canaries)
+            redact_header_argument(inner, canaries, secrets)
         } else if is_user_flag(key) {
-            redact_user_credential_arg(inner, canaries)
+            redact_user_credential_arg(inner, canaries, secrets)
+        } else if is_cookie_flag(key) {
+            redact_cookie_arg(inner, canaries, secrets)
         } else {
             return None;
         };
@@ -3115,12 +3805,94 @@ mod arg_redaction {
         Some(ws_len + val_end)
     }
 
-    fn redact_inline_kv_and_flags(input: &str, canaries: &[&str]) -> String {
+    fn try_redact_inline_json_kv(
+        slice: &str,
+        out: &mut String,
+        secrets: &mut Option<&mut Vec<String>>,
+    ) -> Option<usize> {
+        let (open_tok, close_tok) = if slice.starts_with("\\\"") {
+            ("\\\"", "\\\"")
+        } else if slice.starts_with("\\'") {
+            ("\\'", "\\'")
+        } else if slice.starts_with('"') {
+            ("\"", "\"")
+        } else if slice.starts_with('\'') {
+            ("'", "'")
+        } else {
+            return None;
+        };
+        let after_open = slice.get(open_tok.len()..)?;
+        let key_end = after_open.find(close_tok)?;
+        if key_end == 0 || key_end > 64 {
+            return None;
+        }
+        let key = after_open.get(..key_end)?;
+        if !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !is_sensitive_kv_key(key)
+        {
+            return None;
+        }
+        let after_key = after_open.get(key_end + close_tok.len()..)?;
+        let ws1_len = after_key.len() - after_key.trim_start_matches(' ').len();
+        let after_ws1 = after_key.get(ws1_len..)?;
+        let after_colon = after_ws1.strip_prefix(':')?;
+        let ws2_len = after_colon.len() - after_colon.trim_start_matches(' ').len();
+        let val_start = after_colon.get(ws2_len..)?;
+
+        let (val_consumed, val_replacement) =
+            if val_start.starts_with("\\\"") || val_start.starts_with("\\'") {
+                let vq = val_start.get(..2)?;
+                let inner_rest = val_start.get(2..)?;
+                let close_pos = inner_rest.find(vq)?;
+                let inner = inner_rest.get(..close_pos)?;
+                push_secret(secrets, inner);
+                (2 + close_pos + 2, format!("{vq}{REDACTED}{vq}"))
+            } else if val_start.starts_with('"') || val_start.starts_with('\'') {
+                let vq = val_start.chars().next()?;
+                let val_end = find_kv_value_end(val_start);
+                let slice_q = val_start.get(..val_end)?;
+                let (inner, _) = strip_matching_quotes(slice_q);
+                push_secret(secrets, inner);
+                (val_end, format!("{vq}{REDACTED}{vq}"))
+            } else if val_start.starts_with(REDACTED) {
+                (REDACTED.len(), REDACTED.to_owned())
+            } else {
+                let val_end = val_start
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | ';'))
+                    .unwrap_or(val_start.len());
+                if val_end == 0 {
+                    return None;
+                }
+                let raw_val = val_start.get(..val_end)?;
+                if matches!(raw_val, "null" | "true" | "false") {
+                    return None;
+                }
+                push_secret(secrets, raw_val);
+                (val_end, REDACTED.to_owned())
+            };
+
+        let prefix_len = open_tok.len() + key_end + close_tok.len() + ws1_len + 1 + ws2_len;
+        out.push_str(slice.get(..prefix_len)?);
+        out.push_str(&val_replacement);
+        Some(prefix_len + val_consumed)
+    }
+
+    fn redact_inline_kv_and_flags(
+        input: &str,
+        canaries: &[&str],
+        secrets: &mut Option<&mut Vec<String>>,
+    ) -> String {
         let mut out = String::with_capacity(input.len());
         let mut i = 0;
         while let Some(slice) = input.get(i..) {
             if slice.is_empty() {
                 break;
+            }
+            if let Some(consumed) = try_redact_inline_json_kv(slice, &mut out, secrets) {
+                i += consumed;
+                continue;
             }
             let prev = input.get(..i).and_then(|head| head.chars().next_back());
             let valid_start =
@@ -3138,31 +3910,38 @@ mod arg_redaction {
                     if let Some(after_eq) = after_key.strip_prefix('=')
                         && !after_eq.is_empty()
                         && let Some(consumed) =
-                            try_redact_inline_eq(key, after_eq, canaries, &mut out)
+                            try_redact_inline_eq(key, after_eq, canaries, &mut out, secrets)
+                    {
+                        i += key_len + consumed;
+                        continue;
+                    }
+                    if let Some(consumed) = try_redact_inline_attached_header(
+                        key, after_key, canaries, &mut out, secrets,
+                    ) {
+                        i += key_len + consumed;
+                        continue;
+                    }
+                    if let Some(consumed) =
+                        try_redact_inline_attached_user(key, after_key, &mut out, secrets)
+                    {
+                        i += key_len + consumed;
+                        continue;
+                    }
+                    let takes_attached_p = current_segment_takes_attached_p(&out);
+                    if let Some(consumed) =
+                        try_redact_inline_attached_p(key, takes_attached_p, &mut out, secrets)
                     {
                         i += key_len + consumed;
                         continue;
                     }
                     if let Some(consumed) =
-                        try_redact_inline_attached_header(key, after_key, canaries, &mut out)
+                        try_redact_inline_quoted_flag(key, after_key, canaries, &mut out, secrets)
                     {
                         i += key_len + consumed;
                         continue;
                     }
                     if let Some(consumed) =
-                        try_redact_inline_attached_user(key, after_key, &mut out)
-                    {
-                        i += key_len + consumed;
-                        continue;
-                    }
-                    if let Some(consumed) =
-                        try_redact_inline_quoted_flag(key, after_key, canaries, &mut out)
-                    {
-                        i += key_len + consumed;
-                        continue;
-                    }
-                    if let Some(consumed) =
-                        try_redact_inline_ws_flag(key, after_key, canaries, &mut out)
+                        try_redact_inline_ws_flag(key, after_key, canaries, &mut out, secrets)
                     {
                         i += key_len + consumed;
                         continue;
@@ -3178,7 +3957,7 @@ mod arg_redaction {
         out
     }
 
-    fn redact_auth_schemes(input: &str) -> String {
+    fn redact_auth_schemes(input: &str, secrets: &mut Option<&mut Vec<String>>) -> String {
         let mut out = String::with_capacity(input.len());
         let mut i = 0;
         while let Some(slice) = input.get(i..) {
@@ -3201,13 +3980,20 @@ mod arg_redaction {
                     if lower.starts_with(scheme) {
                         let matched_scheme = slice.get(..scheme.len()).unwrap_or(scheme);
                         let after = slice.get(scheme.len()..).unwrap_or("");
-                        let token_end = after
-                            .find(|c: char| {
-                                c.is_whitespace()
-                                    || matches!(c, '"' | '\'' | ';' | ',' | ')' | '}' | '>')
-                            })
-                            .unwrap_or(after.len());
+                        let token_end = if after.starts_with(REDACTED) {
+                            REDACTED.len()
+                        } else {
+                            after
+                                .find(|c: char| {
+                                    c.is_whitespace()
+                                        || matches!(c, '"' | '\'' | ';' | ',' | ')' | '}' | '>')
+                                })
+                                .unwrap_or(after.len())
+                        };
                         if token_end > 0 {
+                            if let Some(tok) = after.get(..token_end) {
+                                push_secret(secrets, tok);
+                            }
                             out.push_str(matched_scheme);
                             out.push_str(REDACTED);
                             matched_len = scheme.len() + token_end;
@@ -3262,7 +4048,7 @@ mod arg_redaction {
         "eyJ",
     ];
 
-    fn redact_prefixed_tokens(input: &str) -> String {
+    fn redact_prefixed_tokens(input: &str, secrets: &mut Option<&mut Vec<String>>) -> String {
         let mut out = String::with_capacity(input.len());
         let mut i = 0;
         while let Some(slice) = input.get(i..) {
@@ -3283,6 +4069,9 @@ mod arg_redaction {
                     })
                     .unwrap_or(slice.len());
                 if token_end > prefix.len() {
+                    if let Some(tok) = slice.get(..token_end) {
+                        push_secret(secrets, tok);
+                    }
                     out.push_str(REDACTED);
                     i += token_end;
                     continue;
@@ -3323,6 +4112,22 @@ pub fn redact_sensitive_cli_arguments_with_canaries(
     canaries: &[String],
 ) -> Vec<String> {
     arg_redaction::redact_arguments(arguments, canaries)
+}
+
+/// Extrait les valeurs sensibles reconnues depuis une ligne de commande terminal afin d'alimenter
+/// le rédacteur mémoire du `LogSpool` sans les persister en base.
+#[must_use]
+pub fn extract_sensitive_cli_values(arguments: &[String]) -> Vec<String> {
+    arg_redaction::extract_sensitive_cli_values(arguments)
+}
+
+/// Extrait les valeurs sensibles reconnues depuis les variables d'environnement explicites d'un
+/// profil terminal afin d'alimenter le rédacteur mémoire du `LogSpool`.
+#[must_use]
+pub fn extract_sensitive_env_values<'a>(
+    variables: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    arg_redaction::extract_sensitive_env_values(variables)
 }
 
 #[cfg(test)]
@@ -3404,6 +4209,11 @@ mod w3b_arg_redaction_tests {
             "curl -uinlineuser:inline_pass_eee -H\"Authorization: Bearer inline_bearer_fff\" https://example.com".to_owned(),
         ];
         let redacted = redact_sensitive_cli_arguments_with_canaries(&args, &[]);
+        let re_redacted = redact_sensitive_cli_arguments_with_canaries(&redacted, &[]);
+        assert_eq!(
+            re_redacted, redacted,
+            "redaction must be strictly idempotent across all 30 forms"
+        );
         for secret in [
             "header_secret_111",
             "tok_secret_222",
@@ -3444,5 +4254,224 @@ mod w3b_arg_redaction_tests {
             redacted[26],
             "curl -uinlineuser:[REDACTED] -H\"Authorization: Bearer [REDACTED]\" https://example.com"
         );
+    }
+
+    fn build_thirty_canary_forms(
+        canary: &dyn Fn(&str) -> String,
+    ) -> Vec<(&'static str, Vec<String>)> {
+        let mut forms = build_canary_forms_a01_to_a15(canary);
+        forms.extend(build_canary_forms_a16_to_a30(canary));
+        forms
+    }
+
+    fn build_canary_forms_a01_to_a15(
+        canary: &dyn Fn(&str) -> String,
+    ) -> Vec<(&'static str, Vec<String>)> {
+        vec![
+            (
+                "A01",
+                vec![
+                    "-H".into(),
+                    format!("Authorization: Bearer {}", canary("A01")),
+                ],
+            ),
+            (
+                "A02",
+                vec!["--header".into(), format!("X-Api-Key: {}", canary("A02"))],
+            ),
+            ("A03", vec!["-u".into(), format!("alice:{}", canary("A03"))]),
+            ("A04", vec!["-p".into(), canary("A04")]),
+            ("A05", vec![format!("-p{}", canary("A05"))]),
+            ("A06", vec!["--api_key".into(), canary("A06")]),
+            ("A07", vec![format!("--api-key={}", canary("A07"))]),
+            (
+                "A08",
+                vec![
+                    "-c".into(),
+                    format!(
+                        "curl -H \"Authorization: Bearer {}\" https://example.invalid/",
+                        canary("A08")
+                    ),
+                ],
+            ),
+            (
+                "A09",
+                vec![format!("-HAuthorization: Bearer {}", canary("A09"))],
+            ),
+            ("A10", vec![format!("--password={}", canary("A10"))]),
+            ("A11", vec![format!("-ualice:{}", canary("A11"))]),
+            (
+                "A12",
+                vec![format!("https://alice:{}@example.invalid/p", canary("A12"))],
+            ),
+            ("A13", vec!["--passphrase".into(), canary("A13")]),
+            (
+                "A14",
+                vec!["-H".into(), format!("X-Custom-Auth: {}", canary("A14"))],
+            ),
+            (
+                "A15",
+                vec![
+                    "-c".into(),
+                    format!("export PGPASSWORD={}; psql", canary("A15")),
+                ],
+            ),
+        ]
+    }
+
+    fn build_canary_forms_a16_to_a30(
+        canary: &dyn Fn(&str) -> String,
+    ) -> Vec<(&'static str, Vec<String>)> {
+        vec![
+            (
+                "A16",
+                vec![
+                    "-d".into(),
+                    format!("{{\"password\":\"{}\"}}", canary("A16")),
+                ],
+            ),
+            (
+                "A17",
+                vec![
+                    "--data-urlencode".into(),
+                    format!("client_secret={}", canary("A17")),
+                ],
+            ),
+            (
+                "A18",
+                vec!["-c".into(), format!("mysql -p{} -u root", canary("A18"))],
+            ),
+            ("A19", vec!["--oauth2-bearer".into(), canary("A19")]),
+            (
+                "A20",
+                vec!["--proxy-user".into(), format!("bob:{}", canary("A20"))],
+            ),
+            (
+                "A21",
+                vec!["-b".into(), format!("session={}", canary("A21"))],
+            ),
+            (
+                "A22",
+                vec!["-e".into(), format!("SECRET_KEY={}", canary("A22"))],
+            ),
+            (
+                "A23",
+                vec![format!("--header=Authorization: Bearer {}", canary("A23"))],
+            ),
+            (
+                "A24",
+                vec![
+                    "-H".into(),
+                    format!("authorization:Bearer {}", canary("A24")),
+                ],
+            ),
+            (
+                "A25",
+                vec![
+                    "-c".into(),
+                    format!("sshpass -p {} ssh host", canary("A25")),
+                ],
+            ),
+            (
+                "A26",
+                vec![
+                    "-c".into(),
+                    format!("curl -u alice:{} https://example.invalid/", canary("A26")),
+                ],
+            ),
+            ("A27", vec!["--token".into(), canary("A27")]),
+            (
+                "A28",
+                vec!["-c".into(), format!("TOKEN={} ./run", canary("A28"))],
+            ),
+            (
+                "A29",
+                vec![
+                    "-c".into(),
+                    format!(
+                        "curl --header \"X-Api-Key: {}\" https://example.invalid/",
+                        canary("A29")
+                    ),
+                ],
+            ),
+            ("A30", vec![canary("A30")]),
+        ]
+    }
+
+    #[test]
+    fn redacts_all_thirty_canary_argument_forms_a01_to_a30_preserving_benign() {
+        let canary = |tag: &str| format!("CANARI-02-{tag}-99aabbccddee");
+        let forms = build_thirty_canary_forms(&canary);
+
+        let mut args = Vec::new();
+        for (_, form_args) in &forms {
+            args.extend(form_args.iter().cloned());
+        }
+        // Append benign arguments that MUST remain intact across all existing contracts
+        let benign = vec![
+            "--exact".to_owned(),
+            "literal; not a shell".to_owned(),
+            "-u".to_owned(),
+            "bob".to_owned(),
+            "20".to_owned(),
+            "ready".to_owned(),
+            "reattach_scenarios::terminal_worker_entrypoint".to_owned(),
+            "terminal-ready\n".to_owned(),
+            "-H".to_owned(),
+            "Content-Type: application/json".to_owned(),
+            "-c".to_owned(),
+            "find . -print".to_owned(),
+            "-b".to_owned(),
+            "/tmp/cookies.txt".to_owned(),
+            "00000000-0000-4000-8000-000000000001".to_owned(),
+        ];
+        let benign_start = args.len();
+        args.extend(benign.iter().cloned());
+
+        // Must redact all 30 forms with ZERO pre-registered external canaries
+        let redacted = redact_sensitive_cli_arguments_with_canaries(&args, &[]);
+        let re_redacted = redact_sensitive_cli_arguments_with_canaries(&redacted, &[]);
+        assert_eq!(
+            re_redacted, redacted,
+            "redaction must be strictly idempotent across all 30 forms"
+        );
+        for (id, _) in &forms {
+            let needle = canary(id);
+            assert!(
+                !redacted.iter().any(|item| item.contains(&needle)),
+                "form {id} leaked raw canary '{needle}' into redacted SQLite args: {redacted:?}"
+            );
+        }
+        for (idx, expected) in benign.iter().enumerate() {
+            assert_eq!(
+                &redacted[benign_start + idx],
+                expected,
+                "benign arg {expected:?} must be preserved"
+            );
+        }
+
+        let extracted = extract_sensitive_cli_values(&args);
+        for (id, _) in &forms {
+            let needle = canary(id);
+            assert!(
+                extracted.iter().any(|item| item == &needle),
+                "form {id} raw secret '{needle}' missing from extract_sensitive_cli_values: {extracted:?}"
+            );
+        }
+        for safe in [
+            "--exact",
+            "literal; not a shell",
+            "bob",
+            "ready",
+            "Content-Type: application/json",
+            "find . -print",
+            "/tmp/cookies.txt",
+            "00000000-0000-4000-8000-000000000001",
+        ] {
+            assert!(
+                !extracted.iter().any(|item| item == safe),
+                "benign value '{safe}' must not be extracted as canary"
+            );
+        }
     }
 }
