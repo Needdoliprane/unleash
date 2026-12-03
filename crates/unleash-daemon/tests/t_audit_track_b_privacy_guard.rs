@@ -1534,6 +1534,59 @@ async fn track_b_a04_106_deny_terminal_approval_retires_allocation_and_releases_
         };
 
         let aid: ActionId = aid_s.parse().unwrap();
+        // Send Deny with bad expected_revision on first iteration -> must fail without mutating DB or leaking prep pin!
+        if idx == 1 {
+            let bad_deny = client
+                .send_command(&CommandEnvelope {
+                    protocol_version: ProtocolVersion,
+                    request_id: RequestId::from_u128(cmd_n + 50),
+                    command_id: CommandId::from_u128(cmd_n + 50),
+                    authority_generation: auth,
+                    actor_ref: None,
+                    project_id: Some(project),
+                    aggregate_id: aid.as_uuid(),
+                    expected_revision: Revision::new(u64::try_from(rev).unwrap() + 99),
+                    command_type: "ResolveActionApproval".into(),
+                    payload: obj(json!({
+                        "action_id": aid,
+                        "approval_scope": scope,
+                        "payload_digest": dig,
+                        "decision": "deny",
+                        "reason": "stale revision deny"
+                    })),
+                })
+                .await;
+            assert!(
+                bad_deny.is_err(),
+                "ResolveActionApproval(Deny) with bad expected_revision must fail"
+            );
+            let db = Connection::open_with_flags(
+                data.path().join("unleash-authority.db"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let (a_st, t_st, held_pins): (String, String, i64) = db
+                .query_row(
+                    "SELECT a.state, t.state,
+                            (SELECT COUNT(*) FROM object_pins
+                             WHERE owner_kind = 'terminal_disposition_observation'
+                               AND state IN ('held', 'reconciling'))
+                     FROM actions a JOIN terminal_allocations t ON t.action_id = a.action_id
+                     WHERE a.action_id = ?1",
+                    [aid.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (a_st.as_str(), t_st.as_str()),
+                ("approval_required", "allocated")
+            );
+            assert_eq!(
+                held_pins, 0,
+                "failed Deny must release temporary disposition pin"
+            );
+        }
+
         let rcpt = client
             .send_command(&CommandEnvelope {
                 protocol_version: ProtocolVersion,
@@ -1562,16 +1615,24 @@ async fn track_b_a04_106_deny_terminal_approval_retires_allocation_and_releases_
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
-        let t_state: String = db
+        let (t_state, held_pins): (String, i64) = db
             .query_row(
-                "SELECT state FROM terminal_allocations WHERE terminal_id = ?1",
+                "SELECT t.state,
+                        (SELECT COUNT(*) FROM object_pins
+                         WHERE owner_kind = 'terminal_disposition_observation'
+                           AND state IN ('held', 'reconciling'))
+                 FROM terminal_allocations t WHERE t.terminal_id = ?1",
                 [tid.to_string()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         assert_eq!(
             t_state, "retired",
             "A04-106 violated: denied terminal_allocation {tid} stayed '{t_state}'"
+        );
+        assert_eq!(
+            held_pins, 0,
+            "A04-106: disposition pin must be released after single-TX Deny"
         );
         let held_count: i64 = db
             .query_row(
@@ -1758,6 +1819,81 @@ async fn track_b_a04_105_post_expiry_terminal_approval_rejects_clearly_terminate
     clock.advance_ms(30_000);
 
     let aid: ActionId = aid_s.parse().unwrap();
+    // 1. Expired Approve with WRONG expected_revision MUST return RevisionConflict and leave DB UNMUTATED!
+    let bad_rev_res = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(78),
+            command_id: CommandId::from_u128(78),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: aid.as_uuid(),
+            expected_revision: Revision::new(u64::try_from(rev).unwrap() + 42),
+            command_type: "ResolveActionApproval".into(),
+            payload: obj(json!({
+                "action_id": aid,
+                "approval_scope": scope,
+                "payload_digest": dig,
+                "decision": "approve",
+                "reason": "wrong revision after expiry"
+            })),
+        })
+        .await;
+    assert!(
+        matches!(
+            bad_rev_res,
+            Err(ClientError::Remote(ref err)) if err.code == ErrorCode::RevisionConflict
+        ),
+        "expired Approve with wrong expected_revision must fail with RevisionConflict, got: {bad_rev_res:?}"
+    );
+    // 2. Expired Approve with WRONG approval_scope MUST fail ContractViolation without mutating DB!
+    let bad_scope_res = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(79),
+            command_id: CommandId::from_u128(79),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: aid.as_uuid(),
+            expected_revision: Revision::new(u64::try_from(rev).unwrap()),
+            command_type: "ResolveActionApproval".into(),
+            payload: obj(json!({
+                "action_id": aid,
+                "approval_scope": "wrong:scope:mismatch",
+                "payload_digest": dig,
+                "decision": "approve",
+                "reason": "wrong scope after expiry"
+            })),
+        })
+        .await;
+    assert!(
+        bad_scope_res.is_err(),
+        "expired Approve with wrong approval_scope must fail: {bad_scope_res:?}"
+    );
+    {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (a_st, t_st, held): (String, String, i64) = db
+            .query_row(
+                "SELECT a.state, t.state, (SELECT COUNT(*) FROM capacity_reservations WHERE state = 'held')
+                 FROM actions a JOIN terminal_allocations t ON t.action_id = a.action_id WHERE a.action_id = ?1",
+                [aid.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (a_st.as_str(), t_st.as_str(), held),
+            ("approval_required", "allocated", 3),
+            "invalid expired Approve requests must NOT mutate action/allocation/capacity before CAS/contract checks"
+        );
+    }
+
+    // 3. Valid CAS + scope + digest after expiry rejects StaleEpoch AND triggers cleanup!
     let late_approve_res = client
         .send_command(&CommandEnvelope {
             protocol_version: ProtocolVersion,
@@ -1781,8 +1917,11 @@ async fn track_b_a04_105_post_expiry_terminal_approval_rejects_clearly_terminate
 
     // A04-105: late approval MUST NOT return Completed + leave action stuck in `authorized`!
     assert!(
-        late_approve_res.is_err(),
-        "A04-105 violated: late ResolveActionApproval(Approve) succeeded instead of explicit refusal: {late_approve_res:?}"
+        matches!(
+            late_approve_res,
+            Err(ClientError::Remote(ref err)) if err.reason_code == Some(ReasonCode::StaleEpoch)
+        ),
+        "A04-105 violated: late ResolveActionApproval(Approve) must return StaleEpoch, got: {late_approve_res:?}"
     );
 
     let db = Connection::open_with_flags(
@@ -1849,4 +1988,286 @@ async fn track_b_a04_105_post_expiry_terminal_approval_rejects_clearly_terminate
     assert_eq!(rcpt2.state, ReceiptState::Accepted);
 
     handle.shutdown_graceful("105 done").await.unwrap();
+}
+
+#[tokio::test]
+async fn track_b_a04_105_expired_renewal_approval_rejects_stale_and_disposes_pending_renewal() {
+    let rdv = local_test_dir("tb-105-ren-rdv").unwrap();
+    fs::set_permissions(rdv.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("tb-105-ren-data").unwrap();
+    let proj_root = data.path().join("project");
+    fs::create_dir(&proj_root).unwrap();
+
+    let clock = Arc::new(ManualClock::new(1_760_000_000_000));
+    let guard = MockHttpGuard::start(MockDecision::Allow).await;
+    let project = ProjectId::from_u128(0xB511);
+    let mission = MissionId::from_u128(0xB512);
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        allow_loopback_http_guard: true,
+        store_overrides: StoreOverrides {
+            clock: Some(Arc::clone(&clock) as Arc<_>),
+            ..StoreOverrides::default()
+        },
+        terminal_host_launcher: Arc::new(TrackBHostLauncher {
+            executable: find_packaged_host_executable(),
+            spawned_pids: Arc::new(Mutex::new(Vec::new())),
+        }),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon expected");
+    };
+    let mut client = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "tb-105-ren",
+    ))
+    .await
+    .unwrap();
+    let auth = client.hello().authority_generation;
+
+    setup_terminal_env(&mut client, auth, project, mission, &proj_root, 2, 5_000).await;
+
+    client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(60),
+            command_id: CommandId::from_u128(60),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: auth.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "ConfigureGuard".into(),
+            payload: obj(json!({"config": {
+                "config_id": "default",
+                "guard_mode": "guard_required",
+                "endpoint": guard.addr,
+                "transport": "https_tls",
+                "secret_ref_id": null,
+                "evaluate_timeout_ms": 2000,
+                "health_check_interval_s": 30,
+                "decision_cache_max_age_s": 0,
+                "fallback_policy_ref": null,
+                "guard_mapping_profile": "unleash.guard_mapping.approval_v1",
+                "reason": "renewal approval expiry test"
+            }})),
+        })
+        .await
+        .unwrap();
+
+    // Launch a live terminal under Allow.
+    let tid = TerminalId::from_u128(0xB513);
+    client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(70),
+            command_id: CommandId::from_u128(70),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: tid.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "AcquireTerminal".into(),
+            payload: obj(json!({
+                "mission_id": mission,
+                "invocation_id": null,
+                "purpose_key": "renewal-expiry",
+                "reuse_policy": "reuse_compatible",
+                "scope_id": project.to_string(),
+                "scope_revision": 2,
+                "worktree_id": null,
+                "cwd": ".",
+                "program": "/bin/sh",
+                "arguments": ["-c", "sleep 30"],
+                "environment_profile_id": "audit-term",
+                "pty": {"rows": 24, "cols": 80},
+                "readiness": {"kind": "process_started", "timeout_ms": 2_000}
+            })),
+        })
+        .await
+        .unwrap();
+
+    let sess_dl = Instant::now() + Duration::from_secs(10);
+    let (run_uuid, lease_id, fence, ctrl_rev) = loop {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let row: Option<(String, String, i64, i64)> = db
+            .query_row(
+                "SELECT p.process_run_uuid, s.lease_id, l.fence, s.control_revision
+                 FROM terminal_sessions s
+                 JOIN processes p ON p.process_id = s.process_id
+                 JOIN resource_leases l ON l.lease_id = s.lease_id
+                 WHERE s.terminal_id = ?1 AND s.state = 'ready' AND p.state = 'live'",
+                [tid.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok();
+        if let Some((ru, lid, f, cr)) = row {
+            break (ru, lid, f, cr);
+        }
+        assert!(
+            Instant::now() < sess_dl,
+            "live terminal session did not appear"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // RequireApproval for ResizeTerminal -> wait until ResizeTerminal hits approval_required.
+    *guard.decision.lock().unwrap() = MockDecision::RequireApproval {
+        scope: uuid::Uuid::from_u128(0xB510_1000).to_string(),
+    };
+    let resize_cmd = CommandId::from_u128(75);
+    client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(75),
+            command_id: resize_cmd,
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: tid.as_uuid(),
+            expected_revision: Revision::new(u64::try_from(ctrl_rev).unwrap()),
+            command_type: "ResizeTerminal".into(),
+            payload: obj(json!({
+                "terminal_id": tid,
+                "process_run_uuid": run_uuid,
+                "lease_id": lease_id,
+                "fence": fence,
+                "rows": 35,
+                "cols": 110
+            })),
+        })
+        .await
+        .unwrap();
+
+    let renew_dl = Instant::now() + Duration::from_secs(5);
+    let (aid_s, scope, dig, rev) = loop {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let row: Option<(String, String, Option<String>, String, i64)> = db
+            .query_row(
+                "SELECT a.action_id, a.state, a.approval_scope, a.payload_hash, a.revision
+                 FROM terminal_renewal_intents r JOIN actions a ON a.action_id = r.action_id
+                 WHERE r.command_id = ?1",
+                [resize_cmd.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .ok();
+        if let Some((aid, st, Some(sc), d, rv)) = row
+            && st == "approval_required"
+        {
+            break (aid, sc, d, rv);
+        }
+        assert!(Instant::now() < renew_dl);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // Advance clock past session lease expiry!
+    clock.advance_ms(30_000);
+
+    let aid: ActionId = aid_s.parse().unwrap();
+    // 1. Bad expected_revision after expiry -> RevisionConflict, renewal stays prepared + unmutated.
+    let bad_rev_res = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(76),
+            command_id: CommandId::from_u128(76),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: aid.as_uuid(),
+            expected_revision: Revision::new(u64::try_from(rev).unwrap() + 10),
+            command_type: "ResolveActionApproval".into(),
+            payload: obj(json!({
+                "action_id": aid,
+                "approval_scope": scope,
+                "payload_digest": dig,
+                "decision": "approve",
+                "reason": "wrong rev renewal"
+            })),
+        })
+        .await;
+    assert!(matches!(
+        bad_rev_res,
+        Err(ClientError::Remote(ref err)) if err.code == ErrorCode::RevisionConflict
+    ));
+    {
+        let db = Connection::open_with_flags(
+            data.path().join("unleash-authority.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (a_st, ref_ev): (String, Option<String>) = db
+            .query_row(
+                "SELECT a.state, r.refusal_event_id FROM terminal_renewal_intents r JOIN actions a ON a.action_id = r.action_id WHERE r.action_id = ?1",
+                [aid.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(a_st, "approval_required");
+        assert!(ref_ev.is_none());
+    }
+
+    // 2. Valid Approve after expiry -> StaleEpoch AND cancels action + disposes pending renewal intent!
+    let stale_res = client
+        .send_command(&CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(77),
+            command_id: CommandId::from_u128(77),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: aid.as_uuid(),
+            expected_revision: Revision::new(u64::try_from(rev).unwrap()),
+            command_type: "ResolveActionApproval".into(),
+            payload: obj(json!({
+                "action_id": aid,
+                "approval_scope": scope,
+                "payload_digest": dig,
+                "decision": "approve",
+                "reason": "late renewal approve"
+            })),
+        })
+        .await;
+    assert!(
+        matches!(
+            stale_res,
+            Err(ClientError::Remote(ref err)) if err.reason_code == Some(ReasonCode::StaleEpoch)
+        ),
+        "expired renewal Approve must fail with StaleEpoch, got: {stale_res:?}"
+    );
+
+    let db = Connection::open_with_flags(
+        data.path().join("unleash-authority.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (a_state, ref_ev, disp_id): (String, Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT a.state, r.refusal_event_id, r.dispatch_id
+             FROM terminal_renewal_intents r JOIN actions a ON a.action_id = r.action_id
+             WHERE r.action_id = ?1",
+            [aid.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(a_state, "cancelled");
+    assert!(
+        ref_ev.is_some(),
+        "expired pending renewal approval must set refusal_event_id after StaleEpoch"
+    );
+    assert!(disp_id.is_none());
+
+    handle.shutdown_graceful("105 renewal done").await.unwrap();
 }

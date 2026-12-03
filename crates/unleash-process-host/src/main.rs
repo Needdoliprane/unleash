@@ -51,18 +51,32 @@ fn run() -> Result<(), ProcessHostError> {
         ));
     }
 
-    let raw = Zeroizing::new(
-        read_private_file_to_string(&bootstrap_path)?.ok_or_else(|| {
-            ProcessHostError::InvalidArgument {
-                reason: format!("fichier bootstrap absent : '{}'", bootstrap_path.display()),
-            }
-        })?,
-    );
-    // Contrat courant obligatoire : un bootstrap incomplet est refusé ici, avant toute session,
-    // tout manifeste, tout socket et tout enfant (`REQ-TERM-009`).
-    let spec = HostBootstrapSpec::decode(raw.as_bytes())?;
-    drop(raw);
+    if !meta.file_type().is_file() {
+        return Err(ProcessHostError::InvalidArgument {
+            reason: format!(
+                "fichier bootstrap régulier exigé : '{}'",
+                bootstrap_path.display()
+            ),
+        });
+    }
+
+    // Contrat courant obligatoire : un bootstrap incomplet ou malformé est refusé ici, avant
+    // toute session, tout manifeste, tout socket et tout enfant (`REQ-TERM-009`), et zéroïsé +
+    // supprimé du disque même si le décodage échoue (`A02-001`).
+    let spec_res = match read_private_file_to_string(&bootstrap_path) {
+        Ok(Some(contents)) => {
+            let raw = Zeroizing::new(contents);
+            let decoded = HostBootstrapSpec::decode(raw.as_bytes());
+            drop(raw);
+            decoded
+        }
+        Ok(None) => Err(ProcessHostError::InvalidArgument {
+            reason: format!("fichier bootstrap absent : '{}'", bootstrap_path.display()),
+        }),
+        Err(err) => Err(ProcessHostError::Platform(err)),
+    };
     scrub_and_remove_bootstrap(&bootstrap_path);
+    let spec = spec_res?;
 
     // S'isoler dans sa propre session pour survivre à la mort brutale (SIGKILL) du daemon parent.
     // Ignore EPERM si le parent a déjà appelé setsid() dans pre_exec.

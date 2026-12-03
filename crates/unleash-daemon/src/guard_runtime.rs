@@ -179,13 +179,31 @@ pub(crate) fn register_canary_file(
     terminal_id: TerminalId,
     path: PathBuf,
 ) {
+    register_canary_file_for_daemon(state.daemon_instance_id, terminal_id, path);
+}
+
+pub(crate) fn register_canary_file_for_daemon(
+    daemon_id: DaemonInstanceId,
+    terminal_id: TerminalId,
+    path: PathBuf,
+) {
     let mut map = states_lock();
-    let entry = map.entry(state.daemon_instance_id).or_default();
+    let entry = map.entry(daemon_id).or_default();
     if let Some(prev) = entry.terminal_canary_files.insert(terminal_id, path)
         && Some(&prev) != entry.terminal_canary_files.get(&terminal_id)
     {
         secure_remove_canary_file(&prev);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn has_canary_file_for_daemon(
+    daemon_id: DaemonInstanceId,
+    terminal_id: TerminalId,
+) -> bool {
+    states_lock()
+        .get(&daemon_id)
+        .is_some_and(|e| e.terminal_canary_files.contains_key(&terminal_id))
 }
 
 /// Removes and scrubs any volatile raw arguments or `canaries.secret` file bound to `terminal_id`.
@@ -196,7 +214,7 @@ pub(crate) fn cleanup_terminal_session_secrets(
     cleanup_terminal_session_secrets_for_daemon(state.daemon_instance_id, terminal_id);
 }
 
-fn cleanup_terminal_session_secrets_for_daemon(
+pub(crate) fn cleanup_terminal_session_secrets_for_daemon(
     daemon_id: DaemonInstanceId,
     terminal_id: TerminalId,
 ) {
@@ -242,9 +260,9 @@ pub(crate) async fn cleanup_denied_action_secrets(
     }
 }
 
-/// Disposes any pending pre-dispatch intent bound to a human-denied `action_id`
-/// (both `terminal_renewal_intents` and initial undispatched `terminal_allocations`, releasing its lease
-/// and three capacity reservations atomically — `A04-106`) so the pool is never leaked or wedged.
+/// Idempotent fallback disposition for any pending pre-dispatch intent bound to a denied
+/// `action_id` (already executed atomically inside `tx_resolve_action_approval(Deny)` for IPC
+/// calls; completes retirement if a direct store `commit_command` caller did not pre-stage CAS proof).
 pub(crate) async fn dispose_denied_action_intent(
     state: &Arc<DaemonRuntimeState>,
     action_id: ActionId,

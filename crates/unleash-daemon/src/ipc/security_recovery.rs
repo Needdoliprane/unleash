@@ -3896,28 +3896,66 @@ fn resolve_action_project_conn(
     Ok(Ok(entity_proj))
 }
 
-async fn reject_if_terminal_lease_expired_before_approval(
+async fn cleanup_expired_terminal_approval_after_stale_epoch(
     state: &Arc<DaemonRuntimeState>,
     action_id: ActionId,
-    cid: CommandId,
-) -> Result<(), IpcError> {
-    let store_exp = Arc::clone(&state.store);
-    let expired_tid = tokio::task::spawn_blocking(move || {
-        store_exp.expire_terminal_approval_if_lease_expired(action_id)
+) {
+    let store_alloc = Arc::clone(&state.store);
+    if let Ok(Ok(Some(tid))) = tokio::task::spawn_blocking(move || {
+        store_alloc.expire_terminal_approval_if_lease_expired(action_id)
     })
     .await
-    .map_err(|_| internal_ipc_error("Vérification échéance approbation interrompue", Some(cid)))?
-    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
-    if let Some(tid) = expired_tid {
+    {
         crate::guard_runtime::cleanup_terminal_session_secrets(state, tid);
-        return Err(store_error_to_ipc_error(
-            &StoreError::StaleFence {
-                message: "Le bail du terminal a expiré avant l'approbation ; l'action a été annulée et la capacité libérée".to_owned(),
-            },
-            Some(cid),
-        ));
     }
-    Ok(())
+
+    let store_renewal = Arc::clone(&state.store);
+    if let Ok(Ok(Some(cursor))) = tokio::task::spawn_blocking(move || {
+        store_renewal.expire_terminal_renewal_if_lease_expired(action_id)
+    })
+    .await
+    {
+        crate::ipc::publish_committed_events_ordered(
+            state,
+            cursor.stream_id,
+            cursor.sequence.as_u64(),
+            1,
+            &[],
+        )
+        .await;
+    }
+}
+
+async fn prepare_denial_disposition_if_needed(
+    state: &Arc<DaemonRuntimeState>,
+    action_id: ActionId,
+    decision: ApprovalDecision,
+    cid: CommandId,
+) -> Result<Option<unleash_store::PreparedObjectHandle>, IpcError> {
+    if decision != ApprovalDecision::Deny {
+        return Ok(None);
+    }
+    let store_prep = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        store_prep.prepare_undispatched_terminal_disposition_for_denial(action_id)
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Préparation disposition terminal interrompue", Some(cid)))?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))
+}
+
+async fn release_unused_denial_pin(
+    state: &Arc<DaemonRuntimeState>,
+    prep_disposition: Option<unleash_store::PreparedObjectHandle>,
+) {
+    if let Some(unused_pin) = prep_disposition {
+        // No-op when `tx_resolve_action_approval(Deny)` consumed the pin; releases it on failure or replay.
+        let store_rel = Arc::clone(&state.store);
+        let _ = tokio::task::spawn_blocking(move || {
+            store_rel.release_unused_disposition_pin(unused_pin)
+        })
+        .await;
+    }
 }
 
 async fn handle_resolve_action_approval(
@@ -3971,9 +4009,8 @@ async fn handle_resolve_action_approval(
         }
     };
 
-    if decision == ApprovalDecision::Approve {
-        reject_if_terminal_lease_expired_before_approval(state, aid, cid).await?;
-    }
+    // Pre-stage CAS proof handle only (no business state mutation before CAS/scope/digest check).
+    let prep_disposition = prepare_denial_disposition_if_needed(state, aid, decision, cid).await?;
 
     let prepared = simple_prepared_command(
         session,
@@ -3994,20 +4031,15 @@ async fn handle_resolve_action_approval(
         },
         Vec::new(),
     );
-    let receipt = match run_prepared_command(state, session, prepared).await {
+    let cmd_result = run_prepared_command(state, session, prepared).await;
+    release_unused_denial_pin(state, prep_disposition).await;
+    let receipt = match cmd_result {
         Ok(rcpt) => rcpt,
         Err(ipc_err) => {
             if decision == ApprovalDecision::Approve
                 && ipc_err.reason_code == Some(ReasonCode::StaleEpoch)
             {
-                let store_exp = Arc::clone(&state.store);
-                if let Ok(Ok(Some(tid))) = tokio::task::spawn_blocking(move || {
-                    store_exp.expire_terminal_approval_if_lease_expired(aid)
-                })
-                .await
-                {
-                    crate::guard_runtime::cleanup_terminal_session_secrets(state, tid);
-                }
+                cleanup_expired_terminal_approval_after_stale_epoch(state, aid).await;
             }
             return Err(ipc_err);
         }

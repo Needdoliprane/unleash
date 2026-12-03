@@ -878,6 +878,14 @@ pub(crate) fn tx_resolve_action_outcome(
     Ok(Revision::new(u64::try_from(next_rev).unwrap_or(1)))
 }
 
+struct RenewalLeaseCheck {
+    state: String,
+    dispatch_id: Option<String>,
+    refusal_event_id: Option<String>,
+    expires_at_ms: Option<i64>,
+    lease_state: Option<String>,
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -952,43 +960,61 @@ pub(crate) fn tx_resolve_action_approval(
     }
 
     if decision == ApprovalDecision::Approve {
-        let expired_terminal_lease: Option<(i64, String)> = tx
+        let expired_terminal_lease: Option<(String, Option<String>, i64, String)> = tx
             .query_row(
-                "SELECT l.expires_at_ms, l.state
+                "SELECT t.state, t.dispatch_id, l.expires_at_ms, l.state
                  FROM terminal_allocations t
                  JOIN resource_leases l ON l.lease_id = t.lease_id
                  WHERE t.action_id = ?1",
                 [action_id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(StoreError::from_rusqlite)?;
-        if let Some((expires_at_ms, lease_state)) = expired_terminal_lease
-            && (expires_at_ms <= now_ms.as_i64() || lease_state != "held")
+        if let Some((alloc_state, alloc_dispatch, expires_at_ms, lease_state)) =
+            expired_terminal_lease
+            && (alloc_state != "allocated"
+                || alloc_dispatch.is_some()
+                || expires_at_ms <= now_ms.as_i64()
+                || lease_state != "held")
         {
             return Err(StoreError::StaleFence {
                 message: "bail du terminal expiré ou déjà libéré avant approbation".to_owned(),
             });
         }
-        let expired_renewal_lease: Option<(i64, String)> = tx
+        let expired_renewal_lease: Option<RenewalLeaseCheck> = tx
             .query_row(
-                "SELECT l.expires_at_ms, l.state
+                "SELECT r.state, r.dispatch_id, r.refusal_event_id, l.expires_at_ms, l.state
                  FROM terminal_renewal_intents r
-                 JOIN terminal_sessions s ON s.terminal_id = r.terminal_id
-                 JOIN resource_leases l ON l.lease_id = s.lease_id
+                 LEFT JOIN terminal_sessions s ON s.terminal_id = r.terminal_id
+                 LEFT JOIN resource_leases l ON l.lease_id = s.lease_id
                  WHERE r.action_id = ?1",
                 [action_id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(RenewalLeaseCheck {
+                        state: r.get(0)?,
+                        dispatch_id: r.get(1)?,
+                        refusal_event_id: r.get(2)?,
+                        expires_at_ms: r.get(3)?,
+                        lease_state: r.get(4)?,
+                    })
+                },
             )
             .optional()
             .map_err(StoreError::from_rusqlite)?;
-        if let Some((expires_at_ms, lease_state)) = expired_renewal_lease
-            && (expires_at_ms <= now_ms.as_i64() || lease_state != "held")
-        {
-            return Err(StoreError::StaleFence {
-                message: "bail de session terminal expiré avant approbation de renouvellement"
-                    .to_owned(),
-            });
+        if let Some(check) = expired_renewal_lease {
+            let lease_valid = matches!(check.lease_state.as_deref(), Some("held"))
+                && check.expires_at_ms.is_some_and(|exp| exp > now_ms.as_i64());
+            if check.state != "prepared"
+                || check.dispatch_id.is_some()
+                || check.refusal_event_id.is_some()
+                || !lease_valid
+            {
+                return Err(StoreError::StaleFence {
+                    message: "bail de session terminal expiré avant approbation de renouvellement"
+                        .to_owned(),
+                });
+            }
         }
     }
 
@@ -1039,6 +1065,19 @@ pub(crate) fn tx_resolve_action_approval(
         ],
     )
     .map_err(StoreError::from_rusqlite)?;
+
+    if decision == ApprovalDecision::Deny {
+        crate::terminal_allocations::tx_retire_undispatched_allocation_on_denial(
+            tx,
+            id_gen,
+            now_ms,
+            action_id,
+            "human_approval_denied",
+        )?;
+        crate::terminal_allocations::tx_refuse_terminal_renewal_on_denial(
+            tx, id_gen, now_ms, action_id,
+        )?;
+    }
 
     let project_id = proj_id_s
         .as_deref()

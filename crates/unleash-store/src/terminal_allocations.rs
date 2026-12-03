@@ -492,9 +492,255 @@ impl crate::UnleashStore {
             true,
         )
     }
+
+    /// Prépare de façon non-mutante (CAS + pin `held` uniquement) la preuve de disposition
+    /// d'une allocation de terminal jamais dispatchée avant l'exécution atomique de
+    /// `ResolveActionApproval(Deny)`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la lecture ou l'écriture CAS préparatoire échoue.
+    pub fn prepare_undispatched_terminal_disposition_for_denial(
+        &self,
+        action_id: ActionId,
+    ) -> Result<Option<crate::PreparedObjectHandle>, StoreError> {
+        prepare_undispatched_disposition_proof(self, action_id, "human_approval_denied", false)
+    }
+
+    /// Libère un pin de préparation CAS resté inutilisé après échec ou rejeu de
+    /// `ResolveActionApproval(Deny)`.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la transaction `SQLite` échoue.
+    pub fn release_unused_disposition_pin(
+        &self,
+        prepared: crate::PreparedObjectHandle,
+    ) -> Result<(), StoreError> {
+        self.execute_in_writer_tx(crate::WriteCriticality::Normal, move |tx, now| {
+            tx.execute(
+                "UPDATE object_pins SET state = 'released', released_at_ms = ?2
+                 WHERE pin_id = ?1 AND state IN ('held', 'reconciling')",
+                params![prepared.pin_id, now.as_i64()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Refuses and unblocks a prepared undispatched `terminal_renewal_intents` row when its session
+    /// lease expired before human approval (`StaleEpoch`), cancelling the awaiting action.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la lecture ou la transition transactionnelle échoue.
+    pub fn expire_terminal_renewal_if_lease_expired(
+        &self,
+        action_id: ActionId,
+    ) -> Result<Option<unleash_protocol::EventCursor>, StoreError> {
+        let config = self.config().clone();
+        self.execute_in_writer_tx(crate::WriteCriticality::Normal, move |tx, now| {
+            let d = read_daemon_state_conn(tx)?;
+            let Some(record) = terminal_renewal::read_renewal_conn(tx, action_id)? else {
+                return Ok(None);
+            };
+            let c = &record.context;
+            if !is_prepared_undispatched_renewal_for_incarnation(tx, &d, &record)? {
+                return Ok(None);
+            }
+            let lease_row: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT l.expires_at_ms, l.state
+                     FROM terminal_sessions s
+                     JOIN resource_leases l ON l.lease_id = s.lease_id
+                     WHERE s.terminal_id = ?1",
+                    [c.terminal_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if lease_row
+                .as_ref()
+                .is_some_and(|(exp, st)| st == "held" && *exp > now.as_i64())
+            {
+                return Ok(None);
+            }
+            if matches!(
+                record.broker_action_state,
+                Some(
+                    ActionState::Prepared
+                        | ActionState::Authorizing
+                        | ActionState::ApprovalRequired
+                        | ActionState::Authorized
+                )
+            ) {
+                let changed = tx.execute(
+                    "UPDATE actions SET state='cancelled',authorization_ref=NULL,revision=revision+1,updated_at_ms=?2
+                     WHERE action_id=?1 AND state IN ('prepared','authorizing','approval_required','authorized')
+                       AND authority_generation=?3 AND daemon_epoch=?4 AND control_principal_id=?5
+                       AND EXISTS(SELECT 1 FROM broker_intents i WHERE i.action_id=actions.action_id
+                                  AND json_extract(i.intent_json,'$.payload_digest')=?6)",
+                    params![
+                        c.action_id.to_string(),
+                        now.as_i64(),
+                        c.authority_generation.to_string(),
+                        integer(c.daemon_epoch.as_u64())?,
+                        c.principal_id.as_str(),
+                        record.context_digest.to_string(),
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(invalid(
+                        "terminal renewal lease expiry differs from its broker intention",
+                    ));
+                }
+            }
+            let cursor = refuse_prepared_renewal_tx(
+                tx,
+                &*config.id_generator,
+                &d,
+                now,
+                &record,
+                &config.consumer_version,
+            )?;
+            Ok(Some(cursor))
+        })
+    }
+}
+
+fn is_prepared_undispatched_renewal_for_incarnation(
+    tx: &Transaction<'_>,
+    d: &DaemonStateRow,
+    record: &terminal_renewal_types::TerminalRenewalRecord,
+) -> Result<bool, StoreError> {
+    let c = &record.context;
+    if c.authority_generation != d.authority_generation
+        || c.daemon_epoch != d.daemon_epoch
+        || c.daemon_boot_identity != d.boot_identity
+        || record.state != terminal_renewal_types::TerminalRenewalState::Prepared
+        || record.dispatch_id.is_some()
+        || record.broker_dispatch_id.is_some()
+    {
+        return Ok(false);
+    }
+    Ok(tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM broker_phase_records WHERE action_id=?1
+             AND (phase_key='dispatch' OR phase_key LIKE 'observation:%'))
+         AND NOT EXISTS(SELECT 1 FROM actions a WHERE a.action_id=?1 AND
+            (a.state NOT IN ('prepared','authorizing','approval_required','authorized','denied','cancelled')
+             OR a.control_principal_id IS NOT ?2 OR a.authority_generation!=?3 OR a.daemon_epoch!=?4
+             OR NOT EXISTS(SELECT 1 FROM broker_intents i WHERE i.action_id=a.action_id
+                           AND json_extract(i.intent_json,'$.payload_digest')=?5)))",
+        params![
+            c.action_id.to_string(),
+            c.principal_id.as_str(),
+            c.authority_generation.to_string(),
+            integer(c.daemon_epoch.as_u64())?,
+            record.context_digest.to_string(),
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+fn refuse_prepared_renewal_tx(
+    tx: &Transaction<'_>,
+    id_gen: &dyn unleash_domain::IdGeneratorPort,
+    d: &DaemonStateRow,
+    now: TimestampMs,
+    record: &terminal_renewal_types::TerminalRenewalRecord,
+    consumer_version: &str,
+) -> Result<unleash_protocol::EventCursor, StoreError> {
+    let c = &record.context;
+    let payload = json!({
+        "action_id": c.action_id,
+        "command_id": c.command_id,
+        "receipt_id": c.receipt_id,
+        "terminal_id": c.terminal_id,
+        "context_digest": record.context_digest,
+        "reason": terminal_renewal_refusal::RefusalReason::AuthorizationDenied,
+        "operation": if c.resize.is_some() { "resize" } else { "renewal" }
+    });
+    let payload_hash = canonical_sha256(&payload)?;
+    let event_id = id_gen.new_uuid().to_string();
+    let next_revision = integer(
+        record
+            .revision
+            .as_u64()
+            .checked_add(1)
+            .ok_or_else(|| invalid("terminal intention revision overflow"))?,
+    )?;
+    tx.execute(
+        "INSERT INTO events
+         (event_id, stream_id, aggregate_type, aggregate_id, aggregate_revision, event_ordinal,
+          event_type, schema_version, project_id, actor_ref, actor_id, occurred_at_ms,
+          recorded_at_ms, payload_json, payload_state, payload_hash, sensitivity, causation_kind,
+          causation_id, causation_receipt_id, correlation_id)
+         VALUES (?1, ?2, 'terminal_control_intent', ?3, ?11, 0,
+                 'TerminalControlDispatchRefused', 1, ?4, ?5, ?5, ?6, ?6,
+                 ?7, 'full', ?8, 'restricted', 'command', ?9, ?9, ?10)",
+        params![
+            event_id,
+            d.stream_id.to_string(),
+            c.action_id.to_string(),
+            c.project_id.to_string(),
+            c.actor_id.as_str(),
+            now.as_i64(),
+            serde_json::to_string(&payload)?,
+            payload_hash.to_string(),
+            c.receipt_id.to_string(),
+            c.terminal_id.to_string(),
+            next_revision,
+        ],
+    )?;
+    let sequence = u64::try_from(tx.last_insert_rowid())
+        .map_err(|_| invalid("terminal refusal event sequence invalid"))?;
+    tx.execute(
+        "INSERT INTO outbox
+         (event_id, destination, state, delivery_attempt, next_attempt_at_ms,
+          authority_generation, consumer_version, delivery_key, rearm_count)
+         VALUES (?1, 'clients', 'pending', 0, ?2, ?3, ?4, ?5, 0)",
+        params![
+            event_id,
+            now.as_i64(),
+            d.authority_generation.to_string(),
+            consumer_version,
+            format!("{event_id}:clients"),
+        ],
+    )?;
+    let changed = tx.execute(
+        "UPDATE terminal_renewal_intents SET refusal_event_id=?2,revision=revision+1
+         WHERE action_id=?1 AND state='prepared' AND revision=?3
+           AND refusal_event_id IS NULL AND dispatch_id IS NULL",
+        params![
+            c.action_id.to_string(),
+            event_id,
+            integer(record.revision.as_u64())?
+        ],
+    )?;
+    if changed != 1 {
+        return Err(invalid("terminal refusal lost its pending intention"));
+    }
+    Ok(unleash_protocol::EventCursor::new(
+        d.stream_id,
+        unleash_domain::Sequence::new(sequence),
+    ))
 }
 
 const DISPOSITION_PRODUCER_ID: &str = "system:terminal-disposition";
+
+fn undispatched_disposition_proof_bytes(
+    record: &TerminalAllocationRecord,
+    reason: &str,
+) -> Result<(Vec<u8>, Sha256Digest), StoreError> {
+    let proof = json!({
+        "schema_version": 1,
+        "kind": "undispatched_terminal_disposition",
+        "terminal_id": record.context.terminal_id,
+        "action_id": record.context.action_id,
+        "context_digest": record.context_digest,
+        "reason": reason,
+    });
+    let proof_bytes = unleash_protocol::canonicalize_to_vec(&proof)?;
+    let proof_hash = Sha256Digest::from_bytes(&proof_bytes);
+    Ok((proof_bytes, proof_hash))
+}
 
 fn dispose_undispatched_terminal_allocation_inner(
     store: &crate::UnleashStore,
@@ -513,7 +759,7 @@ fn dispose_undispatched_terminal_allocation_inner(
     store.execute_in_writer_tx(crate::WriteCriticality::Normal, move |tx, now| {
         tx_retire_undispatched_allocation(
             tx,
-            &cfg,
+            &*cfg.id_generator,
             now,
             action_id,
             &prepared,
@@ -558,16 +804,7 @@ fn prepare_undispatched_disposition_proof(
         }
     }
 
-    let proof = json!({
-        "schema_version": 1,
-        "kind": "undispatched_terminal_disposition",
-        "terminal_id": record.context.terminal_id,
-        "action_id": record.context.action_id,
-        "context_digest": record.context_digest,
-        "reason": reason,
-    });
-    let proof_bytes = unleash_protocol::canonicalize_to_vec(&proof)?;
-    let proof_hash = Sha256Digest::from_bytes(&proof_bytes);
+    let (proof_bytes, proof_hash) = undispatched_disposition_proof_bytes(&record, reason)?;
     let prepared = store.prepare_object(crate::PrepareObjectRequest {
         object_hash: proof_hash,
         byte_length: u64::try_from(proof_bytes.len()).unwrap_or(u64::MAX),
@@ -579,13 +816,115 @@ fn prepare_undispatched_disposition_proof(
     Ok(Some(prepared))
 }
 
+/// Retires an undispatched `terminal_allocations` row and releases its lease + 3 capacity holds
+/// in the exact same `SQLite` transaction as `ResolveActionApproval(Deny)` (`A04-106`).
+pub(crate) fn tx_retire_undispatched_allocation_on_denial(
+    tx: &Transaction<'_>,
+    id_gen: &dyn unleash_domain::IdGeneratorPort,
+    now: TimestampMs,
+    action_id: ActionId,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let Some(r) = for_action(tx, action_id)? else {
+        return Ok(());
+    };
+    if r.state != TerminalAllocationState::Allocated || r.dispatch_id.is_some() {
+        return Ok(());
+    }
+    let has_dispatch: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id = ?1)
+             OR EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id = ?1)",
+        [action_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if has_dispatch {
+        return Ok(());
+    }
+
+    let c = &r.context;
+    let (_, proof_hash) = undispatched_disposition_proof_bytes(&r, reason)?;
+    let prepared_pin: Option<(String, i64, String)> = tx
+        .query_row(
+            "SELECT p.pin_id, p.object_generation, o.relative_path
+             FROM object_pins p
+             JOIN object_records o ON o.object_hash = p.object_hash AND o.object_generation = p.object_generation
+             WHERE p.object_hash = ?1
+               AND p.pin_kind = 'preparation'
+               AND p.owner_kind = 'terminal_disposition_observation'
+               AND p.owner_id = ?2
+               AND p.state IN ('held', 'reconciling')
+               AND o.state IN ('prepared', 'live')
+             ORDER BY p.rowid DESC LIMIT 1",
+            params![proof_hash.as_prefixed_str(), c.terminal_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((pin_id, object_generation, relative_path)) = prepared_pin {
+        let prepared = crate::PreparedObjectHandle {
+            object_hash: proof_hash,
+            object_generation,
+            relative_path,
+            pin_id,
+            already_live: false,
+            is_physical_writer: false,
+        };
+        record_undispatched_disposition_evidence_tx(tx, id_gen, now, &r, &prepared, false, reason)?;
+    }
+
+    let lease_st: Option<String> = tx
+        .query_row(
+            "SELECT state FROM resource_leases WHERE lease_id = ?1",
+            [c.lease_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(ref st) = lease_st
+        && matches!(st.as_str(), "held" | "suspect" | "reconciling")
+    {
+        crate::leases::tx_release_lease(tx, c.lease_id)?;
+    }
+    release_held_terminal_reservations(tx, now, c)?;
+    Ok(())
+}
+
+/// Refuses a pending undispatched `terminal_renewal_intents` row inside the exact same `SQLite`
+/// transaction as `ResolveActionApproval(Deny)` so the terminal cannot remain wedged.
+pub(crate) fn tx_refuse_terminal_renewal_on_denial(
+    tx: &Transaction<'_>,
+    id_gen: &dyn unleash_domain::IdGeneratorPort,
+    now: TimestampMs,
+    action_id: ActionId,
+) -> Result<(), StoreError> {
+    let d = read_daemon_state_conn(tx)?;
+    let Some(record) = terminal_renewal::read_renewal_conn(tx, action_id)? else {
+        return Ok(());
+    };
+    if record.broker_action_state != Some(ActionState::Denied)
+        || !is_prepared_undispatched_renewal_for_incarnation(tx, &d, &record)?
+    {
+        return Ok(());
+    }
+    let consumer_version: String = tx
+        .query_row(
+            "SELECT consumer_version FROM outbox
+             WHERE consumer_version IS NOT NULL
+             ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| "0.1.0".to_owned());
+    let _ = refuse_prepared_renewal_tx(tx, id_gen, &d, now, &record, &consumer_version)?;
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Transaction atomique fermée de retrait d'une allocation de terminal jamais dispatchée"
 )]
 fn tx_retire_undispatched_allocation(
     tx: &Transaction<'_>,
-    cfg: &StoreConfig,
+    id_gen: &dyn unleash_domain::IdGeneratorPort,
     now: TimestampMs,
     action_id: ActionId,
     prepared: &crate::PreparedObjectHandle,
@@ -640,7 +979,7 @@ fn tx_retire_undispatched_allocation(
 
     record_undispatched_disposition_evidence_tx(
         tx,
-        cfg,
+        id_gen,
         now,
         &r,
         prepared,
@@ -659,7 +998,7 @@ fn tx_retire_undispatched_allocation(
 
 fn record_undispatched_disposition_evidence_tx(
     tx: &Transaction<'_>,
-    cfg: &StoreConfig,
+    id_gen: &dyn unleash_domain::IdGeneratorPort,
     now: TimestampMs,
     r: &TerminalAllocationRecord,
     prepared: &crate::PreparedObjectHandle,
@@ -677,7 +1016,7 @@ fn record_undispatched_disposition_evidence_tx(
     )?;
     crate::objects::tx_publish_object_reference(
         tx,
-        &*cfg.id_generator,
+        id_gen,
         now,
         &crate::PublishObjectReferenceRequest {
             pin_id: prepared.pin_id.clone(),
@@ -700,7 +1039,7 @@ fn record_undispatched_disposition_evidence_tx(
         )?;
     }
 
-    let evidence_id = cfg.id_generator.new_uuid().to_string();
+    let evidence_id = id_gen.new_uuid().to_string();
     tx.execute(
         "INSERT INTO terminal_disposition_observations
          (evidence_id, terminal_id, context_digest, observation_object_hash, dispatch_id)
@@ -2976,12 +3315,118 @@ mod arg_redaction {
                 collected.push(trimmed.to_owned());
             } else {
                 let mut per_val = Some(&mut collected);
-                let _ = redact_single_arg(v, &[], &mut per_val);
+                let _ = redact_single_arg(v, &[], None, &mut per_val);
             }
         }
         collected.sort();
         collected.dedup();
         collected
+    }
+
+    const PASSWORD_SHORT_P_COMMANDS: &[&str] = &[
+        "mysql",
+        "mariadb",
+        "mysqldump",
+        "mysqladmin",
+        "sshpass",
+        "redis-cli",
+        "mongo",
+        "mongosh",
+        "7z",
+        "7za",
+        "zip",
+        "unzip",
+        "sqlcmd",
+    ];
+
+    const BENIGN_SHORT_P_COMMANDS: &[&str] = &[
+        "mkdir",
+        "rmdir",
+        "cp",
+        "mv",
+        "install",
+        "ln",
+        "tar",
+        "rsync",
+        "cargo",
+        "npm",
+        "npx",
+        "yarn",
+        "pnpm",
+        "bun",
+        "pip",
+        "pip3",
+        "uv",
+        "pytest",
+        "poetry",
+        "git",
+        "hg",
+        "diff",
+        "patch",
+        "ps",
+        "pgrep",
+        "pkill",
+        "kill",
+        "lsof",
+        "strace",
+        "truss",
+        "gdb",
+        "lldb",
+        "nc",
+        "ncat",
+        "netcat",
+        "socat",
+        "ssh",
+        "sftp",
+        "scp",
+        "python",
+        "python3",
+        "node",
+        "uvicorn",
+        "gunicorn",
+        "docker",
+        "podman",
+        "kubectl",
+        "helm",
+        "terraform",
+        "grep",
+        "rg",
+        "find",
+        "env",
+    ];
+
+    fn takes_password_short_p(cmd: &str) -> bool {
+        PASSWORD_SHORT_P_COMMANDS.contains(&cmd)
+    }
+
+    fn takes_benign_short_p(cmd: &str) -> bool {
+        BENIGN_SHORT_P_COMMANDS.contains(&cmd)
+    }
+
+    fn current_argv_command(arguments: &[String], flag_idx: usize) -> Option<&str> {
+        let slice = arguments.get(..flag_idx)?;
+        for (i, word) in slice.iter().enumerate() {
+            let trimmed = word.trim_matches(|c| c == '"' || c == '\'');
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed,
+                    "env" | "sudo" | "command" | "exec" | "time" | "timeout"
+                )
+                || trimmed.contains('=')
+            {
+                continue;
+            }
+            if trimmed.starts_with('-') {
+                // Arguments starting with flags (`["--header=...", ..., "-p", ...]`) have no
+                // preceding binary name; avoid misclassifying later non-binary tokens as commands.
+                if i == 0 {
+                    return None;
+                }
+                continue;
+            }
+            return Some(trimmed.rsplit('/').next().unwrap_or(trimmed));
+        }
+        None
     }
 
     fn scan_or_redact_arguments_with_refs(
@@ -2997,15 +3442,16 @@ mod arg_redaction {
         let mut out = Vec::with_capacity(arguments.len());
         let mut idx = 0;
         while let Some(arg) = arguments.get(idx) {
-            if is_two_arg_secret_flag(arg)
-                && let Some(val) = arguments.get(idx.saturating_add(1))
-            {
+            let cmd_context = current_argv_command(arguments, idx);
+            if let Some(val) = arguments.get(idx.saturating_add(1)) {
                 let (inner, _) = strip_matching_quotes(val);
-                push_secret(&mut secrets, inner);
-                out.push(arg.clone());
-                out.push(REDACTED.to_owned());
-                idx = idx.saturating_add(2);
-                continue;
+                if should_redact_two_arg_secret_flag(arg, cmd_context, inner) {
+                    push_secret(&mut secrets, inner);
+                    out.push(arg.clone());
+                    out.push(REDACTED.to_owned());
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
             }
             if is_header_flag(arg)
                 && let Some(header_val) = arguments.get(idx.saturating_add(1))
@@ -3043,7 +3489,12 @@ mod arg_redaction {
                 idx = idx.saturating_add(2);
                 continue;
             }
-            out.push(redact_single_arg(arg, &sorted_canaries, &mut secrets));
+            out.push(redact_single_arg(
+                arg,
+                &sorted_canaries,
+                cmd_context,
+                &mut secrets,
+            ));
             idx = idx.saturating_add(1);
         }
         out
@@ -3069,9 +3520,73 @@ mod arg_redaction {
         arg == "-b" || arg.eq_ignore_ascii_case("--cookie")
     }
 
-    fn is_two_arg_secret_flag(arg: &str) -> bool {
-        if arg == "-p" {
+    fn is_port_mapping_like(inner: &str) -> bool {
+        inner.contains(':')
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
+    }
+
+    fn looks_like_attached_short_p_secret(inner: &str) -> bool {
+        if inner.is_empty() || inner == REDACTED || inner.contains(REDACTED) {
+            return false;
+        }
+        if inner.bytes().all(|b| b.is_ascii_digit()) || is_port_mapping_like(inner) {
+            return false;
+        }
+        if inner == "rint0" || inner.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+            return false;
+        }
+        true
+    }
+
+    fn should_redact_attached_p_arg(cmd_context: Option<&str>, rhs: &str) -> bool {
+        let (inner, quote) = strip_matching_quotes(rhs);
+        if inner.is_empty() || inner == REDACTED || inner.contains(REDACTED) {
+            return false;
+        }
+        if cmd_context.is_some_and(takes_password_short_p) {
             return true;
+        }
+        if cmd_context.is_some_and(takes_benign_short_p) {
+            return false;
+        }
+        quote.is_some() || looks_like_attached_short_p_secret(inner)
+    }
+
+    fn should_redact_separate_p_arg(cmd_context: Option<&str>, val: &str) -> bool {
+        let (inner, quote) = strip_matching_quotes(val.trim());
+        if inner.is_empty() || inner == REDACTED || inner.contains(REDACTED) {
+            return false;
+        }
+        if cmd_context.is_some_and(takes_password_short_p) {
+            return true;
+        }
+        if cmd_context.is_some_and(takes_benign_short_p) {
+            return false;
+        }
+        if quote.is_some() {
+            return true;
+        }
+        if inner.starts_with('-')
+            || inner.bytes().all(|b| b.is_ascii_digit())
+            || is_port_mapping_like(inner)
+            || matches!(inner, "." | "..")
+            || inner.contains('/')
+            || inner.contains('\\')
+        {
+            return false;
+        }
+        true
+    }
+
+    fn should_redact_two_arg_secret_flag(
+        arg: &str,
+        cmd_context: Option<&str>,
+        next_val: &str,
+    ) -> bool {
+        if arg == "-p" {
+            return should_redact_separate_p_arg(cmd_context, next_val);
         }
         let norm = arg.to_ascii_lowercase().replace('_', "-");
         matches!(
@@ -3181,7 +3696,7 @@ mod arg_redaction {
             push_secret(secrets, trimmed_rhs);
             return format!("{name}:{ws}{REDACTED}");
         }
-        redact_single_arg(raw, canaries, secrets)
+        redact_single_arg(raw, canaries, None, secrets)
     }
 
     fn redact_user_credential_arg(
@@ -3195,7 +3710,7 @@ mod arg_redaction {
             push_secret(secrets, pass);
             return format!("{user}:{REDACTED}");
         }
-        redact_single_arg(raw, canaries, secrets)
+        redact_single_arg(raw, canaries, None, secrets)
     }
 
     fn is_cookie_file_path_like(raw: &str) -> bool {
@@ -3231,7 +3746,7 @@ mod arg_redaction {
                         wrap_optional_quotes(&mut out_val, quote, REDACTED);
                         format!("{k}={out_val}")
                     } else {
-                        redact_single_arg(part, canaries, secrets)
+                        redact_single_arg(part, canaries, None, secrets)
                     }
                 })
                 .collect();
@@ -3244,7 +3759,7 @@ mod arg_redaction {
             wrap_optional_quotes(&mut out, quote, REDACTED);
             return out;
         }
-        redact_single_arg(raw, canaries, secrets)
+        redact_single_arg(raw, canaries, None, secrets)
     }
 
     fn is_sensitive_kv_key(key: &str) -> bool {
@@ -3346,6 +3861,7 @@ mod arg_redaction {
     fn redact_single_arg(
         raw: &str,
         canaries: &[&str],
+        cmd_context: Option<&str>,
         secrets: &mut Option<&mut Vec<String>>,
     ) -> String {
         if let Some(prefix) = raw.get(..9)
@@ -3416,7 +3932,7 @@ mod arg_redaction {
             return out;
         }
         if let Some(rhs) = raw.strip_prefix("-p")
-            && !rhs.is_empty()
+            && should_redact_attached_p_arg(cmd_context, rhs)
         {
             let (inner, _) = strip_matching_quotes(rhs);
             push_secret(secrets, inner);
@@ -3676,57 +4192,42 @@ mod arg_redaction {
         Some(1 + val_end)
     }
 
-    fn current_segment_takes_attached_p(head: &str) -> bool {
+    fn current_segment_command(head: &str) -> Option<&str> {
         let seg = head
             .rsplit([';', '|', '&', '(', '`', '\n'])
             .next()
             .unwrap_or(head);
         for word in seg.split_whitespace() {
-            if matches!(
-                word,
-                "env" | "sudo" | "command" | "exec" | "time" | "timeout"
-            ) || word.contains('=')
+            let trimmed = word.trim_matches(|c| c == '"' || c == '\'');
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed,
+                    "env" | "sudo" | "command" | "exec" | "time" | "timeout"
+                )
+                || trimmed.contains('=')
             {
                 continue;
             }
-            let base = word.rsplit('/').next().unwrap_or(word);
-            return matches!(
-                base,
-                "mysql"
-                    | "mariadb"
-                    | "mysqldump"
-                    | "mysqladmin"
-                    | "sshpass"
-                    | "redis-cli"
-                    | "mongo"
-                    | "mongosh"
-                    | "7z"
-                    | "7za"
-                    | "zip"
-                    | "unzip"
-                    | "sqlcmd"
-            );
+            if trimmed.starts_with('-') {
+                return None;
+            }
+            return Some(trimmed.rsplit('/').next().unwrap_or(trimmed));
         }
-        false
+        None
     }
 
     fn try_redact_inline_attached_p(
         key: &str,
-        takes_attached_p: bool,
+        cmd_context: Option<&str>,
         out: &mut String,
         secrets: &mut Option<&mut Vec<String>>,
     ) -> Option<usize> {
         let rhs = key.strip_prefix("-p")?;
-        if rhs.is_empty() {
+        if !should_redact_attached_p_arg(cmd_context, rhs) {
             return None;
         }
-        let looks_secret = rhs
-            .bytes()
-            .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-        if !takes_attached_p && !looks_secret {
-            return None;
-        }
-        push_secret(secrets, rhs);
+        let (inner, _) = strip_matching_quotes(rhs);
+        push_secret(secrets, inner);
         out.push_str("-p");
         out.push_str(REDACTED);
         Some(0)
@@ -3736,12 +4237,16 @@ mod arg_redaction {
         key: &str,
         after_key: &str,
         canaries: &[&str],
+        cmd_context: Option<&str>,
         out: &mut String,
         secrets: &mut Option<&mut Vec<String>>,
     ) -> Option<usize> {
         if !matches!(key, "-H" | "-u" | "-U" | "-p" | "-b")
             || !(after_key.starts_with('"') || after_key.starts_with('\''))
         {
+            return None;
+        }
+        if key == "-p" && cmd_context.is_some_and(takes_benign_short_p) {
             return None;
         }
         let val_end = find_kv_value_end(after_key);
@@ -3769,6 +4274,7 @@ mod arg_redaction {
         key: &str,
         after_key: &str,
         canaries: &[&str],
+        cmd_context: Option<&str>,
         out: &mut String,
         secrets: &mut Option<&mut Vec<String>>,
     ) -> Option<usize> {
@@ -3784,7 +4290,7 @@ mod arg_redaction {
         let val_end = find_kv_value_end(after_ws);
         let val_slice = after_ws.get(..val_end).unwrap_or("");
         let (inner, quote) = strip_matching_quotes(val_slice);
-        let redacted = if is_two_arg_secret_flag(key) {
+        let redacted = if should_redact_two_arg_secret_flag(key, cmd_context, inner) {
             push_secret(secrets, inner);
             out.push_str(key);
             out.push_str(after_key.get(..ws_len).unwrap_or(" "));
@@ -3927,22 +4433,32 @@ mod arg_redaction {
                         i += key_len + consumed;
                         continue;
                     }
-                    let takes_attached_p = current_segment_takes_attached_p(&out);
+                    let cmd_context = current_segment_command(&out).map(str::to_owned);
                     if let Some(consumed) =
-                        try_redact_inline_attached_p(key, takes_attached_p, &mut out, secrets)
+                        try_redact_inline_attached_p(key, cmd_context.as_deref(), &mut out, secrets)
                     {
                         i += key_len + consumed;
                         continue;
                     }
-                    if let Some(consumed) =
-                        try_redact_inline_quoted_flag(key, after_key, canaries, &mut out, secrets)
-                    {
+                    if let Some(consumed) = try_redact_inline_quoted_flag(
+                        key,
+                        after_key,
+                        canaries,
+                        cmd_context.as_deref(),
+                        &mut out,
+                        secrets,
+                    ) {
                         i += key_len + consumed;
                         continue;
                     }
-                    if let Some(consumed) =
-                        try_redact_inline_ws_flag(key, after_key, canaries, &mut out, secrets)
-                    {
+                    if let Some(consumed) = try_redact_inline_ws_flag(
+                        key,
+                        after_key,
+                        canaries,
+                        cmd_context.as_deref(),
+                        &mut out,
+                        secrets,
+                    ) {
                         i += key_len + consumed;
                         continue;
                     }
@@ -4473,5 +4989,55 @@ mod w3b_arg_redaction_tests {
                 "benign value '{safe}' must not be extracted as canary"
             );
         }
+    }
+
+    #[test]
+    fn preserves_benign_short_p_flags_and_values_without_canary_false_positives() {
+        let benign_cmds: &[&[&str]] = &[
+            &["mkdir", "-p", "build"],
+            &["-c", "mkdir -p build"],
+            &["/bin/mkdir", "-p", "target/out"],
+            &["cp", "-p", "source.txt", "dest.txt"],
+            &["find", ".", "-print"],
+            &["find", ".", "-print0"],
+            &["-c", "find . -print0"],
+            &["app", "-profile", "-port", "-path", "-p8080"],
+            &["-c", "server -p8080 --listen 0.0.0.0"],
+            &["nc", "-p", "8080", "127.0.0.1", "9000"],
+            &["cargo", "test", "-p", "unleash-store"],
+            &["docker", "run", "-p", "8080:80", "nginx"],
+            &["docker", "run", "-p8080:80", "nginx"],
+            &["ssh", "-p", "2222", "deploy@example.invalid"],
+        ];
+
+        for raw_slice in benign_cmds {
+            let args: Vec<String> = raw_slice.iter().map(|s| (*s).to_owned()).collect();
+            let redacted = redact_sensitive_cli_arguments_with_canaries(&args, &[]);
+            assert_eq!(
+                redacted, args,
+                "benign -p command must not be redacted: {args:?}"
+            );
+            let extracted = extract_sensitive_cli_values(&args);
+            assert!(
+                extracted.is_empty(),
+                "benign -p command must not produce log canaries: args={args:?}, extracted={extracted:?}"
+            );
+        }
+
+        // Mixed compound command: benign segment must stay untouched while password segment is redacted.
+        let mixed = vec![
+            "-c".to_owned(),
+            "mkdir -p build && mysql -pMyDbPass99 -u root && sshpass -p SshSecret42 ssh host"
+                .to_owned(),
+        ];
+        let mixed_redacted = redact_sensitive_cli_arguments_with_canaries(&mixed, &[]);
+        assert_eq!(
+            mixed_redacted[1],
+            "mkdir -p build && mysql -p[REDACTED] -u root && sshpass -p [REDACTED] ssh host"
+        );
+        let mixed_extracted = extract_sensitive_cli_values(&mixed);
+        assert!(mixed_extracted.contains(&"MyDbPass99".to_owned()));
+        assert!(mixed_extracted.contains(&"SshSecret42".to_owned()));
+        assert!(!mixed_extracted.contains(&"build".to_owned()));
     }
 }
