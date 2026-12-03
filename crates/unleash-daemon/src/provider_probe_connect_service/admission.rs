@@ -2,7 +2,7 @@
 
 use super::owner::{AdoptedFact, TransportOwner};
 use crate::broker_activity::BrokerActivityGuard;
-use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_execution};
+use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_probe_execution};
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -128,19 +128,6 @@ impl ConnectJournal {
                         .await;
                         return Ok(());
                     }
-                    AdmissionStep::Continue(cursor) => {
-                        consecutive_conflicts = 0;
-                        if let Some(cursor) = cursor {
-                            publish_committed_events_ordered(
-                                state,
-                                cursor.stream_id,
-                                cursor.sequence.as_u64(),
-                                1,
-                                &[],
-                            )
-                            .await;
-                        }
-                    }
                     AdmissionStep::RetryImmediately => {
                         // A concurrent admission-clock advance (e.g. a sibling connect
                         // probe releasing capacity) may produce no further wakeup if
@@ -190,7 +177,6 @@ impl ConnectJournal {
 enum AdmissionStep {
     AlreadyAdmitted,
     Admitted(EventCursor),
-    Continue(Option<EventCursor>),
     WaitForChange,
     RetryImmediately,
     RetryAfterBackoff,
@@ -199,6 +185,7 @@ enum AdmissionStep {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SnapshotStage {
     BeforeEligibilityRecord,
+    AfterEligibilityRecord,
     BeforeScheduleExecution,
 }
 
@@ -213,6 +200,16 @@ const fn is_transient_busy(error: &StoreError) -> bool {
             | StoreError::Backpressure { .. }
             | StoreError::ReadTimeout { .. }
     )
+}
+
+fn retry_busy_step<T>(
+    result: Result<T, StoreError>,
+) -> Result<Result<T, AdmissionStep>, StoreError> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(error) if is_transient_busy(&error) => Ok(Err(AdmissionStep::RetryAfterBackoff)),
+        Err(error) => Err(error),
+    }
 }
 
 async fn wait_for_retry_or_drain(
@@ -249,8 +246,14 @@ fn attempt_admission_inner(
         claim.validate_continuation(store, current)?;
         return Ok(AdmissionStep::AlreadyAdmitted);
     }
-    let pool = store.global_execution_pool_id()?;
-    let mut snapshot = store.execution_admission_snapshot(pool)?;
+    let pool = match retry_busy_step(store.global_execution_pool_id())? {
+        Ok(pool) => pool,
+        Err(step) => return Ok(step),
+    };
+    let mut snapshot = match retry_busy_step(store.execution_admission_snapshot(pool))? {
+        Ok(snapshot) => snapshot,
+        Err(step) => return Ok(step),
+    };
     let probe_id = claim.context().probe_id;
     let candidate = snapshot
         .queued
@@ -271,13 +274,12 @@ fn attempt_admission_inner(
     }
     let mut inputs = ExecutionSchedulingInputs::default();
     // Connect reserves no monetary amount or model call. Other producers must
-    // supply their own plans; they stay ineligible here unless their plan is
-    // known, rather than fabricated.
+    // supply their own plans; they keep their global rank without failing this probe.
     inputs
         .budgets
         .insert(AdmissionUnit::Probe(probe_id), vec![]);
     on_snapshot(store, SnapshotStage::BeforeScheduleExecution)?;
-    let outcome = match schedule_execution(store, pool, snapshot.token, inputs) {
+    let outcome = match schedule_probe_execution(store, pool, snapshot.token, probe_id, inputs) {
         Ok((outcome, _)) => outcome,
         // The unresolved-server bound is inside the same V008 transaction. Wait
         // for a durable change, never dispatch or synthesize another reservation.
@@ -316,9 +318,7 @@ fn attempt_admission_inner(
             *slot.lock().map_err(|_| unavailable())? = Some(continuation);
             Ok(AdmissionStep::Admitted(commit.event_cursor))
         }
-        AdmissionOutcome::Admitted(commit) => {
-            Ok(AdmissionStep::Continue(Some(commit.event_cursor)))
-        }
+        AdmissionOutcome::Admitted(_) => Err(unavailable()),
         AdmissionOutcome::Unchanged => Ok(AdmissionStep::WaitForChange),
     }
 }
@@ -333,10 +333,16 @@ fn record_probe_eligibility(
 ) -> Result<Option<AdmissionStep>, StoreError> {
     let probe_id = claim.context().probe_id;
     let doc_existed = eligibility_doc.lock().map_err(|_| unavailable())?.is_some();
-    let hash = ensure_eligibility_document(store, claim, eligibility_doc)?;
+    let hash = match retry_busy_step(ensure_eligibility_document(store, claim, eligibility_doc))? {
+        Ok(hash) => hash,
+        Err(step) => return Ok(Some(step)),
+    };
     if !doc_existed {
         // Publishing a brand-new eligibility object can advance `admission_source_clock`.
-        *snapshot = store.execution_admission_snapshot(pool)?;
+        *snapshot = match retry_busy_step(store.execution_admission_snapshot(pool))? {
+            Ok(snapshot) => snapshot,
+            Err(step) => return Ok(Some(step)),
+        };
     }
     let candidate = snapshot
         .queued
@@ -360,7 +366,21 @@ fn record_probe_eligibility(
         urgency: unleash_store::AdmissionUrgency::Ordinary,
     }) {
         Ok(()) => {
-            *snapshot = store.execution_admission_snapshot(pool)?;
+            on_snapshot(store, SnapshotStage::AfterEligibilityRecord)?;
+            *snapshot = match retry_busy_step(store.execution_admission_snapshot(pool))? {
+                Ok(snapshot) => snapshot,
+                Err(step) => return Ok(Some(step)),
+            };
+            let refreshed = snapshot
+                .queued
+                .iter()
+                .find(|row| row.unit == AdmissionUnit::Probe(probe_id))
+                .ok_or_else(unavailable)?;
+            if refreshed.eligibility_evidence.is_none() {
+                // Concurrent source_revision advance can invalidate the newly recorded binding;
+                // retry immediately instead of entering schedule_probe_execution while ineligible.
+                return Ok(Some(AdmissionStep::RetryImmediately));
+            }
             Ok(None)
         }
         Err(error) if is_transient_conflict(&error) => Ok(Some(AdmissionStep::RetryImmediately)),
@@ -596,22 +616,25 @@ fn closed_refusal(error: &StoreError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution_scheduler::schedule_execution;
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicBool, Ordering};
     use unleash_action_broker::AuthorizationEvaluation;
     use unleash_domain::{
         ActorId, AuthorityGeneration, AuthorizationEvaluationId, CommandId, DataLocality, Fence,
-        LineageFence, MicrosAmount, ProviderProbeId, ReceiptId, RequestId, TimestampMs,
+        InvocationId, LineageFence, MicrosAmount, ProviderProbeId, ReceiptId, RequestId,
+        TimestampMs,
     };
     use unleash_protocol::{
         CommandEnvelope, ProtocolVersion, ProviderTestLimits, ProviderTestPhase, ReceiptState,
         canonicalize_to_vec,
     };
     use unleash_store::{
-        AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
-        ExecutionPoolParams, PolicyIsolationMode, PolicyScopeKind, PrepareObjectRequest,
-        ProviderProbeMandateChange, ProviderProbeMandateIssue, ProviderProfileConfiguration,
-        ProviderProfilePreparation, PublishObjectReferenceRequest, StoreConfig,
+        AdmissionUrgency, AggregateKind, CallerAuthority, CallerRole, CommandMutation,
+        CommitCommandRequest, ExecutionPoolParams, PolicyIsolationMode, PolicyScopeKind,
+        PrepareObjectRequest, ProviderProbeMandateChange, ProviderProbeMandateIssue,
+        ProviderProfileConfiguration, ProviderProfilePreparation, PublishObjectReferenceRequest,
+        StoreConfig, WriteCriticality,
     };
     use unleash_testkit::local_test_dir;
     use uuid::Uuid;
@@ -897,6 +920,103 @@ mod tests {
         }
     }
 
+    fn live_eligibility_object_counts(store: &UnleashStore) -> (i64, i64) {
+        store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*), COUNT(DISTINCT object_hash)
+                     FROM object_references
+                     WHERE owner_kind = 'provider_probe_connect_eligibility'
+                       AND state = 'live'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap()
+    }
+
+    fn seed_eligible_control_invocation(
+        store: &UnleashStore,
+        pool: PoolId,
+        deadline: TimestampMs,
+    ) -> InvocationId {
+        store
+            .register_principal("admission-bench", "system", "test:admission-bench")
+            .unwrap();
+        let object = super::super::observation::publish_document(
+            store,
+            &json!({"kind": "mixed-queue-control"}),
+            "evidence",
+            "fixture",
+        )
+        .unwrap();
+        let daemon = store.daemon_state().unwrap();
+        let id = Uuid::from_u128(0xf012_cc01);
+        let project = Uuid::from_u128(0xf012_dd01);
+        let agent = Uuid::from_u128(0xf012_cc02).to_string();
+        let session = Uuid::from_u128(0xf012_cc03).to_string();
+        let manifest = Uuid::from_u128(0xf012_cc04).to_string();
+        let event = Uuid::from_u128(0xf012_cc05).to_string();
+        let inv_str = id.to_string();
+        let project_str = project.to_string();
+        let obj_str = object.to_string();
+        store
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                tx.execute(
+                    "INSERT INTO projects(project_id,name,weight,state,revision,created_at_ms) VALUES(?1,'mixed-fixture',1,'active',0,?2)",
+                    rusqlite::params![project_str, now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO agents(agent_id,level,project_id,state,revision) VALUES(?1,'N+1',?2,'eligible',0)",
+                    rusqlite::params![agent, project_str],
+                )?;
+                tx.execute(
+                    "INSERT INTO sessions(session_id,agent_id,revision,state,created_at_ms) VALUES(?1,?2,0,'open',?3)",
+                    rusqlite::params![session, agent, now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO context_manifests(manifest_id,session_id,base_session_revision,content_hash,schema_version,created_at_ms) VALUES(?1,?2,0,?3,1,?4)",
+                    rusqlite::params![manifest, session, obj_str, now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO effective_bundles(bundle_hash,schema_version,role_version_id,requested_model_profile_version_id,allowed_model_policy_hash,initial_context_manifest_id,scope_id,scope_revision,content_object_hash) VALUES(?1,1,'role','model',?2,?3,'fixture',0,?2)",
+                    rusqlite::params![inv_str, obj_str, manifest],
+                )?;
+                tx.execute(
+                    "INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,event_ordinal,event_type,schema_version,project_id,actor_ref,actor_id,occurred_at_ms,recorded_at_ms,payload_json,payload_state,payload_hash,sensitivity,causation_kind,causation_id,correlation_id) VALUES(?1,?2,'invocation',?3,1,0,'InvocationQueued',1,?4,'test:admission-bench','test:admission-bench',?5,?5,'{}','full',?6,'restricted','external',?1,?1)",
+                    rusqlite::params![event, daemon.stream_id.to_string(), inv_str, project_str, now.as_i64(), obj_str],
+                )?;
+                tx.execute(
+                    "INSERT INTO invocations(invocation_id,agent_id,session_id,trigger_event_id,effective_bundle_hash,context_manifest_id,state,admission_class,revision,created_at_ms) VALUES(?1,?2,?3,?4,?1,?5,'queued','control',0,?6)",
+                    rusqlite::params![inv_str, agent, session, event, manifest, now.as_i64()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let control_id = InvocationId::from_uuid(id);
+        let snapshot = store.execution_admission_snapshot(pool).unwrap();
+        let candidate = snapshot
+            .queued
+            .iter()
+            .find(|row| row.unit == AdmissionUnit::Invocation(control_id))
+            .unwrap();
+        store
+            .record_admission_eligibility(unleash_store::AdmissionEligibilityObservation {
+                evidence_id: store.config().id_generator.new_uuid(),
+                observer_principal_id: "admission-bench".into(),
+                object_hash: object,
+                unit: candidate.unit,
+                unit_revision: candidate.revision,
+                source_revision: snapshot.source_revision,
+                authority_generation: snapshot.authority_generation,
+                daemon_epoch: snapshot.daemon_epoch,
+                valid_until: deadline,
+                urgency: AdmissionUrgency::UrgentControl,
+            })
+            .unwrap();
+        control_id
+    }
+
     #[test]
     fn record_eligibility_returns_revision_conflict_on_stale_source_revision() {
         let fixture = setup_claimed_connect_probe("connect-stale-elig");
@@ -928,13 +1048,14 @@ mod tests {
                 authority_generation: stale.authority_generation,
                 daemon_epoch: stale.daemon_epoch,
                 valid_until: fixture.claim.context().deadline,
-                urgency: unleash_store::AdmissionUrgency::Ordinary,
+                urgency: AdmissionUrgency::Ordinary,
             })
             .unwrap_err();
         assert!(matches!(error, StoreError::RevisionConflict { .. }));
         let step = attempt_admission(&fixture.store, &fixture.claim, &slot, &doc).unwrap();
         assert!(matches!(step, AdmissionStep::Admitted(_)));
         assert!(slot.lock().unwrap().is_some());
+        assert_eq!(live_eligibility_object_counts(&fixture.store), (1, 1));
     }
 
     #[test]
@@ -960,15 +1081,52 @@ mod tests {
         .unwrap();
         assert_eq!(step, AdmissionStep::RetryImmediately);
         assert!(slot.lock().unwrap().is_none());
+        assert_eq!(live_eligibility_object_counts(&fixture.store), (1, 1));
 
         let next = attempt_admission(&fixture.store, &fixture.claim, &slot, &doc).unwrap();
         assert!(matches!(next, AdmissionStep::Admitted(_)));
         assert!(slot.lock().unwrap().is_some());
+        assert_eq!(live_eligibility_object_counts(&fixture.store), (1, 1));
         let expected_probe = ProviderProbeId::from_uuid(fixture.claim.context().probe_id.as_uuid());
         assert_eq!(
             slot.lock().unwrap().as_ref().unwrap().unit,
             AdmissionUnit::Probe(expected_probe)
         );
+    }
+
+    #[test]
+    fn record_probe_eligibility_retries_when_post_record_snapshot_loses_eligibility() {
+        let fixture = setup_claimed_connect_probe("connect-post-elig-toctou");
+        let slot = Mutex::new(None);
+        let doc = Mutex::new(None);
+        let injected = AtomicBool::new(false);
+        let step = attempt_admission_inner(
+            &fixture.store,
+            &fixture.claim,
+            &slot,
+            &doc,
+            |store, stage| {
+                if stage == SnapshotStage::AfterEligibilityRecord
+                    && !injected.swap(true, Ordering::SeqCst)
+                {
+                    store.register_principal(
+                        "concurrent:post-record",
+                        "user",
+                        "concurrent:post-record",
+                    )?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(step, AdmissionStep::RetryImmediately);
+        assert!(slot.lock().unwrap().is_none());
+        assert_eq!(live_eligibility_object_counts(&fixture.store), (1, 1));
+
+        let next = attempt_admission(&fixture.store, &fixture.claim, &slot, &doc).unwrap();
+        assert!(matches!(next, AdmissionStep::Admitted(_)));
+        assert!(slot.lock().unwrap().is_some());
+        assert_eq!(live_eligibility_object_counts(&fixture.store), (1, 1));
     }
 
     #[test]
@@ -998,9 +1156,67 @@ mod tests {
         .unwrap();
         assert_eq!(step, AdmissionStep::RetryImmediately);
         assert!(slot.lock().unwrap().is_none());
+        assert_eq!(live_eligibility_object_counts(&fixture.store), (1, 1));
 
         let next = attempt_admission(&fixture.store, &fixture.claim, &slot, &doc).unwrap();
         assert!(matches!(next, AdmissionStep::Admitted(_)));
         assert!(slot.lock().unwrap().is_some());
+        assert_eq!(live_eligibility_object_counts(&fixture.store), (1, 1));
+    }
+
+    #[test]
+    fn attempt_admission_waits_for_higher_priority_unit_in_mixed_queue() {
+        let fixture = setup_claimed_connect_probe("connect-mixed-queue");
+        let slot = Mutex::new(None);
+        let doc = Mutex::new(None);
+        // Publish the probe eligibility document before recording control eligibility
+        // so both units observe the same source_revision without invalidating control.
+        let _hash = ensure_eligibility_document(&fixture.store, &fixture.claim, &doc).unwrap();
+        let control_id = seed_eligible_control_invocation(
+            &fixture.store,
+            fixture.pool,
+            fixture.claim.context().deadline,
+        );
+
+        let step = attempt_admission(&fixture.store, &fixture.claim, &slot, &doc).unwrap();
+        assert_eq!(step, AdmissionStep::WaitForChange);
+        assert!(slot.lock().unwrap().is_none());
+        assert_eq!(live_eligibility_object_counts(&fixture.store), (1, 1));
+
+        let snapshot = fixture
+            .store
+            .execution_admission_snapshot(fixture.pool)
+            .unwrap();
+        assert!(snapshot.active.is_empty());
+        assert!(
+            snapshot
+                .queued
+                .iter()
+                .find(|row| row.unit == AdmissionUnit::Probe(fixture.claim.context().probe_id))
+                .unwrap()
+                .eligibility_evidence
+                .is_some()
+        );
+
+        let mut control_inputs = ExecutionSchedulingInputs::default();
+        control_inputs
+            .budgets
+            .insert(AdmissionUnit::Invocation(control_id), vec![]);
+        let (outcome, _) =
+            schedule_execution(&fixture.store, fixture.pool, snapshot.token, control_inputs)
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            AdmissionOutcome::Admitted(commit) if commit.unit == AdmissionUnit::Invocation(control_id)
+        ));
+
+        let next = attempt_admission(&fixture.store, &fixture.claim, &slot, &doc).unwrap();
+        assert!(matches!(next, AdmissionStep::Admitted(_)));
+        let continuation = slot.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            continuation.unit,
+            AdmissionUnit::Probe(fixture.claim.context().probe_id)
+        );
+        assert_eq!(live_eligibility_object_counts(&fixture.store), (1, 1));
     }
 }
