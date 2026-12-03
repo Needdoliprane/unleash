@@ -4,13 +4,20 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::UpdateError;
 use crate::manifest::parse_sha256_hex;
 use crate::verify::compute_file_sha256_streaming;
 
 const COPY_BUF_BYTES: usize = 64 * 1024;
+
+/// Borne minimale accordée au contrôle d'exécution post-échange d'un binaire.
+pub const MIN_EXEC_VERIFY_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Borne maximale accordée au contrôle d'exécution post-échange d'un binaire.
+pub const MAX_EXEC_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Reçu d'un échange atomique réussi et vérifié.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +258,85 @@ where
         ));
     }
     health_check(target_path)
+}
+
+/// Vérifie après échange atomique que `installed_path` est un fichier régulier non vide, conserve
+/// ses bits exécutables lorsque demandé, démarre réellement sous le noyau (capturant `ENOEXEC`,
+/// bibliothèques manquantes, format invalide) et termine avec succès sous un délai borné
+/// (avec `kill`/`wait` sur dépassement pour déclencher le rollback atomique).
+///
+/// # Errors
+/// Retourne une raison textuelle explicite dès qu'un contrôle post-échange échoue.
+pub fn verify_executable_post_swap(
+    installed_path: &Path,
+    require_executable: bool,
+    verify_args: &[&str],
+    timeout: Duration,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(installed_path)
+        .map_err(|err| format!("stat post-échange impossible : {err}"))?;
+    if !meta.file_type().is_file() {
+        return Err(String::from(
+            "la cible post-échange n'est pas un fichier régulier",
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(String::from("la cible post-échange est vide"));
+    }
+    #[cfg(unix)]
+    if require_executable {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return Err(String::from(
+                "les bits exécutables n'ont pas été préservés après échange",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_executable;
+
+    let mut child = Command::new(installed_path)
+        .args(verify_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("échec d'exécution post-échange : {err}"))?;
+
+    let bounded = timeout.clamp(MIN_EXEC_VERIFY_TIMEOUT, MAX_EXEC_VERIFY_TIMEOUT);
+    let deadline = Instant::now() + bounded;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "le contrôle post-échange a échoué avec le statut {status}"
+                ));
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "délai dépassé ({} ms) lors du contrôle exécutable post-échange",
+                        bounded.as_millis()
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "erreur d'attente du contrôle exécutable post-échange : {err}"
+                ));
+            }
+        }
+    }
 }
 
 /// Applique un échange atomique de `staged_path` vers `target_path` avec sauvegarde préalable,
@@ -592,5 +678,54 @@ mod tests {
         let err = apply_atomic_update(&target, &staged, &digest, |_| Ok(()))
             .expect_err("must refuse swap when orphan rollback exists");
         assert!(matches!(err, UpdateError::OrphanRollbackPresent { .. }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn verify_executable_post_swap_rolls_back_on_enoexec_and_timeout() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("unleash");
+        let old_script = b"#!/bin/sh\necho old-v0.1.0\nexit 0\n";
+        fs::write(&target, old_script).expect("write old");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod old");
+
+        // 1. Plain non-executable text (ENOEXEC) -> fails & rolls back, zero leftover backup
+        let staged_bad = dir.path().join("staged-bad");
+        let bad_bytes = b"not an executable binary";
+        let bad_sha = hex::encode(Sha256::digest(bad_bytes));
+        fs::write(&staged_bad, bad_bytes).expect("write bad");
+        let err_enoexec = apply_atomic_update(&target, &staged_bad, &bad_sha, |p| {
+            verify_executable_post_swap(p, true, &["--version"], Duration::from_secs(2))
+        })
+        .expect_err("ENOEXEC binary must rollback");
+        assert!(matches!(
+            err_enoexec,
+            UpdateError::PostSwapVerificationFailedRolledBack { .. }
+        ));
+        assert_eq!(fs::read(&target).expect("read restored"), old_script);
+
+        // 2. Hanging binary exceeds bounded timeout -> killed & rolled back fast
+        let staged_hang = dir.path().join("staged-hang");
+        let hang_bytes = b"#!/bin/sh\nsleep 30\n";
+        let hang_sha = hex::encode(Sha256::digest(hang_bytes));
+        fs::write(&staged_hang, hang_bytes).expect("write hang");
+        let started = Instant::now();
+        let err_timeout = apply_atomic_update(&target, &staged_hang, &hang_sha, |p| {
+            verify_executable_post_swap(p, true, &["--version"], Duration::from_millis(300))
+        })
+        .expect_err("hanging binary must timeout and rollback");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(matches!(
+            err_timeout,
+            UpdateError::PostSwapVerificationFailedRolledBack { .. }
+        ));
+        assert_eq!(fs::read(&target).expect("read restored"), old_script);
+        assert!(
+            inspect_orphan_rollbacks(&target)
+                .expect("orphans")
+                .is_empty()
+        );
     }
 }

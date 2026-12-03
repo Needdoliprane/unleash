@@ -20,8 +20,8 @@ use ts_rs::TS;
 use unleash_update::{
     DownloadConfig, ReleaseChannel, SignedReleaseManifest, TrustedPublicKey, UpdateError,
     UpdatePolicy, download_verified_artifact, enforce_update_policy, execute_signed_update,
-    inspect_orphan_rollbacks, validate_asset_url, verify_signed_manifest,
-    verify_signed_manifest_for_policy,
+    inspect_orphan_rollbacks, validate_asset_url, verify_executable_post_swap,
+    verify_signed_manifest, verify_signed_manifest_for_policy,
 };
 
 use crate::errors::GuiError;
@@ -80,6 +80,8 @@ pub struct GuiUpdaterPolicy {
     pub allow_insecure_loopback_http: bool,
     /// Délai réseau maximal par requête.
     pub timeout: Duration,
+    /// Argument passé au binaire installé lors de l'exécution de santé post-échange (`--version` par défaut).
+    pub verify_exec_arg: Option<String>,
 }
 
 impl GuiUpdaterPolicy {
@@ -119,6 +121,7 @@ impl GuiUpdaterPolicy {
             platform: current_platform_triple(),
             allow_insecure_loopback_http: false,
             timeout: Duration::from_millis(DEFAULT_GUI_UPDATE_TIMEOUT_MS),
+            verify_exec_arg: None,
         })
     }
 
@@ -234,6 +237,13 @@ impl GuiUpdaterPolicy {
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Configure l'argument d'exécution post-échange du binaire mis à jour (`--version` par défaut).
+    #[must_use]
+    pub fn with_verify_exec_arg(mut self, arg: impl Into<String>) -> Self {
+        self.verify_exec_arg = Some(arg.into());
         self
     }
 }
@@ -495,29 +505,11 @@ fn inspect_target_bin(target_path: &Path) -> Result<TargetInspection, UpdateErro
 fn verify_installed_binary_post_swap(
     installed_path: &Path,
     require_executable: bool,
+    verify_exec_arg: Option<&str>,
+    exec_timeout: Duration,
 ) -> Result<(), String> {
-    let meta = fs::symlink_metadata(installed_path)
-        .map_err(|err| format!("stat post-échange impossible : {err}"))?;
-    if !meta.file_type().is_file() {
-        return Err(String::from(
-            "la cible post-échange n'est pas un fichier régulier",
-        ));
-    }
-    if meta.len() == 0 {
-        return Err(String::from("la cible post-échange est vide"));
-    }
-    #[cfg(unix)]
-    if require_executable {
-        use std::os::unix::fs::PermissionsExt as _;
-        if (meta.permissions().mode() & 0o111) == 0 {
-            return Err(String::from(
-                "les bits exécutables n'ont pas été préservés après échange",
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = require_executable;
-    Ok(())
+    let arg = verify_exec_arg.unwrap_or("--version");
+    verify_executable_post_swap(installed_path, require_executable, &[arg], exec_timeout)
 }
 
 /// Vérifie la signature Ed25519 et la politique de mise à jour via `unleash-update` selon la
@@ -680,13 +672,21 @@ pub async fn apply_release_update(
     config.request_timeout = timeout;
 
     let require_exec = inspection.was_executable;
+    let verify_arg = host_policy.verify_exec_arg.clone();
     let receipt = execute_signed_update(
         &signed,
         &host_policy.trusted_keys,
         &policy,
         &config,
         &host_policy.target_bin,
-        move |installed_path| verify_installed_binary_post_swap(installed_path, require_exec),
+        move |installed_path| {
+            verify_installed_binary_post_swap(
+                installed_path,
+                require_exec,
+                verify_arg.as_deref(),
+                timeout,
+            )
+        },
     )
     .await?;
 
