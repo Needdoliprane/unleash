@@ -383,7 +383,14 @@ async fn read_pinned_run_from_tui(
     apply_backend_update(&mut state, update);
     handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&commands));
 
-    let update = next_tui_update(&mut updates, "GetRun").await;
+    let update = loop {
+        let candidate = next_tui_update(&mut updates, "GetRun").await;
+        if matches!(candidate, BackendUpdate::QueryAnswered { .. }) {
+            apply_backend_update(&mut state, candidate);
+            continue;
+        }
+        break candidate;
+    };
     let BackendUpdate::WorkflowDetail {
         result: Ok((version, mark)),
         ..

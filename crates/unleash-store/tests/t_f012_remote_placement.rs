@@ -469,6 +469,8 @@ fn native(
         outcome_digest: Sha256Digest::from_bytes(b"fixture native outcome"),
         observed_at_ms: bench.store.config().clock.now_ms(),
         usage,
+        terminal_kind: None,
+        reported_model: None,
     }
 }
 

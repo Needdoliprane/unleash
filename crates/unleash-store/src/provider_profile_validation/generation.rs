@@ -253,6 +253,8 @@ mod tests {
                 response_digest,
                 outcome_digest,
                 usage: None,
+                terminal_kind: None,
+                reported_model: None,
                 observed_at_ms: TimestampMs::new(5_000),
             };
             let event = json!({

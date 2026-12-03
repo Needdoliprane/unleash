@@ -37,6 +37,7 @@ use unleash_model_router::{
 use unleash_platform::{KeyringPort, UnavailableOsKeyring};
 use unleash_protocol::provider_probe::{
     REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE,
+    REMOTE_PROBE_RATE_LIMITED_UNMAPPED, is_remote_probe_refusal_reason,
 };
 use unleash_protocol::{CommandEnvelope, EventCursor, canonical_sha256};
 use unleash_store::{
@@ -597,12 +598,17 @@ fn project_generation_entry(
         (receipt.state, reason.as_str()),
         (
             ActionState::OutcomeUnknown,
-            OLLAMA_CHAT_OUTCOME_UNKNOWN | REMOTE_PROBE_OUTCOME_UNKNOWN
+            OLLAMA_CHAT_OUTCOME_UNKNOWN
+                | REMOTE_PROBE_OUTCOME_UNKNOWN
+                | REMOTE_PROBE_RATE_LIMITED_UNMAPPED
         ) | (
             ActionState::ObservedFailure,
             OLLAMA_CHAT_PERMIT_UNAVAILABLE | REMOTE_PROBE_PERMIT_UNAVAILABLE
         )
-    ) && receipt.output_digest.is_none()
+    ) || (receipt.state == ActionState::ObservedFailure
+        && is_remote_probe_refusal_reason(reason.as_str()));
+    let closed_reason = closed_reason
+        && receipt.output_digest.is_none()
         && receipt.remote_audit_ref.is_none()
         && !receipt.remote_audit_unavailable;
     if !closed_reason {
@@ -723,12 +729,17 @@ impl GenerationDispatch {
     > {
         let unknown_reason = matches!(
             reason,
-            Some(OLLAMA_CHAT_OUTCOME_UNKNOWN | REMOTE_PROBE_OUTCOME_UNKNOWN)
+            Some(
+                OLLAMA_CHAT_OUTCOME_UNKNOWN
+                    | REMOTE_PROBE_OUTCOME_UNKNOWN
+                    | REMOTE_PROBE_RATE_LIMITED_UNMAPPED
+            )
         );
         let refused_reason = matches!(
             reason,
             Some(OLLAMA_CHAT_PERMIT_UNAVAILABLE | REMOTE_PROBE_PERMIT_UNAVAILABLE)
         );
+        let remote_http_refusal = reason.is_some_and(is_remote_probe_refusal_reason);
         match (self, state) {
             (
                 Self::Claimed {
@@ -740,6 +751,9 @@ impl GenerationDispatch {
             // An unclaimed marker alone is insufficient. The Store also requires its
             // permit to carry the local refusal recorded by the exact expired claim.
             (Self::Claimed { permit, .. }, ActionState::OutcomeUnknown) if unknown_reason => {
+                Ok((permit, None))
+            }
+            (Self::Claimed { permit, .. }, ActionState::ObservedFailure) if remote_http_refusal => {
                 Ok((permit, None))
             }
             (Self::Committed(permit), ActionState::ObservedFailure) if refused_reason => {
@@ -918,6 +932,8 @@ impl OllamaChatObservationPort for GenerationWriter {
                 response_digest: observation.response_digest,
                 outcome_digest: observation.outcome_digest,
                 usage: None,
+                terminal_kind: None,
+                reported_model: None,
                 observed_at_ms: observation.observed_at_ms,
             })
             .map_err(|_| OllamaChatError::Unavailable)
@@ -939,6 +955,8 @@ impl ProbeObservationPort for GenerationWriter {
                 response_digest: observation.response_digest,
                 outcome_digest: observation.outcome_digest,
                 usage: observation.usage,
+                terminal_kind: Some(observation.terminal_kind),
+                reported_model: observation.reported_model.clone(),
                 observed_at_ms: observation.observed_at_ms,
             })
             .map_err(|_| ProbeTransportError::StagingUnavailable)

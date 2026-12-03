@@ -5964,8 +5964,72 @@ mod tests {
         drop(state);
     }
 
+    fn assert_reopened_read_only_quarantine(
+        data: &Path,
+        sess: &AuthenticatedSession,
+        cmd_id: unleash_domain::CommandId,
+    ) {
+        use unleash_store::{AggregateKind, CommandMutation, CommitCommandRequest, StoreError};
+
+        let reopened = UnleashStore::open(StoreConfig::new(data)).unwrap();
+        let (_, prev_mode, started_ev) = reopened
+            .enter_daemon_recovery(
+                "w1-r-boot",
+                unleash_domain::DaemonInstanceId::from_u128(0xD099),
+            )
+            .unwrap();
+        assert_eq!(prev_mode, DaemonMode::Draining);
+        let (reopened_state, _recovery_events) = reopened
+            .finish_daemon_recovery(prev_mode, started_ev.event_id, Vec::new())
+            .unwrap();
+        assert_eq!(reopened_state.mode, DaemonMode::ReadOnlyRecovery);
+        assert_eq!(
+            inspect_receipt_state(&reopened, &sess.actor_id, cmd_id),
+            ReceiptState::Blocked
+        );
+        let admit_err = reopened
+            .commit_command(CommitCommandRequest {
+                actor_id: sess.actor_id.clone(),
+                envelope: CommandEnvelope {
+                    protocol_version: unleash_protocol::ProtocolVersion,
+                    request_id: unleash_domain::RequestId::from_u128(0x9499),
+                    command_id: unleash_domain::CommandId::from_u128(0x9499),
+                    authority_generation: reopened_state.authority_generation,
+                    actor_ref: Some(sess.actor_ref.clone()),
+                    project_id: None,
+                    aggregate_id: reopened_state.authority_generation.as_uuid(),
+                    expected_revision: reopened_state.revision,
+                    command_type: String::from("NoopCommand"),
+                    payload: serde_json::Map::new(),
+                },
+                target_aggregate: AggregateKind::Daemon,
+                operation_id: None,
+                receipt_state: ReceiptState::Completed,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::NoopDaemonBump,
+                events: Vec::new(),
+                capacity_reservations: Vec::new(),
+                budget_reservations: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(admit_err, StoreError::RecoveryInProgress(_)),
+            "W1-R : aucune admission normale ne doit être permise en ReadOnlyRecovery, obtenu {admit_err:?}"
+        );
+    }
+
     #[test]
     fn w1_r_double_storage_error_and_unreadable_source_preserve_barrier_and_reopen_quarantined() {
+        use super::{
+            RestoreBlockingArgs, build_barrier_manifest,
+            finalize_blocked_or_failed_source_blocking, read_restore_barrier_manifest,
+            read_source_mode_and_clear_barrier, write_restore_barrier_manifest,
+        };
+        use unleash_protocol::compute_command_digest_v2;
+        use unleash_store::WriteCriticality;
+
         let dir = local_test_dir("w1-r-preserve-barrier").unwrap();
         let data = dir.path().join("data");
         let rdv = dir.path().join("rdv");
@@ -5975,16 +6039,15 @@ mod tests {
         let cmd = make_restore_cmd(auth, bkp_id, 0x9401);
         let digest = compute_command_digest_v2(&cmd).unwrap();
         let base_cfg = state.store.config().clone();
-        let barrier_manifest = unleash_store::MaintenanceRestoreManifest {
-            command_id: cmd.command_id,
-            request_id: cmd.request_id,
-            backup_id: bkp_id,
-            source_authority_generation: auth,
-            actor_id: sess.actor_id.as_str().to_owned(),
-            actor_ref: sess.actor_ref.clone(),
-            command_digest: digest,
-            blocked_reason: String::from("W1-R double erreur stockage"),
-        };
+        let barrier_manifest = build_barrier_manifest(
+            sess.actor_id.as_str().to_owned(),
+            cmd.command_id,
+            digest,
+            bkp_id,
+            auth,
+            base_cfg.id_generator.as_ref(),
+            base_cfg.clock.now_ms(),
+        );
         write_restore_barrier_manifest(&base_cfg.maintenance_dir, &barrier_manifest).unwrap();
         assert!(
             read_restore_barrier_manifest(&base_cfg.maintenance_dir)
@@ -5992,14 +6055,16 @@ mod tests {
                 .is_some()
         );
 
-        // 1. Source illisible : `finalize_blocked_or_failed_source_blocking` conserve le marqueur.
         let blocking_args = RestoreBlockingArgs {
             store: Arc::clone(&state.store),
+            state: Arc::clone(&state),
             backup_id: bkp_id,
             cmd: cmd.clone(),
             command_digest: digest,
             actor_id: sess.actor_id.clone(),
             actor_ref: sess.actor_ref.clone(),
+            manifest_path: None,
+            expected_digest: None,
         };
         let (_cursor, mode) = finalize_blocked_or_failed_source_blocking(
             &blocking_args,
@@ -6012,12 +6077,9 @@ mod tests {
         assert!(
             read_restore_barrier_manifest(&base_cfg.maintenance_dir)
                 .unwrap()
-                .is_some(),
-            "W1-R : restore-barrier.json doit être conservé si la base source est illisible"
+                .is_some()
         );
 
-        // 2. Base en `draining` + erreur de lecture sur un store dont le fichier DB est indisponible :
-        //    `read_source_mode_and_clear_barrier` conserve le marqueur et renvoie ReadOnlyRecovery.
         state
             .store
             .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
@@ -6031,37 +6093,22 @@ mod tests {
 
         let broken_dir = dir.path().join("broken-read-store");
         let broken_store = UnleashStore::open(StoreConfig::new(&broken_dir)).unwrap();
-        std::fs::write(broken_store.config().db_path(), b"not-a-valid-sqlite-db").unwrap();
+        let broken_db = broken_store.config().db_path.clone();
+        std::fs::remove_file(&broken_db).unwrap();
+        let _ = std::fs::remove_file(format!("{}-wal", broken_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", broken_db.display()));
         let mode_after_err =
             read_source_mode_and_clear_barrier(&broken_store, &base_cfg.maintenance_dir);
         assert_eq!(mode_after_err, DaemonMode::ReadOnlyRecovery);
         assert!(
             read_restore_barrier_manifest(&base_cfg.maintenance_dir)
                 .unwrap()
-                .is_some(),
-            "W1-R : restore-barrier.json doit survivre à une erreur StorageCorrupt/StorageUnavailable"
+                .is_some()
         );
 
-        // 3. Réouverture du store source (toujours en `draining` avec le marqueur intact) :
-        //    doit récupérer en `ReadOnlyRecovery`, conserver le reçu `Blocked` et refuser toute admission.
         drop(broken_store);
         drop(state);
-        let reopened = UnleashStore::open(StoreConfig::new(&data)).unwrap();
-        assert_eq!(
-            reopened.daemon_state().unwrap().mode,
-            DaemonMode::ReadOnlyRecovery
-        );
-        assert_eq!(
-            inspect_receipt_state(&reopened, &sess.actor_id, cmd.command_id),
-            ReceiptState::Blocked
-        );
-        let admit_err = reopened
-            .execute_in_writer_tx(WriteCriticality::Normal, |_tx, _now| Ok(()))
-            .unwrap_err();
-        assert!(
-            matches!(admit_err, StoreError::ReadOnlyRecovery(_)),
-            "W1-R : aucune admission normale ne doit être permise en ReadOnlyRecovery, obtenu {admit_err:?}"
-        );
+        assert_reopened_read_only_quarantine(&data, &sess, cmd.command_id);
     }
 
     #[test]

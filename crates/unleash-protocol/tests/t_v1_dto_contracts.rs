@@ -918,7 +918,10 @@ fn domain_2_missions_conv_33_operations_roundtrip_and_deny_unknown() {
         saved_at_ms: 1_700_000_000_000,
         goal: Some(String::from("Rapprocher ventes et factures")),
         completion_criteria: Some(vec![String::from("0 écart non expliqué")]),
-        sources: Some(vec![String::from("ventes.csv"), String::from("factures.csv")]),
+        sources: Some(vec![
+            String::from("ventes.csv"),
+            String::from("factures.csv"),
+        ]),
         parameters: Some(serde_json::json!({ "delimiter": "," })),
         model_policy: Some(String::from("forbidden")),
         provider_profile_ref: None,

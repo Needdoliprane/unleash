@@ -2715,7 +2715,12 @@ async fn t_3b_b_guided_setup_8_operations_end_to_end() {
     assert_eq!(d_v2.goal.as_deref(), Some("Reconcile Q4 bank and ERP CSVs"));
     assert_eq!(
         d_v2.completion_criteria.as_deref(),
-        Some(&["exact diff report produced".to_owned(), "zero discrepancies".to_owned()][..])
+        Some(
+            &[
+                "exact diff report produced".to_owned(),
+                "zero discrepancies".to_owned()
+            ][..]
+        )
     );
     assert_eq!(
         d_v2.sources.as_deref(),

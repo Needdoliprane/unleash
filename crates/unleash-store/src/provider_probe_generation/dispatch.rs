@@ -16,9 +16,9 @@ use unleash_domain::{
 };
 use unleash_protocol::ProviderPricing;
 use unleash_protocol::provider_probe::{
-    OllamaChatPlacement, OllamaChatRequestBinding, ProbeUsage, REMOTE_PROBE_PERMIT_UNAVAILABLE,
-    RemoteProbeDialect, admitted_ollama_chat_digest, is_remote_probe_refusal_reason,
-    owned_loopback_request_digest,
+    OllamaChatPlacement, OllamaChatRequestBinding, ProbeTerminalKind, ProbeUsage,
+    REMOTE_PROBE_PERMIT_UNAVAILABLE, RemoteProbeDialect, admitted_ollama_chat_digest,
+    is_remote_probe_refusal_reason, owned_loopback_request_digest,
 };
 
 use super::placement::admitted_generation_at_state;
@@ -174,6 +174,12 @@ pub struct ManagedGenerationObservation {
     /// Usage rapporté par le fournisseur ; absent quand il ne l'a pas rapporté.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ProbeUsage>,
+    /// Variante terminale fermée rapportée par la sonde distante (`F012-R04`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_kind: Option<ProbeTerminalKind>,
+    /// Identifiant de modèle rapporté par le fournisseur distant (`F012-R04`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
     /// Native observation time, after the response is closed.
     pub observed_at_ms: TimestampMs,
 }

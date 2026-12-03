@@ -372,9 +372,10 @@ fn remove_backup_dir_for_rotation(
     path: &Path,
     fault_injector: &dyn crate::config::StorageFaultInjector,
 ) -> Result<(), String> {
-    if let Err(err) =
-        crate::config::check_injected_fault(fault_injector, crate::config::FaultTarget::BackupRotationUnlink)
-    {
+    if let Err(err) = crate::config::check_injected_fault(
+        fault_injector,
+        crate::config::FaultTarget::BackupRotationUnlink,
+    ) {
         return Err(err.to_string());
     }
     fs::remove_dir_all(path).map_err(|err| err.to_string())
@@ -413,16 +414,17 @@ pub(crate) fn reconcile_pending_backup_cleanups_tx(
             if exclude_dest.is_some_and(|cur| cur == p.as_path()) {
                 continue;
             }
-            if p.starts_with(backups_dir) && p.exists() {
-                if let Err(err) = remove_backup_dir_for_rotation(&p, fault_injector) {
-                    tracing::warn!(
-                        backup_id = %old_id,
-                        path = %p.display(),
-                        error = %err,
-                        "Reprise nettoyage sauvegarde en échec : entrée conservée en cleanup_pending"
-                    );
-                    removed = false;
-                }
+            if p.starts_with(backups_dir)
+                && p.exists()
+                && let Err(err) = remove_backup_dir_for_rotation(&p, fault_injector)
+            {
+                tracing::warn!(
+                    backup_id = %old_id,
+                    path = %p.display(),
+                    error = %err,
+                    "Reprise nettoyage sauvegarde en échec : entrée conservée en cleanup_pending"
+                );
+                removed = false;
             }
         }
         if removed {
@@ -441,12 +443,8 @@ fn apply_q12_rotation(
     tier: BackupRetentionTier,
     fault_injector: &dyn crate::config::StorageFaultInjector,
 ) -> Result<(), StoreError> {
-    let _ = reconcile_pending_backup_cleanups_tx(
-        tx,
-        backups_dir,
-        Some(current_dest),
-        fault_injector,
-    )?;
+    let _ =
+        reconcile_pending_backup_cleanups_tx(tx, backups_dir, Some(current_dest), fault_injector)?;
 
     let keep = match tier {
         BackupRetentionTier::Daily => 7_usize,
@@ -478,16 +476,18 @@ fn apply_q12_rotation(
         let mut removed = true;
         if let Some(old_dest) = old_dest_opt {
             let p = PathBuf::from(old_dest);
-            if p != current_dest && p.starts_with(backups_dir) && p.exists() {
-                if let Err(err) = remove_backup_dir_for_rotation(&p, fault_injector) {
-                    tracing::warn!(
-                        backup_id = %old_id,
-                        path = %p.display(),
-                        error = %err,
-                        "Échec suppression physique lors de la rotation Q-12 : passage en cleanup_pending"
-                    );
-                    removed = false;
-                }
+            if p != current_dest
+                && p.starts_with(backups_dir)
+                && p.exists()
+                && let Err(err) = remove_backup_dir_for_rotation(&p, fault_injector)
+            {
+                tracing::warn!(
+                    backup_id = %old_id,
+                    path = %p.display(),
+                    error = %err,
+                    "Échec suppression physique lors de la rotation Q-12 : passage en cleanup_pending"
+                );
+                removed = false;
             }
         }
         if removed {

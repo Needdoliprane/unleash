@@ -1074,6 +1074,8 @@ fn fixture_generation_transport(
                 response_digest: Sha256Digest::from_bytes(b"synthetic generation response"),
                 outcome_digest: Sha256Digest::from_bytes(b"synthetic generation outcome"),
                 usage: None,
+                terminal_kind: None,
+                reported_model: None,
                 observed_at_ms: store.config().clock.now_ms(),
             })
         })

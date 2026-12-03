@@ -1481,6 +1481,15 @@ fn commit_phase_tx_inner(
             "managed_generation_observation".into(),
             serde_json::to_value(native)?,
         );
+        if let Some(terminal_kind) = native.terminal_kind {
+            payload.insert("terminal_kind".into(), serde_json::to_value(terminal_kind)?);
+        }
+        if let Some(ref reported_model) = native.reported_model {
+            payload.insert(
+                "reported_model".into(),
+                Value::String(reported_model.clone()),
+            );
+        }
     }
     if state == ActionState::ObservedSuccess
         && let Some(result) =

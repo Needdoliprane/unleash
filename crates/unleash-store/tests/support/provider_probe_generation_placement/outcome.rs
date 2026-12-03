@@ -685,6 +685,8 @@ fn dispatch_generation_fixture(
             response_digest: Sha256Digest::from_bytes(b"fixture ndjson body"),
             outcome_digest: Sha256Digest::from_bytes(b"fixture native outcome"),
             usage: None,
+            terminal_kind: None,
+            reported_model: None,
             observed_at_ms: store.config().clock.now_ms(),
         },
         intent_digest,

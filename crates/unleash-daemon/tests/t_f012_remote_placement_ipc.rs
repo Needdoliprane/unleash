@@ -267,12 +267,14 @@ async fn serve(
     arrived: Arc<Notify>,
     release: Arc<Notify>,
     seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    raw_http_response: Arc<String>,
 ) {
     while let Ok((socket, _)) = listener.accept().await {
         let acceptor = TlsAcceptor::from(Arc::clone(&tls));
         let arrived = Arc::clone(&arrived);
         let release = Arc::clone(&release);
         let seen = Arc::clone(&seen);
+        let raw_http_response = Arc::clone(&raw_http_response);
         tokio::spawn(async move {
             let handshake =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await;
@@ -290,11 +292,7 @@ async fn serve(
             if released.is_err() {
                 return;
             }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{RESPONSE}",
-                RESPONSE.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(raw_http_response.as_bytes()).await;
             let _ = stream.shutdown().await;
         });
     }
@@ -329,6 +327,14 @@ struct Bench {
 
 impl Bench {
     async fn open() -> TestResult<Self> {
+        let default_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{RESPONSE}",
+            RESPONSE.len()
+        );
+        Self::open_with_raw_response(default_response).await
+    }
+
+    async fn open_with_raw_response(raw_http_response: String) -> TestResult<Self> {
         let (ca_der, tls) = tls_fixture()?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -341,6 +347,7 @@ impl Bench {
             Arc::clone(&arrived),
             Arc::clone(&release),
             Arc::clone(&seen),
+            Arc::new(raw_http_response),
         ));
         let rendezvous = local_test_dir("f012-remote-probe-rdv")?;
         std::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))?;
@@ -789,6 +796,27 @@ async fn t_f012_006_remote_probe_is_placed_admitted_dispatched_observed_then_rep
     bench.release.notify_one();
     let done = settle(&bench).await?;
     assert_eq!(done, finished());
+    // F012-R04 : vérifier que l'événement ActionObserved persisté porte bien terminal_kind + reported_model.
+    let observed_event_json: String = bench.db()?.query_row(
+        "SELECT e.payload_json FROM events e
+         JOIN provider_probe_contexts c ON c.action_id = e.aggregate_id
+         WHERE c.probe_id = ?1 AND e.event_type = 'ActionObserved'
+         ORDER BY e.sequence DESC LIMIT 1",
+        [PROBE.to_string()],
+        |row| row.get(0),
+    )?;
+    let observed_event: Value = serde_json::from_str(&observed_event_json)?;
+    assert_eq!(
+        observed_event.get("terminal_kind").and_then(Value::as_str),
+        Some("complete")
+    );
+    assert!(
+        observed_event
+            .get("reported_model")
+            .and_then(Value::as_str)
+            .is_some_and(|m| !m.is_empty()),
+        "reported_model attendu dans ActionObserved : {observed_event}"
+    );
     // Redémarrage, puis rejeu de la même commande : même reçu, aucun second effet.
     bench.stop().await?;
     let mut client = bench.start().await?;
@@ -884,5 +912,102 @@ async fn t_f012_r01_remote_probe_ipc_refuses_envelope_below_worst_case_cost_befo
     assert_eq!(bench.requests()?, 0);
     bench.stop().await?;
     bench.server.abort();
+    Ok(())
+}
+
+async fn settle_action_state(bench: &Bench, expected_state: &str) -> TestResult<Observation> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let obs = bench.observation()?;
+        if obs.action.as_deref() == Some(expected_state) {
+            return Ok(obs);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(
+                format!("état d'action attendu '{expected_state}' non atteint : {obs:?}").into(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+// F012-R02 live daemon IPC : HTTP 401 -> ObservedFailure + libération budget/place ;
+// HTTP 429 -> OutcomeUnknown (`provider_rate_limited_unmapped`) avec réservation conservée.
+#[tokio::test]
+async fn t_f012_r02_live_daemon_remote_probe_401_refusal_and_429_rate_limited_unknown() -> TestResult
+{
+    // Cas 1 : refus HTTP 401 définitif -> ObservedFailure + libération budget & place.
+    {
+        let body_401 = r#"{"error":{"message":"invalid api key"}}"#;
+        let raw_401 = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_401}",
+            body_401.len()
+        );
+        let mut bench = Bench::open_with_raw_response(raw_401).await?;
+        let mut client = bench.start().await?;
+        let configured = configure(&bench, &mut client).await?;
+        let grant = issue(&bench, &mut client, &configured).await?;
+        let accepted = client.send_command(&probe_request(&client, &grant)).await?;
+        assert_eq!(accepted.state, ReceiptState::Accepted);
+        let _ = hold_until_request(&bench).await?;
+        bench.release.notify_one();
+        let obs = settle_action_state(&bench, "observed_failure").await?;
+        assert_eq!(obs.reserved, 0, "401 doit libérer la réservation budget");
+        assert_eq!(obs.spent, 0, "401 ne doit facturer aucun coût");
+        assert_eq!(obs.capacity, vec!["released".to_owned()]);
+        assert_eq!(obs.leases, vec!["released".to_owned()]);
+        let phase_payload: String = bench.db()?.query_row(
+            "SELECT r.phase_json FROM broker_phase_records r
+             JOIN provider_probe_contexts c ON c.action_id = r.action_id
+             WHERE c.probe_id = ?1 AND r.phase_key LIKE 'observation:%'
+             ORDER BY r.event_sequence DESC LIMIT 1",
+            [PROBE.to_string()],
+            |row| row.get(0),
+        )?;
+        assert!(
+            phase_payload.contains("provider_authentication_refused"),
+            "motif 401 attendu dans broker_phase_records : {phase_payload}"
+        );
+        bench.stop().await?;
+        bench.server.abort();
+    }
+
+    // Cas 2 : HTTP 429 -> OutcomeUnknown (`provider_rate_limited_unmapped`), réservation conservée.
+    {
+        let body_429 = r#"{"error":{"message":"rate limit exceeded"}}"#;
+        let raw_429 = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_429}",
+            body_429.len()
+        );
+        let mut bench = Bench::open_with_raw_response(raw_429).await?;
+        let mut client = bench.start().await?;
+        let configured = configure(&bench, &mut client).await?;
+        let grant = issue(&bench, &mut client, &configured).await?;
+        let accepted = client.send_command(&probe_request(&client, &grant)).await?;
+        assert_eq!(accepted.state, ReceiptState::Accepted);
+        let _ = hold_until_request(&bench).await?;
+        bench.release.notify_one();
+        let obs = settle_action_state(&bench, "outcome_unknown").await?;
+        assert_eq!(
+            obs.reserved, WORST_CASE_RESERVED_MICROS,
+            "429 en issue inconnue doit conserver la réservation budget"
+        );
+        assert_eq!(obs.spent, 0);
+        let phase_payload: String = bench.db()?.query_row(
+            "SELECT r.phase_json FROM broker_phase_records r
+             JOIN provider_probe_contexts c ON c.action_id = r.action_id
+             WHERE c.probe_id = ?1 AND r.phase_key LIKE 'observation:%'
+             ORDER BY r.event_sequence DESC LIMIT 1",
+            [PROBE.to_string()],
+            |row| row.get(0),
+        )?;
+        assert!(
+            phase_payload.contains("provider_rate_limited_unmapped"),
+            "motif 429 attendu dans broker_phase_records : {phase_payload}"
+        );
+        bench.stop().await?;
+        bench.server.abort();
+    }
+
     Ok(())
 }

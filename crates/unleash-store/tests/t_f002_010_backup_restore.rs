@@ -1392,11 +1392,11 @@ fn w1_b_rotation_unlink_failure_marks_cleanup_pending_and_resumes_after_reopen()
     }
 
     let dir = local_test_dir("w1-b-backup-cleanup-pending").unwrap();
-    let clock = Arc::new(FakeClock::new(1_764_600_000_000));
+    let clock = Arc::new(ManualClock::new(1_764_600_000_000));
     let fault = Arc::new(RotationUnlinkFault(AtomicBool::new(false)));
     let make_cfg = || {
         let mut cfg = StoreConfig::new(dir.path());
-        cfg.clock = Arc::clone(&clock) as Arc<dyn ClockPort>;
+        cfg.clock = Arc::clone(&clock) as Arc<dyn unleash_domain::ClockPort>;
         cfg.fault_injector = Arc::clone(&fault) as Arc<dyn StorageFaultInjector>;
         cfg
     };
@@ -1418,7 +1418,7 @@ fn w1_b_rotation_unlink_failure_marks_cleanup_pending_and_resumes_after_reopen()
     }
 
     // Active l'échec d'unlink lors de la rotation (`W1-B`).
-    let oldest_dir = dirs[0].clone();
+    let oldest_dir = dirs.first().unwrap().clone();
     assert!(oldest_dir.join("db.sqlite").exists());
     fault.0.store(true, Ordering::Release);
 
@@ -1443,9 +1443,13 @@ fn w1_b_rotation_unlink_failure_marks_cleanup_pending_and_resumes_after_reopen()
         .iter()
         .filter(|j| j.state == "cleanup_pending")
         .collect();
-    assert_eq!(pending.len(), 1, "daily-0 doit être visible en cleanup_pending");
     assert_eq!(
-        pending[0].destination_path.as_deref(),
+        pending.len(),
+        1,
+        "daily-0 doit être visible en cleanup_pending"
+    );
+    assert_eq!(
+        pending.first().unwrap().destination_path.as_deref(),
         Some(oldest_dir.as_path())
     );
     assert_eq!(
