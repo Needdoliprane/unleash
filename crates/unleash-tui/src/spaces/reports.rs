@@ -16,9 +16,9 @@ use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
-    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, restore_selection_by_id, split_space_frame,
-    split_wide_columns, step_confirmation,
+    ascii_fold_opt, draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel,
+    format_ipc_error, move_index, request_query, resolve_aggregate_id, restore_selection_by_id,
+    split_space_frame, split_wide_columns, step_confirmation, step_list_navigation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -147,6 +147,10 @@ impl ReportsState {
                 move_index(&mut rep.selected, rep.reports.len(), false);
                 KeyFlow::Handled
             }
+            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+                let _ = step_list_navigation(&mut rep.selected, rep.reports.len(), key.code);
+                KeyFlow::Handled
+            }
             KeyCode::Char('r') => {
                 let project_id = state.spaces.overview.selected_project;
                 if request_query(
@@ -225,11 +229,20 @@ impl ReportsState {
         }
     }
 
+    fn compute_load_state(&self) -> SpaceLoadState {
+        if self.reports.is_empty() && self.rows.is_empty() && self.evidence_notes.is_empty() {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
+        }
+    }
+
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
             OperationName::ListReports => {
                 if let Some(arr) = result
                     .get("reports")
+                    .or_else(|| result.get("items"))
                     .and_then(Value::as_array)
                     .or_else(|| result.as_array())
                 {
@@ -268,16 +281,16 @@ impl ReportsState {
                         &mut self.selected,
                         |r| r.report_id.as_str(),
                     );
-                    self.load_state = if self.reports.is_empty() {
-                        SpaceLoadState::Empty
-                    } else {
-                        SpaceLoadState::Ready
-                    };
+                    self.load_state = self.compute_load_state();
                 }
                 None
             }
             OperationName::GetReportSnapshot => {
-                if let Some(arr) = result.get("rows").and_then(Value::as_array) {
+                if let Some(arr) = result
+                    .get("rows")
+                    .or_else(|| result.get("items"))
+                    .and_then(Value::as_array)
+                {
                     self.rows = arr
                         .iter()
                         .enumerate()
@@ -297,13 +310,14 @@ impl ReportsState {
                                 .map_or_else(|| String::from("aucune"), sanitize_single_line),
                         })
                         .collect();
-                    self.load_state = SpaceLoadState::Ready;
+                    self.load_state = self.compute_load_state();
                 }
                 None
             }
             OperationName::ReadEvidence => {
                 if let Some(summary) = result.get("summary").and_then(Value::as_str) {
                     self.evidence_notes.push(sanitize_single_line(summary));
+                    self.load_state = self.compute_load_state();
                 }
                 None
             }
@@ -374,8 +388,8 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             )
         })
         .collect();
-    let row_lines = assertion_lines(rep);
-    let ev_lines = evidence_lines(rep);
+    let row_lines = assertion_lines(rep, caps.ascii_only);
+    let ev_lines = evidence_lines(rep, caps.ascii_only);
 
     if area.width >= 100 {
         draw_wide(frame, body, state, &rep_rows, row_lines, ev_lines);
@@ -483,11 +497,12 @@ fn draw_narrow(
     }
 }
 
-fn assertion_lines(rep: &ReportsState) -> Vec<Line<'static>> {
+fn assertion_lines(rep: &ReportsState, ascii: bool) -> Vec<Line<'static>> {
     if rep.rows.is_empty() {
-        return vec![Line::from(
+        return vec![Line::from(ascii_fold_opt(
+            ascii,
             "Aucune ligne chargée (les logs seuls ne valent jamais verdict).",
-        )];
+        ))];
     }
     rep.rows
         .iter()
@@ -501,14 +516,15 @@ fn assertion_lines(rep: &ReportsState) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn evidence_lines(rep: &ReportsState) -> Vec<Line<'static>> {
+fn evidence_lines(rep: &ReportsState, ascii: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if let Some(r) = rep.reports.get(rep.selected) {
+        let cost_lbl = ascii_fold_opt(ascii, "Coûts");
         lines.push(Line::from(format!(
             "Rapport : {} [{}]",
             r.report_id, r.verdict
         )));
-        lines.push(Line::from(format!("Coûts : {}", r.cost_summary)));
+        lines.push(Line::from(format!("{cost_lbl} : {}", r.cost_summary)));
     }
     lines.push(Line::from(format!(
         "Preuves lues : {}",
@@ -521,7 +537,7 @@ fn evidence_lines(rep: &ReportsState) -> Vec<Line<'static>> {
         lines.push(Line::from(confirm.banner_line()));
     }
     if let Some(tracked) = &rep.tracked_command {
-        lines.push(Line::from(tracked.status_line()));
+        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
     }
     lines
 }
@@ -529,8 +545,13 @@ fn evidence_lines(rep: &ReportsState) -> Vec<Line<'static>> {
 /// Lignes de `Reports` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let rep = &state.spaces.reports;
+    let ascii = state.capabilities.ascii_only;
+    let etat_lbl = ascii_fold_opt(ascii, "État Reports");
     let mut lines = vec![
-        Line::from(format!("État Reports : {}", rep.load_state.summary())),
+        Line::from(format!(
+            "{etat_lbl} : {}",
+            rep.load_state.summary_for(ascii)
+        )),
         Line::from(format!("Rapports lus : {}", rep.reports.len())),
     ];
     for (idx, r) in rep.reports.iter().enumerate() {
@@ -540,7 +561,7 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             r.report_id, r.verdict, r.title
         )));
     }
-    lines.extend(assertion_lines(rep));
-    lines.extend(evidence_lines(rep));
+    lines.extend(assertion_lines(rep, ascii));
+    lines.extend(evidence_lines(rep, ascii));
     lines
 }

@@ -426,11 +426,11 @@ impl Workflows {
         }
     }
 
-    fn move_selection(&mut self, down: bool) {
+    fn move_step(&mut self, delta: isize) {
         if let Some(page) = &mut self.page {
             if page.detail.is_none() {
                 let length = page.runs.ready().map_or(0, |value| value.items.len());
-                move_index(&mut page.selection, length, down);
+                move_index_delta(&mut page.selection, length, delta);
                 if let Some(item) = page.runs.ready().and_then(|r| r.items.get(page.selection)) {
                     self.remembered_run_id = Some(item.run_id);
                 }
@@ -441,7 +441,7 @@ impl Workflows {
                 .as_ref()
                 .and_then(Read::ready)
                 .map_or(0, Vec::len);
-            move_index(&mut self.project_selection, length, down);
+            move_index_delta(&mut self.project_selection, length, delta);
             if let Some(project) = self
                 .projects
                 .as_ref()
@@ -451,6 +451,14 @@ impl Workflows {
                 self.remembered_project_id = Some(project.id);
             }
         }
+    }
+
+    fn move_edge(&mut self, end: bool) {
+        self.move_step(if end {
+            isize::MAX / 2
+        } else {
+            -(isize::MAX / 2)
+        });
     }
 
     fn open_selection(&mut self, transport: Transport<'_>) {
@@ -507,8 +515,12 @@ impl Workflows {
             return false;
         }
         match key.code {
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(true),
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(false),
+            KeyCode::Down | KeyCode::Char('j') => self.move_step(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_step(-1),
+            KeyCode::PageDown => self.move_step(10),
+            KeyCode::PageUp => self.move_step(-10),
+            KeyCode::Home => self.move_edge(false),
+            KeyCode::End => self.move_edge(true),
             KeyCode::Enter => self.open_selection(transport),
             KeyCode::Char('n') => self.next_page(transport),
             KeyCode::Char('r') => self.reload(transport),
@@ -533,31 +545,44 @@ impl Workflows {
         true
     }
 
-    pub(crate) fn lines(&self, rows: usize, width: usize) -> Vec<Line<'static>> {
+    pub(crate) fn lines(&self, rows: usize, width: usize, ascii_only: bool) -> Vec<Line<'static>> {
+        let chrome = |s: &str| crate::spaces::theme::ascii_fold_opt(ascii_only, s);
         if let Some(page) = &self.page {
-            return page.lines(rows, width);
+            return page.lines(rows, width, ascii_only);
         }
-        let mut lines = vec![Line::from("Choisir un projet")];
+        let mut lines = vec![Line::from(chrome("Choisir un projet"))];
         match &self.projects {
-            None | Some(Read::Pending) => lines.push(Line::from("Lecture des projets…")),
+            None | Some(Read::Pending) => lines.push(Line::from(chrome("Lecture des projets..."))),
             Some(Read::Failed(reason)) => {
-                lines.push(error_line("Lecture des projets impossible", reason, width));
-                lines.push(Line::from("r : réessayer"));
+                lines.push(error_line(
+                    &chrome("Lecture des projets impossible"),
+                    reason,
+                    width,
+                    ascii_only,
+                ));
+                lines.push(Line::from(chrome("r : réessayer")));
             }
             Some(Read::Ready(projects)) if projects.is_empty() => {
-                lines.push(Line::from("Aucun projet accessible."));
-                lines.push(Line::from("r : relire les projets"));
+                lines.push(Line::from(chrome("Aucun projet accessible.")));
+                lines.push(Line::from(chrome("r : relire les projets")));
             }
             Some(Read::Ready(projects)) => {
-                lines.push(Line::from("j/k : choisir · Entrée : lister les runs"));
+                lines.push(Line::from(chrome(
+                    "j/k : choisir · Entrée : lister les runs",
+                )));
                 for (index, project) in visible(projects, self.project_selection, rows) {
                     let mark = if index == self.project_selection {
                         ">"
                     } else {
                         " "
                     };
-                    let row = format!("{mark} {} · {}", project.name, project.id);
-                    lines.push(Line::from(fit(&row, width)));
+                    let row = format!(
+                        "{mark} {} {} {}",
+                        project.name,
+                        if ascii_only { "|" } else { "·" },
+                        project.id
+                    );
+                    lines.push(Line::from(fit(&row, width, ascii_only)));
                 }
             }
         }
@@ -566,23 +591,34 @@ impl Workflows {
 }
 
 impl Page {
-    fn lines(&self, rows: usize, width: usize) -> Vec<Line<'static>> {
+    fn lines(&self, rows: usize, width: usize, ascii_only: bool) -> Vec<Line<'static>> {
+        let chrome = |s: &str| crate::spaces::theme::ascii_fold_opt(ascii_only, s);
+        let sep = if ascii_only { "|" } else { "·" };
         let mut lines = vec![Line::from(fit(
-            &format!("Projet : {}", self.project.name),
+            &format!("{} : {}", chrome("Projet"), self.project.name),
             width,
+            ascii_only,
         ))];
         if let Some(detail) = &self.detail {
             lines.push(Line::from(format!("Run : {}", detail.id)));
-            lines.push(Line::from("Échap : retour aux runs · e/t : SearchEvents"));
+            lines.push(Line::from(chrome(
+                "Échap : retour aux runs · e/t : SearchEvents",
+            )));
             match &detail.version {
-                Read::Pending => lines.push(Line::from("Lecture du run…")),
+                Read::Pending => lines.push(Line::from(chrome("Lecture du run..."))),
                 Read::Failed(reason) => {
-                    lines.push(error_line("Lecture du run impossible", reason, width));
-                    lines.push(Line::from("r : réessayer"));
+                    lines.push(error_line(
+                        &chrome("Lecture du run impossible"),
+                        reason,
+                        width,
+                        ascii_only,
+                    ));
+                    lines.push(Line::from(chrome("r : réessayer")));
                 }
                 Read::Ready(version) => {
                     lines.push(Line::from(format!(
-                        "Version engagée : {}",
+                        "{} : {}",
+                        chrome("Version engagée"),
                         sanitize_single_line(version)
                     )));
                     if let Some(meta) = &detail.meta {
@@ -590,53 +626,67 @@ impl Page {
                             .last_observation
                             .as_deref()
                             .unwrap_or("aucune observation lue");
-                        let cost = meta.cost_summary.as_deref().unwrap_or("Coût inconnu");
+                        let unknown_cost = chrome("Coût inconnu");
+                        let cost = meta.cost_summary.as_deref().unwrap_or(&unknown_cost);
                         lines.push(Line::from(format!(
-                            "{} · mission {} · version {}",
+                            "{} {sep} mission {} {sep} version {}",
                             meta.state, meta.mission_id, meta.version
                         )));
-                        lines.push(Line::from(format!("Dernière observation : {obs}")));
-                        lines.push(Line::from(fit(&format!("Coût : {cost}"), width)));
+                        lines.push(Line::from(format!(
+                            "{} : {obs}",
+                            chrome("Dernière observation")
+                        )));
+                        lines.push(Line::from(fit(
+                            &format!("{} : {cost}", chrome("Coût")),
+                            width,
+                            ascii_only,
+                        )));
                         for ev in meta.events.iter().take(rows.saturating_sub(5).max(3)) {
                             let suffix = if ev.summary.is_empty() {
                                 String::new()
                             } else {
-                                format!(" · {}", ev.summary)
+                                format!(" {sep} {}", ev.summary)
                             };
                             lines.push(Line::from(fit(
                                 &format!("  #{} {}{suffix}", ev.sequence, ev.event_type),
                                 width,
+                                ascii_only,
                             )));
                         }
                     } else {
-                        lines.push(Line::from("Coût : Coût inconnu"));
+                        lines.push(Line::from(chrome("Coût : Coût inconnu")));
                     }
                 }
             }
             return lines;
         }
 
-        lines.push(Line::from("Échap : projets · r : première page"));
+        lines.push(Line::from(chrome("Échap : projets · r : première page")));
         match &self.runs {
-            Read::Pending => lines.push(Line::from("Lecture des runs…")),
+            Read::Pending => lines.push(Line::from(chrome("Lecture des runs..."))),
             Read::Failed(reason) => {
-                lines.push(error_line("Lecture des runs impossible", reason, width));
+                lines.push(error_line(
+                    &chrome("Lecture des runs impossible"),
+                    reason,
+                    width,
+                    ascii_only,
+                ));
             }
             Read::Ready(page) => {
                 if page.next_cursor.is_some() {
-                    lines.push(Line::from("n : page suivante"));
+                    lines.push(Line::from(chrome("n : page suivante")));
                 } else {
-                    lines.push(Line::from("Fin de la liste"));
+                    lines.push(Line::from(chrome("Fin de la liste")));
                 }
                 if page.items.is_empty() {
-                    lines.push(Line::from("Aucun run sur cette page."));
+                    lines.push(Line::from(chrome("Aucun run sur cette page.")));
                 } else {
-                    lines.push(Line::from("j/k : choisir · Entrée : ouvrir le run"));
+                    lines.push(Line::from(chrome("j/k : choisir · Entrée : ouvrir le run")));
                     for (index, run) in visible(&page.items, self.selection, rows) {
                         let mark = if index == self.selection { ">" } else { " " };
                         let version = sanitize_single_line(&run.workflow_version_id);
-                        let row = format!("{mark} {} · {version}", run.run_id);
-                        lines.push(Line::from(fit(&row, width)));
+                        let row = format!("{mark} {} {sep} {version}", run.run_id);
+                        lines.push(Line::from(fit(&row, width, ascii_only)));
                     }
                 }
             }
@@ -678,11 +728,16 @@ fn project_choices(result: &Value) -> Result<Vec<Project>, String> {
         .collect()
 }
 
-fn move_index(index: &mut usize, length: usize, down: bool) {
-    *index = if down {
-        index.saturating_add(1).min(length.saturating_sub(1))
+fn move_index_delta(index: &mut usize, length: usize, delta: isize) {
+    if length == 0 {
+        *index = 0;
+        return;
+    }
+    let last = length.saturating_sub(1);
+    *index = if delta >= 0 {
+        index.saturating_add(delta.unsigned_abs()).min(last)
     } else {
-        index.saturating_sub(1)
+        index.saturating_sub(delta.unsigned_abs())
     };
 }
 
@@ -694,7 +749,7 @@ fn visible<T>(items: &[T], selection: usize, rows: usize) -> impl Iterator<Item 
     items.iter().enumerate().skip(start).take(rows)
 }
 
-fn fit(text: &str, width: usize) -> String {
+fn fit(text: &str, width: usize, ascii_only: bool) -> String {
     if text.width() <= width {
         return text.to_owned();
     }
@@ -709,13 +764,15 @@ fn fit(text: &str, width: usize) -> String {
         line.push_str(grapheme);
         used += length;
     }
-    line.push('~');
+    line.push(if ascii_only { '~' } else { '…' });
     line
 }
 
-fn error_line(label: &str, reason: &str, width: usize) -> Line<'static> {
+fn error_line(label: &str, reason: &str, width: usize, ascii_only: bool) -> Line<'static> {
+    let sep = if ascii_only { "|" } else { "·" };
     Line::from(fit(
-        &format!("{label} · {}", sanitize_single_line(reason)),
+        &format!("{label} {sep} {}", sanitize_single_line(reason)),
         width,
+        ascii_only,
     ))
 }

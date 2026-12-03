@@ -22,9 +22,9 @@ use crate::spaces::command_form::CommandFormState;
 use crate::spaces::overview::CommandOutcome;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
-    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, split_space_frame, split_wide_columns,
-    step_confirmation,
+    ascii_fold_opt, draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel,
+    format_ipc_error, move_index, request_query, resolve_aggregate_id, split_space_frame,
+    split_wide_columns, step_confirmation, step_list_navigation,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{FocusPane, InputMode, TuiState};
@@ -387,81 +387,10 @@ impl TerminalsState {
             return KeyFlow::Unhandled;
         }
         let term = &mut state.spaces.terminals;
-        match key.code {
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
-                term.pane = term.pane.next();
-                KeyFlow::Handled
-            }
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
-                term.pane = term.pane.prev();
-                KeyFlow::Handled
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                move_terminals_selection(term, true);
-                KeyFlow::Handled
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                move_terminals_selection(term, false);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('r') => {
-                refresh_terminals(state, transport);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('t') => {
-                refresh_timeline_events(state, transport);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('B') => {
-                cycle_selected_backup(state);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('A') => {
-                open_selected_approval_form(state);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('{') => {
-                cycle_selected_approval(state, false);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('}') => {
-                cycle_selected_approval(state, true);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('I') => {
-                open_terminal_input_form(state);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('c') => {
-                queue_reconcile_action(state);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('o') => {
-                queue_resolve_action_outcome(state);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('p') => {
-                queue_reconcile_process(state);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('b') => {
-                queue_acquire_or_release_lease(state);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('z') => {
-                queue_resize_terminal(state);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('w') => {
-                queue_send_pty_input(state);
-                KeyFlow::Handled
-            }
-            KeyCode::Char('a') => {
-                attach_selected_pty(state);
-                KeyFlow::Handled
-            }
-            _ => KeyFlow::Unhandled,
+        if handle_terminals_nav_key(term, key.code) {
+            return KeyFlow::Handled;
         }
+        handle_terminals_action_key(state, key.code, transport)
     }
 
     /// Projette les réponses backend dans `TerminalsState` sans jamais réessayer `OutcomeUnknown`.
@@ -720,7 +649,22 @@ impl TerminalsState {
         self.selected_backup = prev_selected_id
             .and_then(|id| self.backup_entries.iter().position(|b| b.backup_id == id))
             .unwrap_or(0);
-        self.load_state = SpaceLoadState::Ready;
+        self.load_state = self.compute_load_state();
+    }
+
+    fn compute_load_state(&self) -> SpaceLoadState {
+        if self.processes.is_empty()
+            && self.uncertain_actions.is_empty()
+            && self.approvals.is_empty()
+            && self.timeline_events.is_empty()
+            && self.log_lines.is_empty()
+            && self.backup_entries.is_empty()
+            && self.recovery_notes.is_empty()
+        {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
+        }
     }
 
     fn project_search_events(&mut self, result: &Value) {
@@ -782,7 +726,7 @@ impl TerminalsState {
                 format!("{} ({})", latest.event_type, latest.summary)
             });
         }
-        self.load_state = SpaceLoadState::Ready;
+        self.load_state = self.compute_load_state();
     }
 
     fn project_read_terminal_log(&mut self, result: &Value) {
@@ -809,7 +753,7 @@ impl TerminalsState {
                 .unwrap_or(0),
         )
         .unwrap_or(self.log_lines.len());
-        self.load_state = SpaceLoadState::Ready;
+        self.load_state = self.compute_load_state();
     }
 
     fn project_inspect_recovery(&mut self, result: &Value) {
@@ -826,74 +770,12 @@ impl TerminalsState {
             .get(self.selected_uncertain)
             .map(|u| u.action_id.clone());
         let mut seen_approval_ids = Vec::with_capacity(arr.len());
+        let mut resolved_action_ids: Vec<String> = Vec::new();
         for item in arr {
-            let id = item
-                .get("action_id")
-                .and_then(Value::as_str)
-                .unwrap_or("act-unknown");
-            let state_str = item.get("state").and_then(Value::as_str).unwrap_or("");
-            let strategy = item
-                .get("reconcile_strategy")
-                .and_then(Value::as_str)
-                .unwrap_or("manual");
-            let classification = item
-                .get("classification")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let reason = item
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("issue inconnue");
-            let rev = Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0));
-            let agg = id.parse::<Uuid>().ok();
-            let proj = item
-                .get("project_id")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<ProjectId>().ok());
-            let allowed_approval = item
-                .get("allowed_operations")
-                .and_then(Value::as_array)
-                .is_some_and(|ops| {
-                    ops.iter()
-                        .any(|o| o.as_str() == Some("ResolveActionApproval"))
-                });
-            if state_str == "approval_required"
-                || classification == "approval_pending"
-                || allowed_approval
-            {
-                let approval = parse_approval_item(item, id, proj, reason, rev);
-                seen_approval_ids.push(approval.action_id.clone());
-                if let Some(existing) = self
-                    .approvals
-                    .iter_mut()
-                    .find(|a| a.action_id == approval.action_id)
-                {
-                    *existing = approval;
-                } else {
-                    self.approvals.push(approval);
-                }
-                continue;
-            }
-            let desc = item
-                .get("description")
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("{classification} ({strategy})"), str::to_owned);
-            let dispatch_id = item
-                .get("last_dispatch_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            self.record_outcome_unknown_with_coords(
-                id,
-                desc,
-                reason,
-                rev,
-                agg,
-                proj,
-                classification,
-                strategy,
-                dispatch_id,
-            );
+            self.ingest_recovery_item(item, &mut seen_approval_ids, &mut resolved_action_ids);
         }
+        self.uncertain_actions
+            .retain(|u| !resolved_action_ids.iter().any(|rid| rid == &u.action_id));
         self.approvals
             .retain(|a| seen_approval_ids.contains(&a.action_id));
         if self.approvals.is_empty() {
@@ -910,7 +792,100 @@ impl TerminalsState {
             })
             .unwrap_or(0);
         self.ingest_recovery_notes(result);
-        self.load_state = SpaceLoadState::Ready;
+        self.load_state = self.compute_load_state();
+    }
+
+    fn ingest_recovery_item(
+        &mut self,
+        item: &Value,
+        seen_approval_ids: &mut Vec<String>,
+        resolved_action_ids: &mut Vec<String>,
+    ) {
+        let id = item
+            .get("action_id")
+            .and_then(Value::as_str)
+            .unwrap_or("act-unknown");
+        let state_str = item.get("state").and_then(Value::as_str).unwrap_or("");
+        let strategy = item
+            .get("reconcile_strategy")
+            .and_then(Value::as_str)
+            .unwrap_or("manual");
+        let classification = item
+            .get("classification")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let reason = item
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("issue inconnue");
+        let rev = Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0));
+        let agg = id.parse::<Uuid>().ok();
+        let proj = item
+            .get("project_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<ProjectId>().ok());
+        // TUI-007 : un succès confirmé/observé ou une action déjà résolue ne doit JAMAIS
+        // être ajoutée à `uncertain_actions` ni rester affichée comme ISSUE INCONNUE.
+        let is_confirmed_or_resolved = matches!(
+            classification,
+            "confirmed_success" | "observed_success" | "confirmed_failure_no_effect" | "resolved"
+        ) || matches!(
+            state_str,
+            "confirmed_success"
+                | "observed_success"
+                | "observed_failure"
+                | "denied"
+                | "cancelled"
+                | "resolved"
+        ) || state_str.starts_with("resolved_")
+            || classification.starts_with("resolved_");
+        if is_confirmed_or_resolved {
+            resolved_action_ids.push(sanitize_single_line(id));
+            return;
+        }
+        let allowed_approval = item
+            .get("allowed_operations")
+            .and_then(Value::as_array)
+            .is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o.as_str() == Some("ResolveActionApproval"))
+            });
+        if state_str == "approval_required"
+            || classification == "approval_pending"
+            || allowed_approval
+        {
+            let approval = parse_approval_item(item, id, proj, reason, rev);
+            seen_approval_ids.push(approval.action_id.clone());
+            if let Some(existing) = self
+                .approvals
+                .iter_mut()
+                .find(|a| a.action_id == approval.action_id)
+            {
+                *existing = approval;
+            } else {
+                self.approvals.push(approval);
+            }
+            return;
+        }
+        let desc = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("{classification} ({strategy})"), str::to_owned);
+        let dispatch_id = item
+            .get("last_dispatch_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.record_outcome_unknown_with_coords(
+            id,
+            desc,
+            reason,
+            rev,
+            agg,
+            proj,
+            classification,
+            strategy,
+            dispatch_id,
+        );
     }
 
     fn ingest_recovery_notes(&mut self, result: &Value) {
@@ -940,9 +915,6 @@ impl TerminalsState {
         else {
             return;
         };
-        if arr.is_empty() && self.processes.is_empty() {
-            return;
-        }
         let prev_id = self
             .processes
             .get(self.selected_process)
@@ -960,14 +932,7 @@ impl TerminalsState {
         self.selected_process = prev_id
             .and_then(|id| self.processes.iter().position(|p| p.terminal_id == id))
             .unwrap_or(0);
-        self.load_state = if self.processes.is_empty()
-            && self.uncertain_actions.is_empty()
-            && self.approvals.is_empty()
-        {
-            SpaceLoadState::Empty
-        } else {
-            SpaceLoadState::Ready
-        };
+        self.load_state = self.compute_load_state();
     }
 }
 
@@ -1095,14 +1060,7 @@ fn parse_approval_item(
             .get("payload_digest")
             .or_else(|| item.get("payload_hash"))
             .and_then(Value::as_str)
-            .map_or_else(
-                || {
-                    String::from(
-                        "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-                    )
-                },
-                sanitize_single_line,
-            ),
+            .map_or_else(String::new, sanitize_single_line),
         last_receipt_hash: item
             .get("last_receipt_hash")
             .and_then(Value::as_str)
@@ -1149,6 +1107,34 @@ fn move_terminals_selection(term: &mut TerminalsState, down: bool) {
                     term.uncertain_actions.len(),
                     down,
                 );
+            }
+        }
+        TerminalsPane::TimelineAndCheckpoints => {}
+    }
+}
+
+fn step_terminals_page_nav(term: &mut TerminalsState, code: KeyCode) {
+    match term.pane {
+        TerminalsPane::ProcessesAndPty => {
+            let _ = step_list_navigation(&mut term.selected_process, term.processes.len(), code);
+        }
+        TerminalsPane::PaginatedLogs => {
+            let _ = step_list_navigation(&mut term.log_offset, term.log_lines.len(), code);
+        }
+        TerminalsPane::ReconciliationAndBackups => {
+            if term.approval_focus && !term.approvals.is_empty() {
+                let _ =
+                    step_list_navigation(&mut term.selected_approval, term.approvals.len(), code);
+            } else if !term.uncertain_actions.is_empty() {
+                let _ = step_list_navigation(
+                    &mut term.selected_uncertain,
+                    term.uncertain_actions.len(),
+                    code,
+                );
+            } else if !term.approvals.is_empty() {
+                term.approval_focus = true;
+                let _ =
+                    step_list_navigation(&mut term.selected_approval, term.approvals.len(), code);
             }
         }
         TerminalsPane::TimelineAndCheckpoints => {}
@@ -1671,6 +1657,57 @@ fn queue_reconcile_process(state: &mut TuiState) {
     state.spaces.terminals.pending_confirm = Some(confirm);
 }
 
+fn handle_terminals_nav_key(term: &mut TerminalsState, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+            term.pane = term.pane.next();
+            true
+        }
+        KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
+            term.pane = term.pane.prev();
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            move_terminals_selection(term, true);
+            true
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            move_terminals_selection(term, false);
+            true
+        }
+        KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+            step_terminals_page_nav(term, code);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn handle_terminals_action_key(
+    state: &mut TuiState,
+    code: KeyCode,
+    transport: Transport<'_>,
+) -> KeyFlow {
+    match code {
+        KeyCode::Char('r') => refresh_terminals(state, transport),
+        KeyCode::Char('t') => refresh_timeline_events(state, transport),
+        KeyCode::Char('B') => cycle_selected_backup(state),
+        KeyCode::Char('A') => open_selected_approval_form(state),
+        KeyCode::Char('{') => cycle_selected_approval(state, false),
+        KeyCode::Char('}') => cycle_selected_approval(state, true),
+        KeyCode::Char('I') => open_terminal_input_form(state),
+        KeyCode::Char('c') => queue_reconcile_action(state),
+        KeyCode::Char('o') => queue_resolve_action_outcome(state),
+        KeyCode::Char('p') => queue_reconcile_process(state),
+        KeyCode::Char('b') => queue_acquire_or_release_lease(state),
+        KeyCode::Char('z') => queue_resize_terminal(state),
+        KeyCode::Char('w') => queue_send_pty_input(state),
+        KeyCode::Char('a') => attach_selected_pty(state),
+        _ => return KeyFlow::Unhandled,
+    }
+    KeyFlow::Handled
+}
+
 /// Dessine l'espace `Activity / Terminals` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let Some((hdr, body, hints)) = split_space_frame(area) else {
@@ -1693,8 +1730,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .iter()
         .map(|p| {
             let lease = p.lease_id.as_deref().unwrap_or(p.lease_state.as_str());
+            let gen_lbl = ascii_fold_opt(caps.ascii_only, "gén");
             format!(
-                "{} (gén {}) [{}] lease={lease} rev={}",
+                "{} ({gen_lbl} {}) [{}] lease={lease} rev={}",
                 p.terminal_id,
                 p.generation,
                 p.state,
@@ -1702,8 +1740,8 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             )
         })
         .collect();
-    let log_view = paginated_log_lines(term);
-    let rec_lines = reconciliation_lines(term);
+    let log_view = paginated_log_lines(term, caps.ascii_only);
+    let rec_lines = reconciliation_lines(term, caps.ascii_only);
 
     if area.width >= 100 {
         draw_wide(frame, body, state, &proc_rows, log_view, rec_lines);
@@ -1719,11 +1757,12 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     );
 }
 
-fn paginated_log_lines(term: &TerminalsState) -> Vec<Line<'static>> {
+fn paginated_log_lines(term: &TerminalsState, ascii: bool) -> Vec<Line<'static>> {
     if term.log_lines.is_empty() {
-        return vec![Line::from(
+        return vec![Line::from(ascii_fold_opt(
+            ascii,
             "Aucun journal PTY chargé (séquences ANSI neutralisées).",
-        )];
+        ))];
     }
     term.log_lines
         .iter()
@@ -1806,7 +1845,7 @@ fn draw_wide(
                 frame,
                 top,
                 " Timeline & Checkpoints ",
-                checkpoint_lines(term),
+                checkpoint_lines(term, caps.ascii_only),
                 term.pane == TerminalsPane::TimelineAndCheckpoints,
                 caps,
             );
@@ -1870,7 +1909,7 @@ fn draw_narrow(
             frame,
             body,
             " Timeline & Checkpoints ",
-            checkpoint_lines(term),
+            checkpoint_lines(term, caps.ascii_only),
             true,
             caps,
         ),
@@ -1886,10 +1925,17 @@ fn draw_narrow(
 }
 
 /// Formate les approbations humaines en attente de façon lisible (`S-02`).
-pub(crate) fn approval_lines(approvals: &[ApprovalItem], selected: usize) -> Vec<Line<'static>> {
+pub(crate) fn approval_lines(
+    approvals: &[ApprovalItem],
+    selected: usize,
+    ascii: bool,
+) -> Vec<Line<'static>> {
     if approvals.is_empty() {
         return Vec::new();
     }
+    let sep = if ascii { "|" } else { "·" };
+    let portee_lbl = ascii_fold_opt(ascii, "Portée");
+    let cons_lbl = ascii_fold_opt(ascii, "Conséquence");
     let mut lines = vec![Line::from(format!(
         "Approbations Guard ({}, 'A': voir) :",
         approvals.len()
@@ -1904,32 +1950,42 @@ pub(crate) fn approval_lines(approvals: &[ApprovalItem], selected: usize) -> Vec
             .take(18)
             .collect();
         lines.push(Line::from(format!(
-            "{mark}Action ({} · rev {}):",
+            "{mark}Action ({} {sep} rev {}):",
             item.outcome_label,
             item.revision.as_u64()
         )));
         lines.push(Line::from(item.action_id.clone()));
         lines.push(Line::from(format!("Cible : {}", item.scope_key)));
-        lines.push(Line::from(format!("Portée : {}", item.approval_scope)));
+        lines.push(Line::from(format!(
+            "{portee_lbl} : {}",
+            item.approval_scope
+        )));
         lines.push(Line::from(format!("Raison : {}", item.reason)));
-        lines.push(Line::from(format!("Conséquence : {}", item.consequence)));
+        lines.push(Line::from(format!(
+            "{cons_lbl} : {}",
+            ascii_fold_opt(ascii, &item.consequence)
+        )));
         lines.push(Line::from(format!("Preuve : {proof_short}...")));
     }
     lines
 }
 
-fn checkpoint_lines(term: &TerminalsState) -> Vec<Line<'static>> {
+fn checkpoint_lines(term: &TerminalsState, ascii: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let obs = term
         .last_observation
         .as_deref()
         .unwrap_or("aucune observation lue");
-    let cost = term.cost_summary.as_deref().unwrap_or("Coût inconnu");
-    lines.push(Line::from(format!("Dernière observation : {obs}")));
-    lines.push(Line::from(format!("Coût : {cost}")));
+    let unknown_cost = ascii_fold_opt(ascii, "Coût inconnu");
+    let cost = term.cost_summary.as_deref().unwrap_or(&unknown_cost);
+    let last_obs_lbl = ascii_fold_opt(ascii, "Dernière observation");
+    let cost_lbl = ascii_fold_opt(ascii, "Coût");
+    lines.push(Line::from(format!("{last_obs_lbl} : {obs}")));
+    lines.push(Line::from(format!("{cost_lbl} : {cost}")));
     if !term.timeline_events.is_empty() {
+        let ev_lbl = ascii_fold_opt(ascii, "Événements SearchEvents");
         lines.push(Line::from(format!(
-            "Événements SearchEvents ({}) :",
+            "{ev_lbl} ({}) :",
             term.timeline_events.len()
         )));
         for ev in term.timeline_events.iter().take(6) {
@@ -1948,9 +2004,10 @@ fn checkpoint_lines(term: &TerminalsState) -> Vec<Line<'static>> {
         && term.recovery_notes.is_empty()
         && term.timeline_events.is_empty()
     {
-        lines.push(Line::from(
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
             "Aucun checkpoint supervisé en attente ('t': SearchEvents)",
-        ));
+        )));
     }
     for c in &term.checkpoints {
         lines.push(Line::from(format!(
@@ -1961,15 +2018,18 @@ fn checkpoint_lines(term: &TerminalsState) -> Vec<Line<'static>> {
     for note in &term.recovery_notes {
         lines.push(Line::from(format!(
             "Reprise : {}",
-            sanitize_single_line(note)
+            ascii_fold_opt(ascii, note)
         )));
     }
     lines
 }
 
-fn reconciliation_lines(term: &TerminalsState) -> Vec<Line<'static>> {
+fn reconciliation_lines(term: &TerminalsState, ascii: bool) -> Vec<Line<'static>> {
+    let zero_lbl = ascii_fold_opt(ascii, "(zéro retry auto)");
+    let dash = if ascii { "--" } else { "—" };
+    let sep = if ascii { "|" } else { "·" };
     let mut lines = vec![Line::from(format!(
-        "Actions OutcomeUnknown : {} (zéro retry auto)",
+        "Actions OutcomeUnknown : {} {zero_lbl}",
         term.uncertain_actions.len()
     ))];
     for (idx, item) in term.uncertain_actions.iter().enumerate() {
@@ -1984,7 +2044,7 @@ fn reconciliation_lines(term: &TerminalsState) -> Vec<Line<'static>> {
             ReconciliationStatus::Resolved(res) => res.as_str(),
         };
         lines.push(Line::from(format!(
-            "{mark}{} {status_lbl} (rev {}) — {} ({})",
+            "{mark}{} {status_lbl} (rev {}) {dash} {} ({})",
             item.action_id,
             item.revision.as_u64(),
             item.description,
@@ -1992,11 +2052,20 @@ fn reconciliation_lines(term: &TerminalsState) -> Vec<Line<'static>> {
         )));
     }
     if let Some(b) = term.selected_backup_entry() {
-        lines.push(Line::from("Sauvegarde sélectionnée ('B': changer) :"));
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
+            "Sauvegarde sélectionnée ('B': changer) :",
+        )));
         lines.push(Line::from(b.backup_id.clone()));
+        let val_lbl = if b.validation_status == "non validée" {
+            ascii_fold_opt(ascii, "non validée")
+        } else {
+            b.validation_status.clone()
+        };
+        let lin_lbl = ascii_fold_opt(ascii, "lignée");
         lines.push(Line::from(format!(
-            "validation: {} · lignée: {}",
-            b.validation_status, b.lineage_status
+            "validation: {val_lbl} {sep} {lin_lbl}: {}",
+            b.lineage_status
         )));
     } else {
         lines.push(Line::from(format!(
@@ -2004,10 +2073,15 @@ fn reconciliation_lines(term: &TerminalsState) -> Vec<Line<'static>> {
             term.backups.len()
         )));
     }
-    lines.extend(approval_lines(&term.approvals, term.selected_approval));
+    lines.extend(approval_lines(
+        &term.approvals,
+        term.selected_approval,
+        ascii,
+    ));
     if !term.terminal_input_draft.is_empty() {
+        let kept_lbl = ascii_fold_opt(ascii, "Saisie terminal conservée");
         lines.push(Line::from(format!(
-            "Saisie terminal conservée : {}",
+            "{kept_lbl} : {}",
             sanitize_single_line(&term.terminal_input_draft)
         )));
     }
@@ -2015,7 +2089,7 @@ fn reconciliation_lines(term: &TerminalsState) -> Vec<Line<'static>> {
         lines.push(Line::from(confirm.banner_line()));
     }
     if let Some(tracked) = &term.tracked_command {
-        lines.push(Line::from(tracked.status_line()));
+        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
     }
     lines
 }
@@ -2023,10 +2097,13 @@ fn reconciliation_lines(term: &TerminalsState) -> Vec<Line<'static>> {
 /// Lignes de `Activity / Terminals` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let term = &state.spaces.terminals;
+    let ascii = state.capabilities.ascii_only;
+    let etat_lbl = ascii_fold_opt(ascii, "État Activity/Terminals");
+    let gen_lbl = ascii_fold_opt(ascii, "gén");
     let mut lines = vec![
         Line::from(format!(
-            "État Activity/Terminals : {}",
-            term.load_state.summary()
+            "{etat_lbl} : {}",
+            term.load_state.summary_for(ascii)
         )),
         Line::from(format!("Processus PTY : {}", term.processes.len())),
     ];
@@ -2037,7 +2114,7 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             "  "
         };
         lines.push(Line::from(format!(
-            "{mark}{} (gén {}) [{}] rev={}",
+            "{mark}{} ({gen_lbl} {}) [{}] rev={}",
             p.terminal_id,
             p.generation,
             p.state,
@@ -2051,7 +2128,7 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     for l in term.log_lines.iter().skip(term.log_offset).take(8) {
         lines.push(Line::from(format!("  | {}", sanitize_single_line(l))));
     }
-    lines.extend(checkpoint_lines(term).into_iter().take(6));
-    lines.extend(reconciliation_lines(term));
+    lines.extend(checkpoint_lines(term, ascii).into_iter().take(6));
+    lines.extend(reconciliation_lines(term, ascii));
     lines
 }

@@ -2578,6 +2578,7 @@ pub fn build_palette_entries(fixture: bool) -> Vec<PaletteCommand> {
             shortcut: group.shortcut,
             par_group: Some(group.id),
             ipc_name: operation_to_ipc_name(group.primary_operation),
+            csv_repair: false,
         });
     }
     for group in PARITY_GROUPS {
@@ -2590,6 +2591,7 @@ pub fn build_palette_entries(fixture: bool) -> Vec<PaletteCommand> {
                     shortcut: group.shortcut,
                     par_group: Some(group.id),
                     ipc_name: po.ipc_name,
+                    csv_repair: false,
                 });
             }
         }
@@ -2686,6 +2688,7 @@ const fn quick_cmd(
         shortcut,
         par_group: None,
         ipc_name: operation_to_ipc_name(operation),
+        csv_repair: false,
     }
 }
 

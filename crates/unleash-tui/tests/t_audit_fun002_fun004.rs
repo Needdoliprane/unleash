@@ -28,8 +28,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use unleash_client::ClientConfig;
 use unleash_domain::{
-    AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, ReceiptId, Revision, Sequence,
-    StreamId,
+    AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, MissionId, ProjectId, ReceiptId,
+    Revision, RunId, RunState, Sequence, StreamId,
 };
 use unleash_platform::bind_private_unix_listener;
 use unleash_protocol::dto::{
@@ -65,10 +65,12 @@ use unleash_protocol::{
     EventCursor, HelloRequest, HelloResponse, IpcError, MAX_FRAME_BYTES, OperationKind,
     OperationName, ProtocolVersion, PublishWorkflowVersionPayload, QueryEnvelope, QueryResponse,
     ReasonCode, ReceiptState, ReconcileProcessPayload, RecordDiscoveryDecisionPayload, RetryClass,
+    RunCoverageStatus, RunListEntry, RunPage, RunPageCoverage, RunPurpose,
     SaveWorkflowDraftPayload, SetProviderProfilePayload, TestProviderProfilePayload,
     ValidateWorkflowDraftPayload, from_json_str_strict,
 };
 use unleash_testkit::local_test_dir;
+use unleash_tui::spaces::command_form::FieldKind;
 use unleash_tui::spaces::overview_panel::{GuidedSetupDraftState, OverviewSubView};
 use unleash_tui::spaces::parity::PARITY_GROUPS;
 use unleash_tui::{
@@ -177,16 +179,38 @@ fn connected_populated_state() -> TuiState {
             "revision": 3,
             "created_at_ms": 1,
         }],
-        "missions": [{
-            "mission_id": Uuid::from_u128(MISSION).to_string(),
-            "goal_id": null,
+        "missions": [
+            {
+                "mission_id": Uuid::from_u128(MISSION).to_string(),
+                "goal_id": null,
+                "project_id": Uuid::from_u128(PROJECT).to_string(),
+                "owner_kind": "user",
+                "completion_policy": "mechanical",
+                "state": "active",
+                "revision": 4,
+            },
+            {
+                "mission_id": Uuid::from_u128(0xFEED_0102).to_string(),
+                "goal_id": null,
+                "project_id": Uuid::from_u128(PROJECT).to_string(),
+                "owner_kind": "user",
+                "completion_policy": "mechanical",
+                "state": "active",
+                "revision": 1,
+            }
+        ],
+        "terminals": [{
+            "terminal_id": Uuid::from_u128(0xFEED_4001).to_string(),
+            "process_run_uuid": Uuid::from_u128(0xFEED_4002).to_string(),
             "project_id": Uuid::from_u128(PROJECT).to_string(),
-            "owner_kind": "user",
-            "completion_policy": "mechanical",
-            "state": "active",
-            "revision": 4,
+            "generation": 1,
+            "state": "running",
+            "lease_state": "held",
+            "lease_id": Uuid::from_u128(0xFEED_4003).to_string(),
+            "resource_fence": 2,
+            "next_input_seq": 1,
+            "revision": 1
         }],
-        "terminals": [],
     });
     apply_backend_update_with_transport(
         &mut state,
@@ -197,6 +221,343 @@ fn connected_populated_state() -> TuiState {
         },
         None,
     );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListGoals,
+            result: json!({
+                "items": [{
+                    "goal_id": Uuid::from_u128(0xFEED_0201).to_string(),
+                    "project_id": Uuid::from_u128(PROJECT).to_string(),
+                    "title": "Goal Alpha",
+                    "state": "active",
+                    "completion_policy": "mechanical",
+                    "revision": 2
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListWorktrees,
+            result: json!({
+                "repo_id": "repo.alpha",
+                "items": [{
+                    "worktree_id": Uuid::from_u128(0xFEED_5001).to_string(),
+                    "path": "/tmp/wt-alpha",
+                    "branch_ref": "refs/heads/main",
+                    "dirty": "clean",
+                    "ownership": "managed",
+                    "revision": 1,
+                    "head_oid": { "format": "sha1", "hex": "0123456789abcdef0123456789abcdef01234567" }
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListAgents,
+            result: json!({
+                "items": [{
+                    "agent_id": Uuid::from_u128(0xFEED_6001).to_string(),
+                    "name": "Agent Alpha",
+                    "level": "N",
+                    "state": "active",
+                    "session_id": Uuid::from_u128(0xFEED_6002).to_string(),
+                    "revision": 1
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListInvocations,
+            result: json!({
+                "items": [{
+                    "invocation_id": Uuid::from_u128(0xFEED_6003).to_string(),
+                    "agent_id": Uuid::from_u128(0xFEED_6001).to_string(),
+                    "state": "running",
+                    "revision": 1
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListConversations,
+            result: json!({
+                "items": [{
+                    "conversation_id": Uuid::from_u128(0xFEED_7001).to_string(),
+                    "title": "Fil Alpha",
+                    "revision": 1
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListDecisions,
+            result: json!({
+                "items": [{
+                    "decision_id": Uuid::from_u128(0xFEED_7002).to_string(),
+                    "title": "Decision Alpha",
+                    "status": "pending",
+                    "revision": 1
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::InspectRecovery,
+            result: json!({
+                "actions": [
+                    {
+                        "action_id": Uuid::from_u128(0xFEED_8001).to_string(),
+                        "project_id": Uuid::from_u128(PROJECT).to_string(),
+                        "state": "approval_required",
+                        "approval_scope": "external_dispatch",
+                        "scope_key": "notion.write",
+                        "payload_digest": ALT_DIGEST,
+                        "reason": "Approbation test",
+                        "revision": 1
+                    },
+                    {
+                        "action_id": Uuid::from_u128(0xFEED_8002).to_string(),
+                        "project_id": Uuid::from_u128(PROJECT).to_string(),
+                        "state": "outcome_unknown",
+                        "classification": "uncertain",
+                        "recovery_strategy": "reconcile",
+                        "reason": "Issue test",
+                        "revision": 1
+                    }
+                ]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetBackupManifest,
+            result: json!({
+                "backup_id": Uuid::from_u128(0xFEED_8003).to_string(),
+                "action_state": "validated",
+                "lineage_status": "matched",
+                "state": "completed",
+                "manifest_path": "/tmp/backup-alpha.json",
+                "manifest_digest": ALT_DIGEST
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListReports,
+            result: json!({
+                "items": [{
+                    "report_id": Uuid::from_u128(0xFEED_9001).to_string(),
+                    "title": "Rapport Alpha",
+                    "scope": "mission",
+                    "revision": 1
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetSecretReferenceStatus,
+            result: json!({
+                "items": [{
+                    "secret_ref_id": Uuid::from_u128(0xFEED_A001).to_string(),
+                    "namespace": "provider",
+                    "purpose": "api_key",
+                    "secret_kind": "bearer_token",
+                    "target_kind": "provider_profile",
+                    "target_id": "default",
+                    "scope_kind": "user",
+                    "scope_id": "default",
+                    "backend_kind": "os_keychain",
+                    "status": "active",
+                    "revision": 1
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListProviderProfiles,
+            result: json!({
+                "items": [{
+                    "profile_id": Uuid::from_u128(0xFEED_B001).to_string(),
+                    "profile_version": 1,
+                    "profile_version_ref": "prof:1",
+                    "provider_kind": "ollama",
+                    "model": "qwen3-coder",
+                    "qualification": "validated",
+                    "local_only": true,
+                    "secret_ref": "keyring://ovpt-unleash/test-ref",
+                    "revision": 1
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::ListConnectorAccounts,
+            result: json!({
+                "accounts": [{
+                    "account_id": Uuid::from_u128(0xFEED_C001).to_string(),
+                    "provider": "notion",
+                    "status": "connected",
+                    "consented_scopes": ["read"],
+                    "revision": 1
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::SearchKnowledge,
+            result: json!({
+                "items": [{
+                    "id": Uuid::from_u128(0xFEED_D001).to_string(),
+                    "kind": "document",
+                    "title": "Doc Alpha",
+                    "provenance": "repo:local",
+                    "freshness": "fresh",
+                    "preview": "Extrait"
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetWorkflowDraft,
+            result: json!({
+                "draft_id": Uuid::from_u128(0xFEED_3001).to_string(),
+                "revision": 2,
+                "text": "step a -> done"
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::SearchSkills,
+            result: json!({
+                "items": [{
+                    "skill_id": Uuid::from_u128(0xFEED_2001).to_string(),
+                    "version": "1.0.0",
+                    "namespace": "project",
+                    "status": "draft",
+                    "revision": 2,
+                    "contracts": "strict_io",
+                    "evaluation": "passed",
+                    "content": "# Skill Test\n",
+                    "content_digest": ALT_DIGEST
+                }]
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::QueryAnswered {
+            operation: OperationName::GetAutomationEvaluation,
+            result: json!({
+                "draft_id": Uuid::from_u128(0xFEED_3001).to_string(),
+                "step_id": Uuid::from_u128(0xFEED_3002).to_string(),
+                "target": "fixture",
+                "verdict": "waiting_human",
+                "detail": "AUTOMATION_HUMAN_STEP_REQUIRED",
+                "revision": 3
+            }),
+            watermark: Some(cursor(10)),
+        },
+        None,
+    );
+    let (wf_tx, mut wf_rx) = mpsc::channel::<BackendCommand>(8);
+    handle_terminal_event(&mut state, key(KeyCode::Char('5')), Some(&wf_tx));
+    let _ = drain(&mut wf_rx);
+    apply_backend_update_with_transport(
+        &mut state,
+        BackendUpdate::WorkflowProjects {
+            result: Ok((
+                json!([{"project_id": ProjectId::from_u128(PROJECT), "name": "Alpha"}]),
+                Some(cursor(10)),
+            )),
+        },
+        Some(&wf_tx),
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&wf_tx));
+    if let Some(BackendCommand::ListRuns { ticket, .. }) = drain(&mut wf_rx).into_iter().next() {
+        apply_backend_update_with_transport(
+            &mut state,
+            BackendUpdate::WorkflowPage {
+                ticket,
+                result: Ok((
+                    RunPage {
+                        project_id: ProjectId::from_u128(PROJECT),
+                        items: vec![RunListEntry {
+                            run_id: RunId::from_u128(0xFEED_1001),
+                            mission_id: MissionId::from_u128(MISSION),
+                            workflow_version_id: String::from("demo.workflow:1"),
+                            state: RunState::Running,
+                            revision: Revision::new(2),
+                            purpose: RunPurpose::Operational,
+                        }],
+                        next_cursor: None,
+                        coverage: RunPageCoverage {
+                            status: RunCoverageStatus::Complete,
+                        },
+                    },
+                    cursor(10),
+                )),
+            },
+            Some(&wf_tx),
+        );
+    }
+    handle_terminal_event(&mut state, key(KeyCode::Char('1')), None);
     state
 }
 
@@ -646,9 +1007,10 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
     render_once(&mut term120, &mut state).unwrap();
     let s120 = buffer_text(&term120);
     assert!(
-        s120.contains("Créer mission finale")
-            || s120.contains("Plan CSV v2")
-            || s120.contains("replay"),
+        s120.contains("Brouillon, Validation & Aperçu Q-20")
+            && (s120.contains("Créer mission finale")
+                || s120.contains("Plan CSV v2")
+                || s120.contains("replay")),
         "résumé preview visible en 120x40 :\n{s120}"
     );
     let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -657,7 +1019,7 @@ fn fun002_guided_setup_full_lifecycle_edit_invalidation_validation_preview_apply
     render_once(&mut term80, &mut state).unwrap();
     let s80 = buffer_text(&term80);
     assert!(
-        s80.contains("Brouillon, Validation & Aperçu Q-20")
+        s80.contains("Brouillon, Validation & Apercu Q-20")
             && (s80.contains("Validation : valid") || s80.contains("validation"))
             && (s80.contains("Créer mission finale") || s80.contains("replay")),
         "Q-20 brouillon, validation et aperçu doivent rester visibles en 80x24 :\n{s80}"
@@ -1435,7 +1797,12 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
 
     for (idx, op) in client_cmds.iter().enumerate() {
         let mut state = connected_populated_state();
-        if *op == OperationName::ApplyGuidedSetup {
+        if matches!(
+            *op,
+            OperationName::SaveGuidedSetupDraft
+                | OperationName::ValidateGuidedSetup
+                | OperationName::ApplyGuidedSetup
+        ) {
             let tpl = state.spaces.overview_meta.templates[0].clone();
             let mut draft =
                 GuidedSetupDraftState::from_template(&tpl, state.spaces.overview.selected_project);
@@ -1512,6 +1879,48 @@ fn fun004_all_108_client_commands_across_58_par_groups_are_executable_with_error
             );
             handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
         } else {
+            // A05-008 : si un champ obligatoire est intentionnellement vide faute de contexte,
+            // l'opérateur le saisit au clavier avant soumission.
+            let missing_fields: Vec<(usize, FieldKind, &'static str)> = state
+                .command_drawer
+                .as_ref()
+                .map(|d| {
+                    d.fields
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.required && f.value.trim().is_empty())
+                        .map(|(i, f)| (i, f.kind, f.key))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (field_idx, kind, key_name) in missing_fields {
+                let current_focus = state.command_drawer.as_ref().map_or(0, |d| d.focused_field);
+                if field_idx > current_focus {
+                    for _ in 0..(field_idx - current_focus) {
+                        handle_terminal_event(&mut state, key(KeyCode::Down), transport);
+                    }
+                } else {
+                    for _ in 0..(current_focus - field_idx) {
+                        handle_terminal_event(&mut state, key(KeyCode::Up), transport);
+                    }
+                }
+                let val = match kind {
+                    FieldKind::Uuid => {
+                        Uuid::from_u128(0xCAFE_0000 + u128::try_from(idx + field_idx + 1).unwrap())
+                            .to_string()
+                    }
+                    FieldKind::Sha256 => String::from(ALT_DIGEST),
+                    FieldKind::GitOid => String::from("0123456789abcdef0123456789abcdef01234567"),
+                    FieldKind::JsonObject => String::from("{\"k\":\"v\"}"),
+                    FieldKind::Int { min, .. } => min.max(1).to_string(),
+                    FieldKind::Bool => String::from("true"),
+                    FieldKind::Enum(opts) => opts.first().copied().unwrap_or("default").to_owned(),
+                    FieldKind::Text | FieldKind::CsvList => format!("val-{key_name}"),
+                };
+                handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+                handle_terminal_event(&mut state, Event::Paste(val), transport);
+                handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+            }
             handle_terminal_event(&mut state, key(KeyCode::Tab), transport);
             handle_terminal_event(&mut state, key(KeyCode::BackTab), transport);
         }
@@ -2798,6 +3207,46 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
             }
             handle_terminal_event(&mut st, Event::Paste(new_val.to_owned()), transport);
             handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
+            // Remplir tout autre champ obligatoire resté vide faute de contexte (ex. payload_digest)
+            let missing: Vec<(usize, FieldKind, &'static str)> = st
+                .command_drawer
+                .as_ref()
+                .map(|d| {
+                    d.fields
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.required && f.value.trim().is_empty())
+                        .map(|(i, f)| (i, f.kind, f.key))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (fi, kind, key_name) in missing {
+                let cur = st.command_drawer.as_ref().map_or(0, |d| d.focused_field);
+                if fi > cur {
+                    for _ in 0..(fi - cur) {
+                        handle_terminal_event(&mut st, key(KeyCode::Down), transport);
+                    }
+                } else {
+                    for _ in 0..(cur - fi) {
+                        handle_terminal_event(&mut st, key(KeyCode::Up), transport);
+                    }
+                }
+                let fill = match kind {
+                    FieldKind::Uuid => {
+                        Uuid::from_u128(0xCAFE_9000 + u128::try_from(fi + 1).unwrap()).to_string()
+                    }
+                    FieldKind::Sha256 => String::from(ALT_DIGEST),
+                    FieldKind::GitOid => String::from("0123456789abcdef0123456789abcdef01234567"),
+                    FieldKind::JsonObject => String::from("{\"k\":\"v\"}"),
+                    FieldKind::Int { min, .. } => min.max(1).to_string(),
+                    FieldKind::Bool => String::from("true"),
+                    FieldKind::Enum(opts) => opts.first().copied().unwrap_or("default").to_owned(),
+                    FieldKind::Text | FieldKind::CsvList => format!("val-{key_name}"),
+                };
+                handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
+                handle_terminal_event(&mut st, Event::Paste(fill), transport);
+                handle_terminal_event(&mut st, key(KeyCode::Enter), transport);
+            }
             handle_terminal_event(&mut st, ctrl('s'), transport);
             if st
                 .command_drawer
@@ -3061,7 +3510,7 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
         {
             handle_terminal_event(&mut st, key(KeyCode::Char('y')), transport);
         }
-        let env = next_sent_command(&mut cmd_rx);
+        let env = next_sent_command_ctx(&mut cmd_rx, &format!("refresh:{}", cmd_op.as_str()), &st);
         apply_backend_update_with_transport(
             &mut st,
             completed_receipt(env.command_id, env.aggregate_id, 2, 40, None),

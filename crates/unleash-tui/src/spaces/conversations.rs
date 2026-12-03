@@ -16,12 +16,12 @@ use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
-    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, restore_selection_by_id, split_space_frame,
-    split_wide_columns, step_confirmation,
+    ascii_fold_opt, draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel,
+    format_ipc_error, move_index, request_query, resolve_aggregate_id, restore_selection_by_id,
+    split_space_frame, split_wide_columns, step_confirmation, step_list_navigation,
 };
 use crate::spaces::{KeyFlow, Transport};
-use crate::state::{InputMode, TuiState};
+use crate::state::{InputMode, Space, TuiState};
 
 /// Panneau actif dans `Conversations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -151,67 +151,19 @@ impl ConversationsState {
             return KeyFlow::Unhandled;
         }
         let conv = &mut state.spaces.conversations;
+        if handle_conversations_nav_key(conv, key.code) {
+            return KeyFlow::Handled;
+        }
         match key.code {
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
-                conv.pane = conv.pane.next();
-                KeyFlow::Handled
-            }
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
-                conv.pane = conv.pane.prev();
-                KeyFlow::Handled
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                match conv.pane {
-                    ConversationsPane::Threads => {
-                        move_index(&mut conv.selected_thread, conv.threads.len(), true);
-                    }
-                    ConversationsPane::DecisionsAndAlerts => {
-                        move_index(&mut conv.selected_decision, conv.decisions.len(), true);
-                    }
-                    ConversationsPane::Messages => {}
-                }
-                KeyFlow::Handled
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                match conv.pane {
-                    ConversationsPane::Threads => {
-                        move_index(&mut conv.selected_thread, conv.threads.len(), false);
-                    }
-                    ConversationsPane::DecisionsAndAlerts => {
-                        move_index(&mut conv.selected_decision, conv.decisions.len(), false);
-                    }
-                    ConversationsPane::Messages => {}
-                }
-                KeyFlow::Handled
-            }
             KeyCode::Char('r') => {
-                let project_id = state.spaces.overview.selected_project;
-                let sent = request_query(
-                    transport,
-                    OperationName::ListConversations,
-                    project_id,
-                    Map::new(),
-                );
-                let _ = request_query(
-                    transport,
-                    OperationName::ListDecisions,
-                    project_id,
-                    Map::new(),
-                );
-                let _ = request_query(transport, OperationName::ListAlerts, project_id, Map::new());
-                if sent {
-                    state.spaces.conversations.load_state = SpaceLoadState::Loading;
-                    state.status_line =
-                        String::from("Conversations : lecture des fils, décisions et alertes…");
-                } else {
-                    state.status_line =
-                        String::from("Transport indisponible : lecture Conversations non émise");
-                }
+                refresh_conversations(state, transport);
                 KeyFlow::Handled
             }
             KeyCode::Char('e') => {
-                state.editor =
+                let mut ed =
                     crate::editor::TuiEditor::new(&state.spaces.conversations.draft_message);
+                ed.move_to_end();
+                state.editor = ed;
                 state.mode = InputMode::Editing;
                 state.status_line = String::from(
                     "Rédaction brouillon message (Esc: sauvegarder brouillon local sans envoi)",
@@ -287,6 +239,7 @@ impl ConversationsState {
             OperationName::ListAlerts => {
                 if let Some(arr) = result
                     .get("alerts")
+                    .or_else(|| result.get("items"))
                     .and_then(Value::as_array)
                     .or_else(|| result.as_array())
                 {
@@ -295,6 +248,7 @@ impl ConversationsState {
                         .filter_map(|v| v.get("message").and_then(Value::as_str))
                         .map(sanitize_single_line)
                         .collect();
+                    self.load_state = self.compute_load_state();
                 }
             }
             _ => {}
@@ -302,9 +256,22 @@ impl ConversationsState {
         None
     }
 
+    fn compute_load_state(&self) -> SpaceLoadState {
+        if self.threads.is_empty()
+            && self.messages.is_empty()
+            && self.decisions.is_empty()
+            && self.alerts.is_empty()
+        {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
+        }
+    }
+
     fn project_conversations(&mut self, result: &Value) {
         let Some(arr) = result
             .get("conversations")
+            .or_else(|| result.get("items"))
             .and_then(Value::as_array)
             .or_else(|| result.as_array())
         else {
@@ -343,15 +310,15 @@ impl ConversationsState {
             &mut self.selected_thread,
             |t| t.thread_id.as_str(),
         );
-        self.load_state = if self.threads.is_empty() && self.decisions.is_empty() {
-            SpaceLoadState::Empty
-        } else {
-            SpaceLoadState::Ready
-        };
+        self.load_state = self.compute_load_state();
     }
 
     fn project_messages(&mut self, result: &Value) {
-        let Some(arr) = result.get("messages").and_then(Value::as_array) else {
+        let Some(arr) = result
+            .get("messages")
+            .or_else(|| result.get("items"))
+            .and_then(Value::as_array)
+        else {
             return;
         };
         self.messages = arr
@@ -382,12 +349,13 @@ impl ConversationsState {
                     .unwrap_or_default(),
             })
             .collect();
-        self.load_state = SpaceLoadState::Ready;
+        self.load_state = self.compute_load_state();
     }
 
     fn project_decisions(&mut self, result: &Value) {
         let Some(arr) = result
             .get("decisions")
+            .or_else(|| result.get("items"))
             .and_then(Value::as_array)
             .or_else(|| result.as_array())
         else {
@@ -426,7 +394,7 @@ impl ConversationsState {
             &mut self.selected_decision,
             |d| d.decision_id.as_str(),
         );
-        self.load_state = SpaceLoadState::Ready;
+        self.load_state = self.compute_load_state();
     }
 }
 
@@ -507,6 +475,81 @@ fn queue_send_draft_message(state: &mut TuiState) {
     state.spaces.conversations.pending_confirm = Some(confirm);
 }
 
+fn handle_conversations_nav_key(conv: &mut ConversationsState, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+            conv.pane = conv.pane.next();
+            true
+        }
+        KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
+            conv.pane = conv.pane.prev();
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            move_conversations_selection(conv, true);
+            true
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            move_conversations_selection(conv, false);
+            true
+        }
+        KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+            match conv.pane {
+                ConversationsPane::Threads => {
+                    let _ =
+                        step_list_navigation(&mut conv.selected_thread, conv.threads.len(), code);
+                }
+                ConversationsPane::DecisionsAndAlerts => {
+                    let _ = step_list_navigation(
+                        &mut conv.selected_decision,
+                        conv.decisions.len(),
+                        code,
+                    );
+                }
+                ConversationsPane::Messages => {}
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn move_conversations_selection(conv: &mut ConversationsState, forward: bool) {
+    match conv.pane {
+        ConversationsPane::Threads => {
+            move_index(&mut conv.selected_thread, conv.threads.len(), forward);
+        }
+        ConversationsPane::DecisionsAndAlerts => {
+            move_index(&mut conv.selected_decision, conv.decisions.len(), forward);
+        }
+        ConversationsPane::Messages => {}
+    }
+}
+
+fn refresh_conversations(state: &mut TuiState, transport: Transport<'_>) {
+    let project_id = state.spaces.overview.selected_project;
+    let sent = request_query(
+        transport,
+        OperationName::ListConversations,
+        project_id,
+        Map::new(),
+    );
+    let _ = request_query(
+        transport,
+        OperationName::ListDecisions,
+        project_id,
+        Map::new(),
+    );
+    let _ = request_query(transport, OperationName::ListAlerts, project_id, Map::new());
+    if sent {
+        state.spaces.conversations.load_state = SpaceLoadState::Loading;
+        state.status_line = String::from("Conversations : lecture des fils, décisions et alertes…");
+    } else {
+        state.status_line =
+            String::from("Transport indisponible : lecture Conversations non émise");
+    }
+}
+
 /// Dessine l'espace `Conversations` (Missions, Threads `N+2/N+1`, Décisions & Alertes).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let Some((hdr, body, hints)) = split_space_frame(area) else {
@@ -529,8 +572,11 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .iter()
         .map(|t| format!("{} [{}] {}", t.title, t.visibility_scope, t.thread_id))
         .collect();
-    let msg_lines = message_lines(conv);
-    let dec_lines = decision_alert_lines(conv);
+    let live_edit = (state.mode == InputMode::Editing
+        && state.active_space == Space::Conversations)
+        .then(|| state.editor.text());
+    let msg_lines = message_lines(conv, live_edit.as_deref(), caps.ascii_only);
+    let dec_lines = decision_alert_lines(conv, caps.ascii_only);
 
     if area.width >= 100 {
         draw_wide(frame, body, state, &thread_rows, msg_lines, dec_lines);
@@ -626,7 +672,11 @@ fn draw_narrow(
     }
 }
 
-fn message_lines(conv: &ConversationsState) -> Vec<Line<'static>> {
+fn message_lines(
+    conv: &ConversationsState,
+    live_editor: Option<&str>,
+    ascii: bool,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if conv.messages.is_empty() {
         lines.push(Line::from("Aucun message dans ce fil."));
@@ -640,10 +690,30 @@ fn message_lines(conv: &ConversationsState) -> Vec<Line<'static>> {
             lines.push(Line::from(format!("[{}] {}{cites}", msg.author, msg.body)));
         }
     }
-    if conv.draft_message.is_empty() {
-        lines.push(Line::from("Brouillon local (conservé hors ligne) : (vide)"));
+    if let Some(live_text) = live_editor {
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
+            "Brouillon local [EDITION EN COURS] (Esc: sauver) :",
+        )));
+        let split_lines: Vec<&str> = live_text.split('\n').collect();
+        let total = split_lines.len();
+        for (idx, raw_line) in split_lines.into_iter().take(12).enumerate() {
+            let suffix = if idx + 1 == total { "_" } else { "" };
+            lines.push(Line::from(format!(
+                "  | {}{suffix}",
+                sanitize_single_line(raw_line)
+            )));
+        }
+    } else if conv.draft_message.is_empty() {
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
+            "Brouillon local (conservé hors ligne) : (vide)",
+        )));
     } else {
-        lines.push(Line::from("Brouillon local (conservé hors ligne) :"));
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
+            "Brouillon local (conservé hors ligne) :",
+        )));
         for raw_line in conv.draft_message.split('\n').take(12) {
             lines.push(Line::from(format!(
                 "  | {}",
@@ -652,13 +722,14 @@ fn message_lines(conv: &ConversationsState) -> Vec<Line<'static>> {
         }
     }
     if let Some(tracked) = &conv.tracked_command {
-        lines.push(Line::from(tracked.status_line()));
+        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
     }
     lines
 }
 
-fn decision_alert_lines(conv: &ConversationsState) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from(format!("Décisions : {}", conv.decisions.len()))];
+fn decision_alert_lines(conv: &ConversationsState, ascii: bool) -> Vec<Line<'static>> {
+    let dec_lbl = ascii_fold_opt(ascii, "Décisions");
+    let mut lines = vec![Line::from(format!("{dec_lbl} : {}", conv.decisions.len()))];
     for (idx, dec) in conv.decisions.iter().enumerate() {
         let mark = if idx == conv.selected_decision {
             "> "
@@ -689,10 +760,12 @@ fn decision_alert_lines(conv: &ConversationsState) -> Vec<Line<'static>> {
 /// Lignes de `Conversations` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let conv = &state.spaces.conversations;
+    let ascii = state.capabilities.ascii_only;
+    let etat_lbl = ascii_fold_opt(ascii, "État Conversations");
     let mut lines = vec![
         Line::from(format!(
-            "État Conversations : {}",
-            conv.load_state.summary()
+            "{etat_lbl} : {}",
+            conv.load_state.summary_for(ascii)
         )),
         Line::from(format!("Fils : {}", conv.threads.len())),
     ];
@@ -707,7 +780,10 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             t.title, t.visibility_scope, t.thread_id
         )));
     }
-    lines.extend(message_lines(conv));
-    lines.extend(decision_alert_lines(conv));
+    let live_edit = (state.mode == InputMode::Editing
+        && state.active_space == Space::Conversations)
+        .then(|| state.editor.text());
+    lines.extend(message_lines(conv, live_edit.as_deref(), ascii));
+    lines.extend(decision_alert_lines(conv, ascii));
     lines
 }

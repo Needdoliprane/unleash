@@ -25,6 +25,7 @@ pub mod agents;
 pub mod automations;
 pub mod command_form;
 pub mod conversations;
+pub mod csv_repair;
 pub mod knowledge;
 pub mod overview;
 pub mod overview_panel;
@@ -253,6 +254,7 @@ pub(crate) fn linear_lines(state: &TuiState, area: Rect) -> Vec<Line<'static>> {
             WorkflowsSubView::Runs => state.workflows.lines(
                 usize::from(area.height.saturating_sub(7)),
                 usize::from(area.width),
+                state.capabilities.ascii_only,
             ),
             WorkflowsSubView::Automations => automations::linear_lines(state),
         },
@@ -274,6 +276,7 @@ fn draw_workflows(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         state.workflows.lines(
             usize::from(inner.height.saturating_sub(4)),
             usize::from(inner.width),
+            state.capabilities.ascii_only,
         ),
         state.capabilities.ascii_only,
     );
@@ -382,6 +385,9 @@ fn collect_space_notes(
     transport: Transport<'_>,
 ) -> Vec<String> {
     let mut notes = Vec::new();
+    let conn = state.connection.clone();
+    let authority_generation = state.authority_generation;
+    let vault = std::sync::Arc::clone(&state.secret_vault);
     let spaces = &mut state.spaces;
     for maybe in [
         spaces.overview_meta.apply_update(update, transport),
@@ -393,9 +399,13 @@ fn collect_space_notes(
         spaces.knowledge.apply_update(update),
         spaces.terminals.apply_update(update),
         spaces.reports.apply_update(update),
-        spaces
-            .settings
-            .apply_update_with_transport(update, transport),
+        spaces.settings.apply_update_with_context(
+            update,
+            transport,
+            &conn,
+            authority_generation,
+            &vault,
+        ),
     ]
     .into_iter()
     .flatten()

@@ -2,6 +2,7 @@
 //! État de présentation de la TUI OVPT Unleash (`F015`, 10 espaces, charge M0 virtualisée).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use unleash_domain::{AuthorityGeneration, Revision};
 use unleash_protocol::{EventCursor, OperationName};
@@ -9,8 +10,10 @@ use unleash_protocol::{EventCursor, OperationName};
 use crate::editor::TuiEditor;
 use crate::pty_view::PtyPanel;
 use crate::sanitize::sanitize_single_line;
+use crate::secret_vault::{SecretVaultBackend, UnavailableSecretVault};
 use crate::spaces::Spaces;
 use crate::spaces::command_form::CommandFormState;
+use crate::spaces::csv_repair::CsvRepairModalState;
 use crate::terminal::TerminalCapabilities;
 use crate::workflows::Workflows;
 
@@ -190,6 +193,8 @@ pub enum InputMode {
     PtyAttached,
     /// Saisie masquée d'import secret (`BeginSecretImport`, zéro stockage d'octet en clair).
     SecretEntry,
+    /// Éditeur local de validation et correction CSV (`UX-CSV-001`, sans appel modèle).
+    CsvRepair,
     /// Aide contextuelle (`?`).
     Help,
 }
@@ -247,6 +252,8 @@ pub struct PaletteCommand {
     pub par_group: Option<&'static str>,
     /// Identifiant `IPC` normalisé (`op_*`).
     pub ipc_name: &'static str,
+    /// Indique s'il s'agit de l'action locale d'édition/correction CSV (`UX-CSV-001`).
+    pub csv_repair: bool,
 }
 
 /// État de connexion IPC affiché dans la barre de contexte.
@@ -273,6 +280,10 @@ pub enum ConnectionBanner {
 
 /// État de l'application TUI.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Drapeaux indépendants de session TUI (inspecteur, mode fixture, arrêt, suspension, préchargement)"
+)]
 pub struct TuiState {
     /// Espace actif parmi les 10 espaces.
     pub active_space: Space,
@@ -336,8 +347,20 @@ pub struct TuiState {
     pub spaces: Spaces,
     /// Tiroir/formulaire d'exécution clavier de commande (`FUN-002`, `FUN-004`).
     pub command_drawer: Option<CommandFormState>,
+    /// Modale intégrée de validation et correction CSV (`UX-CSV-001`).
+    pub csv_repair_modal: Option<CsvRepairModalState>,
+    /// Résumé lisible du dernier appel de requête ad hoc déclenché depuis la palette (`A05-009`).
+    pub query_inspector: Option<(OperationName, Vec<String>)>,
+    /// Opération de requête déclenchée explicitement depuis la palette en attente de projection (`A05-009`).
+    pub last_palette_query: Option<OperationName>,
+    /// Demande de suspension terminal via `Ctrl+Z` à traiter par la boucle `run_tui` (`A05-005`).
+    pub suspend_requested: bool,
     /// Lignée d'autorité annoncée par `Hello`, épinglée dans toute enveloppe nouvelle.
     pub authority_generation: Option<AuthorityGeneration>,
+    /// Coffre de secrets utilisé pour finaliser `BeginSecretImport -> SetSecretReference` (`TUI-010`).
+    pub secret_vault: Arc<dyn SecretVaultBackend>,
+    /// Active l'auto-chargement des projections lors des changements d'espace en exécution live (`A05-013`).
+    pub live_auto_fetch: bool,
     /// Les données et leases simulés sont réservés au banc M0.
     pub(crate) fixture: bool,
     pub(crate) workflows: Workflows,
@@ -347,6 +370,7 @@ impl TuiState {
     /// Construit l'état initial du client avant la connexion au daemon.
     #[must_use]
     pub fn new(capabilities: TerminalCapabilities) -> Self {
+        let ascii_only = capabilities.ascii_only;
         Self {
             active_space: Space::Overview,
             focus: FocusPane::AgentTree,
@@ -375,16 +399,33 @@ impl TuiState {
             notification_queue: VecDeque::with_capacity(64),
             dropped_notifications: 0,
             draft_base_revision: Revision::INITIAL,
-            status_line: String::from(
+            status_line: crate::spaces::theme::ascii_fold_opt(
+                ascii_only,
                 "Prêt · Tab: panneau · /: filtre · Ctrl+P: palette · ?: aide · q: quitter",
             ),
             should_quit: false,
             spaces: Spaces::default(),
             command_drawer: None,
+            csv_repair_modal: None,
+            query_inspector: None,
+            last_palette_query: None,
+            suspend_requested: false,
             authority_generation: None,
+            secret_vault: Arc::new(UnavailableSecretVault::default()),
+            live_auto_fetch: false,
             fixture: false,
             workflows: Workflows::default(),
         }
+    }
+
+    /// Injecte un backend de coffre de secrets (OS natif en live, `InMemorySecretVault` en test).
+    pub fn set_secret_vault(&mut self, vault: Arc<dyn SecretVaultBackend>) {
+        self.secret_vault = vault;
+    }
+
+    /// Active ou désactive la prélecture automatique d'espace au changement d'onglet (`A05-013`).
+    pub const fn set_live_auto_fetch(&mut self, enabled: bool) {
+        self.live_auto_fetch = enabled;
     }
 
     /// Construit la charge de test M0 avec 1 000 agents, 100 000 événements
@@ -547,8 +588,15 @@ impl TuiState {
             .palette_commands
             .iter()
             .filter(|cmd| {
-                needle.is_empty()
-                    || cmd.label.to_lowercase().contains(&needle)
+                if needle.is_empty() {
+                    return true;
+                }
+                if cmd.csv_repair {
+                    return cmd.label.to_lowercase().contains(&needle)
+                        || cmd.shortcut.to_lowercase().contains(&needle)
+                        || "csv".contains(&needle);
+                }
+                cmd.label.to_lowercase().contains(&needle)
                     || cmd.operation.as_str().to_lowercase().contains(&needle)
                     || cmd.ipc_name.to_lowercase().contains(&needle)
                     || cmd
@@ -558,6 +606,9 @@ impl TuiState {
             .collect();
         if !needle.is_empty() {
             matched.sort_by_key(|cmd| {
+                if cmd.csv_repair {
+                    return u8::from(!cmd.label.to_lowercase().starts_with(&needle));
+                }
                 let op_low = cmd.operation.as_str().to_lowercase();
                 if op_low == needle
                     || cmd.ipc_name == needle
@@ -669,5 +720,15 @@ fn build_m0_agents(total: usize) -> Vec<AgentEntry> {
 }
 
 fn build_palette_commands(fixture: bool) -> Vec<PaletteCommand> {
-    crate::spaces::parity::build_palette_entries(fixture)
+    let mut entries = crate::spaces::parity::build_palette_entries(fixture);
+    entries.push(PaletteCommand {
+        operation: OperationName::ImportAutomationData,
+        label: "Corriger cette valeur (CSV)",
+        space: Space::Workflows,
+        shortcut: "UX-CSV",
+        par_group: None,
+        ipc_name: "op_import_automation_data",
+        csv_repair: true,
+    });
+    entries
 }

@@ -158,17 +158,27 @@ impl SpaceLoadState {
             } else {
                 "Chargement en cours…"
             }),
-            Self::Empty => String::from("Aucun élément dans le périmètre courant"),
-            Self::Ready => String::from("Projection à jour"),
-            Self::Error(detail) => format!("Erreur : {}", sanitize_single_line(detail)),
+            Self::Empty => ascii_fold_opt(ascii_only, "Aucun élément dans le périmètre courant"),
+            Self::Ready => ascii_fold_opt(ascii_only, "Projection à jour"),
+            Self::Error(detail) => format!(
+                "{} : {}",
+                ascii_fold_opt(ascii_only, "Erreur"),
+                format_ui_text(detail, ascii_only)
+            ),
             Self::Disconnected(reason) => {
                 format!(
-                    "Déconnecté : {} (brouillons préservés)",
-                    sanitize_single_line(reason)
+                    "{} : {} ({})",
+                    ascii_fold_opt(ascii_only, "Déconnecté"),
+                    format_ui_text(reason, ascii_only),
+                    ascii_fold_opt(ascii_only, "brouillons préservés")
                 )
             }
             Self::ResyncRequired(reason) => {
-                format!("Resync requise : {}", sanitize_single_line(reason))
+                format!(
+                    "{} : {}",
+                    ascii_fold_opt(ascii_only, "Resync requise"),
+                    format_ui_text(reason, ascii_only)
+                )
             }
         }
     }
@@ -609,6 +619,51 @@ pub fn move_index(index: &mut usize, len: usize, down: bool) {
     }
 }
 
+/// Déplace un curseur de liste via `Up`/`Down`/`Home`/`End`/`PageUp`/`PageDown` (`A05-014`).
+pub fn step_list_navigation(index: &mut usize, len: usize, code: KeyCode) -> bool {
+    const PAGE_STEP: usize = 10;
+    match code {
+        KeyCode::Down => {
+            move_index(index, len, true);
+            true
+        }
+        KeyCode::Up => {
+            move_index(index, len, false);
+            true
+        }
+        KeyCode::Home => {
+            *index = 0;
+            true
+        }
+        KeyCode::End => {
+            *index = len.saturating_sub(1);
+            true
+        }
+        KeyCode::PageDown => {
+            if len == 0 {
+                *index = 0;
+            } else {
+                *index = index.saturating_add(PAGE_STEP).min(len.saturating_sub(1));
+            }
+            true
+        }
+        KeyCode::PageUp => {
+            *index = index.saturating_sub(PAGE_STEP);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Déplace un curseur de liste avec flèches, `j`/`k`, `Home`/`End`, `PageUp`/`PageDown` (`A05-014`).
+pub fn step_list_vim_navigation(index: &mut usize, len: usize, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Char('j') => step_list_navigation(index, len, KeyCode::Down),
+        KeyCode::Char('k') => step_list_navigation(index, len, KeyCode::Up),
+        other => step_list_navigation(index, len, other),
+    }
+}
+
 /// Restaure `index` sur l'élément possédant le même identifiant après relecture d'une liste.
 pub(crate) fn restore_selection_by_id<T>(
     items: &[T],
@@ -639,7 +694,112 @@ pub fn visible_slice<T>(
     items.iter().enumerate().skip(start).take(clamped)
 }
 
-/// Remplace les ponctuations typographiques de séparation (`·`, `…`, `•`, `–`, `—`) lorsque `--ascii` est actif.
+/// Palette sémantique résolue selon `NO_COLOR` pour les modales et panneaux (`UX-CSV-001`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    /// Couleur d'accentuation de bordure et de focus actif.
+    pub accent: Color,
+    /// Couleur de premier plan standard.
+    pub fg: Color,
+    /// Couleur d'arrière-plan de surface modale.
+    pub surface: Color,
+    /// Couleur d'erreur bloquante.
+    pub danger: Color,
+    /// Couleur d'avertissement / attente.
+    pub warning: Color,
+    /// Couleur de validation confirmée.
+    pub ok: Color,
+}
+
+impl Palette {
+    /// Construit la palette adaptée aux capacités du terminal (`no_color`).
+    #[must_use]
+    pub const fn from_caps(caps: &TerminalCapabilities) -> Self {
+        if caps.no_color {
+            Self {
+                accent: Color::Reset,
+                fg: Color::Reset,
+                surface: Color::Reset,
+                danger: Color::Reset,
+                warning: Color::Reset,
+                ok: Color::Reset,
+            }
+        } else {
+            Self {
+                accent: Color::Yellow,
+                fg: Color::White,
+                surface: Color::Black,
+                danger: Color::Red,
+                warning: Color::Yellow,
+                ok: Color::Green,
+            }
+        }
+    }
+}
+
+/// Type de bordure Ratatui : ASCII pur (`Plain`) ou arrondi (`Rounded`).
+#[must_use]
+pub const fn border_type(ascii_only: bool) -> ratatui::widgets::BorderType {
+    if ascii_only {
+        ratatui::widgets::BorderType::Plain
+    } else {
+        ratatui::widgets::BorderType::Rounded
+    }
+}
+
+/// Replie les accents français et la ponctuation typographique d'un libellé de chrome UI en ASCII
+/// strict (`TUI-005`, `A05-006`) ; à ne jamais appliquer sur des données métier utilisateur.
+#[must_use]
+pub(crate) fn ascii_fold_str(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => out.push('a'),
+            'À' | 'Á' | 'Â' | 'Ä' | 'Ã' | 'Å' => out.push('A'),
+            'é' | 'è' | 'ê' | 'ë' => out.push('e'),
+            'É' | 'È' | 'Ê' | 'Ë' => out.push('E'),
+            'î' | 'ï' | 'ì' | 'í' => out.push('i'),
+            'Î' | 'Ï' | 'Ì' | 'Í' => out.push('I'),
+            'ô' | 'ö' | 'ò' | 'ó' | 'õ' | 'ø' => out.push('o'),
+            'Ô' | 'Ö' | 'Ò' | 'Ó' | 'Õ' | 'Ø' => out.push('O'),
+            'ù' | 'û' | 'ü' | 'ú' => out.push('u'),
+            'Ù' | 'Û' | 'Ü' | 'Ú' => out.push('U'),
+            'ç' => out.push('c'),
+            'Ç' => out.push('C'),
+            'ÿ' | 'ý' => out.push('y'),
+            'Ÿ' | 'Ý' => out.push('Y'),
+            'ñ' => out.push('n'),
+            'Ñ' => out.push('N'),
+            'œ' => out.push_str("oe"),
+            'Œ' => out.push_str("OE"),
+            'æ' => out.push_str("ae"),
+            'Æ' => out.push_str("AE"),
+            '’' | '‘' | '`' => out.push('\''),
+            '«' | '»' | '“' | '”' => out.push('"'),
+            '·' | '│' | '┃' | '║' => out.push('|'),
+            '…' => out.push_str("..."),
+            '•' | '–' | '—' => out.push('-'),
+            '\u{00a0}' | '\u{202f}' => out.push(' '),
+            other if other.is_ascii() => out.push(other),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+/// Assainit une ligne unique et replie les caractères de chrome UI en ASCII lorsque `ascii_only` est actif.
+#[must_use]
+pub(crate) fn ascii_fold_opt(ascii_only: bool, text: &str) -> String {
+    let clean = sanitize_single_line(text);
+    if ascii_only {
+        ascii_fold_str(&clean)
+    } else {
+        clean
+    }
+}
+
+/// Remplace les ponctuations typographiques de séparation (`·`, `…`, `•`, `–`, `—`) lorsque `--ascii` est actif
+/// tout en préservant l'UTF-8 des données utilisateur.
 pub(crate) fn format_ui_text(text: &str, ascii_only: bool) -> String {
     let clean = sanitize_single_line(text);
     if ascii_only {
@@ -648,6 +808,8 @@ pub(crate) fn format_ui_text(text: &str, ascii_only: bool) -> String {
             .replace('…', "...")
             .replace('•', "-")
             .replace(['–', '—'], "-")
+            .replace(['’', '‘'], "'")
+            .replace(['«', '»', '“', '”'], "\"")
     } else {
         clean
     }
@@ -679,9 +841,9 @@ pub fn draw_space_header_bar(
 ) {
     let (badge, badge_style) = status_badge(load_state.semantic_status(), caps.no_color);
     let sep = if caps.ascii_only { "|" } else { "·" };
-    let clean_label = format_ui_text(space_label, caps.ascii_only);
+    let clean_label = ascii_fold_opt(caps.ascii_only, space_label);
     let clean_sub = fit(
-        &format_ui_text(subtitle, caps.ascii_only),
+        &ascii_fold_opt(caps.ascii_only, subtitle),
         area.width.saturating_sub(28),
         caps,
     );
@@ -770,17 +932,25 @@ pub fn draw_selectable_list(
     list: &SelectableList<'_>,
     caps: &TerminalCapabilities,
 ) {
+    let base_title = ascii_fold_opt(caps.ascii_only, list.title);
+    let title = if !list.rows.is_empty() && !base_title.contains('/') {
+        let trimmed = base_title.trim_end();
+        let rank = list.selected.min(list.rows.len().saturating_sub(1)) + 1;
+        format!("{trimmed} ({rank}/{}) ", list.rows.len())
+    } else {
+        base_title
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_set(border_set(caps.ascii_only))
         .border_style(focus_style(list.focused, caps.no_color))
-        .title(format_ui_text(list.title, caps.ascii_only));
+        .title(title);
     let inner = block.inner(area);
     let height = usize::from(inner.height).max(1);
 
     let items: Vec<ListItem<'_>> = if list.rows.is_empty() {
         vec![ListItem::new(fit(
-            &format_ui_text(list.empty_label, caps.ascii_only),
+            &ascii_fold_opt(caps.ascii_only, list.empty_label),
             inner.width,
             caps,
         ))]
@@ -817,7 +987,7 @@ pub fn draw_text_panel(
         .borders(Borders::ALL)
         .border_set(border_set(caps.ascii_only))
         .border_style(focus_style(focused, caps.no_color))
-        .title(format_ui_text(title, caps.ascii_only));
+        .title(ascii_fold_opt(caps.ascii_only, title));
     let clean_lines = sanitize_lines(lines, caps.ascii_only);
     frame.render_widget(
         Paragraph::new(clean_lines)
@@ -830,7 +1000,7 @@ pub fn draw_text_panel(
 /// Dessine la ligne d'aide contextuelle en bas d'espace.
 pub fn draw_hints_bar(frame: &mut Frame<'_>, area: Rect, hints: &str, caps: &TerminalCapabilities) {
     let line = Line::from(Span::styled(
-        fit(&format_ui_text(hints, caps.ascii_only), area.width, caps),
+        fit(&ascii_fold_opt(caps.ascii_only, hints), area.width, caps),
         ovpt_muted_style(caps.no_color),
     ));
     frame.render_widget(Paragraph::new(line), area);
@@ -864,7 +1034,7 @@ pub fn draw_confirmation_overlay(
         )),
         Line::from(format!(
             "Consequence : {}",
-            format_ui_text(&confirm.consequence, caps.ascii_only)
+            ascii_fold_opt(caps.ascii_only, &confirm.consequence)
         )),
         Line::from("Touches : [y / Entree] Confirmer l'envoi | [n / Esc] Annuler"),
     ];

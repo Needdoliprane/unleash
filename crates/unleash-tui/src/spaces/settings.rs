@@ -7,27 +7,29 @@
 //! octet de secret.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value, json};
-use unleash_domain::{ProjectId, Revision};
+use unleash_domain::{AuthorityGeneration, CommandId, ProjectId, Revision};
 use unleash_protocol::OperationName;
 use uuid::Uuid;
 
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
+use crate::secret_vault::{RedactedSecretBuffer, SecretVaultBackend, UnavailableSecretVault};
 use crate::spaces::command_form::CommandFormState;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
-    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, restore_selection_by_id, split_space_frame,
-    split_wide_columns, step_confirmation,
+    ascii_fold_opt, draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel,
+    format_ipc_error, request_query, resolve_aggregate_id, restore_selection_by_id,
+    split_space_frame, split_wide_columns, step_confirmation, step_list_vim_navigation,
 };
 use crate::spaces::{KeyFlow, Transport};
-use crate::state::{InputMode, TuiState};
+use crate::state::{ConnectionBanner, InputMode, TuiState};
 
 /// Panneau actif dans `Settings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -233,6 +235,21 @@ impl Default for ExecutionPoolView {
     }
 }
 
+/// Contexte éphémère d'une session d'import secret en attente du reçu `BeginSecretImport` (`TUI-010`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSecretImport {
+    /// Identifiant de la commande `BeginSecretImport`.
+    pub command_id: CommandId,
+    /// Namespace cible (`provider`, `connector`, `guard`).
+    pub namespace: String,
+    /// Type de cible (`provider_profile`, `connector_account`, `guard_config`).
+    pub target_kind: String,
+    /// Identifiant de cible.
+    pub target_id: String,
+    /// Projet éventuel.
+    pub project_id: Option<ProjectId>,
+}
+
 /// État complet de l'espace `Settings` (`Providers`, `Connectors`, `AI-Guard`, `Isolation`, `Secrets`).
 #[derive(Debug)]
 pub struct SettingsState {
@@ -274,8 +291,12 @@ pub struct SettingsState {
     pub secret_refs: Vec<SecretRefMetadata>,
     /// Index du preset cible sélectionné pour `BeginSecretImport`.
     pub secret_target_index: usize,
-    /// Prompt actif pour saisie masquée `BeginSecretImport` (zéro secret stocké).
+    /// Prompt actif pour saisie masquée `BeginSecretImport`.
     pub secret_prompt: Option<SecretImportPrompt>,
+    /// Tampon secret masqué rédigé en `Debug` et remis à zéro immédiatement après écriture coffre (`TUI-010`).
+    pub(crate) secret_buffer: RedactedSecretBuffer,
+    /// Métadonnées de l'import en cours en attente de `BeginSecretImport` (`TUI-010`).
+    pub(crate) pending_secret_import: Option<PendingSecretImport>,
     /// Mutation sensible en attente de confirmation clavier explicite (`y`/`Entrée`).
     pub pending_confirm: Option<PendingConfirmation>,
     /// Dernière commande suivie.
@@ -305,6 +326,8 @@ impl Default for SettingsState {
             secret_refs: Vec::new(),
             secret_target_index: 0,
             secret_prompt: None,
+            secret_buffer: RedactedSecretBuffer::default(),
+            pending_secret_import: None,
             pending_confirm: None,
             tracked_command: None,
         }
@@ -367,12 +390,12 @@ impl SettingsState {
                 secret_kind: String::from(kind),
                 target_kind: String::from(t_kind),
                 target_id: t_id,
-                masked_len: 0,
+                masked_len: self.secret_buffer.masked_char_len(),
             });
         }
     }
 
-    /// Ouvre le flux masqué `BeginSecretImport` sans jamais stocker d'octet de secret.
+    /// Ouvre le flux masqué `BeginSecretImport` en réinitialisant tout tampon antérieur.
     pub fn open_secret_import(&mut self, namespace: &str, purpose: &str, target: &str) {
         self.open_secret_import_full(
             namespace,
@@ -393,6 +416,8 @@ impl SettingsState {
         target_id: &str,
     ) {
         self.pane = SettingsPane::SecretsAndRecovery;
+        self.secret_buffer.wipe();
+        self.pending_secret_import = None;
         self.secret_prompt = Some(SecretImportPrompt {
             namespace: sanitize_single_line(namespace),
             purpose: sanitize_single_line(purpose),
@@ -401,6 +426,30 @@ impl SettingsState {
             target_id: sanitize_single_line(target_id),
             masked_len: 0,
         });
+    }
+
+    /// Ajoute un caractère secret dans le tampon rédigé à zéro et met à jour la longueur masquée (`TUI-010`).
+    pub fn push_secret_char(&mut self, c: char) {
+        self.secret_buffer.push_char(c);
+        if let Some(prompt) = &mut self.secret_prompt {
+            prompt.masked_len = self.secret_buffer.masked_char_len();
+        }
+    }
+
+    /// Ajoute une chaîne collée dans le tampon rédigé à zéro et met à jour la longueur masquée (`TUI-010`).
+    pub fn push_secret_pasted(&mut self, text: &str) {
+        self.secret_buffer.push_pasted(text);
+        if let Some(prompt) = &mut self.secret_prompt {
+            prompt.masked_len = self.secret_buffer.masked_char_len();
+        }
+    }
+
+    /// Supprime le dernier caractère secret saisi (`Backspace`).
+    pub fn pop_secret_char(&mut self) {
+        self.secret_buffer.pop_char();
+        if let Some(prompt) = &mut self.secret_prompt {
+            prompt.masked_len = self.secret_buffer.masked_char_len();
+        }
     }
 
     /// Incrémente uniquement la longueur affichée en masqué (`*`), en écartant l'octet en clair.
@@ -412,14 +461,17 @@ impl SettingsState {
 
     /// Décrémente la longueur affichée en masqué.
     pub fn pop_masked_secret_char(&mut self) {
+        self.secret_buffer.pop_char();
         if let Some(prompt) = &mut self.secret_prompt {
             prompt.masked_len = prompt.masked_len.saturating_sub(1);
         }
     }
 
-    /// Annule la saisie masquée sans rien émettre.
+    /// Annule la saisie masquée sans rien émettre et remet le tampon à zéro.
     pub fn cancel_secret_import(&mut self) {
         self.secret_prompt = None;
+        self.secret_buffer.wipe();
+        self.pending_secret_import = None;
     }
 
     /// Gère les touches propres à `Settings`.
@@ -458,13 +510,18 @@ impl SettingsState {
                 cfg.pane = cfg.pane.prev();
                 KeyFlow::Handled
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                move_settings_selection(cfg, true);
-                KeyFlow::Handled
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                move_settings_selection(cfg, false);
-                KeyFlow::Handled
+            KeyCode::Down
+            | KeyCode::Up
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageDown
+            | KeyCode::PageUp
+            | KeyCode::Char('j' | 'k') => {
+                if move_settings_selection(cfg, key.code) {
+                    KeyFlow::Handled
+                } else {
+                    KeyFlow::Unhandled
+                }
             }
             _ => handle_settings_action_key(state, key.code, transport),
         }
@@ -489,7 +546,7 @@ impl SettingsState {
         );
         payload.insert(
             String::from("target_kind"),
-            Value::String(prompt.target_kind),
+            Value::String(prompt.target_kind.clone()),
         );
         payload.insert(
             String::from("target_id"),
@@ -519,21 +576,80 @@ impl SettingsState {
         ) {
             crate::spaces::theme::DispatchAttempt::Sent(tracked) => {
                 state.status_line = tracked.status_line();
+                state.spaces.settings.pending_secret_import = Some(PendingSecretImport {
+                    command_id: tracked.envelope.command_id,
+                    namespace: prompt.namespace,
+                    target_kind: prompt.target_kind,
+                    target_id: prompt.target_id,
+                    project_id,
+                });
                 state.spaces.settings.tracked_command = Some(*tracked);
             }
-            crate::spaces::theme::DispatchAttempt::Blocked(reason) => state.status_line = reason,
+            crate::spaces::theme::DispatchAttempt::Blocked(reason) => {
+                state.spaces.settings.secret_buffer.wipe();
+                state.spaces.settings.pending_secret_import = None;
+                state.status_line = reason;
+            }
         }
     }
 
-    /// Projette les réponses backend et rafraîchit les projections Settings après succès.
-    pub(crate) fn apply_update_with_transport(
+    /// Projette les réponses backend, finalise l'écriture coffre + `SetSecretReference` pour
+    /// `BeginSecretImport` (`TUI-010`) et rafraîchit les projections Settings après succès.
+    pub(crate) fn apply_update_with_context(
         &mut self,
         update: &BackendUpdate,
         transport: Transport<'_>,
+        connection: &ConnectionBanner,
+        authority_generation: Option<AuthorityGeneration>,
+        vault: &Arc<dyn SecretVaultBackend>,
     ) -> Option<String> {
         if let Some(tracked) = self.tracked_command.as_mut()
             && tracked.apply_backend_update(update)
         {
+            if tracked.operation == OperationName::BeginSecretImport.as_str() {
+                let completed_secret = match &tracked.outcome {
+                    crate::spaces::overview::CommandOutcome::Receipted(receipt)
+                        if receipt.state == unleash_protocol::ReceiptState::Completed =>
+                    {
+                        Some((receipt.clone(), tracked.envelope.project_id))
+                    }
+                    _ => None,
+                };
+                if let Some((receipt, tracked_pid)) = completed_secret {
+                    emit_settings_refresh_for_op(
+                        transport,
+                        OperationName::BeginSecretImport,
+                        tracked_pid,
+                        receipt.aggregate_id,
+                        receipt.new_revision,
+                    );
+                    return Some(self.finalize_secret_import_into_vault(
+                        &receipt,
+                        tracked_pid,
+                        transport,
+                        connection,
+                        authority_generation,
+                        vault,
+                    ));
+                }
+                let should_wipe = match &tracked.outcome {
+                    crate::spaces::overview::CommandOutcome::Receipted(receipt) => matches!(
+                        receipt.state,
+                        unleash_protocol::ReceiptState::Blocked
+                            | unleash_protocol::ReceiptState::Rejected
+                    ),
+                    crate::spaces::overview::CommandOutcome::Refused(_)
+                    | crate::spaces::overview::CommandOutcome::OutcomeUnknown { .. }
+                    | crate::spaces::overview::CommandOutcome::NotSent { .. } => true,
+                    crate::spaces::overview::CommandOutcome::AwaitingReceipt => false,
+                };
+                let status = tracked.status_line();
+                if should_wipe {
+                    self.secret_buffer.wipe();
+                    self.pending_secret_import = None;
+                }
+                return Some(status);
+            }
             if let crate::spaces::overview::CommandOutcome::Receipted(receipt) = &tracked.outcome
                 && receipt.state == unleash_protocol::ReceiptState::Completed
                 && let Ok(op) = tracked.operation.parse::<OperationName>()
@@ -586,6 +702,120 @@ impl SettingsState {
         }
     }
 
+    /// Compatibilité pour les appels sans coffre injecté (échoue fermé sur `BeginSecretImport`).
+    #[allow(dead_code)]
+    pub(crate) fn apply_update_with_transport(
+        &mut self,
+        update: &BackendUpdate,
+        transport: Transport<'_>,
+    ) -> Option<String> {
+        let vault: Arc<dyn SecretVaultBackend> = Arc::new(UnavailableSecretVault::default());
+        self.apply_update_with_context(
+            update,
+            transport,
+            &ConnectionBanner::Disconnected {
+                reason: String::from("contexte absent"),
+            },
+            None,
+            &vault,
+        )
+    }
+
+    fn finalize_secret_import_into_vault(
+        &mut self,
+        receipt: &unleash_protocol::CommandReceipt,
+        project_id: Option<ProjectId>,
+        transport: Transport<'_>,
+        connection: &ConnectionBanner,
+        authority_generation: Option<AuthorityGeneration>,
+        vault: &Arc<dyn SecretVaultBackend>,
+    ) -> String {
+        let pending = self.pending_secret_import.take();
+        let session_id_str = receipt
+            .result_ref
+            .as_deref()
+            .and_then(|r| r.strip_prefix("secret-import-session:"))
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| receipt.aggregate_id.to_string(), str::to_owned);
+        let opaque_ref = format!("keyring://ovpt-unleash/{session_id_str}");
+
+        let store_result = if self.secret_buffer.is_empty() {
+            Err(crate::secret_vault::SecretVaultError::InvalidInput {
+                reason: String::from("aucun octet secret saisi"),
+            })
+        } else {
+            match unleash_domain::SecretRef::new(opaque_ref.clone()) {
+                Ok(secret_ref) => vault.store_secret(&secret_ref, self.secret_buffer.as_bytes()),
+                Err(err) => Err(crate::secret_vault::SecretVaultError::InvalidInput {
+                    reason: err.to_string(),
+                }),
+            }
+        };
+        self.secret_buffer.wipe();
+
+        if let Err(err) = store_result {
+            return format!(
+                "[BLOQUE] Import secret incomplet ({session_id_str}) — persistance coffre {} echouee ({err}) ; SetSecretReference non emis",
+                vault.backend_kind()
+            );
+        }
+
+        let Some(meta) = pending else {
+            return format!(
+                "[BLOQUE] Import secret incomplet ({session_id_str}) — cible SetSecretReference absente"
+            );
+        };
+
+        let effective_proj = meta.project_id.or(project_id);
+        let (scope_kind, scope_id) = match effective_proj {
+            Some(pid) => ("project", pid.to_string()),
+            None => ("user", String::from("default")),
+        };
+        let mut payload = Map::new();
+        payload.insert(
+            String::from("secret_ref_id"),
+            Value::String(session_id_str.clone()),
+        );
+        payload.insert(String::from("opaque_secret_ref"), Value::String(opaque_ref));
+        payload.insert(String::from("target_kind"), Value::String(meta.target_kind));
+        payload.insert(String::from("target_id"), Value::String(meta.target_id));
+        payload.insert(
+            String::from("scope_kind"),
+            Value::String(String::from(scope_kind)),
+        );
+        payload.insert(String::from("scope_id"), Value::String(scope_id));
+
+        let ref_agg = session_id_str
+            .parse::<Uuid>()
+            .unwrap_or(receipt.aggregate_id);
+        match crate::spaces::theme::dispatch_tracked_command(
+            connection,
+            authority_generation,
+            None,
+            transport,
+            crate::spaces::theme::CommandTarget {
+                operation: OperationName::SetSecretReference,
+                label: format!("SecretRef {session_id_str}"),
+                project_id: effective_proj,
+                aggregate_id: ref_agg,
+                expected_revision: Revision::INITIAL,
+            },
+            payload,
+        ) {
+            crate::spaces::theme::DispatchAttempt::Sent(next_tracked) => {
+                self.tracked_command = Some(*next_tracked);
+                format!(
+                    "[ATTENTE] Secret persiste dans coffre {} ; SetSecretReference emis ({session_id_str})",
+                    vault.backend_kind()
+                )
+            }
+            crate::spaces::theme::DispatchAttempt::Blocked(reason) => format!(
+                "[BLOQUE] Secret stocke dans coffre {} mais SetSecretReference non emis : {reason}",
+                vault.backend_kind()
+            ),
+        }
+    }
+
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
             OperationName::ListProviderProfiles => self.project_provider_profiles(result),
@@ -625,7 +855,14 @@ impl SettingsState {
                 })
             })
             .collect();
-        self.load_state = SpaceLoadState::Ready;
+        self.load_state = if self.providers.is_empty()
+            && self.connectors.is_empty()
+            && self.secret_refs.is_empty()
+        {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
+        };
     }
 
     fn project_provider_profiles(&mut self, result: &Value) {
@@ -707,7 +944,11 @@ impl SettingsState {
             &mut self.selected_provider,
             |p| p.profile_id.as_str(),
         );
-        self.load_state = SpaceLoadState::Ready;
+        self.load_state = if self.providers.is_empty() && self.connectors.is_empty() {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
+        };
     }
 
     fn project_provider_detail(&mut self, result: &Value) {
@@ -767,7 +1008,11 @@ impl SettingsState {
             &mut self.selected_connector,
             |c| c.account_id.as_str(),
         );
-        self.load_state = SpaceLoadState::Ready;
+        self.load_state = if self.providers.is_empty() && self.connectors.is_empty() {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
+        };
     }
 
     fn project_guard_health(&mut self, result: &Value) {
@@ -962,7 +1207,7 @@ pub(crate) fn emit_settings_refresh_for_op(
             let _ = request_query(
                 transport,
                 OperationName::ListProviderProfiles,
-                project_id,
+                None,
                 profiles_q,
             );
             if !aggregate_id.is_nil() {
@@ -1153,19 +1398,20 @@ fn parse_connector_account(i: usize, item: &Value) -> (ConnectorView, ConnectorE
     )
 }
 
-fn move_settings_selection(cfg: &mut SettingsState, down: bool) {
+fn move_settings_selection(cfg: &mut SettingsState, code: KeyCode) -> bool {
     match cfg.pane {
         SettingsPane::ProvidersAndModels => {
-            move_index(&mut cfg.selected_provider, cfg.providers.len(), down);
+            step_list_vim_navigation(&mut cfg.selected_provider, cfg.providers.len(), code)
         }
         SettingsPane::ConnectorsOAuth => {
-            move_index(&mut cfg.selected_connector, cfg.connectors.len(), down);
+            step_list_vim_navigation(&mut cfg.selected_connector, cfg.connectors.len(), code)
         }
-        SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery => {}
+        SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery => false,
     }
 }
 
 fn open_secret_entry_modal(state: &mut TuiState) {
+    let ascii = state.capabilities.ascii_only;
     let (ns, purpose, kind, target_kind, target_id) = state.spaces.settings.current_secret_target();
     state
         .spaces
@@ -1173,8 +1419,11 @@ fn open_secret_entry_modal(state: &mut TuiState) {
         .open_secret_import_full(ns, purpose, kind, target_kind, &target_id);
     state.inspector_open = true;
     state.mode = InputMode::SecretEntry;
-    state.status_line = format!(
-        "Import secret masqué ({ns}/{target_id} — Tab: cible · Entrée: BeginSecretImport · Esc: annuler)"
+    state.status_line = ascii_fold_opt(
+        ascii,
+        &format!(
+            "Import secret masqué ({ns}/{target_id} — Tab: cible · Entrée: BeginSecretImport · Esc: annuler)"
+        ),
     );
 }
 
@@ -1185,7 +1434,7 @@ fn refresh_settings(state: &mut TuiState, transport: Transport<'_>) {
     let sent_profiles = request_query(
         transport,
         OperationName::ListProviderProfiles,
-        project_id,
+        None,
         profiles_q,
     );
     let _ = request_query(
@@ -1210,11 +1459,15 @@ fn refresh_settings(state: &mut TuiState, transport: Transport<'_>) {
     );
     if sent_profiles || sent_settings {
         state.spaces.settings.load_state = SpaceLoadState::Loading;
-        state.status_line = String::from(
+        state.status_line = ascii_fold_opt(
+            state.capabilities.ascii_only,
             "Settings : lecture profils, connecteurs, AI-Guard, politique et réglages...",
         );
     } else {
-        state.status_line = String::from("Transport indisponible : lecture Settings non émise");
+        state.status_line = ascii_fold_opt(
+            state.capabilities.ascii_only,
+            "Transport indisponible : lecture Settings non émise",
+        );
     }
 }
 
@@ -1788,8 +2041,8 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         caps,
     );
 
-    let prov_rows = provider_rows(cfg);
-    let conn_rows = connector_rows(cfg);
+    let prov_rows = provider_rows(cfg, caps.ascii_only);
+    let conn_rows = connector_rows(cfg, caps.ascii_only);
     let guard_lines = guard_and_secrets_lines(state, state.mode == InputMode::SecretEntry);
 
     if area.width >= 100 {
@@ -1806,41 +2059,49 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     );
 }
 
-fn provider_rows(cfg: &SettingsState) -> Vec<String> {
+fn provider_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
+    let sep = if ascii { "|" } else { "·" };
     cfg.providers
         .iter()
         .map(|p| {
             let dialect = p.dialect.as_deref().unwrap_or("non lu");
             let local_tag = match p.local_only {
-                Some(true) => "local_only",
-                Some(false) => "cloud/hybride",
-                None => "localité n/c",
+                Some(true) => String::from("local_only"),
+                Some(false) => String::from("cloud/hybride"),
+                None => ascii_fold_opt(ascii, "localité n/c"),
             };
-            let health = p.health.as_deref().unwrap_or("non testé");
+            let health = p
+                .health
+                .as_deref()
+                .map_or_else(|| ascii_fold_opt(ascii, "non testé"), str::to_owned);
             let short_id: String = p.profile_id.chars().take(8).collect();
             format!(
-                "{}:{} ({}) [{}] {short_id} · {} · {}",
+                "{}:{} ({}) [{}] {short_id} {sep} {local_tag} {sep} {}",
                 p.provider_kind,
                 p.model,
                 p.profile_version_ref,
                 p.qualification,
-                local_tag,
-                if dialect == "non lu" { health } else { dialect }
+                if dialect == "non lu" {
+                    &health
+                } else {
+                    dialect
+                }
             )
         })
         .collect()
 }
 
-fn connector_rows(cfg: &SettingsState) -> Vec<String> {
+fn connector_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
+    let sep = if ascii { "|" } else { "·" };
     cfg.connectors
         .iter()
         .map(|c| {
             let status_lbl = match c.flow_state.as_str() {
-                "active" | "connected" => "actif",
-                "revoked" => "révoqué",
-                "expired" => "expiré",
-                "user_action_required" => "action requise",
-                other => other,
+                "active" | "connected" => ascii_fold_opt(ascii, "actif"),
+                "revoked" => ascii_fold_opt(ascii, "révoqué"),
+                "expired" => ascii_fold_opt(ascii, "expiré"),
+                "user_action_required" => String::from("action requise"),
+                other => other.to_owned(),
             };
             let auth_lbl = if c.provider == "notion" || c.auth_mode == "internal_token_secret_ref" {
                 "Notion: SecretRef"
@@ -1848,13 +2109,13 @@ fn connector_rows(cfg: &SettingsState) -> Vec<String> {
                 c.auth_mode.as_str()
             };
             let scopes_lbl = if c.scopes.is_empty() {
-                String::from("aucune portée")
+                ascii_fold_opt(ascii, "aucune portée")
             } else {
                 c.scopes.join(",")
             };
             let short_id: String = c.account_id.chars().take(8).collect();
             format!(
-                "{} [{status_lbl}] {scopes_lbl} · {auth_lbl} ({short_id})",
+                "{} [{status_lbl}] {scopes_lbl} {sep} {auth_lbl} ({short_id})",
                 c.provider
             )
         })
@@ -1965,6 +2226,7 @@ fn draw_narrow(
 }
 
 fn project_scope_lines(state: &TuiState) -> Vec<Line<'static>> {
+    let ascii = state.capabilities.ascii_only;
     let Some(pid) = state.spaces.overview.selected_project else {
         return vec![Line::from("Projet : global (tous projets)")];
     };
@@ -1974,24 +2236,75 @@ fn project_scope_lines(state: &TuiState) -> Vec<Line<'static>> {
         .projects
         .iter()
         .find(|p| p.project_id == pid)
-        .map_or("projet sélectionné", |p| p.name.as_str());
+        .map_or_else(
+            || ascii_fold_opt(ascii, "projet sélectionné"),
+            |p| sanitize_single_line(&p.name),
+        );
     vec![
-        Line::from(format!("Projet : {}", sanitize_single_line(name))),
+        Line::from(format!("Projet : {name}")),
         Line::from(pid.to_string()),
     ]
 }
 
 fn guard_and_secrets_lines(state: &TuiState, secret_entry: bool) -> Vec<Line<'static>> {
     let cfg = &state.spaces.settings;
+    let ascii = state.capabilities.ascii_only;
+    let sep = if ascii { "|" } else { "·" };
+    let mut lines = guard_status_summary_lines(state, cfg, ascii);
+    append_connector_and_backup_lines(
+        &mut lines,
+        cfg,
+        state.spaces.terminals.selected_backup_entry(),
+        ascii,
+        sep,
+    );
+    if let Some(notice) = &cfg.pending_retention_notice {
+        lines.push(Line::from(format!(
+            "{} : {notice}",
+            ascii_fold_opt(ascii, "Préavis rétention")
+        )));
+    }
+    if secret_entry && let Some(prompt) = &cfg.secret_prompt {
+        let mask = "*".repeat(prompt.masked_len.min(64));
+        lines.push(Line::from(format!(
+            "[SAISIE MASQUEE] {}/{}/{}/{}: [{mask}] ({}: BeginSecretImport, Esc: annuler)",
+            prompt.namespace,
+            prompt.purpose,
+            prompt.secret_kind,
+            prompt.target_id,
+            ascii_fold_opt(ascii, "Entrée")
+        )));
+    }
+    if let Some(confirm) = &cfg.pending_confirm {
+        lines.push(Line::from(ascii_fold_opt(ascii, &confirm.banner_line())));
+    }
+    if let Some(tracked) = &cfg.tracked_command {
+        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
+    }
+    lines.extend(crate::spaces::terminals::approval_lines(
+        &state.spaces.terminals.approvals,
+        state.spaces.terminals.selected_approval,
+        ascii,
+    ));
+    lines
+}
+
+fn guard_status_summary_lines(
+    state: &TuiState,
+    cfg: &SettingsState,
+    ascii: bool,
+) -> Vec<Line<'static>> {
     let mode_label = cfg.guard_health.guard_mode.as_deref().unwrap_or("non lu");
     let map_label = cfg
         .guard_health
         .guard_mapping_profile
         .as_deref()
         .unwrap_or("non lu");
-    let iso_label = cfg
-        .isolation_mode
-        .map_or("non lu", IsolationMode::description);
+    let iso_label = ascii_fold_opt(
+        ascii,
+        cfg.isolation_mode
+            .map_or("non lu", IsolationMode::description),
+    );
     let ret_label = cfg
         .retention_summary
         .as_deref()
@@ -2002,12 +2315,16 @@ fn guard_and_secrets_lines(state: &TuiState, secret_entry: bool) -> Vec<Line<'st
     let (ns, purpose, kind, _, target_id) = cfg.current_secret_target();
     let mut lines = project_scope_lines(state);
     lines.extend([
-        Line::from(format!("AI-Guard : {}", cfg.guard_health.status)),
+        Line::from(format!(
+            "AI-Guard : {}",
+            ascii_fold_opt(ascii, &cfg.guard_health.status)
+        )),
         Line::from(format!(
             "Mode ('G': cfg) : {mode_label} | Map : {map_label}"
         )),
         Line::from(format!(
-            "Capacités : {} | Approbations : {} | Garanties : +{} / -{}",
+            "{} : {} | Approbations : {} | Garanties : +{} / -{}",
+            ascii_fold_opt(ascii, "Capacités"),
             if cfg.guard_health.capabilities.is_empty() {
                 String::from("aucune")
             } else {
@@ -2020,11 +2337,14 @@ fn guard_and_secrets_lines(state: &TuiState, secret_entry: bool) -> Vec<Line<'st
             cfg.guard_health.missing_guarantees.len()
         )),
         Line::from(format!(
-            "Isolation (ReadPolicySummary) : {iso_label} (susp {}, rév {})",
-            cfg.active_suspensions, cfg.active_revocations
+            "Isolation (ReadPolicySummary) : {iso_label} (susp {}, {} {})",
+            cfg.active_suspensions,
+            ascii_fold_opt(ascii, "rév"),
+            cfg.active_revocations
         )),
         Line::from(format!(
-            "Rétention : {ret_label} | Pool : {pool_label} (rev {})",
+            "{} : {ret_label} | Pool : {pool_label} (rev {})",
+            ascii_fold_opt(ascii, "Rétention"),
             cfg.settings_revision.as_u64()
         )),
         Line::from(format!(
@@ -2032,6 +2352,16 @@ fn guard_and_secrets_lines(state: &TuiState, secret_entry: bool) -> Vec<Line<'st
             cfg.secret_refs.len()
         )),
     ]);
+    lines
+}
+
+fn append_connector_and_backup_lines(
+    lines: &mut Vec<Line<'static>>,
+    cfg: &SettingsState,
+    backup: Option<&crate::spaces::terminals::BackupEntry>,
+    ascii: bool,
+    sep: &str,
+) {
     if let Some(conn) = cfg.connectors.get(cfg.selected_connector) {
         let scopes = if conn.scopes.is_empty() {
             String::from("aucune")
@@ -2039,49 +2369,40 @@ fn guard_and_secrets_lines(state: &TuiState, secret_entry: bool) -> Vec<Line<'st
             conn.scopes.join(", ")
         };
         lines.push(Line::from(format!(
-            "Connecteur : {} ({}) · {}",
+            "Connecteur : {} ({}) {sep} {}",
             conn.provider, conn.auth_mode, conn.flow_state
         )));
-        lines.push(Line::from(format!("Portées : {scopes}")));
+        lines.push(Line::from(format!(
+            "{} : {scopes}",
+            ascii_fold_opt(ascii, "Portées")
+        )));
     }
-    if let Some(backup) = state.spaces.terminals.selected_backup_entry() {
-        lines.push(Line::from("Sauvegarde sélectionnée ('B'):"));
+    if let Some(backup) = backup {
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
+            "Sauvegarde sélectionnée ('B'):",
+        )));
         lines.push(Line::from(backup.backup_id.clone()));
         lines.push(Line::from(format!(
             "validation: {}",
             backup.validation_status
         )));
-        lines.push(Line::from(format!("lignée: {}", backup.lineage_status)));
-    }
-    if let Some(notice) = &cfg.pending_retention_notice {
-        lines.push(Line::from(format!("Préavis rétention : {notice}")));
-    }
-    if secret_entry && let Some(prompt) = &cfg.secret_prompt {
-        let mask = "*".repeat(prompt.masked_len.min(64));
         lines.push(Line::from(format!(
-            "[SAISIE MASQUEE] {}/{}/{}/{}: [{mask}] (Entrée: BeginSecretImport, Esc: annuler)",
-            prompt.namespace, prompt.purpose, prompt.secret_kind, prompt.target_id
+            "{}: {}",
+            ascii_fold_opt(ascii, "lignée"),
+            backup.lineage_status
         )));
     }
-    if let Some(confirm) = &cfg.pending_confirm {
-        lines.push(Line::from(confirm.banner_line()));
-    }
-    if let Some(tracked) = &cfg.tracked_command {
-        lines.push(Line::from(tracked.status_line()));
-    }
-    lines.extend(crate::spaces::terminals::approval_lines(
-        &state.spaces.terminals.approvals,
-        state.spaces.terminals.selected_approval,
-    ));
-    lines
 }
 
 /// Lignes de `Settings` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let cfg = &state.spaces.settings;
+    let ascii = state.capabilities.ascii_only;
     let mut lines = vec![Line::from(format!(
-        "État Settings : {}",
-        cfg.load_state.summary()
+        "{} : {}",
+        ascii_fold_opt(ascii, "État Settings"),
+        cfg.load_state.summary_for(ascii)
     ))];
     lines.extend(project_scope_lines(state));
     lines.push(Line::from(format!(

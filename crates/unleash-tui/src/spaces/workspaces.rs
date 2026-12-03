@@ -15,9 +15,9 @@ use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
     ConfirmStep, PendingConfirmation, SelectableList, SpaceLoadState, TrackedMutation,
-    draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error,
-    move_index, request_query, resolve_aggregate_id, restore_selection_by_id, split_space_frame,
-    split_wide_columns, step_confirmation, visible_slice,
+    ascii_fold_opt, draw_hints_bar, draw_selectable_list, draw_space_header_bar, draw_text_panel,
+    format_ipc_error, move_index, request_query, resolve_aggregate_id, restore_selection_by_id,
+    split_space_frame, split_wide_columns, step_confirmation, step_list_navigation, visible_slice,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -76,11 +76,12 @@ impl WorktreeCleanliness {
         }
     }
 
-    const fn badge(self) -> &'static str {
-        match self {
-            Self::Clean => "[propre]",
-            Self::Dirty => "[dirty]",
-            Self::Unknown => "[état dirty inconnu]",
+    const fn badge_for(self, ascii: bool) -> &'static str {
+        match (self, ascii) {
+            (Self::Clean, _) => "[propre]",
+            (Self::Dirty, _) => "[dirty]",
+            (Self::Unknown, false) => "[état dirty inconnu]",
+            (Self::Unknown, true) => "[etat dirty inconnu]",
         }
     }
 
@@ -188,60 +189,16 @@ impl WorkspacesState {
             return KeyFlow::Unhandled;
         }
         let ws = &mut state.spaces.workspaces;
+        if handle_workspaces_nav_key(ws, key.code) {
+            return KeyFlow::Handled;
+        }
         match key.code {
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
-                ws.pane = ws.pane.next();
-                KeyFlow::Handled
-            }
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
-                ws.pane = ws.pane.prev();
-                KeyFlow::Handled
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                match ws.pane {
-                    WorkspacesPane::Worktrees => {
-                        move_index(&mut ws.selected_worktree, ws.worktrees.len(), true);
-                    }
-                    WorkspacesPane::Diff => {
-                        move_index(&mut ws.diff_scroll, ws.diff_lines.len(), true);
-                    }
-                    WorkspacesPane::Integrations => {}
-                }
-                KeyFlow::Handled
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                match ws.pane {
-                    WorkspacesPane::Worktrees => {
-                        move_index(&mut ws.selected_worktree, ws.worktrees.len(), false);
-                    }
-                    WorkspacesPane::Diff => {
-                        move_index(&mut ws.diff_scroll, ws.diff_lines.len(), false);
-                    }
-                    WorkspacesPane::Integrations => {}
-                }
-                KeyFlow::Handled
-            }
             KeyCode::Char('r') => {
                 refresh_workspaces(state, transport);
                 KeyFlow::Handled
             }
             KeyCode::Char('d') => {
-                let project_id = state.spaces.overview.selected_project;
-                let mut payload = Map::new();
-                if let Some(repo_id) = &state.spaces.workspaces.repo_id {
-                    payload.insert(String::from("repo_id"), Value::String(repo_id.clone()));
-                }
-                if request_query(
-                    transport,
-                    OperationName::GetWorkspaceDiff,
-                    project_id,
-                    payload,
-                ) {
-                    state.spaces.workspaces.pane = WorkspacesPane::Diff;
-                    state.status_line = String::from("Workspaces : chargement du diff...");
-                } else {
-                    state.status_line = String::from("Transport indisponible : diff non demandé");
-                }
+                request_workspace_diff(state, transport);
                 KeyFlow::Handled
             }
             KeyCode::Char('x') => {
@@ -320,6 +277,7 @@ impl WorkspacesState {
             OperationName::GetWorkspaceDiff => {
                 let lines = result
                     .get("lines")
+                    .or_else(|| result.get("items"))
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
@@ -330,7 +288,7 @@ impl WorkspacesState {
                     .unwrap_or_default();
                 self.diff_lines = lines;
                 self.diff_scroll = 0;
-                self.load_state = SpaceLoadState::Ready;
+                self.load_state = self.compute_load_state();
                 None
             }
             OperationName::GetIntegration => {
@@ -354,12 +312,13 @@ impl WorkspacesState {
                         .and_then(Value::as_str)
                         .map(sanitize_single_line),
                 });
-                self.load_state = SpaceLoadState::Ready;
+                self.load_state = self.compute_load_state();
                 None
             }
             OperationName::ListDependencies => {
                 if let Some(arr) = result
                     .get("dependencies")
+                    .or_else(|| result.get("items"))
                     .and_then(Value::as_array)
                     .or_else(|| result.as_array())
                 {
@@ -368,10 +327,23 @@ impl WorkspacesState {
                         .filter_map(|v| v.get("summary").and_then(Value::as_str))
                         .map(sanitize_single_line)
                         .collect();
+                    self.load_state = self.compute_load_state();
                 }
                 None
             }
             _ => None,
+        }
+    }
+
+    fn compute_load_state(&self) -> SpaceLoadState {
+        if self.worktrees.is_empty()
+            && self.diff_lines.is_empty()
+            && self.integration.is_none()
+            && self.dependencies.is_empty()
+        {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
         }
     }
 
@@ -403,11 +375,7 @@ impl WorkspacesState {
                 &mut self.selected_worktree,
                 |w| w.worktree_id.as_str(),
             );
-            self.load_state = if self.worktrees.is_empty() {
-                SpaceLoadState::Empty
-            } else {
-                SpaceLoadState::Ready
-            };
+            self.load_state = self.compute_load_state();
         }
     }
 
@@ -624,6 +592,72 @@ fn queue_prepare_integration(state: &mut TuiState) {
     state.spaces.workspaces.pending_confirm = Some(confirm);
 }
 
+fn handle_workspaces_nav_key(ws: &mut WorkspacesState, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+            ws.pane = ws.pane.next();
+            true
+        }
+        KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
+            ws.pane = ws.pane.prev();
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            move_workspaces_selection(ws, true);
+            true
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            move_workspaces_selection(ws, false);
+            true
+        }
+        KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+            match ws.pane {
+                WorkspacesPane::Worktrees => {
+                    let _ =
+                        step_list_navigation(&mut ws.selected_worktree, ws.worktrees.len(), code);
+                }
+                WorkspacesPane::Diff => {
+                    let _ = step_list_navigation(&mut ws.diff_scroll, ws.diff_lines.len(), code);
+                }
+                WorkspacesPane::Integrations => {}
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn move_workspaces_selection(ws: &mut WorkspacesState, forward: bool) {
+    match ws.pane {
+        WorkspacesPane::Worktrees => {
+            move_index(&mut ws.selected_worktree, ws.worktrees.len(), forward);
+        }
+        WorkspacesPane::Diff => {
+            move_index(&mut ws.diff_scroll, ws.diff_lines.len(), forward);
+        }
+        WorkspacesPane::Integrations => {}
+    }
+}
+
+fn request_workspace_diff(state: &mut TuiState, transport: Transport<'_>) {
+    let project_id = state.spaces.overview.selected_project;
+    let mut payload = Map::new();
+    if let Some(repo_id) = &state.spaces.workspaces.repo_id {
+        payload.insert(String::from("repo_id"), Value::String(repo_id.clone()));
+    }
+    if request_query(
+        transport,
+        OperationName::GetWorkspaceDiff,
+        project_id,
+        payload,
+    ) {
+        state.spaces.workspaces.pane = WorkspacesPane::Diff;
+        state.status_line = String::from("Workspaces : chargement du diff...");
+    } else {
+        state.status_line = String::from("Transport indisponible : diff non demandé");
+    }
+}
+
 /// Dessine l'espace `Workspaces` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let Some((hdr, body, hints)) = split_space_frame(area) else {
@@ -641,8 +675,8 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         caps,
     );
 
-    let wt_rows = worktree_rows(ws);
-    let diff_lines = diff_panel_lines(ws);
+    let wt_rows = worktree_rows(ws, caps.ascii_only);
+    let diff_lines = diff_panel_lines(ws, caps.ascii_only);
     if area.width >= 100 {
         draw_wide(frame, body, state, &wt_rows, diff_lines);
     } else {
@@ -657,7 +691,8 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     );
 }
 
-fn worktree_rows(ws: &WorkspacesState) -> Vec<String> {
+fn worktree_rows(ws: &WorkspacesState, ascii: bool) -> Vec<String> {
+    let sep = if ascii { "|" } else { "·" };
     ws.worktrees
         .iter()
         .map(|wt| {
@@ -673,20 +708,27 @@ fn worktree_rows(ws: &WorkspacesState) -> Vec<String> {
             } else {
                 format!(" {}", tags.join(" "))
             };
+            let branch = if wt.branch == "HEAD détaché" {
+                ascii_fold_opt(ascii, &wt.branch)
+            } else {
+                wt.branch.clone()
+            };
             format!(
-                "{} {} · {} ({}){suffix}",
+                "{} {} {sep} {branch} ({}){suffix}",
                 wt.worktree_id,
-                wt.dirty.badge(),
-                wt.branch,
+                wt.dirty.badge_for(ascii),
                 wt.ownership,
             )
         })
         .collect()
 }
 
-fn diff_panel_lines(ws: &WorkspacesState) -> Vec<Line<'static>> {
+fn diff_panel_lines(ws: &WorkspacesState, ascii: bool) -> Vec<Line<'static>> {
     if ws.diff_lines.is_empty() {
-        return vec![Line::from("Aucun diff chargé (d: GetWorkspaceDiff)")];
+        return vec![Line::from(ascii_fold_opt(
+            ascii,
+            "Aucun diff chargé (d: GetWorkspaceDiff)",
+        ))];
     }
     visible_slice(&ws.diff_lines, ws.diff_scroll, 30)
         .map(|(i, l)| Line::from(format!("{:>4} | {l}", i + 1)))
@@ -733,7 +775,7 @@ fn draw_wide(
             frame,
             area,
             " Intégrations & Dépendances ",
-            integration_lines(ws),
+            integration_lines(ws, caps.ascii_only),
             ws.pane == WorkspacesPane::Integrations,
             caps,
         );
@@ -769,17 +811,20 @@ fn draw_narrow(
             frame,
             body,
             " Intégrations & Dépendances ",
-            integration_lines(ws),
+            integration_lines(ws, caps.ascii_only),
             true,
             caps,
         ),
     }
 }
 
-fn integration_lines(ws: &WorkspacesState) -> Vec<Line<'static>> {
+fn integration_lines(ws: &WorkspacesState, ascii: bool) -> Vec<Line<'static>> {
+    let sep = if ascii { "|" } else { "·" };
+    let repo_lbl = ascii_fold_opt(ascii, "Dépôt");
+    let not_sel = ascii_fold_opt(ascii, "non sélectionné");
     let mut lines = vec![Line::from(format!(
-        "Dépôt : {} | Couverture : {}",
-        ws.repo_id.as_deref().unwrap_or("non sélectionné"),
+        "{repo_lbl} : {} | Couverture : {}",
+        ws.repo_id.as_deref().unwrap_or(&not_sel),
         ws.coverage_status.as_deref().unwrap_or("non lue")
     ))];
     if let Some(wt) = ws.worktrees.get(ws.selected_worktree) {
@@ -788,41 +833,49 @@ fn integration_lines(ws: &WorkspacesState) -> Vec<Line<'static>> {
             wt.worktree_id, wt.branch
         )));
         lines.push(Line::from(format!("Chemin : {}", wt.path)));
+        let etat_lbl = ascii_fold_opt(ascii, "État");
         lines.push(Line::from(format!(
-            "État : dirty={} ({}) · ownership={} · rev {}",
+            "{etat_lbl} : dirty={} ({}) {sep} ownership={} {sep} rev {}",
             wt.dirty.wire_label(),
-            wt.dirty.badge(),
+            wt.dirty.badge_for(ascii),
             wt.ownership,
             wt.revision.as_u64()
         )));
     }
     if let Some(int) = &ws.integration {
+        let int_lbl = ascii_fold_opt(ascii, "Intégration");
         lines.push(Line::from(format!(
-            "Intégration {} : {}",
+            "{int_lbl} {} : {}",
             int.integration_id, int.status
         )));
         if int.status == "blocked_target_checkout" {
-            lines.push(Line::from("[BLOQUE] Cible checkout protégée (Q-10)"));
+            lines.push(Line::from(ascii_fold_opt(
+                ascii,
+                "[BLOQUE] Cible checkout protégée (Q-10)",
+            )));
             if let Some(branch) = &int.managed_target_branch {
-                lines.push(Line::from(format!("Branche gérée proposée : {branch}")));
+                let br_lbl = ascii_fold_opt(ascii, "Branche gérée proposée");
+                lines.push(Line::from(format!("{br_lbl} : {branch}")));
             }
             if let Some(instr) = &int.release_instructions {
-                lines.push(Line::from(format!("Libération manuelle : {instr}")));
+                let lib_lbl = ascii_fold_opt(ascii, "Libération manuelle");
+                lines.push(Line::from(format!("{lib_lbl} : {instr}")));
             }
         }
     } else {
-        lines.push(Line::from("Intégration : aucune lecture en cours"));
+        lines.push(Line::from(ascii_fold_opt(
+            ascii,
+            "Intégration : aucune lecture en cours",
+        )));
     }
     if let Some(confirm) = &ws.pending_confirm {
         lines.push(Line::from(confirm.banner_line()));
     }
     if let Some(tracked) = &ws.tracked_command {
-        lines.push(Line::from(tracked.status_line()));
+        lines.push(Line::from(ascii_fold_opt(ascii, &tracked.status_line())));
     }
-    lines.push(Line::from(format!(
-        "Dépendances : {}",
-        ws.dependencies.len()
-    )));
+    let dep_lbl = ascii_fold_opt(ascii, "Dépendances");
+    lines.push(Line::from(format!("{dep_lbl} : {}", ws.dependencies.len())));
     for dep in ws.dependencies.iter().take(4) {
         lines.push(Line::from(format!("  - {dep}")));
     }
@@ -832,8 +885,10 @@ fn integration_lines(ws: &WorkspacesState) -> Vec<Line<'static>> {
 /// Lignes de `Workspaces` en mode lecture linéaire accessible.
 pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let ws = &state.spaces.workspaces;
+    let ascii = state.capabilities.ascii_only;
+    let etat_lbl = ascii_fold_opt(ascii, "État Workspaces");
     let mut lines = vec![
-        Line::from(format!("État Workspaces : {}", ws.load_state.summary())),
+        Line::from(format!("{etat_lbl} : {}", ws.load_state.summary_for(ascii))),
         Line::from(format!("Worktrees lus : {}", ws.worktrees.len())),
     ];
     for (idx, wt) in ws.worktrees.iter().enumerate() {
@@ -846,7 +901,7 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             "{mark}{} ({}) {} ownership={} active={}",
             wt.worktree_id,
             wt.branch,
-            wt.dirty.badge(),
+            wt.dirty.badge_for(ascii),
             wt.ownership,
             wt.active_process
         )));
@@ -862,6 +917,6 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             sanitize_single_line(line)
         )));
     }
-    lines.extend(integration_lines(ws));
+    lines.extend(integration_lines(ws, ascii));
     lines
 }
