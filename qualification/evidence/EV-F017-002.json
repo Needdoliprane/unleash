@@ -36,7 +36,7 @@
     "crates/unleash-store/tests/t_f018_012_broker_phases.rs::writer_revalidates_principal_and_exact_guard_snapshot_before_marker"
   ],
   "clauses_verified": [
-    "Every closed effect class produces durable intent -> decision -> dispatch -> observation; direct adapter bypass fails"
+    "The nominal witness covers EffectsClass::GitLocalWrite, EffectsClass::ProcessExec, EffectsClass::NetworkEgress and EffectsClass::TerminalInput. Each produces durable intent -> decision -> dispatch -> observation; direct adapter bypass fails"
   ],
   "clauses_not_run": [],
   "external_gates": [],
