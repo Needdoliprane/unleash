@@ -42,6 +42,9 @@ VALID_DEB_ARCHES: tuple[str, ...] = ("amd64", "arm64")
 TAG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 TARGET_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 DEB_INVALID_CHAR_RE = re.compile(r"[^A-Za-z0-9.+:~-]+")
+SEMVER_PRERELEASE_RE = re.compile(
+    r"(?P<core>[0-9]+\.[0-9]+\.[0-9]+)-(?P<prerelease>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)"
+)
 
 LINUX_DEB_DEPENDS = (
     "libc6, libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, "
@@ -94,6 +97,9 @@ def debian_version(tag: str) -> str:
         )
 
     ver = tag[1:] if len(tag) >= 2 and tag[0] == "v" and tag[1].isdigit() else tag
+    if prerelease := SEMVER_PRERELEASE_RE.fullmatch(ver):
+        # A Debian revision after "-" would sort above the corresponding final release.
+        return f"{prerelease['core']}~{prerelease['prerelease']}"
     ver = DEB_INVALID_CHAR_RE.sub(".", ver).strip(".-")
     if not ver:
         raise ValueError(f"tag {tag!r} normalizes to an empty Debian version")
