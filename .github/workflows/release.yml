@@ -426,48 +426,24 @@ jobs:
           ASSETS_DIR="$RUNNER_TEMP/release-assets"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           rm -rf "$ASSETS_DIR" "$NOTES_FILE"
-          mkdir -p "$ASSETS_DIR"
 
-          while IFS= read -r -d '' file; do
-            base="$(basename "$file")"
-            if [[ "$base" == "SHA256SUMS" || "$base" == .* ]]; then
-              echo "::error::Unexpected artifact filename in download bundle: ${base}"
-              exit 1
-            fi
-            if [[ -e "$ASSETS_DIR/$base" ]]; then
-              echo "::error::Duplicate release asset filename detected: ${base}"
-              exit 1
-            fi
-            cp "$file" "$ASSETS_DIR/$base"
-          done < <(find "$DOWNLOAD_DIR" -type f -print0)
-
-          expected_assets=(
-            "ovpt-unleash-${TAG}-source.tar.gz"
-            "sbom.cdx.json"
-            "THIRD-PARTY-LICENSES"
-            "source-package-receipt.json"
-            "ovpt-unleash-${TAG}-linux-x86_64.tar.gz"
-            "ovpt-unleash_${DEB_VERSION}_amd64.deb"
-            "ovpt-unleash-${TAG}-macos-aarch64.tar.gz"
-            "ovpt-unleash-${TAG}-macos-aarch64.dmg"
+          agg_args=(
+            --download-dir "$DOWNLOAD_DIR"
+            --assets-dir "$ASSETS_DIR"
+            --tag "$TAG"
           )
-          if [[ "$INCLUDE_LINUX_ARM64" == "true" ]]; then
-            expected_assets+=(
-              "ovpt-unleash-${TAG}-linux-aarch64.tar.gz"
-              "ovpt-unleash_${DEB_VERSION}_arm64.deb"
-            )
+          exp_args=(
+            --tag "$TAG"
+            --include-sha256sums
+          )
+          if [[ "$INCLUDE_LINUX_ARM64" != "true" ]]; then
+            agg_args+=(--exclude-linux-arm64)
+            exp_args+=(--exclude-linux-arm64)
           fi
 
-          for asset in "${expected_assets[@]}"; do
-            if [[ ! -s "$ASSETS_DIR/$asset" ]]; then
-              echo "::error::Missing or empty expected release asset: ${asset}"
-              exit 1
-            fi
-          done
-
+          python3 -B "$GITHUB_WORKSPACE/tools/release_bundle.py" aggregate-assets "${agg_args[@]}"
           (
             cd "$ASSETS_DIR"
-            python3 -B "$GITHUB_WORKSPACE/tools/release_bundle.py" write-sha256sums --dir .
             sha256sum -c SHA256SUMS
           )
 
@@ -500,7 +476,7 @@ jobs:
           fi
 
           release_files=()
-          while IFS= read -r file_path; do
-            release_files+=("$file_path")
-          done < <(find "$ASSETS_DIR" -maxdepth 1 -type f | LC_ALL=C sort)
+          while IFS= read -r asset; do
+            release_files+=("$ASSETS_DIR/$asset")
+          done < <(python3 -B "$GITHUB_WORKSPACE/tools/release_bundle.py" expected-assets "${exp_args[@]}")
           gh release create "${gh_args[@]}" "${release_files[@]}"

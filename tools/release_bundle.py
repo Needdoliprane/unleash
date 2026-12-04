@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from collections.abc import Iterable
 from pathlib import Path
 
 PRODUCT_BINARIES: tuple[str, ...] = (
@@ -481,29 +482,155 @@ def stage_macos_app(
     return app_dir
 
 
-def write_sha256sums(directory: Path) -> Path:
-    """Write a sorted GNU sha256sum manifest excluding SHA256SUMS itself."""
+def expected_release_assets(
+    tag: str, *, include_linux_arm64: bool = True
+) -> tuple[str, ...]:
+    """Return the exact sorted allowlist of release asset filenames for a validated tag."""
+    valid_tag = validate_tag(tag)
+    deb_ver = debian_version(valid_tag)
+    assets = [
+        f"ovpt-unleash-{valid_tag}-source.tar.gz",
+        "sbom.cdx.json",
+        "THIRD-PARTY-LICENSES",
+        "source-package-receipt.json",
+        f"ovpt-unleash-{valid_tag}-linux-x86_64.tar.gz",
+        f"ovpt-unleash_{deb_ver}_amd64.deb",
+        f"ovpt-unleash-{valid_tag}-macos-aarch64.tar.gz",
+        f"ovpt-unleash-{valid_tag}-macos-aarch64.dmg",
+    ]
+    if include_linux_arm64:
+        assets.extend(
+            [
+                f"ovpt-unleash-{valid_tag}-linux-aarch64.tar.gz",
+                f"ovpt-unleash_{deb_ver}_arm64.deb",
+            ]
+        )
+    return tuple(sorted(assets))
+
+
+def _normalize_expected_assets(expected_assets: Iterable[str]) -> tuple[str, ...]:
+    normalized = sorted({str(name) for name in expected_assets})
+    if not normalized:
+        raise ValueError("expected release asset list must not be empty")
+    for name in normalized:
+        if (
+            not name
+            or name == "SHA256SUMS"
+            or name.startswith(".")
+            or "/" in name
+            or "\\" in name
+        ):
+            raise ValueError(f"invalid expected release asset name: {name!r}")
+    return tuple(normalized)
+
+
+def write_sha256sums(
+    directory: Path, *, expected_assets: Iterable[str] | None = None
+) -> Path:
+    """Write a sorted GNU sha256sum manifest, fail-closed on unexpected entries when allowlisted."""
     if not directory.is_dir():
         raise NotADirectoryError(f"checksum directory does not exist: {directory}")
 
-    files = sorted(
-        (
-            entry
-            for entry in directory.iterdir()
-            if entry.is_file()
-            and not entry.is_symlink()
-            and entry.name != "SHA256SUMS"
-            and not entry.name.startswith(".")
-        ),
-        key=lambda p: p.name,
-    )
-    if not files:
-        raise ValueError(f"no release assets found in directory: {directory}")
+    if expected_assets is not None:
+        allowlist = _normalize_expected_assets(expected_assets)
+        allowed_set = set(allowlist)
+        present: dict[str, Path] = {}
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                raise ValueError(
+                    f"unexpected symlink in release asset directory: {entry.name}"
+                )
+            if entry.name == "SHA256SUMS":
+                if not entry.is_file():
+                    raise ValueError("SHA256SUMS path in asset directory is not a regular file")
+                continue
+            if not entry.is_file():
+                raise ValueError(
+                    f"unexpected non-regular entry in release asset directory: {entry.name}"
+                )
+            if entry.name not in allowed_set:
+                raise ValueError(
+                    f"unexpected regular file in release asset directory: {entry.name}"
+                )
+            if entry.stat().st_size <= 0:
+                raise ValueError(f"empty expected release asset: {entry.name}")
+            present[entry.name] = entry
+
+        missing = sorted(allowed_set - set(present))
+        if missing:
+            raise ValueError(
+                f"missing expected release assets: {', '.join(missing)}"
+            )
+        files = [present[name] for name in allowlist]
+    else:
+        files = sorted(
+            (
+                entry
+                for entry in directory.iterdir()
+                if entry.is_file()
+                and not entry.is_symlink()
+                and entry.name != "SHA256SUMS"
+                and not entry.name.startswith(".")
+            ),
+            key=lambda p: p.name,
+        )
+        if not files:
+            raise ValueError(f"no release assets found in directory: {directory}")
 
     lines = [f"{_sha256_file(path)}  {path.name}" for path in files]
     sums_path = directory / "SHA256SUMS"
     _write_text_with_mode(sums_path, "\n".join(lines) + "\n", 0o644)
     return sums_path
+
+
+def aggregate_release_assets(
+    download_dir: Path,
+    assets_dir: Path,
+    tag: str,
+    *,
+    include_linux_arm64: bool = True,
+) -> tuple[Path, tuple[str, ...]]:
+    """Collect and verify strictly allowlisted download assets and write SHA256SUMS."""
+    if not download_dir.is_dir():
+        raise NotADirectoryError(f"download directory does not exist: {download_dir}")
+
+    allowlist = expected_release_assets(tag, include_linux_arm64=include_linux_arm64)
+    allowed_set = set(allowlist)
+    discovered: dict[str, Path] = {}
+
+    for root, dirnames, filenames in os.walk(download_dir, followlinks=False):
+        root_path = Path(root)
+        dirnames.sort()
+        for dname in dirnames:
+            dpath = root_path / dname
+            if dpath.is_symlink():
+                raise ValueError(f"unexpected symlink directory in download staging: {dpath}")
+        for fname in sorted(filenames):
+            fpath = root_path / fname
+            if fpath.is_symlink():
+                raise ValueError(f"unexpected symlink in download staging: {fpath}")
+            if not fpath.is_file():
+                raise ValueError(f"unexpected non-regular entry in download staging: {fpath}")
+            if fname == "SHA256SUMS" or fname.startswith("."):
+                raise ValueError(f"unexpected artifact filename in download staging: {fname}")
+            if fname not in allowed_set:
+                raise ValueError(f"unexpected file in download staging: {fname}")
+            if fname in discovered:
+                raise ValueError(f"duplicate release asset filename detected: {fname}")
+            if fpath.stat().st_size <= 0:
+                raise ValueError(f"empty release asset in download staging: {fname}")
+            discovered[fname] = fpath
+
+    missing = sorted(allowed_set - set(discovered))
+    if missing:
+        raise ValueError(f"missing expected release assets: {', '.join(missing)}")
+
+    _prepare_empty_dir(assets_dir)
+    for name in allowlist:
+        _copy_with_mode(discovered[name], assets_dir / name, 0o644)
+
+    sums_path = write_sha256sums(assets_dir, expected_assets=allowlist)
+    return sums_path, allowlist
 
 
 def _classify_asset_platform(filename: str) -> str:
@@ -687,6 +814,25 @@ def _build_parser() -> argparse.ArgumentParser:
         "write-sha256sums", help="Write sorted SHA256SUMS for a directory of assets"
     )
     p_sums.add_argument("--dir", required=True, type=Path)
+    p_sums.add_argument("--tag", default=None)
+    p_sums.add_argument("--exclude-linux-arm64", action="store_true")
+    p_sums.add_argument("--expected-asset", action="append", default=None)
+
+    p_exp = sub.add_parser(
+        "expected-assets", help="Print the exact allowlisted asset filenames for a release tag"
+    )
+    p_exp.add_argument("--tag", required=True)
+    p_exp.add_argument("--exclude-linux-arm64", action="store_true")
+    p_exp.add_argument("--include-sha256sums", action="store_true")
+
+    p_agg = sub.add_parser(
+        "aggregate-assets",
+        help="Validate download bundle against exact asset allowlist and write SHA256SUMS",
+    )
+    p_agg.add_argument("--download-dir", required=True, type=Path)
+    p_agg.add_argument("--assets-dir", required=True, type=Path)
+    p_agg.add_argument("--tag", required=True)
+    p_agg.add_argument("--exclude-linux-arm64", action="store_true")
 
     p_notes = sub.add_parser(
         "render-notes", help="Render structured Markdown release notes"
@@ -748,8 +894,35 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(out)
         elif args.command == "write-sha256sums":
-            out = write_sha256sums(args.dir)
+            if args.tag is not None and args.expected_asset is not None:
+                raise ValueError("--tag and --expected-asset are mutually exclusive")
+            expected: tuple[str, ...] | list[str] | None = None
+            if args.tag is not None:
+                expected = expected_release_assets(
+                    args.tag, include_linux_arm64=not args.exclude_linux_arm64
+                )
+            elif args.expected_asset is not None:
+                expected = args.expected_asset
+            out = write_sha256sums(args.dir, expected_assets=expected)
             print(out)
+        elif args.command == "expected-assets":
+            names = list(
+                expected_release_assets(
+                    args.tag, include_linux_arm64=not args.exclude_linux_arm64
+                )
+            )
+            if args.include_sha256sums:
+                names = sorted([*names, "SHA256SUMS"])
+            for name in names:
+                print(name)
+        elif args.command == "aggregate-assets":
+            sums_path, _assets = aggregate_release_assets(
+                args.download_dir,
+                args.assets_dir,
+                args.tag,
+                include_linux_arm64=not args.exclude_linux_arm64,
+            )
+            print(sums_path)
         elif args.command == "render-notes":
             notes_text = args.notes
             if args.notes_file is not None:

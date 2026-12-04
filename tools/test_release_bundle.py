@@ -448,6 +448,124 @@ class ReleaseBundleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.write_sha256sums(Path(empty_tmp))
 
+    def test_write_sha256sums_and_aggregate_assets_fail_closed_on_unexpected_files(self):
+        mod = load_release_bundle()
+        tag = "v1.0.0-rc.1"
+        expected = mod.expected_release_assets(tag, include_linux_arm64=True)
+        self.assertEqual(len(expected), 10)
+        expected_no_arm = mod.expected_release_assets(tag, include_linux_arm64=False)
+        self.assertEqual(len(expected_no_arm), 8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            download_dir = root / "downloaded"
+            assets_dir = root / "assets"
+
+            for idx, name in enumerate(expected):
+                sub = download_dir / f"job-{idx % 4}"
+                sub.mkdir(parents=True, exist_ok=True)
+                (sub / name).write_bytes(f"payload-{name}".encode("utf-8"))
+
+            sums_path, staged = mod.aggregate_release_assets(
+                download_dir, assets_dir, tag, include_linux_arm64=True
+            )
+            self.assertEqual(staged, expected)
+            self.assertTrue(sums_path.is_file())
+            sum_names = [line.split("  ", 1)[1] for line in sums_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum_names, list(expected))
+
+            # Unexpected regular file directly inside assets_dir breaks write_sha256sums fail-closed.
+            intruder = assets_dir / "intruder.bin"
+            intruder.write_bytes(b"intruder")
+            with self.assertRaisesRegex(ValueError, "unexpected"):
+                mod.write_sha256sums(assets_dir, expected_assets=expected)
+
+            cli_bad_sums = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT_PATH),
+                    "write-sha256sums",
+                    "--dir",
+                    str(assets_dir),
+                    "--tag",
+                    tag,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(cli_bad_sums.returncode, 0)
+            self.assertIn("unexpected", cli_bad_sums.stderr)
+            intruder.unlink()
+
+            # Missing expected asset fails closed.
+            (assets_dir / expected[0]).unlink()
+            with self.assertRaisesRegex(ValueError, "missing"):
+                mod.write_sha256sums(assets_dir, expected_assets=expected)
+
+            # Unexpected regular file in download_dir breaks aggregate_release_assets (Python + CLI) fail-closed.
+            extra_file = download_dir / "job-0" / "unexpected-regular-file.txt"
+            extra_file.write_bytes(b"sneaky")
+            with self.assertRaisesRegex(ValueError, "unexpected"):
+                mod.aggregate_release_assets(
+                    download_dir, root / "assets-bad", tag, include_linux_arm64=True
+                )
+            cli_bad_agg = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT_PATH),
+                    "aggregate-assets",
+                    "--download-dir",
+                    str(download_dir),
+                    "--assets-dir",
+                    str(root / "assets-bad-cli"),
+                    "--tag",
+                    tag,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(cli_bad_agg.returncode, 0)
+            self.assertIn("unexpected", cli_bad_agg.stderr)
+            extra_file.unlink()
+
+            # Hidden artifact in download_dir fails closed too.
+            hidden_file = download_dir / "job-1" / ".hidden-junk"
+            hidden_file.write_bytes(b"junk")
+            with self.assertRaisesRegex(ValueError, "unexpected"):
+                mod.aggregate_release_assets(
+                    download_dir, root / "assets-hidden", tag, include_linux_arm64=True
+                )
+            hidden_file.unlink()
+
+            # Duplicate asset across download subdirs fails closed.
+            dup_file = download_dir / "job-3" / expected[0]
+            if not dup_file.exists():
+                dup_file.write_bytes(b"dup")
+                with self.assertRaisesRegex(ValueError, "duplicate"):
+                    mod.aggregate_release_assets(
+                        download_dir, root / "assets-dup", tag, include_linux_arm64=True
+                    )
+                dup_file.unlink()
+
+            # Without arm64, unexpected arm64 files in staging fail closed, and exact 8 succeed.
+            arm64_dir = root / "dl-no-arm64"
+            arm64_dir.mkdir()
+            for name in expected_no_arm:
+                (arm64_dir / name).write_bytes(f"p-{name}".encode("utf-8"))
+            sums_no_arm, staged_no_arm = mod.aggregate_release_assets(
+                arm64_dir, root / "assets-no-arm", tag, include_linux_arm64=False
+            )
+            self.assertEqual(staged_no_arm, expected_no_arm)
+            self.assertTrue(sums_no_arm.is_file())
+
+    def test_release_workflow_enforces_strict_asset_allowlist(self):
+        text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("aggregate-assets", text)
+        self.assertIn("expected-assets", text)
+        self.assertNotIn('find "$ASSETS_DIR" -maxdepth 1 -type f', text)
+
     def test_render_notes_contains_metadata_table_verification_unsigned_notice_and_custom(
         self,
     ):
