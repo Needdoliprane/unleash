@@ -207,6 +207,8 @@ fn parse_csv_with_separator(
     let mut current_row: Vec<String> = Vec::new();
     let mut current_cell = String::new();
     let mut in_quotes = false;
+    let mut field_start = true;
+    let mut after_closing_quote = false;
     let mut chars = text.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -217,30 +219,51 @@ fn parse_csv_with_separator(
                     current_cell.push('"');
                 } else {
                     in_quotes = false;
+                    after_closing_quote = true;
                 }
             } else {
                 current_cell.push(ch);
             }
-        } else {
-            match ch {
-                '"' if current_cell.is_empty() => {
-                    in_quotes = true;
+            continue;
+        }
+
+        if ch == '\r' && chars.peek() != Some(&'\n') {
+            return Err(String::from(
+                "Retour chariot CR isolé interdit hors cellule citée",
+            ));
+        }
+        if after_closing_quote && ch != separator && ch != '\r' && ch != '\n' {
+            return Err(String::from("Guillemet CSV suivi de caractères inattendus"));
+        }
+        match ch {
+            '"' => {
+                if !field_start {
+                    return Err(String::from(
+                        "Guillemet CSV inattendu dans une cellule non citée",
+                    ));
                 }
-                c if c == separator => {
-                    current_row.push(std::mem::take(&mut current_cell));
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        let _ = chars.next();
-                    }
-                    current_row.push(std::mem::take(&mut current_cell));
-                    records.push(std::mem::take(&mut current_row));
-                }
-                '\n' => {
-                    current_row.push(std::mem::take(&mut current_cell));
-                    records.push(std::mem::take(&mut current_row));
-                }
-                other => current_cell.push(other),
+                in_quotes = true;
+                field_start = false;
+            }
+            c if c == separator => {
+                current_row.push(std::mem::take(&mut current_cell));
+                field_start = true;
+                after_closing_quote = false;
+            }
+            '\r' => {
+                let _ = chars.next();
+                push_parsed_record(&mut records, &mut current_row, &mut current_cell);
+                field_start = true;
+                after_closing_quote = false;
+            }
+            '\n' => {
+                push_parsed_record(&mut records, &mut current_row, &mut current_cell);
+                field_start = true;
+                after_closing_quote = false;
+            }
+            other => {
+                current_cell.push(other);
+                field_start = false;
             }
         }
     }
@@ -248,38 +271,44 @@ fn parse_csv_with_separator(
     if in_quotes {
         return Err(String::from("Guillemet RFC 4180 non refermé dans le CSV"));
     }
-    if !current_cell.is_empty() || !current_row.is_empty() {
-        current_row.push(current_cell);
-        records.push(current_row);
+    if !field_start || !current_cell.is_empty() || !current_row.is_empty() {
+        push_parsed_record(&mut records, &mut current_row, &mut current_cell);
     }
 
     let Some(headers) = records.first().cloned() else {
         return Err(String::from("Le fichier CSV ne contient aucun en-tête"));
     };
-    if headers.is_empty() || headers.iter().all(|h| h.trim().is_empty()) {
+    if headers.is_empty() || headers.iter().any(|h| h.trim().is_empty()) {
         return Err(String::from("En-tête CSV vide"));
     }
     let width = headers.len();
     let mut rows = Vec::with_capacity(records.len().saturating_sub(1));
-    for (idx, mut row) in records.into_iter().skip(1).enumerate() {
-        if row.len() == 1 && row.first().is_some_and(|c| c.trim().is_empty()) && width > 1 {
-            continue;
-        }
-        if row.len() > width {
+    for (idx, row) in records.into_iter().skip(1).enumerate() {
+        if row.len() != width {
             return Err(format!(
-                "Ligne {} : {} colonnes au lieu de {}",
+                "Nombre de colonnes incohérent à la ligne {} : attendu {}, observé {}",
                 idx + 2,
-                row.len(),
-                width
+                width,
+                row.len()
             ));
-        }
-        if row.len() < width {
-            row.resize(width, String::new());
         }
         rows.push(row);
     }
     validate_csv_bounds(&headers, &rows)?;
     Ok((headers, rows))
+}
+
+fn push_parsed_record(
+    records: &mut Vec<Vec<String>>,
+    current_row: &mut Vec<String>,
+    current_cell: &mut String,
+) {
+    current_row.push(std::mem::take(current_cell));
+    if current_row.iter().any(|cell| !cell.is_empty()) || current_row.len() > 1 {
+        records.push(std::mem::take(current_row));
+    } else {
+        current_row.clear();
+    }
 }
 
 fn validate_csv_bounds(headers: &[String], rows: &[Vec<String>]) -> Result<(), String> {
@@ -1169,5 +1198,79 @@ impl CsvRepairModalState {
             lines.push(Line::from(spans));
         }
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use unleash_testkit::local_test_dir;
+
+    use super::{
+        CsvModalAction, CsvRepairModalState, parse_and_validate_csv, parse_rfc4180_csv,
+        serialize_rfc4180_csv,
+    };
+
+    #[test]
+    fn csv_001_rejects_short_wide_and_malformed_quote_rows_without_padding() {
+        assert!(parse_rfc4180_csv("id,qty\n0012,1,PERDU\n").is_err());
+        assert!(parse_rfc4180_csv("id,qty\n0012\n").is_err());
+        assert!(parse_rfc4180_csv("id,qty\nabc\"x,1\n").is_err());
+        assert!(parse_rfc4180_csv("id,qty\n\"abc\"x,1\n").is_err());
+        assert!(parse_rfc4180_csv("id,qty\n\"\"x,1\n").is_err());
+        assert!(parse_and_validate_csv("id;qty\n0012\n").is_err());
+        assert!(parse_and_validate_csv("id,,qty\n0012,1,2\n").is_err());
+    }
+
+    #[test]
+    fn csv_002_rejects_bare_cr_outside_quotes_for_comma_and_semicolon() {
+        for sep in [',', ';'] {
+            let err = parse_and_validate_csv(&format!("id{sep}qty\r0012{sep}1\n"))
+                .expect_err("CR isolé hors guillemets doit être refusé");
+            assert!(err.contains("CR"), "{err}");
+        }
+        let err_after_quote = parse_rfc4180_csv("id,qty\n\"0012\"\r1,2\n")
+            .expect_err("CR isolé après guillemet fermant doit être refusé");
+        assert!(err_after_quote.contains("CR"), "{err_after_quote}");
+    }
+
+    #[test]
+    fn preserves_bom_crlf_doubled_quotes_and_quoted_cr() {
+        let raw = "\u{feff}id,qty,note\r\n0012,2,\"avant\raprès, dit \"\"oui\"\"\"\r\n";
+        let (headers, rows) = parse_rfc4180_csv(raw).unwrap();
+        assert_eq!(headers, vec!["id", "qty", "note"]);
+        assert_eq!(
+            rows,
+            vec![vec![
+                String::from("0012"),
+                String::from("2"),
+                String::from("avant\raprès, dit \"oui\"")
+            ]]
+        );
+        let serialized = String::from_utf8(serialize_rfc4180_csv(&headers, &rows)).unwrap();
+        let (rt_headers, rt_rows) = parse_rfc4180_csv(&serialized).unwrap();
+        assert_eq!(rt_headers, headers);
+        assert_eq!(rt_rows, rows);
+    }
+
+    #[test]
+    fn malformed_csv_keeps_raw_file_and_path_prompt_open_for_repair() {
+        let dir = local_test_dir("tui-csv-malformed").unwrap();
+        let path = dir.path().join("bad.csv");
+        let raw = "id,qty\n0012\n";
+        std::fs::write(&path, raw).unwrap();
+
+        let mut modal =
+            CsvRepairModalState::open_path_prompt(None, &path.display().to_string(), None);
+        let action = modal.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(matches!(action, CsvModalAction::Stay(None)));
+        assert!(modal.path_prompt);
+        assert!(modal.last_error.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        let _: &Path = &path;
     }
 }
