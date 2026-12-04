@@ -16,8 +16,9 @@
 //! - Extraction de l'identité noyau du pair Unix (`LOCAL_PEERCRED` macOS / `SO_PEERCRED` Linux).
 //! - Observation d'identité OS de boot (`boot_identity`) et de processus (`start_identity`)
 //!   via `proc_pidinfo` (macOS) et `/proc` (Linux).
-//! - Observation du listener TCP loopback détenu par un processus macOS attendu,
-//!   avec identité complète et génération socket revérifiées ; sans preuve de pair ou de confinement.
+//! - Observation du listener TCP loopback (par identité attendue ou propriétaire UID sur
+//!   macOS et Linux `/proc`), avec identité complète et génération socket revérifiées ; sans preuve
+//!   de pair ou de confinement.
 //! - Abstraction du coffre de secrets OS ([`KeyringPort`]) et adaptateur local sécurisé de test
 //!   utilisant `secrecy` et `zeroize`.
 //! - Proxy d'egress HTTP/`CONNECT` partagé ([`EgressProxy`], [`EgressPolicy`]) avec garde `SSRF`,
@@ -31,9 +32,9 @@
 //! ## Politique `unsafe`
 //! Le workspace impose `unsafe_code = "deny"`. Seuls les appels FFI OS strictement ciblés
 //! (`confstr`, `getsockopt(LOCAL_PEERCRED/LOCAL_PEERPID)`, `sysctl(KERN_BOOTTIME)`,
-//! `proc_pidinfo(PROC_PIDTBSDINFO/PROC_PIDLISTFDS)` et `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`)
-//! utilisent `#[allow(unsafe_code)]` local avec justification
-//! `// SAFETY:`.
+//! `proc_listpids`, `proc_pidpath`, `proc_pidinfo(PROC_PIDTBSDINFO/PROC_PIDLISTFDS)` et
+//! `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`) utilisent `#[allow(unsafe_code)]` local avec
+//! justification `// SAFETY:`. Sous Linux, l'inspection `/proc` n'utilise aucun code `unsafe`.
 
 #![warn(missing_docs)]
 
@@ -88,8 +89,8 @@ pub use peer_cred::{
 };
 pub use process_identity::{
     BootIdentity, IdentityBackend, OsProcessIdentity, ProcessVerification, StartIdentity,
-    current_boot_identity, current_process_identity, inspect_process_identity,
-    verify_process_identity,
+    current_boot_identity, current_process_identity, inspect_process_executable,
+    inspect_process_identity, verify_process_identity,
 };
 pub use rendezvous::{
     ADMIN_PROOF_FILENAME, MACOS_SUN_LEN, MAX_UNIX_SOCKET_PATH_BYTES, bind_private_unix_listener,
@@ -103,8 +104,8 @@ pub use secret_prompt::{
     SecretPromptRequest, TtySecretPrompt, evaluate_tty_key_event, evaluate_tty_paste,
 };
 pub use tcp_listener::{
-    TcpConnectionObservation, TcpListenerError, TcpListenerObservation, observe_owned_tcp_listener,
-    verify_owned_tcp_listener,
+    TcpConnectionObservation, TcpListenerError, TcpListenerObservation,
+    observe_loopback_listener_owner, observe_owned_tcp_listener, verify_owned_tcp_listener,
 };
 #[cfg(unix)]
 pub use tcp_listener::{observe_owned_tcp_connection, verify_owned_tcp_connection};

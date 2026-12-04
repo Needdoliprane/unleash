@@ -15,6 +15,8 @@ use crate::OsProcessIdentity;
 mod abi;
 #[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 
 /// Closed native inspection failures; none permits a weaker fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -123,9 +125,45 @@ pub fn observe_owned_tcp_listener(
     {
         darwin::observe(expected, endpoint)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::observe(expected, endpoint)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = expected;
+        Err(TcpListenerError::UnsupportedPlatform)
+    }
+}
+
+/// Observe le propriétaire OS (`effective_uid()`) d'un listener TCP loopback exact.
+///
+/// Contrôle l'adresse loopback stricte sans résolution DNS, vérifie l'unicité du socket
+/// d'écoute dans les tables noyau / descripteurs du même UID, et retourne son identité OS
+/// revérifiée. L'absence de listener ou un port détenu par un autre UID échoue de façon fermée.
+///
+/// # Errors
+/// Rejette un endpoint non loopback/port nul, tout accès refusé, un listener absent ou ambigu,
+/// ou une plateforme non prise en charge.
+pub fn observe_loopback_listener_owner(
+    endpoint: SocketAddr,
+) -> Result<OsProcessIdentity, TcpListenerError> {
+    if !endpoint.ip().is_loopback()
+        || endpoint.port() == 0
+        || matches!(endpoint, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.flowinfo() != 0)
+    {
+        return Err(TcpListenerError::InvalidEndpoint);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        darwin::observe_loopback_owner(endpoint)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::observe_loopback_owner(endpoint)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
         Err(TcpListenerError::UnsupportedPlatform)
     }
 }
@@ -216,7 +254,11 @@ pub fn observe_owned_tcp_connection(
     {
         darwin::observe_connection(expected, listener, client)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::observe_connection(expected, listener, client)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (expected, listener, client);
         Err(TcpListenerError::UnsupportedPlatform)
@@ -238,4 +280,46 @@ pub fn verify_owned_tcp_connection(
         return Err(TcpListenerError::ConnectionChanged);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linux::parse_proc_net_tcp;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn t_q09_proc_net_tcp_and_tcp6_parser_decodes_loopback_and_states() {
+        let v4 = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:2CBA 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 424242 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:2CBA 0100007F:9F12 01 00000000:00000000 00:00000000 00000000  1000        0 555666 1 0 0 0 0
+";
+        let rows = parse_proc_net_tcp(v4, false).expect("valid v4 table");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.first().expect("row 0").local,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0x2CBA)
+        );
+        assert_eq!(rows.first().expect("row 0").state, 0x0A);
+        assert_eq!(rows.first().expect("row 0").uid, 1000);
+        assert_eq!(rows.first().expect("row 0").inode, 424_242);
+        assert_eq!(
+            rows.get(1).expect("row 1").remote,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0x9F12)
+        );
+        assert_eq!(rows.get(1).expect("row 1").state, 0x01);
+
+        let v6 = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000001000000:2CBA 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 777888 1 0000000000000000 100 0 0 10 0
+";
+        let rows6 = parse_proc_net_tcp(v6, true).expect("valid v6 table");
+        assert_eq!(rows6.len(), 1);
+        assert_eq!(
+            rows6.first().expect("v6 row").local,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0x2CBA)
+        );
+        assert_eq!(rows6.first().expect("v6 row").inode, 777_888);
+    }
 }

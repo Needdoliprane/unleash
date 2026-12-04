@@ -152,6 +152,139 @@ pub fn current_process_identity() -> Result<OsProcessIdentity, PlatformError> {
     inspect_process_identity(std::process::id())
 }
 
+/// Retourne le chemin exécutable canonique du processus exactement identifié par `expected`.
+///
+/// Revérifie l'identité complète avant et après lecture pour exclure toute réutilisation de PID
+/// ainsi que les binaires supprimés (` (deleted)` sous Linux).
+///
+/// # Errors
+/// - [`PlatformError::ProcessNotFound`] si le PID a disparu ou changé d'identité.
+/// - [`PlatformError::PermissionDenied`] si les droits OS refusent l'inspection.
+/// - [`PlatformError::InvalidPath`] si le chemin exécutable est supprimé ou non canonique.
+/// - [`PlatformError::OsCall`] / [`PlatformError::Io`] pour toute autre erreur système.
+pub fn inspect_process_executable(
+    expected: &OsProcessIdentity,
+) -> Result<std::path::PathBuf, PlatformError> {
+    if expected.pid == 0 {
+        return Err(PlatformError::ProcessNotFound { pid: 0 });
+    }
+    let before = inspect_process_identity(expected.pid)?;
+    if before != *expected {
+        return Err(PlatformError::ProcessNotFound { pid: expected.pid });
+    }
+    let executable = inspect_process_executable_os(expected.pid)?;
+    let after = inspect_process_identity(expected.pid)?;
+    if after != *expected {
+        return Err(PlatformError::ProcessNotFound { pid: expected.pid });
+    }
+    Ok(executable)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn inspect_process_executable_os(pid: u32) -> Result<std::path::PathBuf, PlatformError> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let pid_i32 = libc::pid_t::try_from(pid).map_err(|_| PlatformError::ProcessNotFound { pid })?;
+    let max_len = usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).unwrap_or(4096);
+    let buf_cap = u32::try_from(max_len).map_err(|_| PlatformError::OsCall {
+        op: "proc_pidpath(buffersize)",
+        source: std::io::Error::from_raw_os_error(libc::EINVAL),
+    })?;
+    let mut buf = vec![0_u8; max_len];
+    // SAFETY: `buf` est alloué pour exactement `buf_cap` octets (`PROC_PIDPATHINFO_MAXSIZE`),
+    // et `libc::proc_pidpath` n'écrit jamais au-delà de `buffersize`.
+    let written =
+        unsafe { libc::proc_pidpath(pid_i32, buf.as_mut_ptr().cast::<libc::c_void>(), buf_cap) };
+    if written <= 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ESRCH) | None => Err(PlatformError::ProcessNotFound { pid }),
+            Some(libc::EPERM | libc::EACCES) => Err(PlatformError::PermissionDenied {
+                context: format!("proc_pidpath(pid={pid})"),
+            }),
+            Some(_) => Err(PlatformError::OsCall {
+                op: "proc_pidpath",
+                source: err,
+            }),
+        };
+    }
+    let len = usize::try_from(written).map_err(|_| PlatformError::ProcessNotFound { pid })?;
+    let slice = buf
+        .get(..len)
+        .ok_or(PlatformError::ProcessNotFound { pid })?;
+    let path = std::path::PathBuf::from(OsString::from_vec(slice.to_vec()));
+    let canonical = std::fs::canonicalize(&path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => PlatformError::InvalidPath {
+            path: path.display().to_string(),
+            reason: String::from("exécutable introuvable lors de la canonisation"),
+        },
+        std::io::ErrorKind::PermissionDenied => PlatformError::PermissionDenied {
+            context: format!("canonicalize({})", path.display()),
+        },
+        _ => PlatformError::Io(err),
+    })?;
+    let meta = std::fs::metadata(&canonical)?;
+    if !meta.is_file() {
+        return Err(PlatformError::InvalidPath {
+            path: canonical.display().to_string(),
+            reason: String::from("la cible exécutable n'est pas un fichier régulier"),
+        });
+    }
+    Ok(canonical)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_process_executable_os(pid: u32) -> Result<std::path::PathBuf, PlatformError> {
+    let exe_link = format!("/proc/{pid}/exe");
+    let raw_target = match std::fs::read_link(&exe_link) {
+        Ok(target) => target,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PlatformError::ProcessNotFound { pid });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(PlatformError::PermissionDenied {
+                context: format!("readlink({exe_link})"),
+            });
+        }
+        Err(err) => return Err(PlatformError::Io(err)),
+    };
+    let lossy = raw_target.to_string_lossy();
+    if lossy.ends_with(" (deleted)") {
+        return Err(PlatformError::InvalidPath {
+            path: lossy.into_owned(),
+            reason: String::from("binaire exécutable supprimé sur disque"),
+        });
+    }
+    let canonical = std::fs::canonicalize(&raw_target).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => PlatformError::InvalidPath {
+            path: raw_target.display().to_string(),
+            reason: String::from("exécutable introuvable lors de la canonisation"),
+        },
+        std::io::ErrorKind::PermissionDenied => PlatformError::PermissionDenied {
+            context: format!("canonicalize({})", raw_target.display()),
+        },
+        _ => PlatformError::Io(err),
+    })?;
+    let meta = std::fs::metadata(&canonical)?;
+    if !meta.is_file() {
+        return Err(PlatformError::InvalidPath {
+            path: canonical.display().to_string(),
+            reason: String::from("la cible exécutable n'est pas un fichier régulier"),
+        });
+    }
+    Ok(canonical)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn inspect_process_executable_os(_pid: u32) -> Result<std::path::PathBuf, PlatformError> {
+    Err(PlatformError::OsCall {
+        op: "inspect_process_executable_unsupported_os",
+        source: std::io::Error::from(std::io::ErrorKind::Unsupported),
+    })
+}
+
 /// Compare une identité de processus enregistrée à l'état OS courant.
 ///
 /// # Errors
@@ -404,7 +537,10 @@ fn inspect_process_identity_os(_pid: u32) -> Result<OsProcessIdentity, PlatformE
 
 #[cfg(test)]
 mod tests {
-    use super::parse_linux_proc_stat;
+    use super::{
+        BootIdentity, StartIdentity, current_process_identity, inspect_process_executable,
+        parse_linux_proc_stat,
+    };
 
     #[test]
     fn linux_proc_stat_handles_parens_and_spaces_in_comm() {
@@ -412,5 +548,24 @@ mod tests {
         let (pgid, starttime) = parse_linux_proc_stat(sample, 4210).unwrap();
         assert_eq!(pgid, 4200);
         assert_eq!(starttime, 987_654_321);
+    }
+
+    #[test]
+    fn t_q09_inspect_process_executable_matches_current_exe_and_rejects_mismatch() {
+        let identity = current_process_identity().expect("current process identity");
+        let observed_exe =
+            inspect_process_executable(&identity).expect("canonical process executable");
+        let expected_exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .expect("canonical current_exe");
+        assert_eq!(observed_exe, expected_exe);
+
+        let mut wrong = identity.clone();
+        wrong.start_identity = StartIdentity::new("wrong-start-identity").expect("valid");
+        assert!(inspect_process_executable(&wrong).is_err());
+
+        let mut dead = identity;
+        dead.boot_identity = BootIdentity::new("wrong-boot-identity").expect("valid");
+        assert!(inspect_process_executable(&dead).is_err());
     }
 }

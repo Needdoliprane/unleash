@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{PlatformError, inspect_process_identity};
 
+const PROC_ALL_PIDS: u32 = 1;
 const PROC_PIDFDSOCKETINFO: i32 = 3;
 const PROX_FDTYPE_SOCKET: u32 = 2;
 const SOCKINFO_TCP: i32 = 2;
@@ -77,6 +78,94 @@ pub(super) fn observe(
         });
     }
     Err(TcpListenerError::IncompleteDescriptorList)
+}
+
+#[allow(unsafe_code)]
+fn list_all_pids() -> Result<Vec<u32>, TcpListenerError> {
+    // SAFETY: passing null buffer with size zero queries the byte count required
+    // for all live PIDs without writing any memory.
+    let needed = unsafe {
+        *libc::__error() = 0;
+        libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0)
+    };
+    if needed <= 0 {
+        return Err(native_error(std::io::Error::last_os_error().raw_os_error()));
+    }
+    let needed_bytes = usize::try_from(needed).map_err(|_| TcpListenerError::AbiMismatch)?;
+    let pid_size = size_of::<libc::pid_t>();
+    let base_count = needed_bytes / pid_size;
+    let padded_count = base_count.saturating_add(256);
+    let buf_bytes = padded_count
+        .checked_mul(pid_size)
+        .and_then(|bytes| i32::try_from(bytes).ok())
+        .ok_or(TcpListenerError::AbiMismatch)?;
+    let mut pids = vec![0 as libc::pid_t; padded_count];
+    // SAFETY: `pids` is valid writable memory of exactly `buf_bytes` bytes.
+    let returned = unsafe {
+        *libc::__error() = 0;
+        libc::proc_listpids(PROC_ALL_PIDS, 0, pids.as_mut_ptr().cast(), buf_bytes)
+    };
+    if returned <= 0 {
+        return Err(native_error(std::io::Error::last_os_error().raw_os_error()));
+    }
+    let returned_bytes = usize::try_from(returned).map_err(|_| TcpListenerError::AbiMismatch)?;
+    let count = (returned_bytes / pid_size).min(pids.len());
+    let slice = pids.get(..count).ok_or(TcpListenerError::AbiMismatch)?;
+    let mut unique = std::collections::BTreeSet::new();
+    for &raw_pid in slice {
+        if let Ok(pid) = u32::try_from(raw_pid)
+            && pid > 0
+        {
+            unique.insert(pid);
+        }
+    }
+    Ok(unique.into_iter().collect())
+}
+
+pub(super) fn observe_loopback_owner(
+    endpoint: SocketAddr,
+) -> Result<OsProcessIdentity, TcpListenerError> {
+    if !abi::supported() || size_of::<libc::proc_fdinfo>() != 8 {
+        return Err(TcpListenerError::AbiMismatch);
+    }
+    let my_uid = crate::effective_uid();
+    let my_boot = crate::current_boot_identity().map_err(|_| TcpListenerError::Unavailable)?;
+    let deadline = Instant::now() + INSPECTION_BUDGET;
+    let pids = list_all_pids()?;
+    let mut matches = Vec::new();
+    for pid in pids {
+        if Instant::now() >= deadline {
+            return Err(TcpListenerError::Unavailable);
+        }
+        let Ok(identity) = inspect_process_identity(pid) else {
+            continue;
+        };
+        if identity.owner_uid != my_uid || identity.boot_identity != my_boot {
+            continue;
+        }
+        match observe(&identity, endpoint) {
+            Ok(_) => matches.push(identity),
+            Err(TcpListenerError::AmbiguousListener) => {
+                return Err(TcpListenerError::AmbiguousListener);
+            }
+            Err(
+                TcpListenerError::ListenerNotFound
+                | TcpListenerError::IdentityChanged
+                | TcpListenerError::IncompleteDescriptorList
+                | TcpListenerError::AccessDenied,
+            ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let mut iter = matches.into_iter();
+    let Some(owner) = iter.next() else {
+        return Err(TcpListenerError::ListenerNotFound);
+    };
+    if iter.next().is_some() {
+        return Err(TcpListenerError::AmbiguousListener);
+    }
+    let verified = observe(&owner, endpoint)?;
+    Ok(verified.process_identity().clone())
 }
 
 fn verify_identity(expected: &OsProcessIdentity) -> Result<(), TcpListenerError> {
