@@ -22,7 +22,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::{Map, Value, json};
-use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::Manager as _;
+use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody};
+use tauri::webview::InvokeRequest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -30,13 +32,15 @@ use tokio::task::JoinHandle;
 use unleash_client::ClientConfig;
 use unleash_domain::{
     AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, OperationId, ReceiptId,
-    Revision, Sequence, Sha256Digest, StreamId,
+    Revision, SecretRef, Sequence, Sha256Digest, StreamId,
 };
 use unleash_gui::{
     GuiAppState, GuiCommandInput, GuiErrorPayload, GuiQueryInput, GuiSubscribeInput,
-    configure_builder,
+    NativeSecretImportOutcome, NativeSecretImportSpec, NativeSecretImportState,
+    PlatformSecretPromptReader, complete_native_secret_import, configure_builder,
 };
-use unleash_platform::{bind_private_unix_listener, verify_same_uid_peer};
+use unleash_platform::keyring::{ExposeSecret as _, KeyringPort, LocalSecureKeyring};
+use unleash_platform::{ScriptedSecretPrompt, bind_private_unix_listener, verify_same_uid_peer};
 use unleash_protocol::{
     ClientKind, ClientUploadSegment, CommandEnvelope, CommandReceipt, ErrorCode, EventCausation,
     EventCursor, EventEnvelope, HelloRequest, HelloResponse, MAX_FRAME_BYTES, OperationName,
@@ -525,4 +529,177 @@ fn t_upd_001_gui_binary_supports_version_flags() {
             "unleash-gui {flag} doit afficher 'unleash-gui <version>', reçu: {stdout:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_native_gui_001_submit_begin_secret_import_binds_complete_native_secret_import() {
+    const CANARY_PROMPT: &str = "sk-native-gui-001-prompt-secret";
+    const CANARY_CONN: &str = "sk-native-gui-001-connector-secret";
+
+    let daemon = TrackDFixtureDaemon::start(0);
+    let prompt = ScriptedSecretPrompt::new();
+    prompt.push_secret(CANARY_PROMPT);
+    prompt.push_secret(CANARY_CONN);
+    let keyring = Arc::new(LocalSecureKeyring::new());
+    let keyring_port: Arc<dyn KeyringPort> = Arc::clone(&keyring) as Arc<dyn KeyringPort>;
+    let reader = Arc::new(PlatformSecretPromptReader::new(prompt));
+
+    let gui_state = GuiAppState::new(Some(daemon.gui_config(Duration::from_secs(2))))
+        .with_secret_reader(Arc::clone(&reader) as Arc<_>)
+        .with_secret_keyring(Arc::clone(&keyring_port));
+
+    // 1. Cas native_os_prompt sans target_id -> secret_ref_id lié == aggregate_id (import_session_id)
+    let session_prompt = Uuid::from_u128(0xEEEE_0001_0000_4000_8000_0000_0000_0001);
+    let mut prompt_payload = Map::new();
+    prompt_payload.insert(String::from("namespace"), json!("providers.openai"));
+    prompt_payload.insert(String::from("purpose"), json!("api_key"));
+    prompt_payload.insert(String::from("target_kind"), json!("native_os_prompt"));
+
+    let rcpt1 = gui_state
+        .submit_command(
+            OperationName::BeginSecretImport,
+            GuiCommandInput {
+                project_id: None,
+                aggregate_id: session_prompt,
+                expected_revision: 0,
+                command_id: CommandId::from_u128(0xEEEE_1001_0000_4000_8000_0000_0000_0001),
+                payload: prompt_payload,
+            },
+        )
+        .await
+        .expect("BeginSecretImport native_os_prompt doit réussir");
+    assert_eq!(rcpt1.state, ReceiptState::Accepted);
+
+    // 2. Cas connector avec target_id explicite -> secret_ref_id lié == target_id
+    let session_conn = Uuid::from_u128(0xEEEE_0002_0000_4000_8000_0000_0000_0002);
+    let target_conn = Uuid::from_u128(0xEEEE_9002_0000_4000_8000_0000_0000_0002);
+    let mut conn_payload = Map::new();
+    conn_payload.insert(String::from("namespace"), json!("connectors"));
+    conn_payload.insert(String::from("purpose"), json!("connector_auth"));
+    conn_payload.insert(String::from("secret_kind"), json!("bearer_token"));
+    conn_payload.insert(String::from("target_kind"), json!("connector"));
+    conn_payload.insert(String::from("target_id"), json!(target_conn.to_string()));
+
+    let rcpt2 = gui_state
+        .submit_command(
+            OperationName::BeginSecretImport,
+            GuiCommandInput {
+                project_id: None,
+                aggregate_id: session_conn,
+                expected_revision: 0,
+                command_id: CommandId::from_u128(0xEEEE_1002_0000_4000_8000_0000_0000_0002),
+                payload: conn_payload,
+            },
+        )
+        .await
+        .expect("BeginSecretImport connector doit réussir");
+    assert_eq!(rcpt2.state, ReceiptState::Accepted);
+
+    let app = configure_builder(tauri::test::mock_builder(), gui_state)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .expect("app Tauri mock");
+    let main_win = app.get_webview_window("main").unwrap_or_else(|| {
+        tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .expect("fenêtre main")
+    });
+
+    let invoke = |body: Value| InvokeRequest {
+        cmd: String::from("gui_complete_native_secret_import"),
+        callback: tauri::ipc::CallbackFn(1),
+        error: tauri::ipc::CallbackFn(2),
+        url: "tauri://localhost".parse().expect("url valide"),
+        body: InvokeBody::Json(body),
+        headers: tauri::http::HeaderMap::new(),
+        invoke_key: tauri::test::INVOKE_KEY.to_owned(),
+    };
+
+    // Un secret_ref_id divergent est rejeté fail-closed
+    let diverged = tauri::test::get_ipc_response(
+        &main_win,
+        invoke(json!({
+            "input": {
+                "import_session_id": session_prompt.to_string(),
+                "secret_ref_id": Uuid::from_u128(0xDEAD_BEEF).to_string(),
+                "prompt_label": "providers.openai (api_key)",
+                "purpose": "api_key",
+                "max_bytes": null
+            }
+        })),
+    )
+    .expect_err("un second UUID distinct de session_prompt doit être rejeté");
+    assert!(!diverged.to_string().contains(CANARY_PROMPT));
+
+    // L'identifiant exact lié par submit_command(BeginSecretImport) aboutit pour native_os_prompt
+    let resp1 = tauri::test::get_ipc_response(
+        &main_win,
+        invoke(json!({
+            "input": {
+                "import_session_id": session_prompt.to_string(),
+                "secret_ref_id": session_prompt.to_string(),
+                "prompt_label": "providers.openai (api_key)",
+                "purpose": "api_key",
+                "max_bytes": null
+            }
+        })),
+    )
+    .expect("complete_native_secret_import lié à session_prompt doit réussir");
+    let outcome1: NativeSecretImportOutcome =
+        serde_json::from_value(resp1.deserialize::<Value>().expect("json"))
+            .expect("outcome1 valide");
+    assert_eq!(outcome1.state, NativeSecretImportState::Completed);
+    assert_eq!(outcome1.byte_length_accepted, CANARY_PROMPT.len());
+
+    // Et pour connector avec target_id explicite
+    let resp2 = tauri::test::get_ipc_response(
+        &main_win,
+        invoke(json!({
+            "input": {
+                "import_session_id": session_conn.to_string(),
+                "secret_ref_id": target_conn.to_string(),
+                "prompt_label": "connectors (connector_auth)",
+                "purpose": "connector_auth",
+                "max_bytes": null
+            }
+        })),
+    )
+    .expect("complete_native_secret_import lié à target_conn doit réussir");
+    let outcome2: NativeSecretImportOutcome =
+        serde_json::from_value(resp2.deserialize::<Value>().expect("json"))
+            .expect("outcome2 valide");
+    assert_eq!(outcome2.state, NativeSecretImportState::Completed);
+    assert_eq!(outcome2.byte_length_accepted, CANARY_CONN.len());
+
+    // Vérification coffre + complete_native_secret_import direct sur spec valide
+    assert_eq!(
+        keyring
+            .load(&SecretRef::new(session_prompt.to_string()).expect("ref1"))
+            .expect("secret1")
+            .expose_secret(),
+        CANARY_PROMPT
+    );
+    assert_eq!(
+        keyring
+            .load(&SecretRef::new(target_conn.to_string()).expect("ref2"))
+            .expect("secret2")
+            .expose_secret(),
+        CANARY_CONN
+    );
+
+    let direct_prompt = ScriptedSecretPrompt::new();
+    direct_prompt.push_secret("direct-secret-v1");
+    let direct_reader = PlatformSecretPromptReader::new(direct_prompt);
+    let direct_outcome = complete_native_secret_import(
+        &NativeSecretImportSpec {
+            import_session_id: String::from("sis-direct-01"),
+            secret_ref_id: String::from("sec-direct-01"),
+            prompt_label: String::from("Clé directe"),
+            purpose: String::from("api_key"),
+            max_bytes: None,
+        },
+        &direct_reader,
+        keyring_port.as_ref(),
+    )
+    .expect("complete_native_secret_import direct");
+    assert_eq!(direct_outcome.state, NativeSecretImportState::Completed);
 }

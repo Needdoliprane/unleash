@@ -1175,12 +1175,13 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
             const cleanTargetId = connectorTargetId.trim();
             const isConnector = targetPreset === "connector";
             const importSessionId = isConnector ? cleanTargetId : newUuid();
-            const secretRefUuid = newUuid();
             const cleanNamespace =
               namespace.trim() || (isConnector ? "connectors" : "providers.openai");
             const cleanPurpose = purpose.trim() || (isConnector ? "connector_auth" : "api_key");
             const resolvedTargetKind = isConnector ? "connector" : "native_os_prompt";
             const resolvedTargetId = isConnector ? cleanTargetId : importSessionId;
+            // Identifiant unique lié côté hôte Rust par `extract_begin_secret_import_meta`
+            const boundSecretRefId = resolvedTargetId;
 
             setNativeImportInFlight(true);
             setNativeSecretStatus({
@@ -1203,8 +1204,8 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
                         target_id: cleanTargetId,
                       }
                     : {
-                        namespace,
-                        purpose,
+                        namespace: cleanNamespace,
+                        purpose: cleanPurpose,
                         target_kind: "native_os_prompt",
                       },
                 });
@@ -1234,7 +1235,7 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
 
                 const outcome = await transport.completeNativeSecretImport({
                   import_session_id: importSessionId,
-                  secret_ref_id: secretRefUuid,
+                  secret_ref_id: boundSecretRefId,
                   prompt_label: `${cleanNamespace} (${cleanPurpose})`,
                   purpose: cleanPurpose,
                   max_bytes: null,
@@ -1261,10 +1262,10 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
                   : `os-secret:${outcome.secret_ref_id}`;
                 const bindReceipt = await cmd.submitReceipt("SetSecretReference", {
                   projectId: null,
-                  aggregateId: secretRefUuid,
+                  aggregateId: boundSecretRefId,
                   expectedRevision: 0,
                   payload: {
-                    secret_ref_id: secretRefUuid,
+                    secret_ref_id: boundSecretRefId,
                     opaque_secret_ref: opaqueRef,
                     target_kind: resolvedTargetKind,
                     target_id: resolvedTargetId,
@@ -1274,7 +1275,7 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
                 if (bindReceipt) {
                   setNativeSecretStatus({
                     kind: "completed",
-                    message: `Référence opaque enregistrée (${secretRefUuid}) — secret protégé dans le coffre OS.`,
+                    message: `Référence opaque enregistrée (${boundSecretRefId}) — secret protégé dans le coffre OS.`,
                   });
                 } else {
                   setNativeSecretStatus({

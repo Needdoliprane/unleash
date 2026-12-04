@@ -114,16 +114,24 @@ type RecoveryModeSummary = {
   readonly targetAuthorityGeneration: string | null;
   readonly manifestCommandId: string | null;
   readonly frozenScopesCount: number;
+  readonly recoveryReason: string | null;
 };
 
 function decodeRecoveryModeSummary(value: unknown): RecoveryModeSummary {
   const root = asOptionalRecord(value) ?? {};
-  const requests = decodeRecordList(root.restore_requests ?? root.requests);
+  const rawRequests = Array.isArray(root.restore_requests)
+    ? root.restore_requests
+    : Array.isArray(root.requests)
+      ? root.requests
+      : null;
+  const requests = rawRequests ? decodeRecordList(rawRequests) : [];
   const latestReq = requests.length > 0 ? (requests[requests.length - 1] ?? null) : null;
-  const imports = decodeRecordList(root.restore_imports);
+  const imports = Array.isArray(root.restore_imports) ? decodeRecordList(root.restore_imports) : [];
   const latestImport = imports.length > 0 ? (imports[imports.length - 1] ?? null) : null;
   const manifest = asOptionalRecord(root.maintenance_manifest);
-  const frozenScopes = decodeRecordList(root.frozen_scopes);
+  const frozenScopes = Array.isArray(root.frozen_scopes)
+    ? decodeRecordList(root.frozen_scopes)
+    : [];
   return {
     latestRestoreId: latestReq ? readOptionalString(latestReq, "restore_id") : null,
     latestBackupId: latestReq ? readOptionalString(latestReq, "backup_id") : null,
@@ -134,6 +142,7 @@ function decodeRecoveryModeSummary(value: unknown): RecoveryModeSummary {
       : null,
     manifestCommandId: manifest ? readOptionalString(manifest, "command_id") : null,
     frozenScopesCount: frozenScopes.length,
+    recoveryReason: readOptionalString(root, "reason"),
   };
 }
 
@@ -258,11 +267,16 @@ export function App({
       async executeQuery(operation, request) {
         if (operation === "GetDaemonStatus") {
           const seqBefore = transportFailureSeqRef.current;
-          const res = await baseTransport.executeQuery(operation, request);
-          if (transportFailureSeqRef.current === seqBefore) {
-            setTransportDisconnectDetected(false);
+          try {
+            const res = await baseTransport.executeQuery(operation, request);
+            if (transportFailureSeqRef.current === seqBefore) {
+              setTransportDisconnectDetected(false);
+            }
+            return res;
+          } catch (error) {
+            setTransportDisconnectDetected(true);
+            throw error;
           }
-          return res;
         }
         try {
           return await baseTransport.executeQuery(operation, request);
@@ -366,9 +380,17 @@ export function App({
     decodeDaemonStatusSummary,
     connectedAttempt + healthProbeAttempt,
   );
-  const baseConnectionState: HeaderConnectionState =
+  // Préserve le dernier statut prêt/mode lors des sondages de fond (loading + previousData)
+  // afin de ne pas faire clignoter l'en-tête ni démonter/rouvrir TimelinePanel toutes les 3 s.
+  const effectiveDaemonStatusData =
     daemonStatus.state === "ready"
-      ? daemonStatus.data.mode === "ready"
+      ? daemonStatus.data
+      : daemonStatus.state === "loading"
+        ? (daemonStatus.previousData ?? null)
+        : null;
+  const baseConnectionState: HeaderConnectionState =
+    effectiveDaemonStatusData !== null
+      ? effectiveDaemonStatusData.mode === "ready"
         ? "connected"
         : "daemon non prêt"
       : daemonStatus.state === "error"
@@ -381,8 +403,8 @@ export function App({
 
   const isReadOnlyRecovery =
     !effectiveDemoMode &&
-    daemonStatus.state === "ready" &&
-    daemonStatus.data.mode === "read_only_recovery";
+    !transportDisconnectDetected &&
+    effectiveDaemonStatusData?.mode === "read_only_recovery";
   const recoveryStatusReq = useMemo<GuiQueryInput | null>(
     () => (isReadOnlyRecovery ? DAEMON_STATUS_REQUEST : null),
     [isReadOnlyRecovery],
@@ -1177,13 +1199,16 @@ export function App({
                                       Actualiser l&apos;état
                                     </Button>
                                   </div>
-                                  {rec?.latestRestoreId || rec?.latestBackupId ? (
+                                  {rec ? (
                                     <details className="space-muted space-mt-2">
                                       <summary>Détails techniques</summary>
                                       <span className="mono">
                                         mode=read_only_recovery
                                         {rec.latestRestoreState
                                           ? ` · state=${rec.latestRestoreState}`
+                                          : ""}
+                                        {rec.recoveryReason
+                                          ? ` · reason=${rec.recoveryReason}`
                                           : ""}
                                         {rec.latestRestoreId
                                           ? ` · restore_id=${rec.latestRestoreId}`

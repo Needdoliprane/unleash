@@ -60,6 +60,9 @@ use unleash_client::ClientConfig;
 /// de l'application Tauri (`tauri://localhost` ou `http(s)://tauri.localhost` sans port, `A04-204`).
 #[must_use]
 pub fn is_allowed_webview_navigation(url: &tauri::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
     let scheme = url.scheme();
     if scheme == "tauri" {
         return matches!(url.host_str(), None | Some("localhost")) && url.port().is_none();
@@ -135,6 +138,8 @@ mod tests {
             "http://127.0.0.1:18080/e-form.html",
             "https://example.com/",
             "http://evil.tauri.localhost/",
+            "http://evil@tauri.localhost/",
+            "tauri://user:pass@localhost/",
             "https://tauri.localhost:8443/",
             "file:///etc/passwd",
             "javascript:alert(1)",

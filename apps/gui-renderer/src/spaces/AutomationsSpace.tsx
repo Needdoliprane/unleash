@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import { Button } from "react-aria-components";
 import {
+  MAX_CSV_EDITOR_ROWS,
   buildSchemaFromTable,
   parseCsvSchemaJson,
   parseCsvText,
@@ -538,6 +539,7 @@ export function AutomationsSpace({
   const [csvPath, setCsvPath] = useState("data/input.csv");
   const [csvContent, setCsvContent] = useState("id,qty,currency\nrow-1,2,EUR\n");
   const [csvParserProfile, setCsvParserProfile] = useState<"rfc4180" | "csv_semicolon">("rfc4180");
+  const [csvMaxRowsText, setCsvMaxRowsText] = useState("1000");
   const [csvSchemaJson, setCsvSchemaJson] = useState(
     JSON.stringify(
       {
@@ -743,8 +745,11 @@ export function AutomationsSpace({
           : (cached?.templateId ?? fallbackTpl);
         const defaults = defaultFieldsForTemplate(resolvedTemplate);
 
-        // `GUI-002` : lorsque le serveur renvoie explicitement un champ (y compris `null`, `""`,
-        // `[]` ou `{}`), il prime sur le cache local afin qu'un effacement persiste réellement.
+        // `GUI-002` : lorsque la projection `GetGuidedSetupDraft` provient du daemon (`draft_id` +
+        // `revision`), l'absence de `provider_profile_ref` ou `budget_micros` (omis par
+        // `skip_serializing_if = "Option::is_none"`) traduit un effacement réel et ne doit jamais
+        // retomber sur `cached` ni sur les valeurs par défaut du template.
+        const hasDaemonDraftRecord = typeof rec.draft_id === "string" && rawServerRev !== null;
         const serverGoal =
           "goal" in rec
             ? typeof rec.goal === "string"
@@ -772,14 +777,18 @@ export function AutomationsSpace({
         const serverProvider =
           "provider_profile_ref" in rec
             ? (readOptionalString(rec, "provider_profile_ref") ?? "")
-            : (cached?.providerProfileRef ?? defaults.providerProfileRef);
+            : hasDaemonDraftRecord
+              ? ""
+              : (cached?.providerProfileRef ?? defaults.providerProfileRef);
         const serverBudget = readOptionalNumber(rec, "budget_micros");
         const resolvedBudget =
           "budget_micros" in rec
             ? serverBudget !== null
               ? String(serverBudget)
               : ""
-            : (cached?.budgetMicrosText ?? defaults.budgetMicrosText);
+            : hasDaemonDraftRecord
+              ? ""
+              : (cached?.budgetMicrosText ?? defaults.budgetMicrosText);
         const serverPolicyRefs =
           "policy_refs" in rec
             ? (stringListField(rec, "policy_refs") ?? "")
@@ -1555,12 +1564,58 @@ export function AutomationsSpace({
     }
   }, [csvContent, csvSeparator]);
 
+  const parsedCsvMaxRows = useMemo<{
+    ok: boolean;
+    value: number | null;
+    error: string | null;
+  }>(() => {
+    const trimmed = csvMaxRowsText.trim();
+    if (!trimmed) {
+      return { ok: true, value: parsedCsvSchema.schema?.max_rows ?? null, error: null };
+    }
+    if (!/^-?\d+$/.test(trimmed)) {
+      return {
+        ok: false,
+        value: null,
+        error: "max_rows doit être un entier >= 1 (et <= 10000).",
+      };
+    }
+    const num = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(num) || num < 1 || num > MAX_CSV_EDITOR_ROWS) {
+      return {
+        ok: false,
+        value: null,
+        error: `max_rows doit être un entier >= 1 (et <= ${String(MAX_CSV_EDITOR_ROWS)}).`,
+      };
+    }
+    return { ok: true, value: num, error: null };
+  }, [csvMaxRowsText, parsedCsvSchema.schema?.max_rows]);
+
   const csvIssues = useMemo(() => {
     if (!parsedCsv.ok) {
       return [];
     }
-    return validateCsvTable(parsedCsv.table, parsedCsvSchema.schema);
-  }, [parsedCsv, parsedCsvSchema.schema]);
+    if (!parsedCsvMaxRows.ok) {
+      return [
+        {
+          rowIndex: -1,
+          colIndex: -1,
+          columnName: "max_rows",
+          value: csvMaxRowsText,
+          reason: parsedCsvMaxRows.error ?? "max_rows invalide.",
+        },
+        ...validateCsvTable(parsedCsv.table, parsedCsvSchema.schema, null),
+      ];
+    }
+    return validateCsvTable(parsedCsv.table, parsedCsvSchema.schema, parsedCsvMaxRows.value);
+  }, [
+    csvMaxRowsText,
+    parsedCsv,
+    parsedCsvMaxRows.error,
+    parsedCsvMaxRows.ok,
+    parsedCsvMaxRows.value,
+    parsedCsvSchema.schema,
+  ]);
 
   const csvIssueByCell = useMemo(() => {
     const map = new Map<string, string>();
@@ -1728,6 +1783,7 @@ export function AutomationsSpace({
     projectId &&
     parsedCsv.ok &&
     parsedCsvSchema.ok &&
+    parsedCsvMaxRows.ok &&
     csvIssues.length === 0 &&
     csvContent.trim().length > 0,
   );
@@ -1834,6 +1890,20 @@ export function AutomationsSpace({
               }}
             />
           </label>
+          <label className="space-field">
+            <span>Limite de lignes CSV (max_rows &gt;= 1)</span>
+            <input
+              type="number"
+              min={1}
+              max={MAX_CSV_EDITOR_ROWS}
+              aria-label="Limite de lignes CSV (max_rows)"
+              className="control-input mono"
+              value={csvMaxRowsText}
+              onChange={(e) => {
+                setCsvMaxRowsText(e.currentTarget.value);
+              }}
+            />
+          </label>
         </div>
 
         <label className="space-field space-mt-2">
@@ -1879,8 +1949,16 @@ export function AutomationsSpace({
                       <li
                         key={`${String(issue.rowIndex)}-${String(issue.colIndex)}-${String(idx)}`}
                       >
-                        Ligne {String(issue.rowIndex + 1)}, colonne <code>{issue.columnName}</code>{" "}
-                        : {issue.reason}
+                        {issue.rowIndex >= 0 ? (
+                          <>
+                            Ligne {String(issue.rowIndex + 1)}, colonne{" "}
+                            <code>{issue.columnName}</code> : {issue.reason}
+                          </>
+                        ) : (
+                          <>
+                            En-tête / schéma (<code>{issue.columnName}</code>) : {issue.reason}
+                          </>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -1965,6 +2043,9 @@ export function AutomationsSpace({
                     source: { kind: "client_upload_inline", csv_utf8: csvContent },
                     parser_profile: csvParserProfile,
                   };
+                  if (parsedCsvMaxRows.ok && parsedCsvMaxRows.value !== null) {
+                    importPayload.max_rows = parsedCsvMaxRows.value;
+                  }
                   if (csvSchemaJson.trim()) {
                     importPayload.schema_ref = csvSchemaJson.trim();
                   }
@@ -2279,8 +2360,10 @@ export function AutomationsSpace({
           data-testid="automation-evaluation-summary"
         >
           <strong>
-            Évaluation à blanc ({formatEnumLabel(evaluationView.targetCategory)}) :{" "}
-            {formatEnumLabel(evaluationView.state)}
+            {evaluationView.targetCategory === "fixture"
+              ? `Évaluation à blanc (${formatEnumLabel(evaluationView.targetCategory)})`
+              : `Évaluation sur cible réelle (${formatEnumLabel(evaluationView.targetCategory)} · dry_run=false)`}{" "}
+            : {formatEnumLabel(evaluationView.state)}
           </strong>
           <div className="mono space-muted">
             eval={evaluationView.evaluationId} · appels modèle=

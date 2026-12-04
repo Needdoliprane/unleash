@@ -4,7 +4,13 @@ import { list, number, PROJECTS_REQUEST, projectChoices, record, text } from "..
 import type { GuiCommandInput, GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { type Reading, useIpcRead } from "../ipc/useIpcRead";
 import { newUuid, UUID_PATTERN } from "../ipc/uuid";
-import { extractErrorDetails, formatEnumLabel } from "../spaces/shared";
+import {
+  RunControlFeedbackBanner,
+  type RunControlFeedbackState,
+  executeRunControlWithRetry,
+  formatEnumLabel,
+  inspectRunControlReceipt,
+} from "../spaces/shared";
 import { WorkflowRunCreateForm } from "./WorkflowRunCreateForm";
 
 const RUN_STATES = new Map([
@@ -106,10 +112,7 @@ function RunDetail({
   onMutation?: (() => void) | undefined;
 }) {
   const [feedback, setFeedback] = useState<StartFeedback | null>(null);
-  const [controlStatus, setControlStatus] = useState<{
-    readonly kind: "pending" | "success" | "error";
-    readonly message: string;
-  } | null>(null);
+  const [controlStatus, setControlStatus] = useState<RunControlFeedbackState | null>(null);
   const [controlling, setControlling] = useState(false);
   const sending = useRef(false);
   const lastConfirmedStart = useRef<number | null>(null);
@@ -184,69 +187,24 @@ function RunDetail({
       return;
     }
     setControlling(true);
-    setControlStatus({ kind: "pending", message: `${op} en cours sur le run…` });
     try {
-      let nextRev = detail.revision;
-      for (let attemptIdx = 0; attemptIdx < 12; attemptIdx += 1) {
-        try {
-          const snap = await transport.executeQuery("GetRun", {
-            project_id: target.projectId,
-            payload: { run_id: target.runId },
-          });
-          const snapObj = record(snap.result);
-          if (typeof snapObj.revision === "number" && snapObj.revision > 0) {
-            nextRev = snapObj.revision;
-          }
-        } catch {
-          // Utilise la révision la plus récente connue
-        }
-        try {
-          const receipt = await transport.submitCommand(op, {
-            project_id: target.projectId,
-            aggregate_id: target.runId,
-            expected_revision: nextRev,
-            command_id: newUuid(),
-            payload:
-              op === "CancelRun"
-                ? {
-                    reason: "Annulation demandée depuis la fiche du run",
-                    reconcile_immediately: true,
-                  }
-                : {
-                    reason:
-                      op === "PauseRun"
-                        ? "Pause demandée depuis la fiche du run"
-                        : "Reprise demandée depuis la fiche du run",
-                  },
-          });
-          if (receipt.state === "rejected" || receipt.state === "blocked") {
-            setControlStatus({
-              kind: "error",
-              message: `${op} non appliqué (${formatEnumLabel(receipt.state)}).`,
-            });
-            return;
-          }
-          setControlStatus({
-            kind: "success",
-            message: `${op} confirmé (rév ${String(receipt.new_revision)}).`,
-          });
+      await executeRunControlWithRetry(transport, {
+        op,
+        projectId: target.projectId,
+        runId: target.runId,
+        initialRevision: detail.revision,
+        reason:
+          op === "CancelRun"
+            ? "Annulation demandée depuis la fiche du run"
+            : op === "PauseRun"
+              ? "Pause demandée depuis la fiche du run"
+              : "Reprise demandée depuis la fiche du run",
+        setFeedback: setControlStatus,
+        onSuccess: () => {
           refresh();
           onConfirmed();
           onMutation?.();
-          return;
-        } catch (err) {
-          const errDetails = extractErrorDetails(err);
-          if (errDetails.code === "RevisionConflict" && attemptIdx < 11) {
-            nextRev += 1;
-            continue;
-          }
-          setControlStatus({ kind: "error", message: errDetails.message });
-          return;
-        }
-      }
-      setControlStatus({
-        kind: "error",
-        message: "Le run avance trop rapidement après 12 tentatives ; utilisez Annuler Run.",
+        },
       });
     } finally {
       setControlling(false);
@@ -417,9 +375,14 @@ function RunDetail({
           </Button>
         </div>
       ) : null}
-      {controlStatus ? (
-        <p role={controlStatus.kind === "error" ? "alert" : "status"}>{controlStatus.message}</p>
-      ) : null}
+      <RunControlFeedbackBanner
+        feedback={controlStatus}
+        onInspectReceipt={() => {
+          if (controlStatus?.kind === "outcome_unknown") {
+            void inspectRunControlReceipt(transport, controlStatus, setControlStatus);
+          }
+        }}
+      />
       {submitting ? <p role="status">Demande de démarrage en cours…</p> : null}
       {waiting && read.state !== "loading" ? <p role="alert">Démarrage non confirmé.</p> : null}
       {feedback?.kind === "conflict" ? (

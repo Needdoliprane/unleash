@@ -169,8 +169,9 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     });
   });
 
-  it("GUI-002 : persiste explicitement l'effacement des champs optionnels du brouillon Q-20", async () => {
+  it("GUI-002 : persiste explicitement l'effacement des champs optionnels du brouillon Q-20 et réhydrate les clés omises", async () => {
     const user = userEvent.setup();
+    let clearedOnServer = false;
     const transport = new FixtureTransport({
       queries: {
         ListGuidedTemplates: okQuery([
@@ -184,22 +185,42 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
         ]),
         SearchAutomations: okQuery([]),
         ListProviderProfiles: okQuery({ profiles: [], next_after_profile_id: null }),
-        GetGuidedSetupDraft: okQuery({
-          draft_id: DRAFT_ID,
-          template_id: "template.reconcile-csv",
-          name: "Brouillon rempli",
-          goal: "Objectif",
-          completion_criteria: "Critères",
-          sources: ["src/a.csv"],
-          parameters: { env: "prod" },
-          model_policy: "allowed_bounded",
-          provider_profile_ref: "prof-ancien",
-          budget_micros: 500_000,
-          policy_refs: ["policy-1"],
-          revision: 1,
-          state: "draft",
-          content_hash: DIGEST_A,
-        }),
+        GetGuidedSetupDraft: () =>
+          Promise.resolve(
+            okQuery(
+              clearedOnServer
+                ? {
+                    draft_id: DRAFT_ID,
+                    template_version_id: "template.reconcile-csv@1",
+                    name: "Brouillon rempli",
+                    goal: "Objectif",
+                    completion_criteria: ["Critère 1", "Critère 2"],
+                    sources: ["src/a.csv"],
+                    parameters: {},
+                    model_policy: "allowed_bounded",
+                    policy_refs: [],
+                    revision: 2,
+                    state: "draft",
+                    content_hash: DIGEST_B,
+                  }
+                : {
+                    draft_id: DRAFT_ID,
+                    template_version_id: "template.reconcile-csv@1",
+                    name: "Brouillon rempli",
+                    goal: "Objectif",
+                    completion_criteria: ["Critère 1", "Critère 2"],
+                    sources: ["src/a.csv"],
+                    parameters: { env: "prod" },
+                    model_policy: "allowed_bounded",
+                    provider_profile_ref: "prof-ancien",
+                    budget_micros: 500_000,
+                    policy_refs: ["policy-1"],
+                    revision: 1,
+                    state: "draft",
+                    content_hash: DIGEST_A,
+                  },
+            ),
+          ),
         GetGuidedSetupValidation: okQuery({
           validation_id: VAL_REPORT_ID,
           status: "valid",
@@ -207,11 +228,14 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
         }),
       },
       commands: {
-        SaveGuidedSetupDraft: (req) => okReceipt(req.command_id, DRAFT_ID, 2),
+        SaveGuidedSetupDraft: (req) => {
+          clearedOnServer = true;
+          return okReceipt(req.command_id, DRAFT_ID, 2);
+        },
       },
     });
 
-    render(
+    const firstRender = render(
       <AutomationsSpace
         transport={transport}
         projectId={PROJECT_ID}
@@ -229,6 +253,8 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     await user.clear(paramsInput);
     const policyRefsInput = screen.getByLabelText(/Références de politique/i);
     await user.clear(policyRefsInput);
+    await user.click(screen.getByRole("button", { name: /Étape 2/i }));
+    expect(await screen.findByLabelText(/Critères de fin/i)).toHaveValue("Critère 1\nCritère 2");
     await user.click(screen.getByRole("button", { name: /Étape 3/i }));
     const profileInput = await screen.findByLabelText(/Profil fournisseur/i);
     await user.clear(profileInput);
@@ -248,9 +274,30 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
         policy_refs: [],
       },
     });
+    firstRender.unmount();
+
+    // Ré-hydratation après rechargement : GuidedSetupDraftProjection omet les Option::None
+    // (provider_profile_ref / budget_micros absents du JSON) -> ne doit pas retomber sur cached !
+    render(
+      <AutomationsSpace
+        transport={transport}
+        projectId={PROJECT_ID}
+        resumeDraft={{ draftId: DRAFT_ID, name: "Brouillon rempli", revision: 2, nonce: 2 }}
+      />,
+    );
+
+    const reloadedBudget = await screen.findByLabelText(/Budget maximal/i);
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(/rev 2/i);
+    });
+    expect(reloadedBudget).toHaveValue("");
+    expect(screen.getByLabelText(/Paramètres JSON/i)).toHaveValue("{}");
+    expect(screen.getByLabelText(/Références de politique/i)).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: /Étape 3/i }));
+    expect(await screen.findByLabelText(/Profil fournisseur/i)).toHaveValue("");
   });
 
-  it("NATIVE-GUI-001 / A04-005 : refuse tout faux completed sans canal natif OS et importe via handle os-secret sinon", async () => {
+  it("NATIVE-GUI-001 / A04-005 : refuse tout faux completed sans canal natif OS, lie le même identifiant et nettoie namespace/purpose", async () => {
     const user = userEvent.setup();
     let importResult: NativeSecretImportOutcome = {
       import_session_id: "00000000-0000-4000-8000-000000000801",
@@ -287,17 +334,25 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
         SetSecretReference: (req) => okReceipt(req.command_id, req.aggregate_id, 1),
       },
     });
+    const completeMock = vi.fn((spec: NativeSecretImportSpec) =>
+      Promise.resolve({
+        ...importResult,
+        import_session_id: spec.import_session_id,
+        secret_ref_id: spec.secret_ref_id,
+      }),
+    );
     const transportWithNative = Object.assign(transport, {
-      completeNativeSecretImport: vi.fn((spec: NativeSecretImportSpec) =>
-        Promise.resolve({
-          ...importResult,
-          import_session_id: spec.import_session_id,
-          secret_ref_id: spec.secret_ref_id,
-        }),
-      ),
+      completeNativeSecretImport: completeMock,
     });
 
     render(<SettingsSpace transport={transportWithNative} initialSubView="secrets" />);
+
+    const nsInput = await screen.findByLabelText(/Namespace cible/i);
+    const purposeInput = screen.getByLabelText(/Usage \(purpose\)/i);
+    await user.clear(nsInput);
+    await user.type(nsInput, "  providers.openai  ");
+    await user.clear(purposeInput);
+    await user.type(purposeInput, "   ");
 
     const beginBtn = await screen.findByRole("button", { name: /Ouvrir saisie native OS/i });
     await user.click(beginBtn);
@@ -305,6 +360,17 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     const statusBox = await screen.findByTestId("native-secret-status");
     expect(statusBox).toHaveTextContent(/aucun canal interactif OS disponible/i);
     expect(transport.commands("SetSecretReference")).toHaveLength(0);
+
+    const firstBegin = transport.commands("BeginSecretImport")[0]?.request;
+    const firstSpec = completeMock.mock.calls[0]?.[0];
+    expect(firstBegin?.payload).toMatchObject({
+      namespace: "providers.openai",
+      purpose: "api_key",
+      target_kind: "native_os_prompt",
+    });
+    expect(firstSpec?.import_session_id).toBe(firstBegin?.aggregate_id);
+    expect(firstSpec?.secret_ref_id).toBe(firstBegin?.aggregate_id);
+    expect(firstSpec?.purpose).toBe("api_key");
 
     // Avec capture OS réelle -> SetSecretReference reçoit uniquement la référence os-secret:
     importResult = {
@@ -318,8 +384,13 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     await waitFor(() => {
       expect(transport.commands("SetSecretReference")).toHaveLength(1);
     });
+    const secondBegin = transport.commands("BeginSecretImport")[1]?.request;
+    const secondSpec = completeMock.mock.calls[1]?.[0];
+    expect(secondSpec?.secret_ref_id).toBe(secondBegin?.aggregate_id);
     expect(transport.commands("SetSecretReference")[0]?.request.payload).toMatchObject({
+      secret_ref_id: secondBegin?.aggregate_id,
       opaque_secret_ref: expect.stringMatching(/^os-secret:/) as unknown,
+      target_id: secondBegin?.aggregate_id,
     });
     expect(screen.getByTestId("native-secret-status")).toHaveTextContent(
       /Référence opaque enregistrée/i,
@@ -438,44 +509,79 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
       });
 
       expect(await banner.findByText(/Connexion locale · connecté/i)).toBeInTheDocument();
+
+      // Bascule sur Activité pour suivre subscribeEvents pendant les sondages de fond (> 3000 ms)
+      fireEvent.click(screen.getByRole("tab", { name: /^Activité/u }));
+      await waitFor(() => {
+        expect(transport.subscriptions().length).toBeGreaterThanOrEqual(1);
+      });
+      const subsBefore = transport.subscriptions().length;
+      const probesBefore = transport.queries("GetDaemonStatus").length;
+      transport.hold("GetDaemonStatus");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3500);
+      });
+      await waitFor(() => {
+        expect(transport.queries("GetDaemonStatus").length).toBeGreaterThan(probesBefore);
+      });
+      // Pendant le sondage de fond en cours (state="loading" + previousData), aucune bascule vers connecting ni réouverture SSE
+      expect(banner.getByText(/Connexion locale · connecté/i)).toBeInTheDocument();
+      expect(banner.queryByText(/Connexion locale · connexion/i)).not.toBeInTheDocument();
+      expect(transport.subscriptions()).toHaveLength(subsBefore);
+      await act(async () => {
+        await transport.release("GetDaemonStatus");
+      });
+      expect(banner.getByText(/Connexion locale · connecté/i)).toBeInTheDocument();
+      expect(transport.subscriptions()).toHaveLength(subsBefore);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("GUI-003 / A04-009 / A04-111 : bloque la restauration d'une sauvegarde invalide et explique handed_over en read_only_recovery", async () => {
+  it("GUI-003 / A04-009 / A04-111 : bloque la restauration d'une sauvegarde invalide, tolère InspectRecovery minimal et explique handed_over", async () => {
     const user = userEvent.setup();
+    let useMinimalRecovery = true;
     const transport = new FixtureTransport({
       queries: {
         GetDaemonStatus: okQuery({ mode: "read_only_recovery" }),
-        InspectRecovery: okQuery({
-          daemon_mode: "read_only_recovery",
-          restore_requests: [
-            {
-              restore_id: RESTORE_ID,
-              command_receipt_id: "00000000-0000-4000-8000-000000000777",
-              backup_id: BACKUP_ID,
-              source_authority_generation: AUTH_GEN,
-              state: "handed_over",
-              blocked_reason: null,
-              revision: 2,
-            },
-          ],
-          restore_imports: [
-            {
-              restore_id: RESTORE_ID,
-              target_authority_generation: "00000000-0000-4000-8000-000000000902",
-              coverage: "complete",
-              state: "activated",
-              frozen_scopes: [],
-            },
-          ],
-          maintenance_manifest: {
-            command_id: "00000000-0000-4000-8000-000000000888",
-          },
-          frozen_scopes: [],
-          items: [],
-        }),
+        InspectRecovery: () =>
+          Promise.resolve(
+            okQuery(
+              useMinimalRecovery
+                ? {
+                    daemon_mode: "read_only_recovery",
+                    reason: "journal_corrompu_minimal",
+                  }
+                : {
+                    daemon_mode: "read_only_recovery",
+                    restore_requests: [
+                      {
+                        restore_id: RESTORE_ID,
+                        command_receipt_id: "00000000-0000-4000-8000-000000000777",
+                        backup_id: BACKUP_ID,
+                        source_authority_generation: AUTH_GEN,
+                        state: "handed_over",
+                        blocked_reason: null,
+                        revision: 2,
+                      },
+                    ],
+                    restore_imports: [
+                      {
+                        restore_id: RESTORE_ID,
+                        target_authority_generation: "00000000-0000-4000-8000-000000000902",
+                        coverage: "complete",
+                        state: "activated",
+                        frozen_scopes: [],
+                      },
+                    ],
+                    maintenance_manifest: {
+                      command_id: "00000000-0000-4000-8000-000000000888",
+                    },
+                    frozen_scopes: [],
+                    items: [],
+                  },
+            ),
+          ),
         ListProjects: okQuery([]),
         ListProcesses: okQuery({ items: [], next_cursor: null }),
         GetBackupManifest: okQuery({ state: "unverified", lineage_status: "compatible" }),
@@ -490,6 +596,18 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
       },
     });
 
+    // Cas minimal sans restore_requests / restore_imports / frozen_scopes -> ne plante pas
+    const minimalRender = render(
+      <App transport={transport} agentCount={2} eventTotalCount={5} diffLineCount={5} />,
+    );
+    const minimalCard = await screen.findByTestId("read-only-recovery-card");
+    await waitFor(() => {
+      expect(minimalCard).toHaveTextContent(/mode=read_only_recovery/i);
+      expect(minimalCard).toHaveTextContent(/reason=journal_corrompu_minimal/i);
+    });
+    minimalRender.unmount();
+
+    useMinimalRecovery = false;
     const { unmount } = render(
       <App transport={transport} agentCount={2} eventTotalCount={5} diffLineCount={5} />,
     );
@@ -546,10 +664,11 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     unmount();
   });
 
-  it("GUI-008 / A04-003 / A04-004 / A04-103 : inspecte le rapport de validation workflow, bloque la publication invalide et retente PauseRun sur conflit", async () => {
+  it("GUI-008 / A04-003 / A04-004 / A04-103 : inspecte le rapport de validation workflow, invalide sur édition, bloque la publication invalide et classe OutcomeUnknown sur PauseRun", async () => {
     const user = userEvent.setup();
     let validationStatus: "invalid" | "valid" = "invalid";
     let pauseAttempt = 0;
+    let triggerOutcomeUnknown = false;
     let currentRunRevision = 1;
 
     const transport = new FixtureTransport({
@@ -608,9 +727,12 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
           explored_paths_count: 1,
           limitations: ["aucun effet externe simulé"],
         }),
+        GetCommandReceipt: ({ payload }) =>
+          Promise.resolve(okQuery({ found: true, command_id: payload.command_id })),
       },
       commands: {
         CreateWorkflowDraft: (req) => okReceipt(req.command_id, WF_DRAFT_ID, 1),
+        SaveWorkflowDraft: (req) => okReceipt(req.command_id, WF_DRAFT_ID, 2),
         ValidateWorkflowDraft: (req) =>
           okReceipt(
             req.command_id,
@@ -623,6 +745,17 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
           okReceipt(req.command_id, SIM_ID, 1, "completed", `workflow-simulation:${SIM_ID}`),
         PauseRun: (req) => {
           pauseAttempt += 1;
+          if (triggerOutcomeUnknown) {
+            return Promise.reject(
+              Object.assign(
+                new Error(`Issue inconnue pour la commande ${req.command_id} (timeout IPC)`),
+                {
+                  code: "OutcomeUnknown",
+                  retry_class: "after_reconciliation",
+                },
+              ),
+            );
+          }
           if (pauseAttempt < 3) {
             currentRunRevision += 1;
             return Promise.reject(
@@ -655,11 +788,34 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     await waitFor(() => {
       expect(screen.getByTestId("workflow-validation-report")).toHaveTextContent(/Valide/);
     });
-    expect(screen.getByRole("button", { name: /^Publier version$/i })).toBeEnabled();
+    const publishBtn = screen.getByRole("button", { name: /^Publier version$/i });
+    expect(publishBtn).toBeEnabled();
+    expect(screen.getByLabelText(/ID rapport de validation/i)).toHaveValue(VAL_REPORT_ID);
+    expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue(DIGEST_B);
 
     await user.click(screen.getByRole("button", { name: /Simuler \(fixtures\)/i }));
     const simBox = await screen.findByTestId("workflow-simulation-summary");
     expect(simBox).toHaveTextContent(/Simulation déterministe/i);
+
+    // Modifier le source réinitialise validationReportId + normalizedDigest et bloque Publier
+    const sourceTextarea = screen.getByLabelText(/Définition JSON AST workflow/i);
+    fireEvent.change(sourceTextarea, { target: { value: '{"edited":true}' } });
+    expect(screen.getByLabelText(/ID rapport de validation/i)).toHaveValue("");
+    expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue("");
+    expect(publishBtn).toBeDisabled();
+
+    // Revalider puis SaveWorkflowDraft réinitialise également rapport + digest périmés
+    await user.click(screen.getByRole("button", { name: /Valider brouillon/i }));
+    await waitFor(() => {
+      expect(publishBtn).toBeEnabled();
+    });
+    await user.click(screen.getByRole("button", { name: /Sauvegarder brouillon/i }));
+    await waitFor(() => {
+      expect(transport.commands("SaveWorkflowDraft")).toHaveLength(1);
+    });
+    expect(screen.getByLabelText(/ID rapport de validation/i)).toHaveValue("");
+    expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue("");
+    expect(publishBtn).toBeDisabled();
 
     // PauseRun retente automatiquement après RevisionConflict
     await user.click(screen.getByRole("button", { name: /^Pause Run$/i }));
@@ -667,12 +823,27 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
       expect(transport.commands("PauseRun")).toHaveLength(3);
     });
     expect(screen.getByTestId("run-control-feedback")).toHaveTextContent(/PauseRun confirmé/i);
+
+    // PauseRun sur OutcomeUnknown -> classifié Issue inconnue + réconciliation GetCommandReceipt
+    triggerOutcomeUnknown = true;
+    await user.click(screen.getByRole("button", { name: /^Pause Run$/i }));
+    const feedbackBox = await screen.findByTestId("run-control-feedback");
+    await waitFor(() => {
+      expect(feedbackBox).toHaveTextContent(/Issue inconnue — réconciliation requise/i);
+    });
+    const lastPauseCmdId = transport.commands("PauseRun")[3]?.request.command_id;
+    expect(feedbackBox).toHaveTextContent(String(lastPauseCmdId));
+    await user.click(within(feedbackBox).getByRole("button", { name: /Inspecter le reçu/i }));
+    await waitFor(() => {
+      expect(transport.queries("GetCommandReceipt")).toHaveLength(1);
+    });
   });
 
-  it("UX-CSV-001 / A04-006 : éditeur CSV intégré corrige une quantité négative, importe inline et affiche l'évaluation", async () => {
+  it("UX-CSV-001 / A04-006 : éditeur CSV intégré valide colonnes obligatoires et max_rows >= 1, importe inline et distingue évaluation cible réelle", async () => {
     const user = userEvent.setup();
     const DATA_REV_ID = "00000000-0000-4000-8000-000000000501";
     const EVAL_ID = "00000000-0000-4000-8000-000000000502";
+    let evalTargetCat: "fixture" | "live" = "fixture";
 
     const transport = new FixtureTransport({
       queries: {
@@ -685,15 +856,18 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
           source_binding_id: "src:csv-inline",
           correction_provenance_ref: "gui-inline-csv-editor",
         }),
-        GetAutomationEvaluation: okQuery({
-          evaluation_id: EVAL_ID,
-          state: "completed",
-          target_category: "fixture",
-          model_dispatch_count: 0,
-          model_denied_attempt_count: 0,
-          data_revision_id: DATA_REV_ID,
-          limitations: [],
-        }),
+        GetAutomationEvaluation: () =>
+          Promise.resolve(
+            okQuery({
+              evaluation_id: EVAL_ID,
+              state: "completed",
+              target_category: evalTargetCat,
+              model_dispatch_count: 0,
+              model_denied_attempt_count: 0,
+              data_revision_id: DATA_REV_ID,
+              limitations: [],
+            }),
+          ),
       },
       commands: {
         ImportAutomationData: (req) =>
@@ -705,18 +879,33 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
 
     render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
 
-    // Saisir un CSV contenant une quantité négative -> anomalie détectée, import bloqué
+    // Colonne obligatoire absente du CSV (qty absent alors que required: true) -> bloqué
     const csvTextarea = await screen.findByLabelText(/Contenu CSV à éditer/i);
-    fireEvent.change(csvTextarea, { target: { value: "id,qty\nrow-1,-5\nrow-2,3\n" } });
-
-    const issueAlert = await screen.findByTestId("csv-validation-issues");
-    expect(issueAlert).toHaveTextContent(/anomalie\(s\) CSV détectée\(s\)/i);
+    fireEvent.change(csvTextarea, { target: { value: "id\nrow-1\n" } });
+    const missingColAlert = await screen.findByTestId("csv-validation-issues");
+    expect(missingColAlert).toHaveTextContent(/Colonne obligatoire « qty » absente/i);
     const importBtn = screen.getByRole("button", { name: /^Enregistrer révision CSV corrigée$/i });
     expect(importBtn).toBeDisabled();
 
-    // Correction directe dans la cellule du tableau intégré -> import autorisé
+    // Saisir un CSV contenant une quantité négative -> anomalie détectée, import bloqué
+    fireEvent.change(csvTextarea, { target: { value: "id,qty\nrow-1,-5\nrow-2,3\n" } });
+    const issueAlert = await screen.findByTestId("csv-validation-issues");
+    expect(issueAlert).toHaveTextContent(/anomalie\(s\) CSV détectée\(s\)/i);
+    expect(importBtn).toBeDisabled();
+
+    // Correction directe dans la cellule du tableau intégré -> conforme, puis contrôle max_rows = 0
     const cellInput = screen.getByLabelText("Cellule L1 qty");
     fireEvent.change(cellInput, { target: { value: "5" } });
+    expect(importBtn).toBeEnabled();
+
+    const maxRowsInput = screen.getByLabelText(/Limite de lignes CSV \(max_rows\)/i);
+    fireEvent.change(maxRowsInput, { target: { value: "0" } });
+    expect(await screen.findByTestId("csv-validation-issues")).toHaveTextContent(
+      /max_rows doit être un entier >= 1/i,
+    );
+    expect(importBtn).toBeDisabled();
+
+    fireEvent.change(maxRowsInput, { target: { value: "2" } });
     expect(importBtn).toBeEnabled();
 
     await user.click(importBtn);
@@ -725,13 +914,32 @@ describe("Qualification Piste D — GUI Renderer, Tauri Native & WCAG AA", () =>
     });
     expect(transport.commands("ImportAutomationData")[0]?.request.payload).toMatchObject({
       source: { kind: "client_upload_inline" },
+      max_rows: 2,
     });
     expect(await screen.findByTestId("csv-revision-summary")).toHaveTextContent(DATA_REV_ID);
 
+    // Dry-run fixture -> « Évaluation à blanc »
     await user.click(screen.getByRole("button", { name: /Lancer l'évaluation dry-run/i }));
     const evalBox = await screen.findByTestId("automation-evaluation-summary");
+    expect(evalBox).toHaveTextContent(/Évaluation à blanc/i);
     expect(evalBox).toHaveTextContent(EVAL_ID);
     expect(evalBox).toHaveTextContent(/appels modèle=0/i);
+
+    // Cible réelle live -> jamais « Évaluation à blanc »
+    evalTargetCat = "live";
+    await user.selectOptions(screen.getByLabelText(/Cible d'évaluation/i), "live");
+    await user.click(
+      screen.getByRole("checkbox", { name: /Confirmer l'évaluation sur cible réelle/i }),
+    );
+    await user.click(screen.getByRole("button", { name: /Lancer l'évaluation sur cible réelle/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("automation-evaluation-summary")).toHaveTextContent(
+        /Évaluation sur cible réelle/i,
+      );
+    });
+    expect(screen.getByTestId("automation-evaluation-summary")).not.toHaveTextContent(
+      /Évaluation à blanc/i,
+    );
   });
 
   it("A04-108 / A04-011 / A04-110 : affiche la décision concurrente sur approbation et applique l'échelle 200% + mode raccourcis", async () => {

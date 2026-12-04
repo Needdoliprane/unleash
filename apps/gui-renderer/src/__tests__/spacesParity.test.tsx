@@ -466,6 +466,12 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
           text: "workflow demo {}",
           status: "draft",
         }),
+        GetWorkflowValidation: okQuery({
+          validation_report_id: VALIDATION_REPORT_ID,
+          status: "valid",
+          normalized_digest: NORMALIZED_DIGEST,
+          diagnostics: [],
+        }),
       },
       commands: {
         CreateWorkflowDraft: ({ command_id, aggregate_id }) =>
@@ -473,7 +479,13 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
         SaveWorkflowDraft: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "completed", 2),
         ValidateWorkflowDraft: ({ command_id, aggregate_id }) =>
-          okReceipt(command_id, aggregate_id, "completed", 0, `validation:${VALIDATION_REPORT_ID}`),
+          okReceipt(
+            command_id,
+            aggregate_id,
+            "completed",
+            0,
+            `workflow-validation:${VALIDATION_REPORT_ID}`,
+          ),
         PublishWorkflowVersion: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "completed", 2),
       },
@@ -518,10 +530,10 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     expect(validateCmd?.request.aggregate_id).not.toBe(createCmd?.request.aggregate_id);
 
     const reportInput = screen.getByLabelText(/ID rapport de validation/i);
-    expect(reportInput).toHaveValue(validateCmd?.request.aggregate_id);
-    await user.clear(reportInput);
-    await user.type(reportInput, VALIDATION_REPORT_ID);
-    await user.type(screen.getByLabelText(/Digest normalisé/i), NORMALIZED_DIGEST);
+    await waitFor(() => {
+      expect(reportInput).toHaveValue(VALIDATION_REPORT_ID);
+    });
+    expect(screen.getByLabelText(/Digest normalisé/i)).toHaveValue(NORMALIZED_DIGEST);
     await user.click(screen.getByRole("button", { name: /Publier version/i }));
     expect(transport.commands("PublishWorkflowVersion")[0]?.request.payload).toMatchObject({
       draft_revision: 2,

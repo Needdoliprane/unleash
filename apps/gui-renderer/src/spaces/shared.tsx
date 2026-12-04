@@ -382,8 +382,165 @@ export function extractErrorDetails(error: unknown): {
   };
 }
 
+export function isOutcomeUnknownError(details: {
+  code: string | null;
+  reasonCode: string | null;
+  retryClass: string | null;
+  message: string;
+}): boolean {
+  if (
+    details.code === "OutcomeUnknown" ||
+    details.retryClass === "after_reconciliation" ||
+    details.code === null
+  ) {
+    return true;
+  }
+  return (
+    details.code === "InternalFailure" &&
+    /(?:connexion ipc|délai dépassé|timeout|interrompu|socket|issue inconnue|econnrefused|epipe|broken pipe)/i.test(
+      details.message,
+    )
+  );
+}
+
 export function isSuccessReceiptState(state: CommandReceipt["state"]): boolean {
   return state === "accepted" || state === "completed";
+}
+
+export type RunControlFeedbackState =
+  | { readonly kind: "pending"; readonly message: string }
+  | { readonly kind: "success"; readonly message: string }
+  | { readonly kind: "error"; readonly message: string }
+  | {
+      readonly kind: "outcome_unknown";
+      readonly operation: "PauseRun" | "ResumeRun" | "CancelRun";
+      readonly commandId: string;
+      readonly projectId: string | null;
+      readonly expectedRevision: number;
+      readonly reason: string;
+      readonly inspectedReceipt: unknown;
+    };
+
+export async function executeRunControlWithRetry(
+  transport: TransportAdapter,
+  options: {
+    op: "PauseRun" | "ResumeRun" | "CancelRun";
+    projectId: string | null;
+    runId: string;
+    initialRevision: number;
+    reason: string;
+    setFeedback: (
+      next:
+        | RunControlFeedbackState
+        | ((prev: RunControlFeedbackState | null) => RunControlFeedbackState | null),
+    ) => void;
+    onSuccess: () => void;
+  },
+): Promise<void> {
+  const { op, projectId, runId, initialRevision, reason, setFeedback, onSuccess } = options;
+  setFeedback({ kind: "pending", message: `${op} en cours sur ${runId}…` });
+  let nextRev = initialRevision;
+  for (let attemptIdx = 0; attemptIdx < 12; attemptIdx += 1) {
+    try {
+      const runSnap = await transport.executeQuery("GetRun", {
+        project_id: projectId,
+        payload: { run_id: runId },
+      });
+      const snapRec = asRecord(runSnap.result);
+      const latestRev = readOptionalNumber(snapRec, "revision");
+      if (latestRev !== null && latestRev > 0) {
+        nextRev = latestRev;
+      }
+    } catch {
+      // Repli sur la révision déjà connue ou incrémentée après conflit
+    }
+
+    const attemptCommandId = newUuid();
+    try {
+      const receipt = await transport.submitCommand(op, {
+        project_id: projectId,
+        aggregate_id: runId,
+        expected_revision: nextRev,
+        command_id: attemptCommandId,
+        payload:
+          op === "CancelRun"
+            ? {
+                reason,
+                reconcile_immediately: true,
+              }
+            : {
+                reason,
+              },
+      });
+      if (receipt.state === "rejected" || receipt.state === "blocked") {
+        setFeedback({
+          kind: "error",
+          message: `${op} non appliqué (${formatEnumLabel(receipt.state)}).`,
+        });
+        return;
+      }
+      setFeedback({
+        kind: "success",
+        message: `${op} confirmé sur ${runId} (rév ${String(receipt.new_revision)}).`,
+      });
+      onSuccess();
+      return;
+    } catch (err) {
+      const details = extractErrorDetails(err);
+      if (details.code === "RevisionConflict" && attemptIdx < 11) {
+        nextRev += 1;
+        continue;
+      }
+      if (isOutcomeUnknownError(details)) {
+        setFeedback({
+          kind: "outcome_unknown",
+          operation: op,
+          commandId: attemptCommandId,
+          projectId,
+          expectedRevision: nextRev,
+          reason: details.message,
+          inspectedReceipt: null,
+        });
+        return;
+      }
+      setFeedback({
+        kind: "error",
+        message: details.message,
+      });
+      return;
+    }
+  }
+  setFeedback({
+    kind: "error",
+    message: "Le run a progressé plus vite que 12 tentatives consécutives ; réessayez ou annulez.",
+  });
+}
+
+export async function inspectRunControlReceipt(
+  transport: TransportAdapter,
+  feedback: Extract<RunControlFeedbackState, { kind: "outcome_unknown" }>,
+  setFeedback: (
+    next: (prev: RunControlFeedbackState | null) => RunControlFeedbackState | null,
+  ) => void,
+): Promise<void> {
+  try {
+    const response = await transport.executeQuery("GetCommandReceipt", {
+      project_id: feedback.projectId,
+      payload: { command_id: feedback.commandId },
+    });
+    setFeedback((prev) =>
+      prev?.kind === "outcome_unknown" && prev.commandId === feedback.commandId
+        ? { ...prev, inspectedReceipt: response.result }
+        : prev,
+    );
+  } catch (error) {
+    const details = extractErrorDetails(error);
+    setFeedback((prev) =>
+      prev?.kind === "outcome_unknown" && prev.commandId === feedback.commandId
+        ? { ...prev, inspectedReceipt: { error: details.message } }
+        : prev,
+    );
+  }
 }
 
 export function useSpaceCommand(
@@ -420,11 +577,7 @@ export function useSpaceCommand(
             command,
             message: details.message,
           });
-        } else if (
-          details.code === "OutcomeUnknown" ||
-          details.retryClass === "after_reconciliation" ||
-          details.code === null
-        ) {
+        } else if (isOutcomeUnknownError(details) || details.code === null) {
           setState({
             kind: "outcome_unknown",
             operation,
@@ -540,6 +693,94 @@ function receiptBadgeClass(receiptState: CommandReceipt["state"]): string {
   }
 }
 
+function OutcomeUnknownReceiptCard({
+  operation,
+  commandId,
+  expectedRevision,
+  reason,
+  inspectedReceipt,
+  onInspectReceipt,
+}: {
+  operation: string;
+  commandId: string;
+  expectedRevision: number;
+  reason: string;
+  inspectedReceipt: unknown;
+  onInspectReceipt?: (() => void) | undefined;
+}) {
+  return (
+    <div className="space-receipt-card" role="alert">
+      <div className="header-meta">
+        <span className="badge badge-unknown">Issue inconnue — réconciliation requise</span>
+        <span className="badge badge-danger">aucune réémission automatique</span>
+        <span className="mono">command_id={commandId}</span>
+      </div>
+      <p className="space-receipt-note">
+        La communication avec le daemon a été interrompue ou a expiré après l&apos;envoi : la
+        commande a peut-être été enregistrée côté serveur. Relisez le reçu avant toute nouvelle
+        action.
+      </p>
+      {onInspectReceipt ? (
+        <Button className="control-button space-mt-2" onPress={onInspectReceipt}>
+          Inspecter le reçu (GetCommandReceipt)
+        </Button>
+      ) : null}
+      <details className="space-muted space-mt-1">
+        <summary>Détails techniques</summary>
+        <div className="header-meta space-mt-1">
+          <span className="mono">OutcomeUnknown</span>
+          <span className="mono">{operation}</span>
+          <span className="mono">cmd={commandId}</span>
+          <span className="mono">expected_rev={String(expectedRevision)}</span>
+          <span>{reason}</span>
+        </div>
+      </details>
+      {inspectedReceipt !== null ? (
+        <pre className="mono space-code-preview">{JSON.stringify(inspectedReceipt, null, 2)}</pre>
+      ) : null}
+    </div>
+  );
+}
+
+export function RunControlFeedbackBanner({
+  feedback,
+  testId,
+  onInspectReceipt,
+}: {
+  feedback: RunControlFeedbackState | null;
+  testId?: string;
+  onInspectReceipt: () => void;
+}) {
+  if (!feedback) {
+    return null;
+  }
+  if (feedback.kind === "outcome_unknown") {
+    return (
+      <div className="space-mt-2" data-testid={testId}>
+        <OutcomeUnknownReceiptCard
+          operation={feedback.operation}
+          commandId={feedback.commandId}
+          expectedRevision={feedback.expectedRevision}
+          reason={feedback.reason}
+          inspectedReceipt={feedback.inspectedReceipt}
+          onInspectReceipt={onInspectReceipt}
+        />
+      </div>
+    );
+  }
+  return (
+    <div
+      className={
+        feedback.kind === "error" ? "space-error-box space-mt-2" : "space-receipt-card space-mt-2"
+      }
+      role={feedback.kind === "error" ? "alert" : "status"}
+      data-testid={testId}
+    >
+      <span>{feedback.message}</span>
+    </div>
+  );
+}
+
 export function CommandFeedbackBox({
   state,
   testId,
@@ -586,38 +827,14 @@ export function CommandFeedbackBox({
         </div>
       ) : null}
       {state.kind === "outcome_unknown" ? (
-        <div className="space-receipt-card" role="alert">
-          <div className="header-meta">
-            <span className="badge badge-unknown">Issue inconnue — réconciliation requise</span>
-            <span className="badge badge-danger">aucune réémission automatique</span>
-            <span className="mono">command_id={state.command.command_id}</span>
-          </div>
-          <p className="space-receipt-note">
-            La communication avec le daemon a été interrompue ou a expiré après l&apos;envoi : la
-            commande a peut-être été enregistrée côté serveur. Relisez le reçu avant toute nouvelle
-            action.
-          </p>
-          {onInspectReceipt ? (
-            <Button className="control-button space-mt-2" onPress={onInspectReceipt}>
-              Inspecter le reçu (GetCommandReceipt)
-            </Button>
-          ) : null}
-          <details className="space-muted space-mt-1">
-            <summary>Détails techniques</summary>
-            <div className="header-meta space-mt-1">
-              <span className="mono">OutcomeUnknown</span>
-              <span className="mono">{state.operation}</span>
-              <span className="mono">cmd={state.command.command_id}</span>
-              <span className="mono">expected_rev={String(state.command.expected_revision)}</span>
-              <span>{state.reason}</span>
-            </div>
-          </details>
-          {state.inspectedReceipt !== null ? (
-            <pre className="mono space-code-preview">
-              {JSON.stringify(state.inspectedReceipt, null, 2)}
-            </pre>
-          ) : null}
-        </div>
+        <OutcomeUnknownReceiptCard
+          operation={state.operation}
+          commandId={state.command.command_id}
+          expectedRevision={state.command.expected_revision}
+          reason={state.reason}
+          inspectedReceipt={state.inspectedReceipt}
+          onInspectReceipt={onInspectReceipt}
+        />
       ) : null}
       {state.kind === "stale_lineage" ? (
         <p className="badge badge-danger" role="alert">

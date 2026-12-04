@@ -17,12 +17,16 @@ import {
   CommandFeedbackBox,
   ParityOperationDrawer,
   QueryStateView,
+  RunControlFeedbackBanner,
+  type RunControlFeedbackState,
   SpaceSubNav,
   asOptionalRecord,
   asRecord,
   decodeRecordList,
+  executeRunControlWithRetry,
   extractErrorDetails,
   formatEnumLabel,
+  inspectRunControlReceipt,
   isValidUuid,
   readNumber,
   readOptionalNumber,
@@ -204,10 +208,9 @@ function WorkflowDraftsSection({
   const [validationReadNotice, setValidationReadNotice] = useState<string | null>(null);
   const [simulationView, setSimulationView] = useState<WorkflowSimulationView | null>(null);
   const [simulationReadError, setSimulationReadError] = useState<string | null>(null);
-  const [runControlFeedback, setRunControlFeedback] = useState<{
-    readonly kind: "pending" | "success" | "error";
-    readonly message: string;
-  } | null>(null);
+  const [runControlFeedback, setRunControlFeedback] = useState<RunControlFeedbackState | null>(
+    null,
+  );
   const [runControlBusy, setRunControlBusy] = useState(false);
 
   const projectsDir = useProjectDirectory(transport, null, attempt);
@@ -248,6 +251,8 @@ function WorkflowDraftsSection({
         const rev = receipt.new_revision > 0 ? receipt.new_revision : 1;
         setDraftRevision(rev);
         setValidationReport(null);
+        setValidationReportId("");
+        setNormalizedDigest("");
         setValidationReadNotice(null);
         setSimulationView(null);
         if (op === "NormalizeWorkflowDraft" && projectsDir.selectedProjectId) {
@@ -378,79 +383,24 @@ function WorkflowDraftsSection({
       if (!projectsDir.selectedProjectId || runControlBusy) {
         return;
       }
-      const projId = projectsDir.selectedProjectId;
       setRunControlBusy(true);
-      setRunControlFeedback({
-        kind: "pending",
-        message: `${op} en cours sur ${targetRun.runId}…`,
-      });
       try {
-        let nextRev = targetRun.revision;
-        for (let attemptIdx = 0; attemptIdx < 12; attemptIdx += 1) {
-          try {
-            const runSnap = await transport.executeQuery("GetRun", {
-              project_id: projId,
-              payload: { run_id: targetRun.runId },
-            });
-            const snapRec = asRecord(runSnap.result);
-            const latestRev = readOptionalNumber(snapRec, "revision");
-            if (latestRev !== null && latestRev > 0) {
-              nextRev = latestRev;
-            }
-          } catch {
-            // Repli sur la révision déjà connue ou extraite du conflit
-          }
-
-          try {
-            const receipt = await transport.submitCommand(op, {
-              project_id: projId,
-              aggregate_id: targetRun.runId,
-              expected_revision: nextRev,
-              command_id: newUuid(),
-              payload:
-                op === "CancelRun"
-                  ? {
-                      reason: "Annulation demandée depuis Workflows",
-                      reconcile_immediately: true,
-                    }
-                  : {
-                      reason:
-                        op === "PauseRun"
-                          ? "Pause demandée depuis Workflows"
-                          : "Reprise demandée depuis Workflows",
-                    },
-            });
-            if (receipt.state === "rejected" || receipt.state === "blocked") {
-              setRunControlFeedback({
-                kind: "error",
-                message: `${op} non appliqué (${formatEnumLabel(receipt.state)}).`,
-              });
-              return;
-            }
-            setRunControlFeedback({
-              kind: "success",
-              message: `${op} confirmé sur ${targetRun.runId} (rév ${String(receipt.new_revision)}).`,
-            });
+        await executeRunControlWithRetry(transport, {
+          op,
+          projectId: projectsDir.selectedProjectId,
+          runId: targetRun.runId,
+          initialRevision: targetRun.revision,
+          reason:
+            op === "CancelRun"
+              ? "Annulation demandée depuis Workflows"
+              : op === "PauseRun"
+                ? "Pause demandée depuis Workflows"
+                : "Reprise demandée depuis Workflows",
+          setFeedback: setRunControlFeedback,
+          onSuccess: () => {
             refresh();
             onMutation?.();
-            return;
-          } catch (err) {
-            const details = extractErrorDetails(err);
-            if (details.code === "RevisionConflict" && attemptIdx < 11) {
-              nextRev += 1;
-              continue;
-            }
-            setRunControlFeedback({
-              kind: "error",
-              message: details.message,
-            });
-            return;
-          }
-        }
-        setRunControlFeedback({
-          kind: "error",
-          message:
-            "Le run a progressé plus vite que 12 tentatives consécutives ; réessayez ou annulez.",
+          },
         });
       } finally {
         setRunControlBusy(false);
@@ -461,10 +411,16 @@ function WorkflowDraftsSection({
 
   const activeProject = projectsDir.selectedProjectId;
   const validationFailed = validationReport !== null && validationReport.status !== "valid";
+  const validationPassed =
+    validationReport?.status === "valid" &&
+    validationReport.validationReportId === validationReportId.trim() &&
+    (!validationReport.normalizedDigest ||
+      validationReport.normalizedDigest === normalizedDigest.trim());
   const canPublish =
     Boolean(activeProject) &&
     draftRevision > 0 &&
     !validationFailed &&
+    validationPassed &&
     isValidUuid(validationReportId) &&
     /^sha256:[0-9a-f]{64}$/.test(normalizedDigest.trim()) &&
     workflowId.trim().length > 0;
@@ -564,6 +520,8 @@ function WorkflowDraftsSection({
           onChange={(e) => {
             setDraftSource(e.currentTarget.value);
             setValidationReport(null);
+            setValidationReportId("");
+            setNormalizedDigest("");
             setValidationReadNotice(null);
             setSimulationView(null);
           }}
@@ -696,7 +654,8 @@ function WorkflowDraftsSection({
             !activeProject ||
             draftRevision < 1 ||
             !isValidUuid(validationReportId) ||
-            validationFailed
+            validationFailed ||
+            !validationPassed
           }
           onPress={() => {
             if (!activeProject || draftRevision < 1 || !isValidUuid(validationReportId)) {
@@ -848,19 +807,15 @@ function WorkflowDraftsSection({
         </div>
       ) : null}
 
-      {runControlFeedback ? (
-        <div
-          className={
-            runControlFeedback.kind === "error"
-              ? "space-error-box space-mt-2"
-              : "space-receipt-card space-mt-2"
+      <RunControlFeedbackBanner
+        feedback={runControlFeedback}
+        testId="run-control-feedback"
+        onInspectReceipt={() => {
+          if (runControlFeedback?.kind === "outcome_unknown") {
+            void inspectRunControlReceipt(transport, runControlFeedback, setRunControlFeedback);
           }
-          role={runControlFeedback.kind === "error" ? "alert" : "status"}
-          data-testid="run-control-feedback"
-        >
-          <span>{runControlFeedback.message}</span>
-        </div>
-      ) : null}
+        }}
+      />
 
       <CommandFeedbackBox
         state={cmd.state}

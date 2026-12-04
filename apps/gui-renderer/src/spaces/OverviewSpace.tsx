@@ -298,16 +298,12 @@ export function OverviewSpace({
       onMutation?.();
     },
     (operation, details) => {
-      if (operation === "ReviseProject") {
+      if (operation === "ReviseProject" && details.code === "RevisionConflict") {
         setConflictTarget("project");
-        if (details.code === "RevisionConflict") {
-          refresh();
-        }
-      } else if (operation === "ReviseGoal") {
+        refresh();
+      } else if (operation === "ReviseGoal" && details.code === "RevisionConflict") {
         setConflictTarget("goal");
-        if (details.code === "RevisionConflict") {
-          refresh();
-        }
+        refresh();
       }
     },
   );

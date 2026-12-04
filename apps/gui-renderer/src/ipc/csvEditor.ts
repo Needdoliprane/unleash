@@ -18,7 +18,10 @@ export type CsvColumnRule = {
 export type CsvSchemaSpec = {
   readonly columns: readonly CsvColumnRule[];
   readonly row_id_column?: string | null;
+  readonly max_rows?: number | null;
 };
+
+export const MAX_CSV_EDITOR_ROWS = 10_000;
 
 export type ParsedCsvTable = {
   readonly headers: string[];
@@ -176,9 +179,24 @@ export function parseCsvSchemaJson(raw: string): CsvSchemaSpec | null {
       unique: c.unique === true,
     };
   });
+  let schemaMaxRows: number | null = null;
+  if (rec.max_rows !== undefined && rec.max_rows !== null) {
+    if (
+      typeof rec.max_rows !== "number" ||
+      !Number.isSafeInteger(rec.max_rows) ||
+      rec.max_rows < 1 ||
+      rec.max_rows > MAX_CSV_EDITOR_ROWS
+    ) {
+      throw new Error(
+        `Schéma CSV invalide : max_rows doit être un entier entre 1 et ${String(MAX_CSV_EDITOR_ROWS)}.`,
+      );
+    }
+    schemaMaxRows = rec.max_rows;
+  }
   return {
     columns,
     row_id_column: typeof rec.row_id_column === "string" ? rec.row_id_column : null,
+    max_rows: schemaMaxRows,
   };
 }
 
@@ -246,12 +264,47 @@ function validateCellByType(value: string, columnType: CsvColumnType): string | 
 export function validateCsvTable(
   table: ParsedCsvTable,
   schema: CsvSchemaSpec | null,
+  maxRowsOverride?: number | null,
 ): CsvCellIssue[] {
   const issues: CsvCellIssue[] = [];
   const rulesByName = new Map<string, CsvColumnRule>();
   if (schema) {
     for (const rule of schema.columns) {
       rulesByName.set(rule.name, rule);
+      if (rule.required && !table.headers.includes(rule.name)) {
+        issues.push({
+          rowIndex: -1,
+          colIndex: -1,
+          columnName: rule.name,
+          value: "",
+          reason: `Colonne obligatoire « ${rule.name} » absente de l'en-tête CSV.`,
+        });
+      }
+    }
+  }
+  const effectiveMaxRows =
+    maxRowsOverride !== undefined ? maxRowsOverride : (schema?.max_rows ?? null);
+  if (effectiveMaxRows !== null) {
+    if (
+      !Number.isSafeInteger(effectiveMaxRows) ||
+      effectiveMaxRows < 1 ||
+      effectiveMaxRows > MAX_CSV_EDITOR_ROWS
+    ) {
+      issues.push({
+        rowIndex: -1,
+        colIndex: -1,
+        columnName: "max_rows",
+        value: String(effectiveMaxRows),
+        reason: `max_rows doit être un entier >= 1 (et <= ${String(MAX_CSV_EDITOR_ROWS)}).`,
+      });
+    } else if (table.rows.length > effectiveMaxRows) {
+      issues.push({
+        rowIndex: -1,
+        colIndex: -1,
+        columnName: "max_rows",
+        value: String(table.rows.length),
+        reason: `Nombre de lignes (${String(table.rows.length)}) supérieur à la borne max_rows (${String(effectiveMaxRows)}).`,
+      });
     }
   }
   const uniqueTracker = new Map<number, Set<string>>();
