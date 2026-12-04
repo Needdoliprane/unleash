@@ -424,6 +424,8 @@ async fn run_subscription(
     loop {
         // Enregistré avant l'examen de l'état : aucune notification n'est perdue.
         let notified = shared.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let outcome = lock(&shared.state).next_batch(&request, &mut sent_after);
         let sent = match outcome {
             Outcome::Events(frame) => {
