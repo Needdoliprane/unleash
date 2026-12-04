@@ -2,9 +2,17 @@
 
 import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
+import { SmartField } from "../components/SmartField";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
-import { newUuid } from "../ipc/uuid";
+import { ConnectorSetup, PROVIDER_DISPLAY, type ConnectorAccount } from "./ConnectorSetup";
+import {
+  CatalogDetails,
+  CatalogHeader,
+  CatalogMeta,
+  CatalogStatus,
+  CatalogSteps,
+} from "./catalogPresentation";
 import {
   CommandFeedbackBox,
   ParityOperationDrawer,
@@ -20,99 +28,74 @@ import {
   useSpaceCommand,
 } from "./shared";
 
-type ConnectorRow = {
-  readonly id: string;
-  readonly provider: string;
-  readonly status: string;
-  readonly clientProfile: string;
-  readonly secretRefId: string | null;
-  readonly consentedScopes: readonly string[];
-  readonly revision: number;
+const states: Readonly<Record<string, string>> = {
+  connected: "Connecté",
+  active: "Actif",
+  user_action_required: "Autorisation attendue",
+  pending: "En attente",
+  auth_required: "Autorisation à renouveler",
+  access_unverified: "Accès à vérifier",
+  disconnected: "Déconnecté",
+  canceled: "Annulé",
+  failed: "Échec",
 };
 
-type AssignmentRow = {
-  readonly id: string;
-  readonly root: string;
-  readonly accessMode: string;
-};
-
-type AccountConnectionStatusView = {
-  readonly connectionId: string;
-  readonly state: string;
-  readonly consentUrl: string | null;
-  readonly errorMessage: string | null;
-};
-
-const PROVIDER_DISPLAY: Readonly<Record<string, string>> = {
-  google_drive: "Google Drive",
-  onedrive: "OneDrive",
-  notion: "Notion",
-};
-
-function decodeConnectors(value: unknown): ConnectorRow[] {
-  return decodeRecordList(value, ["accounts", "connectors", "items"]).flatMap((rec) => {
-    const id = readOptionalString(rec, "account_id");
-    if (!id) {
-      return [];
-    }
-    const rawScopes = Array.isArray(rec.consented_scopes)
-      ? rec.consented_scopes.filter((s): s is string => typeof s === "string" && s.length > 0)
+function decodeConnectors(value: unknown): ConnectorAccount[] {
+  return decodeRecordList(value, ["accounts", "connectors", "items"]).flatMap((record) => {
+    const id = readOptionalString(record, "account_id");
+    if (!id) return [];
+    const rawScopes = Array.isArray(record.consented_scopes)
+      ? record.consented_scopes.filter(
+          (item): item is string => typeof item === "string" && item.length > 0,
+        )
       : [];
-    const fallbackScope = readOptionalString(rec, "scope");
-    const consentedScopes = rawScopes.length > 0 ? rawScopes : fallbackScope ? [fallbackScope] : [];
+    const scope = readOptionalString(record, "scope");
     return [
       {
         id,
-        provider: readString(rec, "provider", "google_drive"),
-        status: readString(rec, "status", "pending"),
-        clientProfile: readString(rec, "client_profile", "ovpt_official"),
-        secretRefId: readOptionalString(rec, "secret_ref_id"),
-        consentedScopes,
-        revision: readNumber(rec, "revision", 1),
+        provider: readString(record, "provider", "unknown"),
+        status: readString(record, "status", "unknown"),
+        clientProfile: readString(record, "client_profile", "unknown"),
+        profileRef: readOptionalString(record, "profile_ref"),
+        secretRefId: readOptionalString(record, "secret_ref_id"),
+        consentedScopes: rawScopes.length > 0 ? rawScopes : scope ? [scope] : [],
+        revision: readNumber(record, "revision", 1),
       },
     ];
   });
 }
 
-function decodeAssignments(value: unknown): AssignmentRow[] {
-  return decodeRecordList(value, ["assignments", "items"]).map((rec, idx) => ({
-    id: readString(rec, "assignment_id", `asg-${String(idx)}`),
-    root: readString(rec, "root", "/"),
-    accessMode: readString(rec, "access_mode", "read_only"),
+function decodeAssignments(value: unknown) {
+  return decodeRecordList(value, ["assignments", "items"]).map((record, index) => ({
+    id: readString(record, "assignment_id", String(index)),
+    root: readString(record, "root", "/"),
+    mode: readString(record, "access_mode", "unknown"),
   }));
 }
 
-function decodeAccountConnection(value: unknown): AccountConnectionStatusView {
-  const rec = asRecord(value);
+function decodeConnection(value: unknown) {
+  const record = asRecord(value);
   return {
-    connectionId: readString(rec, "connection_id", ""),
-    state: readString(rec, "state", "pending"),
-    consentUrl: readOptionalString(rec, "consent_url") ?? readOptionalString(rec, "authorize_url"),
-    errorMessage: readOptionalString(rec, "error_message") ?? readOptionalString(rec, "reason"),
+    state: readString(record, "state", "unknown"),
+    message: readOptionalString(record, "error_message") ?? readOptionalString(record, "reason"),
   };
 }
 
-function statusBadgeClass(status: string): string {
-  if (status === "connected" || status === "active") {
-    return "badge badge-success";
-  }
-  if (
-    status === "user_action_required" ||
-    status === "pending" ||
-    status === "auth_required" ||
-    status === "access_unverified"
-  ) {
-    return "badge badge-attention";
-  }
-  return "badge badge-danger";
-}
-
-function formatConnectorStatusLabel(status: string, consentedScopes: readonly string[]): string {
+function ConnectionStatus({ status, scopes = [] }: { status: string; scopes?: readonly string[] }) {
   if (status === "active" || status === "connected") {
-    const hasWrite = consentedScopes.some((s) => s.toLowerCase().includes("write"));
-    return hasWrite ? "Actif · lecture et écriture" : "Actif · lecture";
+    const access = scopes.some((scope) => scope.toLowerCase().includes("write"))
+      ? " · lecture et écriture"
+      : scopes.length > 0
+        ? " · lecture"
+        : "";
+    return <CatalogStatus label={`${states[status] ?? status}${access}`} tone="success" />;
   }
-  return status;
+  return (
+    <CatalogStatus
+      label={states[status] ?? "État non renseigné"}
+      tone={status === "failed" ? "danger" : "attention"}
+    />
+  );
 }
 
 export function ConnectorsSpace({
@@ -125,23 +108,11 @@ export function ConnectorsSpace({
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
-  const [selectedProvider, setSelectedProvider] = useState<"google_drive" | "onedrive" | "notion">(
-    "google_drive",
-  );
-  const [notionAuthMode, setNotionAuthMode] = useState<"secret_ref" | "oauth_pkce">("secret_ref");
-  const [clientProfile, setClientProfile] = useState<"ovpt_official" | "bring_your_own">(
-    "ovpt_official",
-  );
-  const [profileRefInput, setProfileRefInput] = useState("");
-  const [selectedSecretRefId, setSelectedSecretRefId] = useState("");
-  const [requestedScopesInput, setRequestedScopesInput] = useState("");
-  const [allowedRoot, setAllowedRoot] = useState("/Specs");
-  const [lastConnectionId, setLastConnectionId] = useState<string | null>(null);
-
+  const [allowedRoot, setAllowedRoot] = useState("");
+  const [connectionId, setConnectionId] = useState<string | null>(null);
   const projectsDir = useProjectDirectory(transport, projectId, attempt, projectId === undefined);
   const activeProject = projectId ?? projectsDir.selectedProjectId;
-  const activeProjectObj =
-    projectsDir.projects.find((p) => p.id === activeProject) ?? projectsDir.selectedProject;
+  const projectName = projectsDir.selectedProject?.name ?? null;
 
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
   const assignReq = useMemo<GuiQueryInput | null>(
@@ -149,9 +120,8 @@ export function ConnectorsSpace({
     [activeProject],
   );
   const connectionReq = useMemo<GuiQueryInput | null>(
-    () =>
-      lastConnectionId ? { project_id: null, payload: { connection_id: lastConnectionId } } : null,
-    [lastConnectionId],
+    () => (connectionId ? { project_id: null, payload: { connection_id: connectionId } } : null),
+    [connectionId],
   );
 
   const accountsRead = useIpcRead(
@@ -161,7 +131,7 @@ export function ConnectorsSpace({
     decodeConnectors,
     attempt,
   );
-  const secretRefsRead = useIpcRead(
+  const refsRead = useIpcRead(
     transport,
     "GetSecretReferenceStatus",
     emptyReq,
@@ -175,507 +145,294 @@ export function ConnectorsSpace({
     decodeAssignments,
     attempt,
   );
-  const connectionRead = useIpcRead(
+  const connection = useIpcRead(
     transport,
     "GetAccountConnection",
     connectionReq,
-    decodeAccountConnection,
+    decodeConnection,
     attempt,
   );
 
   const refresh = useCallback(() => {
-    setAttempt((n) => n + 1);
+    setAttempt((number) => number + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, (op, receipt) => {
-    if (op === "ConnectAccount" && receipt.aggregate_id) {
-      setLastConnectionId(`conn-${receipt.aggregate_id}`);
-    } else if (op === "CancelAccountConnection") {
-      setLastConnectionId(null);
-    }
+  const command = useSpaceCommand(transport, (operation, receipt) => {
+    if (operation === "ConnectAccount") setConnectionId(`conn-${receipt.aggregate_id}`);
+    if (operation === "CancelAccountConnection") setConnectionId(null);
     refresh();
   });
-
-  const accounts = useMemo(
-    () => (accountsRead.state === "ready" ? accountsRead.data : []),
-    [accountsRead],
-  );
-  const secretRefs = useMemo(
-    () => (secretRefsRead.state === "ready" ? secretRefsRead.data : []),
-    [secretRefsRead],
-  );
-  const connectorSecretRefs = useMemo(
-    () =>
-      secretRefs.filter(
-        (ref) =>
-          ref.status === "active" &&
-          ref.namespace === "connectors" &&
-          ref.purpose === "connector_auth" &&
-          ref.targetKind === "connector",
-      ),
-    [secretRefs],
-  );
-  const effectiveSecretRef = useMemo(() => {
-    if (
-      selectedSecretRefId &&
-      connectorSecretRefs.some((ref) => ref.refId === selectedSecretRefId)
-    ) {
-      return selectedSecretRefId;
-    }
-    return connectorSecretRefs[0]?.refId ?? "";
-  }, [connectorSecretRefs, selectedSecretRefId]);
-  const selectedConnectorRef = useMemo(
-    () => connectorSecretRefs.find((ref) => ref.refId === effectiveSecretRef) ?? null,
-    [connectorSecretRefs, effectiveSecretRef],
-  );
-
-  const selectedAccount = useMemo(() => {
-    if (selectedAccountId) {
-      const found = accounts.find((acc) => acc.id === selectedAccountId);
-      if (found) {
-        return found;
-      }
-    }
-    return accounts[0] ?? null;
-  }, [accounts, selectedAccountId]);
-
-  const boundNotionTargetId =
-    selectedConnectorRef?.targetId && isValidUuid(selectedConnectorRef.targetId)
-      ? selectedConnectorRef.targetId.trim()
-      : selectedConnectorRef &&
-          !selectedConnectorRef.targetId &&
-          selectedAccount &&
-          isValidUuid(selectedAccount.id)
-        ? selectedAccount.id
-        : null;
-  const matchingNotionAccount = boundNotionTargetId
-    ? (accounts.find((acc) => acc.id === boundNotionTargetId) ?? null)
-    : null;
-
-  const useSecretRefFlow = selectedProvider === "notion" && notionAuthMode === "secret_ref";
+  const busy = command.state.kind === "submitting";
+  const accounts =
+    accountsRead.state === "ready" ? accountsRead.data : (accountsRead.previousData ?? []);
+  const selectedAccount =
+    accounts.find((account) => account.id === selectedAccountId) ?? accounts[0] ?? null;
+  const refs = refsRead.state === "ready" ? refsRead.data : [];
+  const assignments = assignmentsRead.state === "ready" ? assignmentsRead.data : [];
+  const validAccountTarget = selectedAccount && accountsRead.state === "ready" && !busy;
+  const selectedName = selectedAccount
+    ? (PROVIDER_DISPLAY[selectedAccount.provider] ?? "Compte documentaire")
+    : "Compte documentaire";
 
   return (
-    <section className="panel-card space-panel" aria-labelledby={headingId}>
-      <div className="panel-header">
-        <div>
-          <h2 id={headingId} className="panel-title">
-            Connecteurs documentaires, OAuth PKCE &amp; Références de secrets
-          </h2>
-          <p className="space-subtitle">
-            Google Drive, OneDrive (OAuth PKCE navigateur externe) et Notion (référence de jeton OS
-            ou OAuth PKCE), portées consenties et synchronisation delta sans secret dans la WebView.
-          </p>
-        </div>
-        <Button className="control-button" onPress={refresh}>
-          Actualiser connecteurs
-        </Button>
-      </div>
-
-      <div className="space-grid">
-        <section
-          className="space-subcard"
-          aria-label="Comptes documentaires — Comptes connectés et portées"
-        >
-          <h3>Comptes documentaires connectés</h3>
+    <section className="catalog-page" aria-labelledby={headingId}>
+      <CatalogHeader
+        id={headingId}
+        title="Connecteurs"
+        description="Reliez vos documents à Unleash et choisissez les dossiers du projet."
+        actions={
+          <Button className="control-button" onPress={refresh}>
+            Actualiser les comptes
+          </Button>
+        }
+      />
+      <div className="catalog-layout">
+        <section className="catalog-pane" aria-label="Comptes documentaires connectés">
+          <h3>Comptes connectés</h3>
+          <ConnectorSetup
+            accounts={accounts}
+            selectedAccount={selectedAccount}
+            refs={refs}
+            command={command}
+          />
           <QueryStateView
             reading={accountsRead}
             emptyCheck={(items) => items.length === 0}
-            emptyLabel="Aucun compte documentaire connecté."
+            emptyLabel="Aucun compte connecté. Ajoutez Google Drive, OneDrive ou Notion."
+            loadingLabel="Chargement des comptes…"
+            errorLabel="Impossible de charger les comptes."
             onRetry={refresh}
           >
             {(items) => (
-              <ul className="space-list">
-                {items.map((acc) => (
-                  <li
-                    key={acc.id}
-                    className="space-list-row"
-                    data-selected={selectedAccount?.id === acc.id}
-                  >
-                    <div>
-                      <strong>{PROVIDER_DISPLAY[acc.provider] ?? acc.provider}</strong>
-                      <div className="mono space-muted">
-                        profil={acc.clientProfile}
-                        {acc.secretRefId ? ` · secret=${acc.secretRefId}` : ""} · {acc.id}
-                      </div>
-                      <div className="mono space-muted">
-                        portées :{" "}
-                        {acc.consentedScopes.length > 0
-                          ? acc.consentedScopes.join(", ")
-                          : "aucune portée consentie"}
-                      </div>
-                    </div>
-                    <div className="header-meta">
-                      <span className={statusBadgeClass(acc.status)}>
-                        {formatConnectorStatusLabel(acc.status, acc.consentedScopes)}
-                      </span>
-                      <Button
-                        className="control-button"
-                        aria-pressed={selectedAccount?.id === acc.id}
-                        onPress={() => {
-                          setSelectedAccountId(acc.id);
-                        }}
-                      >
-                        Cibler
-                      </Button>
-                    </div>
+              <ul className="catalog-list">
+                {items.map((account) => (
+                  <li key={account.id}>
+                    <Button
+                      className="catalog-row"
+                      aria-pressed={selectedAccount?.id === account.id}
+                      onPress={() => {
+                        setSelectedAccountId(account.id);
+                      }}
+                    >
+                      <strong>{PROVIDER_DISPLAY[account.provider] ?? account.provider}</strong>
+                      <ConnectionStatus status={account.status} scopes={account.consentedScopes} />
+                    </Button>
+                    <CatalogDetails title="Détails techniques du compte">
+                      <CatalogMeta
+                        rows={[
+                          ["Identifiant", account.id],
+                          ["État", account.status],
+                          ["Profil client", account.clientProfile],
+                          ["Référence du profil", account.profileRef],
+                          ["Référence de secret", account.secretRefId],
+                          [
+                            "Autorisations consenties",
+                            account.consentedScopes.join(", ") || "Aucune",
+                          ],
+                          ["Révision", account.revision],
+                        ]}
+                      />
+                    </CatalogDetails>
                   </li>
                 ))}
               </ul>
             )}
           </QueryStateView>
-
-          {lastConnectionId ? (
-            <div
-              className="space-receipt-card space-mt-2"
-              aria-label="Tentative d'authentification"
-            >
-              <div className="header-meta">
-                <strong>Tentative d&apos;authentification</strong>
-                <span className="mono">{lastConnectionId}</span>
-                {connectionRead.state === "ready" ? (
-                  <span className={statusBadgeClass(connectionRead.data.state)}>
-                    {connectionRead.data.state}
-                  </span>
-                ) : connectionRead.state === "error" ? (
-                  <span className="badge badge-danger">Statut tentative indisponible</span>
-                ) : (
-                  <span className="badge">Vérification…</span>
-                )}
-              </div>
-              {connectionRead.state === "ready" && connectionRead.data.errorMessage ? (
-                <p className="space-muted space-mt-1">{connectionRead.data.errorMessage}</p>
-              ) : null}
-              <Button
-                className="control-button space-mt-1"
-                onPress={() => {
-                  const targetAgg = lastConnectionId.replace(/^conn-/, "");
-                  if (!isValidUuid(targetAgg)) {
-                    return;
-                  }
-                  void cmd.submit("CancelAccountConnection", {
-                    projectId: null,
-                    aggregateId: targetAgg,
-                    expectedRevision: 0,
-                    payload: {
-                      connection_id: lastConnectionId,
-                      reason: "Annulation demandée depuis Settings",
-                    },
-                  });
-                }}
+          {connectionId ? (
+            <section className="catalog-stack" aria-label="Connexion en cours">
+              <h4>Suivi de la connexion</h4>
+              <QueryStateView
+                reading={connection}
+                emptyCheck={() => false}
+                emptyLabel=""
+                loadingLabel="Lecture de l’état de la connexion…"
+                errorLabel="Statut de la connexion indisponible."
+                onRetry={refresh}
               >
-                Annuler tentative (CancelAccountConnection)
-              </Button>
-            </div>
+                {(data) => (
+                  <>
+                    <ConnectionStatus status={data.state} />
+                    {data.message ? <p>{data.message}</p> : null}
+                  </>
+                )}
+              </QueryStateView>
+              <div className="space-actions">
+                <Button
+                  className="control-button"
+                  isDisabled={busy}
+                  onPress={() => {
+                    const aggregateId = connectionId.replace(/^conn-/, "");
+                    if (!isValidUuid(aggregateId)) return;
+                    void command.submit("CancelAccountConnection", {
+                      projectId: null,
+                      aggregateId,
+                      payload: {
+                        connection_id: connectionId,
+                        reason: "Annulation depuis les connecteurs",
+                      },
+                    });
+                  }}
+                >
+                  Annuler la tentative
+                </Button>
+              </div>
+            </section>
+          ) : null}
+          {selectedAccount ? (
+            <section className="catalog-stack" aria-label={`Actions pour ${selectedName}`}>
+              <div className="space-actions">
+                <Button
+                  className="control-button"
+                  isDisabled={!validAccountTarget}
+                  onPress={() => {
+                    void command.submit("TestConnectorAccount", {
+                      projectId: null,
+                      aggregateId: selectedAccount.id,
+                      expectedRevision: selectedAccount.revision,
+                      payload: { bounded_check: true },
+                    });
+                  }}
+                >
+                  Vérifier la connexion
+                </Button>
+                <Button
+                  className="control-button"
+                  isDisabled={!validAccountTarget || !activeProject}
+                  onPress={() => {
+                    void command.submit("RefreshResource", {
+                      projectId: activeProject,
+                      aggregateId: selectedAccount.id,
+                      expectedRevision: selectedAccount.revision,
+                      payload: { mode: "delta_sync" },
+                    });
+                  }}
+                >
+                  Synchroniser les documents
+                </Button>
+              </div>
+              <CatalogDetails title={`Déconnecter ${selectedName}`}>
+                <p className="catalog-caption">
+                  Retirer ce compte de cette installation d’Unleash.
+                </p>
+                <div className="space-actions">
+                  <Button
+                    className="control-button"
+                    isDisabled={!validAccountTarget}
+                    onPress={() => {
+                      void command.submit("DisconnectAccount", {
+                        projectId: null,
+                        aggregateId: selectedAccount.id,
+                        expectedRevision: selectedAccount.revision,
+                        payload: { revocation: "local_only" },
+                      });
+                    }}
+                  >
+                    Déconnecter localement
+                  </Button>
+                </div>
+              </CatalogDetails>
+            </section>
           ) : null}
         </section>
 
-        <section className="space-subcard" aria-label="Portées, racines et provenance">
-          <h3>
-            Portées &amp; racines —{" "}
-            {activeProjectObj
-              ? `${activeProjectObj.name} (${activeProjectObj.id})`
-              : (activeProject ?? "aucun projet")}
-          </h3>
-          {!activeProject ? (
-            <p className="space-empty-note">Sélectionnez un projet pour consulter ses portées.</p>
+        <section className="catalog-pane" aria-label="Dossiers autorisés">
+          <h3>Dossiers du projet</h3>
+          {!projectsDir.isGlobal && projectId === undefined && projectsDir.projects.length > 1 ? (
+            <SmartField
+              label="Projet cible des portées"
+              options={projectsDir.projects.map((project) => ({
+                value: project.id,
+                label: project.name,
+                keywords: [project.id],
+              }))}
+              value={activeProject ?? ""}
+              onValueChange={(id) => {
+                setAllowedRoot("");
+                projectsDir.setSelectedProjectId(id || null);
+              }}
+            />
+          ) : null}
+          {activeProject ? (
+            <>
+              <CatalogSteps
+                label="Source et périmètre de synchronisation"
+                labels={[
+                  selectedAccount ? selectedName : "Compte",
+                  projectName ?? "Projet actif",
+                  "Dossiers autorisés",
+                ]}
+              />
+              <QueryStateView
+                reading={assignmentsRead}
+                emptyCheck={(items) => items.length === 0}
+                emptyLabel="Aucun dossier autorisé pour ce projet."
+                loadingLabel="Chargement des dossiers…"
+                errorLabel="Impossible de lire les dossiers autorisés."
+                onRetry={refresh}
+              >
+                {(items) => (
+                  <ul className="catalog-list">
+                    {items.map((item) => (
+                      <li key={item.id} className="catalog-row">
+                        <strong>{item.root}</strong>
+                        <CatalogStatus
+                          label={
+                            item.mode === "read_only"
+                              ? "Lecture seule"
+                              : item.mode === "read_write"
+                                ? "Lecture et écriture"
+                                : "Accès non renseigné"
+                          }
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </QueryStateView>
+              <CatalogDetails title="Autoriser un dossier en lecture">
+                <SmartField
+                  label="Dossier à autoriser"
+                  placeholder="Chemin exact du dossier dans le service"
+                  options={[...new Set(assignments.map((item) => item.root))].map((root) => ({
+                    value: root,
+                    label: root,
+                  }))}
+                  value={allowedRoot}
+                  onValueChange={setAllowedRoot}
+                  allowCustomValue
+                />
+                <div className="space-actions">
+                  <Button
+                    className="control-button"
+                    isDisabled={busy || !allowedRoot.trim()}
+                    onPress={() => {
+                      void command.submit("AssignDocumentScope", {
+                        projectId: activeProject,
+                        payload: { root: allowedRoot.trim(), access_mode: "read_only" },
+                      });
+                    }}
+                  >
+                    Autoriser ce dossier
+                  </Button>
+                </div>
+              </CatalogDetails>
+            </>
           ) : (
-            <QueryStateView
-              reading={assignmentsRead}
-              emptyCheck={(items) => items.length === 0}
-              emptyLabel="Aucune racine documentaire assignée à ce projet."
-              onRetry={refresh}
-            >
-              {(assignments) => (
-                <ul className="space-list">
-                  {assignments.map((asg) => (
-                    <li key={asg.id} className="space-list-row">
-                      <strong className="mono">{asg.root}</strong>
-                      <span className="badge">{asg.accessMode}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </QueryStateView>
+            <p className="catalog-empty">
+              Sélectionnez un projet pour consulter ses dossiers autorisés.
+            </p>
           )}
         </section>
       </div>
-
-      <div className="space-inline-form">
-        {projectsDir.projects.length > 0 ? (
-          <label className="space-field">
-            <span>Projet cible des portées</span>
-            <select
-              aria-label="Projet cible des portées"
-              className="control-input mono"
-              value={activeProject ?? ""}
-              onChange={(e) => {
-                projectsDir.setSelectedProjectId(e.currentTarget.value);
-              }}
-            >
-              {projectsDir.projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.id})
-                </option>
-              ))}
-            </select>
-          </label>
-        ) : null}
-        <label className="space-field">
-          <span>Fournisseur documentaire</span>
-          <select
-            className="control-input"
-            value={selectedProvider}
-            onChange={(e) => {
-              const v = e.currentTarget.value;
-              if (v === "google_drive" || v === "onedrive" || v === "notion") {
-                setSelectedProvider(v);
-              }
-            }}
-          >
-            <option value="google_drive">Google Drive</option>
-            <option value="onedrive">OneDrive</option>
-            <option value="notion">Notion</option>
-          </select>
-        </label>
-
-        {selectedProvider === "notion" ? (
-          <label className="space-field">
-            <span>Mode d&apos;authentification Notion</span>
-            <select
-              className="control-input"
-              value={notionAuthMode}
-              onChange={(e) => {
-                const v = e.currentTarget.value;
-                if (v === "secret_ref" || v === "oauth_pkce") {
-                  setNotionAuthMode(v);
-                }
-              }}
-            >
-              <option value="secret_ref">Référence de secret OS (recommandé Notion)</option>
-              <option value="oauth_pkce">OAuth PKCE</option>
-            </select>
-          </label>
-        ) : null}
-
-        {useSecretRefFlow ? (
-          <label className="space-field">
-            <span>Référence secret (Notion)</span>
-            <select
-              className="control-input mono"
-              value={effectiveSecretRef}
-              onChange={(e) => {
-                setSelectedSecretRefId(e.currentTarget.value);
-              }}
-            >
-              <option value="">
-                {connectorSecretRefs.length === 0
-                  ? "— Aucune référence connector_auth active —"
-                  : "— Choisir une référence de secret —"}
-              </option>
-              {connectorSecretRefs.map((ref) => (
-                <option key={ref.refId} value={ref.refId}>
-                  {ref.refId} ({ref.status}
-                  {ref.targetId ? ` · cible ${ref.targetId}` : ""})
-                </option>
-              ))}
-            </select>
-          </label>
-        ) : (
-          <label className="space-field">
-            <span>Profil client OAuth</span>
-            <select
-              className="control-input"
-              value={clientProfile}
-              onChange={(e) => {
-                const v = e.currentTarget.value;
-                if (v === "ovpt_official" || v === "bring_your_own") {
-                  setClientProfile(v);
-                }
-              }}
-            >
-              <option value="ovpt_official">ovpt_official</option>
-              <option value="bring_your_own">bring_your_own (BeginSecretImport)</option>
-            </select>
-          </label>
-        )}
-
-        {!useSecretRefFlow && clientProfile === "bring_your_own" ? (
-          <label className="space-field">
-            <span>Référence profil client (profile_ref)</span>
-            <input
-              className="control-input mono"
-              value={profileRefInput}
-              placeholder="ex : client.byo.1"
-              onChange={(e) => {
-                setProfileRefInput(e.currentTarget.value);
-              }}
-            />
-          </label>
-        ) : null}
-
-        <label className="space-field">
-          <span>Portées demandées (séparées par virgule)</span>
-          <input
-            className="control-input mono"
-            value={requestedScopesInput}
-            placeholder="ex : read:metadata, read:content"
-            onChange={(e) => {
-              setRequestedScopesInput(e.currentTarget.value);
-            }}
-          />
-        </label>
-
-        <label className="space-field">
-          <span>Racine autorisée (scope)</span>
-          <input
-            className="control-input mono"
-            value={allowedRoot}
-            onChange={(e) => {
-              setAllowedRoot(e.currentTarget.value);
-            }}
-          />
-        </label>
-      </div>
-
-      <div className="space-actions space-mt-2">
-        {useSecretRefFlow ? (
-          <Button
-            className="control-button control-button-primary"
-            isDisabled={!selectedConnectorRef || !boundNotionTargetId}
-            onPress={() => {
-              if (!selectedConnectorRef || !boundNotionTargetId) {
-                return;
-              }
-              const scopes = requestedScopesInput
-                .split(",")
-                .map((s) => s.trim())
-                .filter((s) => s.length > 0);
-              void cmd.submit("ConnectAccount", {
-                projectId: null,
-                aggregateId: boundNotionTargetId,
-                expectedRevision: matchingNotionAccount ? matchingNotionAccount.revision : 0,
-                payload: {
-                  provider: "notion",
-                  auth_mode: "secret_ref",
-                  client_profile: "internal_token",
-                  secret_ref_id: selectedConnectorRef.refId,
-                  ...(matchingNotionAccount ? { account_id: matchingNotionAccount.id } : {}),
-                  ...(scopes.length > 0 ? { requested_scopes: scopes } : {}),
-                },
-              });
-            }}
-          >
-            Connecter avec référence de secret (ConnectAccount)
-          </Button>
-        ) : (
-          <Button
-            className="control-button control-button-primary"
-            isDisabled={clientProfile === "bring_your_own" && profileRefInput.trim().length === 0}
-            onPress={() => {
-              const scopes = requestedScopesInput
-                .split(",")
-                .map((s) => s.trim())
-                .filter((s) => s.length > 0);
-              void cmd.submit("ConnectAccount", {
-                projectId: null,
-                aggregateId: newUuid(),
-                expectedRevision: 0,
-                payload: {
-                  provider: selectedProvider,
-                  auth_mode: "oauth_pkce",
-                  client_profile: clientProfile,
-                  pkce: true,
-                  ...(clientProfile === "bring_your_own" && profileRefInput.trim()
-                    ? { profile_ref: profileRefInput.trim() }
-                    : {}),
-                  ...(scopes.length > 0 ? { requested_scopes: scopes } : {}),
-                },
-              });
-            }}
-          >
-            Connecter compte OAuth PKCE (ConnectAccount)
-          </Button>
-        )}
-        <Button
-          className="control-button"
-          isDisabled={!selectedAccount}
-          onPress={() => {
-            if (!selectedAccount) {
-              return;
-            }
-            void cmd.submit("TestConnectorAccount", {
-              projectId: null,
-              aggregateId: selectedAccount.id,
-              expectedRevision: selectedAccount.revision,
-              payload: { bounded_check: true },
-            });
-          }}
-        >
-          Tester connexion bornée
-        </Button>
-        <Button
-          className="control-button"
-          isDisabled={!activeProject || !allowedRoot.trim()}
-          onPress={() => {
-            if (!activeProject || !allowedRoot.trim()) {
-              return;
-            }
-            void cmd.submit("AssignDocumentScope", {
-              projectId: activeProject,
-              aggregateId: newUuid(),
-              expectedRevision: 0,
-              payload: { root: allowedRoot.trim(), access_mode: "read_only" },
-            });
-          }}
-        >
-          Assigner racine autorisée
-        </Button>
-        <Button
-          className="control-button"
-          isDisabled={!activeProject || !selectedAccount}
-          onPress={() => {
-            if (!activeProject || !selectedAccount) {
-              return;
-            }
-            void cmd.submit("RefreshResource", {
-              projectId: activeProject,
-              aggregateId: selectedAccount.id,
-              expectedRevision: selectedAccount.revision,
-              payload: { mode: "delta_sync" },
-            });
-          }}
-        >
-          Synchronisation delta (RefreshResource)
-        </Button>
-        <Button
-          className="control-button"
-          isDisabled={!selectedAccount}
-          onPress={() => {
-            if (!selectedAccount) {
-              return;
-            }
-            void cmd.submit("DisconnectAccount", {
-              projectId: null,
-              aggregateId: selectedAccount.id,
-              expectedRevision: selectedAccount.revision,
-              payload: { revocation: "local_only" },
-            });
-          }}
-        >
-          Déconnecter localement
-        </Button>
-      </div>
-
       <CommandFeedbackBox
-        state={cmd.state}
+        state={command.state}
         testId="connectors-command-feedback"
         onRetryPreserved={() => {
-          void cmd.retryPreserved();
+          void command.retryPreserved();
         }}
         onInspectReceipt={() => {
-          void cmd.inspectReceipt();
+          void command.inspectReceipt();
         }}
       />
-
       <ParityOperationDrawer
         spaceId="settings"
         transport={transport}

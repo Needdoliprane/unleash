@@ -3,6 +3,7 @@
 import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
+import { SmartField } from "../components/SmartField";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
 import { decodeWorkspaceDiffOutcome } from "../ipc/connectedProjections";
 import type {
@@ -12,7 +13,15 @@ import type {
   TransportAdapter,
 } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
-import { newUuid } from "../ipc/uuid";
+import { WorkspaceIntegration, type GitObjectId, type WorktreeRow } from "./WorkspaceIntegration";
+import {
+  CatalogDetails,
+  CatalogHeader,
+  CatalogMeta,
+  CatalogStatus,
+  branchLabel,
+  fileLabel,
+} from "./catalogPresentation";
 import {
   CommandFeedbackBox,
   ParityOperationDrawer,
@@ -21,81 +30,105 @@ import {
   asRecord,
   decodeRecordList,
   isValidUuid,
-  readNumber,
+  readOptionalNumber,
   readOptionalString,
   readString,
   useProjectDirectory,
   useSpaceCommand,
 } from "./shared";
 
-type WorkspaceRow = { readonly id: string; readonly repoId: string; readonly status: string };
-
-type GitObjectId = { readonly format: "sha1" | "sha256"; readonly hex: string };
-
-type WorktreeRow = {
-  readonly path: string;
-  readonly worktreeId: string | null;
-  readonly headOid: GitObjectId | null;
-  readonly branchRef: string;
-  readonly dirty: string;
-  readonly ownership: string;
+const workspaceKindLabels: Readonly<Record<string, string>> = {
+  git_worktree: "Copie Git",
+  directory: "Dossier",
+  document_scope: "Source documentaire",
+};
+const workspaceStatusLabels: Readonly<Record<string, string>> = {
+  active: "Actif",
+  stale: "À vérifier",
+  retired: "Retiré",
+  ready: "Prêt",
 };
 
-type WorktreesSnapshot = {
-  readonly objectFormat: "sha1" | "sha256";
-  readonly coverageStatus: string;
-  readonly items: WorktreeRow[];
-};
-
-type MissionOption = {
-  readonly id: string;
-  readonly title: string;
-  readonly revision: number;
-};
-
-function decodeWorkspaces(value: unknown): WorkspaceRow[] {
-  return decodeRecordList(value, ["workspaces", "items"]).map((rec, idx) => ({
-    id: readString(rec, "workspace_id", `ws-${String(idx)}`),
-    repoId: readString(rec, "repo_id", "repo"),
-    status: readString(rec, "status", "ready"),
-  }));
-}
-
-function decodeWorktreesSnapshot(value: unknown): WorktreesSnapshot {
-  const obj = asRecord(value);
-  const fmtRaw = readString(obj, "object_format", "sha1");
-  const objectFormat: "sha1" | "sha256" = fmtRaw === "sha256" ? "sha256" : "sha1";
-  const coverageObj = asOptionalRecord(obj.coverage);
-  const coverageStatus = coverageObj ? readString(coverageObj, "status", "incomplete") : "unknown";
-  const rawItems = Array.isArray(obj.items) ? obj.items : [];
-  const items = rawItems.map((entry, idx) => {
-    const rec = asRecord(entry);
-    const oidRec = asOptionalRecord(rec.head_oid);
-    const oidHex = oidRec ? readOptionalString(oidRec, "hex") : null;
-    const oidFmtRaw = oidRec ? readString(oidRec, "format", objectFormat) : objectFormat;
-    const headOid: GitObjectId | null = oidHex
-      ? { format: oidFmtRaw === "sha256" ? "sha256" : "sha1", hex: oidHex }
-      : null;
+function decodeWorkspaces(value: unknown) {
+  return decodeRecordList(value, ["workspaces", "items"]).map((record, index) => {
+    const id = readString(record, "workspace_id", String(index));
+    const path = readOptionalString(record, "root_path");
+    const kind = readString(record, "kind", "directory");
     return {
-      path: readString(rec, "path", `worktree-${String(idx)}`),
-      worktreeId: readOptionalString(rec, "worktree_id"),
-      headOid,
-      branchRef: readString(rec, "branch_ref", "HEAD détachée"),
-      dirty: readString(rec, "dirty", "unknown"),
-      ownership: readString(rec, "ownership", "unknown"),
+      id,
+      label: path
+        ? fileLabel(path)
+        : isValidUuid(id)
+          ? (workspaceKindLabels[kind] ?? "Espace sans nom")
+          : id,
+      repoId: readOptionalString(record, "repo_id"),
+      worktreeId: readOptionalString(record, "worktree_id"),
+      path,
+      kind,
+      status: readString(record, "status", "unknown"),
     };
   });
-  return { objectFormat, coverageStatus, items };
 }
 
-function decodeMissionOptions(value: unknown): MissionOption[] {
-  return decodeRecordList(value, ["missions", "items"]).flatMap((rec) => {
-    const id = readOptionalString(rec, "mission_id");
-    if (!id) {
-      return [];
-    }
-    return [{ id, title: readString(rec, "title", id), revision: readNumber(rec, "revision", 1) }];
-  });
+function decodeWorktrees(value: unknown) {
+  const record = asRecord(value);
+  const format: GitObjectId["format"] = record.object_format === "sha256" ? "sha256" : "sha1";
+  const coverage = asOptionalRecord(record.coverage);
+  const items: WorktreeRow[] = decodeRecordList(value, ["items", "worktrees"]).map(
+    (item, index) => {
+      const oid = asOptionalRecord(item.head_oid);
+      const hex = oid ? readOptionalString(oid, "hex") : null;
+      return {
+        path: readString(item, "path", String(index)),
+        worktreeId: readOptionalString(item, "worktree_id"),
+        headOid: hex
+          ? {
+              format:
+                oid?.format === "sha256" ? "sha256" : oid?.format === "sha1" ? "sha1" : format,
+              hex,
+            }
+          : null,
+        branchRef: readOptionalString(item, "branch_ref"),
+        dirty: readString(item, "dirty", "unknown"),
+        ownership: readString(item, "ownership", "unknown"),
+      };
+    },
+  );
+  return { format, items, coverage: coverage ? readOptionalString(coverage, "status") : null };
+}
+
+function decodeManagedWorktree(value: unknown) {
+  const record = asRecord(value);
+  const id = readOptionalString(record, "worktree_id");
+  const path = readOptionalString(record, "canonical_path");
+  const oid = asOptionalRecord(record.head_oid);
+  const hex = oid ? readOptionalString(oid, "hex") : null;
+  const headOid: GitObjectId | null =
+    hex && (oid?.format === "sha1" || oid?.format === "sha256")
+      ? { format: oid.format, hex }
+      : null;
+  return {
+    id,
+    repoId: readOptionalString(record, "repo_id"),
+    revision: readOptionalNumber(record, "revision"),
+    state: readOptionalString(record, "state"),
+    row: path
+      ? {
+          path,
+          worktreeId: id,
+          headOid,
+          branchRef: readOptionalString(record, "branch_ref"),
+          dirty: record.dirty === true ? "dirty" : record.dirty === false ? "clean" : "unknown",
+          ownership: "managed",
+        }
+      : null,
+  };
+}
+
+function ownershipLabel(state: string) {
+  if (state === "managed") return "Gérée par Unleash";
+  if (state === "external") return "Externe";
+  return "Propriété inconnue";
 }
 
 export function WorkspacesSpace({
@@ -113,20 +146,28 @@ export function WorkspacesSpace({
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
-  const [selectedWorktreePath, setSelectedWorktreePath] = useState<string | null>(null);
-  const [targetBranch, setTargetBranch] = useState("refs/heads/unleash/managed-dev");
-  const [expectedTargetOidHex, setExpectedTargetOidHex] = useState("");
-  const [workflowRunId, setWorkflowRunId] = useState("");
-  const [strategy, setStrategy] = useState<"ff_only" | "merge_commit_or_ff" | "rebase_then_ff">(
-    "ff_only",
+  const [selected, setSelected] = useState<{
+    repo: string;
+    workspace: string | null;
+    path: string;
+  } | null>(null);
+  const [prepared, setPrepared] = useState<{ repo: string; source: string; id: string } | null>(
+    null,
   );
-  const [preparedIntegrationId, setPreparedIntegrationId] = useState<string | null>(null);
   const demoDiff = useMemo(() => (demoMode ? buildTenThousandLineDiff(40) : null), [demoMode]);
   const demoAst = useMemo(() => (demoMode ? buildInitialReportAst() : null), [demoMode]);
 
   const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const activeProject = projectsDir.selectedProjectId;
-  const activeRepoId = projectsDir.selectedProject?.repositories[0]?.repoId ?? null;
+  const activeRepoId = projectsDir.selectedWorkspaceId
+    ? projectsDir.selectedWorkspaceRepoId
+    : (projectsDir.selectedProject?.repositories[0]?.repoId ?? null);
+  const selectedRepo = projectsDir.selectedProject?.repositories.find(
+    (repo) => repo.repoId === activeRepoId,
+  );
+  const defaultBranch = selectedRepo?.defaultBranch ?? null;
+  const workspaceId = projectsDir.selectedWorkspaceId;
+  const contextWorktreeId = projectsDir.selectedWorktreeId;
 
   const scopedReq = useMemo<GuiQueryInput | null>(
     () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
@@ -139,7 +180,6 @@ export function WorkspacesSpace({
         : null,
     [activeProject, activeRepoId, daemonReady],
   );
-
   const workspacesRead = useIpcRead(
     transport,
     "ListWorkspaces",
@@ -147,82 +187,90 @@ export function WorkspacesSpace({
     decodeWorkspaces,
     attempt,
   );
+  const decodeScopedWorktrees = useCallback(
+    (value: unknown) => ({ ...decodeWorktrees(value), repoId: activeRepoId }),
+    [activeRepoId],
+  );
   const worktreesRead = useIpcRead(
     transport,
     "ListWorktrees",
     worktreesReq,
-    decodeWorktreesSnapshot,
+    decodeScopedWorktrees,
     attempt,
   );
-  const missionsRead = useIpcRead(
+  const workspaceRows =
+    workspacesRead.state === "ready" ? workspacesRead.data : (workspacesRead.previousData ?? []);
+  const worktreeData =
+    worktreesRead.state === "ready" ? worktreesRead.data : worktreesRead.previousData;
+  const worktrees = worktreeData && worktreeData.repoId === activeRepoId ? worktreeData.items : [];
+  const selectedWorkspace = workspaceRows.find((row) => row.id === workspaceId);
+  const scopedSelection =
+    selected && selected.repo === activeRepoId && selected.workspace === workspaceId
+      ? selected.path
+      : null;
+  const manualWorktree = worktrees.find((item) => item.path === scopedSelection);
+  const observedWorktree =
+    manualWorktree ??
+    (contextWorktreeId
+      ? (worktrees.find((item) => item.worktreeId === contextWorktreeId) ??
+        worktrees.find((item) => item.path === selectedWorkspace?.path))
+      : (worktrees.find((item) => item.path === selectedWorkspace?.path) ?? worktrees[0]));
+  const listedId =
+    observedWorktree?.worktreeId ??
+    workspaceRows.find(
+      (row) =>
+        observedWorktree?.path === row.path &&
+        row.repoId === activeRepoId &&
+        row.worktreeId !== null,
+    )?.worktreeId ??
+    null;
+  const selectedId = manualWorktree ? listedId : (contextWorktreeId ?? listedId);
+
+  const detailRequest = useMemo<GuiQueryInput | null>(
+    () =>
+      daemonReady && activeProject && activeRepoId && selectedId
+        ? {
+            project_id: activeProject,
+            payload: { worktree_id: selectedId, repo_id: activeRepoId },
+          }
+        : null,
+    [activeProject, activeRepoId, daemonReady, selectedId],
+  );
+  const detail = useIpcRead(
     transport,
-    "ListMissions",
-    scopedReq,
-    decodeMissionOptions,
+    "GetWorktree",
+    detailRequest,
+    decodeManagedWorktree,
     attempt,
   );
+  const detailData = detail.state === "ready" ? detail.data : detail.previousData;
+  const matchingDetail =
+    detailData && detailData.id === selectedId && detailData.repoId === activeRepoId
+      ? detailData
+      : null;
+  const managed = detail.state === "ready" ? matchingDetail : null;
+  const preferredWorktree = observedWorktree ?? matchingDetail?.row ?? null;
+  const selectableWorktrees =
+    matchingDetail?.row && !worktrees.some((r) => r.path === matchingDetail.row?.path)
+      ? [...worktrees, matchingDetail.row]
+      : worktrees;
 
-  const refresh = useCallback(() => {
-    setAttempt((n) => n + 1);
-  }, []);
-  const cmd = useSpaceCommand(transport, (op, receipt) => {
-    if (op === "PrepareIntegration" && receipt.aggregate_id) {
-      setPreparedIntegrationId(receipt.aggregate_id);
-    }
-    refresh();
-  });
-
-  const worktrees = useMemo(
-    () => (worktreesRead.state === "ready" ? worktreesRead.data.items : []),
-    [worktreesRead],
+  const diffRequest = useMemo<GuiQueryInput | null>(
+    () =>
+      daemonReady && !demoMode && providedDiff === undefined && activeProject && activeRepoId
+        ? {
+            project_id: activeProject,
+            payload: { repo_id: activeRepoId, ...(selectedId ? { worktree_id: selectedId } : {}) },
+          }
+        : null,
+    [activeProject, activeRepoId, daemonReady, demoMode, providedDiff, selectedId],
   );
-  const selectedWorktree = useMemo(() => {
-    if (selectedWorktreePath) {
-      const match = worktrees.find((w) => w.path === selectedWorktreePath);
-      if (match) {
-        return match;
-      }
-    }
-    return worktrees[0] ?? null;
-  }, [selectedWorktreePath, worktrees]);
-  const diffReq = useMemo<GuiQueryInput | null>(() => {
-    if (
-      !daemonReady ||
-      demoMode ||
-      providedDiff !== undefined ||
-      !activeProject ||
-      (!activeRepoId && !selectedWorktree?.worktreeId)
-    ) {
-      return null;
-    }
-    const payload: Record<string, unknown> = {};
-    if (activeRepoId) {
-      payload.repo_id = activeRepoId;
-    }
-    if (selectedWorktree?.worktreeId) {
-      payload.worktree_id = selectedWorktree.worktreeId;
-    }
-    return { project_id: activeProject, payload };
-  }, [
-    activeProject,
-    activeRepoId,
-    daemonReady,
-    demoMode,
-    providedDiff,
-    selectedWorktree?.worktreeId,
-  ]);
-  const decodeDiffForProject = useCallback(
+  const decodeDiff = useCallback(
     (value: unknown) =>
       decodeWorkspaceDiffOutcome(value, projectsDir.selectedProject?.name ?? null),
     [projectsDir.selectedProject?.name],
   );
-  const diffRead = useIpcRead(
-    transport,
-    "GetWorkspaceDiff",
-    diffReq,
-    decodeDiffForProject,
-    attempt,
-  );
+  const diffRead = useIpcRead(transport, "GetWorkspaceDiff", diffRequest, decodeDiff, attempt);
   const diffOutcome = diffRead.state === "ready" ? diffRead.data : null;
   const effectiveDiff =
     providedDiff !== undefined
@@ -231,282 +279,243 @@ export function WorkspacesSpace({
         ? diffOutcome.diff
         : demoDiff;
   const effectiveAst = providedAst !== undefined ? providedAst : demoAst;
-  const activeMission =
-    missionsRead.state === "ready" && missionsRead.data[0] ? missionsRead.data[0] : null;
-  const objectFormat = worktreesRead.state === "ready" ? worktreesRead.data.objectFormat : "sha1";
 
-  const canPrepareIntegration = Boolean(
-    activeProject &&
-    activeRepoId &&
-    activeMission &&
-    selectedWorktree?.headOid &&
-    expectedTargetOidHex.trim().length > 0 &&
-    isValidUuid(workflowRunId) &&
-    targetBranch.startsWith("refs/heads/"),
-  );
+  const refresh = useCallback(() => {
+    setAttempt((number) => number + 1);
+  }, []);
+  const command = useSpaceCommand(transport, refresh);
+  const aggregateId =
+    prepared && activeRepoId === prepared.repo && preferredWorktree?.path === prepared.source
+      ? prepared.id
+      : selectedId;
 
   return (
-    <section className="space-stack" aria-labelledby={headingId}>
-      <section className="panel-card space-panel">
-        <div className="panel-header">
-          <div>
-            <h2 id={headingId} className="panel-title">
-              Espaces de travail, Worktrees Git &amp; Intégrations
-            </h2>
-            <p className="space-subtitle">
-              Lots, dépendances, retrait contrôlé de worktrees et remédiation{" "}
-              <code>blocked_target_checkout</code> sans jamais déplacer un checkout humain.
-            </p>
-          </div>
+    <section className="catalog-page" aria-labelledby={headingId}>
+      <CatalogHeader
+        id={headingId}
+        title="Espaces de travail"
+        description="Retrouvez les dossiers et copies Git de votre projet."
+        actions={
           <Button className="control-button" onPress={refresh}>
-            Réobserver worktrees
+            Actualiser les espaces
           </Button>
-        </div>
-
-        <div className="space-grid">
-          <section className="space-subcard" aria-label="Lots et dépôts">
-            <h3>Lots &amp; Espaces de travail</h3>
-            {!activeProject ? (
-              <p className="space-empty-note">Aucun projet actif dans le catalogue.</p>
-            ) : (
-              <QueryStateView
-                reading={workspacesRead}
-                emptyCheck={(items) => items.length === 0}
-                emptyLabel="Aucun dépôt requis pour un projet généraliste sans Git."
-                onRetry={refresh}
-              >
-                {(workspaces) => (
-                  <ul className="space-list">
-                    {workspaces.map((ws) => (
-                      <li key={ws.id} className="space-list-row">
-                        <strong className="mono">
-                          {ws.id} ({ws.repoId})
-                        </strong>
-                        <span className="badge badge-success">{ws.status}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </QueryStateView>
-            )}
-          </section>
-
-          <section className="space-subcard" aria-label="Worktrees Git observés">
-            <h3>Branches &amp; Worktrees gérés</h3>
-            {!activeProject || !activeRepoId ? (
-              <p className="space-empty-note">Aucun dépôt Git rattaché au projet sélectionné.</p>
-            ) : (
-              <QueryStateView
-                reading={worktreesRead}
-                emptyCheck={(snap) => snap.items.length === 0}
-                emptyLabel="Aucun worktree Git actif."
-                onRetry={refresh}
-              >
-                {(snap) => (
-                  <>
-                    <p className="space-muted mono">
-                      Couverture : {snap.coverageStatus} · format {snap.objectFormat}
-                    </p>
-                    <ul className="space-list">
-                      {snap.items.map((wt) => (
-                        <li
-                          key={wt.path}
-                          className="space-list-row"
-                          data-selected={selectedWorktree?.path === wt.path}
-                        >
-                          <div>
-                            <strong className="mono">{wt.path}</strong>
-                            <div className="mono space-muted">
-                              {wt.branchRef} · {wt.ownership}
-                            </div>
-                          </div>
-                          <div className="header-meta">
-                            <span
-                              className={`badge ${
-                                wt.dirty === "dirty" ? "badge-attention" : "badge-success"
-                              }`}
-                            >
-                              {wt.dirty}
-                            </span>
-                            <Button
-                              className="control-button"
-                              aria-pressed={selectedWorktree?.path === wt.path}
-                              onPress={() => {
-                                setSelectedWorktreePath(wt.path);
-                              }}
-                            >
-                              Sélectionner
-                            </Button>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-                  </>
-                )}
-              </QueryStateView>
-            )}
-          </section>
-        </div>
-
-        <div className="space-form-grid">
-          <label className="space-field">
-            <span>Branche cible gérée (remède blocked_target_checkout)</span>
-            <input
-              className="control-input mono"
-              value={targetBranch}
-              onChange={(e) => {
-                setTargetBranch(e.currentTarget.value);
-              }}
-            />
-          </label>
-          <label className="space-field">
-            <span>OID cible attendu (hex)</span>
-            <input
-              className="control-input mono"
-              value={expectedTargetOidHex}
-              placeholder="40 ou 64 caractères hexadécimaux…"
-              onChange={(e) => {
-                setExpectedTargetOidHex(e.currentTarget.value);
-              }}
-            />
-          </label>
-          <label className="space-field">
-            <span>ID Run workflow (UUID)</span>
-            <input
-              className="control-input mono"
-              value={workflowRunId}
-              placeholder="UUID du run opérationnel…"
-              onChange={(e) => {
-                setWorkflowRunId(e.currentTarget.value);
-              }}
-            />
-          </label>
-          <label className="space-field">
-            <span>Stratégie d&apos;intégration</span>
-            <select
-              className="control-input mono"
-              value={strategy}
-              onChange={(e) => {
-                const v = e.currentTarget.value;
-                if (v === "ff_only" || v === "merge_commit_or_ff" || v === "rebase_then_ff") {
-                  setStrategy(v);
-                }
-              }}
+        }
+      />
+      <div className={activeRepoId ? "catalog-layout" : "catalog-stack"}>
+        <section className="catalog-pane" aria-label="Espaces enregistrés">
+          <h3>Espaces du projet</h3>
+          {!activeProject ? (
+            <p className="catalog-empty">Sélectionnez un projet pour afficher ses espaces.</p>
+          ) : (
+            <QueryStateView
+              reading={workspacesRead}
+              emptyCheck={(items) => items.length === 0}
+              emptyLabel="Aucun espace enregistré pour ce projet."
+              loadingLabel="Chargement des espaces…"
+              errorLabel="Impossible de charger les espaces."
+              onRetry={refresh}
             >
-              <option value="ff_only">ff_only</option>
-              <option value="merge_commit_or_ff">merge_commit_or_ff</option>
-              <option value="rebase_then_ff">rebase_then_ff</option>
-            </select>
-          </label>
-        </div>
+              {(items) => (
+                <ul className="catalog-list">
+                  {items.map((item) => (
+                    <li key={item.id}>
+                      <div className="catalog-row">
+                        <div className="catalog-row-name">
+                          <strong>{item.label}</strong>
+                          <span className="catalog-caption">
+                            {workspaceKindLabels[item.kind] ?? item.kind}
+                            {item.id === workspaceId ? " · Sélectionné" : ""}
+                          </span>
+                        </div>
+                        <CatalogStatus
+                          label={workspaceStatusLabels[item.status] ?? "État inconnu"}
+                          tone={
+                            item.status === "active" || item.status === "ready"
+                              ? "success"
+                              : "neutral"
+                          }
+                        />
+                      </div>
+                      <CatalogDetails title="Détails techniques">
+                        <CatalogMeta
+                          rows={[
+                            ["Identifiant", item.id],
+                            ["Chemin", item.path],
+                            ["Dépôt", item.repoId],
+                          ]}
+                        />
+                      </CatalogDetails>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </QueryStateView>
+          )}
+          {activeProject && !activeRepoId ? (
+            <p className="catalog-caption">Aucun dépôt Git dans la sélection actuelle.</p>
+          ) : null}
+        </section>
 
-        <div className="space-actions space-mt-2">
-          <Button
-            className="control-button control-button-primary"
-            isDisabled={!canPrepareIntegration}
-            onPress={() => {
-              if (!activeProject || !activeRepoId || !activeMission || !selectedWorktree?.headOid) {
-                return;
-              }
-              void cmd.submit("PrepareIntegration", {
-                projectId: activeProject,
-                aggregateId: newUuid(),
-                expectedRevision: 0,
-                payload: {
-                  repo_id: activeRepoId,
-                  mission_id: activeMission.id,
-                  source_oid: selectedWorktree.headOid,
-                  target_ref: targetBranch.trim(),
-                  expected_target_oid: {
-                    format: objectFormat,
-                    hex: expectedTargetOidHex.trim(),
-                  },
-                  strategy,
-                  workflow_run_id: workflowRunId.trim(),
-                  policy_version: "v1",
-                  required_validation_ids: [],
-                },
-              });
-            }}
-          >
-            Préparer intégration
-          </Button>
-          <Button
-            className="control-button"
-            isDisabled={!activeProject || !preparedIntegrationId}
-            onPress={() => {
-              if (!activeProject || !preparedIntegrationId) {
-                return;
-              }
-              void cmd.submit("PublishIntegration", {
-                projectId: activeProject,
-                aggregateId: preparedIntegrationId,
-                expectedRevision: 1,
-                payload: { target_ref: targetBranch.trim() },
-              });
-            }}
-          >
-            Publier intégration
-          </Button>
-          <Button
-            className="control-button"
-            isDisabled={!activeProject || !selectedWorktree?.worktreeId}
-            onPress={() => {
-              if (!activeProject || !selectedWorktree?.worktreeId) {
-                return;
-              }
-              void cmd.submit("RetireWorktree", {
-                projectId: activeProject,
-                aggregateId: selectedWorktree.worktreeId,
-                expectedRevision: 1,
-                payload: {
-                  worktree_id: selectedWorktree.worktreeId,
-                  reason: "Nettoyage post-intégration",
-                },
-              });
-            }}
-          >
-            Retirer worktree (RetireWorktree)
-          </Button>
-        </div>
-
-        <CommandFeedbackBox
-          state={cmd.state}
-          testId="workspaces-command-feedback"
-          onRetryPreserved={() => {
-            void cmd.retryPreserved();
-          }}
-          onInspectReceipt={() => {
-            void cmd.inspectReceipt();
-          }}
-        />
-
-        <ParityOperationDrawer
-          spaceId="workspaces"
-          transport={transport}
-          projectId={activeProject}
-          defaultAggregateId={preparedIntegrationId ?? selectedWorktree?.worktreeId ?? null}
-        />
-      </section>
-
-      <DiffAndReportPanel
-        diff={effectiveDiff}
-        reportAst={effectiveAst}
-        diffErrorLabel={
-          providedDiff === undefined && !demoMode && diffRead.state === "error"
-            ? `Diff indisponible${diffRead.code ? ` (${diffRead.code})` : ""}`
-            : null
-        }
-        diffBadgeLabel={diffOutcome?.kind === "empty" ? "Aucun changement" : undefined}
-        diffSubtitle={
-          diffOutcome?.kind === "empty" ? "Comparaison Git / worktree à jour" : undefined
-        }
-        diffEmptyLabel={
-          diffOutcome?.kind === "empty"
-            ? diffOutcome.emptyLabel
-            : "Aucun diff d'espace de travail disponible (sélectionnez un dépôt ou worktree actif)."
-        }
-        reportEmptyLabel="Aucun rapport sélectionné dans cet espace."
+        {activeProject && activeRepoId ? (
+          <section className="catalog-pane" aria-label="Copies Git">
+            <h3>
+              Copies Git{selectedRepo?.rootPath ? ` · ${fileLabel(selectedRepo.rootPath)}` : ""}
+            </h3>
+            <QueryStateView
+              reading={worktreesRead}
+              emptyCheck={() => selectableWorktrees.length === 0}
+              emptyLabel="Aucune copie Git observée pour ce dépôt."
+              loadingLabel="Observation du dépôt…"
+              errorLabel="Impossible d’observer les copies Git."
+              onRetry={refresh}
+            >
+              {(data) => (
+                <>
+                  <SmartField
+                    label="Copie de travail"
+                    value={preferredWorktree?.path ?? ""}
+                    options={selectableWorktrees.map((item) => ({
+                      value: item.path,
+                      label: item.branchRef ? branchLabel(item.branchRef) : fileLabel(item.path),
+                      description: `${fileLabel(item.path)} · ${ownershipLabel(item.ownership)}`,
+                      keywords: [item.path],
+                    }))}
+                    onValueChange={(path) => {
+                      setSelected(
+                        path ? { path, repo: activeRepoId, workspace: workspaceId } : null,
+                      );
+                    }}
+                  />
+                  {preferredWorktree ? (
+                    <div className="space-actions">
+                      <CatalogStatus
+                        label={
+                          preferredWorktree.dirty === "clean"
+                            ? "Propre"
+                            : preferredWorktree.dirty === "dirty"
+                              ? "Modifications locales"
+                              : "État inconnu"
+                        }
+                        tone={preferredWorktree.dirty === "clean" ? "success" : "attention"}
+                      />
+                      <span className="catalog-caption">
+                        {ownershipLabel(preferredWorktree.ownership)}
+                      </span>
+                    </div>
+                  ) : null}
+                  {data.coverage !== "complete" ? (
+                    <CatalogStatus label="Inventaire incomplet ou non confirmé" tone="attention" />
+                  ) : null}
+                  <CatalogDetails title="Détails techniques de la copie">
+                    <CatalogMeta
+                      rows={[
+                        ["Chemin", preferredWorktree?.path],
+                        ["Branche", preferredWorktree?.branchRef],
+                        ["Commit", preferredWorktree?.headOid?.hex],
+                        ["Format", data.format],
+                        ["Couverture", data.coverage],
+                        ["Identifiant", selectedId],
+                      ]}
+                    />
+                  </CatalogDetails>
+                </>
+              )}
+            </QueryStateView>
+            {contextWorktreeId && !preferredWorktree ? (
+              <p role="status" className="catalog-caption">
+                {detail.state === "loading"
+                  ? "Lecture de la copie sélectionnée…"
+                  : "La copie sélectionnée est indisponible dans cet inventaire."}
+              </p>
+            ) : null}
+            {preferredWorktree?.headOid ? (
+              <WorkspaceIntegration
+                key={`${activeRepoId}:${preferredWorktree.path}`}
+                transport={transport}
+                activeProject={activeProject}
+                activeRepoId={activeRepoId}
+                source={preferredWorktree}
+                worktrees={selectableWorktrees}
+                defaultBranch={defaultBranch}
+                attempt={attempt}
+                onChange={refresh}
+                onPrepared={(id) => {
+                  setPrepared({ repo: activeRepoId, source: preferredWorktree.path, id });
+                }}
+              />
+            ) : null}
+            {selectedId ? (
+              <CatalogDetails title="Retirer la copie gérée">
+                <p>{preferredWorktree?.path}</p>
+                {detail.state === "error" ? (
+                  <p role="alert">Impossible de vérifier l’état de cette copie.</p>
+                ) : null}
+                <div className="space-actions">
+                  <Button
+                    className="control-button"
+                    isDisabled={
+                      !managed ||
+                      managed.revision === null ||
+                      managed.state === "retired" ||
+                      command.state.kind === "submitting"
+                    }
+                    onPress={() => {
+                      if (managed?.revision === null || !managed) return;
+                      void command.submit("RetireWorktree", {
+                        projectId: activeProject,
+                        aggregateId: selectedId,
+                        expectedRevision: managed.revision,
+                        payload: { worktree_id: selectedId, reason: "Nettoyage post-intégration" },
+                      });
+                    }}
+                  >
+                    Retirer cette copie
+                  </Button>
+                </div>
+              </CatalogDetails>
+            ) : null}
+          </section>
+        ) : null}
+      </div>
+      {activeRepoId || effectiveDiff || effectiveAst ? (
+        <CatalogDetails
+          title={
+            effectiveAst ? "Voir les modifications et le rapport" : "Voir les modifications Git"
+          }
+        >
+          <DiffAndReportPanel
+            mode={effectiveAst ? "both" : "diff"}
+            diff={effectiveDiff}
+            reportAst={effectiveAst}
+            diffErrorLabel={
+              diffRequest && diffRead.state === "error"
+                ? "Impossible de comparer les modifications."
+                : null
+            }
+            diffBadgeLabel={diffOutcome?.kind === "empty" ? "Aucun changement" : undefined}
+            diffEmptyLabel={
+              diffOutcome?.kind === "empty"
+                ? diffOutcome.emptyLabel
+                : "Aucune comparaison visible pour cet espace."
+            }
+          />
+        </CatalogDetails>
+      ) : null}
+      <CommandFeedbackBox
+        state={command.state}
+        testId="workspaces-retirement-feedback"
+        onRetryPreserved={() => {
+          void command.retryPreserved();
+        }}
+        onInspectReceipt={() => {
+          void command.inspectReceipt();
+        }}
+      />
+      <ParityOperationDrawer
+        spaceId="workspaces"
+        transport={transport}
+        projectId={activeProject}
+        defaultAggregateId={aggregateId}
       />
     </section>
   );

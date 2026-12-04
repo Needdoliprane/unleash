@@ -3,6 +3,7 @@
 import { useCallback, useId, useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { DiffAndReportPanel } from "../components/DiffAndReportPanel";
+import { SmartField } from "../components/SmartField";
 import { buildInitialReportAst, buildTenThousandLineDiff } from "../data/m0Fixtures";
 import { decodeWorkspaceDiffOutcome } from "../ipc/connectedProjections";
 import type {
@@ -12,56 +13,92 @@ import type {
   TransportAdapter,
 } from "../ipc/types";
 import { useIpcRead } from "../ipc/useIpcRead";
-import { newUuid } from "../ipc/uuid";
+import { KnowledgeDiscovery } from "./KnowledgeDiscovery";
 import {
-  CommandFeedbackBox,
-  ParityOperationDrawer,
+  CatalogDetails,
+  CatalogHeader,
+  CatalogMeta,
+  CatalogStatus,
+  branchLabel,
+  dateLabel,
+  fileLabel,
+} from "./catalogPresentation";
+import {
   QueryStateView,
+  asOptionalRecord,
   decodeRecordList,
+  readOptionalNumber,
+  readOptionalString,
   readString,
   useProjectDirectory,
-  useSpaceCommand,
 } from "./shared";
 
-type KnowledgeRow = {
-  readonly id: string;
-  readonly title: string;
-  readonly freshness: string;
-  readonly kind: string;
+const kindLabels: Readonly<Record<string, string>> = {
+  document: "Document",
+  symbol: "Symbole",
+  relation: "Relation",
+  snapshot: "Version capturée",
+  artifact: "Espace de travail",
 };
+const kindOptions = [
+  { value: "all", label: "Tous les types" },
+  ...Object.entries(kindLabels).map(([value, label]) => ({ value, label })),
+];
 
-type WorktreeEntry = {
-  readonly path: string;
-  readonly branchRef: string;
-  readonly dirty: string;
-};
-
-type ResourceCategory =
-  "technical_resource" | "skill" | "role" | "automation" | "function" | "api" | "contract";
-
-function decodeKnowledge(value: unknown): KnowledgeRow[] {
-  return decodeRecordList(value, ["entries", "items", "results"]).map((rec, idx) => ({
-    id: readString(rec, "entry_id", readString(rec, "id", `kn-${String(idx)}`)),
-    title: readString(rec, "title", "Entrée connaissance"),
-    freshness: readString(rec, "freshness", "valid"),
-    kind: readString(rec, "kind", "document"),
-  }));
+function decodeKnowledge(value: unknown) {
+  const page = asOptionalRecord(value);
+  return {
+    entries: decodeRecordList(value, ["entries", "items", "results"]).map((record, index) => {
+      const provenance = asOptionalRecord(record.provenance);
+      return {
+        id: readString(record, "entry_id", readString(record, "id", String(index))),
+        title: readString(record, "title", "Entrée sans titre"),
+        freshness: readString(record, "freshness", "unknown"),
+        kind: readString(record, "kind", "document"),
+        confidence: readOptionalString(record, "confidence"),
+        source: provenance
+          ? readOptionalString(provenance, "source_ref")
+          : readOptionalString(record, "provenance_ref"),
+        sourceKind: provenance ? readOptionalString(provenance, "source_kind") : null,
+        digest: provenance ? readOptionalString(provenance, "digest") : null,
+        observedAt: provenance ? readOptionalNumber(provenance, "observed_at_ms") : null,
+      };
+    }),
+    freshness: page ? readOptionalString(page, "freshness_status") : null,
+    coverage: page ? readOptionalString(page, "coverage_status") : null,
+    limitations:
+      page && Array.isArray(page.limitations)
+        ? page.limitations.filter((item): item is string => typeof item === "string")
+        : [],
+    nextCursor: page ? readOptionalString(page, "next_cursor") : null,
+  };
 }
 
-function decodeWorktrees(value: unknown): WorktreeEntry[] {
-  return decodeRecordList(value, ["items", "worktrees"]).map((rec, idx) => ({
-    path: readString(rec, "path", `wt-${String(idx)}`),
-    branchRef: readString(rec, "branch_ref", "HEAD détachée"),
-    dirty: readString(rec, "dirty", "unknown"),
+function decodeWorktrees(value: unknown) {
+  return decodeRecordList(value, ["items", "worktrees"]).map((record, index) => ({
+    path: readString(record, "path", String(index)),
+    branch: readString(record, "branch_ref", "Sans branche"),
+    dirty: readString(record, "dirty", "unknown"),
   }));
 }
 
 function decodeResources(value: unknown) {
-  return decodeRecordList(value, ["resources", "items"]).map((rec, idx) => ({
-    id: readString(rec, "resource_id", `res-${String(idx)}`),
-    title: readString(rec, "title", readString(rec, "path", "Ressource")),
-    source: readString(rec, "source", "local"),
+  return decodeRecordList(value, ["resources", "items"]).map((record, index) => ({
+    id: readString(record, "resource_id", String(index)),
+    title: readString(record, "title", readString(record, "path", "Ressource")),
+    source: readString(record, "provider_kind", readString(record, "source", "")),
+    access: readOptionalString(record, "access_state"),
   }));
+}
+
+function IndexStatus({ data }: { data: ReturnType<typeof decodeKnowledge> }) {
+  if (data.freshness === "unavailable" || data.coverage === "unavailable")
+    return <CatalogStatus label="Index indisponible" tone="attention" />;
+  if (data.freshness === "stale")
+    return <CatalogStatus label="Index à actualiser" tone="attention" />;
+  if (data.coverage === "partial") return <CatalogStatus label="Index partiel" tone="attention" />;
+  if (data.freshness === "fresh") return <CatalogStatus label="Index à jour" tone="success" />;
+  return <CatalogStatus label="Fraîcheur de l’index inconnue" />;
 }
 
 export function KnowledgeSpace({
@@ -79,30 +116,29 @@ export function KnowledgeSpace({
 }) {
   const headingId = useId();
   const [attempt, setAttempt] = useState(0);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [intentCategory, setIntentCategory] = useState<ResourceCategory>("technical_resource");
-  const [intentSummary, setIntentSummary] = useState("Vérifier provenance ADR-09");
-  const [decisionJustification, setDecisionJustification] = useState(
-    "Ressource absente après recherche exhaustive",
-  );
-  const [declaredIntent, setDeclaredIntent] = useState<{
-    readonly id: string;
-    readonly revision: number;
-  } | null>(null);
-  const [lastQueryId, setLastQueryId] = useState<string | null>(null);
+  const [search, setSearch] = useState({ query: "", kind: "all", cursor: null as string | null });
+  const { query, kind, cursor } = search;
   const demoDiff = useMemo(() => (demoMode ? buildTenThousandLineDiff(40) : null), [demoMode]);
   const demoAst = useMemo(() => (demoMode ? buildInitialReportAst() : null), [demoMode]);
-
   const projectsDir = useProjectDirectory(transport, null, attempt, daemonReady);
   const activeProject = projectsDir.selectedProjectId;
-  const activeRepoId = projectsDir.selectedProject?.repositories[0]?.repoId ?? null;
+  const activeRepoId = projectsDir.selectedWorkspaceId
+    ? projectsDir.selectedWorkspaceRepoId
+    : (projectsDir.selectedProject?.repositories[0]?.repoId ?? null);
 
   const searchReq = useMemo<GuiQueryInput | null>(
     () =>
       daemonReady && activeProject
-        ? { project_id: activeProject, payload: { query: searchQuery } }
+        ? {
+            project_id: activeProject,
+            payload: {
+              query: query.trim(),
+              ...(kind !== "all" ? { kinds: [kind] } : {}),
+              ...(cursor ? { opaque_cursor: cursor } : {}),
+            },
+          }
         : null,
-    [activeProject, daemonReady, searchQuery],
+    [activeProject, cursor, daemonReady, kind, query],
   );
   const scopedReq = useMemo<GuiQueryInput | null>(
     () => (daemonReady && activeProject ? { project_id: activeProject, payload: {} } : null),
@@ -115,36 +151,18 @@ export function KnowledgeSpace({
         : null,
     [activeProject, activeRepoId, daemonReady],
   );
+  const contextWorktreeId = projectsDir.selectedWorktreeId;
   const diffReq = useMemo<GuiQueryInput | null>(
     () =>
-      daemonReady && !demoMode && providedDiff === undefined && activeProject && activeRepoId
-        ? { project_id: activeProject, payload: { repo_id: activeRepoId } }
-        : null,
-    [activeProject, activeRepoId, daemonReady, demoMode, providedDiff],
+      worktreesReq && contextWorktreeId
+        ? { ...worktreesReq, payload: { ...worktreesReq.payload, worktree_id: contextWorktreeId } }
+        : worktreesReq,
+    [contextWorktreeId, worktreesReq],
   );
-
-  const knowledgeRead = useIpcRead(
-    transport,
-    "SearchKnowledge",
-    searchReq,
-    decodeKnowledge,
-    attempt,
-  );
-  const worktreesRead = useIpcRead(
-    transport,
-    "ListWorktrees",
-    worktreesReq,
-    decodeWorktrees,
-    attempt,
-  );
-  const resourcesRead = useIpcRead(
-    transport,
-    "BrowseResources",
-    scopedReq,
-    decodeResources,
-    attempt,
-  );
-  const decodeDiffForProject = useCallback(
+  const knowledge = useIpcRead(transport, "SearchKnowledge", searchReq, decodeKnowledge, attempt);
+  const worktrees = useIpcRead(transport, "ListWorktrees", worktreesReq, decodeWorktrees, attempt);
+  const resources = useIpcRead(transport, "BrowseResources", scopedReq, decodeResources, attempt);
+  const decodeDiff = useCallback(
     (value: unknown) =>
       decodeWorkspaceDiffOutcome(value, projectsDir.selectedProject?.name ?? null),
     [projectsDir.selectedProject?.name],
@@ -152,12 +170,11 @@ export function KnowledgeSpace({
   const diffRead = useIpcRead(
     transport,
     "GetWorkspaceDiff",
-    diffReq,
-    decodeDiffForProject,
+    demoMode || providedDiff !== undefined ? null : diffReq,
+    decodeDiff,
     attempt,
   );
   const diffOutcome = diffRead.state === "ready" ? diffRead.data : null;
-
   const effectiveDiff =
     providedDiff !== undefined
       ? providedDiff
@@ -165,312 +182,276 @@ export function KnowledgeSpace({
         ? diffOutcome.diff
         : demoDiff;
   const effectiveAst = providedAst !== undefined ? providedAst : demoAst;
-
   const refresh = useCallback(() => {
-    setAttempt((n) => n + 1);
+    setAttempt((number) => number + 1);
   }, []);
-  const cmd = useSpaceCommand(transport, (op, receipt) => {
-    if (op === "DeclareWorkIntent") {
-      setDeclaredIntent({
-        id: receipt.aggregate_id,
-        revision: receipt.new_revision > 0 ? receipt.new_revision : 1,
-      });
-    }
-    if (op === "DiscoverResources") {
-      setLastQueryId(receipt.aggregate_id);
-    }
-    refresh();
-  });
+  const knowledgeData = knowledge.state === "ready" ? knowledge.data : knowledge.previousData;
+  const suggestions = [...new Set(knowledgeData?.entries.map((item) => item.title))].map(
+    (title) => ({ value: title, label: title }),
+  );
 
   return (
-    <section className="space-stack" aria-labelledby={headingId}>
-      <section className="panel-card space-panel">
-        <div className="panel-header">
-          <div>
-            <h2 id={headingId} className="panel-title">
-              Connaissance, Provenance, Dépôts Git &amp; Diffs
-            </h2>
-            <p className="space-subtitle">
-              Index de connaissance, fraîcheur explicite, reçus DiscoveryReceipt, worktrees et
-              ressources documentaires liées.
-            </p>
-          </div>
-          <div className="header-meta">
-            <input
-              aria-label="Rechercher dans la connaissance"
-              className="control-input"
-              placeholder="Symbole, ADR, document…"
-              value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.currentTarget.value);
-              }}
-            />
-            <Button className="control-button" onPress={refresh}>
-              Actualiser index
-            </Button>
-          </div>
+    <section className="catalog-page" aria-labelledby={headingId}>
+      <CatalogHeader
+        id={headingId}
+        title="Connaissances"
+        description="Retrouvez les documents et ressources de votre projet."
+      />
+      {!activeProject ? (
+        <div className="catalog-empty">
+          Sélectionnez un projet pour parcourir ses connaissances.
         </div>
-
-        <div className="space-grid">
-          <section className="space-subcard" aria-label="Index de connaissance et fraîcheur">
-            <h3>Index de connaissance &amp; provenance</h3>
-            {!activeProject ? (
-              <p className="space-empty-note">Aucun projet actif sélectionné.</p>
-            ) : (
-              <>
-                <QueryStateView
-                  reading={knowledgeRead}
-                  emptyCheck={(items) => items.length === 0}
-                  emptyLabel="Aucun résultat de connaissance dans ce scope."
-                  onRetry={refresh}
-                >
-                  {(entries) => (
-                    <ul className="space-list">
-                      {entries.map((entry) => (
-                        <li key={entry.id} className="space-list-row">
-                          <div className="space-inline-badge">
-                            <strong>{entry.title}</strong>
-                            <span className="badge mono">{entry.kind}</span>
-                          </div>
-                          <span
-                            className={`badge ${
-                              entry.freshness === "stale" ? "badge-attention" : "badge-success"
-                            }`}
-                          >
-                            {entry.freshness}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </QueryStateView>
-
-                <h4 className="space-mt-3">Ressources connectées</h4>
-                <QueryStateView
-                  reading={resourcesRead}
-                  emptyCheck={(items) => items.length === 0}
-                  emptyLabel="Aucune ressource documentaire liée."
-                  onRetry={refresh}
-                >
-                  {(resources) => (
-                    <ul className="space-list">
-                      {resources.map((res) => (
-                        <li key={res.id} className="space-list-row">
-                          <span>{res.title}</span>
-                          <span className="badge">{res.source}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </QueryStateView>
-              </>
-            )}
-          </section>
-
-          <section className="space-subcard" aria-label="Dépôts Git et worktrees liés">
-            <h3>Dépôts Git &amp; Worktrees observés</h3>
-            {!activeProject || !activeRepoId ? (
-              <p className="space-empty-note">
-                Aucun dépôt rattaché au projet actif (un projet généraliste n&apos;impose pas Git).
-              </p>
-            ) : (
-              <QueryStateView
-                reading={worktreesRead}
-                emptyCheck={(items) => items.length === 0}
-                emptyLabel="Aucun worktree Git actif pour ce dépôt."
-                onRetry={refresh}
-              >
-                {(worktrees) => (
-                  <ul className="space-list">
-                    {worktrees.map((wt) => (
-                      <li key={wt.path} className="space-list-row">
-                        <div>
-                          <strong className="mono">{wt.path}</strong>
-                          <div className="mono space-muted">{wt.branchRef}</div>
-                        </div>
-                        <span className="badge">{wt.dirty}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </QueryStateView>
-            )}
-          </section>
-        </div>
-
-        <div className="space-form-grid">
-          <label className="space-field">
-            <span>Catégorie de ressource</span>
-            <select
-              className="control-input mono"
-              value={intentCategory}
-              onChange={(e) => {
-                const v = e.currentTarget.value as ResourceCategory;
-                setIntentCategory(v);
-              }}
+      ) : (
+        <div className="catalog-layout">
+          <section className="catalog-pane" aria-label="Index de connaissance et fraîcheur">
+            <div className="catalog-search">
+              <SmartField
+                label="Rechercher dans la connaissance"
+                placeholder="Document, symbole ou ressource"
+                allowCustomValue
+                options={suggestions}
+                value={query}
+                onValueChange={(value) => {
+                  setSearch((previous) => ({ ...previous, query: value, cursor: null }));
+                }}
+              />
+              <SmartField
+                label="Type de résultat"
+                options={kindOptions}
+                value={kind}
+                onValueChange={(value) => {
+                  setSearch((previous) => ({ ...previous, kind: value || "all", cursor: null }));
+                }}
+              />
+            </div>
+            <div className="space-actions">
+              {knowledge.state === "ready" ? <IndexStatus data={knowledge.data} /> : null}
+              <Button className="control-button" onPress={refresh}>
+                Actualiser les résultats
+              </Button>
+            </div>
+            <QueryStateView
+              reading={knowledge}
+              emptyCheck={() => false}
+              emptyLabel=""
+              loadingLabel="Recherche en cours…"
+              errorLabel="Impossible de charger l’index."
+              onRetry={refresh}
             >
-              <option value="technical_resource">technical_resource</option>
-              <option value="skill">skill</option>
-              <option value="role">role</option>
-              <option value="automation">automation</option>
-              <option value="function">function</option>
-              <option value="api">api</option>
-              <option value="contract">contract</option>
-            </select>
-          </label>
-          <label className="space-field">
-            <span>Intention de travail / objectif</span>
-            <input
-              className="control-input"
-              value={intentSummary}
-              onChange={(e) => {
-                setIntentSummary(e.currentTarget.value);
-              }}
-            />
-          </label>
-          <label className="space-field">
-            <span>Justification décision DiscoveryReceipt</span>
-            <input
-              className="control-input"
-              value={decisionJustification}
-              onChange={(e) => {
-                setDecisionJustification(e.currentTarget.value);
-              }}
-            />
-          </label>
+              {(data) => (
+                <>
+                  {data.entries.length > 0 ? (
+                    <ul className="catalog-list">
+                      {data.entries.map((entry) => (
+                        <li key={entry.id}>
+                          <div className="catalog-row">
+                            <div className="catalog-row-name">
+                              <strong>{entry.title}</strong>
+                              <span className="catalog-caption">
+                                {kindLabels[entry.kind] ?? entry.kind}
+                              </span>
+                            </div>
+                            <CatalogStatus
+                              label={
+                                entry.freshness === "fresh"
+                                  ? "À jour"
+                                  : entry.freshness === "stale"
+                                    ? "À vérifier"
+                                    : "Fraîcheur inconnue"
+                              }
+                              tone={
+                                entry.freshness === "fresh"
+                                  ? "success"
+                                  : entry.freshness === "stale"
+                                    ? "attention"
+                                    : "neutral"
+                              }
+                            />
+                          </div>
+                          <CatalogDetails title="Provenance">
+                            <CatalogMeta
+                              rows={[
+                                ["Source", entry.source],
+                                ["Type de source", entry.sourceKind],
+                                [
+                                  "Observée le",
+                                  entry.observedAt === null ? null : dateLabel(entry.observedAt),
+                                ],
+                                ["Confiance", entry.confidence],
+                              ]}
+                            />
+                            <CatalogDetails title="Détails techniques">
+                              <CatalogMeta
+                                rows={[
+                                  ["Identifiant", entry.id],
+                                  ["Empreinte", entry.digest],
+                                ]}
+                              />
+                            </CatalogDetails>
+                          </CatalogDetails>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="catalog-empty">
+                      {data.freshness === "unavailable" || data.coverage === "unavailable"
+                        ? "La recherche sera disponible quand l’index sera prêt."
+                        : data.coverage === "partial" ||
+                            data.coverage === "stale" ||
+                            data.freshness === "stale"
+                          ? "Aucun résultat dans la partie consultable de l’index."
+                          : query
+                            ? "Aucun résultat pour cette recherche."
+                            : "Aucune connaissance indexée pour ce projet."}
+                    </p>
+                  )}
+                  {data.limitations.length > 0 ? (
+                    <CatalogDetails title="Limites de l’index">
+                      <ul>
+                        {data.limitations.map((entry, index) => (
+                          <li key={index}>{entry}</li>
+                        ))}
+                      </ul>
+                    </CatalogDetails>
+                  ) : null}
+                  {data.nextCursor || cursor ? (
+                    <div className="space-actions">
+                      {cursor ? (
+                        <Button
+                          className="control-button"
+                          onPress={() => {
+                            setSearch((p) => ({ ...p, cursor: null }));
+                          }}
+                        >
+                          Première page
+                        </Button>
+                      ) : null}
+                      {data.nextCursor ? (
+                        <Button
+                          className="control-button"
+                          onPress={() => {
+                            setSearch((p) => ({ ...p, cursor: data.nextCursor }));
+                          }}
+                        >
+                          Page suivante
+                        </Button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </QueryStateView>
+          </section>
+
+          <aside className="catalog-pane" aria-label="Sources du projet">
+            <h3>Sources du projet</h3>
+            <CatalogDetails title="Documents connectés">
+              {resources.state === "error" && resources.code === "CapabilityDenied" ? (
+                <>
+                  <p>L’accès aux documents connectés est restreint pour cette session.</p>
+                  <CatalogDetails title="Détails techniques">
+                    <p>CapabilityDenied · BrowseResources</p>
+                  </CatalogDetails>
+                </>
+              ) : (
+                <QueryStateView
+                  reading={resources}
+                  emptyCheck={(items) => items.length === 0}
+                  emptyLabel="Aucun document connecté à ce projet."
+                  errorLabel="Impossible de consulter les documents connectés."
+                  onRetry={refresh}
+                >
+                  {(items) => (
+                    <ul className="catalog-list">
+                      {items.map((item) => (
+                        <li key={item.id} className="catalog-row">
+                          <strong>{item.title}</strong>
+                          <span className="catalog-caption">{item.source}</span>
+                          {item.access ? (
+                            <CatalogDetails title="Accès">
+                              <p>{item.access}</p>
+                            </CatalogDetails>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </QueryStateView>
+              )}
+            </CatalogDetails>
+            {activeRepoId ? (
+              <CatalogDetails title="Dépôt Git et copies de travail">
+                <QueryStateView
+                  reading={worktrees}
+                  emptyCheck={(items) => items.length === 0}
+                  emptyLabel="Aucune copie Git observée."
+                  errorLabel="Impossible d’observer le dépôt Git."
+                  onRetry={refresh}
+                >
+                  {(items) => (
+                    <ul className="catalog-list">
+                      {items.map((item) => (
+                        <li key={item.path} className="catalog-row">
+                          <div className="catalog-row-name">
+                            <strong>{fileLabel(item.path)}</strong>
+                            <span className="catalog-caption">{branchLabel(item.branch)}</span>
+                          </div>
+                          <CatalogStatus
+                            label={
+                              item.dirty === "clean"
+                                ? "Propre"
+                                : item.dirty === "dirty"
+                                  ? "Modifications locales"
+                                  : "État inconnu"
+                            }
+                          />
+                          <CatalogDetails title="Chemin">
+                            <p>{item.path}</p>
+                          </CatalogDetails>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </QueryStateView>
+              </CatalogDetails>
+            ) : (
+              <p className="catalog-caption">Aucun dépôt Git lié à ce projet.</p>
+            )}
+            {activeRepoId || effectiveDiff || effectiveAst ? (
+              <CatalogDetails title="Comparer les modifications">
+                <DiffAndReportPanel
+                  mode={effectiveAst ? "both" : "diff"}
+                  diff={effectiveDiff}
+                  reportAst={effectiveAst}
+                  diffErrorLabel={
+                    providedDiff === undefined && !demoMode && diffRead.state === "error"
+                      ? "Impossible de comparer les modifications."
+                      : null
+                  }
+                  diffBadgeLabel={diffOutcome?.kind === "empty" ? "Aucun changement" : undefined}
+                  diffEmptyLabel={
+                    diffOutcome?.kind === "empty"
+                      ? diffOutcome.emptyLabel
+                      : "Aucune comparaison visible pour ce dépôt."
+                  }
+                />
+              </CatalogDetails>
+            ) : null}
+          </aside>
         </div>
-
-        <div className="space-actions space-mt-2">
-          <Button
-            className="control-button"
-            isDisabled={!activeProject || !intentSummary.trim()}
-            onPress={() => {
-              if (!activeProject || !intentSummary.trim()) {
-                return;
-              }
-              void cmd.submit("DeclareWorkIntent", {
-                projectId: activeProject,
-                aggregateId: newUuid(),
-                expectedRevision: 0,
-                payload: {
-                  category: intentCategory,
-                  objective: intentSummary.trim(),
-                  mission_id: null,
-                  constraints: [],
-                  deadline_at: null,
-                },
-              });
-            }}
-          >
-            Déclarer intention (DeclareWorkIntent)
-          </Button>
-          <Button
-            className="control-button control-button-primary"
-            isDisabled={
-              !activeProject || !declaredIntent || !(searchQuery.trim() || intentSummary.trim())
-            }
-            onPress={() => {
-              if (!activeProject || !declaredIntent) {
-                return;
-              }
-              const queryText = searchQuery.trim() || intentSummary.trim();
-              void cmd.submit("DiscoverResources", {
-                projectId: activeProject,
-                aggregateId: newUuid(),
-                expectedRevision: 0,
-                payload: {
-                  intent_id: declaredIntent.id,
-                  intent_revision: declaredIntent.revision,
-                  resource_kinds: [intentCategory],
-                  query: queryText,
-                  scope: {
-                    project_id: activeProject,
-                    repo_ids: activeRepoId ? [activeRepoId] : [],
-                    source_binding_ids: [],
-                    registry_scopes: ["project"],
-                  },
-                  consumer_context_ref: null,
-                  include_unmerged: false,
-                  required_freshness: "current_or_explicitly_partial",
-                  limit: 25,
-                },
-              });
-            }}
-          >
-            Lancer découverte (DiscoverResources)
-          </Button>
-          <Button
-            className="control-button"
-            isDisabled={
-              !activeProject || !declaredIntent || !lastQueryId || !decisionJustification.trim()
-            }
-            onPress={() => {
-              if (!activeProject || !declaredIntent || !lastQueryId) {
-                return;
-              }
-              void cmd.submit("RecordDiscoveryDecision", {
-                projectId: activeProject,
-                aggregateId: newUuid(),
-                expectedRevision: 0,
-                payload: {
-                  intent_id: declaredIntent.id,
-                  intent_revision: declaredIntent.revision,
-                  query_ids: [lastQueryId],
-                  purpose: "pre_creation",
-                  decision: "create",
-                  strategy: "new",
-                  candidate_ids: [],
-                  justification: decisionJustification.trim(),
-                  target_resource_id: null,
-                  target_version_ref: null,
-                  supersedes_receipt_id: null,
-                  creation_use_id: null,
-                  expected_catalog_revision: 0,
-                },
-              });
-            }}
-          >
-            Décision create/new (RecordDiscoveryDecision)
-          </Button>
-        </div>
-
-        <CommandFeedbackBox
-          state={cmd.state}
-          testId="knowledge-command-feedback"
-          onRetryPreserved={() => {
-            void cmd.retryPreserved();
-          }}
-          onInspectReceipt={() => {
-            void cmd.inspectReceipt();
-          }}
-        />
-
-        <ParityOperationDrawer
-          spaceId="knowledge"
-          transport={transport}
-          projectId={activeProject}
-          defaultAggregateId={declaredIntent?.id ?? null}
-        />
-      </section>
-
-      <DiffAndReportPanel
-        diff={effectiveDiff}
-        reportAst={effectiveAst}
-        diffErrorLabel={
-          providedDiff === undefined && !demoMode && diffRead.state === "error"
-            ? `Diff indisponible${diffRead.code ? ` (${diffRead.code})` : ""}`
-            : null
-        }
-        diffBadgeLabel={diffOutcome?.kind === "empty" ? "Aucun changement" : undefined}
-        diffSubtitle={
-          diffOutcome?.kind === "empty" ? "Comparaison Git / worktree à jour" : undefined
-        }
-        diffEmptyLabel={
-          diffOutcome?.kind === "empty"
-            ? diffOutcome.emptyLabel
-            : "Aucun diff Git disponible pour ce projet."
-        }
-        reportEmptyLabel="Aucun rapport sélectionné dans l'espace Connaissance."
+      )}
+      {!activeProject && (effectiveDiff || effectiveAst) ? (
+        <CatalogDetails title="Comparer les modifications">
+          <DiffAndReportPanel diff={effectiveDiff} reportAst={effectiveAst} />
+        </CatalogDetails>
+      ) : null}
+      <KnowledgeDiscovery
+        key={activeProject ?? "no-project"}
+        transport={transport}
+        activeProject={activeProject}
+        activeRepoId={activeRepoId}
+        searchQuery={query}
+        onChange={refresh}
       />
     </section>
   );
