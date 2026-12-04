@@ -12,7 +12,7 @@ Exécutions, router modèles API/locaux & processus : F003, F011, F012
 
 [Fiche](goals/g0003-m2/goal.md) · [Journal](goals/g0003-m2/journal.md)
 
-Réévaluation sur `e39d2431d29cef6ea9af8c72117d8875360a1044` (`A06-007`, [`qualification/m2/exit.md`](../../qualification/m2/exit.md)) : **`8 passed, 29 partial, 2 not_run, 0 failed`** (`F003` `3/8/0`, `F011` `2/6/2`, `F012` `3/15/0`). Le clôturé historique `e4b6c702` (`34/39 passed`) provenait de l'ancien décompte `gen_m2_evidence.py` ; le jalon repasse `blocked` jusqu'à fermeture des témoins internes et portes externes :
+Réévaluation réconciliée (`A06-007` + `revue-18.md`, [`qualification/m2/exit.md`](../../qualification/m2/exit.md)) : **`4 passed, 33 partial, 2 not_run, 0 failed`** (`F003` `2/9/0`, `F011` `2/6/2`, `F012` `0/18/0`). Le clôturé historique `e4b6c702` (`34/39 passed`) provenait de l'ancien décompte `gen_m2_evidence.py` ; le jalon repasse `blocked` jusqu'à fermeture des témoins internes et portes externes :
 
 | Périmètre ouvert (`e39d2431`) | Prochain résultat observable | Blocage / Dépendance |
 | --- | --- | --- |
@@ -99,7 +99,7 @@ Sécurité, isolation `strict` Q-05 et adaptateur AI-Guard F017
 
 [Fiche](goals/g0007-m6/goal.md) · [Journal](goals/g0007-m6/journal.md)
 
-Socle F017/F018 intégré sur `e39d2431d29cef6ea9af8c72117d8875360a1044` (**`3 passed, 16 partial, 3 not_run, 0 failed`** dans [`qualification/m6/exit.md`](../../qualification/m6/exit.md)). Restent ouverts :
+Socle F017/F018 intégré et réconcilié selon `revue-18.md` (**`0 passed, 19 partial, 3 not_run, 0 failed`** dans [`qualification/m6/exit.md`](../../qualification/m6/exit.md)). Restent ouverts :
 
 | Porte / Périmètre | État | Prochaine action attendue |
 | --- | --- | --- |
@@ -114,7 +114,7 @@ Recette A–Z, F018 pannes/restauration, `unleash-update`, packaging macOS/Ubunt
 
 [Fiche](goals/g0008-m7/goal.md) · [Journal](goals/g0008-m7/journal.md)
 
-Socle V1 intégré sur `e39d2431d29cef6ea9af8c72117d8875360a1044` + Piste F (Docker **`1 893` + `46`** Rust, **`13/13` / `103/103`** Vitest, `cargo-deny check` `0`, `240/240` `/bin/sh -n` rc `0`) ; bilan consolidé dans [`qualification/m7/exit.md`](../../qualification/m7/exit.md#séparation-explicite-des-restes-à-faire-avant-release-v1).
+Socle V1 complété par `g0012-release-cicd` (`.github/workflows/release.yml` + `tools/release_bundle.py`) et [`g0013-v1-closure`](goals/g0013-v1-closure/goal.md) ; bilan consolidé des `240` preuves (`11 passed, 208 partial, 21 not_run, 0 failed`) dans [`qualification/m7/exit.md`](../../qualification/m7/exit.md#séparation-explicite-des-restes-à-faire-avant-release-v1).
 
 | Porte externe / Suite ouverte | Statut | Pièces attendues de Louis / OVPT |
 | --- | --- | --- |
@@ -131,5 +131,15 @@ Pistes A–F vérifiées sur `goal/g0011-v1-qualif/integration` (`e39d2431` pour
 | Étape | État | Action attendue |
 | --- | --- | --- |
 | Intégration `dev` & CI GitHub Actions | En attente | Vérification finale par ROOT, fusion `goal/g0011-v1-qualif/integration` -> `dev`, push `origin/dev`, observation verte des `5` jobs CI (dont `Rust (macos-latest)` et `cargo-deny`) et nettoyage des worktrees `g0011-*`. |
+
+### g0013-v1-closure — Clôture technique V1, polissage `revue-18.md` et réconciliation R7 — En cours
+
+[Fiche](goals/g0013-v1-closure/goal.md) · [Journal](goals/g0013-v1-closure/journal.md)
+
+Réconciliation `revue-18.md` + clôture technique `g0013-v1-closure` (`11 passed, 208 partial, 21 not_run, 0 failed`) dans [`qualification/m7/exit.md`](../../qualification/m7/exit.md#bilan-consolidé-des-240-preuves-qualificationevidenceev-json-e39d2431--réconciliation-revue-18md--g0013-v1-closure). Reste avant clôture du goal `g0013-v1-closure` :
+
+| Étape | État | Action attendue |
+| --- | --- | --- |
+| Validation combinée Lot 3 & intégration `dev` | En cours | Exécuter la passe combinée GUI + banc Docker Rust complet sur `task/g0013-v1-closure`, intégrer sur `dev`, pousser `origin/dev` et observer la CI multiplateforme verte. |
 
 ## Travaux à venir

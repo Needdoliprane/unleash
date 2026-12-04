@@ -1,7 +1,7 @@
 # g0003-m2 — Exécutions, modèles et processus
 
 - Statut : blocked
-- Réouvert le 4 décembre 2026 suite aux contre-audits sur `dev@b8b4fe98` (`A06-007`, `R7-002..012`) et aligné sur `goal/g0011-v1-qualif/integration@e39d2431d29cef6ea9af8c72117d8875360a1044` ; rapport [`qualification/m2/exit.md`](../../../../qualification/m2/exit.md) (**`8 passed, 29 partial, 2 not_run, 0 failed`** sur `39` preuves `EV-*`, remplaçant la clôture historique `34/39` sur `e4b6c702`) ; CI `macos-latest` sur `e39d2431` attendue après push.
+- Réouvert le 4 décembre 2026 suite aux contre-audits sur `dev@b8b4fe98` (`A06-007`, `R7-002..012`) puis réconcilié selon `revue-18.md` sur `g0013-v1-closure` ; rapport [`qualification/m2/exit.md`](../../../../qualification/m2/exit.md) (**`4 passed, 33 partial, 2 not_run, 0 failed`** sur `39` preuves `EV-*`, remplaçant la clôture historique `34/39` sur `e4b6c702`) ; CI `macos-latest` attendue après push.
 - Rattaché au programme `g0000-v1` et au Goal Codex existant `01a1eeb2-a996-7291-9f6d-1e99f6534683`
 - Branche : `goal/g0003-m2@c2d1107`, préparation issue de `dev@ab2b7ba`, socle historique `dev@8598866` intégré en `cdb16bd`
 - Options : merge=oui, dry-run=non
@@ -45,7 +45,7 @@ Le Store a un seul écrivain par phase. Les connexions F011 et F012 au daemon se
 
 ### Actions de clôture ouvertes
 
-Réévaluation sur `e39d2431d29cef6ea9af8c72117d8875360a1044` (`A06-007`, [`qualification/m2/exit.md`](../../../../qualification/m2/exit.md)) : **`8 passed, 29 partial, 2 not_run, 0 failed`** (`F003` `3/8/0`, `F011` `2/6/2`, `F012` `3/15/0`). Le clôturé historique `e4b6c702` (`34/39 passed`) provenait de l'ancien décompte `gen_m2_evidence.py` ; le jalon repasse `blocked` jusqu'à fermeture des témoins internes et portes externes :
+Réévaluation réconciliée (`A06-007` + `revue-18.md`, [`qualification/m2/exit.md`](../../../../qualification/m2/exit.md)) : **`4 passed, 33 partial, 2 not_run, 0 failed`** (`F003` `2/9/0`, `F011` `2/6/2`, `F012` `0/18/0`). Le clôturé historique `e4b6c702` (`34/39 passed`) provenait de l'ancien décompte `gen_m2_evidence.py` ; le jalon repasse `blocked` jusqu'à fermeture des témoins internes et portes externes :
 
 | Périmètre ouvert (`e39d2431`) | Prochain résultat observable | Blocage / Dépendance |
 | --- | --- | --- |

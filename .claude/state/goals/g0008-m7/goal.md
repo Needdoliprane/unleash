@@ -12,12 +12,12 @@ Livrer le pipeline d'updater signé `unleash-update` (`Q-16`, `ADR-14`, `UPD-001
 
 - [x] `unleash-update` (Ed25519/JCS RFC 8785, rollback post-swap CLI & GUI Piste B `UPD-001/002`, orphelins), `GuiUpdaterPolicy::from_compile_time_env` (`SEC-006`), `unleash update` CLI, et `unleash-aifm-bootstrap` Tranches 1 & 2 (`g0010` + Piste C, invariant standalone vérifié).
 - [x] `deny.toml` (`unmaintained = "workspace"`, `cargo-deny check` code `0`), `.github/workflows/ci.yml` (`11` `uses:` SHA-40 + `4` `persist-credentials: false` + `format:check` + `--skip ::track_b_process_host_driver` alignés avec `gates.sh`), SBOM CycloneDX 1.5, `THIRD-PARTY-LICENSES`, `tools/source-package.py` et `release-package.yml` SHA-40 fail-closed.
-- [x] Preuves réconciliées clause par clause sur `e39d2431` (`18 passed, 201 partial, 21 not_run, 0 failed = 240`, `240/240` commandes valides `/bin/sh -n` `R7-001`, `0` témoin manquant ou `macos`, `gen_m2_evidence.py` durci `A06-015`), rapports `qualification/m2..m7/exit.md` et `RETEX-018` alignés, `validate.py` (`0 errors, 0 warnings`).
+- [x] Preuves réconciliées clause par clause (`e39d2431` + `revue-18.md` sur `g0013-v1-closure` : `11 passed, 208 partial, 21 not_run, 0 failed = 240`, `240/240` commandes valides `/bin/sh -n` `R7-001`, `0` témoin manquant ou `macos`, `gen_m2_evidence.py` durci `A06-015`), rapports `qualification/m2..m7/exit.md` et `RETEX-018` alignés, `validate.py` (`0 errors, 0 warnings`).
 - [ ] Portes externes de release V1 (`EXT-GUARD`, `EXT-DOC`, `EXT-LINUX-ISOLATION`, `EXT-MYSQL`, `EXT-OS`, `EXT-DIST`, `EXT-OSS`, `EXT-BROWSER`, **`EXT-MODEL` incluant `EXT-LIVE` `R7-007`**, `EXT-MODEL-LOCAL`, `GATE-GUIDED`), `21` `EV-*` `not_run` + sous-clauses `partial`, et relance CI `dev` (`Rust (macos-latest)` & `cargo-deny`).
 
 ## Actions de clôture ouvertes
 
-Socle V1 intégré sur `e39d2431d29cef6ea9af8c72117d8875360a1044` + Piste F (Docker **`1 893` + `46`** Rust, **`13/13` / `103/103`** Vitest, `cargo-deny check` `0`, `240/240` `/bin/sh -n` rc `0`) ; bilan consolidé dans [`qualification/m7/exit.md`](../../../../qualification/m7/exit.md#séparation-explicite-des-restes-à-faire-avant-release-v1).
+Socle V1 complété par `g0012-release-cicd` (`.github/workflows/release.yml` + `tools/release_bundle.py`) et [`g0013-v1-closure`](../g0013-v1-closure/goal.md) ; bilan consolidé des `240` preuves (`11 passed, 208 partial, 21 not_run, 0 failed`) dans [`qualification/m7/exit.md`](../../../../qualification/m7/exit.md#séparation-explicite-des-restes-à-faire-avant-release-v1).
 
 | Porte externe / Suite ouverte | Statut | Pièces attendues de Louis / OVPT |
 | --- | --- | --- |

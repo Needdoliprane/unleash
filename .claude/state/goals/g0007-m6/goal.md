@@ -10,13 +10,13 @@ Livrer F017 complet (broker, confinement `strict` Q-05, hygiène secrets `INV-05
 
 ## Critères de sortie
 
-- [x] `F017` interne : `2 passed, 10 partial, 0 not_run` sur `e39d2431` — broker, isolation Linux `bwrap`/`seccomp` (`t_audit_w3a_strict_isolation` + Piste B bootstrap scrub), `HttpGuardAdapter` HMAC + mTLS réel (`track_b_priv003_*`), rédaction `30` formes d'args SQLite & `argv` (`track_b_priv001_*`, `track_b_a02_102_*`), TTL `secret_bridge` (`t_priv_002_*`), révocation/expiration atomique (`track_b_a04_*`, `store_a04_*`), enum fermé AIFM (`R7-011`) et rattachement `T-F017-013 -> EV-F017-007` (`R7-008`).
-- [x] `F018` interne : `1 passed, 6 partial, 3 not_run` sur `e39d2431` — drainage workers, rotation `FUN-010`, barrière `W1-R`, reprise Piste A (`t_a01_103_*`, `t_g0011_corrupt_ledger_*`), et garde GUI restauration (`qualifTrackD::GUI-003`).
-- [ ] Portes externes `EXT-LINUX-ISOLATION`, `EXT-GUARD`, `EXT-OS` (`macos-latest` sur `e39d2431`, dialogue natif GUI, trousseau déverrouillé, `launchd`/`systemd --user`, `EV-F018-003,008`), plus scénario interne `EV-F018-006` (`R7-006`) et sous-clauses `EV-F017-004/006/007` & `EV-F018-001/002/007/009`.
+- [x] `F017` interne : `0 passed, 12 partial, 0 not_run` (après réconciliation `revue-18.md` sur `EV-F017-001, 002`) — broker, isolation Linux `bwrap`/`seccomp` (`t_audit_w3a_strict_isolation` + Piste B bootstrap scrub), `HttpGuardAdapter` HMAC + mTLS réel (`track_b_priv003_*`), rédaction `30` formes d'args SQLite & `argv` (`track_b_priv001_*`, `track_b_a02_102_*`), TTL `secret_bridge` (`t_priv_002_*`), révocation/expiration atomique (`track_b_a04_*`, `store_a04_*` + `HostDropGuard` `FIXTURE-001`), enum fermé AIFM (`R7-011`) et rattachement `T-F017-013 -> EV-F017-007` (`R7-008`).
+- [x] `F018` interne : `0 passed, 7 partial, 3 not_run` (après réconciliation `revue-18.md` sur `EV-F018-004`) — drainage workers, rotation `FUN-010`, barrière `W1-R`, reprise Piste A (`t_a01_103_*`, `t_g0011_corrupt_ledger_*`), et garde GUI restauration (`qualifTrackD`).
+- [ ] Portes externes `EXT-LINUX-ISOLATION`, `EXT-GUARD` (`GUARD-001` inclus sous mandat complet AI-Guard), `EXT-OS` (`macos-latest`, dialogue natif GUI, trousseau déverrouillé, `launchd`/`systemd --user`, `EV-F018-003,008`), plus scénario interne `EV-F018-006` (`R7-006`) et sous-clauses `EV-F017-001/002/004/006/007` & `EV-F018-001/002/004/007/009`.
 
 ## Actions de clôture ouvertes
 
-Socle F017/F018 intégré sur `e39d2431d29cef6ea9af8c72117d8875360a1044` (**`3 passed, 16 partial, 3 not_run, 0 failed`** dans [`qualification/m6/exit.md`](../../../../qualification/m6/exit.md)). Restent ouverts :
+Socle F017/F018 intégré et réconcilié selon `revue-18.md` (**`0 passed, 19 partial, 3 not_run, 0 failed`** dans [`qualification/m6/exit.md`](../../../../qualification/m6/exit.md)). Restent ouverts :
 
 | Porte / Périmètre | État | Prochaine action attendue |
 | --- | --- | --- |
