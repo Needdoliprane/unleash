@@ -564,6 +564,7 @@ fn assert_idempotency_conflict<T: std::fmt::Debug>(res: Result<T, ClientError>) 
     }
 }
 
+// T-F001-005: inspect receipts and durable effects from concurrent clients.
 #[tokio::test]
 async fn concurrent_clients_replay_or_reject_the_same_command_id() {
     let mut h = DaemonHarness::start("3ba-parallel-receipt").await;

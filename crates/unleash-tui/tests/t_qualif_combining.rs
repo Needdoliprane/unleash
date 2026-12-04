@@ -63,6 +63,7 @@ fn editor_backspace_deletes_the_combined_grapheme_not_the_next_character() {
     assert_eq!(editor.text(), "X");
 }
 
+// T-F015-013: exercise multiline paste with wide and combining Unicode characters.
 #[test]
 fn t_f015_csv_cell_paste_round_trips_newlines_in_uploaded_csv() {
     let project = ProjectId::from_uuid(Uuid::from_u128(1));
@@ -84,6 +85,7 @@ fn t_f015_csv_cell_paste_round_trips_newlines_in_uploaded_csv() {
     );
 }
 
+// T-F015-013: the path prompt keeps the single-line paste behavior.
 #[test]
 fn t_f015_csv_path_paste_keeps_path_prompt_single_line() {
     let mut csv = CsvRepairModalState::open_path_prompt(None, "", None);
