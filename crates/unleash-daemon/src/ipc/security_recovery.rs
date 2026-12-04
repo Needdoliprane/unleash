@@ -28,8 +28,8 @@ use unleash_protocol::dto::{
     SetSecretReferencePayload, SuspendSubjectPayload, ValidateBackupPayload,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, QueryEnvelope,
-    QueryResponse, ReasonCode, ReceiptState, RetryClass, canonical_sha256,
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, MAX_FRAME_BYTES,
+    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass, canonical_sha256,
     compute_command_digest_v2,
 };
 use unleash_store::decisions::{DeclassificationVerdict, RecordDeclassificationDecisionRequest};
@@ -45,6 +45,7 @@ use unleash_store::{
     CommandMutation, ExecutorInventoryItem, ExecutorNeutralizer, ReceiptInspectionOutcome,
     ReconcileOutcome, RestoreBackupRequest, SecretReferenceInput, SnapshotProjection, StoreConfig,
     StoreError, SubjectKind, UnleashStore, ValidateBackupReport, WriteCriticality,
+    bound_recovery_report_to_budget, encoded_json_bytes,
 };
 use uuid::Uuid;
 
@@ -292,10 +293,21 @@ async fn query_security_or_recovery_projection(
             })?
         }
         "InspectRecovery" => {
+            let req_id = query.request_id;
             tokio::task::spawn_blocking(move || -> Result<(Value, EventCursor), IpcError> {
-                let snapshot = store
+                let mut snapshot = store
                     .inspect_recovery_snapshot()
                     .map_err(|e| store_error_to_ipc_error(&e, None))?;
+                let cursor = snapshot.cursor;
+                bound_recovery_report_to_budget(&mut snapshot.value, MAX_FRAME_BYTES, |report| {
+                    let response = QueryResponse {
+                        request_id: req_id,
+                        watermark: Some(cursor),
+                        result: serde_json::to_value(report)?,
+                    };
+                    encoded_json_bytes(&response)
+                })
+                .map_err(|e| store_error_to_ipc_error(&e, None))?;
                 projection_response(snapshot)
             })
             .await

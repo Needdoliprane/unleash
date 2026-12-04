@@ -902,6 +902,11 @@ impl TerminalsState {
             self.recovery_notes
                 .push(format!("Scopes gelés : {}", frozen.len()));
         }
+        if let Some(warning) = result.get("truncation_warning").and_then(Value::as_str)
+            && !warning.trim().is_empty()
+        {
+            self.recovery_notes.push(sanitize_single_line(warning));
+        }
     }
 
     fn project_terminal_metadata(&mut self, value: Option<&Value>) {

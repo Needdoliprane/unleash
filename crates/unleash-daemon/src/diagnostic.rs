@@ -407,13 +407,26 @@ async fn serve(
             })
             .await;
             match report {
-                Ok(Ok(report))
+                Ok(Ok(mut report))
                     if report.storage_corrupt
                         && report.active_authority_generation.is_none()
                         && report.active_stream_id.is_none() =>
                 {
+                    let req_id = query.request_id;
+                    let _ = unleash_store::bound_recovery_report_to_budget(
+                        &mut report,
+                        MAX_FRAME_BYTES,
+                        |bounded| {
+                            let probe = QueryResponse {
+                                request_id: req_id,
+                                watermark: None,
+                                result: serde_json::json!({"report": bounded, "inventory_coverage": "unknown"}),
+                            };
+                            unleash_store::encoded_json_bytes(&probe)
+                        },
+                    );
                     let response = QueryResponse {
-                        request_id: query.request_id,
+                        request_id: req_id,
                         watermark: None,
                         result: serde_json::json!({"report": report, "inventory_coverage": "unknown"}),
                     };

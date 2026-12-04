@@ -239,3 +239,224 @@ async fn projections_share_watermark_and_reject_unknown_payload_and_unauthorized
     let _ = Map::<String, Value>::new();
     handle.shutdown_graceful("test").await.unwrap();
 }
+
+#[tokio::test]
+async fn q14_inspect_recovery_4096_capsule_actions_fits_ipc_frame_without_disconnect() {
+    use std::os::unix::fs::PermissionsExt;
+    use unleash_domain::{
+        ActionId, AuthorityGeneration, BackupId, DaemonEpoch, Fence, RestoreId, Sequence,
+        Sha256Digest, StreamId, TimestampMs,
+    };
+    use unleash_protocol::MAX_FRAME_BYTES;
+    use unleash_store::{
+        CapsuleActionDelta, CapsuleCoverage, CapsuleDispatchDelta, RestoreCapsule, StoreConfig,
+        UnleashStore, WriteCriticality,
+    };
+
+    let rdv = local_test_dir("q14-rec-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("q14-rec-data").unwrap();
+
+    // Seed 1 active ledger unknown action + 1 capsule containing 4 096 actions & 12 288 dispatches
+    let payload_hash = Sha256Digest::from_bytes(b"q14-4096-recovery-payload");
+    let ph_str = payload_hash.as_prefixed_str();
+    let active_aid = ActionId::from_u128(0x6ea0_0001);
+    let mut actions = Vec::with_capacity(4096);
+    let mut dispatches = Vec::with_capacity(4096 * 3);
+    for idx in 0_u128..4096 {
+        let aid = ActionId::from_u128((0x6ea1 << 96) | (100 + idx));
+        actions.push(CapsuleActionDelta {
+            source_state: Some(String::from("dispatching")),
+            run_id: None,
+            invocation_id: None,
+            project_id: None,
+            payload_hash: Some(payload_hash),
+            source_revision: 5,
+            action_id: aid,
+            scope_id: String::from("audit"),
+            state: String::from("outcome_unknown"),
+            reconcile_strategy: String::from("observe_then_decide"),
+            settled_micros: None,
+            reserved_unknown_micros: None,
+            account_id: None,
+        });
+        for (ordinal, label) in [(9, "first-nine"), (7, "seven"), (9, "last-nine")] {
+            dispatches.push(CapsuleDispatchDelta {
+                dispatch_id: format!("{label}-{idx}"),
+                action_id: aid,
+                ordinal,
+                adapter_id: String::from("audit-fixture"),
+                request_hash: payload_hash,
+                provider_request_id: None,
+                started_at_ms: TimestampMs::new(1),
+                ended_at_ms: None,
+                transport_state: String::from("unknown"),
+                receipt_hash: (label == "last-nine").then_some(payload_hash),
+            });
+        }
+    }
+
+    let restore_id = RestoreId::from_u128(0x6ea1_0001);
+    let rcpt_id = unleash_domain::ReceiptId::from_u128(0x6ea1_0002);
+    let backup_id = BackupId::from_u128(0x6ea1_0003);
+    let src_auth = AuthorityGeneration::from_u128(0x6ea1_0004);
+    let capsule = RestoreCapsule {
+        restore_id,
+        command_receipt_id: rcpt_id,
+        backup_id,
+        source_authority_generation: src_auth,
+        snapshot_stream_id: StreamId::from_u128(0x6ea1_0005),
+        snapshot_sequence: Sequence::new(0),
+        coverage: CapsuleCoverage::Complete,
+        affected_scopes: vec![String::from("audit")],
+        actions,
+        dispatches,
+        tombstones: Vec::new(),
+        manifest_entries: Vec::new(),
+        budget_reservations: Vec::new(),
+        receipts: Vec::new(),
+        inbox_consumptions: Vec::new(),
+        sealed_at_ms: TimestampMs::new(100),
+    };
+    let cap_bytes = serde_json::to_vec(&capsule).unwrap();
+    let cap_digest = Sha256Digest::from_bytes(&cap_bytes);
+
+    let data_path = data.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let store_cfg = StoreConfig::new(&data_path);
+        let store = UnleashStore::open(store_cfg.clone()).unwrap();
+        store
+            .register_principal("p-q14", "user", "user:q14")
+            .unwrap();
+        let tgt_auth = store.active_authority_generation().unwrap();
+        std::fs::create_dir_all(&store_cfg.artifacts_dir).unwrap();
+        let cap_name = "q14-capsule-4096.json";
+        std::fs::write(store_cfg.artifacts_dir.join(cap_name), &cap_bytes).unwrap();
+        let cap_len = i64::try_from(cap_bytes.len()).unwrap();
+        let cap_hash_s = cap_digest.as_prefixed_str();
+        let active_aid_s = active_aid.to_string();
+        let auth_s = tgt_auth.to_string();
+        let epoch_i = i64::try_from(DaemonEpoch::new(1).as_u64()).unwrap();
+        let fence_i = i64::try_from(Fence::new(1).as_u64()).unwrap();
+        let rid_s = restore_id.to_string();
+        let rcpt_s = rcpt_id.to_string();
+        let bid_s = backup_id.to_string();
+        let src_auth_s = src_auth.to_string();
+
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                tx.execute(
+                    "INSERT INTO actions(
+                        action_id, origin_kind, control_principal_id, action_type, payload_hash,
+                        policy_revision, authority_generation, daemon_epoch, fence,
+                        state, reconcile_strategy, revision, created_at_ms, updated_at_ms
+                     ) VALUES(
+                        ?1, 'control_plane', 'p-q14', 'webhook', ?2,
+                        1, ?3, ?4, ?5, 'outcome_unknown', 'observe_then_decide', 1, ?6, ?6
+                     )",
+                    rusqlite::params![active_aid_s, ph_str, auth_s, epoch_i, fence_i, now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO object_records(
+                        object_hash, object_generation, relative_path, byte_length,
+                        media_type, state, created_at_ms
+                     ) VALUES(?1, 1, ?2, ?3, 'application/json', 'live', ?4)",
+                    rusqlite::params![cap_hash_s, cap_name, cap_len, now.as_i64()],
+                )?;
+                tx.execute(
+                    "INSERT INTO restore_imports(
+                        restore_id, command_receipt_id, backup_id,
+                        source_authority_generation, target_authority_generation,
+                        capsule_object_hash, coverage, state, frozen_scopes_json, revision
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'complete', 'activated', '[]', 1)",
+                    rusqlite::params![rid_s, rcpt_s, bid_s, src_auth_s, auth_s, cap_hash_s],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+
+    let cfg = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(cfg).await.unwrap() else {
+        panic!("daemon attendu démarré");
+    };
+
+    let mut client = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "q14-test",
+    ))
+    .await
+    .unwrap();
+
+    let resp = client
+        .query(&query("InspectRecovery", None, json!({})))
+        .await
+        .expect("InspectRecovery ne doit jamais couper l'IPC pour 4 096 actions");
+    let frame_bytes = serde_json::to_vec(&resp).unwrap().len();
+    assert!(
+        frame_bytes <= MAX_FRAME_BYTES,
+        "la trame QueryResponse ({frame_bytes}) dépasse MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
+    );
+    assert!(
+        resp.result["truncation_warning"].as_str().is_some(),
+        "un avertissement explicite truncation_warning est attendu"
+    );
+    let imports = resp.result["restore_imports"].as_array().unwrap();
+    assert_eq!(imports.len(), 1);
+    assert!(imports[0]["capsule_error"].is_null());
+    assert_eq!(
+        imports[0]["capsule_object_hash"],
+        cap_digest.as_prefixed_str()
+    );
+
+    let items = resp.result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4097);
+    assert_eq!(items[0]["action_id"], active_aid.to_string());
+    assert_eq!(
+        items[1]["action_id"],
+        ActionId::from_u128((0x6ea1 << 96) | 0x0064).to_string()
+    );
+    assert_eq!(
+        items[4096]["action_id"],
+        ActionId::from_u128((0x6ea1 << 96) | 0x1063).to_string()
+    );
+
+    // La connexion client reste vivante et saine après InspectRecovery dense.
+    let health = client
+        .query(&query("GetHealth", None, json!({})))
+        .await
+        .expect("client encore connecté après InspectRecovery");
+    assert!(health.result.is_object());
+
+    // La commande CLI réelle `unleash --json recovery` sort avec code 0 et JSON valide.
+    let socket = handle.socket_path().to_path_buf();
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_unleashd")).with_file_name("unleash");
+    let cli_rec = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(binary)
+            .arg("--socket")
+            .arg(socket)
+            .args(["--json", "recovery"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        cli_rec.status.success(),
+        "CLI recovery failed ({:?}): {}",
+        cli_rec.status,
+        String::from_utf8_lossy(&cli_rec.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli_rec.stdout).unwrap();
+    assert_eq!(cli_json["result"]["items"].as_array().unwrap().len(), 4097);
+
+    handle.shutdown_graceful("q14 done").await.unwrap();
+}

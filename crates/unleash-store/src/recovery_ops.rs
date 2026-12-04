@@ -312,6 +312,9 @@ pub struct RecoveryReport {
     pub blocked_runs: Vec<RunId>,
     /// Éléments d'actions inventoriés.
     pub items: Vec<RecoveryItem>,
+    /// Avertissement explicite lorsque des données brutes ou historiques sont tronquées pour le budget trame IPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_warning: Option<String>,
 }
 
 pub(crate) fn parse_action_state(raw: &str) -> Result<ActionState, StoreError> {
@@ -1600,7 +1603,253 @@ pub(crate) fn inspect_recovery_conn(
         frozen_scopes,
         blocked_runs,
         items,
+        truncation_warning: None,
     })
+}
+
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Calcule la taille exacte en octets de la sérialisation JSON compacte sans allouer de tampon.
+///
+/// # Errors
+/// Retourne [`StoreError`] si la sérialisation échoue.
+pub fn encoded_json_bytes<T: Serialize>(value: &T) -> Result<usize, StoreError> {
+    let mut counter = JsonByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+const fn recovery_item_priority(item: &RecoveryItem) -> u8 {
+    let in_active = match &item.provenance {
+        None => true,
+        Some(prov) => prov.present_in_active_ledger,
+    };
+    let actionable_or_unknown = !item.allowed_operations.is_empty()
+        || !matches!(
+            item.state,
+            ActionState::Denied
+                | ActionState::ObservedSuccess
+                | ActionState::ObservedFailure
+                | ActionState::Cancelled
+        );
+    match (in_active, actionable_or_unknown) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+fn format_truncation_warning(
+    elided_capsules: usize,
+    omitted_items: usize,
+    omitted_manifests: usize,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if elided_capsules > 0 {
+        parts.push(format!(
+            "{elided_capsules} payload(s) bruts de capsule omis (capsule_object_hash conservé)"
+        ));
+    }
+    if omitted_items > 0 {
+        parts.push(format!(
+            "{omitted_items} item(s) historiques/secondaires omis (items actifs/inconnus conservés en priorité)"
+        ));
+    }
+    if omitted_manifests > 0 {
+        parts.push(format!(
+            "{omitted_manifests} entrée(s) de manifeste importées anciennes omises"
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "InspectRecovery tronqué pour respecter le budget de trame IPC : {}",
+            parts.join(" ; ")
+        ))
+    }
+}
+
+fn filter_items_by_rank(
+    original: &[RecoveryItem],
+    ranked: &[(u8, usize)],
+    keep_count: usize,
+) -> Vec<RecoveryItem> {
+    let mut keep = vec![false; original.len()];
+    for &(_, idx) in ranked.iter().take(keep_count) {
+        if let Some(slot) = keep.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    original
+        .iter()
+        .zip(keep)
+        .filter(|&(_, kept)| kept)
+        .map(|(item, _)| item.clone())
+        .collect()
+}
+
+fn trim_items_to_budget<F>(
+    report: &mut RecoveryReport,
+    max_bytes: usize,
+    elided_capsules: usize,
+    measure_bytes: &mut F,
+) -> Result<usize, StoreError>
+where
+    F: FnMut(&RecoveryReport) -> Result<usize, StoreError>,
+{
+    let original = std::mem::take(&mut report.items);
+    let total = original.len();
+    if total == 0 {
+        return Ok(0);
+    }
+    let mut ranked: Vec<(u8, usize)> = original
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| (recovery_item_priority(item), idx))
+        .collect();
+    ranked.sort_unstable();
+
+    let mut lo = 0_usize;
+    let mut hi = total;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        report.items = filter_items_by_rank(&original, &ranked, mid);
+        report.truncation_warning = format_truncation_warning(elided_capsules, total - mid, 0);
+        if measure_bytes(report)? <= max_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    report.items = filter_items_by_rank(&original, &ranked, lo);
+    let omitted = total.saturating_sub(lo);
+    report.truncation_warning = format_truncation_warning(elided_capsules, omitted, 0);
+    Ok(omitted)
+}
+
+fn keep_newest_manifests(
+    report: &mut RecoveryReport,
+    originals: &[Vec<MaintenanceManifestEntry>],
+    keep_total: usize,
+) {
+    let mut remaining = keep_total;
+    for (import, src) in report
+        .restore_imports
+        .iter_mut()
+        .rev()
+        .zip(originals.iter().rev())
+    {
+        let take = src.len().min(remaining);
+        let start = src.len().saturating_sub(take);
+        import.imported_manifest_entries = src.get(start..).unwrap_or_default().to_vec();
+        remaining = remaining.saturating_sub(take);
+    }
+}
+
+fn trim_manifests_to_budget<F>(
+    report: &mut RecoveryReport,
+    max_bytes: usize,
+    elided_capsules: usize,
+    omitted_items: usize,
+    measure_bytes: &mut F,
+) -> Result<(), StoreError>
+where
+    F: FnMut(&RecoveryReport) -> Result<usize, StoreError>,
+{
+    let originals: Vec<Vec<MaintenanceManifestEntry>> = report
+        .restore_imports
+        .iter()
+        .map(|imp| imp.imported_manifest_entries.clone())
+        .collect();
+    let total: usize = originals.iter().map(Vec::len).sum();
+    if total == 0 {
+        return Ok(());
+    }
+    let mut lo = 0_usize;
+    let mut hi = total;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        keep_newest_manifests(report, &originals, mid);
+        report.truncation_warning =
+            format_truncation_warning(elided_capsules, omitted_items, total - mid);
+        if measure_bytes(report)? <= max_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    keep_newest_manifests(report, &originals, lo);
+    report.truncation_warning =
+        format_truncation_warning(elided_capsules, omitted_items, total.saturating_sub(lo));
+    Ok(())
+}
+
+/// Borne un [`RecoveryReport`] pour que la réponse mesurée par `measure_bytes` reste sous `max_bytes`.
+///
+/// Élision par paliers dans l'ordre suivant :
+/// 1. Omit `restore_imports[i].capsule` tout en conservant `capsule_object_hash` et tous les `items`.
+/// 2. Si nécessaire, filtre les `items` historiques/terminaux en conservant prioritairement les items
+///    actifs et non terminaux/inconnus dans leur ordre relatif déterministe.
+/// 3. En dernier recours, élague les plus anciennes `imported_manifest_entries`.
+///
+/// Renseigne [`RecoveryReport::truncation_warning`] dès qu'une élision a eu lieu.
+///
+/// # Errors
+/// Retourne [`StoreError`] si `measure_bytes` échoue.
+pub fn bound_recovery_report_to_budget<F>(
+    report: &mut RecoveryReport,
+    max_bytes: usize,
+    mut measure_bytes: F,
+) -> Result<(), StoreError>
+where
+    F: FnMut(&RecoveryReport) -> Result<usize, StoreError>,
+{
+    if measure_bytes(report)? <= max_bytes {
+        return Ok(());
+    }
+
+    let mut elided_capsules = 0_usize;
+    for import in &mut report.restore_imports {
+        if import.capsule.take().is_some() {
+            elided_capsules = elided_capsules.saturating_add(1);
+        }
+    }
+    if elided_capsules > 0 {
+        report.truncation_warning = format_truncation_warning(elided_capsules, 0, 0);
+        if measure_bytes(report)? <= max_bytes {
+            return Ok(());
+        }
+    }
+
+    let omitted_items = if report.items.is_empty() {
+        0
+    } else {
+        trim_items_to_budget(report, max_bytes, elided_capsules, &mut measure_bytes)?
+    };
+    if measure_bytes(report)? <= max_bytes {
+        return Ok(());
+    }
+
+    trim_manifests_to_budget(
+        report,
+        max_bytes,
+        elided_capsules,
+        omitted_items,
+        &mut measure_bytes,
+    )
 }
 
 /// Inspecte la récupération sans supposer la base ouvrable en écriture (`InspectRecovery` offline).
@@ -1638,6 +1887,7 @@ pub(crate) fn inspect_recovery_offline_cfg(
         frozen_scopes: vec![],
         blocked_runs: vec![],
         items: vec![],
+        truncation_warning: None,
     })
 }
 
@@ -1909,5 +2159,107 @@ mod tests {
                 .expect("active provenance")
                 .present_in_active_ledger
         );
+    }
+
+    fn dummy_recovery_item(
+        id_seed: u128,
+        present_in_active_ledger: bool,
+        state: ActionState,
+        allowed_operations: Vec<String>,
+    ) -> RecoveryItem {
+        let provenance = if present_in_active_ledger {
+            None
+        } else {
+            Some(RecoveryActionProvenance {
+                restore_id: RestoreId::from_u128(0x14_0001),
+                capsule_object_hash: Sha256Digest::from_bytes(b"q14-cap"),
+                source_authority_generation: AuthorityGeneration::from_u128(0x14_0002),
+                present_in_active_ledger: false,
+            })
+        };
+        RecoveryItem {
+            provenance,
+            action_id: ActionId::from_u128(id_seed),
+            run_id: None,
+            invocation_id: None,
+            project_id: None,
+            scope_key: Some(String::from("global")),
+            state,
+            classification: RecoveryClassification::Unknown,
+            reconcile_strategy: String::from("observe_then_decide"),
+            reconciliation_status: None,
+            disposition: None,
+            disposition_reason: None,
+            approval_scope: None,
+            payload_hash: Sha256Digest::from_bytes(b"q14-item"),
+            last_dispatch_id: None,
+            last_receipt_hash: None,
+            reason: String::from("q14-test"),
+            allowed_operations,
+            revision: Revision::new(1),
+        }
+    }
+
+    #[test]
+    fn q14_bound_recovery_report_prioritizes_active_unknown_and_preserves_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = StoreConfig::new(dir.path());
+        let store = UnleashStore::open(cfg.clone()).expect("open store");
+        let tgt_auth = store.active_authority_generation().expect("auth gen");
+        let cap = build_test_capsule(
+            0x1410_0000,
+            &[ActionId::from_u128(0x14_0100)],
+            Sha256Digest::from_bytes(b"q14-cap"),
+        );
+        let cap_hash = seed_capsule_import(&store, &cfg, tgt_auth, "cap-q14.json", &cap);
+        let mut report = store.inspect_recovery().expect("inspect recovery");
+
+        let hist_term = dummy_recovery_item(0x14_0010, false, ActionState::ObservedSuccess, vec![]);
+        let active_unknown = dummy_recovery_item(
+            0x14_0011,
+            true,
+            ActionState::OutcomeUnknown,
+            vec![String::from("ResolveActionOutcome")],
+        );
+        let hist_unknown =
+            dummy_recovery_item(0x14_0012, false, ActionState::OutcomeUnknown, vec![]);
+        let active_term =
+            dummy_recovery_item(0x14_0013, true, ActionState::ObservedSuccess, vec![]);
+        report.items = vec![hist_term, active_unknown, hist_unknown, active_term];
+
+        let mut two_item_report = report.clone();
+        if let Some(first_imp) = two_item_report.restore_imports.first_mut() {
+            first_imp.capsule = None;
+        }
+        two_item_report.items = vec![
+            dummy_recovery_item(
+                0x14_0011,
+                true,
+                ActionState::OutcomeUnknown,
+                vec![String::from("ResolveActionOutcome")],
+            ),
+            dummy_recovery_item(0x14_0013, true, ActionState::ObservedSuccess, vec![]),
+        ];
+        two_item_report.truncation_warning = format_truncation_warning(1, 2, 0);
+        let tight_budget = encoded_json_bytes(&two_item_report).expect("encode 2-item budget");
+
+        bound_recovery_report_to_budget(&mut report, tight_budget, encoded_json_bytes)
+            .expect("bound budget");
+
+        let first_imp = report.restore_imports.first().expect("import present");
+        assert!(first_imp.capsule.is_none());
+        assert!(first_imp.capsule_error.is_none());
+        assert_eq!(first_imp.capsule_object_hash, cap_hash);
+        let ids: Vec<ActionId> = report.items.iter().map(|i| i.action_id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                ActionId::from_u128(0x14_0011),
+                ActionId::from_u128(0x14_0013),
+            ],
+            "les items actifs/inconnus doivent être conservés en priorité dans leur ordre d'origine"
+        );
+        assert!(report.truncation_warning.is_some());
+        assert!(encoded_json_bytes(&report).expect("encode bounded") <= tight_budget);
     }
 }

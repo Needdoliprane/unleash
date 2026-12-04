@@ -241,6 +241,7 @@ pub use recovery_ops::{
     ActionDispatchInput, ActionOutcomeDisposition, ApprovalDecision, ApprovalResolutionRecord,
     RecoveryActionProvenance, RecoveryItem, RecoveryReport, RecoveryScopeFreezeRecord,
     RestoreImportRecord, RestoreRequestRecord, ScopeFreezeDisposition,
+    bound_recovery_report_to_budget, encoded_json_bytes,
 };
 pub use restore::{
     CapsuleActionDelta, CapsuleBudgetDelta, CapsuleCoverage, CapsuleDispatchDelta,
