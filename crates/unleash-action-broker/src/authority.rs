@@ -288,7 +288,7 @@ impl EffectiveAuthority {
                             ),
                         });
                     }
-                    if !self.allowed_network_hosts.contains(host) {
+                    if !network_host_allowed(&self.allowed_network_hosts, host) {
                         return Err(ActionBrokerError::PolicyDenied {
                             reason: format!(
                                 "Hôte réseau '{host}' absent de la liste d'hôtes du mandat"
@@ -317,8 +317,29 @@ impl EffectiveAuthority {
     }
 }
 
+fn network_host_allowed(allowed: &BTreeSet<String>, host: &str) -> bool {
+    if allowed.contains(host) {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::Ipv6Addr>().is_ok()
+        && (allowed.contains(bare) || allowed.contains(&format!("[{bare}]")))
+}
+
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Calcule l'intersection stricte d'une pile ordonnée de couches d'autorité (`REQ-SEC-001`).
@@ -829,5 +850,99 @@ mod tests {
         assert_eq!(eff.max_scope_kind, ScopeKind::Repository);
         assert!(!eff.allow_delegation);
         assert!(!eff.allow_cross_repository);
+    }
+
+    #[test]
+    fn local_only_loopback_host_and_ipv6_brackets_enforce_strict_locality() {
+        for ok in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            assert!(is_loopback_host(ok), "attendu loopback pour '{ok}'");
+        }
+        for denied in [
+            "example.com",
+            "192.168.1.1",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "[localhost]",
+            "[127.0.0.1]",
+            "",
+        ] {
+            assert!(
+                !is_loopback_host(denied),
+                "attendu non-loopback pour '{denied}'"
+            );
+        }
+
+        let eff = compute_effective_authority(
+            None,
+            Revision::new(1),
+            Revision::new(1),
+            &[AuthorityLayer {
+                layer_name: String::from("local-only-net"),
+                allowed_effects: Some(BTreeSet::from([EffectsClass::NetworkEgress])),
+                denied_effects: BTreeSet::new(),
+                allowed_verbs: Some(BTreeSet::from([String::from("http.get")])),
+                denied_verbs: BTreeSet::new(),
+                allowed_roots: None,
+                allowed_network_hosts: Some(BTreeSet::from([
+                    String::from("localhost"),
+                    String::from("127.0.0.2"),
+                    String::from("::1"),
+                ])),
+                allowed_secret_refs: Some(BTreeSet::new()),
+                model_policy: ModelPolicy::Forbidden,
+                data_locality: DataLocality::LocalOnly,
+                isolation_mode: IsolationMode::Standard,
+                require_action_isolation: false,
+                max_scope_kind: ScopeKind::Global,
+                allow_delegation: false,
+                allow_cross_repository: false,
+            }],
+        );
+        let mk_intent = |host: &str| ActionIntent {
+            action_id: unleash_domain::ActionId::from_u128(1),
+            subject: crate::effects::ActionSubject::new_control_plane(
+                unleash_domain::ActorId::new("human:1").unwrap(),
+                String::from("cmd:1"),
+            )
+            .unwrap(),
+            project_id: None,
+            verb: String::from("http.get"),
+            resource_refs: vec![NormalizedResourceRef::NetworkEndpoint {
+                host: String::from(host),
+                port: Some(8443),
+                is_private_or_loopback: true,
+            }],
+            payload_digest: unleash_domain::Sha256Digest::from_bytes(b"p"),
+            reconcile_strategy: unleash_domain::ReconcileStrategy::LocalCompareAndSet,
+            effects_class: EffectsClass::NetworkEgress,
+            scope_revision: Revision::new(1),
+            policy_revision: Revision::new(1),
+            lineage_fence: unleash_domain::LineageFence::new(
+                unleash_domain::AuthorityGeneration::from_u128(1),
+                unleash_domain::DaemonEpoch::INITIAL,
+                unleash_domain::Fence::new(1),
+            ),
+            action_deadline: TimestampMs::new(1_800_000_000_000),
+            isolation_requirements: IsolationRequirements::standard_unconfined(),
+            secret_refs: Vec::new(),
+            provenance: ActionProvenance::EngineInternal,
+        };
+
+        let now = TimestampMs::new(1_767_225_600_000);
+        assert!(eff.check_intent(&mk_intent("::1"), now).is_ok());
+        assert!(eff.check_intent(&mk_intent("[::1]"), now).is_ok());
+        assert!(eff.check_intent(&mk_intent("127.0.0.2"), now).is_ok());
+        assert!(matches!(
+            eff.check_intent(&mk_intent("[2001:db8::1]"), now),
+            Err(ActionBrokerError::DataLocalityViolation { .. })
+        ));
     }
 }

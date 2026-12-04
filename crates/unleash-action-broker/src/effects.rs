@@ -633,10 +633,23 @@ impl NormalizedResourceRef {
         match self {
             Self::Path(p) => format!("path:{}", p.display()),
             Self::GitRef { repo, ref_name } => format!("git:{}:{ref_name}", repo.display()),
-            Self::NetworkEndpoint { host, port, .. } => match port {
-                Some(p) => format!("net:{host}:{p}"),
-                None => format!("net:{host}"),
-            },
+            Self::NetworkEndpoint { host, port, .. } => {
+                let bare = host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(host.as_str());
+                if bare.contains(':') {
+                    match port {
+                        Some(p) => format!("net:[{bare}]:{p}"),
+                        None => format!("net:[{bare}]"),
+                    }
+                } else {
+                    match port {
+                        Some(p) => format!("net:{bare}:{p}"),
+                        None => format!("net:{bare}"),
+                    }
+                }
+            }
             Self::ConnectorResource {
                 connector,
                 resource_id,
@@ -807,5 +820,45 @@ impl UnvalidatedActionIntent {
             secret_refs: self.secret_refs,
             provenance: self.provenance,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_endpoint_sanitized_label_brackets_ipv6_without_double_bracketing() {
+        let mk = |host: &str, port: Option<u16>| NormalizedResourceRef::NetworkEndpoint {
+            host: String::from(host),
+            port,
+            is_private_or_loopback: true,
+        };
+        assert_eq!(mk("::1", Some(8443)).as_sanitized_label(), "net:[::1]:8443");
+        assert_eq!(
+            mk("[::1]", Some(8443)).as_sanitized_label(),
+            "net:[::1]:8443"
+        );
+        assert_eq!(mk("::1", None).as_sanitized_label(), "net:[::1]");
+        assert_eq!(
+            mk("2001:db8::1", None).as_sanitized_label(),
+            "net:[2001:db8::1]"
+        );
+        assert_eq!(
+            mk("[2001:db8::1]", Some(443)).as_sanitized_label(),
+            "net:[2001:db8::1]:443"
+        );
+        assert_eq!(
+            mk("127.0.0.1", Some(8080)).as_sanitized_label(),
+            "net:127.0.0.1:8080"
+        );
+        assert_eq!(
+            mk("api.example.com", Some(443)).as_sanitized_label(),
+            "net:api.example.com:443"
+        );
+        assert_eq!(
+            mk("api.example.com", None).as_sanitized_label(),
+            "net:api.example.com"
+        );
     }
 }

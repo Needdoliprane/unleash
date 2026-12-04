@@ -35,6 +35,7 @@ use crate::wire::{
 
 const HEADER_CONTRACT_VERSION: &str = "x-unleash-guard-contract";
 const HEADER_REQUEST_ID: &str = "x-unleash-request-id";
+const HEADER_TIMEOUT_MS: &str = "x-unleash-timeout-ms";
 const MAX_OBSERVED_LEN: usize = 128;
 const MAX_AUDIT_REF_LEN: usize = 517;
 const DEFAULT_REVOCATION_ACTOR_ID: &str = "unleash-action-broker";
@@ -352,6 +353,9 @@ impl HttpGuardAdapter {
 
         let timeout = self.config.timeout();
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        if (100..=60_000).contains(&timeout_ms) {
+            req_builder = req_builder.header(HEADER_TIMEOUT_MS, timeout_ms.to_string());
+        }
         let max_bytes = self.config.max_response_bytes();
 
         let fut = async {

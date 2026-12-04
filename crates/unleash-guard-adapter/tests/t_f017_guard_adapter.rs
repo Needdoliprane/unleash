@@ -2454,3 +2454,223 @@ async fn t_lot3_phase2_approval_resolution_projection_priority_secret_and_confli
 
     Ok(())
 }
+
+#[tokio::test]
+async fn t_lot4_x_unleash_timeout_ms_header_emitted_in_bounds_and_omitted_below_100ms() -> TestResult
+{
+    let server = LoopbackGuardServer::start().await?;
+
+    // 1. Nominal (2 000 ms) : tous les endpoints émettent `x-unleash-timeout-ms: 2000`.
+    let adapter_2s = build_loopback_adapter(&server.base_url(), Duration::from_secs(2), 65_536);
+    let id_cursor = DeterministicIdGenerator::new(17_001);
+
+    let _rid_caps = id_cursor.new_uuid();
+    server.push_json(&sign_capabilities_payload(
+        vec![String::from(NONE_ACCEPTED_PROFILE_ID)],
+        false,
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
+    let _ = adapter_2s
+        .negotiate_capabilities(NegotiateCapabilitiesRequest {
+            supported_protocol_versions: vec![String::from(GUARD_PORT_PROTOCOL_VERSION)],
+            requested_mapping_profile: GuardMappingProfile::NoneAccepted,
+            requested_executor: ExecutorKind::Unleash,
+        })
+        .await?;
+    assert_eq!(
+        server
+            .last_captured()
+            .headers
+            .get("x-unleash-timeout-ms")
+            .map(String::as_str),
+        Some("2000")
+    );
+
+    let _rid_health = id_cursor.new_uuid();
+    server.push_json(&sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Healthy,
+        GUARD_PORT_PROTOCOL_VERSION,
+        "1",
+        1_767_225_600_000,
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
+    let _ = adapter_2s.check_health().await?;
+    assert_eq!(
+        server
+            .last_captured()
+            .headers
+            .get("x-unleash-timeout-ms")
+            .map(String::as_str),
+        Some("2000")
+    );
+
+    let rid_eval = id_cursor.new_uuid().to_string();
+    server.push_json(&sign_raw_evaluate_payload(
+        DEFAULT_CONTRACT_VERSION,
+        &rid_eval,
+        WireGuardDecision::Allow,
+        "eval-lot4-hdr",
+        "1",
+        "POLICY_ALLOW",
+        "ok",
+        None,
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
+    let _ = adapter_2s
+        .evaluate_action(&sample_broker_eval_request(800))
+        .await?;
+    assert_eq!(
+        server
+            .last_captured()
+            .headers
+            .get("x-unleash-timeout-ms")
+            .map(String::as_str),
+        Some("2000")
+    );
+
+    let rid_rev = id_cursor.new_uuid().to_string();
+    let mut rev_resp = WireRevocationResponse {
+        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+        request_id: rid_rev,
+        revocation_id: String::from("rev-lot4-hdr"),
+        remote_ref: String::from("aig-rev-lot4-hdr"),
+        status: String::from("revoked"),
+        subject_kind: String::from("agent"),
+        subject_key: TypedSubjectRef::Agent(AgentId::from_u128(1)).canonical_key(),
+        scope: String::from("global"),
+        project_id: None,
+        reason: String::from("hdr test"),
+        revision: 1,
+        revoked_at_ms: 1_767_225_601_000,
+        audit_ref: String::from("audit:default:seq:10"),
+        signature_sha256: None,
+    };
+    rev_resp.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;
+    server.push_json(&serde_json::to_string(&rev_resp)?);
+    let _ = adapter_2s
+        .revoke_subject(&GuardSubjectActionRequest {
+            subject_key: TypedSubjectRef::Agent(AgentId::from_u128(1)).canonical_key(),
+            project_id: None,
+            reason: String::from("hdr test"),
+            revision: Revision::new(1),
+            actor_id: Some(String::from("admin")),
+            revocation_id: Some(String::from("rev-lot4-hdr")),
+        })
+        .await?;
+    assert_eq!(
+        server
+            .last_captured()
+            .headers
+            .get("x-unleash-timeout-ms")
+            .map(String::as_str),
+        Some("2000")
+    );
+
+    let _rid_sum = id_cursor.new_uuid();
+    let mut sum_resp = WirePolicySummaryResponse {
+        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+        policy_version: String::from("1"),
+        policy_revision: 1,
+        policy_digest: format!("sha256:{}", "a".repeat(64)),
+        profile: String::from("strict"),
+        remote_write_supported: false,
+        external_admin_url: None,
+        summary: String::from("ok"),
+        jev_enabled: false,
+        active_revocations_count: 0,
+        checked_at_ms: 1_767_225_602_000,
+        signature_sha256: None,
+    };
+    sum_resp.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;
+    server.push_json(&serde_json::to_string(&sum_resp)?);
+    let _ = adapter_2s.read_policy_summary(None).await?;
+    assert_eq!(
+        server
+            .last_captured()
+            .headers
+            .get("x-unleash-timeout-ms")
+            .map(String::as_str),
+        Some("2000")
+    );
+
+    let _rid_audit = id_cursor.new_uuid();
+    let mut audit_resp = WireAuditReferenceResponse {
+        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+        audit_id: String::from("audit:default:seq:10"),
+        kind: String::from("revocation"),
+        status: String::from("committed"),
+        observed_at_ms: 1_767_225_603_000,
+        audit_seq: 10,
+        audit_hash: format!("sha256:{}", "b".repeat(64)),
+        request_id: String::from("req-10"),
+        evaluation_id: None,
+        revocation_id: Some(String::from("rev-lot4-hdr")),
+        request_hash: format!("sha256:{}", "c".repeat(64)),
+        decision: None,
+        reason_code: None,
+        policy_version: None,
+        expires_at_ms: None,
+        signature_sha256: None,
+    };
+    audit_resp.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;
+    server.push_json(&serde_json::to_string(&audit_resp)?);
+    let dref = GuardDecisionRef::new("audit:default:seq:10")?;
+    let _ = adapter_2s
+        .read_audit_reference(ActionId::from_u128(801), Some(&dref))
+        .await?;
+    assert_eq!(
+        server
+            .last_captured()
+            .headers
+            .get("x-unleash-timeout-ms")
+            .map(String::as_str),
+        Some("2000")
+    );
+
+    // 2. Bornes exactes 100 ms et 60 000 ms émises telles quelles.
+    for (ms, expected) in [(100_u64, "100"), (60_000_u64, "60000")] {
+        let adapter_bound =
+            build_loopback_adapter(&server.base_url(), Duration::from_millis(ms), 65_536);
+        server.push_json(&sign_raw_health_payload(
+            DEFAULT_CONTRACT_VERSION,
+            WireHealthStatus::Healthy,
+            GUARD_PORT_PROTOCOL_VERSION,
+            "1",
+            1_767_225_600_000,
+            CANARY_HMAC_KEY.as_bytes(),
+        ));
+        let _ = adapter_bound.check_health().await?;
+        assert_eq!(
+            server
+                .last_captured()
+                .headers
+                .get("x-unleash-timeout-ms")
+                .map(String::as_str),
+            Some(expected)
+        );
+    }
+
+    // 3. Sous la borne 100 ms (50 ms) : en-tête omis pour ne pas déclencher 400 INVALID_DEADLINE.
+    let adapter_50ms =
+        build_loopback_adapter(&server.base_url(), Duration::from_millis(50), 65_536);
+    server.push_json(&sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Healthy,
+        GUARD_PORT_PROTOCOL_VERSION,
+        "1",
+        1_767_225_600_000,
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
+    let _ = adapter_50ms.check_health().await?;
+    assert!(
+        !server
+            .last_captured()
+            .headers
+            .contains_key("x-unleash-timeout-ms")
+    );
+
+    Ok(())
+}
