@@ -564,6 +564,89 @@ fn assert_idempotency_conflict<T: std::fmt::Debug>(res: Result<T, ClientError>) 
     }
 }
 
+#[tokio::test]
+async fn concurrent_clients_replay_or_reject_the_same_command_id() {
+    let mut h = DaemonHarness::start("3ba-parallel-receipt").await;
+    let mut second_client = UnleashClient::connect(ClientConfig::new(
+        h.handle.socket_path().to_path_buf(),
+        ClientKind::Gui,
+        "3ba-parallel-receipt-second",
+    ))
+    .await
+    .unwrap();
+    let first = h.build_cmd(
+        "CreateProject",
+        Some(PROJECT_A),
+        PROJECT_A.as_uuid(),
+        Revision::INITIAL,
+        json!({"name": "Same command", "weight": 1}),
+    );
+    let same_payload = CommandEnvelope {
+        request_id: RequestId::from_u128(h.alloc_id()),
+        ..first.clone()
+    };
+    let (a, b) = tokio::join!(
+        h.admin.send_command(&first),
+        second_client.send_command(&same_payload)
+    );
+    assert_eq!(a.unwrap(), b.unwrap());
+
+    let other_project = ProjectId::from_u128(0x3ba0_0003);
+    let left = h.build_cmd(
+        "CreateProject",
+        Some(PROJECT_B),
+        PROJECT_B.as_uuid(),
+        Revision::INITIAL,
+        json!({"name": "Concurrent left", "weight": 1}),
+    );
+    let mut right = h.build_cmd(
+        "CreateProject",
+        Some(other_project),
+        other_project.as_uuid(),
+        Revision::INITIAL,
+        json!({"name": "Concurrent right", "weight": 1}),
+    );
+    right.command_id = left.command_id;
+    let (a, b) = tokio::join!(
+        h.admin.send_command(&left),
+        second_client.send_command(&right)
+    );
+    let (winner, loser, conflict) = match (a, b) {
+        (Ok(receipt), Err(error)) => {
+            assert_eq!(receipt.aggregate_id, left.aggregate_id);
+            (left, right, error)
+        }
+        (Err(error), Ok(receipt)) => {
+            assert_eq!(receipt.aggregate_id, right.aggregate_id);
+            (right, left, error)
+        }
+        other => panic!("un reçu et un conflit attendus: {other:?}"),
+    };
+    assert_idempotency_conflict::<CommandReceipt>(Err(conflict));
+
+    let db_path = h.db_path();
+    h.handle
+        .shutdown_graceful("parallel receipt test")
+        .await
+        .unwrap();
+    let ro = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    for (command, expected) in [(first, 1), (winner, 1), (loser, 0)] {
+        let project_id = command.aggregate_id.to_string();
+        let (projects, receipts, events): (i64, i64, i64) = ro
+            .query_row(
+                "SELECT
+                   (SELECT count(*) FROM projects WHERE project_id = ?1),
+                   (SELECT count(*) FROM command_receipts
+                     WHERE aggregate_id = ?1 AND state = 'completed' AND command_id = ?2),
+                   (SELECT count(*) FROM events WHERE aggregate_id = ?1 AND event_type = 'ProjectCreated')",
+                params![project_id, command.command_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((projects, receipts, events), (expected, expected, expected));
+    }
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
