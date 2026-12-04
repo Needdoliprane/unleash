@@ -1293,6 +1293,28 @@ async fn t_f012_013_inventory_gets_one_native_list_without_upload() -> TestResul
 }
 
 #[tokio::test]
+async fn t_f012_013_inventory_native_extensions_do_not_relax_known_fields() -> TestResult {
+    for body in [
+        br#"{"capabilities":["completion"]}"#.as_slice(),
+        br#"{"models":null,"runner":"/synthetic/private"}"#,
+        br#"{"models":[{"capabilities":["completion"]}]}"#,
+        br#"{"models":[{"name":null,"capabilities":["completion"]}]}"#,
+        br#"{"models":[{"name":"synthetic","size":-1,"capabilities":[]}]}"#,
+        br#"{"models":[{"name":"synthetic","size":"1","capabilities":[]}]}"#,
+        br#"{"models":[{"name":"synthetic","details":{"families":[1],"runner":"extra"}}]}"#,
+        br#"{"models":[{"name":"synthetic","name":"duplicate","capabilities":[]}]}"#,
+    ] {
+        rejected_response(
+            json_response(body),
+            body.len(),
+            InventoryError::InvalidResponse,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn t_f012_013_inventory_empty_is_an_observed_empty_list() -> TestResult {
     let harness = Harness::new();
     let mut fixture = Fixture::new(
