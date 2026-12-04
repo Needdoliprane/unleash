@@ -462,15 +462,7 @@ export async function executeRunControlWithRetry(
         aggregate_id: runId,
         expected_revision: nextRev,
         command_id: attemptCommandId,
-        payload:
-          op === "CancelRun"
-            ? {
-                reason,
-                reconcile_immediately: true,
-              }
-            : {
-                reason,
-              },
+        payload: { reason },
       });
       if (receipt.state === "rejected" || receipt.state === "blocked") {
         setFeedback({
