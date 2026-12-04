@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import type { CommandReceipt, GuiCommandInput, QueryResponse } from "../ipc/types";
+import { ChatSpace } from "../spaces/ChatSpace";
+import { FixtureTransport } from "../test/fixtureTransport";
+
+const alpha = "c50acd00-0000-4000-8000-000000000001";
+const beta = "c50acd00-0000-4000-8000-000000000002";
+const thread = "c50acd00-0000-4000-8000-000000000003";
+const digest = "sha256:dcef826168347ba9ece5e47f0dc93a910256a87cf48fd79d900999635dc2615c2";
+const stream = "c50acd00-0000-4000-8000-000000000004";
+const profileId = "c50acd00-0000-4000-8000-000000000005";
+const profileRef = "configured-profile:exact-version";
+const at = 1_767_221_280_000;
+
+function ok(result: unknown): QueryResponse {
+  return { request_id: "fixture-chat", watermark: { stream_id: stream, sequence: 10 }, result };
+}
+
+function conversation(id: string, projectId: string, revision = 1, title = "") {
+  return {
+    conversation_id: id,
+    project_id: projectId,
+    title,
+    state: "open",
+    revision,
+    created_at_ms: at,
+    updated_at_ms: at,
+  };
+}
+
+function completed(input: GuiCommandInput): CommandReceipt {
+  return {
+    receipt_id: input.command_id,
+    command_id: input.command_id,
+    accepted_at: "2026-01-01T10:00:00Z",
+    aggregate_id: input.aggregate_id,
+    new_revision: input.expected_revision + 1,
+    operation_id: null,
+    state: "completed",
+    event_cursor: { stream_id: stream, sequence: 11 },
+    result_ref: "message:" + input.command_id,
+  };
+}
+
+function chatFixture() {
+  const submitted: GuiCommandInput[] = [];
+  const profile = {
+    profile_id: profileId,
+    profile_version: 3,
+    profile_version_ref: profileRef,
+    provider_kind: "ollama",
+    model: "modèle de test",
+    qualification: "required",
+  };
+  const transport = new FixtureTransport({
+    queries: {
+      ListConversations: ok({ items: [] }),
+      SearchConversations: ok({ items: [conversation(thread, beta, 7, "Mission de recette")] }),
+      GetConversation: ({ project_id, payload }) => {
+        const aggregateId = String(payload.conversation_id);
+        const messages = submitted.filter((command) => command.aggregate_id === aggregateId);
+        return ok({
+          conversation: conversation(
+            aggregateId,
+            project_id ?? alpha,
+            messages.length || 7,
+            messages.length ? "" : "Mission de recette",
+          ),
+          messages: messages.map(({ command_id, payload }) => ({
+            message_id: command_id,
+            author: "operator",
+            body: payload.body,
+            command_receipt_id: command_id,
+            attachments: payload.attachments ?? [],
+            created_at_ms: at,
+          })),
+        });
+      },
+      ListProviderProfiles: ({ project_id }) =>
+        ok({ profiles: project_id === alpha ? [profile] : [], next_after_profile_id: null }),
+      GetProviderProfile: ok({
+        ...profile,
+        configuration_digest: digest,
+        configuration_receipt_id: "receipt-profile",
+        observations: [],
+      }),
+      ListProjects: ok([
+        { project_id: alpha, name: "Alpha" },
+        { project_id: beta, name: "Bêta" },
+      ]),
+      ListWorkflows: ok({ items: [] }),
+      SearchSkills: ok({ items: [] }),
+      SearchKnowledge: ok({ items: [] }),
+    },
+    commands: {
+      SendHumanMessage: (input) => {
+        submitted.push(input);
+        return completed(input);
+      },
+    },
+  });
+  return { transport, submitted };
+}
+
+describe("ChatSpace", () => {
+  it("crée un fil au premier envoi, lit le message et reprend à la révision du fil", async () => {
+    const { transport, submitted } = chatFixture();
+    const user = userEvent.setup();
+    render(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={vi.fn()} />);
+    const textbox = screen.getByRole("textbox", { name: "Votre question" });
+    await user.type(textbox, "Quel est le prochain jalon ?");
+    await user.keyboard("{Shift>}{Enter}{/Shift}");
+    await user.keyboard("Je termine la préparation.");
+    expect(textbox).toHaveValue("Quel est le prochain jalon ?\nJe termine la préparation.");
+    expect(submitted).toHaveLength(0);
+
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(
+        screen.getByText("Quel est le prochain jalon ? Je termine la préparation."),
+      ).toBeVisible();
+    });
+    const first = submitted[0];
+    expect(first).toMatchObject({
+      project_id: alpha,
+      expected_revision: 0,
+      payload: { body: "Quel est le prochain jalon ?\nJe termine la préparation." },
+    });
+    expect(transport.queries("GetConversation").at(-1)?.request).toMatchObject({
+      project_id: alpha,
+      payload: { conversation_id: first?.aggregate_id },
+    });
+    expect(screen.getByText("Message enregistré.")).toBeVisible();
+
+    await user.type(textbox, "Et ce test ?");
+    await user.keyboard("{Enter}");
+    await screen.findByText("Et ce test ?");
+    expect(submitted[1]).toMatchObject({
+      aggregate_id: first?.aggregate_id,
+      expected_revision: 1,
+      payload: { body: "Et ce test ?" },
+    });
+    expect(submitted[1]?.command_id).not.toBe(first?.command_id);
+  });
+
+  it("charge les modèles de portée exacte et annexe le profil relu sans lancer de modèle", async () => {
+    const { transport, submitted } = chatFixture();
+    const user = userEvent.setup();
+    render(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={vi.fn()} />);
+    const field = await screen.findByRole("combobox", { name: "Profil de modèle" });
+    expect(field).toBeVisible();
+    await user.click(await screen.findByRole("button", { name: "Citer ce profil" }));
+    expect(
+      transport.queries("ListProviderProfiles").map(({ request }) => request.project_id),
+    ).toEqual(expect.arrayContaining([alpha, null]));
+    expect(transport.queries("GetProviderProfile").at(-1)?.request).toMatchObject({
+      project_id: alpha,
+      payload: { profile_id: profileId, profile_version: 3 },
+    });
+    await user.type(
+      screen.getByRole("textbox", { name: "Votre question" }),
+      "Quel est ce modèle ?",
+    );
+    await user.click(screen.getByRole("button", { name: "Envoyer" }));
+    await screen.findByText("Quel est ce modèle ?");
+    expect(submitted[0]?.payload).toMatchObject({
+      body: "Quel est ce modèle ?",
+      attachments: [{ kind: "provider_profile", id: profileRef, digest }],
+    });
+    expect(transport.commands("SetSettings")).toHaveLength(0);
+    expect(transport.commands("TestProviderProfile")).toHaveLength(0);
+    expect(screen.getByText("Réponse automatique indisponible pour ce fil.")).toBeVisible();
+  });
+
+  it("recherche l’historique dans le projet choisi et protège le brouillon lors d’un changement", async () => {
+    const { transport } = chatFixture();
+    const user = userEvent.setup();
+    const configure = vi.fn();
+    const { rerender } = render(
+      <ChatSpace transport={transport} projectId={alpha} onConfigureModel={configure} />,
+    );
+    await user.type(screen.getByRole("textbox", { name: "Votre question" }), "Brouillon Alpha");
+    rerender(<ChatSpace transport={transport} projectId={beta} onConfigureModel={configure} />);
+    expect(screen.getByRole("textbox", { name: "Votre question" })).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Historique" }));
+    await user.type(
+      screen.getByRole("searchbox", { name: "Rechercher une conversation" }),
+      "recette",
+    );
+    const result = await screen.findByRole("button", { name: /Mission de recette/ });
+    await user.click(result);
+    expect(transport.queries("SearchConversations").at(-1)?.request).toMatchObject({
+      project_id: beta,
+      payload: { query: "recette" },
+    });
+    await waitFor(() => {
+      expect(transport.queries("GetConversation").at(-1)?.request).toMatchObject({
+        project_id: beta,
+        payload: { conversation_id: thread },
+      });
+    });
+  });
+
+  it("ouvre les suggestions @ au clavier et transmet la référence typée choisie", async () => {
+    const { transport, submitted } = chatFixture();
+    const user = userEvent.setup();
+    render(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={vi.fn()} />);
+    const textbox = screen.getByRole("textbox", { name: "Votre question" });
+    await user.type(textbox, "À vérifier @");
+    const picker = await screen.findByRole("dialog", { name: "Ajouter une référence" });
+    const input = within(picker).getByRole("combobox", { name: "Rechercher une référence" });
+    await user.click(input);
+    await user.type(input, "Alpha");
+    await user.click(await screen.findByRole("option", { name: /Alpha/ }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Ajouter une référence" })).toBeNull();
+    });
+    await user.click(screen.getByRole("button", { name: "Envoyer" }));
+    await waitFor(() => {
+      expect(submitted[0]?.payload).toMatchObject({
+        body: "À vérifier",
+        attachments: [{ kind: "project", id: alpha }],
+      });
+    });
+  });
+
+  it("relit le reçu d’un envoi incertain et ne réémet pas la commande", async () => {
+    const user = userEvent.setup();
+    let submission: GuiCommandInput | undefined;
+    const transport = new FixtureTransport({
+      queries: {
+        ListConversations: ok({ items: [] }),
+        ListProviderProfiles: ok({ profiles: [], next_after_profile_id: null }),
+        GetCommandReceipt: ({ payload }) => {
+          if (!submission || payload.command_id !== submission.command_id) {
+            throw new Error("Reçu absent");
+          }
+          return ok({ receipt: completed(submission), lineage_status: "current" });
+        },
+        GetConversation: ({ payload }) =>
+          ok({
+            conversation: conversation(String(payload.conversation_id), alpha),
+            messages: [
+              {
+                message_id: "saved",
+                author: "operator",
+                body: "Un message à relire",
+                command_receipt_id: submission?.command_id,
+                attachments: [],
+                created_at_ms: at,
+              },
+            ],
+          }),
+      },
+      commands: {
+        SendHumanMessage: (input) => {
+          submission = input;
+          throw new Error("Connexion perdue après l’envoi");
+        },
+      },
+    });
+    render(<ChatSpace transport={transport} projectId={alpha} onConfigureModel={vi.fn()} />);
+    const textbox = screen.getByRole("textbox", { name: "Votre question" });
+    await user.type(textbox, "Un message à relire");
+    await user.keyboard("{Enter}");
+    await screen.findByText("Envoi à vérifier.");
+    expect(textbox).toHaveValue("Un message à relire");
+    expect(screen.getByRole("button", { name: "Envoyer" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Vérifier l’envoi" }));
+    await screen.findByText("Un message à relire");
+    expect(transport.commands("SendHumanMessage")).toHaveLength(1);
+    expect(textbox).toHaveValue("");
+  });
+
+  it("laisse découvrir le compositeur en démo sans présenter de faux reçu", async () => {
+    const { transport } = chatFixture();
+    const user = userEvent.setup();
+    render(
+      <ChatSpace transport={transport} projectId={alpha} demoMode onConfigureModel={vi.fn()} />,
+    );
+    await user.click(screen.getByRole("button", { name: /Faire le point/ }));
+    expect(screen.getByRole("textbox", { name: "Votre question" })).not.toHaveValue("");
+    expect(screen.getByRole("button", { name: "Envoyer" })).toBeDisabled();
+    expect(transport.calls).toHaveLength(0);
+  });
+});
