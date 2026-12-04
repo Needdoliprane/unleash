@@ -180,7 +180,7 @@ impl KnowledgeState {
                 KeyFlow::Handled
             }
             KeyCode::Char('r') => {
-                let Some(project_id) = state.spaces.overview.selected_project else {
+                let Some(project_id) = selected_project_for_search(state) else {
                     let _ =
                         request_query(transport, OperationName::ListAssignments, None, Map::new());
                     return KeyFlow::Handled;

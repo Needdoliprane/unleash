@@ -91,3 +91,42 @@ fn no_project_refresh_does_not_send_search() {
     )));
     assert!(state.status_line.contains("projet"));
 }
+
+#[test]
+fn no_project_refresh_sets_status_without_live_auto_fetch_or_after_clear() {
+    let mut state = TuiState::new(TerminalCapabilities::default());
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+    state.set_live_auto_fetch(false);
+    state.active_space = unleash_tui::Space::Knowledge;
+    state.status_line.clear();
+    let (tx, mut rx) = mpsc::channel(64);
+    handle_terminal_event(&mut state, key('r'), Some(&tx));
+    let sent = commands(&mut rx);
+    assert!(!sent.iter().any(|cmd| matches!(
+        cmd,
+        BackendCommand::Query {
+            operation: OperationName::SearchKnowledge,
+            ..
+        }
+    )));
+    assert!(sent.iter().any(|cmd| matches!(
+        cmd,
+        BackendCommand::Query {
+            operation: OperationName::ListAssignments,
+            project_id: None,
+            ..
+        }
+    )));
+    assert_eq!(
+        state.status_line,
+        "Knowledge : sélectionner un projet dans Overview pour rechercher"
+    );
+
+    state.set_live_auto_fetch(true);
+    state.status_line.clear();
+    handle_terminal_event(&mut state, key('r'), Some(&tx));
+    assert_eq!(
+        state.status_line,
+        "Knowledge : sélectionner un projet dans Overview pour rechercher"
+    );
+}
