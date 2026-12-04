@@ -122,23 +122,25 @@ export function reportSectionLabel(key: string): string {
   return sections[key]?.label ?? key;
 }
 
-function decodeSections(value: unknown) {
-  return Object.entries(asOptionalRecord(value) ?? {}).map(([key, value]) => {
-    const record = asOptionalRecord(value);
-    const measures = Object.entries(sections[key]?.metrics ?? {}).flatMap(([path, label]) => {
-      const [field, child] = path.split(".");
-      if (!record || !field) return [];
-      const parent = child ? asOptionalRecord(record[field]) : record;
-      const number = parent ? readOptionalNumber(parent, child ?? field) : null;
-      return number === null ? [] : [{ key: path, label, value: number }];
+function decodeSections(value: Record<string, unknown> | null) {
+  return Object.entries(value ?? {})
+    .filter(([key]) => key !== "requested")
+    .map(([key, value]) => {
+      const record = asOptionalRecord(value);
+      const measures = Object.entries(sections[key]?.metrics ?? {}).flatMap(([path, label]) => {
+        const [field, child] = path.split(".");
+        if (!record || !field) return [];
+        const parent = child ? asOptionalRecord(record[field]) : record;
+        const number = parent ? readOptionalNumber(parent, child ?? field) : null;
+        return number === null ? [] : [{ key: path, label, value: number }];
+      });
+      return {
+        key,
+        label: reportSectionLabel(key),
+        status: record ? readOptionalString(record, "status") : null,
+        measures,
+      };
     });
-    return {
-      key,
-      label: reportSectionLabel(key),
-      status: record ? readOptionalString(record, "status") : null,
-      measures,
-    };
-  });
 }
 
 export type ReportSection = ReturnType<typeof decodeSections>[number];
@@ -149,17 +151,25 @@ export function decodeReportSnapshot(value: unknown) {
     ? record.missing_sources.filter((source): source is string => typeof source === "string")
     : [];
   const rows = Array.isArray(record.rows)
-    ? record.rows.flatMap((item) => {
+    ? record.rows.flatMap((item, index) => {
         const row = asOptionalRecord(item);
         if (!row) return [];
+        const key = readString(row, "key", "Ligne");
+        const isReference = isValidUuid(key);
         return [
           {
-            key: readString(row, "key", "Ligne"),
+            label: isReference ? `Action ${String(index + 1)}` : key,
+            actionRef: isReference ? key : null,
             verdict: readString(row, "verdict", "unknown"),
             evidenceRef: readOptionalString(row, "evidence_ref"),
           },
         ];
       })
+    : [];
+  const sectionProjection = asOptionalRecord(record.sections);
+  const requested = sectionProjection?.requested;
+  const unavailableSections = Array.isArray(requested)
+    ? requested.filter((name): name is string => typeof name === "string")
     : [];
   return {
     id: readString(record, "report_id"),
@@ -172,7 +182,8 @@ export function decodeReportSnapshot(value: unknown) {
     contentHash: readOptionalString(record, "content_hash"),
     rows,
     missing,
-    sections: decodeSections(record.sections),
+    sections: decodeSections(sectionProjection),
+    unavailableSections,
   };
 }
 

@@ -20,6 +20,7 @@ import {
   decodeReportSnapshot,
   reportDate,
   reportScopeLabel,
+  reportSectionLabel,
   reportStatusLabel,
   reportTitle,
   type ReportChoice,
@@ -169,7 +170,7 @@ export function ReportsSpace({
   const outcome = snapshot?.sections.find((section) => section.key === "outcome");
   const supportingSections =
     snapshot?.sections.filter((section) => section.key !== "outcome") ?? [];
-  const snapshotRows = snapshot?.rows.filter((row) => row.evidenceRef !== null) ?? [];
+  const snapshotRows = snapshot?.rows.filter((row) => row.actionRef || row.evidenceRef) ?? [];
   const effectiveDiff = providedDiff !== undefined ? providedDiff : demoDiff;
   const effectiveAst =
     providedAst !== undefined
@@ -181,7 +182,7 @@ export function ReportsSpace({
               title: reportTitle(snapshot.title, snapshot.scope, snapshot.id, projectName),
               scope: reportScopeLabel(snapshot.scope),
               status: reportStatusLabel(snapshot.status),
-              rows: snapshot.rows.map((row) => ({ key: row.key, verdict: row.verdict })),
+              rows: snapshot.rows.map((row) => ({ key: row.label, verdict: row.verdict })),
             })
           : null;
   const busy = cmd.state.kind === "submitting";
@@ -284,6 +285,12 @@ export function ReportsSpace({
               />
             )}
             {outcome ? <SnapshotSectionView section={outcome} /> : null}
+            {snapshot?.unavailableSections.length ? (
+              <p className="catalog-pane" role="status">
+                Sections indisponibles dans cette projection.{" "}
+                {snapshot.unavailableSections.map(reportSectionLabel).join(", ")}.
+              </p>
+            ) : null}
             {snapshot?.missing.length ? (
               <p className="catalog-pane" role="status">
                 {snapshot.missing.length === 1
@@ -385,9 +392,15 @@ export function ReportsSpace({
                       ))}
                     </ul>
                   ) : null}
-                  {snapshotRows.length ? (
-                    <CatalogMeta rows={snapshotRows.map((row) => [row.key, row.evidenceRef])} />
-                  ) : null}
+                  {snapshotRows.map((row) => (
+                    <CatalogMeta
+                      key={row.label}
+                      rows={[
+                        [`${row.label} · Action`, row.actionRef],
+                        [`${row.label} · Preuve`, row.evidenceRef],
+                      ]}
+                    />
+                  ))}
                 </CatalogDetails>
               </section>
             ) : null}

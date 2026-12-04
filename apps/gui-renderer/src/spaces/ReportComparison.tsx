@@ -25,8 +25,8 @@ import {
 const comparisonLabels = new Map([
   ["unchanged", "Inchangée"],
   ["modified", "Modifiée"],
-  ["added", "Ajoutée"],
-  ["removed", "Retirée"],
+  ["added", "Présente dans le second rapport"],
+  ["removed", "Présente dans le premier rapport"],
   ["unavailable", "Indisponible"],
 ]);
 

@@ -51,31 +51,46 @@ function snapshot({ payload }: GuiQueryInput) {
   });
 }
 
-function transport(withComparison: boolean) {
+function transport(withComparison: boolean, leftIsMarkdown = false) {
   return new FixtureTransport({
     queries: {
       ListProjects: reply([{ project_id: PROJECT, name: "Atlas" }]),
       ListReports: reply({
         items: [
-          summary(LEFT, 1796423798535),
+          { ...summary(LEFT, 1796423798535), format: leftIsMarkdown ? "markdown" : "json" },
           ...(withComparison ? [summary(RIGHT, 1796423813437)] : []),
         ],
       }),
-      GetReportSnapshot: snapshot,
-      CompareReports: reply({
-        left_report_id: LEFT,
-        right_report_id: RIGHT,
-        entries: [
-          {
-            key: "outcome",
-            summary: "outcome (modified)",
-            left_verdict: BEFORE_DIGEST,
-            right_verdict: AFTER_DIGEST,
-          },
-        ],
-        missing_sections: [],
-        truncated: false,
-      }),
+      GetReportSnapshot: (request) =>
+        leftIsMarkdown && request.payload.report_id === LEFT
+          ? reply({
+              ...summary(LEFT, 1796423798535),
+              subject_id: PROJECT,
+              project_id: PROJECT,
+              format: "markdown",
+              sections: { requested: ["outcome", "evidence"] },
+              rows: [],
+              missing_sources: [],
+            })
+          : snapshot(request),
+      CompareReports: ({ payload }) => {
+        const markdownFirst = payload.left_report_id === LEFT;
+        const status = leftIsMarkdown ? (markdownFirst ? "added" : "removed") : "modified";
+        return reply({
+          left_report_id: payload.left_report_id,
+          right_report_id: payload.right_report_id,
+          entries: [
+            {
+              key: "outcome",
+              summary: `outcome (${status})`,
+              left_verdict: leftIsMarkdown && markdownFirst ? undefined : BEFORE_DIGEST,
+              right_verdict: leftIsMarkdown && !markdownFirst ? undefined : AFTER_DIGEST,
+            },
+          ],
+          missing_sections: [],
+          truncated: false,
+        });
+      },
     },
   });
 }
@@ -114,5 +129,28 @@ describe("Rapports projetés par le daemon", () => {
     expect(
       fixture.queries("GetReportSnapshot").map((query) => query.request.payload.report_id),
     ).toEqual(expect.arrayContaining([LEFT, RIGHT]));
+  });
+
+  it("distingue la présence d’une section JSON d’un changement entre rapports au format Markdown", async () => {
+    const user = userEvent.setup();
+    render(<ReportsSpace transport={transport(true, true)} />);
+    expect(await screen.findByText(/Sections indisponibles dans cette projection/)).toBeVisible();
+    expect(screen.queryByRole("region", { name: "requested" })).not.toBeInTheDocument();
+
+    async function compare() {
+      await user.click(screen.getByText("Comparer avec un autre rapport", { selector: "summary" }));
+      await user.click(screen.getByRole("combobox", { name: "Rapport de comparaison" }));
+      await user.keyboard("{ArrowDown}");
+      await user.click(await screen.findByRole("option", { name: /Rapport du projet Atlas/ }));
+    }
+
+    await compare();
+    expect(await screen.findByText("Présente dans le second rapport")).toBeVisible();
+    const reports = screen.getByRole("region", { name: "Rapports disponibles" });
+    const second = within(reports).getAllByRole("button", { name: /Rapport du projet Atlas/ })[1];
+    if (!second) throw new Error("Second rapport indisponible dans la fixture.");
+    await user.click(second);
+    await compare();
+    expect(await screen.findByText("Présente dans le premier rapport")).toBeVisible();
   });
 });
