@@ -218,6 +218,7 @@ pub struct ActionSubject {
     agent_id: Option<AgentId>,
     mission_id: Option<MissionId>,
     role_version: Option<RoleVersionRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     skill_version: Option<SkillVersionRef>,
 }
 

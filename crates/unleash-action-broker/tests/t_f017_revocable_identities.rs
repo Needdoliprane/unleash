@@ -300,3 +300,33 @@ async fn t_lot1_all_seven_revocable_categories_propagate_and_deny_after_revocati
     spy.assert_zero_dispatches();
     secret_spy.assert_zero_secret_resolutions();
 }
+
+#[test]
+fn t_lot1_action_subject_json_omits_none_skill_version_and_roundtrips_some() {
+    let cp = ActionSubject::new_control_plane(
+        ActorId::new("uid:501").unwrap(),
+        String::from("receipt:0193a8c0-0001-7000-8000-000000000111"),
+    )
+    .unwrap();
+    let cp_json = serde_json::to_value(&cp).unwrap();
+    assert!(
+        cp_json.get("skill_version").is_none(),
+        "skill_version=None doit être omis du manifeste JSON pour la parité store: {cp_json}"
+    );
+    let cp_roundtrip: ActionSubject = serde_json::from_value(cp_json).unwrap();
+    assert_eq!(cp_roundtrip, cp);
+
+    let inv_with_skill = inv_subject("user-skill", "inv:skill", 307, 308, 309, None, None)
+        .with_skill_version(SkillVersionRef {
+            skill_id: String::from("patch_writer"),
+            version: 7,
+        })
+        .unwrap();
+    let inv_json = serde_json::to_value(&inv_with_skill).unwrap();
+    assert_eq!(
+        inv_json.get("skill_version"),
+        Some(&serde_json::json!({ "skill_id": "patch_writer", "version": 7 }))
+    );
+    let inv_roundtrip: ActionSubject = serde_json::from_value(inv_json).unwrap();
+    assert_eq!(inv_roundtrip, inv_with_skill);
+}
