@@ -2003,6 +2003,8 @@ async fn track_b_a04_105_expired_renewal_approval_rejects_stale_and_disposes_pen
     let project = ProjectId::from_u128(0xB511);
     let mission = MissionId::from_u128(0xB512);
 
+    let spawned_pids = Arc::new(Mutex::new(Vec::new()));
+    let _host_guard = HostDropGuard(Arc::clone(&spawned_pids));
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
         rendezvous_dir: Some(rdv.path().to_path_buf()),
@@ -2013,7 +2015,7 @@ async fn track_b_a04_105_expired_renewal_approval_rejects_stale_and_disposes_pen
         },
         terminal_host_launcher: Arc::new(TrackBHostLauncher {
             executable: find_packaged_host_executable(),
-            spawned_pids: Arc::new(Mutex::new(Vec::new())),
+            spawned_pids,
         }),
         ..DaemonConfig::default()
     })
