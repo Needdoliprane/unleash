@@ -1083,4 +1083,51 @@ describe("T-F012-018 — lecture de l’inventaire observé", () => {
       expect(screen.queryByText(model)).not.toBeInTheDocument();
     },
   );
+
+  it("affiche latest_probe_outcome sans polluer observations lors d’un refus inference_locality_unknown", async () => {
+    const profile = {
+      ...initialProfile,
+      model: "smollm2:135m",
+      provider_kind: "ollama",
+    };
+    const { user } = fixture((operation, { input }) => {
+      switch (operation) {
+        case "op_list_projects":
+          return Promise.resolve(response([]));
+        case "op_list_provider_profiles":
+          return Promise.resolve(
+            response({
+              profiles: [profile],
+              next_after_profile_id: null,
+            }),
+          );
+        case "op_get_provider_profile":
+          expect(input.payload.profile_id).toBe(profile.profile_id);
+          return Promise.resolve(
+            response({
+              ...profile,
+              configuration_receipt_id: configurationReceiptId,
+              configuration_digest: "ab".repeat(32),
+              observations: [],
+              latest_probe_outcome: {
+                probe_id: "00000000-0000-4000-8000-000000000099",
+                phase: "generation_probe",
+                state: "ended",
+                outcome: "refused",
+                reason: "inference_locality_unknown",
+                observed_at_ms: 1795348800000,
+              },
+            }),
+          );
+        default:
+          return Promise.resolve(response([]));
+      }
+    });
+
+    await user.click(screen.getByRole("tab", { name: /Paramètres/ }));
+    await user.click(await screen.findByRole("button", { name: /smollm2:135m/ }));
+    expect(await screen.findByText(/Dernière sonde/i)).toBeVisible();
+    expect(screen.getByText(/inference_locality_unknown/)).toBeVisible();
+    expect(screen.getByText("Aucune observation enregistrée pour cette version.")).toBeVisible();
+  });
 });

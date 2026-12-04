@@ -1442,3 +1442,242 @@ impl crate::UnleashStore {
         })
     }
 }
+
+struct OverdueProbeCandidate {
+    probe_id: String,
+    phase: String,
+    probe_rev: i64,
+    action_id: Option<String>,
+    project_id: Option<String>,
+    claim_state: Option<String>,
+}
+
+fn collect_overdue_probe_candidates(
+    conn: &rusqlite::Connection,
+    authority_generation: &str,
+    now_ms: i64,
+    connect_grace_ms: i64,
+) -> Result<Vec<OverdueProbeCandidate>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.probe_id,
+                p.phase,
+                p.revision,
+                COALESCE(tc.action_id, gc.action_id),
+                COALESCE(tc.project_id, gc.project_id),
+                tc.claim_state
+         FROM provider_probes p
+         LEFT JOIN provider_probe_transport_contexts tc ON tc.probe_id = p.probe_id
+         LEFT JOIN provider_probe_contexts gc ON gc.probe_id = p.probe_id
+         WHERE p.authority_generation = ?1
+           AND p.state IN ('queued', 'admitted')
+           AND COALESCE(
+                   json_extract(tc.context_json, '$.deadline'),
+                   json_extract(gc.context_json, '$.deadline')
+               ) IS NOT NULL
+           AND (
+               (p.phase = 'generation_probe'
+                AND json_extract(gc.context_json, '$.deadline') <= ?2)
+               OR (p.phase IN ('connect', 'inventory')
+                   AND json_extract(tc.context_json, '$.deadline') + ?3 <= ?2)
+           )
+         ORDER BY p.queued_at_ms ASC, p.probe_id ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![authority_generation, now_ms, connect_grace_ms],
+        |r| {
+            Ok(OverdueProbeCandidate {
+                probe_id: r.get(0)?,
+                phase: r.get(1)?,
+                probe_rev: r.get(2)?,
+                action_id: r.get(3)?,
+                project_id: r.get(4)?,
+                claim_state: r.get(5)?,
+            })
+        },
+    )?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+fn settle_overdue_probe_candidate_tx(
+    tx: &Transaction<'_>,
+    now_ms: TimestampMs,
+    candidate: &OverdueProbeCandidate,
+) -> Result<Option<(u64, &'static str)>, StoreError> {
+    if candidate.claim_state.as_deref() == Some("claimed")
+        || crate::daemon_recovery::probe_has_dispatch_tx(tx, candidate.action_id.as_deref())?
+    {
+        return Ok(None);
+    }
+    crate::daemon_recovery::release_probe_capacity_and_leases_tx(tx, &candidate.probe_id, now_ms)?;
+    if let Some(ref aid_str) = candidate.action_id {
+        tx.execute(
+            "UPDATE actions
+             SET state = 'denied', revision = revision + 1, updated_at_ms = ?1
+             WHERE action_id = ?2
+               AND state IN ('prepared', 'authorizing', 'authorized', 'approval_required')",
+            params![now_ms.as_i64(), aid_str],
+        )?;
+        let action_id: ActionId = aid_str.parse()?;
+        crate::budgets::tx_release_action_budget_if_open(tx, action_id)?;
+    }
+    tx.execute(
+        "UPDATE model_calls SET state = 'failed', revision = revision + 1
+         WHERE provider_probe_id = ?1 AND state = 'prepared'",
+        [&candidate.probe_id],
+    )?;
+    let next_rev = u64::try_from(candidate.probe_rev)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let next_rev_i64 = i64::try_from(next_rev).unwrap_or(1);
+    let (next_probe_state, wait_reason, refused_reason) = if candidate.phase == "generation_probe" {
+        ("ended", None, "provider_probe_queue_deadline_expired")
+    } else {
+        ("failed", Some("deadline_expired"), "deadline_expired")
+    };
+    let updated = tx.execute(
+        "UPDATE provider_probes
+         SET state = ?1, wait_reason = ?2, admission_class = NULL, revision = ?3
+         WHERE probe_id = ?4 AND revision = ?5 AND state IN ('queued', 'admitted')",
+        params![
+            next_probe_state,
+            wait_reason,
+            next_rev_i64,
+            &candidate.probe_id,
+            candidate.probe_rev
+        ],
+    )?;
+    if updated != 1 {
+        return Ok(None);
+    }
+    Ok(Some((next_rev, refused_reason)))
+}
+
+pub(crate) fn expire_overdue_provider_probes_in_recovery_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    ready_daemon: &DaemonStateRow,
+    started_event_id: uuid::Uuid,
+    now_ms: TimestampMs,
+) -> Result<Vec<unleash_protocol::EventEnvelope>, StoreError> {
+    let candidates = collect_overdue_probe_candidates(
+        tx,
+        &ready_daemon.authority_generation.to_string(),
+        now_ms.as_i64(),
+        0,
+    )?;
+    let mut emitted = Vec::new();
+    for candidate in &candidates {
+        let Some((next_rev, refused_reason)) =
+            settle_overdue_probe_candidate_tx(tx, now_ms, candidate)?
+        else {
+            continue;
+        };
+        if let Some(ev) = crate::daemon_recovery::append_recovery_probe_refused_event_tx(
+            tx,
+            config,
+            ready_daemon,
+            started_event_id,
+            now_ms,
+            &crate::daemon_recovery::RecoveryProbeRefusalSpec {
+                probe_id: &candidate.probe_id,
+                next_probe_rev: next_rev,
+                action_id: candidate.action_id.as_deref(),
+                project_id: candidate.project_id.as_deref(),
+                reason: refused_reason,
+            },
+        )? {
+            emitted.push(ev);
+        }
+    }
+    Ok(emitted)
+}
+
+impl crate::UnleashStore {
+    /// Clôt durablement toute sonde expirée (`deadline <= now_ms`) restée `queued` ou `admitted`
+    /// sans aucun dispatch physique engagé, en libérant ses réservations de place, baux et
+    /// budgets éventuels et en émettant `ProviderProbeQueuedRefused`.
+    ///
+    /// # Errors
+    /// Propage les erreurs `SQLite` de lecture ou d'écriture du writer.
+    pub fn expire_overdue_provider_probes(
+        &self,
+    ) -> Result<Vec<unleash_protocol::EventCursor>, StoreError> {
+        const CONNECT_SWEEP_GRACE_MS: i64 = 2_000;
+        let config = self.config().clone();
+        if config
+            .clock_uncertain
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(Vec::new());
+        }
+        let now_pre = config.clock.now_ms().as_i64();
+        let has_candidates = self.read_snapshot(move |conn, _| {
+            let daemon = read_daemon_state_conn(conn)?;
+            if daemon.mode != DaemonMode::Ready {
+                return Ok(false);
+            }
+            let candidates = collect_overdue_probe_candidates(
+                conn,
+                &daemon.authority_generation.to_string(),
+                now_pre,
+                CONNECT_SWEEP_GRACE_MS,
+            )?;
+            Ok(!candidates.is_empty())
+        })?;
+        if !has_candidates {
+            return Ok(Vec::new());
+        }
+
+        self.execute_in_writer_tx(crate::WriteCriticality::Normal, move |tx, now| {
+            let daemon = read_daemon_state_conn(tx)?;
+            if daemon.mode != DaemonMode::Ready {
+                return Ok(Vec::new());
+            }
+            let candidates = collect_overdue_probe_candidates(
+                tx,
+                &daemon.authority_generation.to_string(),
+                now.as_i64(),
+                CONNECT_SWEEP_GRACE_MS,
+            )?;
+            let mut cursors = Vec::new();
+            for candidate in &candidates {
+                let Some((next_rev, refused_reason)) =
+                    settle_overdue_probe_candidate_tx(tx, now, candidate)?
+                else {
+                    continue;
+                };
+                let Ok(probe_id) = candidate.probe_id.parse::<ProviderProbeId>() else {
+                    continue;
+                };
+                let project = candidate
+                    .project_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<ProjectId>().ok());
+                let mut payload = serde_json::Map::new();
+                payload.insert("probe_id".to_owned(), json!(probe_id));
+                if let Some(ref aid_str) = candidate.action_id {
+                    payload.insert("action_id".to_owned(), json!(aid_str));
+                }
+                payload.insert("reason".to_owned(), json!(refused_reason));
+                let cursor = crate::admission::append_event(
+                    tx,
+                    &config,
+                    &daemon,
+                    now,
+                    crate::AdmissionUnit::Probe(probe_id),
+                    Revision::new(next_rev),
+                    project,
+                    "ProviderProbeQueuedRefused",
+                    &Value::Object(payload),
+                )?;
+                cursors.push(cursor);
+            }
+            if !cursors.is_empty() {
+                crate::provider_probe_generation::placement::refresh_waiting_remote_probes(
+                    tx, &config, now,
+                )?;
+            }
+            Ok(cursors)
+        })
+    }
+}

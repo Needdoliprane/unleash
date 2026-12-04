@@ -34,6 +34,14 @@ function qualificationLabel(value: string) {
   return value === "required" ? "Qualification requise" : value;
 }
 
+const OUTCOME_LABELS = new Map([
+  ["succeeded", "Réussie"],
+  ["refused", "Refusée"],
+  ["pending", "En attente"],
+  ["unknown", "Inconnue"],
+  ["failed", "Échouée"],
+]);
+
 function observationLabel(phase: string, status: string) {
   if (phase === "connect" && status === "connected") return "Connexion observée";
   return status === "validated"
@@ -459,6 +467,30 @@ function SelectedProfile({
       ) : null}
       {read.state === "ready" ? (
         <>
+          {read.data.latestProbeOutcome !== null ? (
+            <div className="provider-latest-probe" role="status">
+              <h4>Dernière sonde</h4>
+              <p>
+                <span>
+                  {PHASE_LABELS.get(read.data.latestProbeOutcome.phase) ??
+                    read.data.latestProbeOutcome.phase}
+                </span>
+                {" · "}
+                <span>
+                  {OUTCOME_LABELS.get(read.data.latestProbeOutcome.outcome) ??
+                    read.data.latestProbeOutcome.outcome}
+                </span>
+                {read.data.latestProbeOutcome.reason !== null ? (
+                  <span className="mono"> · {read.data.latestProbeOutcome.reason}</span>
+                ) : null}
+              </p>
+              {read.data.latestProbeOutcome.observedAt !== null ? (
+                <time dateTime={read.data.latestProbeOutcome.observedAt}>
+                  {DATE_FORMAT.format(new Date(read.data.latestProbeOutcome.observedAt))}
+                </time>
+              ) : null}
+            </div>
+          ) : null}
           <h4>Observations enregistrées</h4>
           {read.data.observations.length === 0 ? (
             <p>Aucune observation enregistrée pour cette version.</p>

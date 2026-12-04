@@ -299,6 +299,15 @@ impl UnleashStore {
                 started_event_id,
                 now_ms,
             )?);
+            events.extend(
+                crate::provider_probes::expire_overdue_provider_probes_in_recovery_tx(
+                    tx,
+                    config,
+                    &ready_daemon,
+                    started_event_id,
+                    now_ms,
+                )?,
+            );
             crate::mechanical_replay::recover_stuck_paused_or_cancelling_runs_tx(
                 tx,
                 config,
@@ -328,7 +337,7 @@ impl UnleashStore {
     }
 }
 
-fn release_probe_capacity_and_leases_tx(
+pub(crate) fn release_probe_capacity_and_leases_tx(
     tx: &Transaction<'_>,
     probe_id_str: &str,
     now_ms: TimestampMs,
@@ -371,6 +380,93 @@ struct PriorEpochProbeRow {
     deadline_ms: Option<i64>,
 }
 
+pub(crate) fn probe_has_dispatch_tx(
+    tx: &Transaction<'_>,
+    action_id: Option<&str>,
+) -> Result<bool, StoreError> {
+    let Some(aid_str) = action_id else {
+        return Ok(false);
+    };
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id = ?1)
+             OR EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id = ?1)
+             OR EXISTS(
+                 SELECT 1 FROM broker_phase_records
+                 WHERE action_id = ?1
+                   AND (phase_key = 'dispatch' OR phase_key LIKE 'observation:%')
+             )",
+        [aid_str],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) struct RecoveryProbeRefusalSpec<'a> {
+    pub(crate) probe_id: &'a str,
+    pub(crate) next_probe_rev: u64,
+    pub(crate) action_id: Option<&'a str>,
+    pub(crate) project_id: Option<&'a str>,
+    pub(crate) reason: &'a str,
+}
+
+pub(crate) fn append_recovery_probe_refused_event_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    ready_daemon: &DaemonStateRow,
+    started_event_id: Uuid,
+    now_ms: TimestampMs,
+    spec: &RecoveryProbeRefusalSpec<'_>,
+) -> Result<Option<EventEnvelope>, StoreError> {
+    let Ok(probe_uuid) = spec.probe_id.parse::<Uuid>() else {
+        return Ok(None);
+    };
+    let project_id = spec
+        .project_id
+        .and_then(|s| s.parse::<unleash_domain::ProjectId>().ok());
+    let event_id = config.id_generator.new_uuid();
+    let mut payload = Map::new();
+    payload.insert(
+        "probe_id".to_owned(),
+        Value::String(spec.probe_id.to_owned()),
+    );
+    if let Some(aid_str) = spec.action_id {
+        payload.insert("action_id".to_owned(), Value::String(aid_str.to_owned()));
+    }
+    payload.insert("reason".to_owned(), Value::String(spec.reason.to_owned()));
+    let env = insert_system_event_tx(
+        tx,
+        event_id,
+        ready_daemon.stream_id,
+        "provider_probe",
+        probe_uuid,
+        Revision::new(spec.next_probe_rev),
+        0,
+        "ProviderProbeQueuedRefused",
+        project_id,
+        "system:scheduler",
+        probe_uuid,
+        EventCausationKind::Event,
+        &started_event_id.to_string(),
+        payload,
+        Sensitivity::Restricted,
+        now_ms,
+    )?;
+    for destination in ["clients", "harness"] {
+        tx.execute(
+            "INSERT INTO outbox(event_id,destination,state,next_attempt_at_ms,authority_generation,consumer_version,delivery_key)
+             VALUES(?1,?2,'pending',?3,?4,?5,?6)",
+            params![
+                event_id.to_string(),
+                destination,
+                now_ms.as_i64(),
+                ready_daemon.authority_generation.to_string(),
+                config.consumer_version,
+                format!("{event_id}:{destination}")
+            ],
+        )?;
+    }
+    Ok(Some(env))
+}
+
 fn finalize_undispatched_prior_epoch_probe_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -411,53 +507,20 @@ fn finalize_undispatched_prior_epoch_probe_tx(
          WHERE probe_id = ?3 AND revision = ?4",
         params![reason, next_rev_i64, &probe.probe_id, probe.probe_rev],
     )?;
-    let Ok(probe_uuid) = probe.probe_id.parse::<Uuid>() else {
-        return Ok(None);
-    };
-    let project_id = probe
-        .project_id
-        .as_deref()
-        .and_then(|s| s.parse::<unleash_domain::ProjectId>().ok());
-    let event_id = config.id_generator.new_uuid();
-    let mut payload = Map::new();
-    payload.insert("probe_id".to_owned(), Value::String(probe.probe_id.clone()));
-    if let Some(ref aid_str) = probe.action_id {
-        payload.insert("action_id".to_owned(), Value::String(aid_str.clone()));
-    }
-    payload.insert("reason".to_owned(), Value::String(reason.to_owned()));
-    let env = insert_system_event_tx(
+    append_recovery_probe_refused_event_tx(
         tx,
-        event_id,
-        ready_daemon.stream_id,
-        "provider_probe",
-        probe_uuid,
-        Revision::new(next_probe_rev),
-        0,
-        "ProviderProbeQueuedRefused",
-        project_id,
-        "system:scheduler",
-        probe_uuid,
-        EventCausationKind::Event,
-        &started_event_id.to_string(),
-        payload,
-        Sensitivity::Restricted,
+        config,
+        ready_daemon,
+        started_event_id,
         now_ms,
-    )?;
-    for destination in ["clients", "harness"] {
-        tx.execute(
-            "INSERT INTO outbox(event_id,destination,state,next_attempt_at_ms,authority_generation,consumer_version,delivery_key)
-             VALUES(?1,?2,'pending',?3,?4,?5,?6)",
-            params![
-                event_id.to_string(),
-                destination,
-                now_ms.as_i64(),
-                ready_daemon.authority_generation.to_string(),
-                config.consumer_version,
-                format!("{event_id}:{destination}")
-            ],
-        )?;
-    }
-    Ok(Some(env))
+        &RecoveryProbeRefusalSpec {
+            probe_id: &probe.probe_id,
+            next_probe_rev,
+            action_id: probe.action_id.as_deref(),
+            project_id: probe.project_id.as_deref(),
+            reason,
+        },
+    )
 }
 
 fn recover_prior_epoch_provider_probes_tx(
@@ -504,21 +567,7 @@ fn recover_prior_epoch_provider_probes_tx(
 
     let mut emitted = Vec::new();
     for probe in rows {
-        let has_dispatch: bool = if let Some(ref aid_str) = probe.action_id {
-            tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id = ?1)
-                     OR EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id = ?1)
-                     OR EXISTS(
-                         SELECT 1 FROM broker_phase_records
-                         WHERE action_id = ?1
-                           AND (phase_key = 'dispatch' OR phase_key LIKE 'observation:%')
-                     )",
-                [aid_str],
-                |r| r.get(0),
-            )?
-        } else {
-            false
-        };
+        let has_dispatch = probe_has_dispatch_tx(tx, probe.action_id.as_deref())?;
 
         if !has_dispatch {
             if let Some(ev) = finalize_undispatched_prior_epoch_probe_tx(

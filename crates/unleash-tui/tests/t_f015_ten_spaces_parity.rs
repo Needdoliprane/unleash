@@ -307,6 +307,7 @@ fn populate_ready_ten_spaces(state: &mut TuiState) {
         local_only: Some(true),
         placement: Some(String::from("verified_local")),
         health: Some(String::from("ok")),
+        latest_probe_outcome: None,
         secret_ref: None,
         revision: Revision::new(1),
     }];

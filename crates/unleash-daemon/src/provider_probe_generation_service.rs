@@ -390,6 +390,7 @@ async fn run_start_job<Observation: Send + 'static>(
     })
     .await??;
     let Some((placement, transport)) = placed else {
+        await_unplaced_probe_deadline(state, command, activity).await?;
         return Ok(());
     };
     if *state.drain_started_tx.borrow() {
@@ -399,6 +400,80 @@ async fn run_start_job<Observation: Send + 'static>(
         state, command, caller, activity, placement, transport,
     ))
     .await
+}
+
+async fn await_unplaced_probe_deadline(
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    mut activity: GenerationActivity,
+) -> Result<(), GenerationDecisionError> {
+    let probe_id = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
+    let mut draining = state.drain_started_tx.subscribe();
+    let mut changes = state.subscriptions.observe_internal();
+    let remaining_ms = decision::compute_probe_remaining_ms(state, probe_id).await?;
+    if remaining_ms == 0 {
+        decision::fail_queued_probe_on_timeout_or_drain(
+            state,
+            probe_id,
+            "provider_probe_queue_deadline_expired",
+            &activity,
+        )
+        .await;
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(remaining_ms);
+    activity.mutation_permit.take();
+    loop {
+        let store = Arc::clone(&state.store);
+        let still_queued = tokio::task::spawn_blocking(move || {
+            store.read_snapshot(move |conn, _| {
+                let st: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM provider_probes WHERE probe_id=?1",
+                        [probe_id.to_string()],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                Ok(st.as_deref() == Some("queued"))
+            })
+        })
+        .await??;
+        if !still_queued || *state.drain_started_tx.borrow() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            decision::fail_queued_probe_on_timeout_or_drain(
+                state,
+                probe_id,
+                "provider_probe_queue_deadline_expired",
+                &activity,
+            )
+            .await;
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = draining.changed() => return Ok(()),
+            () = tokio::time::sleep_until(deadline) => {
+                decision::fail_queued_probe_on_timeout_or_drain(
+                    state,
+                    probe_id,
+                    "provider_probe_queue_deadline_expired",
+                    &activity,
+                )
+                .await;
+                return Ok(());
+            }
+            notification = changes.changed() => {
+                if notification.is_err() {
+                    if *state.drain_started_tx.borrow() {
+                        return Ok(());
+                    }
+                    changes = state.subscriptions.observe_internal();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

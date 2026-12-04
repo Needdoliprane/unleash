@@ -1999,16 +1999,39 @@ fn spawn_wal_maintenance_scheduler(
                 return;
             };
             let store = Arc::clone(&strong.store);
-            drop(strong);
             let telem = store.wal_telemetry();
             if telem.wal_bytes > 0 || telem.active_readers > 0 {
-                match tokio::task::spawn_blocking(move || store.run_wal_maintenance_tick()).await {
+                let wal_store = Arc::clone(&store);
+                match tokio::task::spawn_blocking(move || wal_store.run_wal_maintenance_tick())
+                    .await
+                {
                     Ok(Ok(_)) => {}
                     Ok(Err(err)) => {
                         tracing::debug!(%err, "Maintenance périodique WAL différée");
                     }
                     Err(_) => return,
                 }
+            }
+            let probe_store = Arc::clone(&store);
+            match tokio::task::spawn_blocking(move || probe_store.expire_overdue_provider_probes())
+                .await
+            {
+                Ok(Ok(cursors)) => {
+                    for cursor in cursors {
+                        publish_committed_events_ordered(
+                            &strong,
+                            cursor.stream_id,
+                            cursor.sequence.as_u64(),
+                            1,
+                            &[],
+                        )
+                        .await;
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(%err, "Balayage d'expiration des sondes différé");
+                }
+                Err(_) => return,
             }
         }
     })

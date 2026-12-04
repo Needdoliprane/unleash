@@ -112,6 +112,8 @@ pub struct ProviderProfileView {
     pub placement: Option<String>,
     /// Santé passive observée éventuelle.
     pub health: Option<String>,
+    /// Issue connue de la dernière sonde (`succeeded`, `refused: reason`, `pending`, ...).
+    pub latest_probe_outcome: Option<String>,
     /// Référence opaque `SecretRef` éventuelle.
     pub secret_ref: Option<String>,
     /// Révision d'agrégat.
@@ -1131,6 +1133,9 @@ impl SettingsState {
                         .get("health")
                         .and_then(Value::as_str)
                         .map(sanitize_single_line),
+                    latest_probe_outcome: format_latest_probe_outcome(
+                        item.get("latest_probe_outcome"),
+                    ),
                     secret_ref: item
                         .get("secret_ref")
                         .and_then(Value::as_str)
@@ -1173,6 +1178,11 @@ impl SettingsState {
             }
             if let Some(h) = result.get("health").and_then(Value::as_str) {
                 existing.health = Some(sanitize_single_line(h));
+            }
+            if let Some(outcome_summary) =
+                format_latest_probe_outcome(result.get("latest_probe_outcome"))
+            {
+                existing.latest_probe_outcome = Some(outcome_summary);
             }
             if let Some(rev) = result.get("revision").and_then(Value::as_u64) {
                 existing.revision = Revision::new(rev);
@@ -1368,6 +1378,21 @@ impl SettingsState {
             .map(|v| sanitize_single_line(&v.to_string()));
         self.load_state = SpaceLoadState::Ready;
     }
+}
+
+fn format_latest_probe_outcome(raw: Option<&Value>) -> Option<String> {
+    let obj = raw?.as_object()?;
+    let phase = obj.get("phase").and_then(Value::as_str).unwrap_or("probe");
+    let outcome = obj.get("outcome").and_then(Value::as_str)?;
+    let reason = obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let summary = match reason {
+        Some(r) => format!("{phase}:{outcome} ({r})"),
+        None => format!("{phase}:{outcome}"),
+    };
+    Some(sanitize_single_line(&summary))
 }
 
 /// Construit le payload exact de `ReadSettings` (`scope_kind` / `scope_id`).
@@ -2303,8 +2328,9 @@ fn provider_rows(cfg: &SettingsState, ascii: bool) -> Vec<String> {
                 None => ascii_fold_opt(ascii, "localité n/c"),
             };
             let health = p
-                .health
+                .latest_probe_outcome
                 .as_deref()
+                .or(p.health.as_deref())
                 .map_or_else(|| ascii_fold_opt(ascii, "non testé"), str::to_owned);
             let short_id: String = p.profile_id.chars().take(8).collect();
             format!(
@@ -2651,8 +2677,15 @@ pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
             "  "
         };
         lines.push(Line::from(format!(
-            "{mark}{} ({}) [{}|{}] qual={}",
-            p.profile_id, p.profile_version_ref, p.provider_kind, p.model, p.qualification
+            "{mark}{} ({}) [{}|{}] qual={}{}",
+            p.profile_id,
+            p.profile_version_ref,
+            p.provider_kind,
+            p.model,
+            p.qualification,
+            p.latest_probe_outcome
+                .as_deref()
+                .map_or_else(String::new, |s| format!(" sonde={s}"))
         )));
     }
     lines.push(Line::from(format!(
@@ -2903,6 +2936,64 @@ mod tests {
                 } if *pid == beta
             )),
             "changement de projet alpha -> beta doit rafraîchir ReadPolicySummary(beta) : {beta_queries:?}"
+        );
+    }
+
+    #[test]
+    fn t_q10_tui_projects_latest_probe_outcome_on_refused_generation() {
+        let mut state = TuiState::new(TerminalCapabilities::default());
+        state.active_space = Space::Settings;
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let transport = Some(&cmd_tx);
+        apply_backend_update_with_transport(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::ListProviderProfiles,
+                result: json!({
+                    "profiles": [{
+                        "profile_id": "prof-q10",
+                        "profile_version": 1,
+                        "profile_version_ref": "prof-q10:1",
+                        "provider_kind": "ollama",
+                        "model": "smollm2:135m",
+                        "qualification": "required"
+                    }]
+                }),
+                watermark: None,
+            },
+            transport,
+        );
+        apply_backend_update_with_transport(
+            &mut state,
+            BackendUpdate::QueryAnswered {
+                operation: OperationName::GetProviderProfile,
+                result: json!({
+                    "profile_id": "prof-q10",
+                    "profile_version": 1,
+                    "profile_version_ref": "prof-q10:1",
+                    "qualification": "required",
+                    "observations": [],
+                    "latest_probe_outcome": {
+                        "probe_id": "00000000-0000-4000-8000-000000000099",
+                        "phase": "generation_probe",
+                        "state": "ended",
+                        "outcome": "refused",
+                        "reason": "inference_locality_unknown"
+                    }
+                }),
+                watermark: None,
+            },
+            transport,
+        );
+
+        let lines = linear_lines(&state)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            lines.contains("inference_locality_unknown"),
+            "TUI Settings must display latest_probe_outcome reason: {lines}"
         );
     }
 }

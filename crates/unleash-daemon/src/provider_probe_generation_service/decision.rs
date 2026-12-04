@@ -145,7 +145,7 @@ async fn check_queued_probe_waiting_budget(
     Ok(true)
 }
 
-async fn compute_probe_remaining_ms(
+pub(super) async fn compute_probe_remaining_ms(
     state: &Arc<DaemonRuntimeState>,
     probe_id: unleash_domain::ProviderProbeId,
 ) -> Result<u64, GenerationDecisionError> {
@@ -167,7 +167,7 @@ async fn compute_probe_remaining_ms(
     Ok(ms)
 }
 
-async fn fail_queued_probe_on_timeout_or_drain(
+pub(super) async fn fail_queued_probe_on_timeout_or_drain(
     state: &Arc<DaemonRuntimeState>,
     probe_id: unleash_domain::ProviderProbeId,
     reason: &'static str,

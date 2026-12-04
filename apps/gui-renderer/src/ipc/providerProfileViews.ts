@@ -84,6 +84,33 @@ function inventoryModels(value: unknown) {
 
 export type InventoryModel = ReturnType<typeof inventoryModels>[number];
 
+export type LatestProbeOutcome = {
+  probeId: string;
+  phase: string;
+  state: string;
+  outcome: string;
+  reason: string | null;
+  observedAt: string | null;
+};
+
+function latestProbeOutcome(value: unknown): LatestProbeOutcome | null {
+  if (value === null || value === undefined) return null;
+  const fields = record(value);
+  const rawTimestamp = fields.observed_at_ms;
+  const observedAt =
+    rawTimestamp === null || rawTimestamp === undefined
+      ? null
+      : new Date(number(rawTimestamp)).toISOString();
+  return {
+    probeId: text(fields.probe_id),
+    phase: text(fields.phase),
+    state: text(fields.state),
+    outcome: text(fields.outcome),
+    reason: observedText(fields.reason),
+    observedAt,
+  };
+}
+
 export function profileDetail(value: unknown) {
   const fields = record(value);
   return {
@@ -107,5 +134,6 @@ export function profileDetail(value: unknown) {
             : null,
       };
     }),
+    latestProbeOutcome: latestProbeOutcome(fields.latest_probe_outcome),
   };
 }

@@ -155,6 +155,25 @@ pub struct ProviderInventoryFactRef {
     pub object_hash: Sha256Digest,
 }
 
+/// Issue connue de la dernière sonde exécutée ou refusée sur cette version exacte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LatestProviderProbeOutcome {
+    /// Identifiant de la dernière sonde enregistrée pour cette version.
+    pub probe_id: ProviderProbeId,
+    /// Phase exécutée (`validate_config`, `connect`, `inventory`, `generation_probe`).
+    pub phase: ProviderTestPhase,
+    /// État durable de la sonde (`queued`, `admitted`, `ended`, `failed`, ...).
+    pub state: String,
+    /// Issue normalisée (`succeeded`, `refused`, `pending`, `unknown`, `failed`).
+    pub outcome: String,
+    /// Motif fermé éventuel (ex. `inference_locality_unknown`, `provider_probe_queue_deadline_expired`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Horodatage connu lorsque disponible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at_ms: Option<TimestampMs>,
+}
+
 /// Projection autorisable d'une version exacte ; aucun détail privé de liaison.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderProfileView {
@@ -172,6 +191,9 @@ pub struct ProviderProfileView {
     pub qualification: crate::ProviderProfileQualification,
     /// Dernière observation conservée pour chaque phase qualifiée.
     pub observations: Vec<ProviderValidationSummary>,
+    /// Issue de la dernière sonde connue, y compris en cas de refus ou d'expiration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_probe_outcome: Option<LatestProviderProbeOutcome>,
 }
 
 fn invalid(message: &'static str) -> StoreError {
@@ -474,6 +496,25 @@ pub(crate) struct ProfileProjection {
     connect: Option<crate::provider_probe_connect_observation::ConnectProjection>,
     inventory: Option<crate::provider_probe_inventory_observation::InventoryProjection>,
     generation: Option<ProviderValidationSummary>,
+    latest_probe: Option<LatestProbeRow>,
+}
+
+struct LatestProbeRow {
+    probe_id: String,
+    phase: String,
+    state: String,
+    wait_reason: Option<String>,
+    queued_at_ms: Option<i64>,
+    committed_at_ms: i64,
+    probe_event_type: Option<String>,
+    probe_event_payload_state: Option<String>,
+    probe_event_payload_json: Option<String>,
+    probe_event_at_ms: Option<i64>,
+    dispatch_transport_state: Option<String>,
+    action_state: Option<String>,
+    action_event_payload_state: Option<String>,
+    action_event_payload_json: Option<String>,
+    action_event_at_ms: Option<i64>,
 }
 
 struct LatestValidation {
@@ -510,7 +551,7 @@ pub(crate) fn read_projection(
             committed_at_ms: row.get(6)?, command_type: row.get(7)?,
         }),
     ).optional()?;
-    let (connect, inventory, generation) = (
+    let (connect, inventory, generation, latest_probe) = (
         crate::provider_probe_connect_observation::read_projection(
             conn,
             &profile.profile_version_ref,
@@ -520,6 +561,7 @@ pub(crate) fn read_projection(
             &profile.profile_version_ref,
         )?,
         generation::read_projection(conn, &profile.profile_version_ref, project)?,
+        read_latest_probe_row(conn, &profile.profile_version_ref)?,
     );
     Ok(Some(ProfileProjection {
         profile,
@@ -527,7 +569,181 @@ pub(crate) fn read_projection(
         connect,
         inventory,
         generation,
+        latest_probe,
     }))
+}
+
+fn read_latest_probe_row(
+    conn: &Connection,
+    profile_ref: &str,
+) -> Result<Option<LatestProbeRow>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT p.probe_id,
+                    p.phase,
+                    p.state,
+                    p.wait_reason,
+                    p.queued_at_ms,
+                    r.committed_at_ms,
+                    e.event_type,
+                    e.payload_state,
+                    e.payload_json,
+                    e.occurred_at_ms,
+                    d.transport_state,
+                    act.state,
+                    ae.payload_state,
+                    ae.payload_json,
+                    ae.occurred_at_ms
+             FROM provider_probes p
+             JOIN command_receipts r ON r.receipt_id = p.command_receipt_id
+             LEFT JOIN provider_probe_contexts gc ON gc.probe_id = p.probe_id
+             LEFT JOIN provider_probe_transport_contexts tc ON tc.probe_id = p.probe_id
+             LEFT JOIN events e ON e.aggregate_type = 'provider_probe'
+                 AND e.aggregate_id = p.probe_id
+                 AND e.sequence = (
+                     SELECT MAX(ep.sequence) FROM events ep
+                     WHERE ep.aggregate_type = 'provider_probe'
+                       AND ep.aggregate_id = p.probe_id
+                 )
+             LEFT JOIN action_dispatches d ON d.dispatch_id = (
+                 SELECT ad.dispatch_id FROM action_dispatches ad
+                 WHERE ad.action_id = COALESCE(gc.action_id, tc.action_id)
+                 ORDER BY ad.rowid DESC LIMIT 1
+             )
+             LEFT JOIN actions act ON act.action_id = COALESCE(gc.action_id, tc.action_id)
+             LEFT JOIN events ae ON ae.aggregate_type = 'action'
+                 AND ae.aggregate_id = COALESCE(gc.action_id, tc.action_id)
+                 AND ae.event_type = 'ActionObserved'
+                 AND ae.sequence = (
+                     SELECT MAX(ea.sequence) FROM events ea
+                     WHERE ea.aggregate_type = 'action'
+                       AND ea.aggregate_id = COALESCE(gc.action_id, tc.action_id)
+                       AND ea.event_type = 'ActionObserved'
+                 )
+             WHERE p.profile_version_ref = ?1
+             ORDER BY r.last_event_seq DESC, p.probe_id DESC
+             LIMIT 1",
+            [profile_ref],
+            |row| {
+                Ok(LatestProbeRow {
+                    probe_id: row.get(0)?,
+                    phase: row.get(1)?,
+                    state: row.get(2)?,
+                    wait_reason: row.get(3)?,
+                    queued_at_ms: row.get(4)?,
+                    committed_at_ms: row.get(5)?,
+                    probe_event_type: row.get(6)?,
+                    probe_event_payload_state: row.get(7)?,
+                    probe_event_payload_json: row.get(8)?,
+                    probe_event_at_ms: row.get(9)?,
+                    dispatch_transport_state: row.get(10)?,
+                    action_state: row.get(11)?,
+                    action_event_payload_state: row.get(12)?,
+                    action_event_payload_json: row.get(13)?,
+                    action_event_at_ms: row.get(14)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn extract_full_payload_reason(
+    payload_state: Option<&str>,
+    payload_json: Option<&str>,
+) -> Option<String> {
+    if payload_state != Some("full") {
+        return None;
+    }
+    let raw = payload_json?;
+    let val: Value = serde_json::from_str(raw).ok()?;
+    val.get("reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
+fn project_latest_probe_outcome(
+    row: LatestProbeRow,
+    observations: &[ProviderValidationSummary],
+) -> Option<LatestProviderProbeOutcome> {
+    let probe_id: ProviderProbeId = row.probe_id.parse().ok()?;
+    let phase = match row.phase.as_str() {
+        "validate_config" => ProviderTestPhase::ValidateConfig,
+        "connect" => ProviderTestPhase::Connect,
+        "inventory" => ProviderTestPhase::Inventory,
+        "generation_probe" => ProviderTestPhase::GenerationProbe,
+        _ => return None,
+    };
+    if let Some(obs) = observations.iter().find(|obs| obs.probe_id == probe_id) {
+        return Some(LatestProviderProbeOutcome {
+            probe_id,
+            phase,
+            state: row.state,
+            outcome: "succeeded".to_owned(),
+            reason: None,
+            observed_at_ms: Some(obs.observed_at_ms),
+        });
+    }
+    let event_reason = extract_full_payload_reason(
+        row.probe_event_payload_state.as_deref(),
+        row.probe_event_payload_json.as_deref(),
+    )
+    .or_else(|| {
+        extract_full_payload_reason(
+            row.action_event_payload_state.as_deref(),
+            row.action_event_payload_json.as_deref(),
+        )
+    });
+    let (outcome, reason, observed_at_ms) = if matches!(
+        row.state.as_str(),
+        "queued" | "admitted" | "running" | "reconciling"
+    ) {
+        (
+            "pending".to_owned(),
+            row.wait_reason.or(event_reason),
+            row.queued_at_ms
+                .or(Some(row.committed_at_ms))
+                .map(TimestampMs::new),
+        )
+    } else if row.dispatch_transport_state.as_deref() == Some("outcome_unknown")
+        || row.action_state.as_deref() == Some("outcome_unknown")
+    {
+        (
+            "unknown".to_owned(),
+            event_reason.or(row.wait_reason),
+            row.action_event_at_ms
+                .or(row.probe_event_at_ms)
+                .map(TimestampMs::new),
+        )
+    } else if row.probe_event_type.as_deref() == Some("ProviderProbeQueuedRefused")
+        || row.action_state.as_deref() == Some("denied")
+        || row.dispatch_transport_state.as_deref() == Some("observed_failure")
+    {
+        (
+            "refused".to_owned(),
+            event_reason.or(row.wait_reason),
+            row.action_event_at_ms
+                .or(row.probe_event_at_ms)
+                .or(Some(row.committed_at_ms))
+                .map(TimestampMs::new),
+        )
+    } else {
+        (
+            "failed".to_owned(),
+            event_reason.or(row.wait_reason),
+            row.probe_event_at_ms
+                .or(Some(row.committed_at_ms))
+                .map(TimestampMs::new),
+        )
+    };
+    Some(LatestProviderProbeOutcome {
+        probe_id,
+        phase,
+        state: row.state,
+        outcome,
+        reason,
+        observed_at_ms,
+    })
 }
 
 fn validate_projected_observation(
@@ -577,6 +793,7 @@ pub(crate) fn finish_view(
         connect,
         inventory,
         generation,
+        latest_probe,
     } = projection;
     let mut observations = Vec::new();
     if let Some(latest) = latest {
@@ -602,6 +819,8 @@ pub(crate) fn finish_view(
         );
     }
     observations.extend(generation);
+    let latest_probe_outcome =
+        latest_probe.and_then(|row| project_latest_probe_outcome(row, &observations));
     Ok(ProviderProfileView {
         profile_id: profile.configuration.profile_id,
         profile_version: profile.configuration.profile_version,
@@ -610,6 +829,7 @@ pub(crate) fn finish_view(
         configuration_receipt_id: profile.receipt_id,
         qualification: profile.qualification,
         observations,
+        latest_probe_outcome,
     })
 }
 
