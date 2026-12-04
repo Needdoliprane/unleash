@@ -179,13 +179,31 @@ pub(crate) fn register_canary_file(
     terminal_id: TerminalId,
     path: PathBuf,
 ) {
+    register_canary_file_for_daemon(state.daemon_instance_id, terminal_id, path);
+}
+
+pub(crate) fn register_canary_file_for_daemon(
+    daemon_id: DaemonInstanceId,
+    terminal_id: TerminalId,
+    path: PathBuf,
+) {
     let mut map = states_lock();
-    let entry = map.entry(state.daemon_instance_id).or_default();
+    let entry = map.entry(daemon_id).or_default();
     if let Some(prev) = entry.terminal_canary_files.insert(terminal_id, path)
         && Some(&prev) != entry.terminal_canary_files.get(&terminal_id)
     {
         secure_remove_canary_file(&prev);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn has_canary_file_for_daemon(
+    daemon_id: DaemonInstanceId,
+    terminal_id: TerminalId,
+) -> bool {
+    states_lock()
+        .get(&daemon_id)
+        .is_some_and(|e| e.terminal_canary_files.contains_key(&terminal_id))
 }
 
 /// Removes and scrubs any volatile raw arguments or `canaries.secret` file bound to `terminal_id`.
@@ -196,7 +214,7 @@ pub(crate) fn cleanup_terminal_session_secrets(
     cleanup_terminal_session_secrets_for_daemon(state.daemon_instance_id, terminal_id);
 }
 
-fn cleanup_terminal_session_secrets_for_daemon(
+pub(crate) fn cleanup_terminal_session_secrets_for_daemon(
     daemon_id: DaemonInstanceId,
     terminal_id: TerminalId,
 ) {
@@ -242,8 +260,9 @@ pub(crate) async fn cleanup_denied_action_secrets(
     }
 }
 
-/// Disposes any pending pre-dispatch intent bound to a human-denied `action_id`
-/// so subsequent control, input, renewal, or release operations are never wedged.
+/// Idempotent fallback disposition for any pending pre-dispatch intent bound to a denied
+/// `action_id` (already executed atomically inside `tx_resolve_action_approval(Deny)` for IPC
+/// calls; completes retirement if a direct store `commit_command` caller did not pre-stage CAS proof).
 pub(crate) async fn dispose_denied_action_intent(
     state: &Arc<DaemonRuntimeState>,
     action_id: ActionId,
@@ -270,6 +289,16 @@ pub(crate) async fn dispose_denied_action_intent(
         )
         .await;
     }
+
+    let store_alloc = Arc::clone(&state.store);
+    let _ = tokio::task::spawn_blocking(move || {
+        store_alloc.dispose_undispatched_terminal_allocation_by_action(
+            action_id,
+            false,
+            "human_approval_denied",
+        )
+    })
+    .await;
 }
 
 /// Cleans up all retained volatile secrets and `canaries.secret` files when a daemon shuts down.
@@ -336,6 +365,10 @@ pub(crate) fn parse_mapping_profile(raw: &str) -> Result<GuardMappingProfile, &'
 struct GuardHttpCredentialBundle {
     bearer_token: Option<String>,
     hmac_key: Option<String>,
+    client_identity_pem: Option<String>,
+    client_cert_pem: Option<String>,
+    client_key_pem: Option<String>,
+    ca_cert_pem: Option<String>,
 }
 
 impl Drop for GuardHttpCredentialBundle {
@@ -346,14 +379,33 @@ impl Drop for GuardHttpCredentialBundle {
         if let Some(ref mut key) = self.hmac_key {
             key.zeroize();
         }
+        if let Some(ref mut ident) = self.client_identity_pem {
+            ident.zeroize();
+        }
+        if let Some(ref mut cert) = self.client_cert_pem {
+            cert.zeroize();
+        }
+        if let Some(ref mut pkey) = self.client_key_pem {
+            pkey.zeroize();
+        }
+        if let Some(ref mut ca) = self.ca_cert_pem {
+            ca.zeroize();
+        }
     }
+}
+
+struct ResolvedGuardCredentials {
+    bearer_token: Option<SecretString>,
+    hmac_key: Option<SecretString>,
+    client_identity_pem: Option<Zeroizing<Vec<u8>>>,
+    tls_root_certs_pem: Option<Vec<u8>>,
 }
 
 async fn resolve_guard_secret(
     store: &Arc<UnleashStore>,
     keyring: &Arc<dyn KeyringPort>,
     secret_ref_id: &str,
-) -> Result<(Option<SecretString>, Option<SecretString>), ActionBrokerError> {
+) -> Result<ResolvedGuardCredentials, ActionBrokerError> {
     let store_ref = Arc::clone(store);
     let ref_id = secret_ref_id.to_owned();
     let row: Option<(String, String)> = tokio::task::spawn_blocking(move || {
@@ -412,27 +464,127 @@ async fn resolve_guard_secret(
                 }
             })?;
         loaded.zeroize();
-        let bearer = parsed
-            .bearer_token
-            .take()
-            .filter(|s| !s.trim().is_empty())
-            .map(SecretString::from);
-        let hmac = parsed
-            .hmac_key
-            .take()
-            .filter(|s| !s.trim().is_empty())
-            .map(SecretString::from);
-        if bearer.is_none() && hmac.is_none() {
-            return Err(ActionBrokerError::GuardUnavailable {
-                reason: "Trousseau d'authentification AI-Guard dépourvu de jeton/clé".into(),
-            });
-        }
-        return Ok((bearer, hmac));
+        return extract_credentials_from_bundle(&mut parsed);
     }
     let mut owned = Zeroizing::new(loaded.expose_secret().to_owned());
     loaded.zeroize();
+    let trimmed = owned.trim();
+    if trimmed.starts_with("-----BEGIN ")
+        && trimmed.contains("CERTIFICATE")
+        && trimmed.contains("PRIVATE KEY")
+    {
+        let bytes = Zeroizing::new(trimmed.as_bytes().to_vec());
+        return Ok(ResolvedGuardCredentials {
+            bearer_token: None,
+            hmac_key: None,
+            client_identity_pem: Some(bytes),
+            tls_root_certs_pem: None,
+        });
+    }
     let bearer = SecretString::from(std::mem::take(&mut *owned));
-    Ok((Some(bearer), None))
+    Ok(ResolvedGuardCredentials {
+        bearer_token: Some(bearer),
+        hmac_key: None,
+        client_identity_pem: None,
+        tls_root_certs_pem: None,
+    })
+}
+
+fn extract_credentials_from_bundle(
+    parsed: &mut GuardHttpCredentialBundle,
+) -> Result<ResolvedGuardCredentials, ActionBrokerError> {
+    let bearer_token = parsed
+        .bearer_token
+        .take()
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::from);
+    let hmac_key = parsed
+        .hmac_key
+        .take()
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::from);
+    let combined_pem = parsed
+        .client_identity_pem
+        .take()
+        .filter(|s| !s.trim().is_empty());
+    let cert_pem = parsed
+        .client_cert_pem
+        .take()
+        .filter(|s| !s.trim().is_empty());
+    let key_pem = parsed
+        .client_key_pem
+        .take()
+        .filter(|s| !s.trim().is_empty());
+    let ca_pem = parsed
+        .ca_cert_pem
+        .take()
+        .filter(|s| !s.trim().is_empty())
+        .map(|mut s| {
+            let bytes = s.as_bytes().to_vec();
+            s.zeroize();
+            bytes
+        });
+
+    let client_identity_pem = resolve_client_identity_pem(combined_pem, cert_pem, key_pem)?;
+    if bearer_token.is_none() && hmac_key.is_none() && client_identity_pem.is_none() {
+        return Err(ActionBrokerError::GuardUnavailable {
+            reason: "Trousseau d'authentification AI-Guard dépourvu de jeton, clé ou identité"
+                .into(),
+        });
+    }
+    Ok(ResolvedGuardCredentials {
+        bearer_token,
+        hmac_key,
+        client_identity_pem,
+        tls_root_certs_pem: ca_pem,
+    })
+}
+
+fn resolve_client_identity_pem(
+    combined_pem: Option<String>,
+    cert_pem: Option<String>,
+    key_pem: Option<String>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, ActionBrokerError> {
+    match (combined_pem, cert_pem, key_pem) {
+        (Some(mut ident), None, None) => {
+            let bytes = Zeroizing::new(ident.as_bytes().to_vec());
+            ident.zeroize();
+            Ok(Some(bytes))
+        }
+        (None, Some(mut cert), Some(mut key)) => {
+            let mut merged = format!("{}\n{}\n", cert.trim(), key.trim());
+            cert.zeroize();
+            key.zeroize();
+            let bytes = Zeroizing::new(merged.as_bytes().to_vec());
+            merged.zeroize();
+            Ok(Some(bytes))
+        }
+        (None, None, None) => Ok(None),
+        (Some(mut ident), mut c, mut k) => {
+            ident.zeroize();
+            if let Some(ref mut v) = c {
+                v.zeroize();
+            }
+            if let Some(ref mut v) = k {
+                v.zeroize();
+            }
+            Err(ActionBrokerError::GuardUnavailable {
+                reason: "Trousseau mTLS AI-Guard ambigu (client_identity_pem et client_cert_pem/client_key_pem mutuellement exclusifs)".into(),
+            })
+        }
+        (None, mut c, mut k) => {
+            if let Some(ref mut v) = c {
+                v.zeroize();
+            }
+            if let Some(ref mut v) = k {
+                v.zeroize();
+            }
+            Err(ActionBrokerError::GuardUnavailable {
+                reason: "Trousseau mTLS AI-Guard incomplet (certificat ou clé privé manquant)"
+                    .into(),
+            })
+        }
+    }
 }
 
 async fn build_guard_port(
@@ -451,25 +603,27 @@ async fn build_guard_port(
             reason: "Endpoint AI-Guard absent".into(),
         })?;
 
-    match cfg.transport {
-        GuardTransport::HttpsTls => {}
+    let is_mtls = match cfg.transport {
+        GuardTransport::HttpsTls => false,
         GuardTransport::HttpsMtls => {
             if !endpoint.starts_with("https://") {
                 return Err(ActionBrokerError::GuardUnavailable {
                     reason: "mTLS AI-Guard exige un endpoint https://".into(),
                 });
             }
+            true
         }
         GuardTransport::None | GuardTransport::UnixSocket => {
             return Err(ActionBrokerError::GuardUnavailable {
                 reason: "Transport AI-Guard non supporté pour cet exécuteur".into(),
             });
         }
-    }
+    };
 
     let timeout_ms = u64::from(cfg.evaluate_timeout_ms).clamp(100, 60_000);
     let mut builder = GuardAdapterConfig::builder(endpoint)
         .allow_loopback_http(allow_loopback_http)
+        .require_mtls(is_mtls)
         .mapping_profile(mapping_profile.clone())
         .timeout(Duration::from_millis(timeout_ms));
 
@@ -477,13 +631,28 @@ async fn build_guard_port(
         let kr = keyring.ok_or_else(|| ActionBrokerError::GuardUnavailable {
             reason: "Aucun coffre de secrets actif pour authentifier AI-Guard".into(),
         })?;
-        let (bearer, hmac) = resolve_guard_secret(store, kr, sref_id).await?;
-        if let Some(tok) = bearer {
+        let creds = resolve_guard_secret(store, kr, sref_id).await?;
+        if is_mtls && creds.client_identity_pem.is_none() {
+            return Err(ActionBrokerError::GuardUnavailable {
+                reason: "mTLS AI-Guard exige une identité TLS cliente (certificat + clé) dans secret_ref_id".into(),
+            });
+        }
+        if let Some(tok) = creds.bearer_token {
             builder = builder.bearer_token(tok);
         }
-        if let Some(key) = hmac {
+        if let Some(key) = creds.hmac_key {
             builder = builder.hmac_key(key);
         }
+        if let Some(mut ident) = creds.client_identity_pem {
+            builder = builder.client_identity_pem(std::mem::take(&mut *ident));
+        }
+        if let Some(ca) = creds.tls_root_certs_pem {
+            builder = builder.tls_root_certs_pem(ca);
+        }
+    } else if is_mtls {
+        return Err(ActionBrokerError::GuardUnavailable {
+            reason: "mTLS AI-Guard exige secret_ref_id portant l'identité TLS cliente".into(),
+        });
     }
 
     let adapter_cfg = builder

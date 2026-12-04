@@ -12,7 +12,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
@@ -21,8 +20,8 @@ use serde_json::Value;
 use unleash_update::{
     DownloadConfig, ReleaseChannel, SignedReleaseManifest, TrustedPublicKey, UpdateError,
     UpdatePolicy, download_verified_artifact, enforce_update_policy, execute_signed_update,
-    inspect_orphan_rollbacks, validate_asset_url, verify_signed_manifest,
-    verify_signed_manifest_for_policy,
+    inspect_orphan_rollbacks, validate_asset_url, verify_executable_post_swap,
+    verify_signed_manifest, verify_signed_manifest_for_policy,
 };
 
 use crate::CliError;
@@ -407,44 +406,10 @@ fn verify_installed_binary_post_swap(
     installed_path: &Path,
     require_executable: bool,
     verify_exec_arg: Option<&str>,
+    exec_timeout: Duration,
 ) -> Result<(), String> {
-    let meta = fs::symlink_metadata(installed_path)
-        .map_err(|err| format!("stat post-échange impossible : {err}"))?;
-    if !meta.file_type().is_file() {
-        return Err(String::from(
-            "la cible post-échange n'est pas un fichier régulier",
-        ));
-    }
-    if meta.len() == 0 {
-        return Err(String::from("la cible post-échange est vide"));
-    }
-    #[cfg(unix)]
-    if require_executable {
-        use std::os::unix::fs::PermissionsExt as _;
-        if (meta.permissions().mode() & 0o111) == 0 {
-            return Err(String::from(
-                "les bits exécutables n'ont pas été préservés après échange",
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = require_executable;
-
-    if let Some(arg) = verify_exec_arg {
-        let status = Command::new(installed_path)
-            .arg(arg)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|err| format!("échec exécution post-échange ({arg}) : {err}"))?;
-        if !status.success() {
-            return Err(format!(
-                "le contrôle post-échange ({arg}) a échoué avec le statut {status}"
-            ));
-        }
-    }
-    Ok(())
+    let arg = verify_exec_arg.unwrap_or("--version");
+    verify_executable_post_swap(installed_path, require_executable, &[arg], exec_timeout)
 }
 
 /// Exécute `unleash update check` et retourne le rapport structuré [`UpdateCheckReport`].
@@ -529,52 +494,7 @@ pub async fn run_update_apply(
         .max(Duration::from_millis(100));
 
     if args.dry_run {
-        let staging_tempdir = tokio::task::spawn_blocking(tempfile::tempdir)
-            .await
-            .map_err(|err| {
-                CliError::Update(UpdateError::Transport(format!(
-                    "tâche de staging dry-run interrompue : {err}"
-                )))
-            })?
-            .map_err(|source| {
-                CliError::Update(UpdateError::Io {
-                    operation: "create_dry_run_staging_dir",
-                    source,
-                })
-            })?;
-        let mut config = DownloadConfig::new(staging_tempdir.path(), DEFAULT_MAX_ARTIFACT_BYTES)
-            .with_loopback_http_for_tests(args.allow_insecure_loopback_http);
-        config.connect_timeout = connect_timeout;
-        config.request_timeout = timeout;
-
-        let staged_res = download_verified_artifact(&signed.manifest, &config).await;
-        let verified_sha256 = match staged_res {
-            Ok(staged) => {
-                let sha = staged.sha256().to_owned();
-                let _ = tokio::task::spawn_blocking(move || {
-                    drop(staged);
-                    drop(staging_tempdir);
-                })
-                .await;
-                sha
-            }
-            Err(err) => {
-                let _ = tokio::task::spawn_blocking(move || drop(staging_tempdir)).await;
-                return Err(CliError::Update(err));
-            }
-        };
-
-        return Ok(UpdateApplyReport {
-            status: UpdateApplyStatus::DryRun,
-            current_version: current_version.to_string(),
-            target_version: signed.manifest.version.to_string(),
-            key_id: signed.signature.key_id,
-            artifact_url: signed.manifest.asset_url,
-            artifact_sha256: verified_sha256,
-            target_bin: args.target_bin.display().to_string(),
-            dry_run: true,
-            backup_cleaned: false,
-        });
+        return run_update_dry_run(args, &signed, &current_version, connect_timeout, timeout).await;
     }
 
     let mut config = DownloadConfig::new(inspection.parent, DEFAULT_MAX_ARTIFACT_BYTES)
@@ -591,7 +511,12 @@ pub async fn run_update_apply(
         &config,
         &args.target_bin,
         move |installed_path| {
-            verify_installed_binary_post_swap(installed_path, require_exec, verify_arg.as_deref())
+            verify_installed_binary_post_swap(
+                installed_path,
+                require_exec,
+                verify_arg.as_deref(),
+                timeout,
+            )
         },
     )
     .await?;
@@ -606,6 +531,61 @@ pub async fn run_update_apply(
         target_bin: receipt.target_path.display().to_string(),
         dry_run: false,
         backup_cleaned: receipt.backup_cleaned,
+    })
+}
+
+async fn run_update_dry_run(
+    args: &UpdateApplyArgs,
+    signed: &SignedReleaseManifest,
+    current_version: &semver::Version,
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<UpdateApplyReport, CliError> {
+    let staging_tempdir = tokio::task::spawn_blocking(tempfile::tempdir)
+        .await
+        .map_err(|err| {
+            CliError::Update(UpdateError::Transport(format!(
+                "tâche de staging dry-run interrompue : {err}"
+            )))
+        })?
+        .map_err(|source| {
+            CliError::Update(UpdateError::Io {
+                operation: "create_dry_run_staging_dir",
+                source,
+            })
+        })?;
+    let mut config = DownloadConfig::new(staging_tempdir.path(), DEFAULT_MAX_ARTIFACT_BYTES)
+        .with_loopback_http_for_tests(args.allow_insecure_loopback_http);
+    config.connect_timeout = connect_timeout;
+    config.request_timeout = timeout;
+
+    let staged_res = download_verified_artifact(&signed.manifest, &config).await;
+    let verified_sha256 = match staged_res {
+        Ok(staged) => {
+            let sha = staged.sha256().to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(staged);
+                drop(staging_tempdir);
+            })
+            .await;
+            sha
+        }
+        Err(err) => {
+            let _ = tokio::task::spawn_blocking(move || drop(staging_tempdir)).await;
+            return Err(CliError::Update(err));
+        }
+    };
+
+    Ok(UpdateApplyReport {
+        status: UpdateApplyStatus::DryRun,
+        current_version: current_version.to_string(),
+        target_version: signed.manifest.version.to_string(),
+        key_id: signed.signature.key_id.clone(),
+        artifact_url: signed.manifest.asset_url.clone(),
+        artifact_sha256: verified_sha256,
+        target_bin: args.target_bin.display().to_string(),
+        dry_run: true,
+        backup_cleaned: false,
     })
 }
 

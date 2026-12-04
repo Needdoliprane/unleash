@@ -346,7 +346,13 @@ async fn run_allocation(
     )
     .await
     else {
-        crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal_id);
+        dispose_undispatched_approved_terminal(
+            &state,
+            c.action_id,
+            "terminal_guard_broker_unavailable",
+            true,
+        )
+        .await;
         return Err(());
     };
     let decision = match broker
@@ -365,7 +371,13 @@ async fn run_allocation(
             return Err(());
         }
         Err(()) => {
-            crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal_id);
+            dispose_undispatched_approved_terminal(
+                &state,
+                c.action_id,
+                "terminal_authorization_rejected",
+                false,
+            )
+            .await;
             return Err(());
         }
     };
@@ -437,6 +449,151 @@ async fn execute_allocation_authorized(
     Ok(())
 }
 
+async fn dispose_undispatched_approved_terminal(
+    state: &Arc<DaemonRuntimeState>,
+    action_id: unleash_domain::ActionId,
+    reason: &'static str,
+    cancel_if_active: bool,
+) {
+    let _ = dispose_undispatched_action_and_cleanup_secrets(
+        Arc::clone(&state.store),
+        state.daemon_instance_id,
+        action_id,
+        reason,
+        cancel_if_active,
+    )
+    .await;
+}
+
+async fn dispose_undispatched_action_and_cleanup_secrets(
+    store: Arc<unleash_store::UnleashStore>,
+    daemon_id: unleash_domain::DaemonInstanceId,
+    action_id: unleash_domain::ActionId,
+    reason: &'static str,
+    cancel_if_active: bool,
+) -> Option<unleash_domain::TerminalId> {
+    let disposed = tokio::task::spawn_blocking(move || {
+        store.dispose_undispatched_terminal_allocation_by_action(
+            action_id,
+            cancel_if_active,
+            reason,
+        )
+    })
+    .await;
+    // Never delete volatile secrets or `canaries.secret` if dispatch already occurred (`Ok(None)`).
+    if let Ok(Ok(Some(disposed_tid))) = disposed {
+        crate::guard_runtime::cleanup_terminal_session_secrets_for_daemon(daemon_id, disposed_tid);
+        return Some(disposed_tid);
+    }
+    None
+}
+
+struct ApprovedResumeContext {
+    record: unleash_store::TerminalAllocationRecord,
+    broker: ActionBroker,
+    authority: EffectiveAuthority,
+    fence: LineageFence,
+    decision: AuthorizationDecision,
+    slot: ObservationSlot,
+}
+
+async fn prepare_approved_resume_context(
+    state: &Arc<DaemonRuntimeState>,
+    record: unleash_store::TerminalAllocationRecord,
+    correlation: crate::guard_runtime::ApprovedActionCorrelation,
+) -> Option<ApprovedResumeContext> {
+    let action_id = record.context.action_id;
+    let unleash_store::TerminalAllocationScope::ProjectConfiguration { project_id, .. } =
+        record.context.preparation.scope;
+    let store = Arc::clone(&state.store);
+    let policy_snap =
+        tokio::task::spawn_blocking(move || store.read_policy_summary_snapshot(Some(project_id)))
+            .await
+            .ok()
+            .and_then(Result::ok);
+    let Some(policy_snap) = policy_snap else {
+        dispose_undispatched_approved_terminal(
+            state,
+            action_id,
+            "approved_terminal_policy_unavailable",
+            true,
+        )
+        .await;
+        return None;
+    };
+    let policy = policy_snap.value;
+    if policy.effective_isolation_mode != unleash_store::PolicyIsolationMode::Standard {
+        dispose_undispatched_approved_terminal(
+            state,
+            action_id,
+            "approved_terminal_isolation_changed",
+            true,
+        )
+        .await;
+        return None;
+    }
+    let Ok(AllocationAuthorization {
+        authority,
+        fence,
+        intent,
+    }) = allocation_authorization(&record)
+    else {
+        dispose_undispatched_approved_terminal(
+            state,
+            action_id,
+            "approved_terminal_authority_invalid",
+            true,
+        )
+        .await;
+        return None;
+    };
+    let slot: ObservationSlot = Arc::new(std::sync::Mutex::new(None));
+    let Ok(broker) = allocation_broker(
+        state,
+        &record,
+        Arc::clone(&slot),
+        fence,
+        policy.guard_config.as_ref(),
+    )
+    .await
+    else {
+        dispose_undispatched_approved_terminal(
+            state,
+            action_id,
+            "approved_terminal_guard_unavailable",
+            true,
+        )
+        .await;
+        return None;
+    };
+    let Ok(decision) = broker.resume_human_approved_action(
+        AuthorizationEvaluation {
+            evaluation_id: correlation.evaluation,
+            previous_evaluation_id: correlation.previous_evaluation,
+        },
+        intent,
+        &authority,
+        &correlation.resolution_id,
+    ) else {
+        dispose_undispatched_approved_terminal(
+            state,
+            action_id,
+            "approved_terminal_resume_rejected",
+            true,
+        )
+        .await;
+        return None;
+    };
+    Some(ApprovedResumeContext {
+        record,
+        broker,
+        authority,
+        fence,
+        decision,
+        slot,
+    })
+}
+
 /// Resumes an awaiting terminal allocation once `ResolveActionApproval` commits approval.
 pub(crate) async fn resume_approved(
     state: Arc<DaemonRuntimeState>,
@@ -463,66 +620,31 @@ pub(crate) async fn resume_approved(
     {
         return;
     }
-    let unleash_store::TerminalAllocationScope::ProjectConfiguration { project_id, .. } =
-        record.context.preparation.scope;
-    let store = Arc::clone(&state.store);
-    let policy =
-        tokio::task::spawn_blocking(move || store.read_policy_summary_snapshot(Some(project_id)))
-            .await;
-    let Ok(Ok(policy_snap)) = policy else {
-        return;
-    };
-    let policy = policy_snap.value;
-    if policy.effective_isolation_mode != unleash_store::PolicyIsolationMode::Standard {
-        return;
-    }
-    let Ok(AllocationAuthorization {
-        authority,
-        fence,
-        intent,
-    }) = allocation_authorization(&record)
-    else {
-        return;
-    };
-    let slot: ObservationSlot = Arc::new(std::sync::Mutex::new(None));
-    let Ok(broker) = allocation_broker(
-        &state,
-        &record,
-        Arc::clone(&slot),
-        fence,
-        policy.guard_config.as_ref(),
-    )
-    .await
-    else {
-        crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal);
-        return;
-    };
-    let Ok(decision) = broker.resume_human_approved_action(
-        AuthorizationEvaluation {
-            evaluation_id: correlation.evaluation,
-            previous_evaluation_id: correlation.previous_evaluation,
-        },
-        intent,
-        &authority,
-        &correlation.resolution_id,
-    ) else {
-        crate::guard_runtime::cleanup_terminal_session_secrets(&state, terminal);
+    let action_id = record.context.action_id;
+    let Some(ctx) = prepare_approved_resume_context(&state, record, correlation).await else {
         return;
     };
     if execute_allocation_authorized(
         Arc::clone(&state),
-        record,
+        ctx.record,
         activity,
         Arc::new(SystemControlSecretSource),
-        broker,
-        authority,
-        fence,
-        decision,
-        slot,
+        ctx.broker,
+        ctx.authority,
+        ctx.fence,
+        ctx.decision,
+        ctx.slot,
     )
     .await
     .is_err()
     {
+        dispose_undispatched_approved_terminal(
+            &state,
+            action_id,
+            "approved_terminal_execution_rejected_before_dispatch",
+            true,
+        )
+        .await;
         let _ = crate::guard_runtime::take_raw_terminal_arguments(&state, terminal);
         tracing::warn!("Approved terminal acquisition did not complete cleanly; inspect recovery");
     }
@@ -808,9 +930,11 @@ fn launch_host_and_observe(
     dispatch: unleash_domain::DispatchId,
     launch: &HostLaunch,
 ) -> Result<unleash_store::terminal_allocations::TerminalLaunchObservation, TerminalError> {
+    let bootstrap_path = launch.spec.runtime_dir.join("bootstrap.json");
     let expected_host = match spawn_registered_host(state, launch) {
         Ok(host) => host,
         Err(error) => {
+            crate::guard_runtime::secure_remove_canary_file(&bootstrap_path);
             crate::guard_runtime::cleanup_terminal_session_secrets(
                 state,
                 record.context.terminal_id,
@@ -818,7 +942,10 @@ fn launch_host_and_observe(
             return Err(error);
         }
     };
-    let observation = observe_spawned_host(state, record, dispatch, launch, &expected_host)?;
+    let observation = observe_spawned_host(state, record, dispatch, launch, &expected_host);
+    // Zéroïse et supprime bootstrap.json même si l'hôte réel a échoué/crashé avant consommation (A02-001).
+    crate::guard_runtime::secure_remove_canary_file(&bootstrap_path);
+    let observation = observation?;
     publish_launch_observation(state, &observation)?;
     Ok(observation)
 }
@@ -890,6 +1017,42 @@ impl Drop for CanaryPreSpawnGuard<'_> {
     }
 }
 
+fn store_terminal_canary_file(
+    state: &Arc<DaemonRuntimeState>,
+    terminal_id: unleash_domain::TerminalId,
+    runtime: &std::path::Path,
+    launch_arguments: &[String],
+    env_variables: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<std::path::PathBuf>, TerminalError> {
+    // Propagation production (PRIV-001 / A02-002) : canaris de config + secrets extraits des arguments CLI et de l'environnement explicite.
+    let mut canary_set: BTreeSet<String> =
+        crate::guard_runtime::active_terminal_canary_strings(state)
+            .into_iter()
+            .collect();
+    canary_set.extend(
+        unleash_store::terminal_allocations::extract_sensitive_cli_values(launch_arguments),
+    );
+    canary_set.extend(
+        unleash_store::terminal_allocations::extract_sensitive_env_values(
+            env_variables.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        ),
+    );
+    let mut canary_strings: Vec<String> =
+        canary_set.into_iter().filter(|s| !s.is_empty()).collect();
+    if canary_strings.is_empty() {
+        return Ok(None);
+    }
+    let path = runtime.join(unleash_process_host::CANARY_SECRETS_FILENAME);
+    let refs: Vec<&str> = canary_strings.iter().map(String::as_str).collect();
+    let store_res = unleash_process_host::store_canary_secrets(&path, &refs);
+    for item in &mut canary_strings {
+        zeroize::Zeroize::zeroize(item);
+    }
+    store_res?;
+    crate::guard_runtime::register_canary_file(state, terminal_id, path.clone());
+    Ok(Some(path))
+}
+
 fn prepare_host_launch(
     state: &Arc<DaemonRuntimeState>,
     record: &unleash_store::TerminalAllocationRecord,
@@ -910,16 +1073,6 @@ fn prepare_host_launch(
     let runtime = runtime.canonicalize()?;
     let secret_path = runtime.join(CONTROL_SECRET_FILENAME);
     store_control_secret(&secret_path, &secret)?;
-    let canary_strings = crate::guard_runtime::active_terminal_canary_strings(state);
-    let canaries_secret_path = if canary_strings.is_empty() {
-        None
-    } else {
-        let path = runtime.join(unleash_process_host::CANARY_SECRETS_FILENAME);
-        let refs: Vec<&str> = canary_strings.iter().map(String::as_str).collect();
-        unleash_process_host::store_canary_secrets(&path, &refs)?;
-        crate::guard_runtime::register_canary_file(state, c.terminal_id, path.clone());
-        Some(path)
-    };
     let launch_arguments =
         match crate::guard_runtime::take_raw_terminal_arguments(state, c.terminal_id) {
             Some(args) => args,
@@ -935,6 +1088,13 @@ fn prepare_host_launch(
             }
             None => process.arguments.clone(),
         };
+    let canaries_secret_path = store_terminal_canary_file(
+        state,
+        c.terminal_id,
+        &runtime,
+        &launch_arguments,
+        &profile.variables,
+    )?;
     let effective = explicit_environment_v1(&profile.variables, &runtime.join("child-tmp"))?;
     let expected = effective_environment_digest_v1(&effective)?;
     let spec = HostBootstrapSpec {
@@ -1669,4 +1829,411 @@ pub(crate) async fn prepare_configuration_objects(
     .await
     .map_err(|_| invalid(command))?
     .map_err(|e| crate::error::store_error_to_ipc_error(&e, Some(id)))
+}
+
+#[cfg(test)]
+mod track_b_point4_tests {
+    use super::*;
+    use serde_json::json;
+    use unleash_domain::{
+        ActionId, ActorId, CommandId, DaemonInstanceId, MissionId, ProjectId, RequestId, Revision,
+        TerminalId,
+    };
+    use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState};
+    use unleash_store::{
+        AggregateKind, CommandMutation, CommitCommandRequest, ExecutionPoolParams,
+        NormalizedTerminalProcessSpec, SettingsPatch, SettingsScopeKind, StoreConfig,
+        TerminalAllocationPreparation, TerminalAllocationScope, TerminalEnvironmentRef,
+        UnleashStore, WriteCriticality,
+    };
+
+    fn ensure_point4_runtime_settings(store: &UnleashStore) -> TerminalRuntimeSettings {
+        let runtime: TerminalRuntimeSettings = serde_json::from_value(json!({
+            "schema_version": 1,
+            "profiles": [{"profile_id": "p4-prof", "version": 1, "variables": {"LANG": "C"}}],
+            "max_hosts": 2,
+            "max_processes": 2,
+            "max_ptys": 2,
+            "lease_ttl_ms": 60_000
+        }))
+        .unwrap();
+        let actor = ActorId::new("uid:p4-alice").unwrap();
+        let authority = store.active_authority_generation().unwrap();
+        let cur_settings = store
+            .read_settings(SettingsScopeKind::User, "default")
+            .unwrap();
+        if cur_settings.revision == Revision::INITIAL {
+            let cmd_set = CommandId::from_u128(0x9040_fe01);
+            let prepared = runtime
+                .profiles
+                .iter()
+                .map(|p| store.prepare_terminal_environment(p, cmd_set).unwrap())
+                .collect::<Vec<_>>();
+            let patch = SettingsPatch {
+                extra_typed: Some(
+                    json!({"terminal_runtime": runtime, "__terminal_prepared": prepared})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+                ..SettingsPatch::default()
+            };
+            store
+                .commit_command(CommitCommandRequest {
+                    actor_id: actor.clone(),
+                    envelope: CommandEnvelope {
+                        protocol_version: ProtocolVersion,
+                        request_id: RequestId::from_u128(0x9040_fe01),
+                        command_id: cmd_set,
+                        authority_generation: authority,
+                        actor_ref: None,
+                        project_id: None,
+                        aggregate_id: authority.as_uuid(),
+                        expected_revision: Revision::INITIAL,
+                        command_type: "SetSettings".into(),
+                        payload: json!({
+                            "scope_kind": "user",
+                            "scope_id": "default",
+                            "patch": {"terminal_runtime": runtime}
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    },
+                    target_aggregate: AggregateKind::Settings,
+                    operation_id: None,
+                    receipt_state: ReceiptState::Accepted,
+                    result_ref: None,
+                    retention_days_override: None,
+                    fence_assertion: None,
+                    mutation: CommandMutation::SetSettings {
+                        scope_kind: SettingsScopeKind::User,
+                        scope_id: "default".into(),
+                        caller: CallerAuthority {
+                            actor_id: actor,
+                            role: CallerRole::PolicyAdmin,
+                        },
+                        patch,
+                    },
+                    events: vec![],
+                    capacity_reservations: vec![],
+                    budget_reservations: vec![],
+                })
+                .unwrap();
+        }
+        runtime
+    }
+
+    fn commit_authorizing_phase(
+        store: &UnleashStore,
+        record: &unleash_store::TerminalAllocationRecord,
+    ) {
+        let c = &record.context;
+        let TerminalAllocationScope::ProjectConfiguration {
+            project_id,
+            revision,
+        } = c.preparation.scope;
+        let fence = unleash_domain::LineageFence::new(
+            c.authority_generation,
+            c.daemon_epoch,
+            unleash_domain::Fence::new(0),
+        );
+        let manifest = json!({
+            "action_id": c.action_id,
+            "subject": {
+                "kind": "control_plane",
+                "principal_id": c.principal_id,
+                "cause_ref": format!("receipt:{}", c.receipt_id),
+                "invocation_id": null,
+                "attempt_id": null,
+                "replay_worker_id": null,
+                "agent_id": null,
+                "mission_id": null,
+                "role_version": null
+            },
+            "project_id": project_id,
+            "verb": unleash_store::TERMINAL_ALLOCATION_VERB,
+            "resource_refs": record.resource_refs(),
+            "payload_digest": record.payload_digest(),
+            "reconcile_strategy": "observe_then_decide",
+            "effects_class": "process_exec",
+            "scope_revision": revision,
+            "policy_revision": c.policy_revision,
+            "lineage_fence": fence,
+            "action_deadline": c.lease_expires_at,
+            "isolation_requirements": {"mode": "standard", "require_process_confinement": false, "required_capabilities": []},
+            "secret_refs": [],
+            "provenance": {"origin": "engine_internal"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        store
+            .commit_broker_phase(unleash_store::BrokerPhaseRequest {
+                authority_generation: c.authority_generation,
+                expected_revision: Revision::INITIAL,
+                evaluation: unleash_store::BrokerEvaluation {
+                    evaluation_id: unleash_domain::AuthorizationEvaluationId::from_uuid(
+                        c.action_id.as_uuid(),
+                    ),
+                    previous_evaluation_id: None,
+                },
+                phase: unleash_store::BrokerPhase::Authorizing {
+                    intent: unleash_store::BrokerIntent {
+                        action_id: c.action_id,
+                        origin: unleash_domain::ActionOrigin::ControlPlane {
+                            control_principal_id: c.principal_id.clone(),
+                        },
+                        principal_id: c.principal_id.clone(),
+                        cause: unleash_store::BrokerCause::CommandReceipt {
+                            receipt_id: c.receipt_id,
+                        },
+                        project_id: Some(project_id),
+                        payload_digest: record.payload_digest(),
+                        scope_revision: revision,
+                        policy_revision: c.policy_revision,
+                        lineage_fence: fence,
+                        action_deadline: c.lease_expires_at,
+                        reconcile_strategy: unleash_domain::ReconcileStrategy::ObserveThenDecide,
+                        intent_digest: unleash_protocol::canonical_sha256(&manifest).unwrap(),
+                        manifest,
+                    },
+                },
+            })
+            .unwrap();
+    }
+
+    fn prepare_fixture_allocation(
+        store: &Arc<UnleashStore>,
+        root: &std::path::Path,
+        terminal_id: TerminalId,
+        purpose: &str,
+        cmd_seed: u128,
+    ) -> ActionId {
+        let project = ProjectId::from_u128(0x9040_0001);
+        let mission = MissionId::from_u128(0x9040_0002);
+        let runtime = ensure_point4_runtime_settings(store);
+        let actor = ActorId::new("uid:p4-alice").unwrap();
+        let authority = store.active_authority_generation().unwrap();
+        let prof = runtime.profiles.first().unwrap();
+        let prep = TerminalAllocationPreparation {
+            mission_id: mission,
+            mission_revision: Revision::new(1),
+            scope: TerminalAllocationScope::ProjectConfiguration {
+                project_id: project,
+                revision: Revision::new(2),
+            },
+            purpose_key: purpose.to_owned(),
+            process_spec: NormalizedTerminalProcessSpec {
+                program: "/bin/true".to_owned(),
+                arguments: vec!["--ok".to_owned()],
+                requested_cwd: ".".to_owned(),
+                cwd_canonical: root.canonicalize().unwrap().to_str().unwrap().to_owned(),
+                environment: TerminalEnvironmentRef {
+                    profile_id: prof.profile_id.clone(),
+                    version: prof.version,
+                    digest: prof.digest().unwrap(),
+                },
+                rows: 24,
+                cols: 80,
+                readiness_timeout_ms: 10_000,
+            },
+            auxiliary: runtime.pools(),
+            lease_ttl_ms: runtime.lease_ttl_ms,
+        };
+        store
+            .commit_command(CommitCommandRequest {
+                actor_id: actor.clone(),
+                envelope: CommandEnvelope {
+                    protocol_version: ProtocolVersion,
+                    request_id: RequestId::from_u128(cmd_seed),
+                    command_id: CommandId::from_u128(cmd_seed),
+                    authority_generation: authority,
+                    actor_ref: Some(actor.to_string()),
+                    project_id: Some(project),
+                    aggregate_id: terminal_id.as_uuid(),
+                    expected_revision: Revision::INITIAL,
+                    command_type: "AcquireTerminal".to_owned(),
+                    payload: prep.command_payload().as_object().unwrap().clone(),
+                },
+                target_aggregate: AggregateKind::TerminalAllocation,
+                operation_id: None,
+                receipt_state: ReceiptState::Completed,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::PrepareTerminalAllocation {
+                    caller: CallerAuthority {
+                        actor_id: actor,
+                        role: CallerRole::PolicyAdmin,
+                    },
+                    terminal_id,
+                    preparation: prep,
+                },
+                events: vec![],
+                capacity_reservations: vec![],
+                budget_reservations: vec![],
+            })
+            .unwrap();
+        let record = store
+            .inspect_terminal_allocation_snapshot(terminal_id)
+            .unwrap()
+            .value
+            .unwrap();
+        commit_authorizing_phase(store, &record);
+        record.context.action_id
+    }
+
+    fn open_point4_bench() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Arc<UnleashStore>,
+        DaemonInstanceId,
+    ) {
+        let dir = unleash_testkit::local_test_dir("p4-secret-cleanup").unwrap();
+        let proj_root = dir.path().join("project");
+        std::fs::create_dir_all(&proj_root).unwrap();
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.boot_identity = unleash_platform::current_boot_identity()
+            .unwrap()
+            .as_str()
+            .into();
+        cfg.owner_uid = unleash_platform::effective_uid();
+        let store = Arc::new(UnleashStore::open(cfg).unwrap());
+        let daemon_id = DaemonInstanceId::from_u128(0x9040_DAEC);
+        let (_, prev, ev) = crate::recovery::enter_recovering_and_emit_event(
+            &store,
+            &store.config().boot_identity,
+            daemon_id,
+        )
+        .unwrap();
+        crate::recovery::classify_and_finish_recovery(&store, prev, ev.event_id).unwrap();
+        store
+            .register_principal("p4-alice", "user", "uid:p4-alice")
+            .unwrap();
+        store
+            .configure_execution_pool(ExecutionPoolParams::default())
+            .unwrap();
+        let saved_root = proj_root
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        store
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                tx.execute(
+                    "INSERT INTO projects(project_id,name,state,revision,created_at_ms,primary_root_path)
+                     VALUES(?1,'p4','active',2,?2,?3)",
+                    rusqlite::params![
+                        ProjectId::from_u128(0x9040_0001).to_string(),
+                        now.as_i64(),
+                        saved_root
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO missions(mission_id,project_id,owner_kind,owner_user_id,completion_policy,state,revision)
+                     VALUES(?1,?2,'user','p4-alice','human','active',1)",
+                    rusqlite::params![
+                        MissionId::from_u128(0x9040_0002).to_string(),
+                        ProjectId::from_u128(0x9040_0001).to_string()
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        crate::guard_runtime::register_daemon_options(
+            daemon_id,
+            false,
+            Vec::new(),
+            Arc::new(unleash_platform::UnavailableOsKeyring::new("test")),
+        );
+        (dir, proj_root, store, daemon_id)
+    }
+
+    #[test]
+    fn dispose_undispatched_approved_terminal_only_cleans_secrets_when_actually_disposed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (dir, proj_root, store, daemon_id) = open_point4_bench();
+
+        // 1. Already-dispatched allocation: `dispose_undispatched_terminal_allocation_by_action` returns Ok(None)
+        //    so `canaries.secret` MUST be preserved for the running process-host!
+        let dispatched_terminal = TerminalId::from_u128(0x9040_0010);
+        let dispatched_action =
+            prepare_fixture_allocation(&store, &proj_root, dispatched_terminal, "p4-dispatched", 1);
+        let dispatched_record = store
+            .inspect_terminal_allocation_snapshot(dispatched_terminal)
+            .unwrap()
+            .value
+            .unwrap();
+        store
+            .record_action_dispatch(unleash_store::ActionDispatchInput {
+                dispatch_id: unleash_domain::DispatchId::from_u128(0x9040_d001).to_string(),
+                action_id: dispatched_action,
+                ordinal: 1,
+                adapter_id: "owned-fixture".into(),
+                request_hash: dispatched_record.context_digest,
+                provider_request_id: None,
+                transport_state: "dispatched".into(),
+                receipt_hash: None,
+            })
+            .unwrap();
+        let dispatched_canary = dir.path().join("dispatched-canaries.secret");
+        std::fs::write(&dispatched_canary, b"CANARY\n").unwrap();
+        crate::guard_runtime::register_canary_file_for_daemon(
+            daemon_id,
+            dispatched_terminal,
+            dispatched_canary.clone(),
+        );
+
+        let res_dispatched = rt.block_on(dispose_undispatched_action_and_cleanup_secrets(
+            Arc::clone(&store),
+            daemon_id,
+            dispatched_action,
+            "approved_terminal_execution_rejected_before_dispatch",
+            true,
+        ));
+        assert_eq!(res_dispatched, None);
+        assert!(
+            dispatched_canary.exists(),
+            "canaries.secret must NOT be removed when process-host dispatch already existed"
+        );
+        assert!(crate::guard_runtime::has_canary_file_for_daemon(
+            daemon_id,
+            dispatched_terminal
+        ));
+
+        // 2. Truly undispatched allocation: returns Ok(Some(tid)) and DOES remove `canaries.secret`.
+        let undispatched_terminal = TerminalId::from_u128(0x9040_0020);
+        let undispatched_action = prepare_fixture_allocation(
+            &store,
+            &proj_root,
+            undispatched_terminal,
+            "p4-undispatched",
+            2,
+        );
+        let undispatched_canary = dir.path().join("undispatched-canaries.secret");
+        std::fs::write(&undispatched_canary, b"CANARY\n").unwrap();
+        crate::guard_runtime::register_canary_file_for_daemon(
+            daemon_id,
+            undispatched_terminal,
+            undispatched_canary.clone(),
+        );
+
+        let res_undispatched = rt.block_on(dispose_undispatched_action_and_cleanup_secrets(
+            Arc::clone(&store),
+            daemon_id,
+            undispatched_action,
+            "approved_terminal_resume_rejected",
+            true,
+        ));
+        assert_eq!(res_undispatched, Some(undispatched_terminal));
+        assert!(!undispatched_canary.exists());
+        assert!(!crate::guard_runtime::has_canary_file_for_daemon(
+            daemon_id,
+            undispatched_terminal
+        ));
+
+        crate::guard_runtime::cleanup_daemon_state(daemon_id);
+    }
 }

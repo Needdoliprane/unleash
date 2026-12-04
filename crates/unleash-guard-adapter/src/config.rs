@@ -32,12 +32,13 @@ pub const MIN_HMAC_KEY_BYTES: usize = 16;
 
 /// Configuration validée et immuable de [`crate::HttpGuardAdapter`].
 ///
-/// Les secrets (`bearer_token` et `hmac_key`) sont encapsulés avec zéroïsation automatique
-/// à la libération et strictement masqués dans `Debug` et `Display`.
+/// Les secrets (`bearer_token`, `hmac_key` et `client_identity_pem`) sont encapsulés avec
+/// zéroïsation automatique à la libération et strictement masqués dans `Debug` et `Display`.
 #[derive(Clone)]
 pub struct GuardAdapterConfig {
     endpoint: Url,
     allow_loopback_http: bool,
+    require_mtls: bool,
     contract_version: String,
     mapping_profile: GuardMappingProfile,
     timeout: Duration,
@@ -45,6 +46,8 @@ pub struct GuardAdapterConfig {
     max_response_bytes: usize,
     bearer_token: Option<SecretString>,
     hmac_key: Option<Zeroizing<Vec<u8>>>,
+    client_identity_pem: Option<Zeroizing<Vec<u8>>>,
+    tls_root_certs_pem: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for GuardAdapterConfig {
@@ -52,6 +55,7 @@ impl fmt::Debug for GuardAdapterConfig {
         f.debug_struct("GuardAdapterConfig")
             .field("endpoint", &self.endpoint.as_str())
             .field("allow_loopback_http", &self.allow_loopback_http)
+            .field("require_mtls", &self.require_mtls)
             .field("contract_version", &self.contract_version)
             .field("mapping_profile", &self.mapping_profile)
             .field("timeout", &self.timeout)
@@ -73,6 +77,15 @@ impl fmt::Debug for GuardAdapterConfig {
                     &"<none>"
                 },
             )
+            .field(
+                "client_identity_pem",
+                if self.client_identity_pem.is_some() {
+                    &"[REDACTED]"
+                } else {
+                    &"<none>"
+                },
+            )
+            .field("has_tls_root_certs", &self.tls_root_certs_pem.is_some())
             .finish()
     }
 }
@@ -81,8 +94,9 @@ impl fmt::Display for GuardAdapterConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "GuardAdapterConfig(endpoint={}, contract_version={}, timeout_ms={}, max_response_bytes={}, auth={}, hmac={})",
+            "GuardAdapterConfig(endpoint={}, mtls={}, contract_version={}, timeout_ms={}, max_response_bytes={}, auth={}, hmac={}, client_id={})",
             self.endpoint,
+            self.require_mtls,
             self.contract_version,
             self.timeout.as_millis(),
             self.max_response_bytes,
@@ -96,6 +110,11 @@ impl fmt::Display for GuardAdapterConfig {
             } else {
                 "none"
             },
+            if self.client_identity_pem.is_some() {
+                "[REDACTED]"
+            } else {
+                "none"
+            },
         )
     }
 }
@@ -105,6 +124,7 @@ impl fmt::Display for GuardAdapterConfig {
 pub struct GuardAdapterConfigBuilder {
     endpoint: String,
     allow_loopback_http: bool,
+    require_mtls: bool,
     contract_version: String,
     mapping_profile: GuardMappingProfile,
     timeout: Duration,
@@ -112,15 +132,20 @@ pub struct GuardAdapterConfigBuilder {
     max_response_bytes: usize,
     bearer_token: Option<SecretString>,
     hmac_key: Option<Zeroizing<Vec<u8>>>,
+    client_identity_pem: Option<Zeroizing<Vec<u8>>>,
+    tls_root_certs_pem: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for GuardAdapterConfigBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GuardAdapterConfigBuilder")
             .field("allow_loopback_http", &self.allow_loopback_http)
+            .field("require_mtls", &self.require_mtls)
             .field("contract_version", &self.contract_version)
             .field("has_bearer_token", &self.bearer_token.is_some())
             .field("has_hmac_key", &self.hmac_key.is_some())
+            .field("has_client_identity", &self.client_identity_pem.is_some())
+            .field("has_tls_root_certs", &self.tls_root_certs_pem.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -132,6 +157,7 @@ impl GuardAdapterConfigBuilder {
         Self {
             endpoint: endpoint.into(),
             allow_loopback_http: false,
+            require_mtls: false,
             contract_version: String::from(DEFAULT_CONTRACT_VERSION),
             mapping_profile: GuardMappingProfile::NoneAccepted,
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
@@ -139,6 +165,8 @@ impl GuardAdapterConfigBuilder {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             bearer_token: None,
             hmac_key: None,
+            client_identity_pem: None,
+            tls_root_certs_pem: None,
         }
     }
 
@@ -146,6 +174,13 @@ impl GuardAdapterConfigBuilder {
     #[must_use]
     pub const fn allow_loopback_http(mut self, allow: bool) -> Self {
         self.allow_loopback_http = allow;
+        self
+    }
+
+    /// Exige strictement mTLS (HTTPS + identité cliente PEM valide ; zéro repli TLS simple).
+    #[must_use]
+    pub const fn require_mtls(mut self, require: bool) -> Self {
+        self.require_mtls = require;
         self
     }
 
@@ -209,6 +244,20 @@ impl GuardAdapterConfigBuilder {
         self
     }
 
+    /// Fixe l'identité cliente PEM (chaîne cert + clé privée) pour mTLS.
+    #[must_use]
+    pub fn client_identity_pem(mut self, pem: Vec<u8>) -> Self {
+        self.client_identity_pem = Some(Zeroizing::new(pem));
+        self
+    }
+
+    /// Ajoute un bundle de certificats CA PEM pour la vérification du pair AI-Guard.
+    #[must_use]
+    pub fn tls_root_certs_pem(mut self, pem: Vec<u8>) -> Self {
+        self.tls_root_certs_pem = Some(pem);
+        self
+    }
+
     /// Valide tous les paramètres et construit la configuration.
     ///
     /// # Errors
@@ -222,6 +271,7 @@ impl GuardAdapterConfigBuilder {
         let cfg = GuardAdapterConfig {
             endpoint,
             allow_loopback_http: self.allow_loopback_http,
+            require_mtls: self.require_mtls,
             contract_version: self.contract_version.trim().to_owned(),
             mapping_profile: self.mapping_profile,
             timeout: self.timeout,
@@ -229,6 +279,8 @@ impl GuardAdapterConfigBuilder {
             max_response_bytes: self.max_response_bytes,
             bearer_token: self.bearer_token,
             hmac_key: self.hmac_key,
+            client_identity_pem: self.client_identity_pem,
+            tls_root_certs_pem: self.tls_root_certs_pem,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -318,6 +370,46 @@ impl GuardAdapterConfig {
             });
         }
 
+        if self.require_mtls {
+            if self.endpoint.scheme() != "https" {
+                return Err(GuardAdapterError::InvalidConfig {
+                    reason: String::from("mTLS exige strictement un endpoint HTTPS"),
+                });
+            }
+            if self
+                .client_identity_pem
+                .as_ref()
+                .is_none_or(|p| p.is_empty())
+            {
+                return Err(GuardAdapterError::InvalidConfig {
+                    reason: String::from(
+                        "mTLS activé mais aucune identité cliente PEM fournie (fail-closed)",
+                    ),
+                });
+            }
+        }
+
+        if let Some(pem) = &self.client_identity_pem
+            && (pem.is_empty() || reqwest::Identity::from_pem(pem.as_slice()).is_err())
+        {
+            return Err(GuardAdapterError::InvalidConfig {
+                reason: String::from("identité cliente mTLS PEM invalide ou incomplète"),
+            });
+        }
+
+        if let Some(ca_pem) = &self.tls_root_certs_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(ca_pem.as_slice()).map_err(|_| {
+                GuardAdapterError::InvalidConfig {
+                    reason: String::from("bundle CA TLS PEM invalide"),
+                }
+            })?;
+            if certs.is_empty() {
+                return Err(GuardAdapterError::InvalidConfig {
+                    reason: String::from("bundle CA TLS PEM vide"),
+                });
+            }
+        }
+
         Ok(())
     }
 
@@ -375,6 +467,18 @@ impl GuardAdapterConfig {
         self.hmac_key.is_some()
     }
 
+    /// Indique si mTLS strict est exigé par cette configuration.
+    #[must_use]
+    pub const fn require_mtls(&self) -> bool {
+        self.require_mtls
+    }
+
+    /// Indique si une identité cliente PEM est configurée.
+    #[must_use]
+    pub const fn has_client_identity(&self) -> bool {
+        self.client_identity_pem.is_some()
+    }
+
     /// Vérifie si `text` contient l'un des secrets configurés dans cet adaptateur.
     #[must_use]
     pub fn contains_secret_material(&self, text: &str) -> bool {
@@ -398,6 +502,17 @@ impl GuardAdapterConfig {
                 return true;
             }
         }
+        if let Some(pem) = &self.client_identity_pem
+            && let Ok(pem_str) = std::str::from_utf8(pem.as_slice())
+            && let Some(priv_start) = pem_str.find("PRIVATE KEY-----")
+            && let Some(priv_section) = pem_str.get(priv_start..)
+            && let Some(first_body) = priv_section.lines().nth(1)
+        {
+            let trimmed = first_body.trim();
+            if trimmed.len() >= 16 && text.contains(trimmed) {
+                return true;
+            }
+        }
         false
     }
 
@@ -411,7 +526,7 @@ impl GuardAdapterConfig {
 
     pub(crate) fn build_http_client(&self) -> Result<reqwest::Client, GuardAdapterError> {
         self.validate()?;
-        reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .tls_backend_rustls()
             .https_only(self.endpoint.scheme() == "https")
             .no_proxy()
@@ -419,7 +534,27 @@ impl GuardAdapterConfig {
             .retry(reqwest::retry::never())
             .connect_timeout(self.connect_timeout)
             .read_timeout(self.timeout)
-            .timeout(self.timeout)
+            .timeout(self.timeout);
+
+        if let Some(pem) = &self.client_identity_pem {
+            let identity = reqwest::Identity::from_pem(pem.as_slice()).map_err(|_| {
+                GuardAdapterError::InvalidConfig {
+                    reason: String::from("échec de chargement de l'identité cliente mTLS PEM"),
+                }
+            })?;
+            builder = builder.identity(identity);
+        }
+
+        if let Some(ca_pem) = &self.tls_root_certs_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(ca_pem.as_slice()).map_err(|_| {
+                GuardAdapterError::InvalidConfig {
+                    reason: String::from("échec de chargement du bundle CA PEM AI-Guard"),
+                }
+            })?;
+            builder = builder.tls_certs_merge(certs);
+        }
+
+        builder
             .build()
             .map_err(|_| GuardAdapterError::InvalidConfig {
                 reason: String::from("échec de construction du client HTTP TLS rustls"),
@@ -579,5 +714,43 @@ mod tests {
             assert!(c.contains_secret_material("header: unit-secret-bearer"));
             assert!(c.contains_secret_material("key=unit-secret-hmac"));
         }
+    }
+
+    #[test]
+    fn mtls_config_rejects_missing_or_invalid_identity_and_non_https() {
+        let missing_id = GuardAdapterConfig::builder("https://guard.internal:8443")
+            .require_mtls(true)
+            .build();
+        assert!(matches!(
+            missing_id,
+            Err(GuardAdapterError::InvalidConfig { .. })
+        ));
+
+        let http_mtls = GuardAdapterConfig::builder("http://127.0.0.1:8443")
+            .allow_loopback_http(true)
+            .require_mtls(true)
+            .client_identity_pem(b"not-valid-pem".to_vec())
+            .build();
+        assert!(matches!(
+            http_mtls,
+            Err(GuardAdapterError::InvalidConfig { .. })
+        ));
+
+        let bad_pem = GuardAdapterConfig::builder("https://guard.internal:8443")
+            .require_mtls(true)
+            .client_identity_pem(b"not-valid-pem".to_vec())
+            .build();
+        assert!(matches!(
+            bad_pem,
+            Err(GuardAdapterError::InvalidConfig { .. })
+        ));
+
+        let bad_ca = GuardAdapterConfig::builder("https://guard.internal:8443")
+            .tls_root_certs_pem(b"not-a-cert".to_vec())
+            .build();
+        assert!(matches!(
+            bad_ca,
+            Err(GuardAdapterError::InvalidConfig { .. })
+        ));
     }
 }

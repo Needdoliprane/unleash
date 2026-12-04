@@ -25,8 +25,9 @@ pub mod manifest;
 pub mod verify;
 
 pub use apply::{
-    OrphanReconciliation, UpdateReceipt, apply_atomic_update, apply_atomic_update_with_timestamp,
-    inspect_orphan_rollbacks, reconcile_orphan_rollbacks,
+    MAX_EXEC_VERIFY_TIMEOUT, MIN_EXEC_VERIFY_TIMEOUT, OrphanReconciliation, UpdateReceipt,
+    apply_atomic_update, apply_atomic_update_with_timestamp, inspect_orphan_rollbacks,
+    reconcile_orphan_rollbacks, verify_executable_post_swap,
 };
 pub use download::{
     DownloadConfig, StagedArtifact, download_verified_artifact, validate_asset_url,

@@ -1360,3 +1360,30 @@ mod linux_strict_e2e {
         proxy.shutdown();
     }
 }
+
+#[test]
+fn t_audit_track_b_malformed_bootstrap_is_scrubbed_and_removed() {
+    let dir = local_test_dir("w3a-malformed-bootstrap").unwrap();
+    let runtime = dir.path().join("rt");
+    ensure_private_rendezvous_dir(&runtime).unwrap();
+    let bootstrap_path = runtime.join("bootstrap.json");
+    let malformed =
+        br#"{"protocol_version":"corrupt","arguments":["--token=CANARY-A02-001-MALFORMED"]"#;
+    write_private_file_atomic(&bootstrap_path, malformed).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unleash-process-host"))
+        .arg("--bootstrap")
+        .arg(&bootstrap_path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "malformed bootstrap.json must be rejected cleanly"
+    );
+    assert!(
+        !bootstrap_path.exists(),
+        "A02-001 violated: malformed bootstrap.json was left on disk after decode failure"
+    );
+}

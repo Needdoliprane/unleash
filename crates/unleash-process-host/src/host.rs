@@ -146,6 +146,7 @@ pub struct ProcessHostServer {
     shared: Arc<ServerShared>,
     listener: Mutex<Option<UnixListener>>,
     drain_handles: Mutex<Vec<JoinHandle<()>>>,
+    conn_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for ProcessHostServer {
@@ -456,7 +457,16 @@ impl ProcessHostServer {
             shared,
             listener: Mutex::new(Some(listener)),
             drain_handles: Mutex::new(drain_handles),
+            conn_handles: Mutex::new(Vec::new()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_conn_handle_count(&self) -> usize {
+        self.conn_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Chemin du socket Unix privé d'écoute.
@@ -508,15 +518,15 @@ impl ProcessHostServer {
                 reason: String::from("listener Unix déjà consommé"),
             })?;
 
-        let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
-
         while !self.shared.shutdown.load(Ordering::SeqCst) {
+            prune_finished_conn_handles(&self.conn_handles);
             match listener.accept() {
                 Ok((stream, _addr)) => {
                     if self.shared.shutdown.load(Ordering::SeqCst) {
                         drop(stream);
                         break;
                     }
+                    prune_finished_conn_handles(&self.conn_handles);
                     let active = self.shared.active_connections.load(Ordering::SeqCst);
                     if active >= u64::try_from(MAX_CONCURRENT_CONNECTIONS).unwrap_or(16) {
                         tracing::warn!(
@@ -538,7 +548,10 @@ impl ProcessHostServer {
                                 .fetch_sub(1, Ordering::SeqCst);
                         })
                     {
-                        conn_handles.push(handle);
+                        self.conn_handles
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(handle);
                     } else {
                         self.shared
                             .active_connections
@@ -563,7 +576,13 @@ impl ProcessHostServer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
 
-        for h in conn_handles {
+        let conns = std::mem::take(
+            &mut *self
+                .conn_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for h in conns {
             let _ = h.join();
         }
 
@@ -1812,5 +1831,26 @@ const fn current_identity_backend() -> unleash_platform::IdentityBackend {
     #[cfg(not(target_os = "macos"))]
     {
         unleash_platform::IdentityBackend::LinuxProcfs
+    }
+}
+
+fn prune_finished_conn_handles(handles: &Mutex<Vec<JoinHandle<()>>>) {
+    let finished: Vec<JoinHandle<()>> = {
+        let mut guard = handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut i = 0;
+        let mut done = Vec::new();
+        while i < guard.len() {
+            if guard.get(i).is_some_and(JoinHandle::is_finished) {
+                done.push(guard.swap_remove(i));
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+        done
+    };
+    for h in finished {
+        let _ = h.join();
     }
 }
