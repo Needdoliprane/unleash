@@ -502,7 +502,10 @@ impl UnleashStore {
                 params![context.action_id.to_string(), context.probe_id.to_string()],
                 |row| row.get(0),
             )?;
-            if !active_authorizing {
+            if !active_authorizing || context.deadline <= now {
+                return Ok(None);
+            }
+            if context.profile.declared_locality != DataLocality::LocalOnly {
                 return Ok(None);
             }
             if config.clock_uncertain.load(Ordering::Acquire) {

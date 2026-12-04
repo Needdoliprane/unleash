@@ -127,8 +127,13 @@ pub(super) fn observe_loopback_owner(
                     matching_pids.push(pid);
                 }
             }
-            Err(TcpListenerError::IdentityChanged | TcpListenerError::IncompleteDescriptorList) => {
-                // Process exited or descriptor churned concurrently on an unrelated PID.
+            Err(
+                TcpListenerError::IdentityChanged
+                | TcpListenerError::IncompleteDescriptorList
+                | TcpListenerError::AccessDenied,
+            ) => {
+                // Process exited, descriptor churned, or non-dumpable same-UID sibling PID
+                // (e.g. ssh-agent) denied /proc/<pid>/fd; keep fail-closed check on matched PID.
             }
             Err(err) => return Err(err),
         }

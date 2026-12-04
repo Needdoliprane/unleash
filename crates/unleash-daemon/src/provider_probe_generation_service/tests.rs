@@ -1786,22 +1786,29 @@ impl super::LoopbackPeerObserver for InjectedLoopbackObserver {
         &self,
         candidates: &[std::net::SocketAddr],
     ) -> Result<super::ObservedLoopbackPeer, &'static str> {
-        let endpoint = candidates
-            .first()
-            .copied()
-            .ok_or("missing candidate loopback address")?;
-        let identity = if let Some(ref id) = self.identity {
-            id.clone()
-        } else {
-            unleash_platform::observe_loopback_listener_owner(endpoint)
-                .map_err(|_| "loopback listener owner unavailable")?
-        };
-        Ok(super::ObservedLoopbackPeer {
-            endpoint,
-            identity,
-            executable_basename: self.basename.clone(),
-            executable_digest: None,
-        })
+        if let Some(ref id) = self.identity {
+            let endpoint = candidates
+                .first()
+                .copied()
+                .ok_or("missing candidate loopback address")?;
+            return Ok(super::ObservedLoopbackPeer {
+                endpoint,
+                identity: id.clone(),
+                executable_basename: self.basename.clone(),
+                executable_digest: None,
+            });
+        }
+        for &endpoint in candidates {
+            if let Ok(identity) = unleash_platform::observe_loopback_listener_owner(endpoint) {
+                return Ok(super::ObservedLoopbackPeer {
+                    endpoint,
+                    identity,
+                    executable_basename: self.basename.clone(),
+                    executable_digest: None,
+                });
+            }
+        }
+        Err("loopback listener owner unavailable")
     }
 }
 
