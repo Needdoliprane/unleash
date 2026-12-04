@@ -13,6 +13,7 @@ import os
 import plistlib
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -76,6 +77,31 @@ def validate_tag(tag: str) -> str:
             f"invalid release tag {tag!r}: must not end with '.lock'"
         )
     return tag
+
+
+def check_github_release_available(tag: str, repository: str) -> None:
+    """Proceed only when both exact resources return HTTP 404."""
+    tag = validate_tag(tag)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise ValueError("GitHub repository must be owner/name")
+    for kind, resource in (("tag", "git/ref/tags"), ("release", "releases/tags")):
+        try:
+            response = subprocess.run(
+                ["gh", "api", "--include", f"repos/{repository}/{resource}/{tag}"],
+                capture_output=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired as err:
+            raise ValueError(f"GitHub {kind} availability check timed out") from err
+        line = response.stdout.partition(b"\n")[0].rstrip(b"\r")
+        status_line = re.fullmatch(rb"HTTP/[0-9]+(?:\.[0-9]+)? ([1-5][0-9]{2})(?: [^\r\n]*)?", line)
+        status = int(status_line[1]) if status_line else None
+        if response.returncode != 0 and status == 404:
+            continue
+        if response.returncode == 0 and status is not None and 200 <= status < 300:
+            raise ValueError(f"GitHub {kind} {tag!r} already exists in {repository}")
+        observed = f"HTTP {status}" if status is not None else "no HTTP status"
+        raise ValueError(f"Could not verify GitHub {kind} availability ({observed})")
 
 
 def validate_target(target: str) -> str:
@@ -558,6 +584,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_debv.add_argument("tag", help="Release tag to normalize")
 
+    p_available = sub.add_parser(
+        "check-release-available", help="Verify that the GitHub tag and release are absent"
+    )
+    p_available.add_argument("--tag", required=True)
+    p_available.add_argument("--repository", required=True)
+
     p_tar = sub.add_parser(
         "package-tarball", help="Package binaries and legal/SBOM metadata into .tar.gz"
     )
@@ -620,6 +652,8 @@ def main(argv: list[str] | None = None) -> int:
             print(validate_tag(args.tag))
         elif args.command == "debian-version":
             print(debian_version(args.tag))
+        elif args.command == "check-release-available":
+            check_github_release_available(args.tag, args.repository)
         elif args.command == "package-tarball":
             out = package_tarball(
                 args.tag,

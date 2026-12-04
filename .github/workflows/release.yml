@@ -91,33 +91,8 @@ jobs:
 
           RELEASE_TITLE="$(TAG="$VALID_TAG" python3 -B -c 'import os, sys; t = os.environ.get("INPUT_RELEASE_NAME", ""); sys.exit("release_name must not contain newlines or control characters") if any(ord(c) < 32 or ord(c) == 127 for c in t) else print(t.strip() or "OVPT Unleash " + os.environ["TAG"])')"
 
-          set +e
-          ref_payload=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${VALID_TAG}" 2>&1)
-          tag_rc=$?
-          set -e
-          if [[ "$tag_rc" -eq 0 ]]; then
-            exact_match="$(TAG="$VALID_TAG" REF_JSON="$ref_payload" python3 -B -c 'import json, os; d = json.loads(os.environ["REF_JSON"]); items = d if isinstance(d, list) else [d]; target = "refs/tags/" + os.environ["TAG"]; print("true" if any(isinstance(x, dict) and x.get("ref") == target for x in items) else "false")')"
-            if [[ "$exact_match" == "true" ]]; then
-              echo "::error::Tag '${VALID_TAG}' already exists in ${GITHUB_REPOSITORY}; refusing to overwrite."
-              exit 1
-            fi
-          elif [[ "$ref_payload" != *"404"* && "$ref_payload" != *"Not Found"* ]]; then
-            echo "::error::Failed to verify tag availability for '${VALID_TAG}': ${ref_payload}"
-            exit 1
-          fi
-
-          set +e
-          rel_check_err=$(gh release view "$VALID_TAG" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null)
-          rel_rc=$?
-          set -e
-          if [[ "$rel_rc" -eq 0 ]]; then
-            echo "::error::GitHub Release for '${VALID_TAG}' already exists in ${GITHUB_REPOSITORY}; refusing to overwrite."
-            exit 1
-          fi
-          if [[ "$rel_check_err" != *"404"* && "$rel_check_err" != *"release not found"* && "$rel_check_err" != *"Not Found"* ]]; then
-            echo "::error::Failed to verify release availability for '${VALID_TAG}': ${rel_check_err}"
-            exit 1
-          fi
+          python3 -B tools/release_bundle.py check-release-available \
+            --tag "$VALID_TAG" --repository "$GITHUB_REPOSITORY"
 
           LINUX_MATRIX="$(python3 -B -c 'import json, os; rows = [{"runner": "ubuntu-latest", "target": "linux-x86_64", "deb_arch": "amd64"}]; rows.append({"runner": "ubuntu-24.04-arm", "target": "linux-aarch64", "deb_arch": "arm64"}) if os.environ.get("INCLUDE_LINUX_ARM64") == "true" else None; print(json.dumps(rows, separators=(",", ":")))')"
 
@@ -505,33 +480,8 @@ jobs:
             --output "$NOTES_FILE"
 
           # Fail-closed guard: never overwrite an existing tag or release.
-          set +e
-          ref_payload=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>&1)
-          tag_rc=$?
-          set -e
-          if [[ "$tag_rc" -eq 0 ]]; then
-            exact_match="$(TAG="$TAG" REF_JSON="$ref_payload" python3 -B -c 'import json, os; d = json.loads(os.environ["REF_JSON"]); items = d if isinstance(d, list) else [d]; target = "refs/tags/" + os.environ["TAG"]; print("true" if any(isinstance(x, dict) and x.get("ref") == target for x in items) else "false")')"
-            if [[ "$exact_match" == "true" ]]; then
-              echo "::error::Tag '${TAG}' already exists in ${GITHUB_REPOSITORY}; refusing to overwrite."
-              exit 1
-            fi
-          elif [[ "$ref_payload" != *"404"* && "$ref_payload" != *"Not Found"* ]]; then
-            echo "::error::Failed to verify tag availability for '${TAG}': ${ref_payload}"
-            exit 1
-          fi
-
-          set +e
-          rel_check_err=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null)
-          rel_rc=$?
-          set -e
-          if [[ "$rel_rc" -eq 0 ]]; then
-            echo "::error::GitHub Release for '${TAG}' already exists in ${GITHUB_REPOSITORY}; refusing to overwrite."
-            exit 1
-          fi
-          if [[ "$rel_check_err" != *"404"* && "$rel_check_err" != *"release not found"* && "$rel_check_err" != *"Not Found"* ]]; then
-            echo "::error::Failed to verify release availability for '${TAG}': ${rel_check_err}"
-            exit 1
-          fi
+          python3 -B tools/release_bundle.py check-release-available \
+            --tag "$TAG" --repository "$GITHUB_REPOSITORY"
 
           gh_args=(
             "$TAG"
