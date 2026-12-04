@@ -1226,6 +1226,16 @@ async fn track_b_priv003_https_mtls_fails_closed_without_client_cert_and_connect
                 if n == 0 {
                     return;
                 }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first_line = head.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                if path == "/v1/capabilities" {
+                    let rsp =
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = tls.write_all(rsp).await;
+                    let _ = tls.shutdown().await;
+                    return;
+                }
                 let dto = GuardHealthResponse {
                     schema_version: "unleash.guard.v1".into(),
                     status: WireHealthStatus::Healthy,

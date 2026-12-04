@@ -115,10 +115,13 @@ async fn t_f017_009_suspend_resume_distinct_from_revoke_and_remote_capabilities(
         GuardCapabilities {
             protocol_version: String::from("unleash.guard_port.v1"),
             mapping_profile: GuardMappingProfile::NoneAccepted,
+            supports_revocation: false,
             supports_suspend_resume: false,
             supports_execute_authorized_action: false,
             supports_remote_approval: false,
             supports_remote_policy_write: false,
+            supports_policy_summary: false,
+            supports_audit_reference: false,
             supported_obligations: BTreeSet::new(),
         },
     ));
@@ -227,10 +230,13 @@ async fn t_f017_009_suspend_resume_distinct_from_revoke_and_remote_capabilities(
         GuardCapabilities {
             protocol_version: String::from("unleash.guard_port.v1"),
             mapping_profile: GuardMappingProfile::NoneAccepted,
+            supports_revocation: false,
             supports_suspend_resume: true,
             supports_execute_authorized_action: false,
             supports_remote_approval: false,
             supports_remote_policy_write: false,
+            supports_policy_summary: false,
+            supports_audit_reference: false,
             supported_obligations: BTreeSet::new(),
         },
     ));

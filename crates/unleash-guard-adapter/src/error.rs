@@ -91,6 +91,15 @@ pub enum GuardAdapterError {
         observed: String,
     },
 
+    /// Conflit métier ou d'idempotence renvoyé par AI-Guard (`409 Conflict`).
+    #[error("conflit AI-Guard ({code}) : {reason}")]
+    Conflict {
+        /// Code de conflit fermé renvoyé par le garde.
+        code: String,
+        /// Motif sans secret.
+        reason: String,
+    },
+
     /// Échec de canonisation RFC 8785 ou de calcul HMAC/SHA-256.
     #[error("échec de canonisation cryptographique : {detail}")]
     CanonicalizationFailed {
@@ -120,6 +129,10 @@ impl GuardAdapterError {
                 GuardPortError::Unavailable { reason }
             }
             Self::Transport { detail } => GuardPortError::Transport { detail },
+            Self::Conflict { code, reason } => GuardPortError::Conflict {
+                code,
+                detail: reason,
+            },
             Self::ResponseTooLarge { limit_bytes } => GuardPortError::MalformedResponse {
                 detail: format!("réponse AI-Guard dépassant {limit_bytes} octets"),
             },

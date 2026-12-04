@@ -120,6 +120,15 @@ pub enum GuardPortError {
         /// Détail transport.
         detail: String,
     },
+
+    /// Conflit métier ou d'idempotence AI-Guard (ex. `IDEMPOTENCY_CONFLICT`, `APPROVAL_STATE_CONFLICT`).
+    #[error("Conflit AI-Guard ({code}) : {detail}")]
+    Conflict {
+        /// Code de conflit fermé renvoyé par le garde.
+        code: String,
+        /// Détail sans secret.
+        detail: String,
+    },
 }
 
 /// Erreur métier et de sécurité émise par [`crate::ActionBroker`] et ses validateurs.

@@ -225,10 +225,13 @@ impl DeterministicGuardDouble {
             GuardCapabilities {
                 protocol_version: String::from(GUARD_PORT_PROTOCOL_VERSION),
                 mapping_profile: profile,
+                supports_revocation: true,
                 supports_suspend_resume: false,
                 supports_execute_authorized_action: false,
                 supports_remote_approval,
                 supports_remote_policy_write: false,
+                supports_policy_summary: true,
+                supports_audit_reference: true,
                 supported_obligations,
             },
         )

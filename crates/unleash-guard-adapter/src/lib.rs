@@ -27,7 +27,12 @@ pub use config::{
 };
 pub use error::GuardAdapterError;
 pub use wire::{
+    GUARD_AUDIT_RESPONSE_HMAC_DOMAIN, GUARD_CAPABILITIES_RESPONSE_HMAC_DOMAIN,
+    GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN, GUARD_HEALTH_RESPONSE_HMAC_DOMAIN,
+    GUARD_POLICY_SUMMARY_RESPONSE_HMAC_DOMAIN, GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN,
     GuardEvaluateRequest as WireGuardEvaluateRequest, GuardEvaluateResponse, GuardHealthResponse,
-    WireGuardDecision, WireHealthStatus, hmac_sha256_hex, sanitize_attributes,
-    verify_hmac_sha256_hex,
+    WireAuditReferenceResponse, WireCapabilitiesResponse, WireGuardDecision, WireGuardErrorDetail,
+    WireGuardErrorResponse, WireHealthStatus, WirePolicySummaryResponse, WireRevocationRequest,
+    WireRevocationResponse, hmac_sha256_hex, hmac_sha256_hex_with_domain, parse_revocation_subject,
+    sanitize_attributes, verify_hmac_sha256_hex, verify_hmac_sha256_hex_with_domain,
 };

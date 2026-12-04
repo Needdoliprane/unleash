@@ -1605,6 +1605,8 @@ impl ActionBroker {
                     project_id: cmd.project_id,
                     reason: sanitized_reason,
                     revision: next_rev,
+                    actor_id: Some(caller.actor_id.to_string()),
+                    revocation_id: None,
                 };
                 match self.call_guard(port.suspend_subject(&req)).await {
                     Ok(_) => RemotePropagationStatus::Propagated,
@@ -1696,6 +1698,8 @@ impl ActionBroker {
                     project_id: cmd.project_id,
                     reason: sanitized_reason,
                     revision: next_rev,
+                    actor_id: Some(caller.actor_id.to_string()),
+                    revocation_id: None,
                 };
                 match self.call_guard(port.resume_subject(&req)).await {
                     Ok(_) => RemotePropagationStatus::Propagated,
@@ -1776,6 +1780,8 @@ impl ActionBroker {
                     project_id: cmd.project_id,
                     reason: sanitized_reason,
                     revision: next_rev,
+                    actor_id: Some(caller.actor_id.to_string()),
+                    revocation_id: None,
                 };
                 match self.call_guard(port.revoke_subject(&req)).await {
                     Ok(receipt) => {
@@ -2821,6 +2827,16 @@ impl ActionBroker {
                         self.sanitize(&format!("capacité non supportée '{capability}'")),
                     ),
                 )
+            }
+
+            Err(GuardPortError::Conflict { code, detail }) => {
+                // Conflit explicite du garde (ex. idempotence/approbation) : refus fail-closed sans repli.
+                let clean = self.sanitize(&format!("Conflit AI-Guard ({code}) : {detail}"));
+                mark_action_denied_locked(&mut st, action_id, &clean);
+                Err(ActionBrokerError::ContractViolation {
+                    reason: clean,
+                    terminal_immutable: false,
+                })
             }
         }
     }

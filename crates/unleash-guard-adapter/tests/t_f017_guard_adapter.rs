@@ -27,12 +27,12 @@ use tokio::sync::Notify;
 use unleash_action_broker::{
     ActionBroker, ActionBrokerError, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
     AuthorizationOutcome, BrokerConfig, CallerIdentity, ConfigureGuardCommand, EffectsClass,
-    ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardConstraint,
+    ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardConstraint, GuardDecisionRef,
     GuardEvaluateRequest as BrokerGuardEvaluateRequest, GuardEvaluationResponse, GuardHealthStatus,
-    GuardMappingProfile, GuardMode, GuardPort, GuardPortError, GuardSubjectSnapshot, IsolationMode,
-    IsolationRequirements, LocalAuthorityFallbackPolicy, NegotiateCapabilitiesRequest,
-    NormalizedResourceRef, RoleVersionRef, ScopeKind, SkillVersionRef, SubjectKind,
-    compute_effective_authority,
+    GuardMappingProfile, GuardMode, GuardPort, GuardPortError, GuardSubjectActionRequest,
+    GuardSubjectSnapshot, IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy,
+    NONE_ACCEPTED_PROFILE_ID, NegotiateCapabilitiesRequest, NormalizedResourceRef, RoleVersionRef,
+    ScopeKind, SkillVersionRef, SubjectKind, TypedSubjectRef, compute_effective_authority,
 };
 use unleash_domain::{
     ActionId, ActionState, ActorId, AgentId, AttemptId, AuthorityGeneration,
@@ -43,7 +43,9 @@ use unleash_domain::{
 use unleash_guard_adapter::wire::{
     GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN, GUARD_HEALTH_RESPONSE_HMAC_DOMAIN,
     GuardEvaluateRequest as WireEvaluateRequest, GuardEvaluateResponse, GuardHealthResponse,
-    WireGuardDecision, WireHealthStatus, sanitize_attributes,
+    WireAuditReferenceResponse, WireCapabilitiesResponse, WireGuardDecision, WireGuardErrorDetail,
+    WireGuardErrorResponse, WireHealthStatus, WirePolicySummaryResponse, WireRevocationRequest,
+    WireRevocationResponse, sanitize_attributes,
 };
 use unleash_guard_adapter::{
     DEFAULT_CONTRACT_VERSION, GuardAdapterConfig, GuardAdapterError, HttpGuardAdapter,
@@ -337,6 +339,59 @@ fn sign_raw_evaluate_payload(
     serde_json::to_string(&resp).unwrap()
 }
 
+fn sign_capabilities_payload(
+    mapping_profiles: Vec<String>,
+    supports_remote_approval: bool,
+    supported_obligations: Vec<String>,
+    hmac_key: &[u8],
+) -> String {
+    let mut resp = WireCapabilitiesResponse {
+        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+        protocol_version: String::from(GUARD_PORT_PROTOCOL_VERSION),
+        contract_versions: vec![
+            String::from(DEFAULT_CONTRACT_VERSION),
+            String::from("unleash.guard.v1.1"),
+        ],
+        mapping_profiles,
+        default_mapping_profile: String::from(NONE_ACCEPTED_PROFILE_ID),
+        supports_revocation: true,
+        supports_suspend_resume: false,
+        supports_execute_authorized_action: false,
+        supports_remote_approval,
+        supports_remote_policy_write: false,
+        supports_policy_summary: true,
+        supports_audit_reference: true,
+        supported_obligations,
+        supported_effect_classes: vec![
+            String::from("local_write"),
+            String::from("process_exec"),
+            String::from("network_egress"),
+        ],
+        max_timeout_ms: 60_000,
+        recommended_timeout_ms: 2_000,
+        checked_at_ms: 1_767_225_600_000,
+        signature_sha256: None,
+    };
+    resp.sign_hmac(hmac_key).unwrap();
+    serde_json::to_string(&resp).unwrap()
+}
+
+fn closed_error_body(code: &str, message: &str, request_id: Option<&str>) -> String {
+    let err = WireGuardErrorResponse {
+        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+        error: WireGuardErrorDetail {
+            code: code.to_owned(),
+            message: message.to_owned(),
+            retryable: false,
+            retry_after_s: None,
+            request_id: request_id.map(str::to_owned),
+            audit_ref: None,
+            existing_request_hash: None,
+        },
+    };
+    serde_json::to_string(&err).unwrap()
+}
+
 fn sign_raw_health_payload(
     schema_version: &str,
     status: WireHealthStatus,
@@ -418,6 +473,12 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
         *adapter.config().mapping_profile(),
         GuardMappingProfile::NoneAccepted
     );
+    server.push_json(&sign_capabilities_payload(
+        vec![String::from(NONE_ACCEPTED_PROFILE_ID)],
+        true,
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
     let caps = adapter
         .negotiate_capabilities(NegotiateCapabilitiesRequest {
             supported_protocol_versions: vec![String::from(GUARD_PORT_PROTOCOL_VERSION)],
@@ -426,6 +487,10 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
         })
         .await?;
     assert_eq!(caps.protocol_version, GUARD_PORT_PROTOCOL_VERSION);
+    assert!(caps.supports_revocation);
+    assert!(caps.supports_policy_summary);
+    assert!(caps.supports_audit_reference);
+    assert!(caps.supports_remote_approval);
     assert!(!caps.supports_execute_authorized_action);
     assert!(!caps.supports_suspend_resume);
     assert!(matches!(
@@ -440,6 +505,7 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
     ));
 
     let id_cursor = DeterministicIdGenerator::new(17_001);
+    let _caps_rid = id_cursor.new_uuid();
 
     // 1. Allow avec expiry + HMAC canonique RFC 8785 (séparé par domaine) + Bearer header vérifié.
     let req_allow = sample_broker_eval_request(100);
@@ -664,7 +730,13 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
         .with_id_generator(Arc::new(DeterministicIdGenerator::new(22_000))),
     );
 
-    // configure_guard appelle negotiate_capabilities puis check_health (GET /v1/health).
+    // configure_guard appelle negotiate_capabilities (GET /v1/capabilities) puis check_health (GET /v1/health).
+    server.push_json(&sign_capabilities_payload(
+        vec![String::from(NONE_ACCEPTED_PROFILE_ID)],
+        true,
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
     server.push_json(&sign_raw_health_payload(
         DEFAULT_CONTRACT_VERSION,
         WireHealthStatus::Healthy,
@@ -689,7 +761,8 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
     assert_eq!(snap.health_status, GuardHealthStatus::Healthy);
 
     let broker_id_cursor = DeterministicIdGenerator::new(22_000);
-    // configure_guard() appelle check_health(), qui consomme le premier request_id.
+    // configure_guard() appelle negotiate_capabilities() puis check_health(), consommant 2 request_ids.
+    let _caps_rid = broker_id_cursor.new_uuid();
     let _health_rid = broker_id_cursor.new_uuid();
     let broker_rid = broker_id_cursor.new_uuid().to_string();
     server.push_json(&sign_raw_evaluate_payload(
@@ -1429,7 +1502,13 @@ async fn t_f017_guard_adapter_guard_optional_cannot_bypass_sensitive_or_constrai
         .with_id_generator(Arc::new(DeterministicIdGenerator::new(44_000))),
     );
 
-    // configure_guard consomme le 1er request_id pour check_health.
+    // configure_guard consomme les 2 premiers request_ids pour capabilities puis check_health.
+    server.push_json(&sign_capabilities_payload(
+        vec![String::from(NONE_ACCEPTED_PROFILE_ID)],
+        false,
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
     server.push_json(&sign_raw_health_payload(
         DEFAULT_CONTRACT_VERSION,
         WireHealthStatus::Healthy,
@@ -1454,7 +1533,7 @@ async fn t_f017_guard_adapter_guard_optional_cannot_bypass_sensitive_or_constrai
         .await?;
 
     let requests_after_configure = server.request_count();
-    assert_eq!(requests_after_configure, 1);
+    assert_eq!(requests_after_configure, 2);
 
     // 1. E1 : une requête porteuse d'un secret sous GuardOptional DOIT être refusée GuardDenied
     //    (JAMAIS de repli fallback_policy_ref, zéro appel réseau).
@@ -1502,6 +1581,7 @@ async fn t_f017_guard_adapter_guard_optional_cannot_bypass_sensitive_or_constrai
     // 2. E3 : un Allow contraint sous profil NoneAccepted et mode GuardOptional DOIT être refusé
     //    GuardObligationUnsatisfied (JAMAIS autorisé et JAMAIS replié).
     let broker_id_cursor = DeterministicIdGenerator::new(44_000);
+    let _caps_rid = broker_id_cursor.new_uuid();
     let _health_rid = broker_id_cursor.new_uuid();
     let eval_rid = broker_id_cursor.new_uuid().to_string();
     server.push_json(&sign_raw_evaluate_payload(
@@ -1822,6 +1902,415 @@ async fn t_lot1_wire_evaluate_request_projects_all_revocable_identities_and_enfo
         } if reason_code == "SENSITIVE_GUARD_REQUEST"
     ));
     assert_eq!(server.request_count(), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_lot2_negotiate_capabilities_real_endpoint_hmac_caching_and_strict_404() -> TestResult {
+    let server = LoopbackGuardServer::start().await?;
+    let adapter = build_loopback_adapter(&server.base_url(), Duration::from_secs(2), 65_536);
+
+    // 1. 200 OK signé HMAC -> met en cache les capacités réelles et expose tous les drapeaux.
+    assert!(adapter.cached_capabilities().is_none());
+    server.push_json(&sign_capabilities_payload(
+        vec![
+            String::from(NONE_ACCEPTED_PROFILE_ID),
+            String::from("unleash.guard_mapping.approval_v1"),
+        ],
+        true,
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
+    let caps = adapter
+        .negotiate_capabilities(NegotiateCapabilitiesRequest {
+            supported_protocol_versions: vec![String::from(GUARD_PORT_PROTOCOL_VERSION)],
+            requested_mapping_profile: GuardMappingProfile::NoneAccepted,
+            requested_executor: ExecutorKind::Unleash,
+        })
+        .await?;
+    let cap_req = server.last_captured();
+    assert_eq!(cap_req.method, "GET");
+    assert_eq!(cap_req.path, "/v1/capabilities");
+    assert!(caps.supports_revocation);
+    assert!(caps.supports_remote_approval);
+    assert!(caps.supports_policy_summary);
+    assert!(caps.supports_audit_reference);
+    assert_eq!(adapter.cached_capabilities(), Some(caps));
+
+    // 2. Signature HMAC altérée -> Unauthorized fail-closed.
+    server.push_json(&sign_capabilities_payload(
+        vec![String::from(NONE_ACCEPTED_PROFILE_ID)],
+        false,
+        Vec::new(),
+        b"wrong-hmac-key-of-sufficient-length",
+    ));
+    let bad_sig = adapter
+        .negotiate_capabilities(NegotiateCapabilitiesRequest {
+            supported_protocol_versions: vec![String::from(GUARD_PORT_PROTOCOL_VERSION)],
+            requested_mapping_profile: GuardMappingProfile::NoneAccepted,
+            requested_executor: ExecutorKind::Unleash,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_sig, GuardPortError::Unauthorized { .. }));
+
+    // 3. Repli 404 toléré uniquement pour NoneAccepted + Unleash.
+    server.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
+        "404 Not Found",
+        &closed_error_body("NOT_FOUND", "not implemented", None),
+    )));
+    let fallback_caps = adapter
+        .negotiate_capabilities(NegotiateCapabilitiesRequest {
+            supported_protocol_versions: vec![String::from(GUARD_PORT_PROTOCOL_VERSION)],
+            requested_mapping_profile: GuardMappingProfile::NoneAccepted,
+            requested_executor: ExecutorKind::Unleash,
+        })
+        .await?;
+    assert!(!fallback_caps.supports_revocation);
+    assert!(!fallback_caps.supports_remote_approval);
+    assert!(!fallback_caps.supports_policy_summary);
+    assert!(!fallback_caps.supports_audit_reference);
+
+    // 4. Repli 404 strictement REFUSÉ pour profil Qualified.
+    let qualified_profile = GuardMappingProfile::Qualified {
+        profile_id: String::from("unleash.guard_mapping.approval_v1"),
+        version: 1,
+        supported_obligations: BTreeSet::new(),
+        supports_remote_approval: true,
+    };
+    let q_cfg = GuardAdapterConfig::builder(server.base_url())
+        .allow_loopback_http(true)
+        .timeout(Duration::from_secs(2))
+        .mapping_profile(qualified_profile.clone())
+        .hmac_key(SecretString::from(CANARY_HMAC_KEY.to_owned()))
+        .build()?;
+    let q_adapter = HttpGuardAdapter::new(q_cfg)?;
+    server.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
+        "404 Not Found",
+        &closed_error_body("NOT_FOUND", "not implemented", None),
+    )));
+    let err_404_q = q_adapter
+        .negotiate_capabilities(NegotiateCapabilitiesRequest {
+            supported_protocol_versions: vec![String::from(GUARD_PORT_PROTOCOL_VERSION)],
+            requested_mapping_profile: qualified_profile.clone(),
+            requested_executor: ExecutorKind::Unleash,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_404_q,
+        GuardPortError::UnsupportedCapability { .. }
+    ));
+
+    // 5. Qualified acceptant supports_remote_approval=true échoue si serveur annonce false.
+    server.push_json(&sign_capabilities_payload(
+        vec![String::from("unleash.guard_mapping.approval_v1")],
+        false,
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
+    let err_no_app = q_adapter
+        .negotiate_capabilities(NegotiateCapabilitiesRequest {
+            supported_protocol_versions: vec![String::from(GUARD_PORT_PROTOCOL_VERSION)],
+            requested_mapping_profile: qualified_profile,
+            requested_executor: ExecutorKind::Unleash,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_no_app,
+        GuardPortError::UnsupportedCapability { .. }
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_lot2_revoke_subject_and_read_revocation_all_seven_kinds_and_errors() -> TestResult {
+    let server = LoopbackGuardServer::start().await?;
+    let adapter = build_loopback_adapter(&server.base_url(), Duration::from_secs(2), 65_536);
+    let id_cursor = DeterministicIdGenerator::new(17_001);
+
+    let project_id = ProjectId::from_u128(505);
+    let cases = [
+        (TypedSubjectRef::Agent(AgentId::from_u128(1)), "agent", None),
+        (
+            TypedSubjectRef::Invocation(InvocationId::from_u128(2)),
+            "invocation",
+            None,
+        ),
+        (
+            TypedSubjectRef::ReplayWorker(ReplayWorkerId::from_u128(3)),
+            "replay_worker",
+            Some(project_id),
+        ),
+        (
+            TypedSubjectRef::Principal(ActorId::new("alice")?),
+            "principal",
+            None,
+        ),
+        (
+            TypedSubjectRef::RoleVersion(RoleVersionRef {
+                role_id: String::from("ops"),
+                version: 3,
+            }),
+            "role_version",
+            None,
+        ),
+        (
+            TypedSubjectRef::SkillVersion(SkillVersionRef {
+                skill_id: String::from("db-migrate"),
+                version: 2,
+            }),
+            "skill_version",
+            Some(project_id),
+        ),
+        (
+            TypedSubjectRef::ControlPlane(String::from("scheduler")),
+            "control_plane",
+            None,
+        ),
+    ];
+
+    for (idx, (subject, expected_kind, proj)) in cases.iter().enumerate() {
+        let req_id = id_cursor.new_uuid().to_string();
+        let revocation_id = format!("rev-lot2-{idx}");
+        let scope = if proj.is_some() { "project" } else { "global" };
+        let mut signed_resp = WireRevocationResponse {
+            schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+            request_id: req_id.clone(),
+            revocation_id: revocation_id.clone(),
+            remote_ref: format!("aig-rev-{revocation_id}"),
+            status: String::from("revoked"),
+            subject_kind: (*expected_kind).to_owned(),
+            subject_key: subject.canonical_key(),
+            scope: scope.to_owned(),
+            project_id: proj.map(|p| p.to_string()),
+            reason: String::from("revocation mandated"),
+            revision: u64::try_from(idx + 1).unwrap(),
+            revoked_at_ms: 1_767_225_601_000,
+            audit_ref: format!("audit:default:seq:{}", idx + 1),
+            signature_sha256: None,
+        };
+        signed_resp.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;
+        server.push_json(&serde_json::to_string(&signed_resp)?);
+
+        let broker_req = GuardSubjectActionRequest {
+            subject_key: subject.canonical_key(),
+            project_id: *proj,
+            reason: String::from("revocation mandated"),
+            revision: Revision::new(u64::try_from(idx + 1).unwrap()),
+            actor_id: Some(String::from("admin:sec")),
+            revocation_id: Some(revocation_id.clone()),
+        };
+        let receipt = adapter.revoke_subject(&broker_req).await?;
+        assert_eq!(receipt.remote_ref, format!("aig-rev-{revocation_id}"));
+
+        let cap = server.last_captured();
+        assert_eq!(cap.method, "POST");
+        assert_eq!(cap.path, "/v1/revocations");
+        let sent: WireRevocationRequest = serde_json::from_slice(&cap.body)?;
+        assert_eq!(sent.subject_kind, *expected_kind);
+        assert_eq!(sent.subject_key, subject.canonical_key());
+        assert_eq!(sent.scope, scope);
+        assert_eq!(sent.actor_id, "admin:sec");
+    }
+
+    // Relecture idempotente GET /v1/revocations/{revocation_id}.
+    let _read_req_id = id_cursor.new_uuid();
+    let mut read_resp = WireRevocationResponse {
+        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+        request_id: String::from("orig-req-1"),
+        revocation_id: String::from("rev-lot2-0"),
+        remote_ref: String::from("aig-rev-rev-lot2-0"),
+        status: String::from("revoked"),
+        subject_kind: String::from("agent"),
+        subject_key: TypedSubjectRef::Agent(AgentId::from_u128(1)).canonical_key(),
+        scope: String::from("global"),
+        project_id: None,
+        reason: String::from("revocation mandated"),
+        revision: 1,
+        revoked_at_ms: 1_767_225_601_000,
+        audit_ref: String::from("audit:default:seq:1"),
+        signature_sha256: None,
+    };
+    read_resp.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;
+    server.push_json(&serde_json::to_string(&read_resp)?);
+    let read_receipt = adapter.read_revocation("rev-lot2-0").await?;
+    assert_eq!(read_receipt.remote_ref, "aig-rev-rev-lot2-0");
+    assert_eq!(server.last_captured().path, "/v1/revocations/rev-lot2-0");
+
+    // 409 IDEMPOTENCY_CONFLICT -> GuardPortError::Conflict sans retry.
+    let _c_id = id_cursor.new_uuid();
+    let before = server.request_count();
+    server.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
+        "409 Conflict",
+        &closed_error_body("IDEMPOTENCY_CONFLICT", "payload mismatch", None),
+    )));
+    let req_conflict = GuardSubjectActionRequest {
+        subject_key: String::from("principal:alice"),
+        project_id: None,
+        reason: String::from("conflict"),
+        revision: Revision::new(1),
+        actor_id: Some(String::from("admin")),
+        revocation_id: Some(String::from("rev-lot2-0")),
+    };
+    let err_conflict = adapter.revoke_subject(&req_conflict).await.unwrap_err();
+    assert!(matches!(
+        err_conflict,
+        GuardPortError::Conflict { ref code, .. } if code == "IDEMPOTENCY_CONFLICT"
+    ));
+    assert_eq!(server.request_count() - before, 1);
+
+    // 401 & 429 fail-closed, et secret bloqué avant réseau.
+    let _u_id = id_cursor.new_uuid();
+    server.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
+        "401 Unauthorized",
+        &closed_error_body("UNAUTHORIZED", "bad token", None),
+    )));
+    assert!(matches!(
+        adapter.revoke_subject(&req_conflict).await,
+        Err(GuardPortError::Unauthorized { .. })
+    ));
+
+    let _rl_id = id_cursor.new_uuid();
+    server.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
+        "429 Too Many Requests",
+        &closed_error_body("RATE_LIMITED", "slow down", None),
+    )));
+    assert!(matches!(
+        adapter.revoke_subject(&req_conflict).await,
+        Err(GuardPortError::Unavailable { .. })
+    ));
+
+    let count_before_secret = server.request_count();
+    let mut secret_req = req_conflict;
+    secret_req.reason = format!("leak {CANARY_BEARER_TOKEN}");
+    assert!(matches!(
+        adapter.revoke_subject(&secret_req).await,
+        Err(GuardPortError::Unauthorized { .. })
+    ));
+    assert_eq!(server.request_count(), count_before_secret);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_lot2_read_policy_summary_zero_query_and_hmac() -> TestResult {
+    let server = LoopbackGuardServer::start().await?;
+    let adapter = build_loopback_adapter(&server.base_url(), Duration::from_secs(2), 65_536);
+
+    let mut summary_resp = WirePolicySummaryResponse {
+        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+        policy_version: String::from("15"),
+        policy_revision: 15,
+        policy_digest: format!("sha256:{}", "d".repeat(64)),
+        profile: String::from("strict"),
+        remote_write_supported: false,
+        external_admin_url: None,
+        summary: String::from("Strict policy active."),
+        jev_enabled: false,
+        active_revocations_count: 2,
+        checked_at_ms: 1_767_225_605_000,
+        signature_sha256: None,
+    };
+    summary_resp.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;
+    server.push_json(&serde_json::to_string(&summary_resp)?);
+
+    let out = adapter
+        .read_policy_summary(Some(ProjectId::from_u128(999)))
+        .await?;
+    assert_eq!(out.policy_revision, Revision::new(15));
+    assert!(!out.remote_write_supported);
+    assert_eq!(out.external_admin_url, None);
+    assert_eq!(out.summary, "Strict policy active.");
+    let cap = server.last_captured();
+    assert_eq!(cap.method, "GET");
+    assert_eq!(cap.path, "/v1/policy/summary");
+
+    // Signature HMAC invalide refusée fail-closed.
+    summary_resp.sign_hmac(b"wrong-key-of-sufficient-length-000")?;
+    server.push_json(&serde_json::to_string(&summary_resp)?);
+    let err = adapter.read_policy_summary(None).await.unwrap_err();
+    assert!(matches!(err, GuardPortError::Unauthorized { .. }));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_lot2_read_audit_reference_prefixes_percent_encoding_and_hmac() -> TestResult {
+    let server = LoopbackGuardServer::start().await?;
+    let adapter = build_loopback_adapter(&server.base_url(), Duration::from_secs(2), 65_536);
+    let aid = ActionId::from_u128(88_001);
+
+    // 1. Identifiant brut sans préfixe -> préfixé automatiquement par `eval:` et encodé `%3A`.
+    let mut audit_eval = WireAuditReferenceResponse {
+        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+        audit_id: String::from("audit:default:seq:7"),
+        kind: String::from("evaluate"),
+        status: String::from("committed"),
+        observed_at_ms: 1_767_225_610_000,
+        audit_seq: 7,
+        audit_hash: format!("sha256:{}", "e".repeat(64)),
+        request_id: String::from("req-1"),
+        evaluation_id: Some(String::from("eval-raw-uuid")),
+        revocation_id: None,
+        request_hash: format!("sha256:{}", "f".repeat(64)),
+        decision: Some(WireGuardDecision::Allow),
+        reason_code: Some(String::from("POLICY_ALLOW")),
+        policy_version: Some(String::from("1")),
+        expires_at_ms: Some(1_767_225_670_000),
+        signature_sha256: None,
+    };
+    audit_eval.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;
+    server.push_json(&serde_json::to_string(&audit_eval)?);
+
+    let dref_raw = GuardDecisionRef::new("eval-raw-uuid")?;
+    let got_eval = adapter.read_audit_reference(aid, Some(&dref_raw)).await?;
+    assert_eq!(got_eval.audit_id, "audit:default:seq:7");
+    assert_eq!(got_eval.status, "committed");
+    assert_eq!(server.last_captured().path, "/v1/audit/eval:eval-raw-uuid");
+
+    // 2. Préfixes connus conservés et caractères spéciaux percent-encodés sur un seul segment.
+    let mut audit_rev = WireAuditReferenceResponse {
+        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+        audit_id: String::from("audit:café crème:seq:9"),
+        kind: String::from("revocation"),
+        status: String::from("committed"),
+        observed_at_ms: 1_767_225_612_000,
+        audit_seq: 9,
+        audit_hash: format!("sha256:{}", "1".repeat(64)),
+        request_id: String::from("req-2"),
+        evaluation_id: None,
+        revocation_id: Some(String::from("rev-9")),
+        request_hash: format!("sha256:{}", "2".repeat(64)),
+        decision: None,
+        reason_code: None,
+        policy_version: None,
+        expires_at_ms: None,
+        signature_sha256: None,
+    };
+    audit_rev.sign_hmac(CANARY_HMAC_KEY.as_bytes())?;
+    server.push_json(&serde_json::to_string(&audit_rev)?);
+
+    let dref_accent = GuardDecisionRef::new("audit:café crème/seq:9")?;
+    let got_rev = adapter
+        .read_audit_reference(aid, Some(&dref_accent))
+        .await?;
+    assert_eq!(got_rev.audit_id, "audit:café crème:seq:9");
+    assert_eq!(
+        server.last_captured().path,
+        "/v1/audit/audit:caf%C3%A9%20cr%C3%A8me%2Fseq:9"
+    );
+
+    // 3. Absence de decision_ref -> Unavailable sans appel réseau.
+    let before_none = server.request_count();
+    assert!(matches!(
+        adapter.read_audit_reference(aid, None).await,
+        Err(GuardPortError::Unavailable { .. })
+    ));
+    assert_eq!(server.request_count(), before_none);
 
     Ok(())
 }

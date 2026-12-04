@@ -4,14 +4,14 @@
 use core::fmt;
 use std::collections::BTreeSet;
 use std::str::FromStr as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use secrecy::ExposeSecret as _;
 use sha2::{Digest, Sha256};
 use unleash_action_broker::{
-    BoxFuture, GUARD_PORT_PROTOCOL_VERSION, GuardAuditReference, GuardCapabilities,
+    BoxFuture, ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardAuditReference, GuardCapabilities,
     GuardConstraint, GuardDecisionRef, GuardEvaluateRequest as BrokerGuardEvaluateRequest,
     GuardEvaluationResponse, GuardHealthReport, GuardHealthStatus, GuardMappingProfile, GuardPort,
     GuardPortError, GuardRemotePolicySummary, GuardRevocationReceipt, GuardSubjectActionRequest,
@@ -27,13 +27,17 @@ use crate::config::GuardAdapterConfig;
 use crate::error::GuardAdapterError;
 use crate::wire::{
     GuardEvaluateRequest as WireEvaluateRequest, GuardEvaluateResponse, GuardHealthResponse,
-    MAX_WIRE_CONSTRAINTS, MAX_WIRE_STR_LEN, WireGuardDecision, WireHealthStatus,
+    MAX_SAFE_JSON_INTEGER, MAX_WIRE_CONSTRAINTS, MAX_WIRE_STR_LEN, WireAuditReferenceResponse,
+    WireCapabilitiesResponse, WireGuardDecision, WireGuardErrorResponse, WireHealthStatus,
+    WirePolicySummaryResponse, WireRevocationRequest, WireRevocationResponse,
     check_no_sensitive_text, sanitize_attributes,
 };
 
 const HEADER_CONTRACT_VERSION: &str = "x-unleash-guard-contract";
 const HEADER_REQUEST_ID: &str = "x-unleash-request-id";
 const MAX_OBSERVED_LEN: usize = 128;
+const MAX_AUDIT_REF_LEN: usize = 517;
+const DEFAULT_REVOCATION_ACTOR_ID: &str = "unleash-action-broker";
 
 /// Adaptateur HTTP/HTTPS versionné et strictement fail-closed implémentant [`GuardPort`].
 ///
@@ -49,6 +53,7 @@ pub struct HttpGuardAdapter {
     client: reqwest::Client,
     clock: Arc<dyn ClockPort>,
     id_generator: Option<Arc<dyn IdGeneratorPort>>,
+    cached_capabilities: Mutex<Option<GuardCapabilities>>,
 }
 
 impl fmt::Debug for HttpGuardAdapter {
@@ -71,7 +76,40 @@ impl HttpGuardAdapter {
             client,
             clock: Arc::new(SystemClockAndTimer::new()),
             id_generator: None,
+            cached_capabilities: Mutex::new(None),
         })
+    }
+
+    /// Retourne les dernières capacités négociées et mises en cache par [`GuardPort::negotiate_capabilities`].
+    #[must_use]
+    pub fn cached_capabilities(&self) -> Option<GuardCapabilities> {
+        self.cached_capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn store_cached_capabilities(&self, caps: GuardCapabilities) {
+        *self
+            .cached_capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(caps);
+    }
+
+    fn ensure_cached_capability(
+        &self,
+        capability: &str,
+        predicate: impl FnOnce(&GuardCapabilities) -> bool,
+    ) -> Result<(), GuardPortError> {
+        if let Some(caps) = self.cached_capabilities()
+            && !predicate(&caps)
+        {
+            return Err(GuardPortError::UnsupportedCapability {
+                capability: capability.to_owned(),
+                protocol_version: Some(caps.protocol_version),
+            });
+        }
+        Ok(())
     }
 
     /// Injecte une horloge personnalisée (tests déterministes).
@@ -224,7 +262,7 @@ impl HttpGuardAdapter {
             .to_string())
     }
 
-    fn endpoint_url(&self, leaf: &str) -> Result<Url, GuardAdapterError> {
+    fn endpoint_segments(&self, tail: &[&str]) -> Result<Url, GuardAdapterError> {
         let mut url = self.config.endpoint().clone();
         {
             let mut segments =
@@ -234,9 +272,15 @@ impl HttpGuardAdapter {
                     })?;
             segments.pop_if_empty();
             segments.push("v1");
-            segments.push(leaf);
+            for seg in tail {
+                segments.push(seg);
+            }
         }
         Ok(url)
+    }
+
+    fn endpoint_url(&self, leaf: &str) -> Result<Url, GuardAdapterError> {
+        self.endpoint_segments(&[leaf])
     }
 
     fn ensure_no_adapter_secret(&self, payload: &str) -> Result<(), GuardAdapterError> {
@@ -285,11 +329,11 @@ impl HttpGuardAdapter {
         Ok(())
     }
 
-    async fn send_and_read_bounded(
+    async fn send_and_read_bounded_reply(
         &self,
         mut req_builder: reqwest::RequestBuilder,
         request_id: &str,
-    ) -> Result<String, GuardAdapterError> {
+    ) -> Result<BoundedHttpReply, GuardAdapterError> {
         req_builder = req_builder
             .header(ACCEPT, "application/json")
             .header(HEADER_CONTRACT_VERSION, self.config.contract_version())
@@ -331,68 +375,720 @@ impl HttpGuardAdapter {
                     detail: format!("redirection HTTP {} refusée (fail-closed)", status.as_u16()),
                 });
             }
-            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                return Err(GuardAdapterError::Unauthorized {
-                    reason: format!("statut HTTP {}", status.as_u16()),
-                });
-            }
-            if status != StatusCode::OK {
-                return Err(GuardAdapterError::Unavailable {
-                    reason: format!("statut HTTP inattendu {}", status.as_u16()),
-                });
-            }
 
-            validate_response_content_type(&response)?;
-
-            if response
-                .content_length()
-                .is_some_and(|declared| declared > u64::try_from(max_bytes).unwrap_or(u64::MAX))
-            {
-                return Err(GuardAdapterError::ResponseTooLarge {
-                    limit_bytes: max_bytes,
+            if status == StatusCode::OK {
+                validate_response_content_type(&response)?;
+                let text =
+                    read_bounded_utf8_body(&mut response, max_bytes, timeout_ms, true).await?;
+                return Ok(BoundedHttpReply {
+                    status,
+                    body: text,
+                    parsed_error: None,
                 });
             }
 
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|err| {
-                if err.is_timeout() {
-                    GuardAdapterError::Timeout { timeout_ms }
-                } else {
-                    GuardAdapterError::Transport {
-                        detail: String::from("lecture du flux de réponse HTTP interrompue"),
-                    }
-                }
-            })? {
-                if body.len().saturating_add(chunk.len()) > max_bytes {
-                    return Err(GuardAdapterError::ResponseTooLarge {
-                        limit_bytes: max_bytes,
-                    });
-                }
-                body.extend_from_slice(&chunk);
-            }
-
-            if body.is_empty() {
-                return Err(GuardAdapterError::MalformedResponse {
-                    detail: String::from("corps de réponse HTTP vide"),
-                });
-            }
-
-            let text =
-                String::from_utf8(body).map_err(|_| GuardAdapterError::MalformedResponse {
-                    detail: String::from("corps de réponse HTTP non UTF-8"),
-                })?;
-            if text.trim().is_empty() {
-                return Err(GuardAdapterError::MalformedResponse {
-                    detail: String::from("corps de réponse HTTP blanc"),
-                });
-            }
-            Ok(text)
+            // Sur réponse d'erreur non-200 (ex. 400/401/403/404/409/429/500), lire le corps de
+            // manière bornée sans exiger de Content-Type JSON afin d'interpréter les codes fermés.
+            let text = read_bounded_utf8_body(&mut response, max_bytes, timeout_ms, false)
+                .await
+                .unwrap_or_default();
+            let parsed_error = (!text.is_empty())
+                .then(|| WireGuardErrorResponse::parse_strict(&text).ok())
+                .flatten();
+            Ok(BoundedHttpReply {
+                status,
+                body: text,
+                parsed_error,
+            })
         };
 
         tokio::time::timeout(timeout, fut)
             .await
             .map_err(|_| GuardAdapterError::Timeout { timeout_ms })?
     }
+
+    async fn send_and_read_bounded(
+        &self,
+        req_builder: reqwest::RequestBuilder,
+        request_id: &str,
+    ) -> Result<String, GuardAdapterError> {
+        let reply = self
+            .send_and_read_bounded_reply(req_builder, request_id)
+            .await?;
+        if reply.status == StatusCode::OK {
+            Ok(reply.body)
+        } else {
+            Err(map_http_error_status(
+                &reply,
+                self.config.contract_version(),
+            ))
+        }
+    }
+
+    /// Relit l'état durable d'une révocation auprès de `GET /v1/revocations/{revocation_id}`.
+    ///
+    /// Utile pour réconcilier une perte de réponse après `POST /v1/revocations` sans retry aveugle.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError`] si l'identifiant contient un secret, si le serveur répond
+    /// hors `200`, si la signature HMAC échoue ou si la réponse ne correspond pas au `revocation_id`.
+    pub async fn read_revocation(
+        &self,
+        revocation_id: &str,
+    ) -> Result<GuardRevocationReceipt, GuardAdapterError> {
+        let trimmed = revocation_id.trim();
+        if trimmed.is_empty()
+            || revocation_id.len() > MAX_WIRE_STR_LEN
+            || revocation_id.chars().any(char::is_control)
+        {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("revocation_id invalide"),
+            });
+        }
+        check_no_sensitive_text("revocation_id", revocation_id)?;
+        self.ensure_no_adapter_secret(revocation_id)?;
+
+        let request_id = self.next_request_id()?;
+        let url = self.endpoint_segments(&["revocations", revocation_id])?;
+        let text = self
+            .send_and_read_bounded(self.client.get(url), &request_id)
+            .await?;
+        let parsed = WireRevocationResponse::parse_strict(&text)?;
+
+        if let Some(key) = self.config.hmac_key_bytes() {
+            parsed.verify_hmac(key)?;
+        }
+        validate_revocation_response(
+            &parsed,
+            self.config.contract_version(),
+            None,
+            revocation_id,
+            &self.config,
+        )?;
+        Ok(GuardRevocationReceipt {
+            remote_ref: parsed.remote_ref,
+            revoked_at_ms: TimestampMs::new(parsed.revoked_at_ms),
+        })
+    }
+
+    async fn revoke_subject_wire(
+        &self,
+        request: &GuardSubjectActionRequest,
+    ) -> Result<GuardRevocationReceipt, GuardAdapterError> {
+        check_no_sensitive_text("subject_key", &request.subject_key)?;
+        check_no_sensitive_text("reason", &request.reason)?;
+        if self.config.contains_secret_material(&request.subject_key)
+            || self.config.contains_secret_material(&request.reason)
+            || request
+                .actor_id
+                .as_deref()
+                .is_some_and(|a| self.config.contains_secret_material(a))
+            || request
+                .revocation_id
+                .as_deref()
+                .is_some_and(|id| self.config.contains_secret_material(id))
+        {
+            return Err(GuardAdapterError::SensitiveAttributeRejected {
+                field: String::from("revocation_request"),
+                reason: String::from(
+                    "secret d'authentification détecté dans la requête de révocation",
+                ),
+            });
+        }
+
+        let revocation_id = match &request.revocation_id {
+            Some(id) => id.clone(),
+            None => deterministic_revocation_id(request),
+        };
+        let request_id = self.next_request_id()?;
+        let wire_req = WireRevocationRequest::from_broker_request(
+            request,
+            self.config.contract_version(),
+            request_id.clone(),
+            revocation_id.clone(),
+            DEFAULT_REVOCATION_ACTOR_ID,
+        )?;
+        let body_json = serde_json::to_string(&wire_req).map_err(|e| {
+            GuardAdapterError::CanonicalizationFailed {
+                detail: e.to_string(),
+            }
+        })?;
+        self.ensure_no_adapter_secret(&body_json)?;
+
+        let url = self.endpoint_segments(&["revocations"])?;
+        let req_builder = self
+            .client
+            .post(url)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body_json);
+        let text = self.send_and_read_bounded(req_builder, &request_id).await?;
+        let parsed = WireRevocationResponse::parse_strict(&text)?;
+
+        if let Some(key) = self.config.hmac_key_bytes() {
+            parsed.verify_hmac(key)?;
+        }
+        validate_revocation_response(
+            &parsed,
+            self.config.contract_version(),
+            Some(&wire_req),
+            &revocation_id,
+            &self.config,
+        )?;
+        Ok(GuardRevocationReceipt {
+            remote_ref: parsed.remote_ref,
+            revoked_at_ms: TimestampMs::new(parsed.revoked_at_ms),
+        })
+    }
+
+    async fn read_policy_summary_wire(
+        &self,
+    ) -> Result<GuardRemotePolicySummary, GuardAdapterError> {
+        let request_id = self.next_request_id()?;
+        let url = self.endpoint_segments(&["policy", "summary"])?;
+        let text = self
+            .send_and_read_bounded(self.client.get(url), &request_id)
+            .await?;
+        let parsed = WirePolicySummaryResponse::parse_strict(&text)?;
+
+        if let Some(key) = self.config.hmac_key_bytes() {
+            parsed.verify_hmac(key)?;
+        }
+        if parsed.schema_version != self.config.contract_version() {
+            return Err(GuardAdapterError::IncompatibleProtocol {
+                expected: self.config.contract_version().to_owned(),
+                observed: sanitize_observed_version(&parsed.schema_version),
+            });
+        }
+        validate_policy_summary_response(&parsed, &self.config)?;
+        Ok(GuardRemotePolicySummary {
+            policy_revision: Revision::new(parsed.policy_revision),
+            remote_write_supported: parsed.remote_write_supported,
+            external_admin_url: parsed.external_admin_url,
+            summary: parsed.summary,
+        })
+    }
+
+    async fn read_audit_reference_wire(
+        &self,
+        decision_ref: &GuardDecisionRef,
+    ) -> Result<GuardAuditReference, GuardAdapterError> {
+        let raw = decision_ref.as_str();
+        check_no_sensitive_text("decision_ref", raw)?;
+        self.ensure_no_adapter_secret(raw)?;
+        validate_response_text("decision_ref", raw, MAX_AUDIT_REF_LEN)?;
+
+        let audit_ref = normalize_audit_lookup_ref(raw)?;
+        let request_id = self.next_request_id()?;
+        let url = self.endpoint_segments(&["audit", &audit_ref])?;
+        let text = self
+            .send_and_read_bounded(self.client.get(url), &request_id)
+            .await?;
+        let parsed = WireAuditReferenceResponse::parse_strict(&text)?;
+
+        if let Some(key) = self.config.hmac_key_bytes() {
+            parsed.verify_hmac(key)?;
+        }
+        if parsed.schema_version != self.config.contract_version() {
+            return Err(GuardAdapterError::IncompatibleProtocol {
+                expected: self.config.contract_version().to_owned(),
+                observed: sanitize_observed_version(&parsed.schema_version),
+            });
+        }
+        validate_audit_response(&parsed, &self.config)?;
+        Ok(GuardAuditReference {
+            audit_id: parsed.audit_id,
+            status: parsed.status,
+            observed_at_ms: TimestampMs::new(parsed.observed_at_ms),
+        })
+    }
+
+    async fn negotiate_capabilities_inner(
+        &self,
+        request: NegotiateCapabilitiesRequest,
+    ) -> Result<GuardCapabilities, GuardPortError> {
+        if !request
+            .supported_protocol_versions
+            .iter()
+            .any(|v| v == GUARD_PORT_PROTOCOL_VERSION)
+        {
+            return Err(GuardPortError::IncompatibleProtocol {
+                expected: String::from(GUARD_PORT_PROTOCOL_VERSION),
+                observed: sanitize_observed_version(&request.supported_protocol_versions.join(",")),
+            });
+        }
+
+        let configured_profile = self.config.mapping_profile();
+        if &request.requested_mapping_profile != configured_profile {
+            return Err(GuardPortError::UnsupportedCapability {
+                capability: format!(
+                    "mapping_profile:{}",
+                    request.requested_mapping_profile.profile_id()
+                ),
+                protocol_version: Some(String::from(GUARD_PORT_PROTOCOL_VERSION)),
+            });
+        }
+
+        let request_id = self
+            .next_request_id()
+            .map_err(GuardAdapterError::into_guard_port_error)?;
+        let url = self
+            .endpoint_segments(&["capabilities"])
+            .map_err(GuardAdapterError::into_guard_port_error)?;
+        let reply = self
+            .send_and_read_bounded_reply(self.client.get(url), &request_id)
+            .await
+            .map_err(GuardAdapterError::into_guard_port_error)?;
+
+        if reply.status == StatusCode::NOT_FOUND {
+            if matches!(
+                request.requested_mapping_profile,
+                GuardMappingProfile::NoneAccepted
+            ) && request.requested_executor == ExecutorKind::Unleash
+            {
+                let fallback = GuardCapabilities {
+                    protocol_version: String::from(GUARD_PORT_PROTOCOL_VERSION),
+                    mapping_profile: GuardMappingProfile::NoneAccepted,
+                    supports_revocation: false,
+                    supports_suspend_resume: false,
+                    supports_execute_authorized_action: false,
+                    supports_remote_approval: false,
+                    supports_remote_policy_write: false,
+                    supports_policy_summary: false,
+                    supports_audit_reference: false,
+                    supported_obligations: BTreeSet::new(),
+                };
+                self.store_cached_capabilities(fallback.clone());
+                return Ok(fallback);
+            }
+            return Err(GuardPortError::UnsupportedCapability {
+                capability: String::from("capabilities"),
+                protocol_version: Some(String::from(GUARD_PORT_PROTOCOL_VERSION)),
+            });
+        }
+
+        if reply.status != StatusCode::OK {
+            return Err(
+                map_http_error_status(&reply, self.config.contract_version())
+                    .into_guard_port_error(),
+            );
+        }
+
+        let parsed = WireCapabilitiesResponse::parse_strict(&reply.body)
+            .map_err(GuardAdapterError::into_guard_port_error)?;
+        if let Some(key) = self.config.hmac_key_bytes() {
+            parsed
+                .verify_hmac(key)
+                .map_err(GuardAdapterError::into_guard_port_error)?;
+        }
+        let caps = validate_capabilities_response(
+            &parsed,
+            self.config.contract_version(),
+            &request.requested_mapping_profile,
+            request.requested_executor,
+            &self.config,
+        )?;
+        self.store_cached_capabilities(caps.clone());
+        Ok(caps)
+    }
+}
+
+struct BoundedHttpReply {
+    status: StatusCode,
+    body: String,
+    parsed_error: Option<WireGuardErrorResponse>,
+}
+
+async fn read_bounded_utf8_body(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+    timeout_ms: u64,
+    require_non_empty: bool,
+) -> Result<String, GuardAdapterError> {
+    if response
+        .content_length()
+        .is_some_and(|declared| declared > u64::try_from(max_bytes).unwrap_or(u64::MAX))
+    {
+        return Err(GuardAdapterError::ResponseTooLarge {
+            limit_bytes: max_bytes,
+        });
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            GuardAdapterError::Timeout { timeout_ms }
+        } else {
+            GuardAdapterError::Transport {
+                detail: String::from("lecture du flux de réponse HTTP interrompue"),
+            }
+        }
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(GuardAdapterError::ResponseTooLarge {
+                limit_bytes: max_bytes,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    if body.is_empty() {
+        return if require_non_empty {
+            Err(GuardAdapterError::MalformedResponse {
+                detail: String::from("corps de réponse HTTP vide"),
+            })
+        } else {
+            Ok(String::new())
+        };
+    }
+
+    let text = String::from_utf8(body).map_err(|_| GuardAdapterError::MalformedResponse {
+        detail: String::from("corps de réponse HTTP non UTF-8"),
+    })?;
+    if require_non_empty && text.trim().is_empty() {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from("corps de réponse HTTP blanc"),
+        });
+    }
+    Ok(text)
+}
+
+fn closed_error_code(err: Option<&WireGuardErrorResponse>) -> Option<&str> {
+    err.map(|e| e.error.code.as_str()).filter(|code| {
+        !code.is_empty()
+            && code.len() <= 64
+            && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+fn map_http_error_status(reply: &BoundedHttpReply, expected_contract: &str) -> GuardAdapterError {
+    let code = closed_error_code(reply.parsed_error.as_ref());
+    if reply.status == StatusCode::UNAUTHORIZED || reply.status == StatusCode::FORBIDDEN {
+        let reason = match code {
+            Some(c) => format!("statut HTTP {} ({c})", reply.status.as_u16()),
+            None => format!("statut HTTP {}", reply.status.as_u16()),
+        };
+        return GuardAdapterError::Unauthorized { reason };
+    }
+    if code == Some("UNSUPPORTED_CONTRACT_VERSION") {
+        return GuardAdapterError::IncompatibleProtocol {
+            expected: expected_contract.to_owned(),
+            observed: String::from("unsupported_contract_version"),
+        };
+    }
+    if reply.status == StatusCode::CONFLICT
+        || matches!(
+            code,
+            Some("IDEMPOTENCY_CONFLICT" | "REVISION_CONFLICT" | "APPROVAL_STATE_CONFLICT")
+        )
+    {
+        return GuardAdapterError::Conflict {
+            code: code.unwrap_or("CONFLICT").to_owned(),
+            reason: format!("statut HTTP {}", reply.status.as_u16()),
+        };
+    }
+    let reason = match code {
+        Some(c) => format!("statut HTTP inattendu {} ({c})", reply.status.as_u16()),
+        None => format!("statut HTTP inattendu {}", reply.status.as_u16()),
+    };
+    GuardAdapterError::Unavailable { reason }
+}
+
+fn deterministic_revocation_id(request: &GuardSubjectActionRequest) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"unleash.guard.revocation_id.v1\0");
+    hasher.update(request.subject_key.as_bytes());
+    hasher.update(b"\0");
+    if let Some(pid) = request.project_id {
+        hasher.update(pid.to_string().as_bytes());
+    } else {
+        hasher.update(b"global");
+    }
+    hasher.update(b"\0");
+    hasher.update(request.revision.as_u64().to_be_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    if let Some(src) = digest.get(..16) {
+        bytes.copy_from_slice(src);
+    }
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+fn normalize_audit_lookup_ref(raw: &str) -> Result<String, GuardAdapterError> {
+    let prefixed = if raw.starts_with("audit:")
+        || raw.starts_with("eval:")
+        || raw.starts_with("req:")
+        || raw.starts_with("rev:")
+    {
+        raw.to_owned()
+    } else {
+        format!("eval:{raw}")
+    };
+    if prefixed.len() > MAX_AUDIT_REF_LEN || prefixed.chars().any(char::is_control) {
+        return Err(GuardAdapterError::InvalidRequest {
+            reason: format!("référence d'audit dépasse {MAX_AUDIT_REF_LEN} octets ou invalide"),
+        });
+    }
+    Ok(prefixed)
+}
+
+fn ensure_no_response_secret(
+    field: &str,
+    value: &str,
+    config: &GuardAdapterConfig,
+) -> Result<(), GuardAdapterError> {
+    if config.contains_secret_material(value) {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: format!("secret d'authentification inattendu dans '{field}'"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_capabilities_response(
+    parsed: &WireCapabilitiesResponse,
+    expected_contract: &str,
+    requested_profile: &GuardMappingProfile,
+    requested_executor: ExecutorKind,
+    config: &GuardAdapterConfig,
+) -> Result<GuardCapabilities, GuardPortError> {
+    if parsed.schema_version != expected_contract {
+        return Err(GuardPortError::IncompatibleProtocol {
+            expected: expected_contract.to_owned(),
+            observed: sanitize_observed_version(&parsed.schema_version),
+        });
+    }
+    if parsed.protocol_version != GUARD_PORT_PROTOCOL_VERSION {
+        return Err(GuardPortError::IncompatibleProtocol {
+            expected: String::from(GUARD_PORT_PROTOCOL_VERSION),
+            observed: sanitize_observed_version(&parsed.protocol_version),
+        });
+    }
+    if !parsed
+        .contract_versions
+        .iter()
+        .any(|v| v == expected_contract)
+    {
+        return Err(GuardPortError::IncompatibleProtocol {
+            expected: expected_contract.to_owned(),
+            observed: sanitize_observed_version(&parsed.contract_versions.join(",")),
+        });
+    }
+    validate_response_text(
+        "default_mapping_profile",
+        &parsed.default_mapping_profile,
+        MAX_WIRE_STR_LEN,
+    )
+    .map_err(GuardAdapterError::into_guard_port_error)?;
+    ensure_no_response_secret(
+        "default_mapping_profile",
+        &parsed.default_mapping_profile,
+        config,
+    )
+    .map_err(GuardAdapterError::into_guard_port_error)?;
+    if parsed.mapping_profiles.is_empty()
+        || parsed.checked_at_ms <= 0
+        || !(100..=60_000).contains(&parsed.max_timeout_ms)
+        || parsed.recommended_timeout_ms < 100
+        || parsed.recommended_timeout_ms > parsed.max_timeout_ms
+    {
+        return Err(GuardPortError::MalformedResponse {
+            detail: String::from(
+                "métadonnées ou bornes de timeout invalides dans /v1/capabilities",
+            ),
+        });
+    }
+    for (label, list) in [
+        ("contract_versions", &parsed.contract_versions),
+        ("mapping_profiles", &parsed.mapping_profiles),
+        ("supported_obligations", &parsed.supported_obligations),
+        ("supported_effect_classes", &parsed.supported_effect_classes),
+    ] {
+        for item in list {
+            validate_response_text(label, item, MAX_WIRE_STR_LEN)
+                .map_err(GuardAdapterError::into_guard_port_error)?;
+            ensure_no_response_secret(label, item, config)
+                .map_err(GuardAdapterError::into_guard_port_error)?;
+        }
+    }
+
+    if !parsed
+        .mapping_profiles
+        .iter()
+        .any(|p| p == requested_profile.profile_id())
+    {
+        return Err(GuardPortError::UnsupportedCapability {
+            capability: format!("mapping_profile:{}", requested_profile.profile_id()),
+            protocol_version: Some(parsed.protocol_version.clone()),
+        });
+    }
+    if let GuardMappingProfile::Qualified {
+        supported_obligations,
+        supports_remote_approval,
+        ..
+    } = requested_profile
+    {
+        for obligation in supported_obligations {
+            if !parsed.supported_obligations.contains(obligation) {
+                return Err(GuardPortError::UnsupportedCapability {
+                    capability: format!("obligation:{obligation}"),
+                    protocol_version: Some(parsed.protocol_version.clone()),
+                });
+            }
+        }
+        if *supports_remote_approval && !parsed.supports_remote_approval {
+            return Err(GuardPortError::UnsupportedCapability {
+                capability: String::from("remote_approval"),
+                protocol_version: Some(parsed.protocol_version.clone()),
+            });
+        }
+    }
+    if requested_executor == ExecutorKind::Guard && !parsed.supports_execute_authorized_action {
+        return Err(GuardPortError::UnsupportedCapability {
+            capability: String::from("ExecuteAuthorizedAction"),
+            protocol_version: Some(parsed.protocol_version.clone()),
+        });
+    }
+
+    Ok(GuardCapabilities {
+        protocol_version: parsed.protocol_version.clone(),
+        mapping_profile: requested_profile.clone(),
+        supports_revocation: parsed.supports_revocation,
+        supports_suspend_resume: parsed.supports_suspend_resume,
+        supports_execute_authorized_action: parsed.supports_execute_authorized_action,
+        supports_remote_approval: parsed.supports_remote_approval,
+        supports_remote_policy_write: parsed.supports_remote_policy_write,
+        supports_policy_summary: parsed.supports_policy_summary,
+        supports_audit_reference: parsed.supports_audit_reference,
+        supported_obligations: parsed.supported_obligations.iter().cloned().collect(),
+    })
+}
+
+fn validate_revocation_response(
+    parsed: &WireRevocationResponse,
+    expected_contract: &str,
+    expected_req: Option<&WireRevocationRequest>,
+    expected_revocation_id: &str,
+    config: &GuardAdapterConfig,
+) -> Result<(), GuardAdapterError> {
+    if parsed.schema_version != expected_contract {
+        return Err(GuardAdapterError::IncompatibleProtocol {
+            expected: expected_contract.to_owned(),
+            observed: sanitize_observed_version(&parsed.schema_version),
+        });
+    }
+    validate_response_text("request_id", &parsed.request_id, MAX_WIRE_STR_LEN)?;
+    validate_response_text("revocation_id", &parsed.revocation_id, MAX_WIRE_STR_LEN)?;
+    validate_response_text("remote_ref", &parsed.remote_ref, MAX_WIRE_STR_LEN)?;
+    validate_response_text("subject_kind", &parsed.subject_kind, MAX_WIRE_STR_LEN)?;
+    validate_response_text("subject_key", &parsed.subject_key, MAX_WIRE_STR_LEN)?;
+    validate_response_text("scope", &parsed.scope, MAX_WIRE_STR_LEN)?;
+    validate_response_text("reason", &parsed.reason, MAX_WIRE_STR_LEN)?;
+    validate_response_text("audit_ref", &parsed.audit_ref, MAX_WIRE_STR_LEN)?;
+    if let Some(pid) = &parsed.project_id {
+        validate_response_text("project_id", pid, MAX_WIRE_STR_LEN)?;
+        ensure_no_response_secret("project_id", pid, config)?;
+    }
+    for (label, val) in [
+        ("remote_ref", parsed.remote_ref.as_str()),
+        ("reason", parsed.reason.as_str()),
+        ("audit_ref", parsed.audit_ref.as_str()),
+        ("subject_key", parsed.subject_key.as_str()),
+    ] {
+        ensure_no_response_secret(label, val, config)?;
+    }
+
+    if parsed.status != "revoked"
+        || parsed.revoked_at_ms <= 0
+        || parsed.revision < 1
+        || parsed.revision > MAX_SAFE_JSON_INTEGER
+        || parsed.revocation_id != expected_revocation_id
+    {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from("réponse de révocation incohérente ou horodatage invalide"),
+        });
+    }
+    if let Some(req) = expected_req
+        && (parsed.request_id != req.request_id
+            || parsed.subject_kind != req.subject_kind
+            || parsed.subject_key != req.subject_key
+            || parsed.scope != req.scope
+            || parsed.project_id != req.project_id
+            || parsed.revision != req.revision)
+    {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from("réponse de révocation discordante avec la requête"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_policy_summary_response(
+    parsed: &WirePolicySummaryResponse,
+    config: &GuardAdapterConfig,
+) -> Result<(), GuardAdapterError> {
+    validate_response_text("policy_version", &parsed.policy_version, MAX_WIRE_STR_LEN)?;
+    validate_response_text("policy_digest", &parsed.policy_digest, MAX_WIRE_STR_LEN)?;
+    validate_response_text("profile", &parsed.profile, MAX_WIRE_STR_LEN)?;
+    validate_response_text("summary", &parsed.summary, MAX_WIRE_STR_LEN)?;
+    if let Some(url) = &parsed.external_admin_url {
+        validate_response_text("external_admin_url", url, MAX_WIRE_STR_LEN)?;
+        ensure_no_response_secret("external_admin_url", url, config)?;
+    }
+    ensure_no_response_secret("summary", &parsed.summary, config)?;
+    ensure_no_response_secret("policy_digest", &parsed.policy_digest, config)?;
+    if parsed.policy_revision < 1
+        || parsed.policy_revision > MAX_SAFE_JSON_INTEGER
+        || parsed.checked_at_ms <= 0
+    {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from("révision ou horodatage de politique invalide"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_audit_response(
+    parsed: &WireAuditReferenceResponse,
+    config: &GuardAdapterConfig,
+) -> Result<(), GuardAdapterError> {
+    validate_response_text("audit_id", &parsed.audit_id, MAX_WIRE_STR_LEN)?;
+    validate_response_text("kind", &parsed.kind, MAX_WIRE_STR_LEN)?;
+    validate_response_text("status", &parsed.status, MAX_WIRE_STR_LEN)?;
+    validate_response_text("audit_hash", &parsed.audit_hash, MAX_WIRE_STR_LEN)?;
+    validate_response_text("request_id", &parsed.request_id, MAX_WIRE_STR_LEN)?;
+    validate_response_text("request_hash", &parsed.request_hash, MAX_WIRE_STR_LEN)?;
+    if !matches!(parsed.kind.as_str(), "evaluate" | "revocation")
+        || !matches!(
+            parsed.status.as_str(),
+            "committed" | "expired" | "superseded"
+        )
+        || parsed.observed_at_ms <= 0
+        || parsed.audit_seq < 1
+    {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from("statut, type ou séquence d'audit invalide"),
+        });
+    }
+    for (label, opt) in [
+        ("evaluation_id", &parsed.evaluation_id),
+        ("revocation_id", &parsed.revocation_id),
+        ("reason_code", &parsed.reason_code),
+        ("policy_version", &parsed.policy_version),
+    ] {
+        if let Some(val) = opt {
+            validate_optional_response_text(label, val, MAX_WIRE_STR_LEN)?;
+            ensure_no_response_secret(label, val, config)?;
+        }
+    }
+    ensure_no_response_secret("audit_id", &parsed.audit_id, config)?;
+    if parsed.expires_at_ms.is_some_and(|exp| exp <= 0) {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from("expires_at_ms invalide dans la réponse d'audit"),
+        });
+    }
+    Ok(())
 }
 
 fn validate_response_content_type(response: &reqwest::Response) -> Result<(), GuardAdapterError> {
@@ -631,49 +1327,7 @@ impl GuardPort for HttpGuardAdapter {
         &self,
         request: NegotiateCapabilitiesRequest,
     ) -> BoxFuture<'_, Result<GuardCapabilities, GuardPortError>> {
-        let profile = self.config.mapping_profile().clone();
-        Box::pin(async move {
-            if !request
-                .supported_protocol_versions
-                .iter()
-                .any(|v| v == GUARD_PORT_PROTOCOL_VERSION)
-            {
-                return Err(GuardPortError::IncompatibleProtocol {
-                    expected: String::from(GUARD_PORT_PROTOCOL_VERSION),
-                    observed: sanitize_observed_version(
-                        &request.supported_protocol_versions.join(","),
-                    ),
-                });
-            }
-
-            if request.requested_mapping_profile != profile {
-                return Err(GuardPortError::UnsupportedCapability {
-                    capability: format!(
-                        "mapping_profile:{}",
-                        request.requested_mapping_profile.profile_id()
-                    ),
-                    protocol_version: Some(String::from(GUARD_PORT_PROTOCOL_VERSION)),
-                });
-            }
-
-            let supported_obligations = match &profile {
-                GuardMappingProfile::NoneAccepted => BTreeSet::new(),
-                GuardMappingProfile::Qualified {
-                    supported_obligations,
-                    ..
-                } => supported_obligations.clone(),
-            };
-
-            Ok(GuardCapabilities {
-                protocol_version: String::from(GUARD_PORT_PROTOCOL_VERSION),
-                supports_remote_approval: profile.supports_remote_approval(),
-                mapping_profile: profile,
-                supports_suspend_resume: false,
-                supports_execute_authorized_action: false,
-                supports_remote_policy_write: false,
-                supported_obligations,
-            })
-        })
+        Box::pin(async move { self.negotiate_capabilities_inner(request).await })
     }
 
     fn check_health(&self) -> BoxFuture<'_, Result<GuardHealthReport, GuardPortError>> {
@@ -789,13 +1443,13 @@ impl GuardPort for HttpGuardAdapter {
 
     fn revoke_subject<'a>(
         &'a self,
-        _request: &'a GuardSubjectActionRequest,
+        request: &'a GuardSubjectActionRequest,
     ) -> BoxFuture<'a, Result<GuardRevocationReceipt, GuardPortError>> {
-        Box::pin(async {
-            Err(GuardPortError::UnsupportedCapability {
-                capability: String::from("RevokeSubject"),
-                protocol_version: Some(String::from(GUARD_PORT_PROTOCOL_VERSION)),
-            })
+        Box::pin(async move {
+            self.ensure_cached_capability("RevokeSubject", |c| c.supports_revocation)?;
+            self.revoke_subject_wire(request)
+                .await
+                .map_err(GuardAdapterError::into_guard_port_error)
         })
     }
 
@@ -803,24 +1457,31 @@ impl GuardPort for HttpGuardAdapter {
         &self,
         _project_id: Option<ProjectId>,
     ) -> BoxFuture<'_, Result<GuardRemotePolicySummary, GuardPortError>> {
-        Box::pin(async {
-            Err(GuardPortError::UnsupportedCapability {
-                capability: String::from("ReadPolicySummary"),
-                protocol_version: Some(String::from(GUARD_PORT_PROTOCOL_VERSION)),
-            })
+        Box::pin(async move {
+            self.ensure_cached_capability("ReadPolicySummary", |c| c.supports_policy_summary)?;
+            self.read_policy_summary_wire()
+                .await
+                .map_err(GuardAdapterError::into_guard_port_error)
         })
     }
 
     fn read_audit_reference<'a>(
         &'a self,
         _action_id: ActionId,
-        _decision_ref: Option<&'a GuardDecisionRef>,
+        decision_ref: Option<&'a GuardDecisionRef>,
     ) -> BoxFuture<'a, Result<GuardAuditReference, GuardPortError>> {
-        Box::pin(async {
-            Err(GuardPortError::UnsupportedCapability {
-                capability: String::from("ReadAuditReference"),
-                protocol_version: Some(String::from(GUARD_PORT_PROTOCOL_VERSION)),
-            })
+        Box::pin(async move {
+            self.ensure_cached_capability("ReadAuditReference", |c| c.supports_audit_reference)?;
+            let Some(dref) = decision_ref else {
+                return Err(GuardPortError::Unavailable {
+                    reason: String::from(
+                        "référence de décision absente pour consulter l'audit AI-Guard",
+                    ),
+                });
+            };
+            self.read_audit_reference_wire(dref)
+                .await
+                .map_err(GuardAdapterError::into_guard_port_error)
         })
     }
 }
@@ -845,6 +1506,20 @@ mod tests {
             assert_eq!(
                 a2.endpoint_url("health").map(|u| u.to_string()),
                 Ok(String::from("https://guard.internal:8443/prefix/v1/health"))
+            );
+            assert_eq!(
+                a1.endpoint_segments(&["policy", "summary"])
+                    .map(|u| u.to_string()),
+                Ok(String::from(
+                    "https://guard.internal:8443/v1/policy/summary"
+                ))
+            );
+            assert_eq!(
+                a1.endpoint_segments(&["audit", "audit:café/crème"])
+                    .map(|u| u.to_string()),
+                Ok(String::from(
+                    "https://guard.internal:8443/v1/audit/audit:caf%C3%A9%2Fcr%C3%A8me"
+                ))
             );
         }
     }

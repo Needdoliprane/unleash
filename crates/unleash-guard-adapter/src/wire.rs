@@ -6,12 +6,20 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
-use unleash_action_broker::{GuardConstraint, GuardEvaluateRequest as BrokerGuardEvaluateRequest};
+use unleash_action_broker::{
+    GuardConstraint, GuardEvaluateRequest as BrokerGuardEvaluateRequest, GuardSubjectActionRequest,
+};
 use unleash_domain::ActionId;
 use unleash_protocol::{canonical_sha256, from_json_str_strict};
 use zeroize::Zeroizing;
 
 use crate::error::GuardAdapterError;
+
+/// Plus grand entier représentable exactement en IEEE 754 binary64 (RFC 8785 / I-JSON).
+pub const MAX_SAFE_JSON_INTEGER: u64 = (1_u64 << 53) - 1;
+
+/// Longueur maximale d'un identifiant `actor_id` dans une requête de révocation.
+pub const MAX_ACTOR_ID_LEN: usize = 256;
 
 /// Nombre maximal d'attributs admis dans [`GuardEvaluateRequest`].
 pub const MAX_ATTRIBUTE_COUNT: usize = 64;
@@ -36,6 +44,20 @@ pub const GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN: &[u8] = b"unleash.guard.evaluate_
 
 /// Séparateur de domaine HMAC-SHA256 pour [`GuardHealthResponse`].
 pub const GUARD_HEALTH_RESPONSE_HMAC_DOMAIN: &[u8] = b"unleash.guard.health_response.v1\0";
+
+/// Séparateur de domaine HMAC-SHA256 pour [`WireCapabilitiesResponse`].
+pub const GUARD_CAPABILITIES_RESPONSE_HMAC_DOMAIN: &[u8] =
+    b"unleash.guard.capabilities_response.v1\0";
+
+/// Séparateur de domaine HMAC-SHA256 pour [`WireRevocationResponse`].
+pub const GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN: &[u8] = b"unleash.guard.revocation_response.v1\0";
+
+/// Séparateur de domaine HMAC-SHA256 pour [`WirePolicySummaryResponse`].
+pub const GUARD_POLICY_SUMMARY_RESPONSE_HMAC_DOMAIN: &[u8] =
+    b"unleash.guard.policy_summary_response.v1\0";
+
+/// Séparateur de domaine HMAC-SHA256 pour [`WireAuditReferenceResponse`].
+pub const GUARD_AUDIT_RESPONSE_HMAC_DOMAIN: &[u8] = b"unleash.guard.audit_response.v1\0";
 
 /// Décision fermée retournée sur le fil par AI-Guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,9 +420,706 @@ impl GuardHealthResponse {
     /// # Errors
     /// Retourne [`GuardAdapterError::MalformedResponse`] si le JSON est invalide ou incomplet.
     pub fn parse_strict(json_str: &str) -> Result<Self, GuardAdapterError> {
-        from_json_str_strict(json_str).map_err(|e| GuardAdapterError::MalformedResponse {
-            detail: format!("réponse de santé JSON invalide : {e}"),
+        parse_strict_dto("santé", json_str)
+    }
+}
+
+fn jcs_bytes<T: Serialize>(payload: &T) -> Result<Vec<u8>, GuardAdapterError> {
+    serde_jcs::to_vec(payload).map_err(|e| GuardAdapterError::CanonicalizationFailed {
+        detail: e.to_string(),
+    })
+}
+
+fn verify_signed_payload(
+    key: &[u8],
+    domain: &[u8],
+    canonical: &[u8],
+    signature: Option<&str>,
+) -> Result<(), GuardAdapterError> {
+    let Some(sig) = signature else {
+        return Err(GuardAdapterError::Unauthorized {
+            reason: String::from("signature HMAC-SHA256 manquante dans la réponse AI-Guard"),
+        });
+    };
+    verify_hmac_sha256_hex_with_domain(key, domain, canonical, sig)
+}
+
+fn parse_strict_dto<T: serde::de::DeserializeOwned>(
+    label: &str,
+    json_str: &str,
+) -> Result<T, GuardAdapterError> {
+    from_json_str_strict(json_str).map_err(|e| GuardAdapterError::MalformedResponse {
+        detail: format!("réponse {label} JSON invalide : {e}"),
+    })
+}
+
+#[derive(Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Canonical JCS projection matches WireCapabilitiesResponse wire schema"
+)]
+struct CanonicalCapabilitiesPayload<'a> {
+    schema_version: &'a str,
+    protocol_version: &'a str,
+    contract_versions: &'a [String],
+    mapping_profiles: &'a [String],
+    default_mapping_profile: &'a str,
+    supports_revocation: bool,
+    supports_suspend_resume: bool,
+    supports_execute_authorized_action: bool,
+    supports_remote_approval: bool,
+    supports_remote_policy_write: bool,
+    supports_policy_summary: bool,
+    supports_audit_reference: bool,
+    supported_obligations: &'a [String],
+    supported_effect_classes: &'a [String],
+    max_timeout_ms: u64,
+    recommended_timeout_ms: u64,
+    checked_at_ms: i64,
+}
+
+/// Réponse JSON fermée renvoyée par `GET /v1/capabilities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Closed wire DTO mirrors guard-v1-capabilities schema capability flags"
+)]
+pub struct WireCapabilitiesResponse {
+    /// Version de schéma de la réponse (`unleash.guard.v1`).
+    pub schema_version: String,
+    /// Version de protocole `GuardPort` annoncée (`unleash.guard_port.v1`).
+    pub protocol_version: String,
+    /// Liste des versions de contrat HTTP prises en charge.
+    pub contract_versions: Vec<String>,
+    /// Identifiants de profils de mapping connus du service.
+    pub mapping_profiles: Vec<String>,
+    /// Profil de mapping appliqué par défaut côté garde.
+    pub default_mapping_profile: String,
+    /// Support de `POST /v1/revocations` et `GET /v1/revocations/{id}`.
+    pub supports_revocation: bool,
+    /// Support de `SuspendSubject`/`ResumeSubject` distants.
+    pub supports_suspend_resume: bool,
+    /// Support de l'exécution déléguée (`ExecuteAuthorizedAction`).
+    pub supports_execute_authorized_action: bool,
+    /// Support de la résolution d'approbation Phase 2 à distance.
+    pub supports_remote_approval: bool,
+    /// Support d'écriture distante de politique.
+    pub supports_remote_policy_write: bool,
+    /// Support de `GET /v1/policy/summary`.
+    pub supports_policy_summary: bool,
+    /// Support de `GET /v1/audit/{audit_ref}`.
+    pub supports_audit_reference: bool,
+    /// Noms des types d'obligations compris par le service.
+    pub supported_obligations: Vec<String>,
+    /// Classes d'effets prises en charge par le service.
+    pub supported_effect_classes: Vec<String>,
+    /// Délai maximal toléré en millisecondes.
+    pub max_timeout_ms: u64,
+    /// Délai recommandé en millisecondes.
+    pub recommended_timeout_ms: u64,
+    /// Horodatage UTC de la réponse en millisecondes.
+    pub checked_at_ms: i64,
+    /// Signature HMAC-SHA256 hexadécimale optionnelle sur [`GUARD_CAPABILITIES_RESPONSE_HMAC_DOMAIN`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sha256: Option<String>,
+}
+
+impl WireCapabilitiesResponse {
+    /// Sérialise le payload canonique RFC 8785 (hors `signature_sha256`).
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si `serde_jcs` échoue.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, GuardAdapterError> {
+        jcs_bytes(&CanonicalCapabilitiesPayload {
+            schema_version: &self.schema_version,
+            protocol_version: &self.protocol_version,
+            contract_versions: &self.contract_versions,
+            mapping_profiles: &self.mapping_profiles,
+            default_mapping_profile: &self.default_mapping_profile,
+            supports_revocation: self.supports_revocation,
+            supports_suspend_resume: self.supports_suspend_resume,
+            supports_execute_authorized_action: self.supports_execute_authorized_action,
+            supports_remote_approval: self.supports_remote_approval,
+            supports_remote_policy_write: self.supports_remote_policy_write,
+            supports_policy_summary: self.supports_policy_summary,
+            supports_audit_reference: self.supports_audit_reference,
+            supported_obligations: &self.supported_obligations,
+            supported_effect_classes: &self.supported_effect_classes,
+            max_timeout_ms: self.max_timeout_ms,
+            recommended_timeout_ms: self.recommended_timeout_ms,
+            checked_at_ms: self.checked_at_ms,
         })
+    }
+
+    /// Signe la réponse en place avec [`GUARD_CAPABILITIES_RESPONSE_HMAC_DOMAIN`].
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si la clé est vide ou JCS échoue.
+    pub fn sign_hmac(&mut self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        let tag =
+            hmac_sha256_hex_with_domain(key, GUARD_CAPABILITIES_RESPONSE_HMAC_DOMAIN, &canonical)?;
+        self.signature_sha256 = Some(tag);
+        Ok(())
+    }
+
+    /// Vérifie la signature HMAC-SHA256 canonique en temps constant.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::Unauthorized`] si la signature est absente ou invalide.
+    pub fn verify_hmac(&self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        verify_signed_payload(
+            key,
+            GUARD_CAPABILITIES_RESPONSE_HMAC_DOMAIN,
+            &canonical,
+            self.signature_sha256.as_deref(),
+        )
+    }
+
+    /// Désérialise strictement une réponse JSON `capabilities` (zéro champ inconnu ou clé dupliquée).
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::MalformedResponse`] si le JSON est invalide.
+    pub fn parse_strict(json_str: &str) -> Result<Self, GuardAdapterError> {
+        parse_strict_dto("capabilities", json_str)
+    }
+}
+
+/// Dérive `(subject_kind, subject_key)` attendus par `POST /v1/revocations` depuis une clé canonique Unleash.
+///
+/// # Errors
+/// Retourne [`GuardAdapterError::InvalidRequest`] si le préfixe ou la version du sujet est invalide.
+pub fn parse_revocation_subject(
+    subject_key: &str,
+) -> Result<(&'static str, &str), GuardAdapterError> {
+    validate_non_empty_wire_field("subject_key", subject_key, MAX_WIRE_STR_LEN)?;
+    let (kind, rest) = if let Some(rest) = subject_key.strip_prefix("agent:") {
+        ("agent", rest)
+    } else if let Some(rest) = subject_key.strip_prefix("invocation:") {
+        ("invocation", rest)
+    } else if let Some(rest) = subject_key.strip_prefix("replay_worker:") {
+        ("replay_worker", rest)
+    } else if let Some(rest) = subject_key.strip_prefix("principal:") {
+        ("principal", rest)
+    } else if let Some(rest) = subject_key.strip_prefix("role:") {
+        ("role_version", rest)
+    } else if let Some(rest) = subject_key.strip_prefix("skill:") {
+        ("skill_version", rest)
+    } else if let Some(rest) = subject_key.strip_prefix("control_plane:") {
+        ("control_plane", rest)
+    } else {
+        return Err(GuardAdapterError::InvalidRequest {
+            reason: String::from("préfixe subject_key non reconnu pour /v1/revocations"),
+        });
+    };
+
+    if rest.trim().is_empty() {
+        return Err(GuardAdapterError::InvalidRequest {
+            reason: String::from("identifiant suffixe de subject_key vide"),
+        });
+    }
+    if matches!(kind, "role_version" | "skill_version") {
+        let Some((id, ver)) = rest.rsplit_once('@') else {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("subject_key versionné doit respecter '<id>@<version>'"),
+            });
+        };
+        if id.trim().is_empty()
+            || !ver
+                .parse::<u64>()
+                .is_ok_and(|v| v >= 1 && v.to_string() == ver)
+        {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("version de subject_key invalide (entier >= 1 requis)"),
+            });
+        }
+    }
+    Ok((kind, subject_key))
+}
+
+/// Requête JSON canonique envoyée à `POST /v1/revocations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireRevocationRequest {
+    /// Version de schéma (`unleash.guard.v1`).
+    pub schema_version: String,
+    /// Identifiant unique de requête.
+    pub request_id: String,
+    /// Identifiant idempotent de la révocation.
+    pub revocation_id: String,
+    /// Catégorie révocable fermée (`agent`, `invocation`, `replay_worker`, `principal`, `role_version`, `skill_version`, `control_plane`).
+    pub subject_kind: String,
+    /// Clé canonique du sujet (`<prefix>:<id>` ou `<role|skill>:<id>@<ver>`).
+    pub subject_key: String,
+    /// Portée de révocation (`"global"` ou `"project"`).
+    pub scope: String,
+    /// Identifiant de projet (`None` / `null` si portée `"global"`).
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Motif administratif sans secret.
+    pub reason: String,
+    /// Révision locale strictement positive.
+    pub revision: u64,
+    /// Acteur administratif ordonnant la révocation.
+    pub actor_id: String,
+}
+
+impl WireRevocationRequest {
+    /// Projette et valide une [`GuardSubjectActionRequest`] en requête wire fermée `POST /v1/revocations`.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError`] si un champ est invalide, hors plage I-JSON ou porteur d'un secret.
+    pub fn from_broker_request(
+        request: &GuardSubjectActionRequest,
+        schema_version: &str,
+        request_id: String,
+        revocation_id: String,
+        default_actor_id: &str,
+    ) -> Result<Self, GuardAdapterError> {
+        let (subject_kind, _) = parse_revocation_subject(&request.subject_key)?;
+        let (scope, project_id) = match request.project_id {
+            None => (String::from("global"), None),
+            Some(pid) => (String::from("project"), Some(pid.to_string())),
+        };
+        let actor_id = request
+            .actor_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_actor_id)
+            .to_owned();
+        let req = Self {
+            schema_version: schema_version.to_owned(),
+            request_id,
+            revocation_id,
+            subject_kind: subject_kind.to_owned(),
+            subject_key: request.subject_key.clone(),
+            scope,
+            project_id,
+            reason: request.reason.clone(),
+            revision: request.revision.as_u64(),
+            actor_id,
+        };
+        req.validate()?;
+        Ok(req)
+    }
+
+    /// Valide tous les champs, bornes et absences de secret avant envoi réseau.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::InvalidRequest`] ou [`GuardAdapterError::SensitiveAttributeRejected`].
+    pub fn validate(&self) -> Result<(), GuardAdapterError> {
+        validate_non_empty_wire_field("schema_version", &self.schema_version, MAX_WIRE_STR_LEN)?;
+        validate_non_empty_wire_field("request_id", &self.request_id, MAX_WIRE_STR_LEN)?;
+        validate_non_empty_wire_field("revocation_id", &self.revocation_id, MAX_WIRE_STR_LEN)?;
+        validate_non_empty_wire_field("subject_kind", &self.subject_kind, 64)?;
+        validate_non_empty_wire_field("reason", &self.reason, MAX_WIRE_STR_LEN)?;
+        validate_non_empty_wire_field("actor_id", &self.actor_id, MAX_ACTOR_ID_LEN)?;
+
+        let (expected_kind, _) = parse_revocation_subject(&self.subject_key)?;
+        if self.subject_kind != expected_kind {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("subject_kind incompatible avec subject_key"),
+            });
+        }
+        match (self.scope.as_str(), self.project_id.as_deref()) {
+            ("global", None) => {}
+            ("project", Some(pid)) => {
+                validate_non_empty_wire_field("project_id", pid, MAX_ACTOR_ID_LEN)?;
+                check_no_sensitive_text("project_id", pid)?;
+            }
+            _ => {
+                return Err(GuardAdapterError::InvalidRequest {
+                    reason: String::from("combinaison scope/project_id invalide pour révocation"),
+                });
+            }
+        }
+        if self.revision < 1 || self.revision > MAX_SAFE_JSON_INTEGER {
+            return Err(GuardAdapterError::InvalidRequest {
+                reason: String::from("revision de révocation doit appartenir à 1..=2^53-1"),
+            });
+        }
+        check_no_sensitive_text("revocation_id", &self.revocation_id)?;
+        check_no_sensitive_text("subject_key", &self.subject_key)?;
+        check_no_sensitive_text("reason", &self.reason)?;
+        check_no_sensitive_text("actor_id", &self.actor_id)?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalRevocationPayload<'a> {
+    schema_version: &'a str,
+    request_id: &'a str,
+    revocation_id: &'a str,
+    remote_ref: &'a str,
+    status: &'a str,
+    subject_kind: &'a str,
+    subject_key: &'a str,
+    scope: &'a str,
+    project_id: &'a Option<String>,
+    reason: &'a str,
+    revision: u64,
+    revoked_at_ms: i64,
+    audit_ref: &'a str,
+}
+
+/// Réponse JSON fermée renvoyée par `POST /v1/revocations` et `GET /v1/revocations/{revocation_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireRevocationResponse {
+    /// Version de schéma de la réponse (`unleash.guard.v1`).
+    pub schema_version: String,
+    /// Identifiant de requête corrélé.
+    pub request_id: String,
+    /// Identifiant idempotent de la révocation.
+    pub revocation_id: String,
+    /// Référence distante côté AI-Guard.
+    pub remote_ref: String,
+    /// Statut de révocation (`"revoked"`).
+    pub status: String,
+    /// Catégorie du sujet révoqué.
+    pub subject_kind: String,
+    /// Clé canonique du sujet révoqué.
+    pub subject_key: String,
+    /// Portée (`"global"` ou `"project"`).
+    pub scope: String,
+    /// Identifiant de projet (sérialisé `null` dans JCS si `"global"`).
+    pub project_id: Option<String>,
+    /// Motif tracé de révocation.
+    pub reason: String,
+    /// Révision de la révocation.
+    pub revision: u64,
+    /// Horodatage UTC de révocation en millisecondes.
+    pub revoked_at_ms: i64,
+    /// Référence d'audit associée côté garde.
+    pub audit_ref: String,
+    /// Signature HMAC-SHA256 hexadécimale sur [`GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sha256: Option<String>,
+}
+
+impl WireRevocationResponse {
+    /// Sérialise le payload canonique RFC 8785 (hors `signature_sha256`).
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si `serde_jcs` échoue.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, GuardAdapterError> {
+        jcs_bytes(&CanonicalRevocationPayload {
+            schema_version: &self.schema_version,
+            request_id: &self.request_id,
+            revocation_id: &self.revocation_id,
+            remote_ref: &self.remote_ref,
+            status: &self.status,
+            subject_kind: &self.subject_kind,
+            subject_key: &self.subject_key,
+            scope: &self.scope,
+            project_id: &self.project_id,
+            reason: &self.reason,
+            revision: self.revision,
+            revoked_at_ms: self.revoked_at_ms,
+            audit_ref: &self.audit_ref,
+        })
+    }
+
+    /// Signe la réponse en place avec [`GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN`].
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si la clé est vide ou JCS échoue.
+    pub fn sign_hmac(&mut self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        let tag =
+            hmac_sha256_hex_with_domain(key, GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN, &canonical)?;
+        self.signature_sha256 = Some(tag);
+        Ok(())
+    }
+
+    /// Vérifie la signature HMAC-SHA256 canonique en temps constant.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::Unauthorized`] si la signature est absente ou invalide.
+    pub fn verify_hmac(&self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        verify_signed_payload(
+            key,
+            GUARD_REVOCATION_RESPONSE_HMAC_DOMAIN,
+            &canonical,
+            self.signature_sha256.as_deref(),
+        )
+    }
+
+    /// Désérialise strictement une réponse JSON `revocation`.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::MalformedResponse`] si le JSON est invalide.
+    pub fn parse_strict(json_str: &str) -> Result<Self, GuardAdapterError> {
+        parse_strict_dto("révocation", json_str)
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalPolicySummaryPayload<'a> {
+    schema_version: &'a str,
+    policy_version: &'a str,
+    policy_revision: u64,
+    policy_digest: &'a str,
+    profile: &'a str,
+    remote_write_supported: bool,
+    external_admin_url: &'a Option<String>,
+    summary: &'a str,
+    jev_enabled: bool,
+    active_revocations_count: u64,
+    checked_at_ms: i64,
+}
+
+/// Réponse JSON fermée renvoyée par `GET /v1/policy/summary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WirePolicySummaryResponse {
+    /// Version de schéma de la réponse.
+    pub schema_version: String,
+    /// Version textuelle de politique.
+    pub policy_version: String,
+    /// Révision numérique de politique.
+    pub policy_revision: u64,
+    /// Empreinte `sha256:...` de la politique active.
+    pub policy_digest: String,
+    /// Profil d'évaluation actif (`strict`, `review`, `permissive`).
+    pub profile: String,
+    /// Indique si les écritures distantes de politique sont supportées.
+    pub remote_write_supported: bool,
+    /// URL d'administration externe optionnelle (sérialisée `null` dans JCS si absente).
+    pub external_admin_url: Option<String>,
+    /// Résumé lisible sans secret.
+    pub summary: String,
+    /// Indique si l'arbitre Jev est actif.
+    pub jev_enabled: bool,
+    /// Nombre de révocations actives côté garde.
+    pub active_revocations_count: u64,
+    /// Horodatage UTC de la lecture en millisecondes.
+    pub checked_at_ms: i64,
+    /// Signature HMAC-SHA256 hexadécimale sur [`GUARD_POLICY_SUMMARY_RESPONSE_HMAC_DOMAIN`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sha256: Option<String>,
+}
+
+impl WirePolicySummaryResponse {
+    /// Sérialise le payload canonique RFC 8785 (hors `signature_sha256`).
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si `serde_jcs` échoue.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, GuardAdapterError> {
+        jcs_bytes(&CanonicalPolicySummaryPayload {
+            schema_version: &self.schema_version,
+            policy_version: &self.policy_version,
+            policy_revision: self.policy_revision,
+            policy_digest: &self.policy_digest,
+            profile: &self.profile,
+            remote_write_supported: self.remote_write_supported,
+            external_admin_url: &self.external_admin_url,
+            summary: &self.summary,
+            jev_enabled: self.jev_enabled,
+            active_revocations_count: self.active_revocations_count,
+            checked_at_ms: self.checked_at_ms,
+        })
+    }
+
+    /// Signe la réponse en place avec [`GUARD_POLICY_SUMMARY_RESPONSE_HMAC_DOMAIN`].
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si la clé est vide ou JCS échoue.
+    pub fn sign_hmac(&mut self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        let tag = hmac_sha256_hex_with_domain(
+            key,
+            GUARD_POLICY_SUMMARY_RESPONSE_HMAC_DOMAIN,
+            &canonical,
+        )?;
+        self.signature_sha256 = Some(tag);
+        Ok(())
+    }
+
+    /// Vérifie la signature HMAC-SHA256 canonique en temps constant.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::Unauthorized`] si la signature est absente ou invalide.
+    pub fn verify_hmac(&self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        verify_signed_payload(
+            key,
+            GUARD_POLICY_SUMMARY_RESPONSE_HMAC_DOMAIN,
+            &canonical,
+            self.signature_sha256.as_deref(),
+        )
+    }
+
+    /// Désérialise strictement une réponse JSON `policy/summary`.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::MalformedResponse`] si le JSON est invalide.
+    pub fn parse_strict(json_str: &str) -> Result<Self, GuardAdapterError> {
+        parse_strict_dto("policy_summary", json_str)
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalAuditReferencePayload<'a> {
+    schema_version: &'a str,
+    audit_id: &'a str,
+    kind: &'a str,
+    status: &'a str,
+    observed_at_ms: i64,
+    audit_seq: i64,
+    audit_hash: &'a str,
+    request_id: &'a str,
+    evaluation_id: &'a Option<String>,
+    revocation_id: &'a Option<String>,
+    request_hash: &'a str,
+    decision: Option<WireGuardDecision>,
+    reason_code: &'a Option<String>,
+    policy_version: &'a Option<String>,
+    expires_at_ms: Option<i64>,
+}
+
+/// Réponse JSON fermée renvoyée par `GET /v1/audit/{audit_ref}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireAuditReferenceResponse {
+    /// Version de schéma de la réponse.
+    pub schema_version: String,
+    /// Identifiant d'audit canonique (`audit:<tenant>:seq:<n>`).
+    pub audit_id: String,
+    /// Type d'événement (`"evaluate"` ou `"revocation"`).
+    pub kind: String,
+    /// Statut observé (`"committed"`, `"expired"`, `"superseded"`).
+    pub status: String,
+    /// Horodatage UTC d'observation en millisecondes.
+    pub observed_at_ms: i64,
+    /// Numéro de séquence dans le journal d'audit du garde.
+    pub audit_seq: i64,
+    /// Empreinte `sha256:...` de l'entrée d'audit.
+    pub audit_hash: String,
+    /// Identifiant de requête corrélé.
+    pub request_id: String,
+    /// Identifiant d'évaluation si `kind == "evaluate"` (`null` sinon).
+    pub evaluation_id: Option<String>,
+    /// Identifiant de révocation si `kind == "revocation"` (`null` sinon).
+    pub revocation_id: Option<String>,
+    /// Empreinte canonique de la requête enregistrée.
+    pub request_hash: String,
+    /// Décision si `kind == "evaluate"` (`null` sinon).
+    pub decision: Option<WireGuardDecision>,
+    /// Code de raison si `kind == "evaluate"` (`null` sinon).
+    pub reason_code: Option<String>,
+    /// Version de politique si `kind == "evaluate"` (`null` sinon).
+    pub policy_version: Option<String>,
+    /// Expiration optionnelle en ms UTC (sérialisée `null` dans JCS si absente).
+    pub expires_at_ms: Option<i64>,
+    /// Signature HMAC-SHA256 hexadécimale sur [`GUARD_AUDIT_RESPONSE_HMAC_DOMAIN`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sha256: Option<String>,
+}
+
+impl WireAuditReferenceResponse {
+    /// Sérialise le payload canonique RFC 8785 (hors `signature_sha256`).
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si `serde_jcs` échoue.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, GuardAdapterError> {
+        jcs_bytes(&CanonicalAuditReferencePayload {
+            schema_version: &self.schema_version,
+            audit_id: &self.audit_id,
+            kind: &self.kind,
+            status: &self.status,
+            observed_at_ms: self.observed_at_ms,
+            audit_seq: self.audit_seq,
+            audit_hash: &self.audit_hash,
+            request_id: &self.request_id,
+            evaluation_id: &self.evaluation_id,
+            revocation_id: &self.revocation_id,
+            request_hash: &self.request_hash,
+            decision: self.decision,
+            reason_code: &self.reason_code,
+            policy_version: &self.policy_version,
+            expires_at_ms: self.expires_at_ms,
+        })
+    }
+
+    /// Signe la réponse en place avec [`GUARD_AUDIT_RESPONSE_HMAC_DOMAIN`].
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si la clé est vide ou JCS échoue.
+    pub fn sign_hmac(&mut self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        let tag = hmac_sha256_hex_with_domain(key, GUARD_AUDIT_RESPONSE_HMAC_DOMAIN, &canonical)?;
+        self.signature_sha256 = Some(tag);
+        Ok(())
+    }
+
+    /// Vérifie la signature HMAC-SHA256 canonique en temps constant.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::Unauthorized`] si la signature est absente ou invalide.
+    pub fn verify_hmac(&self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        verify_signed_payload(
+            key,
+            GUARD_AUDIT_RESPONSE_HMAC_DOMAIN,
+            &canonical,
+            self.signature_sha256.as_deref(),
+        )
+    }
+
+    /// Désérialise strictement une réponse JSON `audit/{audit_ref}`.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::MalformedResponse`] si le JSON est invalide.
+    pub fn parse_strict(json_str: &str) -> Result<Self, GuardAdapterError> {
+        parse_strict_dto("audit_reference", json_str)
+    }
+}
+
+/// Détail structuré d'une réponse d'erreur HTTP fermée renvoyée par AI-Guard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGuardErrorDetail {
+    /// Code d'erreur fermé (`IDEMPOTENCY_CONFLICT`, `APPROVAL_STATE_CONFLICT`, etc.).
+    pub code: String,
+    /// Message lisible sans secret.
+    pub message: String,
+    /// Indique si l'erreur est potentiellement retentable côté appelant.
+    pub retryable: bool,
+    /// Délai conseillé en secondes avant nouvelle soumission.
+    pub retry_after_s: Option<u64>,
+    /// Identifiant de corrélation éventuel.
+    pub request_id: Option<String>,
+    /// Référence d'audit éventuelle associée au refus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_ref: Option<String>,
+    /// Hash canonique existant en cas de conflit d'idempotence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_request_hash: Option<String>,
+}
+
+/// Enveloppe JSON fermée des erreurs non-200 retournées par `/v1/*` (`guard-v1-error.schema.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGuardErrorResponse {
+    /// Version de schéma de l'enveloppe d'erreur.
+    pub schema_version: String,
+    /// Détail d'erreur fermé.
+    pub error: WireGuardErrorDetail,
+}
+
+impl WireGuardErrorResponse {
+    /// Désérialise strictement une enveloppe d'erreur JSON fermée.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::MalformedResponse`] si l'enveloppe ne respecte pas le schéma fermé.
+    pub fn parse_strict(json_str: &str) -> Result<Self, GuardAdapterError> {
+        parse_strict_dto("error", json_str)
     }
 }
 
@@ -1097,5 +1816,305 @@ mod tests {
                 "valeur '{v}' devait être refusée"
             );
         }
+    }
+
+    #[test]
+    fn canonical_jcs_and_hmac_vectors_match_ai_guard_spec() {
+        let key = b"unleash-guard-v1-test-hmac-key-0123456789abcdef";
+
+        // 1. health_v1_healthy
+        let health_json = r#"{"schema_version":"unleash.guard.v1","status":"healthy","contract_version":"unleash.guard.v1","policy_version":"12","checked_at_ms":1764860400123,"signature_sha256":"fb263c41b4ce2ff2de26196c778297c2026bc3c815817697a07bbf759a1ee340"}"#;
+        let health = GuardHealthResponse::parse_strict(health_json).unwrap();
+        assert_eq!(
+            hex::encode(health.canonical_signing_bytes().unwrap()),
+            "7b22636865636b65645f61745f6d73223a313736343836303430303132332c22636f6e74726163745f76657273696f6e223a22756e6c656173682e67756172642e7631222c22706f6c6963795f76657273696f6e223a223132222c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631222c22737461747573223a226865616c746879227d"
+        );
+        assert!(health.verify_hmac(key).is_ok());
+
+        // 2. evaluate_v1_allow_with_expiry
+        let eval_allow_json = r#"{"schema_version":"unleash.guard.v1","request_id":"0193a8c0-0001-7000-8000-000000000001","decision":"allow","evaluation_id":"0193a8c0-0006-7000-8000-000000000006","policy_version":"12","reason_code":"POLICY_ALLOW","reason_message":"Local workspace write allowed under strict confinement.","expires_at_ms":1764860460000,"constraints":[],"signature_sha256":"022eb8f7ec0f8f3029c1487c82b1bbcb56937ced8521f13c4eab3933218d8357"}"#;
+        let eval_allow = GuardEvaluateResponse::parse_strict(eval_allow_json).unwrap();
+        assert_eq!(
+            hex::encode(eval_allow.canonical_signing_bytes().unwrap()),
+            "7b22636f6e73747261696e7473223a5b5d2c226465636973696f6e223a22616c6c6f77222c226576616c756174696f6e5f6964223a2230313933613863302d303030362d373030302d383030302d303030303030303030303036222c22657870697265735f61745f6d73223a313736343836303436303030302c22706f6c6963795f76657273696f6e223a223132222c22726561736f6e5f636f6465223a22504f4c4943595f414c4c4f57222c22726561736f6e5f6d657373616765223a224c6f63616c20776f726b737061636520777269746520616c6c6f77656420756e6465722073747269637420636f6e66696e656d656e742e222c22726571756573745f6964223a2230313933613863302d303030312d373030302d383030302d303030303030303030303031222c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631227d"
+        );
+        assert!(eval_allow.verify_hmac(key).is_ok());
+
+        // 3. evaluate_v1_deny_omits_expires_at_ms
+        let eval_deny_json = r#"{"schema_version":"unleash.guard.v1","request_id":"0193a8c0-0001-7000-8000-000000000002","decision":"deny","evaluation_id":"0193a8c0-0006-7000-8000-000000000007","policy_version":"12","reason_code":"SUBJECT_REVOKED","reason_message":"Subject revoked durably.","constraints":[],"signature_sha256":"d6f8b87b37f0d55553266b315767c2b8261a932c9123a31135f9d23d3f3628a8"}"#;
+        let eval_deny = GuardEvaluateResponse::parse_strict(eval_deny_json).unwrap();
+        assert_eq!(
+            hex::encode(eval_deny.canonical_signing_bytes().unwrap()),
+            "7b22636f6e73747261696e7473223a5b5d2c226465636973696f6e223a2264656e79222c226576616c756174696f6e5f6964223a2230313933613863302d303030362d373030302d383030302d303030303030303030303037222c22706f6c6963795f76657273696f6e223a223132222c22726561736f6e5f636f6465223a225355424a4543545f5245564f4b4544222c22726561736f6e5f6d657373616765223a225375626a656374207265766f6b65642064757261626c792e222c22726571756573745f6964223a2230313933613863302d303030312d373030302d383030302d303030303030303030303032222c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631227d"
+        );
+        assert!(eval_deny.verify_hmac(key).is_ok());
+
+        // 4. capabilities_v1
+        let caps_json = r#"{"schema_version":"unleash.guard.v1","protocol_version":"unleash.guard_port.v1","contract_versions":["unleash.guard.v1","unleash.guard.v1.1"],"mapping_profiles":["unleash.guard_mapping.none_accepted.v1","unleash.guard_mapping.approval_v1"],"default_mapping_profile":"unleash.guard_mapping.none_accepted.v1","supports_revocation":true,"supports_suspend_resume":false,"supports_execute_authorized_action":false,"supports_remote_approval":true,"supports_remote_policy_write":false,"supports_policy_summary":true,"supports_audit_reference":true,"supported_obligations":[],"supported_effect_classes":["local_write","process_exec","terminal_input","git_local_write","git_remote","connector_read","connector_write","browser_action","model_dispatch","network_egress"],"max_timeout_ms":60000,"recommended_timeout_ms":5000,"checked_at_ms":1764860400123,"signature_sha256":"464abc3f90873bebc6905095be409bc4ca982264bd1a9c5269792d5e260c4444"}"#;
+        let caps = WireCapabilitiesResponse::parse_strict(caps_json).unwrap();
+        assert_eq!(
+            hex::encode(caps.canonical_signing_bytes().unwrap()),
+            "7b22636865636b65645f61745f6d73223a313736343836303430303132332c22636f6e74726163745f76657273696f6e73223a5b22756e6c656173682e67756172642e7631222c22756e6c656173682e67756172642e76312e31225d2c2264656661756c745f6d617070696e675f70726f66696c65223a22756e6c656173682e67756172645f6d617070696e672e6e6f6e655f61636365707465642e7631222c226d617070696e675f70726f66696c6573223a5b22756e6c656173682e67756172645f6d617070696e672e6e6f6e655f61636365707465642e7631222c22756e6c656173682e67756172645f6d617070696e672e617070726f76616c5f7631225d2c226d61785f74696d656f75745f6d73223a36303030302c2270726f746f636f6c5f76657273696f6e223a22756e6c656173682e67756172645f706f72742e7631222c227265636f6d6d656e6465645f74696d656f75745f6d73223a353030302c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631222c22737570706f727465645f6566666563745f636c6173736573223a5b226c6f63616c5f7772697465222c2270726f636573735f65786563222c227465726d696e616c5f696e707574222c226769745f6c6f63616c5f7772697465222c226769745f72656d6f7465222c22636f6e6e6563746f725f72656164222c22636f6e6e6563746f725f7772697465222c2262726f777365725f616374696f6e222c226d6f64656c5f6469737061746368222c226e6574776f726b5f656772657373225d2c22737570706f727465645f6f626c69676174696f6e73223a5b5d2c22737570706f7274735f61756469745f7265666572656e6365223a747275652c22737570706f7274735f657865637574655f617574686f72697a65645f616374696f6e223a66616c73652c22737570706f7274735f706f6c6963795f73756d6d617279223a747275652c22737570706f7274735f72656d6f74655f617070726f76616c223a747275652c22737570706f7274735f72656d6f74655f706f6c6963795f7772697465223a66616c73652c22737570706f7274735f7265766f636174696f6e223a747275652c22737570706f7274735f73757370656e645f726573756d65223a66616c73657d"
+        );
+        assert!(caps.verify_hmac(key).is_ok());
+
+        // 5. revocation_v1 (project_id = null conservé dans le JCS)
+        let rev_json = r#"{"schema_version":"unleash.guard.v1","request_id":"0193a8c0-1000-7000-8000-000000000001","revocation_id":"0193a8c0-1000-7000-8000-000000000002","remote_ref":"aig-rev-0193a8c0-1000-7000-8000-000000000002","status":"revoked","subject_kind":"agent","subject_key":"agent:0193a8c0-0004-7000-8000-000000000004","scope":"global","project_id":null,"reason":"Anomalous shell tool behavior detected.","revision":42,"revoked_at_ms":1764860415000,"audit_ref":"audit:tenant-a:seq:108","signature_sha256":"7bea453550ad8526b490ebf22464b86a92031b35317e26327af1d76f89b1e538"}"#;
+        let rev = WireRevocationResponse::parse_strict(rev_json).unwrap();
+        assert_eq!(
+            hex::encode(rev.canonical_signing_bytes().unwrap()),
+            "7b2261756469745f726566223a2261756469743a74656e616e742d613a7365713a313038222c2270726f6a6563745f6964223a6e756c6c2c22726561736f6e223a22416e6f6d616c6f7573207368656c6c20746f6f6c206265686176696f722064657465637465642e222c2272656d6f74655f726566223a226169672d7265762d30313933613863302d313030302d373030302d383030302d303030303030303030303032222c22726571756573745f6964223a2230313933613863302d313030302d373030302d383030302d303030303030303030303031222c227265766973696f6e223a34322c227265766f636174696f6e5f6964223a2230313933613863302d313030302d373030302d383030302d303030303030303030303032222c227265766f6b65645f61745f6d73223a313736343836303431353030302c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631222c2273636f7065223a22676c6f62616c222c22737461747573223a227265766f6b6564222c227375626a6563745f6b6579223a226167656e743a30313933613863302d303030342d373030302d383030302d303030303030303030303034222c227375626a6563745f6b696e64223a226167656e74227d"
+        );
+        assert!(rev.verify_hmac(key).is_ok());
+
+        // 6. policy_summary_v1 (external_admin_url = null conservé dans le JCS)
+        let pol_json = r#"{"schema_version":"unleash.guard.v1","policy_version":"12","policy_revision":12,"policy_digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","profile":"strict","remote_write_supported":false,"external_admin_url":null,"summary":"Strict policy active.","jev_enabled":false,"active_revocations_count":1,"checked_at_ms":1764860420000,"signature_sha256":"e3a27cd832040fd9c1edffe3fe4d541ba86529e0b65ebe2b5831960709429994"}"#;
+        let pol = WirePolicySummaryResponse::parse_strict(pol_json).unwrap();
+        assert_eq!(
+            hex::encode(pol.canonical_signing_bytes().unwrap()),
+            "7b226163746976655f7265766f636174696f6e735f636f756e74223a312c22636865636b65645f61745f6d73223a313736343836303432303030302c2265787465726e616c5f61646d696e5f75726c223a6e756c6c2c226a65765f656e61626c6564223a66616c73652c22706f6c6963795f646967657374223a227368613235363a63636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363222c22706f6c6963795f7265766973696f6e223a31322c22706f6c6963795f76657273696f6e223a223132222c2270726f66696c65223a22737472696374222c2272656d6f74655f77726974655f737570706f72746564223a66616c73652c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631222c2273756d6d617279223a2253747269637420706f6c696379206163746976652e227d"
+        );
+        assert!(pol.verify_hmac(key).is_ok());
+
+        // 7. audit_reference_v1 (revocation_id = null conservé, expires_at_ms présent)
+        let audit_json = r#"{"schema_version":"unleash.guard.v1","audit_id":"audit:tenant-a:seq:108","kind":"evaluate","status":"committed","observed_at_ms":1764860415123,"audit_seq":108,"audit_hash":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","request_id":"0193a8c0-0001-7000-8000-000000000001","evaluation_id":"0193a8c0-0006-7000-8000-000000000006","revocation_id":null,"request_hash":"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","decision":"allow","reason_code":"POLICY_ALLOW","policy_version":"12","expires_at_ms":1764860460000,"signature_sha256":"ca7ae5f97b5323e80fb0dc01f055d13f77e523369587d619306e4c4dca37331a"}"#;
+        let audit = WireAuditReferenceResponse::parse_strict(audit_json).unwrap();
+        assert_eq!(
+            hex::encode(audit.canonical_signing_bytes().unwrap()),
+            "7b2261756469745f68617368223a227368613235363a64646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464222c2261756469745f6964223a2261756469743a74656e616e742d613a7365713a313038222c2261756469745f736571223a3130382c226465636973696f6e223a22616c6c6f77222c226576616c756174696f6e5f6964223a2230313933613863302d303030362d373030302d383030302d303030303030303030303036222c22657870697265735f61745f6d73223a313736343836303436303030302c226b696e64223a226576616c75617465222c226f627365727665645f61745f6d73223a313736343836303431353132332c22706f6c6963795f76657273696f6e223a223132222c22726561736f6e5f636f6465223a22504f4c4943595f414c4c4f57222c22726571756573745f68617368223a227368613235363a65656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565222c22726571756573745f6964223a2230313933613863302d303030312d373030302d383030302d303030303030303030303031222c227265766f636174696f6e5f6964223a6e756c6c2c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631222c22737461747573223a22636f6d6d6974746564227d"
+        );
+        assert!(audit.verify_hmac(key).is_ok());
+
+        // 8. evaluate_v1_1_allow (parité JCS/HMAC du profil étendu v1.1)
+        let v1_1_val: serde_json::Value = serde_json::from_str(
+            r#"{"schema_version":"unleash.guard.v1.1","request_id":"0193a8c0-0001-7000-8000-000000000003","authorization_evaluation_id":"0193a8c0-0006-7000-8000-000000000009","decision":"allow","evaluation_id":"0193a8c0-0006-7000-8000-000000000009","policy_version":"12","policy_revision":12,"reason_code":"POLICY_ALLOW","reason_message":"Allowed under v1.1.","reasons":[{"code":"POLICY_ALLOW","message":"Allowed under v1.1.","source":"policy"}],"expires_at_ms":1764860460000,"constraints":[],"audit_ref":"audit:tenant-a:seq:109","request_hash":"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}"#,
+        ).unwrap();
+        let v1_1_jcs = serde_jcs::to_vec(&v1_1_val).unwrap();
+        assert_eq!(
+            hex::encode(&v1_1_jcs),
+            "7b2261756469745f726566223a2261756469743a74656e616e742d613a7365713a313039222c22617574686f72697a6174696f6e5f6576616c756174696f6e5f6964223a2230313933613863302d303030362d373030302d383030302d303030303030303030303039222c22636f6e73747261696e7473223a5b5d2c226465636973696f6e223a22616c6c6f77222c226576616c756174696f6e5f6964223a2230313933613863302d303030362d373030302d383030302d303030303030303030303039222c22657870697265735f61745f6d73223a313736343836303436303030302c22706f6c6963795f7265766973696f6e223a31322c22706f6c6963795f76657273696f6e223a223132222c22726561736f6e5f636f6465223a22504f4c4943595f414c4c4f57222c22726561736f6e5f6d657373616765223a22416c6c6f77656420756e6465722076312e312e222c22726561736f6e73223a5b7b22636f6465223a22504f4c4943595f414c4c4f57222c226d657373616765223a22416c6c6f77656420756e6465722076312e312e222c22736f75726365223a22706f6c696379227d5d2c22726571756573745f68617368223a227368613235363a66666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666222c22726571756573745f6964223a2230313933613863302d303030312d373030302d383030302d303030303030303030303033222c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e76312e31227d"
+        );
+        assert!(
+            verify_hmac_sha256_hex_with_domain(
+                key,
+                b"unleash.guard.evaluate_response.v1_1\0",
+                &v1_1_jcs,
+                "8ad0469da76b76948559fb97615bea0f5fff7ab288cab0e8878c78743470bbf7"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn canonical_null_fields_are_preserved_in_jcs_for_signed_lot2_responses() {
+        let key = b"test-nullability-hmac-key-0123456789abcdef";
+
+        let mut rev = WireRevocationResponse {
+            schema_version: String::from("unleash.guard.v1"),
+            request_id: String::from("req-1"),
+            revocation_id: String::from("rev-1"),
+            remote_ref: String::from("aig-rev-1"),
+            status: String::from("revoked"),
+            subject_kind: String::from("principal"),
+            subject_key: String::from("principal:alice"),
+            scope: String::from("global"),
+            project_id: None,
+            reason: String::from("revoked"),
+            revision: 1,
+            revoked_at_ms: 1_764_860_415_000,
+            audit_ref: String::from("audit:default:seq:1"),
+            signature_sha256: None,
+        };
+        let rev_jcs = String::from_utf8(rev.canonical_signing_bytes().unwrap()).unwrap();
+        assert!(rev_jcs.contains(r#""project_id":null"#));
+        rev.sign_hmac(key).unwrap();
+        assert!(rev.verify_hmac(key).is_ok());
+
+        let mut pol = WirePolicySummaryResponse {
+            schema_version: String::from("unleash.guard.v1"),
+            policy_version: String::from("3"),
+            policy_revision: 3,
+            policy_digest: format!("sha256:{}", "a".repeat(64)),
+            profile: String::from("strict"),
+            remote_write_supported: false,
+            external_admin_url: None,
+            summary: String::from("ok"),
+            jev_enabled: false,
+            active_revocations_count: 0,
+            checked_at_ms: 1_764_860_420_000,
+            signature_sha256: None,
+        };
+        let pol_jcs = String::from_utf8(pol.canonical_signing_bytes().unwrap()).unwrap();
+        assert!(pol_jcs.contains(r#""external_admin_url":null"#));
+        pol.sign_hmac(key).unwrap();
+        assert!(pol.verify_hmac(key).is_ok());
+
+        let mut audit_rev = WireAuditReferenceResponse {
+            schema_version: String::from("unleash.guard.v1"),
+            audit_id: String::from("audit:default:seq:2"),
+            kind: String::from("revocation"),
+            status: String::from("committed"),
+            observed_at_ms: 1_764_860_421_000,
+            audit_seq: 2,
+            audit_hash: format!("sha256:{}", "b".repeat(64)),
+            request_id: String::from("req-1"),
+            evaluation_id: None,
+            revocation_id: Some(String::from("rev-1")),
+            request_hash: format!("sha256:{}", "c".repeat(64)),
+            decision: None,
+            reason_code: None,
+            policy_version: None,
+            expires_at_ms: None,
+            signature_sha256: None,
+        };
+        let audit_jcs = String::from_utf8(audit_rev.canonical_signing_bytes().unwrap()).unwrap();
+        for null_field in [
+            r#""evaluation_id":null"#,
+            r#""decision":null"#,
+            r#""reason_code":null"#,
+            r#""policy_version":null"#,
+            r#""expires_at_ms":null"#,
+        ] {
+            assert!(
+                audit_jcs.contains(null_field),
+                "{null_field} manquant dans JCS: {audit_jcs}"
+            );
+        }
+        audit_rev.sign_hmac(key).unwrap();
+        assert!(audit_rev.verify_hmac(key).is_ok());
+    }
+
+    #[test]
+    fn wire_revocation_request_maps_all_seven_categories() {
+        use unleash_action_broker::TypedSubjectRef;
+        use unleash_domain::{ActorId, AgentId, InvocationId, ProjectId, ReplayWorkerId, Revision};
+
+        let samples = [
+            (
+                TypedSubjectRef::Agent(AgentId::from_u128(1)),
+                "agent",
+                None,
+                "global",
+            ),
+            (
+                TypedSubjectRef::Invocation(InvocationId::from_u128(2)),
+                "invocation",
+                None,
+                "global",
+            ),
+            (
+                TypedSubjectRef::ReplayWorker(ReplayWorkerId::from_u128(3)),
+                "replay_worker",
+                Some(ProjectId::from_u128(99)),
+                "project",
+            ),
+            (
+                TypedSubjectRef::Principal(ActorId::new("alice").unwrap()),
+                "principal",
+                None,
+                "global",
+            ),
+            (
+                TypedSubjectRef::RoleVersion(unleash_action_broker::RoleVersionRef {
+                    role_id: String::from("reviewer"),
+                    version: 4,
+                }),
+                "role_version",
+                None,
+                "global",
+            ),
+            (
+                TypedSubjectRef::SkillVersion(unleash_action_broker::SkillVersionRef {
+                    skill_id: String::from("rust-test"),
+                    version: 7,
+                }),
+                "skill_version",
+                Some(ProjectId::from_u128(100)),
+                "project",
+            ),
+            (
+                TypedSubjectRef::ControlPlane(String::from("scheduler")),
+                "control_plane",
+                None,
+                "global",
+            ),
+        ];
+
+        for (subj, expected_kind, project_id, expected_scope) in samples {
+            let broker_req = GuardSubjectActionRequest {
+                subject_key: subj.canonical_key(),
+                project_id,
+                reason: String::from("policy action"),
+                revision: Revision::new(1),
+                actor_id: Some(String::from("admin-1")),
+                revocation_id: None,
+            };
+            let wire = WireRevocationRequest::from_broker_request(
+                &broker_req,
+                "unleash.guard.v1",
+                String::from("req-1"),
+                String::from("rev-1"),
+                "fallback-actor",
+            )
+            .unwrap();
+            assert_eq!(wire.subject_kind, expected_kind);
+            assert_eq!(wire.scope, expected_scope);
+            assert_eq!(wire.project_id, project_id.map(|p| p.to_string()));
+            let serialized = serde_json::to_string(&wire).unwrap();
+            if project_id.is_none() {
+                assert!(serialized.contains(r#""project_id":null"#));
+            }
+        }
+    }
+
+    #[test]
+    fn wire_revocation_request_rejects_invalid_keys_and_revisions() {
+        use unleash_domain::Revision;
+
+        for bad_key in [
+            "unknown:1",
+            "role:bad@0",
+            "role:bad@01",
+            "skill:no_version",
+            "agent:   ",
+        ] {
+            let bad = GuardSubjectActionRequest {
+                subject_key: String::from(bad_key),
+                project_id: None,
+                reason: String::from("bad"),
+                revision: Revision::new(1),
+                actor_id: Some(String::from("admin-1")),
+                revocation_id: None,
+            };
+            assert!(matches!(
+                WireRevocationRequest::from_broker_request(
+                    &bad,
+                    "unleash.guard.v1",
+                    String::from("r"),
+                    String::from("v"),
+                    "admin",
+                ),
+                Err(GuardAdapterError::InvalidRequest { .. })
+            ));
+        }
+
+        let zero_rev = GuardSubjectActionRequest {
+            subject_key: String::from("agent:abc"),
+            project_id: None,
+            reason: String::from("bad rev"),
+            revision: Revision::INITIAL,
+            actor_id: Some(String::from("admin-1")),
+            revocation_id: None,
+        };
+        assert!(matches!(
+            WireRevocationRequest::from_broker_request(
+                &zero_rev,
+                "unleash.guard.v1",
+                String::from("r"),
+                String::from("v"),
+                "admin",
+            ),
+            Err(GuardAdapterError::InvalidRequest { .. })
+        ));
     }
 }

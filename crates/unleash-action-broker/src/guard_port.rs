@@ -374,6 +374,9 @@ pub struct GuardCapabilities {
     pub protocol_version: String,
     /// Profil de mapping effectif.
     pub mapping_profile: GuardMappingProfile,
+    /// Indique si AI-Guard accepte `POST /v1/revocations`.
+    #[serde(default)]
+    pub supports_revocation: bool,
     /// Indique si AI-Guard accepte `SuspendSubject`/`ResumeSubject` distants.
     pub supports_suspend_resume: bool,
     /// Indique si AI-Guard accepte l'exécution déléguée (`ExecuteAuthorizedAction`).
@@ -382,6 +385,12 @@ pub struct GuardCapabilities {
     pub supports_remote_approval: bool,
     /// Indique si la modification de politique distante est supportée.
     pub supports_remote_policy_write: bool,
+    /// Indique si AI-Guard expose `GET /v1/policy/summary`.
+    #[serde(default)]
+    pub supports_policy_summary: bool,
+    /// Indique si AI-Guard expose `GET /v1/audit/{audit_ref}`.
+    #[serde(default)]
+    pub supports_audit_reference: bool,
     /// Catalogue des obligations comprises par ce profil.
     pub supported_obligations: BTreeSet<String>,
 }
@@ -578,6 +587,12 @@ pub struct GuardSubjectActionRequest {
     pub reason: String,
     /// Révision locale associée.
     pub revision: Revision,
+    /// Acteur administratif ayant ordonné l'opération (`actor_id` sur le fil).
+    #[serde(default)]
+    pub actor_id: Option<String>,
+    /// Identifiant explicite d'idempotence de révocation (sinon dérivé déterministiquement).
+    #[serde(default)]
+    pub revocation_id: Option<String>,
 }
 
 /// Reçu distant de révocation d'un sujet.
