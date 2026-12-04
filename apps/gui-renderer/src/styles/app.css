@@ -1496,6 +1496,16 @@ body,
   .space-field {
     flex: 1 1 100%;
   }
+  html[data-ui-scale="200"] [data-space="activity"] .panel-header > .header-meta,
+  html[data-ui-scale="200"] [data-space="activity"] .panel-header .react-aria-SearchField,
+  html[data-ui-scale="200"]
+    [data-space="activity"]
+    .panel-header
+    .react-aria-SearchField
+    .control-input {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
   .control-input,
   .control-button,
   .badge,
