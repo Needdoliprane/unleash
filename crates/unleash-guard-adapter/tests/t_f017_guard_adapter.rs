@@ -1587,7 +1587,7 @@ fn t_f017_guard_adapter_manifest_has_no_store_or_daemon_deps() -> TestResult {
 #[tokio::test]
 async fn native_gateway_liveness_alone_does_not_qualify_the_guard_mapping() -> TestResult {
     let server = LoopbackGuardServer::start().await?;
-    let config = GuardAdapterConfig::builder(&server.base_url())
+    let config = GuardAdapterConfig::builder(server.base_url())
         .allow_loopback_http(true)
         .timeout(Duration::from_secs(2))
         .build()?;
