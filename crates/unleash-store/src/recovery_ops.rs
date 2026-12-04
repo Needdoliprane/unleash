@@ -1,6 +1,8 @@
 //! Opérations F018 de récupération, réconciliation et approbations humaines :
 //! `InspectRecovery`, `ReconcileAction`, `ResolveActionOutcome` et `ResolveActionApproval`.
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -18,8 +20,9 @@ use crate::error::StoreError;
 use crate::policies_secrets::{CallerAuthority, require_human_decider, require_reconciler};
 use crate::qualification::inspect_and_verify_build;
 use crate::restore::{
-    CapsuleCoverage, MaintenanceManifestEntry, MaintenanceRestoreManifest, RestoreCapsule,
-    RestoreRequestState, read_maintenance_manifest, read_maintenance_manifest_for_diagnostics,
+    CapsuleCoverage, CapsuleDispatchDelta, MaintenanceManifestEntry, MaintenanceRestoreManifest,
+    RestoreCapsule, RestoreRequestState, read_maintenance_manifest,
+    read_maintenance_manifest_for_diagnostics,
 };
 
 /// Disposition humaine ou autorisée enregistrée sur une action `outcome_unknown` (`ResolveActionOutcome`).
@@ -1511,10 +1514,27 @@ pub(crate) fn inspect_recovery_conn(
         }
     }
 
+    let mut item_positions: HashMap<_, _> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.action_id, index))
+        .collect();
     for import in &restore_imports {
         let Some(capsule) = &import.capsule else {
             continue;
         };
+        let mut last_dispatches = HashMap::<_, &CapsuleDispatchDelta>::new();
+        for dispatch in &capsule.dispatches {
+            last_dispatches
+                .entry(dispatch.action_id)
+                .and_modify(|latest| {
+                    // Preserve the last occurrence when ordinals tie.
+                    if dispatch.ordinal >= latest.ordinal {
+                        *latest = dispatch;
+                    }
+                })
+                .or_insert(dispatch);
+        }
         for action in &capsule.actions {
             let provenance = RecoveryActionProvenance {
                 restore_id: import.restore_id,
@@ -1522,23 +1542,17 @@ pub(crate) fn inspect_recovery_conn(
                 source_authority_generation: import.source_authority_generation,
                 present_in_active_ledger: false,
             };
-            if let Some(item) = items
-                .iter_mut()
-                .find(|item| item.action_id == action.action_id)
-            {
-                item.provenance = Some(RecoveryActionProvenance {
+            if let Some(&index) = item_positions.get(&action.action_id) {
+                items[index].provenance = Some(RecoveryActionProvenance {
                     present_in_active_ledger: true,
                     ..provenance
                 });
                 continue;
             }
-            let dispatch = capsule
-                .dispatches
-                .iter()
-                .filter(|d| d.action_id == action.action_id)
-                .max_by_key(|d| d.ordinal);
+            let dispatch = last_dispatches.get(&action.action_id).copied();
             let state = parse_action_state(&action.state)?;
             let (classification, _) = classify_action_for_recovery(state, None, dispatch.is_some());
+            item_positions.insert(action.action_id, items.len());
             items.push(RecoveryItem {
                 provenance: Some(provenance),
                 action_id: action.action_id,
