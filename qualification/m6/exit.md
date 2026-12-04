@@ -12,20 +12,20 @@
 - **F018 — Sauvegarde, rotation physique, restauration et diagnostic `ReadOnlyRecovery`** :
   - Campagne `t_f018_*`, `t_audit_w1a_restore_workers` (`9`, dont `fun007_worker_channel_eof_*`), `t_audit_w1d_reliability` (`3`), `t_v1_ipc_3b_a`, **renforcements Piste A** (`t_a01_103_*`, `t_g0011_a01_003_*`, `t_g0011_corrupt_ledger_process_identity_returns_none_conservatively`) et **Piste D** (`qualifTrackD::GUI-003` bloquant la restauration d'une sauvegarde invalide).
 
-## Preuves réconciliées `EV-F017 / EV-F018` (`e39d2431`)
+## Preuves réconciliées `EV-F017 / EV-F018` (`e39d2431` + `revue-18.md`)
 
-| Feature | `passed` | `partial` | `not_run` | `failed` | Total | Observations exactes (`e39d2431`) |
+| Feature | `passed` | `partial` | `not_run` | `failed` | Total | Observations exactes (`e39d2431` + `revue-18.md`) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `F017` (`security-sandbox-broker-guard`) | `2` | `10` | `0` | `0` | `12` | `EV-F017-001,002` `passed` ; `EV-F017-004,006,007,009` reclassées `partial` (`A06-105, 106, 207, 311`, `R7-008`, `EXT-GUARD` sur `007,009`) ; `003,005,008,010,011,012` `partial` (`EXT-GUARD`/`EXT-OS`/`EXT-LINUX-ISOLATION`). |
-| `F018` (`recovery-backup-maintenance`) | `1` | `6` | `3` | `0` | `10` | `EV-F018-004` `passed` ; `EV-F018-002,007` reclassées `partial` (`R7-002`, `A06-107, 203`, `EXT-OS` sur `002`) ; `001,005,009,010` `partial` ; `EV-F018-003,006,008` `not_run`. |
-| **Total M6 (`2` features)** | **`3`** | **`16`** | **`3`** | **`0`** | **`22`** | **`0 failed`** ; `3` `passed`, `16` `partial`, `3` `not_run`. |
+| `F017` (`security-sandbox-broker-guard`) | `0` | `12` | `0` | `0` | `12` | `EV-F017-001, 002` reclassées `partial` (`revue-18.md` : skill contradictoire + invocation réelle proposant une action interdite via broker ; médiation issue d'un worker + scellement structurel hors broker sur `GitLocalWrite`/`ProcessExec`/`NetworkEgress`/`TerminalInput`) ; `EV-F017-004, 006, 007, 009` `partial` (`A06-105, 106, 207, 311`, `R7-008`, `EXT-GUARD` sur `007,009`) ; `003,005,008,010,011,012` `partial` (`EXT-GUARD`/`EXT-OS`/`EXT-LINUX-ISOLATION`). |
+| `F018` (`recovery-backup-maintenance`) | `0` | `7` | `3` | `0` | `10` | `EV-F018-004` reclassée `partial` (`revue-18.md` : parcours E2E daemon unique compteur=1 -> reçu perdu -> `InspectRecovery(unknown)` -> `RecordObservation` -> `ReconcileAction`/`ResolveActionOutcome` -> reprise `WorkflowRun` bloqué sans injection Store) ; `EV-F018-002, 007` `partial` (`R7-002`, `A06-107, 203`, `EXT-OS` sur `002`) ; `001,005,009,010` `partial` ; `EV-F018-003, 006, 008` `not_run`. |
+| **Total M6 (`2` features)** | **`0`** | **`19`** | **`3`** | **`0`** | **`22`** | **`0 failed`** ; `0` `passed`, `19` `partial`, `3` `not_run`. |
 
 ## Portes externes et scénarios internes distincts (`R7-006`)
 
 1. **Scénario interne `not_run` indépendant des portes OS/distribution (`R7-006`)** :
    - **`EV-F018-006`** (`T-F018-006`, `external_gates: []`) : réconciliation locale `AccountingMismatch` sur divergences de coûts et fournisseurs inconnus jusqu'à neutralisation locale (à rédiger et exécuter localement sans dépendre d'`EXT-OS` ni d'`EXT-DIST`).
 2. **Autres lignes `EV-F018` `not_run` et clauses `partial` internes** :
-   - `EV-F018-003` (redémarrage hôte / séparation poignées locales vs distantes inter-boot, `EXT-OS`), `EV-F018-008` (mise en veille / hibernation OS réelle, `EXT-OS`), clauses ouvertes de `EV-F017-004,006,007` (UID OS distinct, expiration horloge daemon, injection de prompt E2E avec `SecretResolutionSpy`, mutation `T-F017-013`) et `EV-F018-001,002,007,009` (`C7`, `C8`, `C12`, `StartRun(K)` perdu post-restauration, `CapsuleCoverage::Partial`/supprimée).
+   - `EV-F018-003` (redémarrage hôte / séparation poignées locales vs distantes inter-boot, `EXT-OS`), `EV-F018-008` (mise en veille / hibernation OS réelle, `EXT-OS`), clauses ouvertes de `EV-F017-001, 002` (`revue-18.md`), `EV-F017-004, 006, 007` (UID OS distinct, expiration horloge daemon, injection de prompt E2E avec `SecretResolutionSpy`, mutation `T-F017-013`) et `EV-F018-001, 002, 004, 007, 009` (`revue-18.md`, `C7`, `C8`, `C12`, `StartRun(K)` perdu post-restauration, `CapsuleCoverage::Partial`/supprimée).
 3. **Portes externes bloquantes (`EXT-*`)** :
    - **`EXT-LINUX-ISOLATION` (`F017`)** : exécution non privilégiée réelle `bwrap --unshare-net --seccomp <fd>` + `EgressUnixBridge` sur hôte/VM Linux nu autorisant les user namespaces (`AppArmor`).
    - **`EXT-GUARD` (`F017`)** : endpoint AI-Guard OVPT réel (TLS, contrat/révocation, latence, audit corrélé pour `EV-F017-007..012`).

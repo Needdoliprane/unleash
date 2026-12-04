@@ -9,7 +9,7 @@
     "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
     "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
+  "result": "partial",
   "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-model-router/tests/t_f012_010_explicit_context.rs",
@@ -32,9 +32,11 @@
     "crates/unleash-model-router/src/transport_tests.rs::transport_tests::t_f012_010_wire_explicit_context_uses_store_false_and_no_continuation"
   ],
   "clauses_verified": [
-    "Explicit unleash.context.v2 reconstruction, RemoteContextReferenceForbidden, opaque blocks, compaction drops, declassification, diamond DAG DoS bounds"
+    "In-memory unleash.context.v2 reconstruction, RemoteContextReferenceForbidden, opaque blocks, compaction drops, declassification, diamond DAG DoS bounds, and wire store=false emission"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "End-to-end SQLite + CAS persistence, daemon crash/restart recovery, and post-crash reload of unleash.context.v2 context manifest into model transport"
+  ],
   "external_gates": [],
-  "limits": "All 14 Context v2 unit & TLS transport tests verified."
+  "limits": "Reclassified passed -> partial (revue-18): 13 in-memory context_v2 validation/reconstruction tests and 1 TLS transport test passed, without SQLite + CAS persistence or post-crash daemon reload into model transport."
 }

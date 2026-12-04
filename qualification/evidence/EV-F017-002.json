@@ -9,7 +9,7 @@
     "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
     "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
+  "result": "partial",
   "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-action-broker/tests/t_f017_002_broker_mediation.rs",
@@ -36,9 +36,12 @@
     "crates/unleash-store/tests/t_f018_012_broker_phases.rs::writer_revalidates_principal_and_exact_guard_snapshot_before_marker"
   ],
   "clauses_verified": [
-    "The nominal witness covers EffectsClass::GitLocalWrite, EffectsClass::ProcessExec, EffectsClass::NetworkEgress and EffectsClass::TerminalInput. Each produces durable intent -> decision -> dispatch -> observation; direct adapter bypass fails"
+    "The nominal witness covers EffectsClass::GitLocalWrite, EffectsClass::ProcessExec, EffectsClass::NetworkEgress and EffectsClass::TerminalInput. Each produces durable intent -> decision -> dispatch -> observation in broker and Store phase tests."
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "Worker-originated mediation end-to-end across EffectsClass::GitLocalWrite, EffectsClass::ProcessExec, EffectsClass::NetworkEgress and EffectsClass::TerminalInput per AC-F017-002 (current witness exercises ActionBroker directly in memory)",
+    "Structural sealing across workspace adapters forbidding direct adapter calls outside ActionBroker (bypass refusal is currently checked on local broker APIs/stubs rather than structurally sealed at crate boundaries)"
+  ],
   "external_gates": [],
-  "limits": "Broker mediation & bypass defense verified."
+  "limits": "Reclassified passed -> partial (revue-18): covers the 4 exercised EffectsClass variants in ActionBroker/Store phase tests without worker-initiated end-to-end mediation or structural crate sealing blocking direct adapter calls outside ActionBroker."
 }

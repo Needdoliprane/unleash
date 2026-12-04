@@ -9,7 +9,7 @@
     "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
     "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
+  "result": "partial",
   "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-model-router/src/anthropic_transport_tests.rs",
@@ -33,9 +33,11 @@
     "crates/unleash-model-router/src/tests.rs::tests::sse_framing_is_invariant_under_every_two_chunk_split"
   ],
   "clauses_verified": [
-    "Strict SSE decoding across arbitrary splits, incomplete streams, unknown fields rejected, buffer/tool bounds & broker gate"
+    "Strict SSE decoding across arbitrary two-chunk splits, incomplete streams, unknown fields rejected, buffer/tool bounds and transport broker observation gating"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "Fragmented tool SSE stream wired end-to-end into ActionBroker proving 0 ActionIntent rows committed prior to the terminal frame and exactly 1 after duplicate terminal frames"
+  ],
   "external_gates": [],
-  "limits": "All streaming SSE & broker observation ordering invariants verified."
+  "limits": "Reclassified passed -> partial (revue-18): SSE decoder invariants and transport-level broker observation gating verified, but wiring a fragmented tool SSE stream through to ActionBroker (0 ActionIntent before terminal frame, 1 after duplicate terminal) is not yet demonstrated end-to-end."
 }

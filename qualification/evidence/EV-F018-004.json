@@ -9,7 +9,7 @@
     "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
     "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
+  "result": "partial",
   "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-store/tests/t_f018_004_reconcile_outcome.rs",
@@ -27,9 +27,12 @@
     "crates/unleash-daemon/src/terminal_unknown_sqlite_tests.rs::broker_journal::terminal_unknown_sqlite_tests::terminal_unknown_sqlite_preserves_receipt_and_one_dispatch_on_replay"
   ],
   "clauses_verified": [
-    "Effect counter 1 + lost receipt -> zero automatic retry, authorized ReconcileAction / ResolveActionOutcome + independent observation"
+    "Atomic Store ReconcileAction / ResolveActionOutcome transitions, lost backup/terminal dispatch acknowledgement non-replay (counter=1), and single-TX recovery item classification"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "Single end-to-end daemon journey combining external effect counter=1 -> lost receipt -> restart -> InspectRecovery(unknown) -> independent RecordObservation -> ReconcileAction / ResolveActionOutcome -> workflow continuation",
+    "Real external effect producing an unknown outcome on a live blocked WorkflowRun without direct Store row injection"
+  ],
   "external_gates": [],
-  "limits": "All unknown-outcome atomic reconciliation & anti-double-dispatch invariants verified."
+  "limits": "Reclassified passed -> partial (revue-18): Store atomic reconciliation and split IPC backup/terminal unknown tests passed, without a single E2E daemon flow from external effect counter=1 through InspectRecovery/RecordObservation/ResolveActionOutcome to blocked WorkflowRun continuation without Store injection."
 }

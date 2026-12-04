@@ -30,18 +30,18 @@
 | Dossier & Preuves (`Track F`) | `validate.py .`, `current_state.py --check .`, `/bin/sh -n` sur `bench.sh`/`gates.sh`/240 `EV-*.json`, vérification AST témoins | **`0 errors, 0 warnings`**, `240/240` `/bin/sh -n` rc `0`, `0` témoin manquant ou `macos`, `0` `track_b_process_host_driver` |
 | `Rust (macos-latest)` CI | Dernière passe verte sur `776fe9b6` ; relance sur `goal/g0011-v1-qualif/integration` | **`pending`** — exécution attendue sur GitHub Actions après poussée sur `dev` |
 
-## Bilan consolidé des `240` preuves `qualification/evidence/EV-*.json` (`e39d2431`)
+## Bilan consolidé des `240` preuves `qualification/evidence/EV-*.json` (`e39d2431` + réconciliation `revue-18.md` & `g0013-v1-closure`)
 
-Chaque fiche `EV-*.json` a été réconciliée clause par clause contre `.claude/features/*/tests.md` & `acceptance.md`, `R7-001..013`, `A06-001..311` et les suites exécutées sur `e39d2431` (toute exigence comportant au moins une sous-clause ouverte, une vérification limitée à un double ou une porte externe `EXT-*` reste strictement classée en `"partial"`) :
+Chaque fiche `EV-*.json` a été réconciliée clause par clause contre `.claude/features/*/tests.md` & `acceptance.md`, `R7-001..013`, `A06-001..311`, `revue-18.md` d'Astra 6.2 et les suites exécutées (toute exigence comportant au moins une sous-clause ouverte, une vérification limitée à un double ou une porte externe `EXT-*` reste strictement classée en `"partial"`) :
 
-| Feature | Jalon | `passed` | `partial` | `not_run` | `failed` | Total | État sémantique honnête (`e39d2431`) |
+| Feature | Jalon | `passed` | `partial` | `not_run` | `failed` | Total | État sémantique honnête |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `F001` | M0 | `3` | `7` | `0` | `0` | `10` | `005,006,010` `passed` ; `001..003` (`EXT-OS`), `004` (`A06-101`), `007` (`A06-102`), `008` (`A06-212`, `EXT-DIST`, standalone AIFM vérifié), `009` (`A06-311` + Piste A/B) `partial`. |
 | `F002` | M0 | `3` | `7` | `0` | `0` | `10` | `004,008,009` `passed` (`008` + Piste A `t_b8_a5_01`) ; `001,002,005,007,010` (`EXT-MYSQL`/`EXT-OS`), `003` (`A06-205`), `006` (`A06-109`) `partial`. |
-| `F003` | M2 | `3` | `8` | `0` | `0` | `11` | `004,005,008` `passed` (avec renforcements Piste A `SIGKILL`/checkpoint/cancel/urgent control) ; `001,003,006,007` (`A06-001,103,104,208`), `002,009..011` (`EXT-MODEL`) `partial`. |
-| `F011` | M2 | `2` | `6` | `2` | `0` | `10` | `003,005` `passed` ; `001,002,004,006,008,010` `partial` (`A06-005,006,202,305,306`, `R7-002`, `EXT-OS`, + Piste B `StopProcess`/`argv`/SQLite 30 formes) ; `007,009` `not_run`. |
-| `F012` | M2 | `3` | `15` | `0` | `0` | `18` | `004,005,010` `passed` ; `15` `partial` (`001..003,006,007` `A06-115,116,210,307,311` + Piste A `429/503/budget/probe`; `EXT-MODEL`/`EXT-MODEL-LOCAL`, `EV-F012-012` `EXT-LIVE` consolidée sous `EXT-MODEL`). |
-| `F005` | M3 | `0` | `9` | `1` | `0` | `10` | `001..004,005,006,008..010` `partial` (`A06-002,003,110,211`, `R7-012`, + AIFM `abc@7`, `GUI-008`, `t_func_auto_join_01`) ; `007` `not_run`. |
+| `F003` | M2 | `2` | `9` | `0` | `0` | `11` | `005,008` `passed` ; `004` reclassée `partial` (`revue-18.md` : pas de flux modèle réel ouvert maintenu pendant checkpoint) avec `001,003,006,007` (`A06-001,103,104,208`), `002,009..011` (`EXT-MODEL`) `partial`. |
+| `F011` | M2 | `2` | `6` | `2` | `0` | `10` | `003,005` `passed` ; `001,002,004,006,008,010` `partial` (`A06-005,006,202,305,306`, `R7-002`, `EXT-OS`, + Piste B + `FIXTURE-001`) ; `007,009` `not_run`. |
+| `F012` | M2 | `0` | `18` | `0` | `0` | `18` | `004,005,010` reclassées `partial` (`revue-18.md` : SSE→broker `ActionIntent`, consommateur harness `0 TaskCompleted`, SQLite+CAS+crash `unleash.context.v2`) avec `15` `partial` (`A06-115,116,210,307,311`, `OLL-001`, `EXT-MODEL`/`EXT-MODEL-LOCAL`). |
+| `F005` | M3 | `0` | `9` | `1` | `0` | `10` | `001..004,005,006,008..010` `partial` (`A06-002,003,110,211`, `R7-012`, + `JOURNEY-001` replay/cancel/pause) ; `007` `not_run`. |
 | `F006` | M3 | `1` | `8` | `1` | `0` | `10` | `004` `passed` ; `001..003,006..010` `partial` (`A06-111,112,201,213,301,302` + Piste A `t_r7_009` & `GUI-008`) ; `005` `not_run`. |
 | `F007` | M3 | `0` | `14` | `4` | `0` | `18` | Studio (`22` ops), `t_f007_016` (niveau seul) & `t_v1_ipc_3b_d` ; `004,007,011,015` `not_run`. |
 | `F008` | M3 | `0` | `10` | `0` | `0` | `10` | `004..007` reclassées `partial` (`A06-113,204,303,304`) ; `001..003,008..010` `partial`. |
@@ -49,18 +49,38 @@ Chaque fiche `EV-*.json` a été réconciliée clause par clause contre `.claude
 | `F010` | M4 | `0` | `7` | `5` | `0` | `12` | `004` reclassée `partial` (`R7-004`, `A06-114` : déplacement refs post-préparation) ; `009` enrichie Piste A `t_a01_203_*` ; `002,005,007,008,010` `not_run`. |
 | `F004` | M5 | `0` | `10` | `2` | `0` | `12` | Hiérarchie N+2/N, `FUN-011/012` ; `009,010` `not_run`. |
 | `F013` | M5 | `0` | `12` | `0` | `0` | `12` | Connecteurs HTTP loopback + PKCE (`EXT-DOC` ouvert). |
-| `F014` | M5 | `0` | `16` | `0` | `0` | `16` | GUI `103/103` Vitest + `t_qualif_track_d` + updater Piste B (`EXT-OS`/`GATE-GUIDED`/`EXT-DIST`). |
-| `F015` | M5 | `0` | `17` | `0` | `0` | `17` | `002,008` reclassées `partial` (`R7-005`, `A06-117,308`), Track E (`27` tests) + Piste B updater CLI (`EXT-OS`/`GATE-GUIDED`). |
+| `F014` | M5 | `0` | `16` | `0` | `0` | `16` | GUI Renderer (`GUI-001`, `CSV-001/002`, `t_qualif_track_d`, updater Piste B ; `EXT-OS`/`GATE-GUIDED`/`EXT-DIST`). |
+| `F015` | M5 | `0` | `17` | `0` | `0` | `17` | `002,008` reclassées `partial` (`R7-005`, `A06-117,308`), Track E + `TUI-001/002` + `CSV-001/002` + updater CLI (`EXT-OS`/`GATE-GUIDED`). |
 | `F016` | M5 | `0` | `12` | `0` | `0` | `12` | Rapports/coûts `D016`/Q-12/`DOC-005` + Piste A `t_b8_a5_01` dédup `OutcomeUnknown`. |
-| `F017` | M6 | `2` | `10` | `0` | `0` | `12` | `001,002` `passed` ; `004,006,007,009` reclassées `partial` (`R7-008` `T-F017-013`, `A06-105,106,207,311`), Piste B/C mTLS/approvals/30-formes/TTL (`EXT-GUARD`/`EXT-OS`/`EXT-LINUX-ISOLATION`). |
-| `F018` | M6 | `1` | `6` | `3` | `0` | `10` | `004` `passed` ; `002,007` reclassées `partial` (`R7-002`, `A06-107,203` + Piste A/D) ; `003,006,008` `not_run` (`006` interne `R7-006`). |
-| `F019` | M5 | `0` | `18` | `0` | `0` | `18` | `001,003,004,013,015` reclassées `partial` (`R7-013`, `A06-108,206,209,309,310`) + Piste A/C/D/E (`005` `UX-CSV-001`, `002,008,011,015`) ; `EXT-BROWSER`/`EXT-OS`/`EXT-LINUX-ISOLATION`/`EXT-MODEL-LOCAL`. |
-| **Total V1** | **M0–M7** | **`18`** | **`201`** | **`21`** | **`0`** | **`240`** | **`0 failed` ; 100 % des `verified_tests` vérifiés sur l'AST (`0` manquant, `0` macOS, `240/240` `/bin/sh -n` rc `0`)** |
+| `F017` | M6 | `0` | `12` | `0` | `0` | `12` | `001,002` reclassées `partial` (`revue-18.md` : skill contradictoire+invocation broker ; médiation worker+scellement hors broker, `4` classes `EffectsClass` conservées dans `EV-F017-002`) ; `004,006,007,009` `partial`, `GUARD-001` sous mandat `EXT-GUARD` (`EXT-GUARD`/`EXT-OS`/`EXT-LINUX-ISOLATION`). |
+| `F018` | M6 | `0` | `7` | `3` | `0` | `10` | `004` reclassée `partial` (`revue-18.md` : parcours E2E daemon unique compteur=1→`WorkflowRun` bloqué sans injection Store) ; `002,007` `partial` (`R7-002`, `A06-107,203`) ; `003,006,008` `not_run` (`006` interne `R7-006`). |
+| `F019` | M5 | `0` | `18` | `0` | `0` | `18` | `001,003,004,013,015` reclassées `partial` (`R7-013`, `A06-108,206,209,309,310`) + Piste A/C/D/E (`005` `CSV-001/002`, `002,008,011,015`) ; `EXT-BROWSER`/`EXT-OS`/`EXT-LINUX-ISOLATION`/`EXT-MODEL-LOCAL`. |
+| **Total V1** | **M0–M7** | **`11`** | **`208`** | **`21`** | **`0`** | **`240`** | **`0 failed` ; `7` preuves reclassées `passed -> partial` suite à `revue-18.md` ; `240/240` commandes `/bin/sh -n` rc `0`** |
+
+## Réconciliation `revue-18.md` et clôture `g0013-v1-closure`
+
+- **Réconciliation honnête `revue-18.md` (Astra 6.2)** : `7` fiches reclassées `"passed" -> "partial"` (`18 -> 11 passed`, `201 -> 208 partial`, `21 not_run`, `0 failed`) sans altérer leurs `artifacts` ni `verified_tests` réels :
+  - `EV-F003-004` (pas de producteur `model_calls` d'invocation gardant un stream modèle réellement ouvert pendant checkpoint parent/enfant/jugement),
+  - `EV-F012-004` (flux SSE outil fragmenté câblé jusqu'au broker prouvant `0` `ActionIntent` avant trame finale et `1` après duplication terminale),
+  - `EV-F012-005` (consommateur harness prouvant `0` `TaskCompleted` émis sur `refusal`/`max_tokens`/JSON invalide),
+  - `EV-F012-010` (persistance SQLite + CAS et rechargement post-crash réel de `unleash.context.v2` vers le transport modèle),
+  - `EV-F017-001` (publication d'un skill contradictoire + invocation réelle proposant une action interdite au projet via `ActionBroker`),
+  - `EV-F017-002` (médiation issue d'un worker pour `GitLocalWrite`/`ProcessExec`/`NetworkEgress`/`TerminalInput` et scellement structurel interdisant tout appel direct aux adaptateurs hors broker ; retrait de `"direct adapter bypass fails"` des `clauses_verified`),
+  - `EV-F018-004` (parcours E2E daemon unique compteur=1 -> reçu perdu -> reprise -> `InspectRecovery(unknown)` -> `RecordObservation` -> `ReconcileAction`/`ResolveActionOutcome` -> continuation, et effet externe réel déclenchant `WorkflowRun` bloqué sans injection Store).
+- **Clôtures techniques `g0012-release-cicd` et [`g0013-v1-closure`](../.claude/state/goals/g0013-v1-closure/goal.md)** :
+  - `JOURNEY-001` (neutralisation du worker admis avant démarrage sur annulation et pause dans `replay_driver.rs` & `mechanical_replay.rs`, `t_journey_001_cancel_*`),
+  - `GUI-001` (`AutomationsSpace.tsx` : sauvegarde/màj immédiate de `setupDraftRevision` avant `ValidateGuidedSetup` lors de `handleRecoverStaleSetup` et blocage local si `formValidationError`),
+  - `CSV-001` / `CSV-002` (parité stricte RFC 4180 GUI `csvEditor.ts` + TUI `csv_repair.rs` : rejet des guillemets mal placés, `\r` isolés hors guillemets, en-têtes vides et largeurs incohérentes sans troncature ni complétion silencieuse),
+  - `OLL-001` (projection de l'inventaire natif Ollama dans `inventory_transport/native.rs`),
+  - `TUI-001` / `TUI-002` (édition/suppression UTF-8 multi-graphèmes et cadrage projet obligatoire sur tous les points d'entrée `Knowledge`, y compris palette et `'r'`),
+  - `FIXTURE-001` (`HostDropGuard` vérifiant l'identité OS du processus sur l'ensemble des 5 tests `TrackBHostLauncher` + portabilité `check_terminal_fixture_teardown.py`),
+  - `g0012-release-cicd` ([`.github/workflows/release.yml`](../../.github/workflows/release.yml) et [`tools/release_bundle.py`](../../tools/release_bundle.py), archive/bundle multiplateforme non signée),
+  - `GUARD-001` (contrôle de route native `check_partner_decision_route.py` rattaché au mandat complet AI-Guard sous la porte externe `EXT-GUARD`).
 
 ## Séparation explicite des restes à faire avant release V1
 
 ### A. Travaux internes restants (hors portes externes)
-1. **Couverture nominative des `21` `EV-*` `not_run` et sous-clauses internes des `201` `partial`** : tests dédiés pour `F005-007`, `F006-005` (`BoundOverflow`), `F007-004/007/011/015`, `F009-006/007/012`, `F010-002/005/007/008/010`, `F011-007/009`, `F004-009/010`, **`F018-006`** (`AccountingMismatch` interne isolé des portes OS/DIST par `R7-006`), `F018-003/008` (`EXT-OS`), et les sous-clauses internes ouvertes par `R7-002..013` et `A06-001..311` (notamment `A06-213` `ReadArtifact` sur `workflow_draft_revision`, `A06-306` neutralisation E2E `CSI`/`OSC` dans `TerminalPanel.tsx`, `A06-005` `discovery_trace`, `A06-101/102/104/107/108/206`).
+1. **Couverture nominative des `21` `EV-*` `not_run` et sous-clauses internes des `208` `partial`** : tests dédiés pour `F005-007`, `F006-005` (`BoundOverflow`), `F007-004/007/011/015`, `F009-006/007/012`, `F010-002/005/007/008/010`, `F011-007/009`, `F004-009/010`, **`F018-006`** (`AccountingMismatch` interne isolé des portes OS/DIST par `R7-006`), `F018-003/008` (`EXT-OS`), et les sous-clauses internes ouvertes par `R7-002..013`, `A06-001..311` et `revue-18.md` (notamment `A06-213` `ReadArtifact` sur `workflow_draft_revision`, `A06-306` neutralisation E2E `CSI`/`OSC` dans `TerminalPanel.tsx`, `A06-005` `discovery_trace`, `A06-101/102/104/107/108/206`).
 2. **Dialogue natif GUI de saisie de secret** : raccorder un dialogue mot de passe OS natif dans `crates/unleash-gui/src/secret_bridge.rs` hors TTY (`EXT-OS`).
 3. **Relance CI `dev` post-fusion `g0011`** : vérifier le passage vert des `5` jobs dont `Rust (macos-latest)` (`e39d2431` + Track F) et `Dépendances (cargo-deny)`.
 

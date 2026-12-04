@@ -9,7 +9,7 @@
     "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
     "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
+  "result": "partial",
   "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-daemon/tests/t_f003_scheduler_sqlite.rs",
@@ -27,10 +27,12 @@
     "crates/unleash-store/tests/t_f003_admission.rs::t_g0011_neutralization_skipped_or_replayed_never_leaks_cas_pin_or_orphan_ref"
   ],
   "clauses_verified": [
-    "Circular parent/child/judgment wait broken only via explicit safe checkpoints while open model call keeps seat",
+    "SQLite admission checkpoints break circular parent/child/judgment wait only via explicit safe checkpoints while synthetic open model_calls row retains slot",
     "SIGKILL on packaged unleash-agent-worker preserves durable occupation and blocks unproven slot release"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "Real open model stream maintained across parent/child/judgment checkpoint handoff in runtime (production invocation model_calls producer absent; verified only via Store row injection in t_f003_004_circular_wait_releases_only_after_safe_checkpoint_and_inflight_model_keeps_slot)"
+  ],
   "external_gates": [],
-  "limits": "Includes packaged binary test t_f003_004_sigkill_worker (46/46 fixture pass) plus Track A worker checkpoint/cancel/neutralization tests."
+  "limits": "Reclassified passed -> partial (revue-18): packaged worker SIGKILL and Store circular-wait / checkpoint / neutralization invariants verified, but real invocation stream kept open across parent/child/judgment checkpoint is unverified (no production invocation model_calls producer)."
 }

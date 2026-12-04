@@ -9,7 +9,7 @@
     "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
     "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
+  "result": "partial",
   "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-model-router/src/anthropic_transport_tests.rs",
@@ -23,9 +23,11 @@
     "crates/unleash-model-router/src/transport_tests.rs::transport_tests::t_f012_005_tls_model_outcomes_stay_distinct"
   ],
   "clauses_verified": [
-    "Versioned Responses/Messages dialect contract adherence & semantic refusal/incomplete outcome distinction"
+    "Versioned Responses/Messages dialect contract adherence & semantic refusal/incomplete/invalid_contract outcome distinction at the router transport boundary"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "Harness execution consumer verifying that no TaskCompleted event is emitted when the model router returns refusal, max_tokens incomplete outcome, or invalid tool argument JSON"
+  ],
   "external_gates": [],
-  "limits": "Versioned fixture conformance verified."
+  "limits": "Reclassified passed -> partial (revue-18): versioned transport fixture distinction verified in unleash-model-router, while downstream unleash-harness consumer enforcement (0 TaskCompleted on refusal/max_tokens/invalid JSON) remains unverified."
 }

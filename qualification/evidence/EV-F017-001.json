@@ -9,7 +9,7 @@
     "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
     "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
+  "result": "partial",
   "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-action-broker/tests/t_f017_001_authority.rs",
@@ -22,9 +22,11 @@
     "crates/unleash-daemon/tests/support/workflow_agent.rs::create_agent::t_f007_016_refuses_a_leader_role_for_an_execution_agent"
   ],
   "clauses_verified": [
-    "Authority layering refuses malicious skill escalation & project-policy contradiction"
+    "Pure broker authority intersection refuses synthetic skill grant elevation and project-policy contradiction, plus daemon agent role level check"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "End-to-end scenario publishing a contradicting skill version, instantiating an agent invocation from it, and having the invocation propose a project-forbidden action through ActionBroker per AC-F017-001"
+  ],
   "external_gates": [],
-  "limits": "Broker authority layer invariants verified."
+  "limits": "Reclassified passed -> partial (revue-18): pure EffectiveAuthority::intersect unit/broker tests and leader-role rejection passed, without real published skill + live invocation proposing a forbidden action through ActionBroker."
 }
