@@ -2324,20 +2324,98 @@ fn resolve_capabilities_scope(
 // 2. GetOverview
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct OverviewPageRequest<'a> {
+    scope_hash: &'a str,
+    expected_auth_gen: Option<AuthorityGeneration>,
+    offset: usize,
+    limit: usize,
+}
+
+fn overview_scope_hash(
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> String {
+    let allowed_canonical = match allowed {
+        None => String::from("*"),
+        Some(set) => {
+            let mut sorted: Vec<String> = set.iter().map(ToString::to_string).collect();
+            sorted.sort();
+            sorted.join(",")
+        }
+    };
+    let proj_canonical = proj_filter.map_or_else(|| String::from("all"), |p| p.to_string());
+    let canonical = format!("ov1:proj={proj_canonical}|allowed={allowed_canonical}");
+    Sha256Digest::from_bytes(canonical.as_bytes()).hex()
+}
+
+fn parse_overview_cursor(
+    page_size: Option<u32>,
+    opaque_cursor: Option<&str>,
+    scope_hash: &str,
+) -> Result<(usize, usize, Option<AuthorityGeneration>), IpcError> {
+    let limit_u32 = page_size.unwrap_or(DEFAULT_PAGE_SIZE);
+    if limit_u32 == 0 || limit_u32 > MAX_PAGE_SIZE {
+        return Err(invalid_projection());
+    }
+    let Some(raw) = opaque_cursor else {
+        return Ok((0, limit_u32 as usize, None));
+    };
+    let Some(rest) = raw.strip_prefix("ov1:") else {
+        return Err(invalid_projection());
+    };
+    let mut parts = rest.split(':');
+    let (Some(cursor_scope), Some(cursor_gen), Some(cursor_offset), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid_projection());
+    };
+    if cursor_scope != scope_hash {
+        return Err(invalid_projection());
+    }
+    let expected_gen = cursor_gen
+        .parse::<AuthorityGeneration>()
+        .map_err(|_| invalid_projection())?;
+    if cursor_offset.is_empty() || !cursor_offset.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid_projection());
+    }
+    let offset = cursor_offset
+        .parse::<usize>()
+        .map_err(|_| invalid_projection())?;
+    Ok((offset, limit_u32 as usize, Some(expected_gen)))
+}
+
+fn finalize_overview_page(
+    mut items: Vec<GuidedSetupDraftOverviewItem>,
+    offset: usize,
+    limit: usize,
+    scope_hash: &str,
+    authority_generation: AuthorityGeneration,
+) -> (Vec<GuidedSetupDraftOverviewItem>, Option<String>) {
+    if items.len() > limit {
+        items.truncate(limit);
+        let next = offset.saturating_add(limit);
+        (
+            items,
+            Some(format!("ov1:{scope_hash}:{authority_generation}:{next}")),
+        )
+    } else {
+        (items, None)
+    }
+}
+
 async fn query_overview(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     query: &QueryEnvelope,
 ) -> Result<QueryResponse, IpcError> {
     let input: GetOverviewQuery = decode_query_payload(query)?;
-    let (offset, limit) = parse_page_params(
-        input.page_size,
-        input.opaque_cursor.as_deref(),
-        DEFAULT_PAGE_SIZE,
-    )?;
-    let store = Arc::clone(&state.store);
     let proj_filter = query.project_id;
     let allowed = session.allowed_projects.clone();
+    let scope_hash = overview_scope_hash(proj_filter, allowed.as_ref());
+    let (offset, limit, expected_auth_gen) =
+        parse_overview_cursor(input.page_size, input.opaque_cursor.as_deref(), &scope_hash)?;
+    let store = Arc::clone(&state.store);
 
     let policy_proj = proj_filter.or_else(|| {
         allowed
@@ -2353,8 +2431,12 @@ async fn query_overview(
                 proj_filter,
                 allowed.as_ref(),
                 effective_isolation,
-                offset,
-                limit,
+                OverviewPageRequest {
+                    scope_hash: &scope_hash,
+                    expected_auth_gen,
+                    offset,
+                    limit,
+                },
             )
         })
     })
@@ -2362,7 +2444,11 @@ async fn query_overview(
     .map_err(|_| internal_ipc_error("Tâche GetOverview interrompue", None))?
     .map_err(|e| store_error_to_ipc_error(&e, None))?;
 
-    query_projection_response(query.request_id, snapshot)
+    let projection = SnapshotProjection {
+        value: snapshot.value?,
+        cursor: snapshot.cursor,
+    };
+    query_projection_response(query.request_id, projection)
 }
 
 fn read_overview_projection_conn(
@@ -2370,10 +2456,15 @@ fn read_overview_projection_conn(
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
     effective_isolation: PolicyIsolationMode,
-    offset: usize,
-    limit: usize,
-) -> Result<GetOverviewResponse, StoreError> {
+    page: OverviewPageRequest<'_>,
+) -> Result<Result<GetOverviewResponse, IpcError>, StoreError> {
     let daemon = read_daemon_row_conn(conn)?;
+    if page
+        .expected_auth_gen
+        .is_some_and(|expected_gen| expected_gen != daemon.authority_generation)
+    {
+        return Ok(Err(invalid_projection()));
+    }
 
     let projects_count = count_scoped_projects(conn, proj_filter, allowed)?;
     let active_goals_count = count_scoped_goals(conn, proj_filter, allowed)?;
@@ -2382,10 +2473,15 @@ fn read_overview_projection_conn(
     let (active_slots, configured_limit, hard_max_limit) = read_pool_capacity_overview(conn)?;
     let tasks = read_overview_tasks_conn(conn, proj_filter, allowed)?;
     let alerts = read_overview_alerts_conn(conn, proj_filter, allowed)?;
-    let (guided_setup_drafts, next_cursor) =
-        read_overview_drafts_conn(conn, proj_filter, allowed, offset, limit)?;
+    let (guided_setup_drafts, next_cursor) = read_overview_drafts_conn(
+        conn,
+        proj_filter,
+        allowed,
+        &page,
+        daemon.authority_generation,
+    )?;
 
-    Ok(GetOverviewResponse {
+    Ok(Ok(GetOverviewResponse {
         mode: daemon.mode,
         effective_isolation_mode: to_dto_isolation_mode(effective_isolation),
         projects_count,
@@ -2399,7 +2495,7 @@ fn read_overview_projection_conn(
         alerts,
         guided_setup_drafts,
         next_cursor,
-    })
+    }))
 }
 
 fn count_scoped_projects(
@@ -2590,8 +2686,8 @@ fn read_overview_drafts_conn(
     conn: &Connection,
     proj_filter: Option<ProjectId>,
     allowed: Option<&HashSet<ProjectId>>,
-    offset: usize,
-    limit: usize,
+    page_req: &OverviewPageRequest<'_>,
+    authority_generation: AuthorityGeneration,
 ) -> Result<(Vec<GuidedSetupDraftOverviewItem>, Option<String>), StoreError> {
     let (predicate, scope) = match (proj_filter, allowed) {
         (Some(project), Some(allowed)) if !allowed.contains(&project) => {
@@ -2611,8 +2707,8 @@ fn read_overview_drafts_conn(
          ORDER BY saved_at_ms DESC, draft_id ASC
          LIMIT ?2 OFFSET ?3"
     ))?;
-    let limit_with_cursor = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-    let offset_param = i64::try_from(offset).unwrap_or(i64::MAX);
+    let limit_with_cursor = i64::try_from(page_req.limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let offset_param = i64::try_from(page_req.offset).unwrap_or(i64::MAX);
     let rows = stmt.query_map(
         rusqlite::params![scope, limit_with_cursor, offset_param],
         |r| {
@@ -2646,7 +2742,13 @@ fn read_overview_drafts_conn(
             saved_at_ms,
         });
     }
-    Ok(finalize_page(page, offset, limit))
+    Ok(finalize_overview_page(
+        page,
+        page_req.offset,
+        page_req.limit,
+        page_req.scope_hash,
+        authority_generation,
+    ))
 }
 
 // ---------------------------------------------------------------------------

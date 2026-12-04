@@ -3914,3 +3914,138 @@ async fn t_a06_214_stop_process_observes_exit_and_detached_descendant() {
 
     h.handle.shutdown_graceful("a06-214 done").await.unwrap();
 }
+
+fn seed_overview_drafts(data_root: &Path, prefix: &str) {
+    let store = UnleashStore::open(StoreConfig::new(data_root)).unwrap();
+    store.initialize_daemon_principals().unwrap();
+    create_projects_in_store(&store);
+    let digest = Sha256Digest::from_bytes(b"q13a-draft").as_prefixed_str();
+    let prefix = prefix.to_owned();
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let now_ms = now.as_i64();
+            for (idx, (pid, offset_ms)) in [
+                (Some(PROJECT_A), 30),
+                (Some(PROJECT_A), 20),
+                (Some(PROJECT_B), 10),
+                (None, 5),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                tx.execute(
+                    "INSERT INTO guided_setup_drafts(
+                        draft_id, name, project_id, template_version_id,
+                        content_hash, state, revision, created_by_actor,
+                        created_at_ms, saved_at_ms
+                     ) VALUES(?1, ?2, ?3, 'tmpl:v1', ?4, 'draft', 1, 'actor', ?5, ?5)",
+                    params![
+                        format!("{prefix}-{idx}"),
+                        format!("Draft {idx}"),
+                        pid.map(|p| p.to_string()),
+                        digest,
+                        now_ms + offset_ms,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn q13a_overview_cursor_binds_scope_and_authority_generation() {
+    let (mut h1, ()) =
+        DaemonHarness::start_with_seed_res("q13a-h1", |d| seed_overview_drafts(d, "h1")).await;
+
+    // 1. Pagination valide dans le même scope (PROJECT_A) et même génération d'autorité
+    let (_, p1): (_, GetOverviewResponse) = h1
+        .query_ok(
+            true,
+            "GetOverview",
+            Some(PROJECT_A),
+            json!({"page_size": 1}),
+        )
+        .await;
+    assert_eq!(p1.guided_setup_drafts.len(), 1);
+    assert_eq!(p1.guided_setup_drafts[0].draft_id, "h1-0");
+    let cursor_a = p1
+        .next_cursor
+        .clone()
+        .expect("next_cursor attendu pour page 1");
+    assert!(
+        cursor_a.starts_with("ov1:") && !cursor_a.starts_with("offset:"),
+        "le curseur GetOverview doit encoder scope et génération sans offset legacy : {cursor_a}"
+    );
+
+    let (_, p2): (_, GetOverviewResponse) = h1
+        .query_ok(
+            true,
+            "GetOverview",
+            Some(PROJECT_A),
+            json!({"page_size": 1, "opaque_cursor": cursor_a}),
+        )
+        .await;
+    assert_eq!(p2.guided_setup_drafts.len(), 1);
+    assert_eq!(p2.guided_setup_drafts[0].draft_id, "h1-1");
+    assert_eq!(p2.next_cursor, None);
+
+    // 2. Curseur global (project_id = None, admin allowed = None) valide sur même scope
+    let (_, g1): (_, GetOverviewResponse) = h1
+        .query_ok(true, "GetOverview", None, json!({"page_size": 1}))
+        .await;
+    let cursor_global = g1.next_cursor.expect("next_cursor global attendu");
+
+    // 3. Refus explicite InvalidArgument de l'ancien format offset:<n> (ADR-23)
+    let q_legacy = h1.build_query(
+        "GetOverview",
+        Some(PROJECT_A),
+        json!({"page_size": 1, "opaque_cursor": "offset:1"}),
+    );
+    assert_invalid_no_echo_query(h1.admin.query(&q_legacy).await, "offset:1");
+
+    // 4. Rejet inter-scope : curseur PROJECT_A réutilisé sur PROJECT_B ou sur global (None)
+    let q_cross_b = h1.build_query(
+        "GetOverview",
+        Some(PROJECT_B),
+        json!({"page_size": 1, "opaque_cursor": cursor_a}),
+    );
+    assert_invalid_no_echo_query(h1.admin.query(&q_cross_b).await, "ov1:");
+
+    let q_cross_none = h1.build_query(
+        "GetOverview",
+        None,
+        json!({"page_size": 1, "opaque_cursor": cursor_a}),
+    );
+    assert_invalid_no_echo_query(h1.admin.query(&q_cross_none).await, "ov1:");
+
+    // 5. Rejet inter-scope d'autorisation : curseur admin (allowed=None) réutilisé par session scopée
+    let q_scoped_global = h1.build_query(
+        "GetOverview",
+        None,
+        json!({"page_size": 1, "opaque_cursor": cursor_global}),
+    );
+    assert_invalid_no_echo_query(h1.scoped.query(&q_scoped_global).await, "ov1:");
+
+    let q_scoped_proj_a = h1.build_query(
+        "GetOverview",
+        Some(PROJECT_A),
+        json!({"page_size": 1, "opaque_cursor": cursor_a}),
+    );
+    assert_invalid_no_echo_query(h1.scoped.query(&q_scoped_proj_a).await, "ov1:");
+
+    // 6. Rejet inter-génération : curseur d'une autre authority_generation (second daemon distinct)
+    let (mut h2, ()) =
+        DaemonHarness::start_with_seed_res("q13a-h2", |d| seed_overview_drafts(d, "h2")).await;
+    assert_ne!(h1.auth_gen(), h2.auth_gen());
+    let q_cross_gen = h2.build_query(
+        "GetOverview",
+        Some(PROJECT_A),
+        json!({"page_size": 1, "opaque_cursor": cursor_a}),
+    );
+    assert_invalid_no_echo_query(h2.admin.query(&q_cross_gen).await, "ov1:");
+
+    h2.handle.shutdown_graceful("q13a h2 done").await.unwrap();
+    h1.handle.shutdown_graceful("q13a h1 done").await.unwrap();
+}
