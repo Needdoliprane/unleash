@@ -1543,7 +1543,12 @@ pub(crate) fn inspect_recovery_conn(
                 present_in_active_ledger: false,
             };
             if let Some(&index) = item_positions.get(&action.action_id) {
-                items[index].provenance = Some(RecoveryActionProvenance {
+                let item = items.get_mut(index).ok_or_else(|| {
+                    StoreError::InvariantViolation(
+                        "position de l'action de récupération incohérente".to_owned(),
+                    )
+                })?;
+                item.provenance = Some(RecoveryActionProvenance {
                     present_in_active_ledger: true,
                     ..provenance
                 });
