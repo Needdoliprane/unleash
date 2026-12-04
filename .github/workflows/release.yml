@@ -96,10 +96,12 @@ jobs:
 
           LINUX_MATRIX="$(python3 -B -c 'import json, os; rows = [{"runner": "ubuntu-latest", "target": "linux-x86_64", "deb_arch": "amd64"}]; rows.append({"runner": "ubuntu-24.04-arm", "target": "linux-aarch64", "deb_arch": "arm64"}) if os.environ.get("INCLUDE_LINUX_ARM64") == "true" else None; print(json.dumps(rows, separators=(",", ":")))')"
 
-          printf 'tag=%s\n' "$VALID_TAG" >> "$GITHUB_OUTPUT"
-          printf 'deb_version=%s\n' "$DEB_VERSION" >> "$GITHUB_OUTPUT"
-          printf 'release_name=%s\n' "$RELEASE_TITLE" >> "$GITHUB_OUTPUT"
-          printf 'linux_matrix=%s\n' "$LINUX_MATRIX" >> "$GITHUB_OUTPUT"
+          {
+            printf 'tag=%s\n' "$VALID_TAG"
+            printf 'deb_version=%s\n' "$DEB_VERSION"
+            printf 'release_name=%s\n' "$RELEASE_TITLE"
+            printf 'linux_matrix=%s\n' "$LINUX_MATRIX"
+          } >> "$GITHUB_OUTPUT"
 
   source-bundle:
     name: Reproducible source & SBOM
