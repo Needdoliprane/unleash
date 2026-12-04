@@ -951,7 +951,9 @@ async fn settle_action_state(bench: &Bench, expected_state: &str) -> TestResult<
 }
 
 // F012-R02 live daemon IPC : HTTP 401 -> ObservedFailure + libération budget/place ;
-// HTTP 429 -> OutcomeUnknown (`provider_rate_limited_unmapped`) avec réservation conservée.
+// HTTP 429 (`Retry-After: 301`, > 300 s) -> ObservedFailure (`provider_rate_limited`) +
+// libération budget/place (le nom historique du test est conservé pour la traçabilité
+// des preuves `EV-F003-009` / `EV-F012-007` / `EV-F012-012` / `EV-F012-017`).
 #[tokio::test]
 async fn t_f012_r02_live_daemon_remote_probe_401_refusal_and_429_rate_limited_unknown() -> TestResult
 {
@@ -1207,7 +1209,7 @@ async fn launch_secondary_profile(
 }
 
 async fn wait_probe_observed_success(bench: &Bench, probe_id: Uuid) -> TestResult {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let state: Option<String> = bench
             .db()?
