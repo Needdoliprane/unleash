@@ -557,6 +557,90 @@ fn project(
     crate::broker_journal::project(entry)
 }
 
+impl ConnectJournal {
+    async fn commit_phase_with_backpressure_retry(
+        &self,
+        state: &Arc<DaemonRuntimeState>,
+        action: unleash_domain::ActionId,
+        authority_generation: unleash_domain::AuthorityGeneration,
+        evaluation: unleash_store::BrokerEvaluation,
+        phase: unleash_store::BrokerPhase,
+    ) -> Result<Result<unleash_store::BrokerPhaseCommit, StoreError>, tokio::task::JoinError> {
+        let observation = matches!(&phase, unleash_store::BrokerPhase::Observation { .. });
+        let mut draining = state.drain_started_tx.subscribe();
+        let observation_retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !observation
+                && (*draining.borrow()
+                    || state.store.config().clock.now_ms() >= self.claim.context().deadline)
+            {
+                return Ok(Err(StoreError::StorageBusy(
+                    "sonde connect expirée ou en arrêt avant écriture de phase".into(),
+                )));
+            }
+            let store = Arc::clone(&state.store);
+            let claim = Arc::clone(&self.claim);
+            let continuation = Arc::clone(&self.continuation);
+            let fact = Arc::clone(&self.fact);
+            let activity = Arc::clone(&self.activity);
+            let phase_clone = phase.clone();
+            let attempt = tokio::task::spawn_blocking(move || {
+                let _activity = activity;
+                let expected_revision = store
+                    .inspect_broker_action(action)?
+                    .map_or(Revision::INITIAL, |s| s.revision);
+                let request = BrokerPhaseRequest {
+                    authority_generation,
+                    expected_revision,
+                    evaluation,
+                    phase: phase_clone,
+                };
+                if observation {
+                    let continuation = continuation
+                        .lock()
+                        .map_err(|_| unavailable())?
+                        .clone()
+                        .ok_or_else(unavailable)?;
+                    let fact = fact.lock().map_err(|_| unavailable())?.clone();
+                    claim.commit_observation(&store, request, continuation, fact)
+                } else {
+                    claim.commit_phase(&store, request)
+                }
+            })
+            .await;
+            match attempt {
+                Ok(Err(ref error)) if is_transient_busy(error) => {
+                    if observation {
+                        if tokio::time::Instant::now() >= observation_retry_deadline {
+                            return attempt;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    } else {
+                        let Some(remaining_ms) = self
+                            .claim
+                            .context()
+                            .deadline
+                            .as_i64()
+                            .checked_sub(state.store.config().clock.now_ms().as_i64())
+                            .and_then(|n| u64::try_from(n).ok())
+                            .filter(|n| *n > 0)
+                        else {
+                            return attempt;
+                        };
+                        let sleep_for = Duration::from_millis(remaining_ms.min(10));
+                        tokio::select! {
+                            biased;
+                            _ = draining.changed() => return attempt,
+                            () = tokio::time::sleep(sleep_for) => {}
+                        }
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
 impl BrokerJournalPort for ConnectJournal {
     fn append<'a>(
         &'a self,
@@ -584,37 +668,16 @@ impl BrokerJournalPort for ConnectJournal {
                 return Err(BrokerJournalError);
             }
             let authorizing = matches!(&phase, unleash_store::BrokerPhase::Authorizing { .. });
-            let store = Arc::clone(&state.store);
-            let claim = Arc::clone(&self.claim);
-            let continuation = Arc::clone(&self.continuation);
-            let fact = Arc::clone(&self.fact);
-            let activity = Arc::clone(&self.activity);
             let action = intent.action_id;
-            let result = tokio::task::spawn_blocking(move || {
-                let _activity = activity;
-                let expected_revision = store
-                    .inspect_broker_action(action)?
-                    .map_or(Revision::INITIAL, |s| s.revision);
-                let observation = matches!(&phase, unleash_store::BrokerPhase::Observation { .. });
-                let request = BrokerPhaseRequest {
-                    authority_generation: intent.lineage_fence.authority_generation,
-                    expected_revision,
+            let result = self
+                .commit_phase_with_backpressure_retry(
+                    &state,
+                    action,
+                    intent.lineage_fence.authority_generation,
                     evaluation,
                     phase,
-                };
-                if observation {
-                    let continuation = continuation
-                        .lock()
-                        .map_err(|_| unavailable())?
-                        .clone()
-                        .ok_or_else(unavailable)?;
-                    let fact = fact.lock().map_err(|_| unavailable())?.clone();
-                    claim.commit_observation(&store, request, continuation, fact)
-                } else {
-                    claim.commit_phase(&store, request)
-                }
-            })
-            .await;
+                )
+                .await;
             let cursor = if let Ok(Ok(commit)) = &result {
                 Some(commit.event_cursor)
             } else {

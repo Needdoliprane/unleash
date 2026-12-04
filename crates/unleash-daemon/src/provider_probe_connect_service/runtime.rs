@@ -92,6 +92,46 @@ async fn wait_for_connect_gate(
     }
 }
 
+async fn read_policy_with_backpressure_retry(
+    state: &Arc<DaemonRuntimeState>,
+    claim: &Arc<TransportOwner>,
+) -> Result<unleash_store::ProviderConnectPolicySnapshot, ()> {
+    let deadline = claim.context().deadline;
+    let mut draining = state.drain_started_tx.subscribe();
+    loop {
+        if *draining.borrow() || state.store.config().clock.now_ms() >= deadline {
+            failed("policy_reader_expired");
+            return Err(());
+        }
+        let store = Arc::clone(&state.store);
+        let policy_claim = Arc::clone(claim);
+        let attempt = tokio::task::spawn_blocking(move || policy_claim.policy(&store))
+            .await
+            .map_err(|_| failed("policy_reader_task"))?;
+        match attempt {
+            Ok(policy) => return Ok(policy),
+            Err(
+                unleash_store::StoreError::StorageBusy(_)
+                | unleash_store::StoreError::Backpressure { .. }
+                | unleash_store::StoreError::ReadTimeout { .. },
+            ) => {
+                tokio::select! {
+                    biased;
+                    _ = draining.changed() => {
+                        failed("policy_reader_draining");
+                        return Err(());
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+                }
+            }
+            Err(error) => {
+                tracing::warn!(stage="policy_reader",code=%error.error_code(),reason=?error.reason_code(),"Connect preparation refused");
+                return Err(());
+            }
+        }
+    }
+}
+
 async fn run(
     state: &Arc<DaemonRuntimeState>,
     claim: Arc<TransportOwner>,
@@ -119,12 +159,7 @@ async fn run(
     let outcome = async {
         let c = claim.context();
         let frozen = freeze_request(&claim)?;
-        let store = Arc::clone(&state.store);
-        let policy_claim = Arc::clone(&claim);
-        let policy = tokio::task::spawn_blocking(move || policy_claim.policy(&store))
-            .await
-            .map_err(|_| failed("policy_reader_task"))?
-            .map_err(|error| {tracing::warn!(stage="policy_reader",code=%error.error_code(),reason=?error.reason_code(),"Connect preparation refused");})?;
+        let policy = read_policy_with_backpressure_retry(state, &claim).await?;
         validate_connect_policy_snapshot(c, &policy)?;
         let authority = claim_authority(&claim);
         let control_fence = LineageFence::new(c.authority_generation, c.daemon_epoch, Fence::ZERO);
