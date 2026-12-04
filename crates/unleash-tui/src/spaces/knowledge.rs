@@ -120,6 +120,16 @@ pub struct KnowledgeState {
     pub tracked_command: Option<TrackedMutation>,
 }
 
+/// Retourne le projet requis pour rechercher et explique son absence dans la TUI.
+pub(crate) fn selected_project_for_search(state: &mut TuiState) -> Option<ProjectId> {
+    let project = state.spaces.overview.selected_project;
+    if project.is_none() {
+        state.status_line =
+            String::from("Knowledge : sélectionner un projet dans Overview pour rechercher");
+    }
+    project
+}
+
 impl KnowledgeState {
     /// Gère les touches propres à `Knowledge`.
     pub(crate) fn handle_key(
@@ -173,9 +183,6 @@ impl KnowledgeState {
                 let Some(project_id) = state.spaces.overview.selected_project else {
                     let _ =
                         request_query(transport, OperationName::ListAssignments, None, Map::new());
-                    state.status_line = String::from(
-                        "Knowledge : sélectionner un projet dans Overview pour rechercher",
-                    );
                     return KeyFlow::Handled;
                 };
                 let mut payload = Map::new();

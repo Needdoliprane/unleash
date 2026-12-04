@@ -143,12 +143,8 @@ fn prefetch_active_space(state: &mut TuiState, backend_tx: Option<&mpsc::Sender<
             send_q(OperationName::SearchRoles, project_id, Map::new());
         }
         Space::Knowledge => {
-            if project_id.is_some() {
-                send_q(OperationName::SearchKnowledge, project_id, Map::new());
-            } else {
-                state.status_line = String::from(
-                    "Knowledge : sélectionner un projet dans Overview pour rechercher",
-                );
+            if let Some(project_id) = spaces::knowledge::selected_project_for_search(state) {
+                send_q(OperationName::SearchKnowledge, Some(project_id), Map::new());
             }
             send_q(OperationName::ListAssignments, project_id, Map::new());
         }
@@ -576,6 +572,11 @@ fn dispatch_palette_query(
             let (project_id, payload) = spaces::settings::settings_query_target(selected_project);
             emit_palette_query(state, op, project_id, payload, tx);
         }
+        OperationName::SearchKnowledge => {
+            if let Some(project_id) = spaces::knowledge::selected_project_for_search(state) {
+                emit_palette_query(state, op, Some(project_id), Map::new(), tx);
+            }
+        }
         OperationName::ReadPolicySummary
         | OperationName::ListAgents
         | OperationName::ListInvocations
@@ -591,7 +592,6 @@ fn dispatch_palette_query(
         | OperationName::SearchAutomations
         | OperationName::SearchSkills
         | OperationName::SearchRoles
-        | OperationName::SearchKnowledge
         | OperationName::ListAssignments
         | OperationName::ListProcesses
         | OperationName::DiscoverTerminals
