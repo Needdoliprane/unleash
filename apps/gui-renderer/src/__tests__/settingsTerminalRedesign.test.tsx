@@ -344,6 +344,7 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
     const user = userEvent.setup();
     const unknownId = "00000000-0000-4000-8000-000000000234";
     const runningId = "00000000-0000-4000-8000-000000000230";
+    const suspectId = "00000000-0000-4000-8000-000000000236";
     const closedId = "00000000-0000-4000-8000-000000000231";
     const transport = new FixtureTransport({
       queries: {
@@ -370,6 +371,16 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
               worktree: GENERATION,
               lease_id: GENERATION,
               state: "live",
+              revision: 4,
+              control_revision: 0,
+            },
+            {
+              terminal_id: suspectId,
+              process_run_uuid: "00000000-0000-4000-8000-000000000237",
+              cwd_canonical: "/projets/atlas/atelier-a-verifier",
+              lease_id: GENERATION,
+              control_revision: 8,
+              state: "suspect",
             },
           ],
         }),
@@ -380,12 +391,14 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
               payload.terminal_id === runningId ? "Sortie session active" : "Sortie session fermée",
           }),
       },
+      commands: { StopProcess: completed, AcquireTerminal: completed },
     });
 
     render(<TerminalsSpace transport={transport} />);
     const sessions = await screen.findByRole("combobox", { name: "Session" });
     expect(sessions).toHaveValue("atelier-actif");
     expect(screen.getByText("En cours", { exact: true })).toBeVisible();
+    expect(screen.getByText("Bail référencé", { exact: true })).toBeVisible();
     expect(screen.getByTestId("terminals-pty-input")).toBeEnabled();
     expect(screen.queryByText("Lecture seule", { exact: true })).not.toBeInTheDocument();
     expect(await screen.findByRole("region", { name: "Vue émulateur terminal" })).toBeVisible();
@@ -396,11 +409,31 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
       expect(mirror).toHaveTextContent("Sortie session active");
     });
 
+    await user.click(screen.getByRole("button", { name: "Arrêter le processus" }));
+    expect(transport.commands("StopProcess")).toHaveLength(1);
+    expect(transport.commands("StopProcess")[0]?.request).toMatchObject({
+      project_id: GENERATION,
+      aggregate_id: runningId,
+      expected_revision: 4,
+      payload: {
+        terminal_id: runningId,
+        process_run_uuid: "00000000-0000-4000-8000-000000000233",
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("terminals-pty-input")).toBeEnabled();
+    });
+
+    const chooseSession = async (label: string) => {
+      const field = screen.getByRole("combobox", { name: "Session" });
+      field.focus();
+      await user.keyboard("{ArrowDown}");
+      await user.click(await screen.findByRole("option", { name: new RegExp(label) }));
+      expect(field).toHaveValue(label);
+    };
+
     transport.hold("ReadTerminalLog");
-    sessions.focus();
-    await user.keyboard("{ArrowDown}");
-    await user.click(await screen.findByRole("option", { name: /atelier-ferme/ }));
-    expect(sessions).toHaveValue("atelier-ferme");
+    await chooseSession("atelier-ferme");
     expect(mirror).not.toHaveTextContent("Sortie session active");
     expect(transport.queries("ReadTerminalLog").at(-1)?.request).toMatchObject({
       project_id: GENERATION,
@@ -413,13 +446,26 @@ describe("Paramètres et terminaux — T-F014-009, T-F014-010, T-F014-012", () =
     });
     expect(screen.getByTestId("terminals-pty-input")).toBeDisabled();
 
-    sessions.focus();
-    await user.keyboard("{ArrowDown}");
-    await user.click(await screen.findByRole("option", { name: /atelier-sans-statut/ }));
-    expect(sessions).toHaveValue("atelier-sans-statut");
+    await chooseSession("atelier-sans-statut");
     expect(screen.getByText("État inconnu", { exact: true })).toBeVisible();
     expect(screen.getByRole("button", { name: "Prendre le contrôle" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Arrêter le processus" })).toBeDisabled();
     expect(screen.getByTestId("terminals-pty-input")).toBeDisabled();
+
+    await chooseSession("atelier-a-verifier");
+    expect(screen.getByText("Identité à vérifier", { exact: true })).toBeVisible();
+    expect(screen.getByTestId("terminals-pty-input")).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Prendre le contrôle" }));
+    expect(transport.commands("AcquireTerminal")).toHaveLength(1);
+    expect(transport.commands("AcquireTerminal")[0]?.request).toMatchObject({
+      project_id: GENERATION,
+      aggregate_id: suspectId,
+      expected_revision: 8,
+      payload: {
+        terminal_id: suspectId,
+        process_run_uuid: "00000000-0000-4000-8000-000000000237",
+      },
+    });
   });
 
   it("présente le terminal en premier et laisse les sauvegardes repliées jusqu’à leur ouverture", async () => {

@@ -883,6 +883,7 @@ export function App({
                         onMutation={refreshConnectedHome}
                       />
                       <TimelinePanel
+                        compact
                         transport={transport}
                         demoMode={effectiveDemoMode}
                         enabled={daemonReady}

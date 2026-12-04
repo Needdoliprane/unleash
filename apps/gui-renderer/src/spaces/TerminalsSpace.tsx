@@ -206,7 +206,9 @@ export function TerminalsSpace({
     isValidUuid(selectedProcess.processRunUuid),
   );
   const isProcessActive = selectedProcess ? isActiveProcessState(selectedProcess.state) : false;
-  const canControlTerminal = hasTerminalTarget && isProcessActive;
+  const canAcquireControl =
+    hasTerminalTarget && (isProcessActive || selectedProcess?.state === "suspect");
+  const actionRevision = selectedProcess?.actionRevision ?? null;
   const hasControlLease = Boolean(hasTerminalTarget && selectedProcess?.leaseId);
   const canUseLease = isProcessActive && hasControlLease;
   const canReconcileProcess = Boolean(
@@ -266,8 +268,8 @@ export function TerminalsSpace({
             <div className="terminal-path" aria-label="État de la session">
               <span className="badge">{formatProcessState(selectedProcess.state)}</span>
               {isProcessActive ? (
-                <span className={hasControlLease ? "badge badge-success" : "badge badge-attention"}>
-                  {hasControlLease ? "Contrôle attribué" : "Contrôle requis"}
+                <span className={hasControlLease ? "badge" : "badge badge-attention"}>
+                  {hasControlLease ? "Bail référencé" : "Contrôle requis"}
                 </span>
               ) : null}
             </div>
@@ -290,7 +292,7 @@ export function TerminalsSpace({
             <div className="space-actions space-mt-2">
               <Button
                 className="control-button control-button-primary"
-                isDisabled={!canControlTerminal}
+                isDisabled={!canAcquireControl}
                 onPress={() => {
                   if (!activeProject || !selectedProcess.terminalId) {
                     return;
@@ -334,15 +336,15 @@ export function TerminalsSpace({
               </Button>
               <Button
                 className="control-button"
-                isDisabled={!hasTerminalTarget}
+                isDisabled={!hasTerminalTarget || actionRevision === null}
                 onPress={() => {
-                  if (!activeProject || !selectedProcess.terminalId) {
+                  if (!activeProject || !selectedProcess.terminalId || actionRevision === null) {
                     return;
                   }
                   void cmd.submit("StopProcess", {
                     projectId: activeProject,
                     aggregateId: selectedProcess.terminalId,
-                    expectedRevision: selectedProcess.controlRevision,
+                    expectedRevision: actionRevision,
                     payload: {
                       terminal_id: selectedProcess.terminalId,
                       process_run_uuid: selectedProcess.processRunUuid,

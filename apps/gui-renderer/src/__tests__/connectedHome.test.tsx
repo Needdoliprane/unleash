@@ -365,6 +365,33 @@ describe("FUN-003 — Accueil et Timeline alimentés par le daemon réel (m0Fixt
     expect(screen.queryByText(/Qualification M0/)).not.toBeInTheDocument();
   });
 
+  it("présente les événements lisiblement dans Activité et garde leur provenance dans l’inspecteur", async () => {
+    const event = makeEnvelope(11, "RunCreated", "Exécution Atlas préparée");
+    const transport = new FixtureTransport({
+      queries: {
+        GetDaemonStatus: okQuery({ mode: "ready" }),
+        ListProjects: okQuery([{ project_id: PROJECT_ID, name: "Atlas" }]),
+        GetActivitySnapshot: okQuery({ recent_events: [event] }, 11),
+        SearchEvents: okQuery({ items: [event] }, 11),
+        ListProcesses: okQuery({ items: [] }, 11),
+        ListAgents: okQuery({ items: [] }, 11),
+        InspectRecovery: okQuery({ items: [] }, 11),
+      },
+      stream: { cursor: { stream_id: STREAM_ID, sequence: 11 } },
+    });
+    const user = userEvent.setup();
+    render(<App transport={transport} />);
+
+    await user.click(screen.getByRole("tab", { name: "Activité et terminaux" }));
+    const journal = await screen.findByRole("region", { name: "Journal du projet" });
+    const entry = await within(journal).findByRole("button", { name: /Exécution préparée/ });
+    expect(entry).not.toHaveTextContent("RunCreated");
+    await user.click(entry);
+    await user.click(screen.getByText("Inspecter la sélection", { selector: "summary" }));
+    expect(await screen.findByText("Type : RunCreated")).toBeVisible();
+    expect(screen.getByText("Séquence : 11")).toBeVisible();
+  });
+
   it("lit le diff et les terminaux dans le worktree sélectionné depuis le bandeau", async () => {
     const workspaceId = "00000000-0000-4000-8000-000000000022";
     const transport = new FixtureTransport({

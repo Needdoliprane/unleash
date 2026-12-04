@@ -7,6 +7,7 @@ import {
   formatEnumLabel,
   isValidUuid,
   readNumber,
+  readOptionalNumber,
   readOptionalString,
   readString,
 } from "../shared";
@@ -20,6 +21,7 @@ export type ProcessRow = {
   readonly leaseId: string | null;
   readonly fence: number;
   readonly controlRevision: number;
+  readonly actionRevision: number | null;
   readonly nextInputSeq: number;
   readonly state: string;
 };
@@ -57,6 +59,10 @@ export function formatProcessState(state: string): string {
       return formatEnumLabel("running");
     case "exited":
       return "Terminé";
+    case "prepared":
+      return "Préparé";
+    case "suspect":
+      return "Identité à vérifier";
     case "unknown":
       return "État inconnu";
     default:
@@ -86,6 +92,7 @@ export function decodeProcesses(value: unknown): ProcessRow[] {
       leaseId: readOptionalString(rec, "lease_id"),
       fence,
       controlRevision: readNumber(rec, "control_revision", readNumber(rec, "revision", fence)),
+      actionRevision: readOptionalNumber(rec, "revision"),
       nextInputSeq: readNumber(rec, "next_input_seq", 1),
       state: readOptionalString(rec, "state") ?? "unknown",
     };
