@@ -371,3 +371,95 @@ fn test_t_f002_002_r6_wal_pressure_held_reader_and_export_quota() {
     latencies_us.sort_unstable();
     assert!(latencies_us.get(18).copied().unwrap_or(0) > 0);
 }
+
+#[test]
+fn t_q15_proactive_passive_and_restart_rescue_prevents_false_wal_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    let dir = local_test_dir("q15-wal-rescue").unwrap();
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.wal_pressure_bytes = 256 * 1024;
+    cfg.wal_stop_bytes = 512 * 1024;
+    cfg.busy_timeout_ms = 250;
+
+    let store = Arc::new(UnleashStore::open(cfg).unwrap());
+    let authority = store.active_authority_generation().unwrap();
+
+    // Lecteur bref concurrent (ouvre et referme vite des snapshots de lecture sans fuite) :
+    // sous charge d'écritures > wal_stop_bytes, l'entretien proactif PASSIVE (< 16 MiB) +
+    // rattrapage RESTART/TRUNCATE borné doit empêcher un faux WalPressureStop.
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reader_flag = Arc::clone(&stop_reader);
+    let reader_store = Arc::clone(&store);
+    let reader_thread = std::thread::spawn(move || {
+        while !reader_flag.load(AtomicOrdering::Acquire) {
+            let _ = reader_store.read_snapshot(|conn, _| {
+                let _: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM daemon_state", [], |r| r.get(0))?;
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(())
+            });
+            std::thread::yield_now();
+        }
+    });
+
+    let payload_blob = "B".repeat(64 * 1024);
+    for i in 0..24_u64 {
+        let mut p = Map::new();
+        p.insert("blob".into(), Value::String(payload_blob.clone()));
+        let req = CommitCommandRequest {
+            actor_id: ActorId::new("user:louis").unwrap(),
+            envelope: CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(70_000 + u128::from(i)),
+                command_id: CommandId::from_u128(80_000 + u128::from(i)),
+                authority_generation: authority,
+                actor_ref: Some("user:louis".to_owned()),
+                project_id: None,
+                aggregate_id: authority.as_uuid(),
+                expected_revision: Revision::new(i),
+                command_type: "NoopCommand".to_owned(),
+                payload: p.clone(),
+            },
+            target_aggregate: AggregateKind::Daemon,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::NoopDaemonBump,
+            events: vec![EventAppendSpec {
+                event_type: "WalProactiveCheck".to_owned(),
+                aggregate_type: AggregateKind::Daemon,
+                aggregate_id: authority.as_uuid(),
+                aggregate_revision: Revision::new(i + 1),
+                project_id: None,
+                correlation_id: Uuid::from_u128(70_000 + u128::from(i)),
+                causation_kind: EventCausationKind::Command,
+                causation_id: None,
+                payload: p,
+                sensitivity: Sensitivity::Project,
+                outbox_destinations: vec![],
+            }],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        };
+        store
+            .commit_command(req)
+            .expect("Q15: continuous brief readers must not cause false WalPressureStop");
+    }
+
+    stop_reader.store(true, AtomicOrdering::Release);
+    reader_thread.join().unwrap();
+
+    let telem = store.wal_telemetry();
+    assert!(
+        telem.passive_checkpoints + telem.truncate_checkpoints >= 1,
+        "Q15: expected proactive PASSIVE or TRUNCATE checkpoints under WAL growth, got {telem:?}"
+    );
+    assert!(
+        telem.wal_bytes < 512 * 1024,
+        "Q15: WAL bytes {} stayed above stop threshold without stuck readers",
+        telem.wal_bytes
+    );
+}

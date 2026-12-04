@@ -15,8 +15,8 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use unleash_domain::{
-    DaemonMode, Fence, GuardTruth, LeaseId, ReplayWorkerId, RunId, Sha256Digest, StepId, StreamId,
-    WaitReason,
+    ActionId, DaemonMode, Fence, GuardTruth, LeaseId, ReplayWorkerId, RunId, Sha256Digest, StepId,
+    StreamId, WaitReason,
 };
 use unleash_harness::ast::{self, Definition, NodeKind};
 use unleash_harness::engine::automation::csv::import_csv_revision;
@@ -515,6 +515,29 @@ async fn try_admit_replay_worker_once(
     .await
 }
 
+fn is_peer_replay_progress_noise(run_id: RunId, ev: &unleash_protocol::EventEnvelope) -> bool {
+    let other_run = ev
+        .payload
+        .get("run_id")
+        .and_then(Value::as_str)
+        .is_some_and(|rid| rid != run_id.to_string());
+    let is_noise_type = matches!(
+        ev.event_type.as_str(),
+        "ActionDispatchStarted"
+            | "ActionObservedSuccess"
+            | "ActionObservedFailure"
+            | "ForEachItemCompleted"
+            | "ForEachBatchCompleted"
+    );
+    is_noise_type && other_run
+}
+
+fn should_wake_replay_admission(run_id: RunId, batch: &[unleash_protocol::EventEnvelope]) -> bool {
+    batch
+        .iter()
+        .any(|ev| !is_peer_replay_progress_noise(run_id, ev))
+}
+
 fn should_wake_after_replay_decision(
     worker_id: ReplayWorkerId,
     decision: &Decision,
@@ -592,19 +615,26 @@ async fn admit_and_start_worker(
                     }
                     return state.run_state == "running" && state.worker.state == "running";
                 }
-                tokio::select! {
-                    biased;
-                    _ = drain_rx.changed() => return false,
-                    () = notify.notified() => {}
-                    notif = changes.changed() => {
-                        if notif.is_err() {
-                            if !runtime.accepting() {
-                                return false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = drain_rx.changed() => return false,
+                        () = notify.notified() => break,
+                        notif = changes.next_batch() => {
+                            if let Ok(batch) = notif {
+                                if should_wake_replay_admission(run_id, &batch) {
+                                    break;
+                                }
+                            } else {
+                                if !runtime.accepting() {
+                                    return false;
+                                }
+                                changes = runtime.subscriptions.observe_internal();
+                                break;
                             }
-                            changes = runtime.subscriptions.observe_internal();
                         }
+                        () = tokio::time::sleep(ADMISSION_POLL_INTERVAL) => break,
                     }
-                    () = tokio::time::sleep(ADMISSION_POLL_INTERVAL) => {}
                 }
             }
             Ok(Err(err)) => {
@@ -964,6 +994,45 @@ impl<'a> DurableReplayPort<'a> {
         }
     }
 
+    fn handle_finish_action_result(
+        &mut self,
+        action_id: ActionId,
+        res: Result<EventCursor, StoreError>,
+    ) -> Result<EventCursor, AutomationError> {
+        match res {
+            Ok(cursor) => Ok(cursor),
+            Err(err) => {
+                tracing::error!(
+                    run_id = %self.run_id,
+                    %action_id,
+                    error = %err,
+                    "échec de clôture post-dispatch d'une action mécanique : bascule stricte en outcome_unknown"
+                );
+                match self.runtime.store.mark_mechanical_action_outcome_unknown(
+                    action_id,
+                    self.worker_id,
+                    self.lease_id,
+                    self.fence,
+                ) {
+                    Ok(cursor) => {
+                        let _ = self.ev_tx.blocking_send(cursor);
+                    }
+                    Err(promote_err) => {
+                        tracing::error!(
+                            run_id = %self.run_id,
+                            %action_id,
+                            error = %promote_err,
+                            "promotion directe outcome_unknown en échec ; le blocage du run bloquera la place"
+                        );
+                    }
+                }
+                Err(AutomationError::UnresolvedEffect {
+                    effect_key: action_id.to_string(),
+                })
+            }
+        }
+    }
+
     fn begin_action(
         &mut self,
         leaf_id: &str,
@@ -1095,7 +1164,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                     outcome_state: "observed_success".to_owned(),
                     advance_item: None,
                 });
-        let cursor = self.check_interrupted_on_err(cursor_res)?;
+        let cursor = self.handle_finish_action_result(action_id, cursor_res)?;
         let _ = self.ev_tx.blocking_send(cursor);
         let _ = self.confirmed_keys.insert(effect_key.to_owned());
         Ok(ActionInvocationOutcome {
@@ -1190,7 +1259,7 @@ impl ReplayActionPort for DurableReplayPort<'_> {
                 end_exclusive,
             },
         );
-        let cursor = self.check_interrupted_on_err(cursor_res)?;
+        let cursor = self.handle_finish_action_result(action_id, cursor_res)?;
         let _ = self.ev_tx.blocking_send(cursor);
         let _ = self.confirmed_keys.insert(effect_key.to_owned());
         Ok(())
@@ -1447,7 +1516,12 @@ mod tests {
     impl DriverTestBench {
         fn new(prefix: &str) -> Self {
             let dir = local_test_dir(prefix).unwrap();
-            let store = Arc::new(UnleashStore::open(StoreConfig::new(dir.path())).unwrap());
+            let cfg = StoreConfig::new(dir.path());
+            Self::new_with_dir_and_config(dir, cfg)
+        }
+
+        fn new_with_dir_and_config(dir: tempfile::TempDir, cfg: StoreConfig) -> Self {
+            let store = Arc::new(UnleashStore::open(cfg).unwrap());
             let (_, prev, ev) = store
                 .enter_daemon_recovery("boot-driver-1", DaemonInstanceId::from_u128(0x00D0_0001))
                 .unwrap();
@@ -1900,5 +1974,181 @@ mod tests {
             .inspect_mechanical_replay_state(run_p)
             .unwrap();
         assert_eq!(done_p.run_state, "succeeded");
+    }
+
+    #[test]
+    fn t_q15_should_wake_replay_admission_ignores_peer_item_noise() {
+        let target_run = RunId::from_u128(0xD015_AAA1);
+        let peer_run = RunId::from_u128(0xD015_AAA2);
+        let stream = StreamId::from_u128(1);
+        let mk_ev = |ev_type: &str, run: RunId| {
+            let mut payload = serde_json::Map::new();
+            payload.insert("run_id".to_owned(), json!(run));
+            let payload_hash = unleash_protocol::canonical_sha256(&payload).unwrap();
+            EventEnvelope {
+                event_id: Uuid::from_u128(1),
+                stream_id: stream,
+                sequence: unleash_domain::Sequence::new(1),
+                event_type: ev_type.to_owned(),
+                schema_version: 1,
+                occurred_at: chrono::Utc::now(),
+                recorded_at: chrono::Utc::now(),
+                project_id: None,
+                aggregate_id: Uuid::from_u128(2),
+                aggregate_revision: Revision::new(1),
+                actor_ref: "daemon".to_owned(),
+                correlation_id: Uuid::from_u128(3),
+                causation: unleash_protocol::EventCausation {
+                    kind: unleash_protocol::EventCausationKind::Action,
+                    id: Uuid::from_u128(4).to_string(),
+                },
+                command_id: None,
+                payload_hash,
+                payload,
+                sensitivity: unleash_protocol::Sensitivity::Project,
+            }
+        };
+        let peer_noise = vec![
+            mk_ev("ActionDispatchStarted", peer_run),
+            mk_ev("ActionObservedSuccess", peer_run),
+            mk_ev("ForEachItemCompleted", peer_run),
+            mk_ev("ForEachBatchCompleted", peer_run),
+        ];
+        assert!(!should_wake_replay_admission(target_run, &peer_noise));
+
+        let own_ev = vec![mk_ev("ActionObservedSuccess", target_run)];
+        assert!(should_wake_replay_admission(target_run, &own_ev));
+
+        let pool_free = vec![mk_ev("RunTerminated", peer_run)];
+        assert!(should_wake_replay_admission(target_run, &pool_free));
+    }
+
+    #[test]
+    fn t_q15_post_dispatch_finish_failure_promotes_to_outcome_unknown_and_retains_slot() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = local_test_dir("q15-post-dispatch-finish-fail").unwrap();
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.wal_pressure_bytes = 64 * 1024;
+        cfg.wal_stop_bytes = 96 * 1024;
+        let mut bench = DriverTestBench::new_with_dir_and_config(dir, cfg);
+
+        let run_id = RunId::from_u128(0xD015_9001);
+        bench.create_and_start_run(run_id);
+        let (worker_id, active) = bench.admit_worker(run_id);
+        bench
+            .runtime
+            .store
+            .start_mechanical_replay_worker(
+                worker_id,
+                active.reservation_id,
+                active.lease_id,
+                active.fence,
+            )
+            .unwrap();
+
+        let state = bench
+            .runtime
+            .store
+            .inspect_mechanical_replay_state(run_id)
+            .unwrap();
+        let action_id =
+            match bench
+                .runtime
+                .store
+                .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+                    run_id,
+                    step_id: state.step_id,
+                    replay_worker_id: worker_id,
+                    lease_id: active.lease_id,
+                    fence: active.fence,
+                    action_type: "fixture.observe-row".to_owned(),
+                    scope_key: "implementation".to_owned(),
+                    provider_idempotency_key: "wf.q15.driver:a1:0".to_owned(),
+                    payload_hash: Sha256Digest::from_bytes(b"item-0"),
+                }) {
+                Ok(BeginMechanicalActionOutcome::Dispatched { action_id, .. }) => action_id,
+                other => panic!("unexpected begin_mechanical_replay_action: {other:?}"),
+            };
+
+        // Bloque un lecteur et gonfle le WAL au-delà de wal_stop_bytes (96 KiB) pour que
+        // `finish_mechanical_item_action` échoue sur `WalPressureStop`.
+        let held_reader = bench.runtime.store.begin_held_reader().unwrap();
+        let blob = "Z".repeat(120 * 1024);
+        bench
+            .runtime
+            .store
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS _q15_wal (v TEXT);")?;
+                tx.execute("INSERT INTO _q15_wal(v) VALUES (?1)", [blob])?;
+                Ok(())
+            })
+            .unwrap();
+
+        let state_with_dispatch = bench
+            .runtime
+            .store
+            .inspect_mechanical_replay_state(run_id)
+            .unwrap();
+        let definition =
+            ast::decode(&serde_json::to_vec(&state_with_dispatch.workflow_json).unwrap()).unwrap();
+        let (ev_tx, mut ev_rx) = mpsc::channel::<EventCursor>(16);
+        let outcome = {
+            let mut port = DurableReplayPort::new(
+                &bench.runtime,
+                &state_with_dispatch,
+                &active,
+                &definition,
+                &ev_tx,
+            );
+            let finish_res = bench.runtime.store.finish_mechanical_item_action(
+                FinishMechanicalItemActionRequest {
+                    action_id,
+                    replay_worker_id: worker_id,
+                    lease_id: active.lease_id,
+                    fence: active.fence,
+                    outcome_state: "observed_success".to_owned(),
+                    advance_item: None,
+                },
+            );
+            assert!(
+                matches!(finish_res, Err(StoreError::WalPressureStop { .. })),
+                "finish_mechanical_item_action must hit WalPressureStop in this fixture, got {finish_res:?}"
+            );
+            port.handle_finish_action_result(action_id, finish_res)
+        };
+        drop(ev_tx);
+        while ev_rx.try_recv().is_ok() {}
+
+        assert!(
+            matches!(outcome, Err(AutomationError::UnresolvedEffect { ref effect_key }) if effect_key == &action_id.to_string()),
+            "Q15: post-dispatch finish failure must return AutomationError::UnresolvedEffect, got {outcome:?}"
+        );
+
+        rt.block_on(block_run_on_unknown(
+            &bench.runtime,
+            run_id,
+            Some((worker_id, &active)),
+            &action_id.to_string(),
+            "post-dispatch WalPressureStop",
+        ));
+        held_reader.release().unwrap();
+
+        let final_st = bench
+            .runtime
+            .store
+            .inspect_mechanical_replay_state(run_id)
+            .unwrap();
+        assert_eq!(final_st.run_state, "blocked");
+        assert_eq!(final_st.worker.state, "reconciling");
+        assert!(final_st.active_reservation.is_some());
+        let action = final_st
+            .actions
+            .first()
+            .expect("action outcome_unknown attendue");
+        assert_eq!(action.state, "outcome_unknown");
+        assert!(action.disposition.is_none());
     }
 }

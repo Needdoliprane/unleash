@@ -1052,6 +1052,10 @@ impl UnleashDaemon {
             backup_start_rx,
         );
 
+        let (wal_stop_tx, wal_stop_rx) = watch::channel(false);
+        let wal_maintenance_handle =
+            spawn_wal_maintenance_scheduler(Arc::downgrade(&state), wal_stop_rx);
+
         let started_event_id = started_ev.event_id;
         let has_recovery_gate = config.recovery_gate.is_some();
         let mut backup_start_tx = Some(backup_start_tx);
@@ -1101,6 +1105,8 @@ impl UnleashDaemon {
             recovery_handle,
             backup_stop_tx,
             backup_scheduler_handle: Some(backup_scheduler_handle),
+            wal_stop_tx,
+            wal_maintenance_handle: Some(wal_maintenance_handle),
         });
 
         let handle = DaemonHandle {
@@ -1347,6 +1353,8 @@ struct DrainCoordinatorParams {
     recovery_handle: Option<tokio::task::JoinHandle<()>>,
     backup_stop_tx: watch::Sender<bool>,
     backup_scheduler_handle: Option<tokio::task::JoinHandle<()>>,
+    wal_stop_tx: watch::Sender<bool>,
+    wal_maintenance_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Debug)]
@@ -1395,7 +1403,12 @@ impl StoreShutdownJob {
         cleanup_with_authority(self.lock.take(), || {
             loop {
                 match Arc::try_unwrap(store) {
-                    Ok(owned) => return owned.shutdown(),
+                    Ok(owned) => {
+                        if let Err(err) = owned.checkpoint_truncate() {
+                            tracing::warn!(%err, "Checkpoint WAL TRUNCATE final à l'arrêt incomplet");
+                        }
+                        return owned.shutdown();
+                    }
                     Err(shared) => {
                         store = shared;
                         std::thread::sleep(Duration::from_millis(10));
@@ -1631,6 +1644,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
         };
         let mut recovery_opt = params.recovery_handle;
         let mut backup_scheduler_opt = params.backup_scheduler_handle;
+        let mut wal_maintenance_opt = params.wal_maintenance_handle;
         let mut stopped_report = None;
         let mut cleanup_failure: Option<String> = None;
 
@@ -1657,6 +1671,10 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                 )
                 .await;
                 let _ = params.backup_stop_tx.send(true);
+                let _ = params.wal_stop_tx.send(true);
+                if let Some(wal_handle) = wal_maintenance_opt.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), wal_handle).await;
+                }
                 if let Some(recovery_handle) = recovery_opt.take()
                     && let Err(error) = recovery_handle.await
                 {
@@ -1825,6 +1843,9 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
         if let Some(backup_handle) = backup_scheduler_opt.take() {
             backup_handle.abort();
         }
+        if let Some(wal_handle) = wal_maintenance_opt.take() {
+            wal_handle.abort();
+        }
         if let Some(state) = &resources.state {
             state.mark_draining();
             crate::connector_runtime::shutdown_runtime(
@@ -1936,7 +1957,61 @@ async fn execute_drain_and_stop(
         publish_committed_events_ordered(state, sid, end_seq, 1, &[ev]).await;
     }
 
+    let store_ref = Arc::clone(store);
+    match tokio::task::spawn_blocking(move || store_ref.checkpoint_truncate()).await {
+        Ok(Ok(wal)) => {
+            tracing::debug!(
+                wal_bytes = wal.wal_bytes,
+                truncate_checkpoints = wal.truncate_checkpoints,
+                "Checkpoint WAL TRUNCATE exécuté à l'arrêt propre"
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "Checkpoint WAL TRUNCATE différé pendant execute_drain_and_stop");
+        }
+        Err(err) => {
+            tracing::warn!(%err, "Tâche checkpoint WAL TRUNCATE interrompue");
+        }
+    }
+
     Ok(report)
+}
+
+const WAL_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// Lance une tâche périodique bornée qui réape les lecteurs expirés et exécute
+/// `run_wal_maintenance_tick()` lorsque du journal WAL ou des lecteurs sont actifs (`Q15`).
+fn spawn_wal_maintenance_scheduler(
+    state: std::sync::Weak<DaemonRuntimeState>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if *stop_rx.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => return,
+                () = tokio::time::sleep(WAL_MAINTENANCE_INTERVAL) => {}
+            }
+            let Some(strong) = state.upgrade() else {
+                return;
+            };
+            let store = Arc::clone(&strong.store);
+            drop(strong);
+            let telem = store.wal_telemetry();
+            if telem.wal_bytes > 0 || telem.active_readers > 0 {
+                match tokio::task::spawn_blocking(move || store.run_wal_maintenance_tick()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "Maintenance périodique WAL différée");
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+    })
 }
 
 async fn persist_daemon_shutdown_phase(
@@ -2598,6 +2673,43 @@ mod shutdown_ownership_tests {
         assert!(
             persisted,
             "the admitted command must finish before re-acquisition"
+        );
+    }
+
+    #[tokio::test]
+    async fn q15_daemon_shutdown_truncates_wal_to_zero() {
+        let directory = local_test_dir("q15-daemon-shutdown-truncate").unwrap();
+        let data = directory.path().join("data");
+        let rdv = directory.path().join("rdv");
+        let db_path = data.join("unleash.sqlite3");
+        let configuration = DaemonConfig {
+            data_root: Some(data),
+            rendezvous_dir: Some(rdv),
+            shutdown_drain_timeout: Duration::from_secs(5),
+            ..DaemonConfig::default()
+        };
+        let DaemonStartOutcome::Started(handle) =
+            UnleashDaemon::start(configuration).await.unwrap()
+        else {
+            panic!("fixture requires a fresh daemon");
+        };
+        handle.wait_ready().await.unwrap();
+        let state = handle.test_runtime_state();
+        let wal_before_stop = state.store.wal_telemetry().wal_bytes;
+        assert!(
+            wal_before_stop > 0,
+            "daemon boot/ready writes must leave non-zero WAL before clean shutdown"
+        );
+        drop(state);
+        handle.shutdown_graceful("q15 clean stop").await.unwrap();
+
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        let wal_after_stop = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        assert_eq!(
+            wal_after_stop, 0,
+            "Q15: clean daemon shutdown must checkpoint_truncate WAL to 0 bytes"
         );
     }
 }

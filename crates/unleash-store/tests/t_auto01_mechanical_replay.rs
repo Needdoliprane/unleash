@@ -1676,3 +1676,297 @@ fn t_a01_306_repeated_replay_eligibility_and_checkpoint_never_leak_preparation_p
         "A01-306: checkpoint_mechanical_replay_worker ne doit jamais fuir une épingle preparation"
     );
 }
+
+#[test]
+fn t_q15_fail_replay_run_forbids_failed_and_reservation_release_while_action_open() {
+    let dir = local_test_dir("q15-fail-forbid-open").unwrap();
+    let (f, create, caller) = workflow_run::prepare(
+        StoreConfig::new(dir.path()),
+        ActorId::new("user:q15-open").unwrap(),
+        AgentLevel::N,
+        |w, s, p| {
+            s["scopes"]["implementation"] = json!({"scope_id": p, "scope_revision": 1});
+            w["schema_version"] = json!("unleash.workflow.v1.2");
+            w["model_policy"] = json!("forbidden");
+            w["bindings"] = json!({});
+            w["budget"] = json!({
+                "max_duration_seconds": 86400,
+                "max_step_activations": 20,
+                "max_llm_calls": 0,
+                "max_output_tokens": 0,
+                "max_cost_microusd": 0,
+                "max_agent_executions": 0,
+                "max_concurrent_action_executions": 1
+            });
+            w["body"] = json!({
+                "id": "seq",
+                "kind": "sequence",
+                "steps": [{
+                    "id": "a1",
+                    "kind": "action",
+                    "operation": {"id": "fixture.observe-row", "version": 1},
+                    "contract_profile": {"id": "fixture.observation", "version": 1},
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                }]
+            });
+            w["completion"] =
+                json!({"success_when": {"op": "exists", "path": "/results/seq/outputs"}});
+        },
+    );
+    let pool = PoolId::from_u128(0x0015_0001);
+    f.store
+        .configure_execution_pool(ExecutionPoolParams {
+            pool_id: pool,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    let run_id = workflow_run::RUN;
+    f.store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    f.store
+        .start_prepared_workflow_run(
+            f.envelope(710, run_id.as_uuid(), Revision::new(1), "StartRun"),
+            caller,
+        )
+        .unwrap();
+    let st = f.store.inspect_mechanical_replay_state(run_id).unwrap();
+    let worker_id = st.worker.replay_worker_id;
+    let commit = admit_replay(&f.store, pool, worker_id);
+    f.store
+        .start_mechanical_replay_worker(
+            worker_id,
+            commit.reservation_id,
+            commit.lease.lease_id,
+            commit.lease.fence,
+        )
+        .unwrap();
+    let BeginMechanicalActionOutcome::Dispatched { action_id, .. } = f
+        .store
+        .begin_mechanical_replay_action(BeginMechanicalActionRequest {
+            run_id,
+            step_id: st.step_id,
+            replay_worker_id: worker_id,
+            lease_id: commit.lease.lease_id,
+            fence: commit.lease.fence,
+            action_type: "fixture.observe-row".to_owned(),
+            scope_key: "implementation".to_owned(),
+            provider_idempotency_key: "wf:q15:item:0".to_owned(),
+            payload_hash: Sha256Digest::from_bytes(b"q15-open"),
+        })
+        .unwrap()
+    else {
+        panic!("Dispatched expected");
+    };
+
+    // Appel délibéré avec block_on_unknown = false alors que l'action est encore 'dispatching' :
+    // le store doit REFUSER de passer en failed / libérer la place, et forcer blocked + outcome_unknown.
+    f.store
+        .fail_or_block_mechanical_replay_run(
+            run_id,
+            worker_id,
+            Some((
+                commit.reservation_id,
+                commit.lease.lease_id,
+                commit.lease.fence,
+            )),
+            "CONTRACT_REJECTED",
+            "erreur simulée après begin_mechanical_replay_action",
+            false,
+        )
+        .unwrap();
+
+    let after = f.store.inspect_mechanical_replay_state(run_id).unwrap();
+    assert_eq!(after.run_state, "blocked");
+    assert_eq!(after.worker.state, "reconciling");
+    assert!(
+        after.active_reservation.is_some(),
+        "capacity reservation must stay held/reconciling when an action is open"
+    );
+    let act_row = after
+        .actions
+        .iter()
+        .find(|a| a.action_id == action_id)
+        .expect("open action present");
+    assert_eq!(act_row.state, "outcome_unknown");
+    assert!(act_row.disposition.is_none());
+
+    let (res_state, lease_state): (String, String) = f
+        .store
+        .read_snapshot(|conn, _| {
+            let res: String = conn.query_row(
+                "SELECT state FROM capacity_reservations WHERE reservation_id = ?1",
+                [commit.reservation_id.to_string()],
+                |r| r.get(0),
+            )?;
+            let lease: String = conn.query_row(
+                "SELECT state FROM resource_leases WHERE lease_id = ?1",
+                [commit.lease.lease_id.to_string()],
+                |r| r.get(0),
+            )?;
+            Ok((res, lease))
+        })
+        .unwrap();
+    assert_eq!(res_state, "reconciling");
+    assert_eq!(lease_state, "reconciling");
+}
+
+#[test]
+fn t_q15_queued_replay_admission_skips_eligibility_writes_when_pool_full() {
+    let dir = local_test_dir("q15-full-pool-no-obs-spam").unwrap();
+    let (f, create1, caller) = workflow_run::prepare(
+        StoreConfig::new(dir.path()),
+        ActorId::new("user:q15-pool").unwrap(),
+        AgentLevel::N,
+        |w, s, p| {
+            s["scopes"]["implementation"] = json!({"scope_id": p, "scope_revision": 1});
+            w["schema_version"] = json!("unleash.workflow.v1.2");
+            w["model_policy"] = json!("forbidden");
+            w["bindings"] = json!({});
+            w["budget"] = json!({
+                "max_duration_seconds": 86400,
+                "max_step_activations": 20,
+                "max_llm_calls": 0,
+                "max_output_tokens": 0,
+                "max_cost_microusd": 0,
+                "max_agent_executions": 0,
+                "max_concurrent_action_executions": 1
+            });
+            w["body"] = json!({
+                "id": "seq",
+                "kind": "sequence",
+                "steps": [{
+                    "id": "a1",
+                    "kind": "action",
+                    "operation": {"id": "fixture.observe-row", "version": 1},
+                    "contract_profile": {"id": "fixture.observation", "version": 1},
+                    "scope_key": "implementation",
+                    "inputs": {},
+                    "timeout_seconds": 30,
+                    "max_attempts": 1,
+                    "retry_policy": "never"
+                }]
+            });
+            w["completion"] =
+                json!({"success_when": {"op": "exists", "path": "/results/seq/outputs"}});
+        },
+    );
+    let pool = PoolId::from_u128(0x0015_0002);
+    f.store
+        .configure_execution_pool(ExecutionPoolParams {
+            pool_id: pool,
+            requested_limit: 1,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+
+    let run1 = workflow_run::RUN;
+    let run2 = RunId::from_u128(0x0015_1002);
+    f.store
+        .create_prepared_workflow_run(create1.clone(), caller.clone())
+        .unwrap();
+    f.store
+        .start_prepared_workflow_run(
+            f.envelope(801, run1.as_uuid(), Revision::new(1), "StartRun"),
+            caller.clone(),
+        )
+        .unwrap();
+
+    let mut create2 = f.envelope(802, run2.as_uuid(), Revision::INITIAL, "CreateRun");
+    create2.payload = create1.payload;
+    f.store
+        .create_prepared_workflow_run(create2, caller.clone())
+        .unwrap();
+    f.store
+        .start_prepared_workflow_run(
+            f.envelope(803, run2.as_uuid(), Revision::new(1), "StartRun"),
+            caller,
+        )
+        .unwrap();
+
+    let st1 = f.store.inspect_mechanical_replay_state(run1).unwrap();
+    let st2 = f.store.inspect_mechanical_replay_state(run2).unwrap();
+    let w1 = st1.worker.replay_worker_id;
+    let w2 = st2.worker.replay_worker_id;
+
+    let c1 = admit_replay(&f.store, pool, w1);
+    f.store
+        .start_mechanical_replay_worker(w1, c1.reservation_id, c1.lease.lease_id, c1.lease.fence)
+        .unwrap();
+    let _ = f.store.observe_replay_worker_eligibility(w2).unwrap();
+
+    let count_w2_obs = || -> i64 {
+        f.store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM evidence WHERE snapshot_ref LIKE ?1",
+                    [format!("execution-eligibility:v1:replay_worker:{w2}:%")],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let initial_obs = count_w2_obs();
+
+    for i in 0..8_u32 {
+        f.store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                tx.execute(
+                    "UPDATE admission_source_clock SET revision = revision + 1 WHERE singleton = 1",
+                    [],
+                )?;
+                let _ = i;
+                Ok(())
+            })
+            .unwrap();
+        let (outcome, ()) = f
+            .store
+            .commit_replay_worker_admission(pool, w2, |_snap| Ok((AdmissionDecision::Wait, ())))
+            .unwrap();
+        assert!(matches!(outcome, AdmissionOutcome::Unchanged));
+    }
+
+    assert_eq!(
+        count_w2_obs(),
+        initial_obs,
+        "Q15: commit_replay_worker_admission must not insert new eligibility evidence rows while the pool is full"
+    );
+
+    // Une fois la place libérée, w2 est bien rafraîchi et admis sans aucune perte.
+    f.store
+        .complete_mechanical_replay_run(
+            run1,
+            w1,
+            c1.reservation_id,
+            c1.lease.lease_id,
+            c1.lease.fence,
+        )
+        .unwrap();
+    let (outcome, ()) = f
+        .store
+        .commit_replay_worker_admission(pool, w2, move |snap| {
+            let mut deltas = BTreeMap::new();
+            let cand = snap
+                .queued
+                .iter()
+                .find(|c| c.unit == AdmissionUnit::Replay(w2))
+                .expect("w2 eligible once slot is free");
+            assert!(cand.eligibility_evidence.is_some());
+            deltas.insert(cand.project_id, 0);
+            Ok((
+                AdmissionDecision::Admit {
+                    unit: AdmissionUnit::Replay(w2),
+                    deficit_deltas: deltas,
+                    consecutive_controls: 0,
+                    budgets: Vec::new(),
+                },
+                (),
+            ))
+        })
+        .unwrap();
+    assert!(matches!(outcome, AdmissionOutcome::Admitted(_)));
+}

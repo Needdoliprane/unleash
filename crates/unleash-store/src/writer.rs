@@ -594,30 +594,178 @@ impl ReaderRegistry {
     }
 }
 
+struct WalCheckpointTracker {
+    write_mono: Duration,
+    passive_wal_bytes: u64,
+    passive_mono: Duration,
+}
+
+impl WalCheckpointTracker {
+    fn new(now_mono: Duration, initial_wal_bytes: u64) -> Self {
+        Self {
+            write_mono: now_mono,
+            passive_wal_bytes: initial_wal_bytes,
+            passive_mono: now_mono,
+        }
+    }
+
+    fn record_checkpoint(&mut self, wal_after_bytes: u64, now_mono: Duration) {
+        self.passive_wal_bytes = wal_after_bytes;
+        self.passive_mono = now_mono;
+    }
+}
+
+fn proactive_passive_trigger_bytes(wal_pressure_bytes: u64) -> u64 {
+    let half = (wal_pressure_bytes / 2).max(32 * 1024);
+    wal_pressure_bytes.min(4 * 1024 * 1024).min(half)
+}
+
+fn should_run_proactive_passive(
+    wal_bytes: u64,
+    config: &StoreConfig,
+    tracker: &WalCheckpointTracker,
+    now_mono: Duration,
+) -> bool {
+    if wal_bytes >= config.wal_pressure_bytes
+        || now_mono.saturating_sub(tracker.write_mono) >= config.wal_idle_checkpoint_interval
+    {
+        return true;
+    }
+    let trigger = proactive_passive_trigger_bytes(config.wal_pressure_bytes);
+    if wal_bytes < trigger {
+        return false;
+    }
+    let step = (trigger / 2).clamp(16 * 1024, 1024 * 1024);
+    wal_bytes < tracker.passive_wal_bytes
+        || wal_bytes.saturating_sub(tracker.passive_wal_bytes) >= step
+        || now_mono.saturating_sub(tracker.passive_mono) >= Duration::from_secs(1)
+}
+
+struct BusyTimeoutGuard<'a> {
+    conn: &'a Connection,
+    restore_ms: u32,
+}
+
+impl<'a> BusyTimeoutGuard<'a> {
+    fn set_bounded(conn: &'a Connection, bounded_ms: u32, restore_ms: u32) -> Self {
+        let _ = conn.execute_batch(&format!("PRAGMA busy_timeout = {bounded_ms};"));
+        Self { conn, restore_ms }
+    }
+}
+
+impl Drop for BusyTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .conn
+            .execute_batch(&format!("PRAGMA busy_timeout = {};", self.restore_ms));
+    }
+}
+
+fn run_wal_checkpoint_mode(conn: &Connection, mode: &str) -> Option<(i32, i32, i32)> {
+    let sql = format!("PRAGMA wal_checkpoint({mode})");
+    conn.query_row(&sql, [], |r| {
+        Ok((
+            r.get::<_, i32>(0)?,
+            r.get::<_, i32>(1)?,
+            r.get::<_, i32>(2)?,
+        ))
+    })
+    .ok()
+}
+
+fn rescue_wal_pressure_before_stop(
+    conn: &Connection,
+    config: &StoreConfig,
+    readers: &Arc<ReaderRegistry>,
+    queue: &Arc<(Mutex<QueueInner>, Condvar)>,
+    tracker: &mut WalCheckpointTracker,
+) -> u64 {
+    run_checkpoint_and_reap(conn, config, readers, queue, false);
+    let mut wal_effective = lock_wal_bytes(queue);
+    let mut physical = wal_file_bytes(&config.db_path);
+    tracker.record_checkpoint(physical, config.monotonic_clock.monotonic_now());
+    if wal_effective < config.wal_stop_bytes && physical < config.wal_stop_bytes {
+        return wal_effective;
+    }
+
+    // Avant de refuser en WalPressureStop à 32 MiB, tenter un checkpoint RESTART puis TRUNCATE
+    // avec busy_timeout court borné pour absorber les lecteurs brefs sans dégrader les lecteurs figés.
+    let bounded_ms = config.busy_timeout_ms.clamp(5, 50);
+    let _guard = BusyTimeoutGuard::set_bounded(conn, bounded_ms, config.busy_timeout_ms);
+    let restart_res = run_wal_checkpoint_mode(conn, "RESTART");
+    physical = wal_file_bytes(&config.db_path);
+    wal_effective = wal_bytes_from_checkpoint(physical, restart_res);
+
+    let mut truncated_clean = false;
+    let mut final_res = restart_res;
+    if restart_res.is_none_or(|(busy, _, _)| busy != 0) || physical >= config.wal_pressure_bytes {
+        let trunc_res = run_wal_checkpoint_mode(conn, "TRUNCATE");
+        physical = wal_file_bytes(&config.db_path);
+        if let Some((busy, n_log, n_ckpt)) = trunc_res {
+            final_res = Some((busy, n_log, n_ckpt));
+            if busy == 0 && physical == 0 {
+                truncated_clean = true;
+                wal_effective = 0;
+            } else {
+                wal_effective = wal_bytes_from_checkpoint(physical, trunc_res);
+            }
+        }
+    }
+
+    let (lock, _) = &**queue;
+    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.telemetry.wal_bytes = wal_effective;
+    if wal_effective > guard.telemetry.max_wal_bytes_observed {
+        guard.telemetry.max_wal_bytes_observed = wal_effective;
+    }
+    if truncated_clean {
+        guard.telemetry.truncate_checkpoints += 1;
+    } else if matches!(final_res, Some((0, _, _))) {
+        guard.telemetry.passive_checkpoints += 1;
+    }
+    if let Some((_, n_log, n_ckpt)) = final_res {
+        guard.telemetry.last_checkpoint_frames = Some((n_log, n_ckpt));
+    }
+    drop(guard);
+    tracker.record_checkpoint(physical, config.monotonic_clock.monotonic_now());
+    wal_effective
+}
+
+fn lock_wal_bytes(queue: &Arc<(Mutex<QueueInner>, Condvar)>) -> u64 {
+    let (lock, _) = &**queue;
+    lock.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .telemetry
+        .wal_bytes
+}
+
 fn execute_writer_run_tx(
     conn: &mut Connection,
     config: &StoreConfig,
     readers: &Arc<ReaderRegistry>,
     queue: &Arc<(Mutex<QueueInner>, Condvar)>,
-    last_write_mono: &mut Duration,
+    tracker: &mut WalCheckpointTracker,
     criticality: WriteCriticality,
     task: WriterClosure,
 ) {
     let (lock, _) = &**queue;
     let now_mono = config.monotonic_clock.monotonic_now();
-    let mut wal_before =
-        effective_wal_pressure_bytes(conn, &config.db_path, config.wal_pressure_bytes);
-
-    // Vérifier pression WAL et inactivité 30 s avant toute écriture normale
-    if wal_before >= config.wal_pressure_bytes
-        || now_mono.saturating_sub(*last_write_mono) >= config.wal_idle_checkpoint_interval
-    {
+    let physical_before = wal_file_bytes(&config.db_path);
+    let mut wal_before = if physical_before >= config.wal_stop_bytes {
+        rescue_wal_pressure_before_stop(conn, config, readers, queue, tracker)
+    } else if should_run_proactive_passive(physical_before, config, tracker, now_mono) {
         run_checkpoint_and_reap(conn, config, readers, queue, false);
-        wal_before = lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .telemetry
-            .wal_bytes;
+        tracker.record_checkpoint(
+            wal_file_bytes(&config.db_path),
+            config.monotonic_clock.monotonic_now(),
+        );
+        lock_wal_bytes(queue)
+    } else {
+        physical_before
+    };
+
+    if wal_before >= config.wal_stop_bytes {
+        wal_before = rescue_wal_pressure_before_stop(conn, config, readers, queue, tracker);
     }
 
     if criticality == WriteCriticality::Normal && wal_before >= config.wal_stop_bytes {
@@ -639,23 +787,25 @@ fn execute_writer_run_tx(
 
     let now_utc = config.clock.now_ms();
     task(Ok((conn, now_utc)));
-    *last_write_mono = config.monotonic_clock.monotonic_now();
+    let after_write_mono = config.monotonic_clock.monotonic_now();
+    tracker.write_mono = after_write_mono;
 
     let wal_after_raw = wal_file_bytes(&config.db_path);
-    let wal_after = if wal_after_raw < config.wal_pressure_bytes {
-        wal_after_raw
-    } else {
-        effective_wal_pressure_bytes(conn, &config.db_path, config.wal_pressure_bytes)
-    };
     {
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.telemetry.wal_bytes = wal_after;
-        if wal_after > guard.telemetry.max_wal_bytes_observed {
-            guard.telemetry.max_wal_bytes_observed = wal_after;
+        guard.telemetry.wal_bytes = wal_after_raw;
+        if wal_after_raw > guard.telemetry.max_wal_bytes_observed {
+            guard.telemetry.max_wal_bytes_observed = wal_after_raw;
         }
     }
-    if wal_after >= config.wal_pressure_bytes {
+    if wal_after_raw >= config.wal_stop_bytes {
+        let _ = rescue_wal_pressure_before_stop(conn, config, readers, queue, tracker);
+    } else if should_run_proactive_passive(wal_after_raw, config, tracker, after_write_mono) {
         run_checkpoint_and_reap(conn, config, readers, queue, false);
+        tracker.record_checkpoint(
+            wal_file_bytes(&config.db_path),
+            config.monotonic_clock.monotonic_now(),
+        );
     }
 }
 
@@ -665,7 +815,10 @@ fn writer_thread_loop(
     readers: &Arc<ReaderRegistry>,
     queue: &Arc<(Mutex<QueueInner>, Condvar)>,
 ) {
-    let mut last_write_mono = config.monotonic_clock.monotonic_now();
+    let mut tracker = WalCheckpointTracker::new(
+        config.monotonic_clock.monotonic_now(),
+        wal_file_bytes(&config.db_path),
+    );
     let (lock, cv) = &**queue;
 
     loop {
@@ -678,13 +831,15 @@ fn writer_thread_loop(
                 let idle_elapsed = config
                     .monotonic_clock
                     .monotonic_now()
-                    .saturating_sub(last_write_mono);
+                    .saturating_sub(tracker.write_mono);
                 if idle_elapsed >= config.wal_idle_checkpoint_interval
                     && wal_file_bytes(&config.db_path) > 0
                 {
                     drop(guard);
                     run_checkpoint_and_reap(&conn, config, readers, queue, false);
-                    last_write_mono = config.monotonic_clock.monotonic_now();
+                    let now_mono = config.monotonic_clock.monotonic_now();
+                    tracker.write_mono = now_mono;
+                    tracker.record_checkpoint(wal_file_bytes(&config.db_path), now_mono);
                     guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     continue;
                 }
@@ -720,6 +875,10 @@ fn writer_thread_loop(
                     continue;
                 }
                 run_checkpoint_and_reap(&conn, config, readers, queue, truncate);
+                tracker.record_checkpoint(
+                    wal_file_bytes(&config.db_path),
+                    config.monotonic_clock.monotonic_now(),
+                );
                 let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = reply.send(Ok(guard.telemetry.clone()));
             }
@@ -728,7 +887,7 @@ fn writer_thread_loop(
                 config,
                 readers,
                 queue,
-                &mut last_write_mono,
+                &mut tracker,
                 criticality,
                 task,
             ),
@@ -737,19 +896,7 @@ fn writer_thread_loop(
 }
 
 fn run_wal_checkpoint(conn: &Connection, truncate: bool) -> Option<(i32, i32, i32)> {
-    let sql = if truncate {
-        "PRAGMA wal_checkpoint(TRUNCATE)"
-    } else {
-        "PRAGMA wal_checkpoint(PASSIVE)"
-    };
-    conn.query_row(sql, [], |r| {
-        Ok((
-            r.get::<_, i32>(0)?,
-            r.get::<_, i32>(1)?,
-            r.get::<_, i32>(2)?,
-        ))
-    })
-    .ok()
+    run_wal_checkpoint_mode(conn, if truncate { "TRUNCATE" } else { "PASSIVE" })
 }
 
 fn wal_bytes_from_checkpoint(physical: u64, ckpt_res: Option<(i32, i32, i32)>) -> u64 {

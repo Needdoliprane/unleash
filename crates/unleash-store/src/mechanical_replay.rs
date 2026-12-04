@@ -470,6 +470,49 @@ impl UnleashStore {
         })
     }
 
+    /// Promeut atomiquement une action mécanique en `outcome_unknown` sous chemin critique (`Critical`)
+    /// lorsqu'une clôture post-dispatch échoue (ex. arrêt WAL, timeout ou indisponibilité transitoire).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::StaleFence`] si le bail diverge ou [`StoreError`] si la transaction échoue.
+    pub fn mark_mechanical_action_outcome_unknown(
+        &self,
+        action_id: ActionId,
+        replay_worker_id: ReplayWorkerId,
+        lease_id: LeaseId,
+        fence: Fence,
+    ) -> Result<EventCursor, StoreError> {
+        let cfg = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            let daemon = read_daemon_state_tx(tx)?;
+            validate_worker_lease_tx(tx, &daemon, replay_worker_id, lease_id, fence)?;
+            let current_state: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT state, disposition FROM actions
+                     WHERE action_id = ?1 AND origin_kind = 'replay' AND replay_worker_id = ?2",
+                    params![action_id.to_string(), replay_worker_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match current_state {
+                Some((ref st, None)) if st == "outcome_unknown" => {
+                    read_action_latest_cursor_tx(tx, &daemon, action_id)
+                }
+                _ => Ok(tx_mark_replay_action_finished(
+                    tx,
+                    &cfg,
+                    &daemon,
+                    now,
+                    action_id,
+                    replay_worker_id,
+                    fence,
+                    "outcome_unknown",
+                )?
+                .cursor),
+            }
+        })
+    }
+
     /// Clôt une action item/feuille mécanique et avance `for_each_cursors` atomiquement si confirmée.
     ///
     /// # Errors
@@ -848,7 +891,12 @@ impl UnleashStore {
         let cfg = self.config().clone();
         let code_s = code.to_owned();
         let msg_s = message.to_owned();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        let criticality = if block_on_unknown {
+            WriteCriticality::Critical
+        } else {
+            WriteCriticality::Normal
+        };
+        self.execute_in_writer_tx(criticality, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
             let row = load_replay_run_worker_row_tx(tx, run_id, replay_worker_id)?;
             if block_on_unknown {
@@ -1581,7 +1629,9 @@ fn tx_mark_replay_action_finished(
         )
         .optional()?
         .ok_or_else(|| StoreError::NotFound(format!("action replay {action_id}")))?;
-    if !matches!(state.as_str(), "dispatching" | "in_flight") {
+    let transition_allowed = matches!(state.as_str(), "dispatching" | "in_flight")
+        || (outcome_state == "outcome_unknown" && state == "cancel_requested");
+    if !transition_allowed {
         return Err(invalid(&format!(
             "action '{action_id}' déjà dans l'état '{state}'"
         )));
@@ -3455,6 +3505,86 @@ fn tx_complete_replay_run(
     )
 }
 
+fn read_action_latest_cursor_tx(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    action_id: ActionId,
+) -> Result<EventCursor, StoreError> {
+    let seq_opt: Option<i64> = tx
+        .query_row(
+            "SELECT MAX(sequence) FROM events
+             WHERE stream_id = ?1 AND aggregate_type = 'action' AND aggregate_id = ?2",
+            params![daemon.stream_id.to_string(), action_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let seq = match seq_opt {
+        Some(v) => u64::try_from(v).unwrap_or(0),
+        None => u64::try_from(tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
+            [daemon.stream_id.to_string()],
+            |r| r.get::<_, i64>(0),
+        )?)
+        .unwrap_or(0),
+    };
+    Ok(EventCursor::new(daemon.stream_id, Sequence::new(seq)))
+}
+
+fn tx_promote_open_run_actions_to_unknown(
+    tx: &Transaction<'_>,
+    cfg: &StoreConfig,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    row: &ReplayRunWorkerRow,
+) -> Result<Option<ActionId>, StoreError> {
+    let run_str = row.run_id.to_string();
+    let mut stmt = tx.prepare(
+        "SELECT action_id, state
+         FROM actions
+         WHERE run_id = ?1
+           AND state IN ('dispatching', 'in_flight', 'cancel_requested', 'outcome_unknown')
+           AND disposition IS NULL
+         ORDER BY rowid ASC",
+    )?;
+    let open_rows: Vec<(String, String)> = stmt
+        .query_map([&run_str], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let Some((first_id_str, _)) = open_rows.first() else {
+        return Ok(None);
+    };
+    let first_action_id: ActionId = first_id_str.parse()?;
+
+    let worker_fence: i64 = tx.query_row(
+        "SELECT fence FROM replay_workers WHERE replay_worker_id = ?1",
+        [row.replay_worker_id.to_string()],
+        |r| r.get(0),
+    )?;
+    let fence = Fence::new(u64::try_from(worker_fence).unwrap_or(0));
+
+    for (act_id_str, st) in open_rows {
+        if matches!(
+            st.as_str(),
+            "dispatching" | "in_flight" | "cancel_requested"
+        ) {
+            let act_id: ActionId = act_id_str.parse()?;
+            let _ = tx_mark_replay_action_finished(
+                tx,
+                cfg,
+                daemon,
+                now,
+                act_id,
+                row.replay_worker_id,
+                fence,
+                "outcome_unknown",
+            )?;
+        }
+    }
+    Ok(Some(first_action_id))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Blocage explicite avec maintien de réservation/bail sur effet outcome_unknown"
@@ -3470,6 +3600,7 @@ fn tx_block_replay_on_unknown(
     message: &str,
 ) -> Result<EventCursor, StoreError> {
     validate_optional_worker_res_lease_tx(tx, daemon, row.replay_worker_id, reservation_lease)?;
+    let _ = tx_promote_open_run_actions_to_unknown(tx, cfg, daemon, now, row)?;
     let cur_state = parse_run_state(&row.run_state)?;
     let blocked = transition_run(cur_state, RunEvent::EffectUnknown)?;
     let next_run_rev = Revision::new(u64::try_from(row.run_rev).unwrap_or(0).saturating_add(1));
@@ -3544,6 +3675,27 @@ fn tx_fail_replay_run(
     message: &str,
 ) -> Result<EventCursor, StoreError> {
     validate_optional_worker_res_lease_tx(tx, daemon, row.replay_worker_id, reservation_lease)?;
+    // REQ-AUTO-011 / Q15 : interdiction absolue de terminer en failed ni de libérer
+    // la place tant qu'une action du run reste ouverte ou outcome_unknown sans disposition.
+    if let Some(open_action_id) = tx_promote_open_run_actions_to_unknown(tx, cfg, daemon, now, row)?
+    {
+        tracing::warn!(
+            run_id = %row.run_id,
+            action_id = %open_action_id,
+            original_code = code,
+            "refus de clôture failed sur run contenant une action ouverte : bascule vers blocked + outcome_unknown"
+        );
+        return tx_block_replay_on_unknown(
+            tx,
+            cfg,
+            daemon,
+            now,
+            row,
+            reservation_lease,
+            &format!("ACTION_OUTCOME_UNKNOWN:{open_action_id}"),
+            message,
+        );
+    }
     let cur_state = parse_run_state(&row.run_state)?;
     let fail_event = if matches!(
         code,

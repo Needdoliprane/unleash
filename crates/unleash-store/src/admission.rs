@@ -1064,16 +1064,38 @@ where
     if daemon.mode != DaemonMode::Ready {
         return Err(invalid("admission interdite dans ce mode daemon"));
     }
-    let _ = crate::decisions::refresh_queued_manager_wakeup_eligibility_tx(
-        tx, config, &daemon, now, true,
+    let pool = tx_read_execution_pool(tx, pool_id)?;
+    let (ctrl_mode, ctrl_reserved): (String, i64) = tx.query_row(
+        "SELECT control_reserve_mode, control_reserved_units
+         FROM capacity_pools WHERE pool_id = ?1",
+        [pool_id.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let _ = crate::mechanical_replay::refresh_queued_replay_worker_eligibility_tx(
-        tx,
-        config,
-        &daemon,
-        now,
-        replay_worker_id,
-    )?;
+    let remaining = pool.effective_limit.saturating_sub(pool.current_occupation);
+    if !pool.admissions_frozen && remaining > 0 {
+        let _ = crate::decisions::refresh_queued_manager_wakeup_eligibility_tx(
+            tx, config, &daemon, now, true,
+        )?;
+        let replay_class: Option<String> = tx
+            .query_row(
+                "SELECT admission_class FROM replay_workers WHERE replay_worker_id = ?1",
+                [replay_worker_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let replay_can_fit = ctrl_mode != "hard"
+            || remaining > ctrl_reserved
+            || replay_class.as_deref() == Some("control");
+        if replay_can_fit {
+            let _ = crate::mechanical_replay::refresh_queued_replay_worker_eligibility_tx(
+                tx,
+                config,
+                &daemon,
+                now,
+                replay_worker_id,
+            )?;
+        }
+    }
     let mut snapshot = read_snapshot(tx, config, pool_id, now)?;
     let all_lack_inventory = inventories.apply(tx, &daemon, now, &mut snapshot)?;
     commit_selection(
