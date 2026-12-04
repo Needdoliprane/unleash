@@ -79,7 +79,7 @@ pub struct CsvColumnSchema {
     pub name: String,
     /// Type attendu des cellules de la colonne.
     pub column_type: ColumnType,
-    /// Rejette les cellules vides si `true`.
+    /// Exige la colonne et des cellules non vides si `true`.
     pub required: bool,
     /// Rejette les doublons sur cette colonne si `true`.
     pub unique: bool,
@@ -185,6 +185,22 @@ pub fn import_csv_revision(
 
     let (headers, data_records) = extract_headers_and_rows(records, profile)?;
     validate_row_count_and_width(&headers, &data_records, profile)?;
+    if let Some(schema) = schema {
+        for column in schema.columns.iter().filter(|column| column.required) {
+            if !headers.contains(&column.name) {
+                return Err(AutomationError::InputInvalid {
+                    message: format!("colonne requise `{}` absente du CSV", column.name),
+                });
+            }
+        }
+        if let Some(row_id) = &schema.row_id_column
+            && !headers.contains(row_id)
+        {
+            return Err(AutomationError::InputInvalid {
+                message: format!("colonne row_id `{row_id}` absente"),
+            });
+        }
+    }
 
     let mut rows = Vec::with_capacity(data_records.len());
     let mut unique_trackers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -565,12 +581,10 @@ fn build_and_validate_row(
     let mut typed_cells = BTreeMap::new();
     if let Some(schema) = schema {
         for col_rule in &schema.columns {
-            let raw =
-                raw_cells
-                    .get(&col_rule.name)
-                    .ok_or_else(|| AutomationError::InputInvalid {
-                        message: format!("colonne requise `{}` absente du CSV", col_rule.name),
-                    })?;
+            let Some(raw) = raw_cells.get(&col_rule.name) else {
+                // Required columns were checked in the header, even for an empty dataset.
+                continue;
+            };
             if col_rule.required && raw.trim().is_empty() {
                 return Err(AutomationError::InputInvalid {
                     message: format!(
