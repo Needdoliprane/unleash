@@ -103,6 +103,56 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("T-F014-012 (renderer) — annule un run en pause avec le contrat IPC v2", async () => {
+  let state = "paused";
+  const cancel = vi.fn((input: GuiCommandInput) => {
+    state = "cancelled";
+    return {
+      receipt_id: "00000000-0000-4000-8000-000000000030",
+      command_id: input.command_id,
+      aggregate_id: runId,
+      accepted_at: "2026-12-04T00:00:00Z",
+      new_revision: 4,
+      operation_id: null,
+      state: "completed",
+      event_cursor: { stream_id: "00000000-0000-4000-8000-000000000002", sequence: 13 },
+      result_ref: null,
+    } satisfies CommandReceipt;
+  });
+  const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+    switch (command) {
+      case "op_list_projects":
+        return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
+      case "op_get_run":
+        return Promise.resolve(
+          response({ ...prepared, state, revision: state === "paused" ? 3 : 4 }),
+        );
+      case "op_cancel_run":
+        if (!("command_id" in input)) throw new Error("Commande d’annulation attendue.");
+        return Promise.resolve(cancel(input));
+      default:
+        throw new Error(`Opération inattendue : ${command}`);
+    }
+  });
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  const user = userEvent.setup();
+  render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
+
+  await consultRun(user);
+  await user.click(await screen.findByRole("button", { name: "Annuler Run" }));
+
+  await waitFor(() => {
+    expect(cancel).toHaveBeenCalledExactlyOnceWith({
+      command_id: expect.stringMatching(/^[0-9a-f-]{36}$/u),
+      project_id: projectId,
+      aggregate_id: runId,
+      expected_revision: 3,
+      payload: { reason: "Annulation demandée depuis la fiche du run" },
+    });
+  });
+  expect(await screen.findByText("Annulé", { exact: true })).toBeVisible();
+});
+
 it("T-F005-001 (renderer) — prépare une version publiée et relit le run créé", async () => {
   let submittedRun: string | undefined;
   const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
