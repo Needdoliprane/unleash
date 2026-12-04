@@ -22,6 +22,44 @@ fn commands(rx: &mut mpsc::Receiver<BackendCommand>) -> Vec<BackendCommand> {
 }
 
 #[test]
+fn no_project_does_not_send_search_on_entry_or_refresh() {
+    let mut state = TuiState::new(TerminalCapabilities::default());
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+    state.set_live_auto_fetch(true);
+    let (tx, mut rx) = mpsc::channel(64);
+    handle_terminal_event(&mut state, key('7'), Some(&tx));
+    let initial = commands(&mut rx);
+    assert!(!initial.iter().any(|cmd| matches!(
+        cmd,
+        BackendCommand::Query {
+            operation: OperationName::SearchKnowledge,
+            ..
+        }
+    )));
+    assert!(initial.iter().any(|cmd| matches!(
+        cmd,
+        BackendCommand::Query {
+            operation: OperationName::ListAssignments,
+            ..
+        }
+    )));
+    assert!(
+        state.status_line.contains("projet"),
+        "{}",
+        state.status_line
+    );
+    handle_terminal_event(&mut state, key('r'), Some(&tx));
+    assert!(!commands(&mut rx).iter().any(|cmd| matches!(
+        cmd,
+        BackendCommand::Query {
+            operation: OperationName::SearchKnowledge,
+            ..
+        }
+    )));
+    assert!(state.status_line.contains("projet"));
+}
+
+#[test]
 fn selected_project_is_sent_on_entry_and_refresh() {
     let mut state = TuiState::new(TerminalCapabilities::default());
     apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
@@ -33,4 +71,23 @@ fn selected_project_is_sent_on_entry_and_refresh() {
         handle_terminal_event(&mut state, key(ch), Some(&tx));
         assert!(commands(&mut rx).iter().any(|cmd| matches!(cmd, BackendCommand::Query { operation: OperationName::SearchKnowledge, project_id: Some(id), .. } if *id == project)));
     }
+}
+
+#[test]
+fn no_project_refresh_does_not_send_search() {
+    let mut state = TuiState::new(TerminalCapabilities::default());
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+    state.set_live_auto_fetch(true);
+    let (tx, mut rx) = mpsc::channel(64);
+    handle_terminal_event(&mut state, key('7'), Some(&tx));
+    commands(&mut rx);
+    handle_terminal_event(&mut state, key('r'), Some(&tx));
+    assert!(!commands(&mut rx).iter().any(|cmd| matches!(
+        cmd,
+        BackendCommand::Query {
+            operation: OperationName::SearchKnowledge,
+            ..
+        }
+    )));
+    assert!(state.status_line.contains("projet"));
 }
