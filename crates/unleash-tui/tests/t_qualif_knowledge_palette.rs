@@ -35,6 +35,27 @@ fn state() -> TuiState {
 }
 
 #[test]
+fn palette_without_project_does_not_send_search() {
+    let mut state = state();
+    let (tx, mut rx) = mpsc::channel(64);
+    choose_search_knowledge(&mut state, &tx);
+    while let Ok(command) = rx.try_recv() {
+        assert!(!matches!(
+            command,
+            BackendCommand::Query {
+                operation: OperationName::SearchKnowledge,
+                ..
+            }
+        ));
+    }
+    assert!(
+        state.status_line.contains("projet"),
+        "{}",
+        state.status_line
+    );
+}
+
+#[test]
 fn palette_with_project_sends_scoped_search() {
     let mut state = state();
     let project = ProjectId::from_u128(42);
