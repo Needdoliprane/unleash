@@ -345,7 +345,23 @@ fn t_f015_002_op_watch_deduplicates_events_and_exits_8_on_resync() {
     assert_eq!(second_event.pointer("/event/payload/n"), Some(&json!(2)));
 
     drop(reader);
-    daemon.emit_event("Three", json!({"n": 3}));
+    // Sur macOS, `pipe()` sans `O_CLOEXEC` atomique peut laisser brièvement le bout lecture
+    // ouvert dans un processus fils lancé par un test parallèle du même binaire. On émet donc
+    // des événements jusqu'à observation effective de `EPIPE` et sortie du fils (borné à 10 s).
+    let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut after_close_n = 3_u64;
+    loop {
+        daemon.emit_event("AfterClose", json!({"n": after_close_n}));
+        after_close_n += 1;
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < close_deadline,
+            "unleash op watch n'a pas quitté après fermeture de stdout (EPIPE)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stderr.is_empty());

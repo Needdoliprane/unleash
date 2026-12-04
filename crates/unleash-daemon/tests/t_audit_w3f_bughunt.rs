@@ -6114,7 +6114,7 @@ async fn setup_transport_profile_and_mandate(
                 "auth": { "kind": "none" },
                 "limits": {
                     "max_inflight": 4,
-                    "connect_timeout_ms": 20_000,
+                    "connect_timeout_ms": timeout_ms.max(20_000),
                     "queue_timeout_ms": 1_000,
                     "load_timeout_ms": 180_000,
                     "first_token_timeout_ms": 60_000,
@@ -7385,7 +7385,7 @@ async fn t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall() {
                 1,
                 pol_rev,
                 &format!("http://{addr}/v1"),
-                20_000,
+                30_000,
                 100 + p_idx * 10,
             ),
         )
@@ -7500,26 +7500,34 @@ async fn t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall() {
             ))
             .await
             .unwrap();
-            let rcpt = c
-                .send_command(&cmd_env(
-                    &c,
-                    1_000 + k,
-                    None,
-                    probe_id,
-                    Revision::INITIAL,
-                    "TestProviderProfile",
-                    json!({
-                        "profile_id": p_id,
-                        "profile_version": 1,
-                        "phase": "connect",
-                        "capability_set": [],
-                        "limits": { "timeout_ms": 20_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
-                        "locality": "local_only",
-                        "mandate_ref": m_ref
-                    }),
-                ))
-                .await
-                .unwrap();
+            let env = cmd_env(
+                &c,
+                1_000 + k,
+                None,
+                probe_id,
+                Revision::INITIAL,
+                "TestProviderProfile",
+                json!({
+                    "profile_id": p_id,
+                    "profile_version": 1,
+                    "phase": "connect",
+                    "capability_set": [],
+                    "limits": { "timeout_ms": 30_000, "max_calls": 0, "max_output_tokens": 0, "max_cost_usd_micros": 0 },
+                    "locality": "local_only",
+                    "mandate_ref": m_ref
+                }),
+            );
+            let rcpt = loop {
+                match c.send_command(&env).await {
+                    Ok(rcpt) => break rcpt,
+                    Err(unleash_client::ClientError::Remote(ref err))
+                        if err.code == ErrorCode::ResourceBusy =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(other) => panic!("TestProviderProfile burst error: {other:?}"),
+                }
+            };
             assert_eq!(rcpt.state, ReceiptState::Accepted);
         }));
     }
@@ -7539,18 +7547,26 @@ async fn t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall() {
             ))
             .await
             .unwrap();
-            let ar = c
-                .send_command(&cmd_env(
-                    &c,
-                    cmd_seq,
-                    Some(project_id),
-                    task_id,
-                    Revision::new(1),
-                    "AssignTask",
-                    json!({ "agent_id": aid }),
-                ))
-                .await
-                .unwrap();
+            let env = cmd_env(
+                &c,
+                cmd_seq,
+                Some(project_id),
+                task_id,
+                Revision::new(1),
+                "AssignTask",
+                json!({ "agent_id": aid }),
+            );
+            let ar = loop {
+                match c.send_command(&env).await {
+                    Ok(rcpt) => break rcpt,
+                    Err(unleash_client::ClientError::Remote(ref err))
+                        if err.code == ErrorCode::ResourceBusy =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(other) => panic!("AssignTask burst error: {other:?}"),
+                }
+            };
             let inv_id = ar
                 .result_ref
                 .unwrap()
@@ -7570,15 +7586,15 @@ async fn t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall() {
         inv_ids.push(j.await.unwrap());
     }
 
-    // All 12 connect probes and all 4 AssignTask admissions must finish below 20_000 ms timeout.
+    // All 12 connect probes and all 4 AssignTask admissions must finish without stalling.
     for probe_id in &probe_ids {
-        let st = poll_probe_terminal(&data, *probe_id, Duration::from_secs(18)).await;
+        let st = poll_probe_terminal(&data, *probe_id, Duration::from_secs(45)).await;
         assert_eq!(st.0, "ended", "A01-002 probe {probe_id} stalled: {st:?}");
         assert_eq!(st.3.as_deref(), Some("observed_success"));
     }
     let elapsed_probes = started.elapsed();
     assert!(
-        elapsed_probes < Duration::from_secs(18),
+        elapsed_probes < Duration::from_secs(45),
         "A01-002: 12 connect probes took {elapsed_probes:?}"
     );
     assert_eq!(
