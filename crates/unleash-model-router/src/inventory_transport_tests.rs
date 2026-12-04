@@ -1519,12 +1519,21 @@ async fn t_f012_015_owned_inventory_refuses_changed_identity_without_connecting(
     let harness = Harness::new();
     let observer = Arc::new(ObservationProbe::new(false));
     let execution = harness.run_observed(request, observer.clone()).await?;
-    assert_unknown(&execution);
     let context = format!(
         "{}; observation attempts={}",
         describe(&execution),
         observer.attempts.load(Ordering::SeqCst)
     );
+    assert_eq!(execution.state, ActionState::ObservedFailure, "{context}");
+    assert!(
+        matches!(
+            &execution.receipt,
+            Err(ActionBrokerError::ContractViolation { reason, .. })
+                if reason == "inventory_ownership_unavailable"
+        ),
+        "{context}"
+    );
+    assert!(execution.observation.is_none(), "{context}");
     assert!(
         matches!(
             execution.outcome,
