@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { AutomationsSpace } from "../spaces/AutomationsSpace";
@@ -55,32 +55,18 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     const user = userEvent.setup();
     let draftRevision = 0;
     let draftId = "";
-    let appliedCount = 0;
+    let applied = false;
 
     const transport = new FixtureTransport({
       queries: {
         ListGuidedTemplates: () => Promise.resolve(okQuery(TEMPLATES)),
-        SearchAutomations: () =>
-          Promise.resolve(
-            okQuery(
-              appliedCount > 0
-                ? [
-                    {
-                      automation_id: "auto-guided-reconcile",
-                      version: 1,
-                      mode: "forbidden",
-                      status: "draft",
-                    },
-                  ]
-                : [],
-            ),
-          ),
+        SearchAutomations: okQuery({ items: [] }),
         GetGuidedSetupDraft: () =>
           Promise.resolve(
             okQuery({
               draft_id: draftId,
               revision: draftRevision,
-              state: appliedCount > 0 ? "applied" : "draft",
+              state: applied ? "applied" : "draft",
               content_hash: draftRevision >= 2 ? CONTENT_HASH_V2 : CONTENT_HASH_V1,
             }),
           ),
@@ -126,7 +112,8 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
             `guided-validation:${draftRevision >= 2 ? VALIDATION_ID_V2 : VALIDATION_ID_V1}`,
           ),
         ApplyGuidedSetup: ({ command_id, aggregate_id }) => {
-          appliedCount += 1;
+          applied = true;
+          draftRevision += 1;
           return okReceipt(
             command_id,
             aggregate_id,
@@ -137,12 +124,15 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
       },
     });
 
-    render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
+    const initial = render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
     expect(await screen.findByText(/^Rapprocher deux fichiers CSV$/)).toBeInTheDocument();
 
-    // Avant création : Étape 5 bloque Appliquer, Étape 3 bloque Valider
-    await user.click(screen.getByRole("button", { name: /Étape 5/i }));
-    expect(screen.getByRole("button", { name: /Appliquer la préparation/i })).toBeDisabled();
+    // Lancer affiche l’aperçu sans action d’application avant la validation.
+    await user.click(screen.getByRole("button", { name: /Étape 4 · Lancer/i }));
+    expect(
+      screen.queryByRole("button", { name: /Appliquer la préparation/i }),
+    ).not.toBeInTheDocument();
+    expect(transport.commands("ApplyGuidedSetup")).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: /Étape 3/i }));
     expect(screen.getByRole("button", { name: /^Valider$/i })).toBeDisabled();
 
@@ -174,14 +164,25 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     await waitFor(() => {
       expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(VALIDATION_ID_V2);
     });
-    expect(await screen.findByText(/Étape 4 sur 5/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Aperçu avant application" }),
+    ).toBeInTheDocument();
 
-    // 4. Étape 4 -> GetSetupPreview -> débloque Étape 5 ApplyGuidedSetup
+    // 4. L’aperçu relit le brouillon validé et permet ensuite son application.
+    expect(
+      screen.queryByRole("button", { name: /Appliquer la préparation/i }),
+    ).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
     await waitFor(() => {
       expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(DIGEST_V2);
     });
-    expect(await screen.findByText(/Étape 5 sur 5/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Appliquer la préparation" }),
+    ).toBeInTheDocument();
+    expect(transport.queries("GetSetupPreview").at(-1)?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      payload: { draft_id: draftId, draft_revision: 2, template_id: "template.reconcile-csv" },
+    });
     expect(screen.getByText(/Le run restera à démarrer/i)).toBeInTheDocument();
     const applyBtn = screen.getByRole("button", { name: /Appliquer la préparation/i });
     expect(applyBtn).toBeEnabled();
@@ -206,11 +207,32 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     });
     expect(transport.commands("StartRun")).toHaveLength(0);
 
-    // 6. La projection résultante est rechargée et visible
-    expect(await screen.findByText(/auto-guided-reconcile v1/i)).toBeInTheDocument();
-    expect(screen.getByTestId("guided-applied-banner")).toHaveTextContent(
-      /Préparation appliquée · le run restera à démarrer/i,
+    // Le reçu atteste la préparation. La réouverture relit ce même brouillon appliqué.
+    const appliedBanner = screen.getByTestId("guided-applied-banner");
+    expect(appliedBanner).toHaveTextContent(/Préparation appliquée · le run restera à démarrer/i);
+    await user.click(within(appliedBanner).getByText("Reçu d’application"));
+    expect(appliedBanner).toHaveTextContent(
+      "guided-application:00000000-0000-4000-8000-000000000777",
     );
+
+    initial.unmount();
+    render(
+      <AutomationsSpace
+        transport={transport}
+        projectId={PROJECT_ID}
+        resumeDraft={{ draftId, name: "Rapprocher exports Q4", revision: 3, nonce: 1 }}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent(
+        /rev 3 \(applied\)/i,
+      );
+    });
+    expect(transport.queries("GetGuidedSetupDraft").at(-1)?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      payload: { draft_id: draftId },
+    });
+    expect(transport.commands("StartRun")).toHaveLength(0);
   });
 
   it("invalide validation_id et preview_digest dès la moindre édition après aperçu et bloque Apply", async () => {
@@ -280,7 +302,7 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
     await user.click(screen.getByRole("button", { name: /Étape 3/i }));
     await user.click(screen.getByRole("button", { name: /^Valider$/i }));
-    await screen.findByText(/Étape 4 sur 5/i);
+    await screen.findByRole("heading", { name: "Aperçu avant application" });
     await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
 
     const applyBtn = await screen.findByRole("button", { name: /Appliquer la préparation/i });
@@ -317,6 +339,55 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     });
     await user.click(rowsBtn);
     expect(statusStrip).toHaveTextContent(/rev 0 \(uncreated\)/i);
+  });
+
+  it("écarte l’aperçu arrivé après une modification locale de l’objectif", async () => {
+    const user = userEvent.setup();
+    let draftId = "";
+    const oldEffect = "Effet prévu pour l’ancien objectif";
+    const transport = new FixtureTransport({
+      queries: {
+        ListGuidedTemplates: okQuery(TEMPLATES),
+        GetSetupPreview: () =>
+          okQuery({
+            draft_id: draftId,
+            template_id: "template.reconcile-csv",
+            draft_revision: 1,
+            preview_digest: DIGEST_V1,
+            planned_effects: [oldEffect],
+          }),
+      },
+      commands: {
+        CreateGuidedSetupDraft: ({ command_id, aggregate_id }) => {
+          draftId = aggregate_id;
+          return okReceipt(command_id, aggregate_id, 1, "guided-draft:" + aggregate_id);
+        },
+      },
+    });
+
+    render(<AutomationsSpace transport={transport} projectId={PROJECT_ID} />);
+    await screen.findByText("Rapprocher deux fichiers CSV");
+    await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
+    transport.hold("GetSetupPreview");
+    await user.click(screen.getByRole("button", { name: "Étape 4 · Lancer" }));
+    await user.click(screen.getByRole("button", { name: "Prévisualiser" }));
+    expect(transport.queries("GetSetupPreview")[0]?.request).toMatchObject({
+      project_id: PROJECT_ID,
+      payload: { draft_id: draftId, draft_revision: 1, template_id: "template.reconcile-csv" },
+    });
+
+    await user.click(screen.getByRole("button", { name: "Étape 1 · Objectif et données" }));
+    const goal = screen.getByRole("textbox", { name: /Objectif/i });
+    await user.clear(goal);
+    await user.type(goal, "Un nouvel objectif");
+    await act(async () => {
+      await transport.release("GetSetupPreview");
+    });
+
+    expect(goal).toHaveValue("Un nouvel objectif");
+    expect(screen.queryByText(oldEffect)).not.toBeInTheDocument();
+    expect(screen.getByTestId("guided-draft-status-strip")).toHaveTextContent("Aperçu requis");
+    expect(transport.commands("ApplyGuidedSetup")).toHaveLength(0);
   });
 
   it("gère un refus preview obsolète / ValidationMissing via l'action unique « Revalider et prévisualiser »", async () => {
@@ -427,7 +498,7 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
     await user.click(screen.getByRole("button", { name: /Étape 3/i }));
     await user.click(screen.getByRole("button", { name: /^Valider$/i }));
-    await screen.findByText(/Étape 4 sur 5/i);
+    await screen.findByRole("heading", { name: "Aperçu avant application" });
     await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
 
     const applyBtn = await screen.findByRole("button", { name: /Appliquer la préparation/i });
@@ -530,7 +601,7 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
     await user.click(screen.getByRole("button", { name: /Étape 3/i }));
     await user.click(screen.getByRole("button", { name: /^Valider$/i }));
-    await screen.findByText(/Étape 4 sur 5/i);
+    await screen.findByRole("heading", { name: "Aperçu avant application" });
     await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
 
     const applyBtn = await screen.findByRole("button", { name: /Appliquer la préparation/i });
@@ -661,7 +732,7 @@ describe("FUN-002 — Cycle complet du démarrage guidé Q-20 (ApplyGuidedSetup)
     // 4. Validation valide puis Apply échoue en OutcomeUnknown -> pas d'alerte staleRecoveryError
     validationBehavior = { kind: "ok", status: "valid" };
     await user.click(validateBtn);
-    await screen.findByText(/Étape 4 sur 5/i);
+    await screen.findByRole("heading", { name: "Aperçu avant application" });
     await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
     const applyBtn = await screen.findByRole("button", { name: /Appliquer la préparation/i });
     await waitFor(() => {

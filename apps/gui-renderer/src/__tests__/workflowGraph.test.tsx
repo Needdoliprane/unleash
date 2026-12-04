@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it } from "vitest";
+import { PublishedWorkflowGraph } from "../components/workflows/PublishedWorkflowGraph";
+import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
+import { buildWorkflowGraph } from "../components/workflows/workflowGraphModel";
+import type { QueryResponse } from "../ipc/types";
+import { WorkflowsSpace } from "../spaces/WorkflowsSpace";
+import { FixtureTransport } from "../test/fixtureTransport";
+
+const projectId = "00000000-0000-4000-8000-000000000101";
+const reportId = "00000000-0000-4000-8000-000000000102";
+const draftId = "00000000-0000-4000-8000-000000000103";
+const digest = `sha256:${"a".repeat(64)}`;
+const draftDigest = `sha256:${"b".repeat(64)}`;
+const projection = {
+  schema_version: "unleash.workflow.v1.2",
+  workflow_id: "wf.receipts",
+  version: 1,
+  name: "Factures",
+  body: {
+    id: "route",
+    kind: "sequence",
+    steps: [
+      {
+        id: "read",
+        kind: "action",
+        inputs: { source: "factures.csv" },
+        operation: { id: "read_csv", version: 1 },
+      },
+      {
+        id: "classify",
+        kind: "choice",
+        cases: [
+          {
+            when: { op: "exists", path: "/results/read/date" },
+            then: {
+              id: "dates",
+              kind: "for_each",
+              items_path: "/results/read/rows",
+              body: { id: "date", kind: "task", task_type: "execute_skill" },
+            },
+          },
+        ],
+        otherwise: { id: "undated", kind: "fail", message: "Trier sans date" },
+      },
+      { id: "output", kind: "action", operation: { id: "write_report", version: 1 } },
+    ],
+  },
+};
+
+function response(result: unknown): QueryResponse {
+  return { request_id: reportId, watermark: null, result };
+}
+
+describe("T-F014-004 — graphe de workflow et inspecteur", () => {
+  it("accepte une définition absente ou en cours de rédaction", () => {
+    expect(buildWorkflowGraph(null)).toBeNull();
+    expect(buildWorkflowGraph({ name: "Factures" })).toBeNull();
+    expect(buildWorkflowGraph({ body: { kind: "choice", cases: [null] } })).not.toBeNull();
+  });
+
+  it("ne dessine aucune suite après une étape d’échec", () => {
+    const graph = buildWorkflowGraph({
+      body: {
+        id: "route",
+        kind: "sequence",
+        steps: [
+          { id: "stop", kind: "fail", message: "Fichier absent" },
+          { id: "send", kind: "action" },
+        ],
+      },
+    });
+    expect(graph?.nodes.map((node) => node.id)).toContain("/body/steps/1");
+    expect(graph?.edges.some((edge) => edge.from === "/body/steps/0" || edge.to === "output")).toBe(
+      false,
+    );
+  });
+
+  it("présente les séquences, choix et itérations avec leurs entrées et liaisons", async () => {
+    const user = userEvent.setup();
+    const graph = buildWorkflowGraph(projection);
+    expect(graph).not.toBeNull();
+    if (graph === null) throw new Error("Graphe attendu");
+    render(<WorkflowGraph graph={graph} title="Flux des factures" />);
+    const action = screen.getByRole("button", { name: /Read · Action/ });
+    action.focus();
+    await user.keyboard("{Enter}");
+    const inspector = screen.getByTestId("workflow-graph-inspector");
+    expect(within(inspector).getByText("Entrées", { exact: true })).toBeVisible();
+    expect(within(inspector).getByText("factures.csv")).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("workflow-graph-inspector")).not.toBeInTheDocument();
+    expect(action).toHaveFocus();
+    expect(screen.getByRole("button", { name: /Classify.*Undated/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Dates · Boucle/ })).toBeInTheDocument();
+  });
+
+  it("représente une version publiée à partir de la révision exacte validée", async () => {
+    const transport = new FixtureTransport({
+      queries: {
+        GetWorkflowVersion: response({
+          workflow_version_id: "wf.receipts@1",
+          publication_project_id: projectId,
+          content_hash: digest,
+          validation_report_id: reportId,
+        }),
+        GetWorkflowValidation: response({
+          project_id: projectId,
+          validation_report_id: reportId,
+          draft_id: draftId,
+          draft_revision: 3,
+          draft_digest: draftDigest,
+          normalized_digest: digest,
+          status: "valid",
+        }),
+        GetWorkflowDraft: response({
+          project_id: projectId,
+          draft_id: draftId,
+          revision: 3,
+          text_hash: draftDigest,
+          text: JSON.stringify(projection),
+        }),
+      },
+    });
+    const view = render(
+      <PublishedWorkflowGraph
+        transport={transport}
+        projectId={projectId}
+        versionId="wf.receipts@1"
+        digest={digest}
+      />,
+    );
+    expect(await screen.findByRole("button", { name: /Dates · Boucle/ })).toBeVisible();
+
+    const withoutDraft = new FixtureTransport({
+      queries: {
+        GetWorkflowVersion: response({
+          workflow_version_id: "wf.receipts@1",
+          publication_project_id: projectId,
+          content_hash: digest,
+          validation_report_id: reportId,
+        }),
+        GetWorkflowValidation: response({
+          project_id: projectId,
+          validation_report_id: reportId,
+          draft_id: draftId,
+          draft_revision: 3,
+          draft_digest: draftDigest,
+          normalized_digest: digest,
+          status: "valid",
+        }),
+        GetWorkflowDraft: response({
+          project_id: projectId,
+          draft_id: draftId,
+          revision: 4,
+          text_hash: digest,
+          text: JSON.stringify(projection),
+        }),
+      },
+    });
+    view.rerender(
+      <PublishedWorkflowGraph
+        transport={withoutDraft}
+        projectId={projectId}
+        versionId="wf.receipts@1"
+        digest={digest}
+      />,
+    );
+    expect(await screen.findByText(/révision validée.*indisponible/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Dates · Boucle/ })).not.toBeInTheDocument();
+  });
+
+  it("crée un brouillon depuis une intention, relit la bonne source et vérifie sur demande", async () => {
+    const user = userEvent.setup();
+    let createdId = "";
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: response([{ project_id: projectId, name: "Atlas" }]),
+        ListRuns: response({ items: [], project_id: projectId, coverage: { status: "complete" } }),
+        ListWorkflows: response({ items: [] }),
+        GetWorkflowDraft: () =>
+          Promise.resolve(
+            response({
+              project_id: projectId,
+              draft_id: createdId,
+              revision: 1,
+              text: JSON.stringify(projection),
+            }),
+          ),
+        GetWorkflowValidation: () =>
+          Promise.resolve(
+            response({
+              project_id: projectId,
+              validation_report_id: reportId,
+              draft_id: createdId,
+              draft_revision: 1,
+              normalized_digest: digest,
+              status: "valid",
+            }),
+          ),
+      },
+      commands: {
+        DraftWorkflowFromIntent: ({ aggregate_id, command_id }) => {
+          createdId = aggregate_id;
+          return {
+            receipt_id: reportId,
+            command_id,
+            aggregate_id,
+            accepted_at: "2026-12-04T12:00:00Z",
+            new_revision: 1,
+            operation_id: null,
+            state: "completed",
+            event_cursor: { stream_id: projectId, sequence: 10 },
+            result_ref: `workflow-draft:${aggregate_id}`,
+          };
+        },
+        ValidateWorkflowDraft: ({ aggregate_id, command_id }) => ({
+          receipt_id: reportId,
+          command_id,
+          aggregate_id,
+          accepted_at: "2026-12-04T12:00:00Z",
+          new_revision: 1,
+          operation_id: null,
+          state: "completed",
+          event_cursor: { stream_id: projectId, sequence: 11 },
+          result_ref: `workflow-validation:${reportId}`,
+        }),
+      },
+    });
+    render(<WorkflowsSpace transport={transport} />);
+    await user.click(
+      await screen.findByRole("button", { name: /Décrire ce que je veux automatiser/ }),
+    );
+    await user.click(screen.getByRole("button", { name: "Classer des factures par date" }));
+    expect(screen.getByRole("textbox", { name: "Que voulez-vous automatiser ?" })).toHaveValue(
+      "Classer des factures par date",
+    );
+    await user.click(screen.getByRole("button", { name: "Créer le brouillon" }));
+    expect(await screen.findByRole("button", { name: /Dates · Boucle/ })).toBeVisible();
+    expect(
+      transport.commands("DraftWorkflowFromIntent").map((entry) => entry.request.payload),
+    ).toEqual([
+      {
+        intent_text: "Classer des factures par date",
+        target_workflow_id: `wf.intent.${createdId}`,
+      },
+    ]);
+    expect(transport.commands("ValidateWorkflowDraft")).toHaveLength(0);
+    expect(transport.commands("StartRun")).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Continuer vers la vérification" }));
+    await user.click(screen.getByRole("button", { name: "Valider brouillon" }));
+    expect(await screen.findByTestId("workflow-validation-report")).toHaveTextContent("Valide");
+    expect(transport.commands("ValidateWorkflowDraft")[0]?.request.payload).toMatchObject({
+      draft_id: createdId,
+      draft_revision: 1,
+    });
+  });
+
+  it("retrouve le brouillon après perte du reçu sans relancer la compilation", async () => {
+    const user = userEvent.setup();
+    let commandId = "";
+    let submittedDraftId = "";
+    const transport = new FixtureTransport({
+      queries: {
+        ListProjects: response([{ project_id: projectId, name: "Atlas" }]),
+        ListRuns: response({ items: [], project_id: projectId, coverage: { status: "complete" } }),
+        ListWorkflows: response({ items: [] }),
+        GetCommandReceipt: ({ payload }) => {
+          expect(payload.command_id).toBe(commandId);
+          return Promise.resolve(
+            response({
+              lineage_status: "current",
+              receipt: {
+                receipt_id: reportId,
+                command_id: commandId,
+                aggregate_id: submittedDraftId,
+                accepted_at: "2026-12-04T12:00:00Z",
+                new_revision: 1,
+                operation_id: null,
+                state: "completed",
+                event_cursor: { stream_id: projectId, sequence: 10 },
+                result_ref: `workflow-draft:${submittedDraftId}`,
+              },
+            }),
+          );
+        },
+        GetWorkflowDraft: () =>
+          Promise.resolve(
+            response({
+              project_id: projectId,
+              draft_id: submittedDraftId,
+              revision: 1,
+              text: JSON.stringify(projection),
+            }),
+          ),
+      },
+      commands: {
+        DraftWorkflowFromIntent: ({ aggregate_id, command_id }) => {
+          submittedDraftId = aggregate_id;
+          commandId = command_id;
+          return Promise.reject(
+            Object.assign(new Error("Reçu non reçu"), {
+              code: "OutcomeUnknown",
+              retry_class: "after_reconciliation",
+            }),
+          );
+        },
+      },
+    });
+    render(<WorkflowsSpace transport={transport} />);
+    await user.click(
+      await screen.findByRole("button", { name: /Décrire ce que je veux automatiser/ }),
+    );
+    await user.click(screen.getByRole("button", { name: "Classer des factures par date" }));
+    const create = screen.getByRole("button", { name: "Créer le brouillon" });
+    await user.click(create);
+    expect(create).toBeDisabled();
+    expect(transport.queries("GetWorkflowDraft")).toHaveLength(0);
+    await user.click(await screen.findByRole("button", { name: /Inspecter le reçu/i }));
+    expect(await screen.findByRole("button", { name: /Dates · Boucle/ })).toBeVisible();
+    expect(transport.commands("DraftWorkflowFromIntent")).toHaveLength(1);
+    expect(transport.queries("GetWorkflowDraft")[0]?.request).toMatchObject({
+      project_id: projectId,
+      payload: { draft_id: submittedDraftId },
+    });
+  });
+});

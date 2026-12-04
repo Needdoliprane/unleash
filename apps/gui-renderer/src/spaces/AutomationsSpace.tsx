@@ -2,14 +2,14 @@
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import { Button } from "react-aria-components";
-import {
-  MAX_CSV_EDITOR_ROWS,
-  buildSchemaFromTable,
-  parseCsvSchemaJson,
-  parseCsvText,
-  serializeCsvTable,
-  validateCsvTable,
-} from "../ipc/csvEditor";
+import { useWorkflowCommand } from "../components/workflows/useWorkflowCommand";
+import { SmartField } from "../components/SmartField";
+import { WorkflowGraph } from "../components/workflows/WorkflowGraph";
+import { WorkflowStartChoices } from "../components/workflows/WorkflowStartChoices";
+import { setupWorkflowGraph } from "../components/workflows/workflowGraphModel";
+import { profilePage } from "../ipc/providerProfileViews";
+import { AutomationDataTools } from "../components/workflows/AutomationDataTools";
+import { modeBadge } from "../components/workflows/automationLabels";
 import {
   clearLastGuidedDraftId,
   getLastGuidedDraftId,
@@ -29,6 +29,7 @@ import {
   QueryStateView,
   asOptionalRecord,
   asRecord,
+  decodeProjectList,
   decodeRecordList,
   extractErrorDetails,
   formatEnumLabel,
@@ -37,7 +38,6 @@ import {
   readOptionalNumber,
   readOptionalString,
   readString,
-  useSpaceCommand,
 } from "./shared";
 
 export type GuidedResumeTarget = {
@@ -57,14 +57,8 @@ type TemplateRow = {
   readonly label: string;
   readonly summary: string;
   readonly prerequisites: readonly string[];
+  readonly requiredSources: readonly string[];
   readonly recommended: boolean;
-};
-
-type AutomationRow = {
-  readonly id: string;
-  readonly version: number;
-  readonly mode: string | null;
-  readonly status: string;
 };
 
 type SetupPreviewState =
@@ -87,57 +81,6 @@ type ValidationReportSummary = {
   readonly diagnostics: readonly ValidationDiagnosticItem[];
   readonly missingPrerequisites: readonly string[];
 };
-
-type CsvRevisionView = {
-  readonly dataRevisionId: string;
-  readonly sourceBindingId: string;
-  readonly parentDataRevisionId: string | null;
-  readonly correctionProvenanceRef: string | null;
-  readonly rowCount: number;
-  readonly contentHash: string;
-  readonly validationReportId: string | null;
-};
-
-type AutomationEvaluationView = {
-  readonly evaluationId: string;
-  readonly state: string;
-  readonly targetCategory: string;
-  readonly dataRevisionId: string | null;
-  readonly modelDispatchCount: number;
-  readonly modelDeniedAttemptCount: number;
-  readonly evaluationRunId: string | null;
-  readonly limitations: readonly string[];
-};
-
-function decodeCsvRevisionView(value: unknown): CsvRevisionView {
-  const rec = asRecord(value);
-  return {
-    dataRevisionId: readString(rec, "data_revision_id", ""),
-    sourceBindingId: readString(rec, "source_binding_id", ""),
-    parentDataRevisionId: readOptionalString(rec, "parent_data_revision_id"),
-    correctionProvenanceRef: readOptionalString(rec, "correction_provenance_ref"),
-    rowCount: readNumber(rec, "row_count", 0),
-    contentHash: readString(rec, "content_hash", ""),
-    validationReportId: readOptionalString(rec, "validation_report_id"),
-  };
-}
-
-function decodeAutomationEvaluationView(value: unknown): AutomationEvaluationView {
-  const rec = asRecord(value);
-  const limitations = Array.isArray(rec.limitations)
-    ? rec.limitations.filter((item): item is string => typeof item === "string" && item.length > 0)
-    : [];
-  return {
-    evaluationId: readString(rec, "evaluation_id", ""),
-    state: readString(rec, "state", "inconclusive"),
-    targetCategory: readString(rec, "target_category", "fixture"),
-    dataRevisionId: readOptionalString(rec, "data_revision_id"),
-    modelDispatchCount: readNumber(rec, "model_dispatch_count", 0),
-    modelDeniedAttemptCount: readNumber(rec, "model_denied_attempt_count", 0),
-    evaluationRunId: readOptionalString(rec, "evaluation_run_id"),
-    limitations,
-  };
-}
 
 type GuidedDraftLifecycleState = "uncreated" | "draft" | "applied";
 
@@ -186,6 +129,17 @@ const Q20_TEMPLATE_META: Readonly<
   },
 };
 
+const prerequisiteLabels = new Map([
+  ["registered_repository", "Dépôt Git enregistré"],
+  ["active_provider_profile", "Profil de modèle actif"],
+  ["browser_runtime", "Navigateur configuré"],
+  ["published_workflow", "Workflow publié"],
+]);
+
+function prerequisiteLabel(reference: string) {
+  return prerequisiteLabels.get(reference) ?? formatEnumLabel(reference);
+}
+
 function decodeTemplates(value: unknown): TemplateRow[] {
   const rows = decodeRecordList(value, ["templates", "items"]);
   return rows.map((row) => {
@@ -204,53 +158,12 @@ function decodeTemplates(value: unknown): TemplateRow[] {
       mode,
       status: readString(row, "status", "ready"),
       label: readOptionalString(row, "label") ?? meta?.label ?? id,
-      summary: readOptionalString(row, "description") ?? meta?.summary ?? "Template guidé Q-20",
+      summary: meta?.summary ?? readOptionalString(row, "description") ?? "Préparation guidée",
       prerequisites,
+      requiredSources: readStringArray(row, "required_sources"),
       recommended: row.recommended === true || meta?.recommended === true,
     };
   });
-}
-
-function decodeAutomations(value: unknown): AutomationRow[] {
-  const rows = decodeRecordList(value, ["automations", "items"]);
-  return rows.map((row) => {
-    const id = readOptionalString(row, "automation_id") ?? readOptionalString(row, "id");
-    if (!id) {
-      throw new Error("automation_id absent");
-    }
-    const mode = readOptionalString(row, "mode") ?? readOptionalString(row, "model_policy");
-    return {
-      id,
-      version: readNumber(row, "version", 1),
-      mode,
-      status: readString(row, "status", "draft"),
-    };
-  });
-}
-
-function modeBadge(mode: string | null): { label: string; className: string } {
-  if (mode === "forbidden" || mode === "replay_forbidden") {
-    return {
-      label: "Sans modèle · replay déterministe",
-      className: "badge badge-success",
-    };
-  }
-  if (mode === "allowed_bounded" || mode === "supervised") {
-    return {
-      label: "Supervision par blocs · allowed_bounded",
-      className: "badge badge-attention",
-    };
-  }
-  if (mode === "dev_workflow" || mode === "development") {
-    return {
-      label: "Workflow de développement · dépôt enregistré requis",
-      className: "badge",
-    };
-  }
-  return {
-    label: mode ? `Mode non qualifié : ${mode}` : "Politique modèle non renseignée",
-    className: "badge badge-unknown",
-  };
 }
 
 function splitNonEmptyLines(raw: string): string[] {
@@ -494,6 +407,17 @@ function decodeGuidedValidationResult(
   };
 }
 
+function decodeSourceOptions(value: unknown) {
+  const sources = decodeProjectList([value])[0]?.sources ?? [];
+  return sources
+    .filter((source) => Boolean(source.pathOrUri.trim()))
+    .map((source) => ({
+      value: source.pathOrUri,
+      label: source.label || source.pathOrUri,
+      keywords: [source.pathOrUri],
+    }));
+}
+
 export function AutomationsSpace({
   transport,
   projectId = null,
@@ -505,6 +429,7 @@ export function AutomationsSpace({
   onApplied,
   onDraftChanged,
   onNavigateWorkflows,
+  onDescribeWorkflow,
 }: {
   transport: TransportAdapter;
   projectId?: string | null;
@@ -516,58 +441,32 @@ export function AutomationsSpace({
   onApplied?: (receipt: CommandReceipt) => void;
   onDraftChanged?: () => void;
   onNavigateWorkflows?: () => void;
+  onDescribeWorkflow?: () => void;
 }) {
   const headingId = useId();
   const internalHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const headingElRef = externalHeadingRef ?? internalHeadingRef;
+  const templateStepRef = useRef<HTMLFieldSetElement>(null);
 
   const [attempt, setAttempt] = useState(0);
+  const proofVersion = useRef(0);
+  const scopeRef = useRef(projectId);
+  scopeRef.current = projectId;
   const [step, setStep] = useState<StepNumber>(1);
-  const [selectedTemplate, setSelectedTemplate] = useState("template.reconcile-csv");
+  const [templateChoice, setSelectedTemplate] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [goalText, setGoalText] = useState("Rapprocher deux fichiers CSV sans appel modèle");
   const [completionCriteriaText, setCompletionCriteriaText] = useState(
     "Écarts rapprochés sans anomalie bloquante",
   );
   const [sourcesText, setSourcesText] = useState("");
+  const [pickedSource, setPickedSource] = useState("");
+  const [templateSearch, setTemplateSearch] = useState("");
   const [parametersJson, setParametersJson] = useState("{}");
   const [policyMode, setPolicyMode] = useState<GuidedPolicyModeChoice>("");
   const [providerProfileRef, setProviderProfileRef] = useState("");
   const [budgetMicrosText, setBudgetMicrosText] = useState("");
   const [policyRefsText, setPolicyRefsText] = useState("");
-
-  const [csvPath, setCsvPath] = useState("data/input.csv");
-  const [csvContent, setCsvContent] = useState("id,qty,currency\nrow-1,2,EUR\n");
-  const [csvParserProfile, setCsvParserProfile] = useState<"rfc4180" | "csv_semicolon">("rfc4180");
-  const [csvMaxRowsText, setCsvMaxRowsText] = useState("1000");
-  const [csvSchemaJson, setCsvSchemaJson] = useState(
-    JSON.stringify(
-      {
-        columns: [
-          { name: "id", column_type: "identifier_string", required: true, unique: true },
-          { name: "qty", column_type: "positive_quantity", required: true, unique: false },
-          { name: "currency", column_type: "currency_code", required: false, unique: false },
-        ],
-        row_id_column: "id",
-      },
-      null,
-      2,
-    ),
-  );
-  const [dataRevisionId, setDataRevisionId] = useState("");
-  const [parentDataRevisionId, setParentDataRevisionId] = useState("");
-  const [sourceBindingId, setSourceBindingId] = useState("");
-  const [correctionProvenance, setCorrectionProvenance] = useState("gui:csv-editor");
-  const [csvRevisionView, setCsvRevisionView] = useState<CsvRevisionView | null>(null);
-  const [csvRevisionQueryError, setCsvRevisionQueryError] = useState<string | null>(null);
-  const [evalTarget, setEvalTarget] = useState<"fixture" | "test_service" | "live">("fixture");
-  const [confirmRealTarget, setConfirmRealTarget] = useState(false);
-  const [automationEntryId, setAutomationEntryId] = useState("auto.sample");
-  const [automationDraftId, setAutomationDraftId] = useState<string | null>(null);
-  const [automationDraftRev, setAutomationDraftRev] = useState(0);
-  const [automationVersionId, setAutomationVersionId] = useState("");
-  const [evaluationView, setEvaluationView] = useState<AutomationEvaluationView | null>(null);
-  const [evaluationQueryError, setEvaluationQueryError] = useState<string | null>(null);
 
   const [draftId, setDraftId] = useState(() => newUuid());
   const activeDraftIdRef = useRef(draftId);
@@ -600,13 +499,12 @@ export function AutomationsSpace({
     decodeTemplates,
     attempt,
   );
-  const automationsRead = useIpcRead(
-    transport,
-    "SearchAutomations",
-    queryRequest,
-    decodeAutomations,
-    attempt,
-  );
+  const availableTemplates =
+    templatesRead.state === "ready" ? templatesRead.data : templatesRead.previousData;
+  const defaultTemplate =
+    availableTemplates?.find((tpl) => tpl.recommended) ?? availableTemplates?.[0];
+  const selectedTemplate = templateChoice ?? defaultTemplate?.id ?? "template.reconcile-csv";
+  const selectedTemplateRow = availableTemplates?.find((tpl) => tpl.id === selectedTemplate);
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
@@ -629,6 +527,7 @@ export function AutomationsSpace({
       const proofsVerified = verifiedValidation?.status === "valid" && snap.validationId !== null;
       const retainedValidationId = proofsVerified ? snap.validationId : null;
       const retainedPreviewDigest = proofsVerified ? snap.previewDigest : null;
+      ++proofVersion.current;
       activeDraftIdRef.current = snap.draftId;
       setDraftId(snap.draftId);
       setSelectedTemplate(snap.templateId);
@@ -664,6 +563,7 @@ export function AutomationsSpace({
       activeDraftIdRef.current = targetDraftId;
       const cached = loadGuidedDraftSnapshot(transport, targetDraftId);
       if (switchingDraft) {
+        ++proofVersion.current;
         setValidationId(null);
         setValidationReport(null);
         setValidationQueryError(null);
@@ -949,13 +849,15 @@ export function AutomationsSpace({
     ],
   );
 
-  const cmd = useSpaceCommand(
+  const cmd = useWorkflowCommand(
+    projectId,
     transport,
     (operation, receipt) => {
       if (!isSuccessReceiptState(receipt.state)) {
         return;
       }
       if (operation === "CreateGuidedSetupDraft") {
+        ++proofVersion.current;
         const nextRev = receipt.new_revision > 0 ? receipt.new_revision : 1;
         const targetId = receipt.aggregate_id || draftId;
         setDraftId(targetId);
@@ -975,6 +877,7 @@ export function AutomationsSpace({
         setLastSavedSnapshot(snap);
         onDraftChanged?.();
       } else if (operation === "SaveGuidedSetupDraft") {
+        ++proofVersion.current;
         const nextRev = receipt.new_revision > 0 ? receipt.new_revision : setupDraftRevision + 1;
         setSetupDraftRevision(nextRev);
         setHasUnsavedEdits(false);
@@ -998,6 +901,7 @@ export function AutomationsSpace({
         setStaleRecoveryError(null);
         onDraftChanged?.();
       } else if (operation === "ApplyGuidedSetup") {
+        ++proofVersion.current;
         const nextRev = receipt.new_revision > 0 ? receipt.new_revision : setupDraftRevision;
         if (receipt.new_revision > 0) {
           setSetupDraftRevision(receipt.new_revision);
@@ -1009,65 +913,6 @@ export function AutomationsSpace({
         updateGuidedDraftProofs(transport, draftId, { revision: nextRev, state: "applied" });
         onApplied?.(receipt);
         onDraftChanged?.();
-      } else if (operation === "CreateAutomationDraft" && receipt.aggregate_id) {
-        setAutomationDraftId(receipt.aggregate_id);
-        setAutomationDraftRev(receipt.new_revision > 0 ? receipt.new_revision : 1);
-        setAutomationId(receipt.aggregate_id);
-      } else if (operation === "ImportAutomationData") {
-        const drId = receipt.result_ref?.startsWith("automation-data:")
-          ? receipt.result_ref.slice("automation-data:".length).trim()
-          : "";
-        if (drId) {
-          setDataRevisionId(drId);
-          setParentDataRevisionId(drId);
-          setCsvRevisionQueryError(null);
-          void transport
-            .executeQuery("GetAutomationDataRevision", {
-              project_id: projectId,
-              payload: { data_revision_id: drId },
-            })
-            .then((resp) => {
-              const decoded = decodeCsvRevisionView(resp.result);
-              setCsvRevisionView(decoded);
-              if (decoded.sourceBindingId) {
-                setSourceBindingId(decoded.sourceBindingId);
-              }
-            })
-            .catch((err: unknown) => {
-              setCsvRevisionQueryError(extractErrorDetails(err).message);
-            });
-        }
-      } else if (operation === "ValidateAutomationData" && dataRevisionId) {
-        void transport
-          .executeQuery("GetAutomationDataRevision", {
-            project_id: projectId,
-            payload: { data_revision_id: dataRevisionId },
-          })
-          .then((resp) => {
-            setCsvRevisionView(decodeCsvRevisionView(resp.result));
-            setCsvRevisionQueryError(null);
-          })
-          .catch(() => {
-            // Relecture silencieuse optionnelle
-          });
-      } else if (operation === "EvaluateAutomationDraft") {
-        const evalId = receipt.result_ref?.startsWith("automation-evaluation:")
-          ? receipt.result_ref.slice("automation-evaluation:".length).trim()
-          : "";
-        if (evalId) {
-          setEvaluationQueryError(null);
-          void transport
-            .executeQuery("GetAutomationEvaluation", {
-              project_id: projectId,
-              payload: { evaluation_id: evalId },
-            })
-            .then((resp) => {
-              setEvaluationView(decodeAutomationEvaluationView(resp.result));
-            })
-            .catch((err: unknown) => {
-              setEvaluationQueryError(extractErrorDetails(err).message);
-            });
-        }
       }
       refresh();
     },
@@ -1111,13 +956,54 @@ export function AutomationsSpace({
     },
   );
 
-  const selectedTemplateRow =
-    templatesRead.state === "ready"
-      ? (templatesRead.data.find((tpl) => tpl.id === selectedTemplate) ?? null)
-      : null;
-
+  const sourcesRequest = useMemo<GuiQueryInput | null>(
+    () => (step === 2 && projectId ? { project_id: projectId, payload: {} } : null),
+    [step, projectId],
+  );
+  const projectSources = useIpcRead(transport, "GetProject", sourcesRequest, decodeSourceOptions);
+  const knownSources = projectSources.state === "ready" ? projectSources.data : [];
   const effectiveMode = policyMode || selectedTemplateRow?.mode || null;
   const effectiveModelPolicy = mapModeToModelPolicy(effectiveMode);
+  const profileRequest = useMemo<GuiQueryInput | null>(
+    () =>
+      step === 3 && effectiveModelPolicy === "allowed_bounded"
+        ? { project_id: null, payload: { limit: 50 } }
+        : null,
+    [step, effectiveModelPolicy],
+  );
+  const projectProfileRequest = useMemo<GuiQueryInput | null>(
+    () => (profileRequest && projectId ? { ...profileRequest, project_id: projectId } : null),
+    [profileRequest, projectId],
+  );
+  const personalProfiles = useIpcRead(
+    transport,
+    "ListProviderProfiles",
+    profileRequest,
+    profilePage,
+  );
+  const projectProfiles = useIpcRead(
+    transport,
+    "ListProviderProfiles",
+    projectProfileRequest,
+    profilePage,
+  );
+  const profiles = [
+    ...(projectProfiles.state === "ready" ? projectProfiles.data.profiles : []),
+    ...(personalProfiles.state === "ready" ? personalProfiles.data.profiles : []),
+  ];
+  const profileOptions = Array.from(
+    new Map(
+      profiles.map((profile) => [
+        profile.reference,
+        {
+          value: profile.reference,
+          label: profile.model,
+          description: `${formatEnumLabel(profile.provider)} · ${formatEnumLabel(profile.qualification)} · v${String(profile.version)}`,
+          keywords: [profile.id, profile.reference],
+        },
+      ]),
+    ).values(),
+  );
   const parsedParameters = parseParametersObject(parametersJson);
   const parsedBudget = parseOptionalMicros(budgetMicrosText);
   const formValidationError = !parsedParameters.ok
@@ -1128,6 +1014,7 @@ export function AutomationsSpace({
 
   const invalidateValidationAndPreview = useCallback(
     (markUnsaved: boolean) => {
+      ++proofVersion.current;
       setValidationId(null);
       setValidationReport(null);
       setValidationQueryError(null);
@@ -1144,6 +1031,24 @@ export function AutomationsSpace({
 
   const handleSelectTemplate = useCallback(
     (nextTemplateId: string) => {
+      if (nextTemplateId === selectedTemplate) return;
+      ++proofVersion.current;
+      const previousDefaults = defaultFieldsForTemplate(selectedTemplate);
+      const nextDefaults = defaultFieldsForTemplate(nextTemplateId);
+      const nextTemplate =
+        templatesRead.state === "ready"
+          ? templatesRead.data.find((tpl) => tpl.id === nextTemplateId)
+          : undefined;
+      setGoalText((value) =>
+        value === previousDefaults.goalText || !value.trim()
+          ? nextDefaults.goalText || nextTemplate?.label || ""
+          : value,
+      );
+      setCompletionCriteriaText((value) =>
+        value === previousDefaults.completionCriteriaText
+          ? nextDefaults.completionCriteriaText
+          : value,
+      );
       setSelectedTemplate(nextTemplateId);
       if (draftState !== "uncreated" || setupDraftRevision > 0) {
         setDraftId(newUuid());
@@ -1162,7 +1067,7 @@ export function AutomationsSpace({
       setReceiptRejection(null);
       setStaleRecoveryError(null);
     },
-    [draftState, setupDraftRevision],
+    [draftState, setupDraftRevision, selectedTemplate, templatesRead],
   );
 
   const buildDraftPayload = useCallback(
@@ -1263,6 +1168,11 @@ export function AutomationsSpace({
       targetDraftId: string,
       expectedRevision: number,
     ): Promise<{ validationId: string; effectiveRevision: number } | null> => {
+      const proofRequest = ++proofVersion.current;
+      const current = () =>
+        proofRequest === proofVersion.current &&
+        scopeRef.current === projectId &&
+        activeDraftIdRef.current === targetDraftId;
       setValidationQueryError(null);
       setReceiptRejection(null);
       const receipt = await cmd.submitReceipt("ValidateGuidedSetup", {
@@ -1274,7 +1184,7 @@ export function AutomationsSpace({
           template_id: selectedTemplate,
         },
       });
-      if (!receipt) {
+      if (!receipt || !current()) {
         return null;
       }
       const effectiveRev = receipt.new_revision > 0 ? receipt.new_revision : expectedRevision;
@@ -1292,7 +1202,15 @@ export function AutomationsSpace({
           project_id: projectId,
           payload: valQueryPayload,
         });
-        const decoded = decodeGuidedValidationResult(valResponse.result, receiptValId);
+        if (!current()) return null;
+        const result = asRecord(valResponse.result);
+        const decoded = decodeGuidedValidationResult(result, receiptValId);
+        if (
+          (typeof result.draft_id === "string" && result.draft_id !== targetDraftId) ||
+          (decoded.draftRevision !== null && decoded.draftRevision !== effectiveRev)
+        ) {
+          throw new Error("La validation relue ne correspond pas à cette révision.");
+        }
         if (decoded.contentHash) {
           setDraftContentHash(decoded.contentHash);
         }
@@ -1312,6 +1230,7 @@ export function AutomationsSpace({
         updateGuidedDraftProofs(transport, targetDraftId, { validationId: null });
         return null;
       } catch (error) {
+        if (!current()) return null;
         const details = extractErrorDetails(error);
         setValidationId(null);
         setValidationReport(null);
@@ -1334,6 +1253,11 @@ export function AutomationsSpace({
     ): Promise<string | null> => {
       const targetDraftId = overrideDraftId ?? draftId;
       const targetRevision = overrideDraftRevision ?? setupDraftRevision;
+      const proofRequest = ++proofVersion.current;
+      const current = () =>
+        proofRequest === proofVersion.current &&
+        scopeRef.current === projectId &&
+        activeDraftIdRef.current === targetDraftId;
       setSetupPreview({ status: "loading" });
       try {
         const queryPayload: Record<string, unknown> = {
@@ -1347,13 +1271,19 @@ export function AutomationsSpace({
           project_id: projectId,
           payload: queryPayload,
         });
+        if (!current()) return null;
         const data = asRecord(response.result);
+        const revFromPreview = extractPreviewRevision(data);
+        if (
+          (typeof data.draft_id === "string" && data.draft_id !== targetDraftId) ||
+          (typeof data.template_id === "string" &&
+            stripTemplateVersion(data.template_id) !== selectedTemplate) ||
+          (targetRevision > 0 && revFromPreview !== null && revFromPreview !== targetRevision)
+        ) {
+          throw new Error("L’aperçu relu ne correspond pas à cette préparation.");
+        }
         setSetupPreview({ status: "ready", data });
         const digest = readOptionalString(data, "preview_digest");
-        const revFromPreview = extractPreviewRevision(data);
-        if (revFromPreview !== null && revFromPreview > 0) {
-          setSetupDraftRevision(revFromPreview);
-        }
         if (
           allowStoreDigest &&
           targetRevision > 0 &&
@@ -1369,6 +1299,7 @@ export function AutomationsSpace({
         }
         return digest;
       } catch (error) {
+        if (!current()) return null;
         const details = extractErrorDetails(error);
         setSetupPreview({
           status: "error",
@@ -1559,6 +1490,7 @@ export function AutomationsSpace({
   ]);
 
   const handleResetNewDraft = useCallback(() => {
+    ++proofVersion.current;
     clearLastGuidedDraftId(transport, projectId);
     setDraftId(newUuid());
     setSetupDraftRevision(0);
@@ -1579,146 +1511,62 @@ export function AutomationsSpace({
     setStep(1);
   }, [projectId, transport]);
 
-  const isRealEvalTarget = evalTarget === "live" || evalTarget === "test_service";
   const isValidationPassing = validationReport?.status === "valid" && validationQueryError === null;
-  const canSaveDraft = draftState === "draft" && setupDraftRevision > 0 && !formValidationError;
+  const commandBusy =
+    cmd.state.kind === "submitting" ||
+    cmd.state.kind === "outcome_unknown" ||
+    cmd.state.kind === "stale_lineage" ||
+    cmd.state.kind === "retryable";
+  const canSaveDraft =
+    draftState === "draft" && setupDraftRevision > 0 && !formValidationError && !commandBusy;
   const canValidate =
-    draftState === "draft" && setupDraftRevision > 0 && !hasUnsavedEdits && !formValidationError;
+    draftState === "draft" &&
+    setupDraftRevision > 0 &&
+    !hasUnsavedEdits &&
+    !formValidationError &&
+    !commandBusy;
   const canApply =
     draftState === "draft" &&
     setupDraftRevision > 0 &&
     !hasUnsavedEdits &&
+    !commandBusy &&
     !formValidationError &&
     validationId !== null &&
     isValidationPassing &&
     previewDigest !== null;
 
   const previewData = setupPreview.status === "ready" ? setupPreview.data : null;
-  const plannedEffects = previewData ? readStringArray(previewData, "planned_effects") : [];
-  const previewUncertainties = previewData ? readStringArray(previewData, "uncertainties") : [];
-
-  const csvSeparator = csvParserProfile === "csv_semicolon" ? ";" : ",";
-  const parsedCsvSchema = useMemo(() => {
-    try {
-      return { ok: true as const, schema: parseCsvSchemaJson(csvSchemaJson), error: null };
-    } catch (err) {
-      return { ok: false as const, schema: null, error: extractErrorDetails(err).message };
-    }
-  }, [csvSchemaJson]);
-
-  const parsedCsv = useMemo(() => {
-    try {
-      return {
-        ok: true as const,
-        table: parseCsvText(csvContent, csvSeparator),
-        error: null,
-      };
-    } catch (err) {
-      return { ok: false as const, table: null, error: extractErrorDetails(err).message };
-    }
-  }, [csvContent, csvSeparator]);
-
-  const parsedCsvMaxRows = useMemo<{
-    ok: boolean;
-    value: number | null;
-    error: string | null;
-  }>(() => {
-    const trimmed = csvMaxRowsText.trim();
-    if (!trimmed) {
-      return { ok: true, value: parsedCsvSchema.schema?.max_rows ?? null, error: null };
-    }
-    if (!/^-?\d+$/.test(trimmed)) {
-      return {
-        ok: false,
-        value: null,
-        error: "max_rows doit être un entier >= 1 (et <= 10000).",
-      };
-    }
-    const num = Number.parseInt(trimmed, 10);
-    if (!Number.isSafeInteger(num) || num < 1 || num > MAX_CSV_EDITOR_ROWS) {
-      return {
-        ok: false,
-        value: null,
-        error: `max_rows doit être un entier >= 1 (et <= ${String(MAX_CSV_EDITOR_ROWS)}).`,
-      };
-    }
-    return { ok: true, value: num, error: null };
-  }, [csvMaxRowsText, parsedCsvSchema.schema?.max_rows]);
-
-  const csvIssues = useMemo(() => {
-    if (!parsedCsv.ok) {
-      return [];
-    }
-    if (!parsedCsvMaxRows.ok) {
-      return [
-        {
-          rowIndex: -1,
-          colIndex: -1,
-          columnName: "max_rows",
-          value: csvMaxRowsText,
-          reason: parsedCsvMaxRows.error ?? "max_rows invalide.",
-        },
-        ...validateCsvTable(parsedCsv.table, parsedCsvSchema.schema, null),
-      ];
-    }
-    return validateCsvTable(parsedCsv.table, parsedCsvSchema.schema, parsedCsvMaxRows.value);
-  }, [
-    csvMaxRowsText,
-    parsedCsv,
-    parsedCsvMaxRows.error,
-    parsedCsvMaxRows.ok,
-    parsedCsvMaxRows.value,
-    parsedCsvSchema.schema,
-  ]);
-
-  const csvIssueByCell = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const issue of csvIssues) {
-      map.set(`${String(issue.rowIndex)}:${String(issue.colIndex)}`, issue.reason);
-    }
-    return map;
-  }, [csvIssues]);
-
-  const updateCsvCell = useCallback(
-    (rowIdx: number, colIdx: number, nextValue: string) => {
-      if (!parsedCsv.ok) {
-        return;
+  const plannedEffects = previewData
+    ? [
+        ...readStringArray(previewData, "potential_effects"),
+        ...readStringArray(previewData, "planned_effects"),
+      ]
+    : [];
+  const previewUncertainties = previewData
+    ? [
+        ...readStringArray(previewData, "unknown_or_stale_items"),
+        ...readStringArray(previewData, "missing_permissions"),
+        ...readStringArray(previewData, "uncertainties"),
+      ]
+    : [];
+  const guidedGraph = selectedTemplateRow ? (
+    <WorkflowGraph
+      title={previewData ? "Étapes de la préparation" : "Sources et modèle choisis"}
+      description={
+        previewData
+          ? "Étapes annoncées par le daemon dans l’aperçu."
+          : "Suivez la sélection des données à mesure que vous les ajoutez."
       }
-      const nextRows = parsedCsv.table.rows.map((row, rIdx) =>
-        rIdx === rowIdx ? row.map((cell, cIdx) => (cIdx === colIdx ? nextValue : cell)) : row,
-      );
-      setCsvContent(
-        serializeCsvTable({ headers: parsedCsv.table.headers, rows: nextRows }, csvSeparator),
-      );
-    },
-    [csvSeparator, parsedCsv],
-  );
-
-  const addCsvRow = useCallback(() => {
-    if (!parsedCsv.ok) {
-      return;
-    }
-    const blankRow = parsedCsv.table.headers.map(() => "");
-    setCsvContent(
-      serializeCsvTable(
-        { headers: parsedCsv.table.headers, rows: [...parsedCsv.table.rows, blankRow] },
-        csvSeparator,
-      ),
-    );
-  }, [csvSeparator, parsedCsv]);
-
-  const removeCsvRow = useCallback(
-    (rowIdx: number) => {
-      if (!parsedCsv.ok) {
-        return;
-      }
-      const nextRows = parsedCsv.table.rows.filter((_, idx) => idx !== rowIdx);
-      setCsvContent(
-        serializeCsvTable({ headers: parsedCsv.table.headers, rows: nextRows }, csvSeparator),
-      );
-    },
-    [csvSeparator, parsedCsv],
-  );
+      graph={setupWorkflowGraph(
+        selectedTemplateRow.label,
+        goalText,
+        previewData && Array.isArray(previewData.selected_sources)
+          ? readStringArray(previewData, "selected_sources")
+          : splitNonEmptyLines(sourcesText),
+        previewData ? readStringArray(previewData, "steps") : [],
+      )}
+    />
+  ) : null;
 
   const visiblePreviewPanel =
     setupPreview.status !== "idle" || step >= 4 ? (
@@ -1735,10 +1583,7 @@ export function AutomationsSpace({
         ) : null}
         {setupPreview.status === "ready" ? (
           <div className="space-receipt-card">
-            <strong>Synthèse de l&apos;aperçu (aucun effet lancé)</strong>
-            {previewDigest ? (
-              <div className="mono space-muted space-mt-1">Empreinte : {previewDigest}</div>
-            ) : null}
+            <strong>Aperçu de la préparation</strong>
             {plannedEffects.length > 0 ? (
               <ul className="space-list space-mt-1">
                 {plannedEffects.map((effect, idx) => (
@@ -1751,6 +1596,7 @@ export function AutomationsSpace({
                 Incertitudes : {previewUncertainties.join(" · ")}
               </p>
             ) : null}
+            {guidedGraph}
           </div>
         ) : null}
       </div>
@@ -1833,606 +1679,6 @@ export function AutomationsSpace({
     </details>
   );
 
-  const canImportInlineCsv = Boolean(
-    projectId &&
-    parsedCsv.ok &&
-    parsedCsvSchema.ok &&
-    parsedCsvMaxRows.ok &&
-    csvIssues.length === 0 &&
-    csvContent.trim().length > 0,
-  );
-  const canValidateCsvRevision = Boolean(
-    projectId &&
-    dataRevisionId.trim().length > 0 &&
-    (automationVersionId.trim().length > 0 || automationId),
-  );
-  const evalAggregateTarget = automationDraftId ?? automationId ?? draftId;
-  const evalExpectedRev = automationDraftId ? automationDraftRev : 1;
-
-  const f019Section = (
-    <section className="space-subcard" aria-label="Automatisations, données CSV et supervision">
-      <h3>Automatisations, données CSV &amp; évaluation</h3>
-      <QueryStateView
-        reading={automationsRead}
-        emptyCheck={(items) => items.length === 0}
-        emptyLabel="Aucune automatisation enregistrée dans ce scope."
-        onRetry={refresh}
-      >
-        {(automations) => (
-          <ul className="space-list">
-            {automations.map((item) => {
-              const badge = modeBadge(item.mode);
-              return (
-                <li
-                  key={`${item.id}-${String(item.version)}`}
-                  className="space-list-row"
-                  data-selected={automationId === item.id}
-                >
-                  <div className="space-row-main">
-                    <strong className="mono">
-                      {item.id} v{String(item.version)}
-                    </strong>
-                    <span className={badge.className}>{badge.label}</span>
-                  </div>
-                  <div className="header-meta">
-                    <span className="badge">{formatEnumLabel(item.status)}</span>
-                    <Button
-                      className="control-button"
-                      onPress={() => {
-                        setAutomationId(item.id);
-                        setAutomationVersionId(item.id);
-                      }}
-                    >
-                      Sélectionner
-                    </Button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </QueryStateView>
-
-      <div className="space-receipt-card space-mt-3" data-testid="csv-interactive-editor">
-        <h4>Éditeur CSV intégré &amp; correction hors-ligne (sans appel modèle)</h4>
-        <p className="space-muted">
-          Modifiez directement les cellules en anomalie (ex. quantité négative) puis enregistrez une
-          nouvelle révision immuable de données CSV.
-        </p>
-
-        <div className="space-form-grid space-mt-2">
-          <label className="space-field">
-            <span>Charger un fichier CSV local</span>
-            <input
-              type="file"
-              accept=".csv,text/csv"
-              className="control-input"
-              onChange={(e) => {
-                const file = e.currentTarget.files?.[0];
-                if (!file) {
-                  return;
-                }
-                void file.text().then((text) => {
-                  setCsvContent(text);
-                });
-              }}
-            />
-          </label>
-          <label className="space-field">
-            <span>Profil d&apos;analyse CSV</span>
-            <select
-              className="control-input"
-              value={csvParserProfile}
-              onChange={(e) => {
-                const v = e.currentTarget.value;
-                if (v === "rfc4180" || v === "csv_semicolon") {
-                  setCsvParserProfile(v);
-                }
-              }}
-            >
-              <option value="rfc4180">RFC 4180 (virgule)</option>
-              <option value="csv_semicolon">CSV point-virgule (;)</option>
-            </select>
-          </label>
-          <label className="space-field">
-            <span>Provenance de correction</span>
-            <input
-              className="control-input mono"
-              value={correctionProvenance}
-              onChange={(e) => {
-                setCorrectionProvenance(e.currentTarget.value);
-              }}
-            />
-          </label>
-          <label className="space-field">
-            <span>Limite de lignes CSV (max_rows &gt;= 1)</span>
-            <input
-              type="number"
-              min={1}
-              max={MAX_CSV_EDITOR_ROWS}
-              aria-label="Limite de lignes CSV (max_rows)"
-              className="control-input mono"
-              value={csvMaxRowsText}
-              onChange={(e) => {
-                setCsvMaxRowsText(e.currentTarget.value);
-              }}
-            />
-          </label>
-        </div>
-
-        <label className="space-field space-mt-2">
-          <span>Contenu CSV à éditer</span>
-          <textarea
-            className="control-input mono"
-            rows={4}
-            value={csvContent}
-            onChange={(e) => {
-              setCsvContent(e.currentTarget.value);
-            }}
-          />
-        </label>
-
-        {!parsedCsv.ok ? (
-          <div
-            className="space-error-box space-mt-2"
-            role="alert"
-            data-testid="csv-validation-issues"
-          >
-            <span>Erreur de syntaxe CSV : {parsedCsv.error}</span>
-          </div>
-        ) : !parsedCsvSchema.ok ? (
-          <div
-            className="space-error-box space-mt-2"
-            role="alert"
-            data-testid="csv-validation-issues"
-          >
-            <span>Schéma CSV invalide : {parsedCsvSchema.error}</span>
-          </div>
-        ) : (
-          <>
-            {csvIssues.length > 0 ? (
-              <div
-                className="space-error-box space-mt-2"
-                role="alert"
-                data-testid="csv-validation-issues"
-              >
-                <div>
-                  <strong>{String(csvIssues.length)} anomalie(s) CSV détectée(s) :</strong>
-                  <ul className="space-list space-mt-1">
-                    {csvIssues.map((issue, idx) => (
-                      <li
-                        key={`${String(issue.rowIndex)}-${String(issue.colIndex)}-${String(idx)}`}
-                      >
-                        {issue.rowIndex >= 0 ? (
-                          <>
-                            Ligne {String(issue.rowIndex + 1)}, colonne{" "}
-                            <code>{issue.columnName}</code> : {issue.reason}
-                          </>
-                        ) : (
-                          <>
-                            En-tête / schéma (<code>{issue.columnName}</code>) : {issue.reason}
-                          </>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-            ) : (
-              <p className="badge badge-success space-mt-2" role="status">
-                Tableau CSV conforme ({String(parsedCsv.table.rows.length)} ligne(s))
-              </p>
-            )}
-
-            <div className="csv-grid-wrap space-mt-2">
-              <table className="csv-grid-table" aria-label="Tableau interactif des lignes CSV">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    {parsedCsv.table.headers.map((header, colIdx) => (
-                      <th key={`${header}-${String(colIdx)}`}>{header}</th>
-                    ))}
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {parsedCsv.table.rows.map((row, rowIdx) => (
-                    <tr key={rowIdx}>
-                      <td className="mono">{String(rowIdx + 1)}</td>
-                      {parsedCsv.table.headers.map((header, colIdx) => {
-                        const cellError = csvIssueByCell.get(`${String(rowIdx)}:${String(colIdx)}`);
-                        return (
-                          <td key={`${header}-${String(colIdx)}`}>
-                            <input
-                              aria-label={`Cellule L${String(rowIdx + 1)} ${header}`}
-                              className={`control-input mono csv-grid-input${
-                                cellError ? " csv-grid-cell-invalid" : ""
-                              }`}
-                              aria-invalid={cellError ? "true" : undefined}
-                              title={cellError}
-                              value={row[colIdx] ?? ""}
-                              onChange={(e) => {
-                                updateCsvCell(rowIdx, colIdx, e.currentTarget.value);
-                              }}
-                            />
-                          </td>
-                        );
-                      })}
-                      <td>
-                        <Button
-                          className="control-button"
-                          onPress={() => {
-                            removeCsvRow(rowIdx);
-                          }}
-                        >
-                          Retirer
-                        </Button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="space-actions space-mt-2">
-              <Button className="control-button" onPress={addCsvRow}>
-                Ajouter une ligne CSV
-              </Button>
-              <Button
-                className="control-button"
-                onPress={() => {
-                  setCsvSchemaJson(JSON.stringify(buildSchemaFromTable(parsedCsv.table), null, 2));
-                }}
-              >
-                Déduire schéma des colonnes
-              </Button>
-              <Button
-                className="control-button control-button-primary"
-                isDisabled={!canImportInlineCsv}
-                onPress={() => {
-                  if (!projectId || !canImportInlineCsv) {
-                    return;
-                  }
-                  const importPayload: Record<string, unknown> = {
-                    source: { kind: "client_upload_inline", csv_utf8: csvContent },
-                    parser_profile: csvParserProfile,
-                  };
-                  if (parsedCsvMaxRows.ok && parsedCsvMaxRows.value !== null) {
-                    importPayload.max_rows = parsedCsvMaxRows.value;
-                  }
-                  if (csvSchemaJson.trim()) {
-                    importPayload.schema_ref = csvSchemaJson.trim();
-                  }
-                  if (sourceBindingId.trim()) {
-                    importPayload.source_binding_id = sourceBindingId.trim();
-                  }
-                  if (parentDataRevisionId.trim()) {
-                    importPayload.parent_data_revision_ref = parentDataRevisionId.trim();
-                  }
-                  if (correctionProvenance.trim()) {
-                    importPayload.correction_provenance_ref = correctionProvenance.trim();
-                  }
-                  void cmd.submit("ImportAutomationData", {
-                    projectId,
-                    aggregateId: newUuid(),
-                    expectedRevision: 0,
-                    payload: importPayload,
-                  });
-                }}
-              >
-                Enregistrer révision CSV corrigée
-              </Button>
-            </div>
-          </>
-        )}
-
-        <details className="q20-tech-details space-mt-2">
-          <summary>Options avancées schéma, liaison &amp; lignée CSV</summary>
-          <div className="space-form-grid space-mt-2">
-            <label className="space-field">
-              <span>Schéma JSON des colonnes (schema_ref)</span>
-              <textarea
-                className="control-input mono"
-                rows={4}
-                value={csvSchemaJson}
-                onChange={(e) => {
-                  setCsvSchemaJson(e.currentTarget.value);
-                }}
-              />
-            </label>
-            <label className="space-field">
-              <span>Liaison source (source_binding_id)</span>
-              <input
-                className="control-input mono"
-                value={sourceBindingId}
-                onChange={(e) => {
-                  setSourceBindingId(e.currentTarget.value);
-                }}
-              />
-            </label>
-            <label className="space-field">
-              <span>Révision parente (parent_data_revision_ref)</span>
-              <input
-                className="control-input mono"
-                value={parentDataRevisionId}
-                onChange={(e) => {
-                  setParentDataRevisionId(e.currentTarget.value);
-                }}
-              />
-            </label>
-            <label className="space-field">
-              <span>Révision de données active (data_revision_id)</span>
-              <input
-                className="control-input mono"
-                value={dataRevisionId}
-                onChange={(e) => {
-                  setDataRevisionId(e.currentTarget.value);
-                }}
-              />
-            </label>
-          </div>
-        </details>
-
-        {csvRevisionQueryError ? (
-          <p className="badge badge-danger space-mt-2" role="alert">
-            Lecture révision CSV impossible : {csvRevisionQueryError}
-          </p>
-        ) : null}
-        {csvRevisionView ? (
-          <div
-            className="space-receipt-card space-mt-2"
-            role="status"
-            data-testid="csv-revision-summary"
-          >
-            <strong>
-              Révision de données enregistrée : <code>{csvRevisionView.dataRevisionId}</code>
-            </strong>
-            <div className="mono space-muted">
-              {String(csvRevisionView.rowCount)} ligne(s) · liaison=
-              {csvRevisionView.sourceBindingId}
-              {csvRevisionView.parentDataRevisionId
-                ? ` · parent=${csvRevisionView.parentDataRevisionId}`
-                : ""}
-              {csvRevisionView.correctionProvenanceRef
-                ? ` · provenance=${csvRevisionView.correctionProvenanceRef}`
-                : ""}
-              {csvRevisionView.validationReportId
-                ? ` · rapport=${csvRevisionView.validationReportId}`
-                : ""}
-            </div>
-          </div>
-        ) : null}
-      </div>
-
-      <div className="space-form-grid space-mt-3">
-        <label className="space-field">
-          <span>Source données CSV (chemin relatif projet)</span>
-          <input
-            className="control-input mono"
-            value={csvPath}
-            onChange={(e) => {
-              setCsvPath(e.currentTarget.value);
-            }}
-          />
-        </label>
-        <label className="space-field">
-          <span>Identifiant du brouillon</span>
-          <input
-            className="control-input mono"
-            value={automationEntryId}
-            onChange={(e) => {
-              setAutomationEntryId(e.currentTarget.value);
-            }}
-          />
-        </label>
-        <label className="space-field">
-          <span>Version d&apos;automatisation pour validation CSV</span>
-          <input
-            className="control-input mono"
-            value={automationVersionId}
-            placeholder={automationId ?? "ex : auto-reconcile@1"}
-            onChange={(e) => {
-              setAutomationVersionId(e.currentTarget.value);
-            }}
-          />
-        </label>
-        <label className="space-field">
-          <span>Cible d&apos;évaluation</span>
-          <select
-            className="control-input"
-            value={evalTarget}
-            onChange={(e) => {
-              const v = e.currentTarget.value;
-              if (v === "fixture" || v === "test_service" || v === "live") {
-                setEvalTarget(v);
-                setConfirmRealTarget(false);
-              }
-            }}
-          >
-            <option value="fixture">fixture (dry-run déterministe)</option>
-            <option value="test_service">test_service (cible de test réelle)</option>
-            <option value="live">live (effets réels explicites)</option>
-          </select>
-        </label>
-      </div>
-
-      {isRealEvalTarget ? (
-        <div className="space-warning-box space-mt-2" role="alert">
-          <span>
-            Attention : la cible <code>{evalTarget}</code> peut exécuter de véritables effets
-            externes ; elle n&apos;est pas un dry-run sans effet.
-          </span>
-          <label className="space-checkbox">
-            <input
-              type="checkbox"
-              checked={confirmRealTarget}
-              onChange={(e) => {
-                setConfirmRealTarget(e.currentTarget.checked);
-              }}
-            />
-            <span>Confirmer l&apos;évaluation sur cible réelle</span>
-          </label>
-        </div>
-      ) : null}
-
-      <div className="space-actions space-mt-3">
-        <Button
-          className="control-button"
-          isDisabled={!projectId || !csvPath.trim()}
-          onPress={() => {
-            if (!projectId) {
-              return;
-            }
-            void cmd.submit("ImportAutomationData", {
-              projectId,
-              aggregateId: newUuid(),
-              expectedRevision: 0,
-              payload: { source: { kind: "project_file", path: csvPath.trim() } },
-            });
-          }}
-        >
-          Importer données CSV
-        </Button>
-        <Button
-          className="control-button"
-          isDisabled={!projectId || !automationEntryId.trim()}
-          onPress={() => {
-            if (!projectId || !automationEntryId.trim()) {
-              return;
-            }
-            void cmd.submit("CreateAutomationDraft", {
-              projectId,
-              aggregateId: newUuid(),
-              expectedRevision: 0,
-              payload: {
-                entry_id: automationEntryId.trim(),
-                origin_kind: "manual",
-                supported_modes: ["replay"],
-                content: JSON.stringify({
-                  template_id: selectedTemplate,
-                  goal: goalText,
-                  parameters: parsedParameters.ok ? parsedParameters.value : {},
-                }),
-              },
-            });
-          }}
-        >
-          Créer brouillon d&apos;automatisation
-        </Button>
-        <Button
-          className="control-button"
-          isDisabled={!canValidateCsvRevision}
-          onPress={() => {
-            const targetVer = automationVersionId.trim() || automationId;
-            if (!projectId || !dataRevisionId.trim() || !targetVer) {
-              return;
-            }
-            void cmd.submit("ValidateAutomationData", {
-              projectId,
-              aggregateId: newUuid(),
-              expectedRevision: 0,
-              payload: {
-                data_revision_id: dataRevisionId.trim(),
-                automation_version_id: targetVer,
-                automation_mode:
-                  effectiveModelPolicy === "allowed_bounded" ? "supervised" : "replay",
-              },
-            });
-          }}
-        >
-          Valider données CSV
-        </Button>
-        <Button
-          className="control-button"
-          isDisabled={!projectId || (isRealEvalTarget && !confirmRealTarget)}
-          onPress={() => {
-            if (!projectId) {
-              return;
-            }
-            void cmd.submit("EvaluateAutomationDraft", {
-              projectId,
-              aggregateId: evalAggregateTarget,
-              expectedRevision: evalExpectedRev,
-              payload: {
-                ...(dataRevisionId.trim() ? { data_revision_id: dataRevisionId.trim() } : {}),
-                target: evalTarget,
-                dry_run: !isRealEvalTarget,
-                explicit_real_target_confirmed: isRealEvalTarget ? confirmRealTarget : false,
-              },
-            });
-          }}
-        >
-          {isRealEvalTarget
-            ? "Lancer l'évaluation sur cible réelle (effets explicites)"
-            : "Lancer l'évaluation dry-run"}
-        </Button>
-        <Button
-          className="control-button"
-          isDisabled={!projectId || !automationId}
-          onPress={() => {
-            if (!projectId || !automationId) {
-              return;
-            }
-            void cmd.submit("PublishAutomationVersion", {
-              projectId,
-              aggregateId: automationId,
-              expectedRevision: 1,
-              payload: {},
-            });
-          }}
-        >
-          Publier la version
-        </Button>
-        <Button
-          className="control-button"
-          isDisabled={!projectId}
-          onPress={() => {
-            if (!projectId) {
-              return;
-            }
-            void cmd.submit("AcceptStep", {
-              projectId,
-              aggregateId: automationId ?? draftId,
-              expectedRevision: 2,
-              payload: { reason: "AUTOMATION_HUMAN_STEP_REQUIRED résolu par l'utilisateur" },
-            });
-          }}
-        >
-          Reprendre après étape humaine
-        </Button>
-      </div>
-
-      {evaluationQueryError ? (
-        <p className="badge badge-danger space-mt-2" role="alert">
-          Lecture évaluation impossible : {evaluationQueryError}
-        </p>
-      ) : null}
-      {evaluationView ? (
-        <div
-          className="space-receipt-card space-mt-2"
-          role={evaluationView.state === "failed" ? "alert" : "status"}
-          data-testid="automation-evaluation-summary"
-        >
-          <strong>
-            {evaluationView.targetCategory === "fixture"
-              ? `Évaluation à blanc (${formatEnumLabel(evaluationView.targetCategory)})`
-              : `Évaluation sur cible réelle (${formatEnumLabel(evaluationView.targetCategory)} · dry_run=false)`}{" "}
-            : {formatEnumLabel(evaluationView.state)}
-          </strong>
-          <div className="mono space-muted">
-            eval={evaluationView.evaluationId} · appels modèle=
-            {String(evaluationView.modelDispatchCount)} · refus modèle=
-            {String(evaluationView.modelDeniedAttemptCount)}
-            {evaluationView.dataRevisionId ? ` · données=${evaluationView.dataRevisionId}` : ""}
-          </div>
-          {evaluationView.limitations.length > 0 ? (
-            <div className="space-muted">{evaluationView.limitations.join(" · ")}</div>
-          ) : null}
-        </div>
-      ) : null}
-    </section>
-  );
-
   return (
     <section className="panel-card space-panel q20-guide-section" aria-labelledby={headingId}>
       <div className="panel-header">
@@ -2448,15 +1694,18 @@ export function AutomationsSpace({
           </h2>
           <p className="space-subtitle">
             {draftName.trim() ? `${draftName.trim()} · ` : ""}
-            Étape {String(step)} sur 5
-            {setupDraftRevision > 0 ? ` · révision ${String(setupDraftRevision)}` : ""}
+            {draftState === "applied"
+              ? "Préparation appliquée"
+              : step === 5
+                ? "Prêt à appliquer"
+                : `Étape ${String(step)} sur 4`}
           </p>
         </div>
         <div className="header-meta">
           {hasUnsavedEdits && lastSavedSnapshot !== null ? (
             <Button
               className="control-button"
-              isDisabled={recovering}
+              isDisabled={recovering || commandBusy}
               onPress={() => {
                 void hydrateDraftFromDaemon(lastSavedSnapshot.draftId, {
                   draftId: lastSavedSnapshot.draftId,
@@ -2473,14 +1722,14 @@ export function AutomationsSpace({
           {draftState !== "uncreated" ? (
             <Button
               className="control-button"
-              isDisabled={recovering}
+              isDisabled={recovering || commandBusy}
               onPress={handleResetNewDraft}
             >
               Nouvelle préparation
             </Button>
           ) : null}
           <Button className="control-button" onPress={refresh}>
-            Actualiser catalogue
+            Actualiser les modèles
           </Button>
         </div>
       </div>
@@ -2491,23 +1740,32 @@ export function AutomationsSpace({
         </p>
       ) : null}
 
+      {onDescribeWorkflow && step === 1 && draftState === "uncreated" ? (
+        <WorkflowStartChoices
+          onIntent={onDescribeWorkflow}
+          onTemplate={() => {
+            templateStepRef.current?.focus();
+            templateStepRef.current?.scrollIntoView({ block: "nearest" });
+          }}
+        />
+      ) : null}
+
       <div className="q20-step-nav" role="group" aria-label="Étapes de préparation">
         {(
           [
-            [1, "Étape 1 · Modèle et nom"],
-            [2, "Étape 2 · Sources et critères"],
-            [3, "Étape 3 · Contrôle"],
-            [4, "Étape 4 · Aperçu"],
-            [5, "Étape 5 · Application"],
+            [1, "Étape 1 · Objectif et données"],
+            [2, "Étape 2 · Étapes sur le graphe"],
+            [3, "Étape 3 · Vérification"],
+            [4, "Étape 4 · Lancer"],
           ] as const
         ).map(([stepNum, stepLabel]) => (
           <button
             key={stepNum}
             type="button"
             className="q20-step-pill"
-            aria-current={step === stepNum ? "step" : undefined}
+            aria-current={Math.min(step, 4) === stepNum ? "step" : undefined}
             onClick={() => {
-              setStep(stepNum);
+              setStep(stepNum === 4 && previewDigest ? 5 : stepNum);
             }}
           >
             {stepLabel}
@@ -2517,12 +1775,27 @@ export function AutomationsSpace({
 
       <fieldset
         className="space-subcard q20-recovery-fieldset"
+        ref={templateStepRef}
+        tabIndex={-1}
         aria-label={`Préparation guidée étape ${String(step)}`}
-        disabled={recovering}
+        disabled={recovering || commandBusy}
       >
         {step === 1 ? (
           <>
-            <h3>Choisir le gabarit et nommer la préparation</h3>
+            <h3>Choisir un modèle</h3>
+            {availableTemplates && availableTemplates.length > 2 ? (
+              <label className="space-field workflow-template-search">
+                <span>Rechercher un modèle</span>
+                <input
+                  type="search"
+                  className="control-input"
+                  value={templateSearch}
+                  onChange={(event) => {
+                    setTemplateSearch(event.currentTarget.value);
+                  }}
+                />
+              </label>
+            ) : null}
             <QueryStateView
               reading={templatesRead}
               emptyCheck={(items) => items.length === 0}
@@ -2530,43 +1803,49 @@ export function AutomationsSpace({
               onRetry={refresh}
             >
               {(templates) => {
-                const primaryTemplates = templates.filter(
-                  (tpl) => tpl.recommended || tpl.id === selectedTemplate,
-                );
-                const visiblePrimary =
-                  primaryTemplates.length > 0 ? primaryTemplates : templates.slice(0, 1);
+                const query = templateSearch.trim().toLocaleLowerCase("fr");
+                const matches = query
+                  ? templates.filter((template) =>
+                      `${template.label} ${template.summary}`
+                        .toLocaleLowerCase("fr")
+                        .includes(query),
+                    )
+                  : templates;
+                if (matches.length === 0)
+                  return <p className="space-empty-note">Aucun modèle correspondant.</p>;
+                const mainTemplate =
+                  matches.find((tpl) => tpl.id === selectedTemplate) ?? matches[0];
+                const visiblePrimary = query ? matches : mainTemplate ? [mainTemplate] : [];
                 const primaryIds = new Set(visiblePrimary.map((tpl) => tpl.id));
-                const otherTemplates = templates.filter((tpl) => !primaryIds.has(tpl.id));
+                const otherTemplates = matches.filter((tpl) => !primaryIds.has(tpl.id));
                 const renderTemplateRow = (tpl: TemplateRow) => {
                   const badge = modeBadge(tpl.mode);
                   return (
                     <li
                       key={tpl.id}
-                      className="space-list-row"
-                      data-selected={selectedTemplate === tpl.id}
+                      className="space-list-row workflow-template-card"
+                      data-selected={selectedTemplateRow?.id === tpl.id}
                     >
                       <div className="space-row-main">
                         <strong>{tpl.label}</strong>
                         <span className="space-muted">{tpl.summary}</span>
                         {tpl.prerequisites.length > 0 ? (
                           <span className="space-muted">
-                            Prérequis : {tpl.prerequisites.join(", ")}
+                            Prérequis · {tpl.prerequisites.map(prerequisiteLabel).join(", ")}
                           </span>
                         ) : null}
                       </div>
                       <div className="header-meta">
-                        {tpl.recommended ? (
-                          <span className="badge badge-success">Recommandé</span>
-                        ) : null}
                         <span className={badge.className}>{badge.label}</span>
                         <Button
                           className="control-button"
-                          aria-pressed={selectedTemplate === tpl.id}
+                          aria-pressed={selectedTemplateRow?.id === tpl.id}
+                          aria-label={`Sélectionner (${tpl.label})`}
                           onPress={() => {
                             handleSelectTemplate(tpl.id);
                           }}
                         >
-                          Sélectionner ({tpl.label})
+                          {selectedTemplateRow?.id === tpl.id ? "Choisi" : "Choisir"}
                         </Button>
                       </div>
                     </li>
@@ -2619,7 +1898,7 @@ export function AutomationsSpace({
             <div className="space-actions space-mt-3">
               <Button
                 className="control-button control-button-primary"
-                isDisabled={Boolean(formValidationError)}
+                isDisabled={Boolean(formValidationError) || !selectedTemplateRow}
                 onPress={() => {
                   void handleStepSaveAndContinue(2);
                 }}
@@ -2632,7 +1911,39 @@ export function AutomationsSpace({
 
         {step === 2 ? (
           <>
-            <h3>Définir les sources et les critères de réussite</h3>
+            <h3>Préparer les données et le résultat</h3>
+            {selectedTemplateRow?.requiredSources.length ? (
+              <p className="space-muted">
+                Sources attendues ·{" "}
+                {selectedTemplateRow.requiredSources.map(formatEnumLabel).join(", ")}
+              </p>
+            ) : null}
+            {knownSources.length > 0 ? (
+              <div className="space-actions space-mb-2">
+                <SmartField
+                  label="Source enregistrée"
+                  value={pickedSource}
+                  options={knownSources}
+                  onValueChange={setPickedSource}
+                  clearable
+                />
+                <Button
+                  className="control-button"
+                  isDisabled={
+                    !pickedSource || splitNonEmptyLines(sourcesText).includes(pickedSource)
+                  }
+                  onPress={() => {
+                    setSourcesText((previous) =>
+                      [...splitNonEmptyLines(previous), pickedSource].join("\n"),
+                    );
+                    setPickedSource("");
+                    invalidateValidationAndPreview(true);
+                  }}
+                >
+                  Ajouter cette source
+                </Button>
+              </div>
+            ) : null}
             <div className="space-form-grid">
               <label className="space-field">
                 <span>Sources (une par ligne)</span>
@@ -2660,6 +1971,8 @@ export function AutomationsSpace({
                 />
               </label>
             </div>
+
+            {guidedGraph}
 
             <div className="space-actions space-mt-3">
               <Button
@@ -2718,18 +2031,21 @@ export function AutomationsSpace({
                 </select>
               </label>
               {effectiveModelPolicy === "allowed_bounded" ? (
-                <label className="space-field">
-                  <span>Profil fournisseur</span>
-                  <input
-                    className="control-input mono"
-                    value={providerProfileRef}
-                    placeholder="ex : openai:default@1"
-                    onChange={(e) => {
-                      setProviderProfileRef(e.currentTarget.value);
-                      invalidateValidationAndPreview(true);
-                    }}
-                  />
-                </label>
+                <SmartField
+                  label="Profil fournisseur"
+                  value={providerProfileRef}
+                  options={profileOptions}
+                  allowCustomValue
+                  clearable
+                  loading={
+                    personalProfiles.state === "loading" || projectProfiles.state === "loading"
+                  }
+                  emptyMessage="Aucun profil fournisseur dans cette portée. Les modèles se configurent dans les Paramètres."
+                  onValueChange={(value) => {
+                    setProviderProfileRef(value);
+                    invalidateValidationAndPreview(true);
+                  }}
+                />
               ) : null}
             </div>
 
@@ -2826,7 +2142,11 @@ export function AutomationsSpace({
 
         {step === 5 ? (
           <>
-            <h3>Appliquer la préparation</h3>
+            <h3>
+              {draftState === "applied"
+                ? "Récapitulatif de la préparation"
+                : "Appliquer la préparation"}
+            </h3>
             <dl className="space-kv-list">
               <div>
                 <dt>Modèle choisi</dt>
@@ -2983,10 +2303,13 @@ export function AutomationsSpace({
           >
             <div>
               <strong>Préparation appliquée · le run restera à démarrer</strong>
-              <div className="mono space-muted">
-                draft={draftId} · rev={String(appliedReceipt.new_revision)} ·{" "}
-                {appliedReceipt.result_ref ?? appliedReceipt.receipt_id}
-              </div>
+              <details className="q20-tech-details">
+                <summary>Reçu d’application</summary>
+                <code>
+                  draft={draftId} · rev={String(appliedReceipt.new_revision)} ·{" "}
+                  {appliedReceipt.result_ref ?? appliedReceipt.receipt_id}
+                </code>
+              </details>
             </div>
             {onNavigateWorkflows ? (
               <Button
@@ -3004,14 +2327,18 @@ export function AutomationsSpace({
         {technicalDetailsBlock}
       </fieldset>
 
-      {embeddedInOverview ? (
-        <details className="q20-tech-details">
-          <summary>Détails techniques &amp; évaluation avancée</summary>
-          {f019Section}
-        </details>
-      ) : (
-        <div className="space-mt-3">{f019Section}</div>
-      )}
+      <details className="q20-tech-details workflow-data-section">
+        <summary>Préparer les données CSV et évaluer une automatisation</summary>
+        <AutomationDataTools
+          transport={transport}
+          projectId={projectId}
+          setAutomationId={setAutomationId}
+          template={selectedTemplate}
+          goal={goalText}
+          parameters={parsedParameters.ok ? parsedParameters.value : {}}
+          modelPolicy={effectiveModelPolicy}
+        />
+      </details>
 
       <CommandFeedbackBox
         state={cmd.state}

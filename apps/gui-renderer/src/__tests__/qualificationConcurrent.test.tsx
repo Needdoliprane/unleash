@@ -159,7 +159,7 @@ describe("Qualification concurrence Q20", () => {
     await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
     await user.click(screen.getByRole("button", { name: /Étape 3/i }));
     await user.click(screen.getByRole("button", { name: /^Valider$/i }));
-    await screen.findByText(/Étape 4 sur 5/i);
+    await screen.findByRole("heading", { name: "Aperçu avant application" });
     await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
 
     const applyBtn = await screen.findByRole("button", { name: /Appliquer la préparation/i });
@@ -307,7 +307,7 @@ describe("Qualification concurrence Q20", () => {
     await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
     await user.click(screen.getByRole("button", { name: /Étape 3/i }));
     await user.click(screen.getByRole("button", { name: /^Valider$/i }));
-    await screen.findByText(/Étape 4 sur 5/i);
+    await screen.findByRole("heading", { name: "Aperçu avant application" });
     await user.click(screen.getByRole("button", { name: /^Prévisualiser$/i }));
 
     const applyBtn = await screen.findByRole("button", { name: /Appliquer la préparation/i });
@@ -619,7 +619,7 @@ describe("Qualification concurrence Q20", () => {
     expect(screen.queryByTestId("guided-setup-recovery-alert")).not.toBeInTheDocument();
   });
 
-  it("qualification concurrent Q20: une erreur locale formValidationError bloque runValidateStep lors du recovery", async () => {
+  it("qualification concurrent Q20: bloque l’édition pendant la sauvegarde et la validation après refus lorsque le JSON est invalide", async () => {
     const user = userEvent.setup();
     let daemonRev = 0;
     let draftId = "";
@@ -684,22 +684,20 @@ describe("Qualification concurrence Q20", () => {
     await user.click(screen.getByRole("button", { name: /Étape 1/i }));
     const goal = screen.getByLabelText(/Objectif du setup guidé/i);
     await user.clear(goal);
-    await user.type(goal, "Édition avec JSON cassé pendant sauvegarde");
+    await user.type(goal, "Édition à sauvegarder");
     await user.click(screen.getByRole("button", { name: /Enregistrer et continuer/i }));
 
     await waitFor(() => {
       expect(rejectSlowSave).toBeDefined();
     });
-    // Pendant la sauvegarde en vol, saisir du JSON invalide dans Paramètres JSON
+    // L’édition avancée est verrouillée pendant la sauvegarde.
     await user.click(
       within(screen.getByTestId("guided-technical-details")).getByText(/Détails techniques/i),
     );
     const paramsField = screen.getByLabelText(/Paramètres JSON/i);
-    await user.clear(paramsField);
-    await user.type(paramsField, "invalid-json");
-    expect(screen.getByText(/JSON des paramètres invalide/i)).toBeInTheDocument();
+    expect(paramsField).toBeDisabled();
 
-    // La sauvegarde en vol rejette ensuite en déclenchant l'alerte de reprise
+    // La sauvegarde échoue, puis l’utilisateur corrige le formulaire avant de reprendre.
     rejectSlowSave?.(
       Object.assign(new Error("Validation manquante"), {
         code: "ContractViolation",
@@ -707,13 +705,19 @@ describe("Qualification concurrence Q20", () => {
       }),
     );
     const alert = await screen.findByTestId("guided-setup-recovery-alert");
-    await user.click(within(alert).getByRole("button", { name: /Revalider et prévisualiser/i }));
-
-    await waitFor(() => {
-      expect(screen.getByTestId("guided-setup-recovery-alert")).toHaveTextContent(
-        /JSON des paramètres invalide/i,
-      );
-    });
+    expect(
+      within(alert).getByRole("button", { name: /Revalider et prévisualiser/i }),
+    ).toBeEnabled();
+    expect(paramsField).toBeEnabled();
+    await user.clear(paramsField);
+    await user.type(paramsField, "invalid-json");
+    expect(screen.getByText(/JSON des paramètres invalide/i)).toBeVisible();
+    expect(screen.queryByTestId("guided-setup-recovery-alert")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Étape 3/i }));
+    const validate = screen.getByRole("button", { name: "Valider" });
+    expect(validate).toBeDisabled();
+    await user.click(validate);
+    expect(transport.commands("SaveGuidedSetupDraft")).toHaveLength(1);
     expect(transport.commands("ValidateGuidedSetup")).toHaveLength(0);
   });
 });
