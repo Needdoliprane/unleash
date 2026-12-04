@@ -293,6 +293,24 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed(
         "Prévol bootstrap worker AIFM terminé (zéro exécution métier lancée)"
     );
 
+    // AIFM-001 : lorsqu'un état persisté porte déjà un rapport émis/confirmé, vérifier d'abord
+    // localement le daemon courant (y compris après redémarrage sur le même data_root) puis
+    // sonder `POST /acknowledgement` en priorité avant tout `/fetch` ou nouvel `/acknowledge`.
+    if let Some(existing) = existing_state
+        && let Some(recovered) = try_recover_persisted_acknowledgement(
+            validated,
+            http_client,
+            ipc,
+            daemon_identity,
+            existing,
+            options,
+            clock_now_secs,
+        )
+        .await?
+    {
+        return Ok(recovered);
+    }
+
     // Étape 2 : fetch borné et vérifié auprès d'AIFM C12.
     let fetch_req =
         WorkerMissionRequest::new(validated.mission.mission_id, validated.mission.attempt_id);
@@ -366,22 +384,16 @@ pub(crate) async fn execute_bootstrap_to_ack_confirmed(
 
     if let Some(existing) = existing_state
         && let Some(ref previous_report) = existing.report
-        && previous_report != &report
     {
-        return Err(BootstrapError::StatePersistence {
-            path: validated
-                .daemon
-                .state_file_path
-                .as_ref()
-                .map_or_else(String::new, |p| p.display().to_string()),
-            reason: String::from(
-                "le rapport déjà persisté pour cette admission diffère de la déclaration courante",
-            ),
-        });
+        verify_report_compatible_with_existing(
+            previous_report,
+            &report,
+            validated.daemon.state_file_path.as_deref(),
+        )?;
     }
 
     let probe_acknowledgement_first =
-        existing_state.is_some_and(|s| s.ack_dispatched && !s.ack_confirmed);
+        existing_state.is_some_and(|s| s.ack_dispatched && !s.ack_confirmed && s.report.is_none());
 
     let dispatched_state = PersistedBootstrapState {
         schema_version: String::from(SCHEMA_BOOTSTRAP_STATE_V1),
@@ -537,15 +549,313 @@ fn verify_daemon_identity_against_report(
         .as_uuid()
         .hyphenated()
         .to_string();
-    if report.authority_generation != expected_auth_gen
-        || report.daemon_epoch != daemon_identity.daemon_epoch
-        || report.daemon_instance_id != expected_daemon_id
+    if report.authority_generation != expected_auth_gen {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("identité Hello du daemon local diverge du rapport acquitté"),
+        });
+    }
+    if daemon_identity.daemon_epoch < report.daemon_epoch
+        || (daemon_identity.daemon_epoch == report.daemon_epoch
+            && report.daemon_instance_id != expected_daemon_id)
     {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("identité Hello du daemon local diverge du rapport acquitté"),
         });
     }
     Ok(())
+}
+
+async fn try_recover_persisted_acknowledgement(
+    validated: &ValidatedAifmBootstrapConfig,
+    http_client: &AifmHttpClient,
+    ipc: &mut UnleashClient,
+    daemon_identity: &DaemonBootstrapIdentity,
+    existing: &PersistedBootstrapState,
+    options: &BootstrapOptions,
+    clock_now_secs: &impl Fn() -> i64,
+) -> Result<Option<(BootstrapOutcome, PersistedBootstrapState)>, BootstrapError> {
+    if !(existing.ack_dispatched || existing.ack_confirmed) {
+        return Ok(None);
+    }
+    let Some(ref prev_report) = existing.report else {
+        return Ok(None);
+    };
+
+    let (admission_uuid, acknowledgement_id) =
+        validate_persisted_recovery_inputs(validated, existing, prev_report)?;
+
+    // Vérifier d'abord auprès du daemon courant (même authority_generation, époque >= et exacte relecture
+    // validation/version) avant tout échange réseau ou confirmation.
+    let reread_pinned = verify_pinned_workflow_readback_matches_report(
+        ipc,
+        validated,
+        daemon_identity,
+        prev_report,
+    )
+    .await?;
+    if let Some(ref saved_pinned) = existing.pinned_workflow
+        && saved_pinned != &reread_pinned
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "pinned_workflow persisté diverge de la relecture fraîche sur unleashd",
+            ),
+        });
+    }
+
+    if clock_now_secs() >= prev_report.expires_at {
+        return Err(BootstrapError::AifmRejected {
+            status: 403,
+            code: String::from("MISSION_EXPIRED_BEFORE_ACK"),
+            retryable: false,
+            retry_after_secs: None,
+        });
+    }
+
+    let read_req = WorkerAcknowledgementReadRequest::new(
+        validated.mission.mission_id,
+        validated.mission.attempt_id,
+    );
+    let receipt = match read_acknowledgement_with_retry(
+        http_client,
+        &read_req,
+        prev_report.expires_at,
+        options,
+        clock_now_secs,
+    )
+    .await?
+    {
+        ReadAckOutcome::Recovered(receipt) => *receipt,
+        ReadAckOutcome::NotRecordedYet => return Ok(None),
+    };
+
+    verify_recovered_acknowledgement_receipt(
+        &receipt,
+        validated,
+        existing,
+        prev_report,
+        acknowledgement_id,
+    )?;
+
+    Ok(Some(persist_recovered_acknowledgement_outcome(
+        validated,
+        daemon_identity,
+        existing,
+        prev_report,
+        admission_uuid,
+        acknowledgement_id,
+        reread_pinned,
+        receipt,
+    )?))
+}
+
+fn validate_persisted_recovery_inputs(
+    validated: &ValidatedAifmBootstrapConfig,
+    existing: &PersistedBootstrapState,
+    prev_report: &AppliedWorkflowReport,
+) -> Result<(Uuid, Uuid), BootstrapError> {
+    let state_path_str = validated
+        .daemon
+        .state_file_path
+        .as_ref()
+        .map_or_else(String::new, |p| p.display().to_string());
+
+    let admission_uuid = parse_canonical_uuid(&existing.admission_id).map_err(|reason| {
+        BootstrapError::StatePersistence {
+            path: state_path_str.clone(),
+            reason: format!("admission_id persisté invalide : {reason}"),
+        }
+    })?;
+    let acknowledgement_id =
+        parse_canonical_uuid(&existing.acknowledgement_id).map_err(|reason| {
+            BootstrapError::StatePersistence {
+                path: state_path_str.clone(),
+                reason: format!("acknowledgement_id persisté invalide : {reason}"),
+            }
+        })?;
+    if prev_report.admission_id != existing.admission_id
+        || prev_report.draft_digest != prev_report.digest
+        || prev_report.normalized_digest != prev_report.content_hash
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "rapport déjà persisté incohérent sur admission_id ou empreintes workflow",
+            ),
+        });
+    }
+    if let Some(ref persisted_policy) = existing.policy_digest
+        && persisted_policy.as_str() != validated.trust.expected_policy_digest.as_prefixed_str()
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "policy_digest persisté diverge de la configuration d'installation",
+            ),
+        });
+    }
+    if let Some(ref persisted_run_id) = existing.run_id {
+        let _ = parse_canonical_uuid(persisted_run_id).map_err(|reason| {
+            BootstrapError::StatePersistence {
+                path: state_path_str.clone(),
+                reason: format!("run_id persisté invalide : {reason}"),
+            }
+        })?;
+    }
+    if let Some(ref persisted_tenant_id) = existing.tenant_id {
+        let _ = parse_canonical_uuid(persisted_tenant_id).map_err(|reason| {
+            BootstrapError::StatePersistence {
+                path: state_path_str,
+                reason: format!("tenant_id persisté invalide : {reason}"),
+            }
+        })?;
+    }
+    Ok((admission_uuid, acknowledgement_id))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Assemble le BootstrapOutcome et le PersistedBootstrapState confirmé après vérification complète"
+)]
+fn persist_recovered_acknowledgement_outcome(
+    validated: &ValidatedAifmBootstrapConfig,
+    daemon_identity: &DaemonBootstrapIdentity,
+    existing: &PersistedBootstrapState,
+    prev_report: &AppliedWorkflowReport,
+    admission_uuid: Uuid,
+    acknowledgement_id: Uuid,
+    reread_pinned: PinnedWorkflowBinding,
+    receipt: WorkerAcknowledgementReceipt,
+) -> Result<(BootstrapOutcome, PersistedBootstrapState), BootstrapError> {
+    let confirmed_state = PersistedBootstrapState {
+        schema_version: String::from(SCHEMA_BOOTSTRAP_STATE_V1),
+        mission_id: validated.mission.mission_id.hyphenated().to_string(),
+        attempt_id: validated.mission.attempt_id.hyphenated().to_string(),
+        admission_id: prev_report.admission_id.clone(),
+        acknowledgement_id: acknowledgement_id.hyphenated().to_string(),
+        ack_dispatched: true,
+        ack_confirmed: true,
+        report: Some(prev_report.clone()),
+        stage: Some(BootstrapStage::AckConfirmed),
+        run_id: existing
+            .run_id
+            .clone()
+            .or_else(|| Some(receipt.server_verified.assignment.run_id.clone())),
+        tenant_id: existing
+            .tenant_id
+            .clone()
+            .or_else(|| Some(receipt.server_verified.assignment.scope[0].clone())),
+        policy_digest: existing
+            .policy_digest
+            .clone()
+            .or_else(|| Some(receipt.server_verified.assignment.policy_digest.clone())),
+        claim_id: None,
+        pinned_workflow: Some(reread_pinned.clone()),
+        local_run_started: false,
+    };
+    if let Some(ref state_path) = validated.daemon.state_file_path {
+        save_bootstrap_state(state_path, &confirmed_state)?;
+    }
+
+    let outcome = BootstrapOutcome {
+        schema_version: String::from(SCHEMA_BOOTSTRAP_OUTCOME_V1),
+        status: String::from("bootstrapped"),
+        mission_id: validated.mission.mission_id,
+        attempt_id: validated.mission.attempt_id,
+        admission_id: admission_uuid,
+        aifm_revision: prev_report.revision,
+        business_runs_started: 0,
+        start_admission_required: true,
+        pinned_workflow: reread_pinned,
+        daemon: *daemon_identity,
+        acknowledgement: AcknowledgementSummary {
+            acknowledgement_id,
+            status: receipt.status.clone(),
+            recorded_at: receipt.recorded_at,
+            recovered_via_read: !existing.ack_confirmed,
+            receipt,
+        },
+    };
+    Ok((outcome, confirmed_state))
+}
+
+fn verify_report_compatible_with_existing(
+    previous: &AppliedWorkflowReport,
+    current: &AppliedWorkflowReport,
+    state_file_path: Option<&std::path::Path>,
+) -> Result<(), BootstrapError> {
+    let immutable_match = previous.revision == current.revision
+        && previous.digest == current.digest
+        && previous.admission_id == current.admission_id
+        && previous.generation == current.generation
+        && previous.expires_at == current.expires_at
+        && previous.unleash_revision == current.unleash_revision
+        && previous.authority_generation == current.authority_generation
+        && previous.workflow_id == current.workflow_id
+        && previous.workflow_version_id == current.workflow_version_id
+        && previous.version == current.version
+        && previous.visibility == current.visibility
+        && previous.draft_digest == current.draft_digest
+        && previous.normalized_digest == current.normalized_digest
+        && previous.content_hash == current.content_hash
+        && previous.validation_report_id == current.validation_report_id
+        && previous.publication_project_id == current.publication_project_id;
+    let epoch_compatible = current.daemon_epoch > previous.daemon_epoch
+        || (current.daemon_epoch == previous.daemon_epoch
+            && current.daemon_instance_id == previous.daemon_instance_id);
+    if !immutable_match || !epoch_compatible {
+        return Err(BootstrapError::StatePersistence {
+            path: state_file_path.map_or_else(String::new, |p| p.display().to_string()),
+            reason: String::from(
+                "le rapport déjà persisté pour cette admission diffère de la déclaration courante",
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn verify_recovered_acknowledgement_receipt(
+    receipt: &WorkerAcknowledgementReceipt,
+    cfg: &ValidatedAifmBootstrapConfig,
+    existing: &PersistedBootstrapState,
+    expected_report: &AppliedWorkflowReport,
+    expected_ack_id: Uuid,
+) -> Result<(), BootstrapError> {
+    let asg = &receipt.server_verified.assignment;
+    let expected_mission = cfg.mission.mission_id.hyphenated().to_string();
+    let expected_attempt = cfg.mission.attempt_id.hyphenated().to_string();
+    let expected_installation = cfg.trust.expected_installation_id.hyphenated().to_string();
+    let expected_policy = cfg.trust.expected_policy_digest.as_prefixed_str();
+    let expected_image = cfg.trust.expected_image_digest.as_prefixed_str();
+    if asg.mission_id != expected_mission
+        || asg.attempt_id != expected_attempt
+        || asg.installation_id != expected_installation
+        || asg.policy_digest != *expected_policy
+        || asg.image_digest != *expected_image
+        || asg.workflow != expected_report.workflow_id
+        || asg.revision != expected_report.revision
+        || asg.generation != expected_report.generation
+        || asg.expires_at != expected_report.expires_at
+        || asg.scope[1] != expected_report.publication_project_id
+        || existing
+            .tenant_id
+            .as_ref()
+            .is_some_and(|t| asg.scope[0] != *t)
+        || existing.run_id.as_ref().is_some_and(|r| asg.run_id != *r)
+    {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from(
+                "server_verified.assignment divergent de l'état acquitté ou de la configuration",
+            ),
+        });
+    }
+    verify_receipt_envelope(
+        receipt,
+        expected_ack_id,
+        &expected_report.admission_id,
+        &expected_report.digest,
+        &asg.scope[0],
+        &expected_installation,
+        expected_report,
+    )
 }
 
 async fn reread_and_verify_validation(
@@ -1358,6 +1668,33 @@ fn verify_acknowledgement_receipt(
     expected_ack_id: Uuid,
     sent_report: &AppliedWorkflowReport,
 ) -> Result<(), BootstrapError> {
+    let expected_assignment = VerifiedAssignment::from_manifest(&manifest.mission);
+    if receipt.server_verified.assignment != expected_assignment {
+        return Err(BootstrapError::IntegrityViolation {
+            reason: String::from("server_verified.assignment divergent du manifeste attribué"),
+        });
+    }
+    let expected_installation = cfg.trust.expected_installation_id.hyphenated().to_string();
+    verify_receipt_envelope(
+        receipt,
+        expected_ack_id,
+        &manifest.admission_id,
+        &manifest.workflow.digest,
+        &manifest.mission.tenant_id,
+        &expected_installation,
+        sent_report,
+    )
+}
+
+fn verify_receipt_envelope(
+    receipt: &WorkerAcknowledgementReceipt,
+    expected_ack_id: Uuid,
+    expected_admission_id: &str,
+    expected_publication_digest: &str,
+    expected_tenant_id: &str,
+    expected_installation_id: &str,
+    expected_report: &AppliedWorkflowReport,
+) -> Result<(), BootstrapError> {
     if receipt.schema_version != SCHEMA_ACK_RECEIPT_V1 {
         return Err(BootstrapError::IntegrityViolation {
             reason: format!(
@@ -1383,25 +1720,18 @@ fn verify_acknowledgement_receipt(
             ),
         });
     }
-    let expected_assignment = VerifiedAssignment::from_manifest(&manifest.mission);
-    if receipt.server_verified.assignment != expected_assignment {
-        return Err(BootstrapError::IntegrityViolation {
-            reason: String::from("server_verified.assignment divergent du manifeste attribué"),
-        });
-    }
-    if receipt.server_verified.admission_id != manifest.admission_id {
+    if receipt.server_verified.admission_id != expected_admission_id {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("server_verified.admission_id divergent"),
         });
     }
-    if receipt.server_verified.publication_digest != manifest.workflow.digest {
+    if receipt.server_verified.publication_digest != expected_publication_digest {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("server_verified.publication_digest divergent"),
         });
     }
-    if receipt.server_verified.identity.tenant_id != manifest.mission.tenant_id
-        || receipt.server_verified.identity.installation_id
-            != cfg.trust.expected_installation_id.hyphenated().to_string()
+    if receipt.server_verified.identity.tenant_id != expected_tenant_id
+        || receipt.server_verified.identity.installation_id != expected_installation_id
     {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from(
@@ -1409,7 +1739,7 @@ fn verify_acknowledgement_receipt(
             ),
         });
     }
-    if receipt.worker_report != *sent_report {
+    if receipt.worker_report != *expected_report {
         return Err(BootstrapError::IntegrityViolation {
             reason: String::from("worker_report retourné divergent du rapport émis"),
         });

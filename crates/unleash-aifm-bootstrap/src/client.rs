@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 use crate::config::{InstallationTrustConfig, LoadedTrustMaterial, read_bearer_token_file};
 use crate::error::BootstrapError;
 use crate::wire::{
-    HEADER_MANIFEST_SHA256, HEADER_RECEIPT_SHA256, MAX_MANIFEST_BYTES, MAX_RECEIPT_BYTES,
-    MAX_REQUEST_BYTES, MAX_REVIEW_BYTES, WorkerAcknowledgementReadRequest,
+    AifmErrorCode, HEADER_MANIFEST_SHA256, HEADER_RECEIPT_SHA256, MAX_MANIFEST_BYTES,
+    MAX_RECEIPT_BYTES, MAX_REQUEST_BYTES, MAX_REVIEW_BYTES, WorkerAcknowledgementReadRequest,
     WorkerAcknowledgementReceipt, WorkerAcknowledgementRequest, WorkerMissionManifest,
     WorkerMissionRequest, WorkerReviewContext, WorkerReviewContextRequest,
     WorkerReviewReportReadRequest, WorkerReviewReportReceipt, WorkerReviewReportRequest,
@@ -595,17 +595,29 @@ fn classify_error_response<T>(
     let parsed_err = if err_bytes.is_empty() {
         None
     } else {
-        decode_error_strict(err_bytes).ok()
+        match decode_error_strict(err_bytes) {
+            Ok(err) => Some(err),
+            Err(err) => {
+                tracing::warn!(
+                    operation,
+                    status = status.as_u16(),
+                    reason = %err,
+                    "Réponse d'erreur AIFM malformée ou hors contrat : repli HTTP générique"
+                );
+                None
+            }
+        }
     };
     let retry_after_secs = parse_retry_after(headers);
-    let code = parsed_err
-        .as_ref()
-        .map_or_else(|| format!("HTTP_{}", status.as_u16()), |e| e.code.clone());
+    let code = parsed_err.as_ref().map_or_else(
+        || format!("HTTP_{}", status.as_u16()),
+        |e| e.code.as_str().to_owned(),
+    );
     let retryable = parsed_err.as_ref().is_some_and(|e| e.retryable);
     let is_retryable_503 = status == StatusCode::SERVICE_UNAVAILABLE
         && parsed_err
             .as_ref()
-            .is_some_and(|e| e.code == "MISSION_UNAVAILABLE" || e.retryable);
+            .is_some_and(|e| e.code == AifmErrorCode::MissionUnavailable || e.retryable);
 
     if is_retryable_503 {
         return Ok(EndpointOutcome::Unavailable {
@@ -757,6 +769,7 @@ mod tests {
             }
         ));
 
+        // Code absent de l'enum fermé aifm.worker-mission-error.v1 -> branche de réponse malformée (`HTTP_503`, `retryable: false`).
         let non_retry_body = br#"{"schema_version":"aifm.worker-mission-error.v1","code":"GATEWAY_DISABLED","retryable":false}"#;
         let err_json_503 = classify_error_response::<()>(
             "fetch",
@@ -769,9 +782,28 @@ mod tests {
             err_json_503,
             BootstrapError::AifmRejected {
                 status: 503,
+                ref code,
                 retryable: false,
                 ..
-            }
+            } if code == "HTTP_503"
+        ));
+
+        let contract_non_retry_503 = br#"{"schema_version":"aifm.worker-mission-error.v1","code":"INVALID_REQUEST","retryable":false}"#;
+        let err_contract_503 = classify_error_response::<()>(
+            "fetch",
+            StatusCode::SERVICE_UNAVAILABLE,
+            &headers,
+            contract_non_retry_503,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_contract_503,
+            BootstrapError::AifmRejected {
+                status: 503,
+                ref code,
+                retryable: false,
+                ..
+            } if code == "INVALID_REQUEST"
         ));
 
         let mut retry_headers = HeaderMap::new();

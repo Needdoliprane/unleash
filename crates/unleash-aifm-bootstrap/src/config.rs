@@ -317,6 +317,8 @@ impl AifmBootstrapConfig {
             })?;
         let unleash_revision =
             resolve_and_validate_unleash_revision(self.unleash_revision.as_deref())?;
+        let _ =
+            validate_confined_file_path(&self.client_key_pem_path, "client_key_pem_path", false)?;
         if let Some(ref token_path) = self.bearer_token_path {
             let _ = validate_bearer_token_path(token_path)?;
         }
@@ -369,20 +371,20 @@ impl AifmBootstrapConfig {
             &self.server_ca_pem_path,
             MAX_PEM_FILE_BYTES,
             "read_ca_pem",
-            false,
         )?;
         let server_ca_pem = std::mem::take(&mut *server_ca_buf);
         let cert_pem = read_bounded_bytes_checked(
             &self.client_cert_pem_path,
             MAX_PEM_FILE_BYTES,
             "read_client_cert_pem",
-            false,
         )?;
-        let key_pem = read_bounded_bytes_checked(
+        let key_pem = read_private_secret_bytes(
             &self.client_key_pem_path,
+            "client_key_pem_path",
             MAX_PEM_FILE_BYTES,
+            0,
+            false,
             "read_client_key_pem",
-            true,
         )?;
         let client_identity_pem = combine_cert_and_key_pem(&cert_pem, &key_pem);
 
@@ -581,7 +583,6 @@ fn read_bounded_bytes_checked(
     path: &Path,
     max_bytes: usize,
     op: &'static str,
-    require_private_secret: bool,
 ) -> Result<Zeroizing<Vec<u8>>, BootstrapError> {
     let file = open_bounded_regular_file(path, op)?;
     let meta = file.metadata().map_err(|source| BootstrapError::Io {
@@ -594,22 +595,6 @@ fn read_bounded_bytes_checked(
             reason: format!("'{}' doit être un fichier régulier", path.display()),
         });
     }
-    #[cfg(unix)]
-    if require_private_secret {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & 0o027) != 0 {
-            return Err(BootstrapError::ConfigValidation {
-                reason: format!(
-                    "permissions trop larges ({mode:04o}) sur le fichier secret '{}' \
-                     (écriture groupe et tout accès public interdits)",
-                    path.display()
-                ),
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = require_private_secret;
 
     let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if meta.len() == 0 || meta.len() > max_u64 {
@@ -646,10 +631,60 @@ fn read_bounded_utf8_file(
     max_bytes: usize,
     op: &'static str,
 ) -> Result<String, BootstrapError> {
-    let mut bytes = read_bounded_bytes_checked(path, max_bytes, op, false)?;
+    let mut bytes = read_bounded_bytes_checked(path, max_bytes, op)?;
     String::from_utf8(std::mem::take(&mut *bytes)).map_err(|_| BootstrapError::ConfigValidation {
         reason: format!("fichier '{}' non UTF-8", path.display()),
     })
+}
+
+fn validate_confined_file_path<'a>(
+    path: &'a Path,
+    field_name: &'static str,
+    require_absolute: bool,
+) -> Result<(&'a Path, &'a OsStr), BootstrapError> {
+    check_not_claude_path(path)?;
+    if require_absolute && !path.is_absolute() {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!("{field_name} doit être un chemin absolu"),
+        });
+    }
+    let encoded = path.as_os_str().as_encoded_bytes();
+    if encoded.contains(&0)
+        || encoded.ends_with(b"/")
+        || encoded.windows(2).any(|pair| pair == b"//")
+    {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!("{field_name} non normalisé ou mal formé"),
+        });
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!("{field_name} interdit les segments '.' et '..'"),
+        });
+    }
+    let Some(file_name) = path.file_name() else {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!("{field_name} sans nom de fichier"),
+        });
+    };
+    if file_name == "." || file_name == ".." {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!("{field_name} invalide"),
+        });
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ if !require_absolute => Path::new("."),
+        _ => {
+            return Err(BootstrapError::ConfigValidation {
+                reason: format!("{field_name} sans répertoire parent"),
+            });
+        }
+    };
+    Ok((parent, file_name))
 }
 
 /// Valide syntaxiquement un chemin de jeton Bearer projeté : hors `.claude/`, absolu,
@@ -659,45 +694,7 @@ fn read_bounded_utf8_file(
 /// Retourne [`BootstrapError::ConfigValidation`] ou [`BootstrapError::Platform`] si le chemin
 /// viole l'une des bornes de confinement.
 pub fn validate_bearer_token_path(path: &Path) -> Result<(&Path, &OsStr), BootstrapError> {
-    check_not_claude_path(path)?;
-    if !path.is_absolute() {
-        return Err(BootstrapError::ConfigValidation {
-            reason: String::from("bearer_token_path doit être un chemin absolu"),
-        });
-    }
-    let encoded = path.as_os_str().as_encoded_bytes();
-    if encoded.contains(&0)
-        || encoded.ends_with(b"/")
-        || encoded.windows(2).any(|pair| pair == b"//")
-    {
-        return Err(BootstrapError::ConfigValidation {
-            reason: String::from("bearer_token_path non normalisé ou mal formé"),
-        });
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
-    {
-        return Err(BootstrapError::ConfigValidation {
-            reason: String::from("bearer_token_path interdit les segments '.' et '..'"),
-        });
-    }
-    let Some(parent) = path.parent() else {
-        return Err(BootstrapError::ConfigValidation {
-            reason: String::from("bearer_token_path sans répertoire parent"),
-        });
-    };
-    let Some(file_name) = path.file_name() else {
-        return Err(BootstrapError::ConfigValidation {
-            reason: String::from("bearer_token_path sans nom de fichier"),
-        });
-    };
-    if parent.as_os_str().is_empty() || file_name == "." || file_name == ".." {
-        return Err(BootstrapError::ConfigValidation {
-            reason: String::from("bearer_token_path invalide"),
-        });
-    }
-    Ok((parent, file_name))
+    validate_confined_file_path(path, "bearer_token_path", true)
 }
 
 #[cfg(target_os = "macos")]
@@ -722,25 +719,56 @@ const fn raw_mode_to_u32(raw: rustix::fs::RawMode) -> u32 {
 /// les liens symboliques, le type/nombre de liens (`nlink == 1`), le propriétaire, les
 /// permissions (`0400`/`0600`/`0440`/`0640`), la taille (`1..=8192`) ou l'encodage échouent.
 pub fn read_bearer_token_file(path: &Path) -> Result<Zeroizing<String>, BootstrapError> {
-    let (parent, file_name) = validate_bearer_token_path(path)?;
-
-    #[cfg(unix)]
-    let raw_bytes = read_bearer_bytes_confined_unix(parent, file_name, path)?;
-
-    #[cfg(not(unix))]
-    let raw_bytes = {
-        let _ = (parent, file_name);
-        read_bounded_bytes_checked(path, MAX_BEARER_TOKEN_BYTES + 4, "read_bearer_token", true)?
-    };
-
+    let raw_bytes = read_private_secret_bytes(
+        path,
+        "bearer_token_path",
+        MAX_BEARER_TOKEN_BYTES,
+        4,
+        true,
+        "read_bearer_token",
+    )?;
     parse_and_validate_bearer_bytes(&raw_bytes)
 }
 
+fn read_private_secret_bytes(
+    path: &Path,
+    field_name: &'static str,
+    max_bytes: usize,
+    size_slack_bytes: usize,
+    require_absolute: bool,
+    op: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, BootstrapError> {
+    let (parent, file_name) = validate_confined_file_path(path, field_name, require_absolute)?;
+    let max_read_bytes = max_bytes.saturating_add(size_slack_bytes);
+
+    #[cfg(unix)]
+    {
+        let _ = op;
+        read_private_secret_bytes_confined_unix(
+            parent,
+            file_name,
+            path,
+            field_name,
+            max_bytes,
+            max_read_bytes,
+        )
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, file_name, field_name, max_bytes);
+        read_bounded_bytes_checked(path, max_read_bytes, op)
+    }
+}
+
 #[cfg(unix)]
-fn read_bearer_bytes_confined_unix(
+fn read_private_secret_bytes_confined_unix(
     parent: &Path,
     file_name: &OsStr,
     full_path: &Path,
+    field_name: &'static str,
+    max_reported_bytes: usize,
+    max_read_bytes: usize,
 ) -> Result<Zeroizing<Vec<u8>>, BootstrapError> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 
@@ -751,13 +779,13 @@ fn read_bearer_bytes_confined_unix(
     )
     .map_err(|err| BootstrapError::ConfigValidation {
         reason: format!(
-            "répertoire du jeton porteur inaccessible ou lien symbolique interdit : {}",
+            "répertoire de {field_name} inaccessible ou lien symbolique interdit : {}",
             std::io::Error::from(err)
         ),
     })?;
     let dir_stat = fstat(&dir_fd).map_err(|err| BootstrapError::ConfigValidation {
         reason: format!(
-            "fstat du répertoire jeton impossible : {}",
+            "fstat du répertoire de {field_name} impossible : {}",
             std::io::Error::from(err)
         ),
     })?;
@@ -766,67 +794,89 @@ fn read_bearer_bytes_confined_unix(
         || (dir_stat.st_uid != expected_uid && dir_stat.st_uid != 0)
     {
         return Err(BootstrapError::ConfigValidation {
-            reason: String::from("répertoire du jeton porteur invalide ou non propriétaire"),
+            reason: format!("répertoire de {field_name} invalide ou non propriétaire"),
         });
     }
 
-    let fd = open_confined_token_fd(&dir_fd, parent, file_name, full_path)?;
+    let fd = open_confined_secret_fd(&dir_fd, parent, file_name, full_path, field_name)?;
     let st = fstat(&fd).map_err(|err| BootstrapError::ConfigValidation {
         reason: format!(
-            "fstat du fichier jeton porteur impossible : {}",
+            "fstat du fichier {field_name} impossible : {}",
             std::io::Error::from(err)
         ),
     })?;
-    validate_bearer_file_stat(&st, expected_uid)?;
+    validate_private_secret_metadata(
+        rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile,
+        st.st_nlink == 1,
+        st.st_uid,
+        expected_uid,
+        raw_mode_to_u32(st.st_mode) & 0o7777,
+        st.st_size,
+        field_name,
+        max_reported_bytes,
+        max_read_bytes,
+    )?;
 
     let mut buf = Zeroizing::new(Vec::new());
-    let limit = u64::try_from(MAX_BEARER_TOKEN_BYTES + 5).unwrap_or(u64::MAX);
+    let limit = u64::try_from(max_read_bytes.saturating_add(1)).unwrap_or(u64::MAX);
     File::from(fd)
         .take(limit)
         .read_to_end(&mut buf)
         .map_err(|err| BootstrapError::ConfigValidation {
-            reason: format!("lecture du jeton porteur impossible : {err}"),
+            reason: format!("lecture de {field_name} impossible : {err}"),
         })?;
+    if buf.is_empty() || buf.len() > max_read_bytes {
+        return Err(BootstrapError::ConfigValidation {
+            reason: format!("{field_name} vide ou supérieur à {max_reported_bytes} octets"),
+        });
+    }
     Ok(buf)
 }
 
 #[cfg(unix)]
-fn validate_bearer_file_stat(
-    st: &rustix::fs::Stat,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Validation unifiée directe de l'ensemble des attributs fstat avant lecture secrète"
+)]
+fn validate_private_secret_metadata(
+    is_regular_file: bool,
+    has_single_link: bool,
+    uid: u32,
     expected_uid: u32,
+    mode: u32,
+    size: i64,
+    field_name: &'static str,
+    max_reported_bytes: usize,
+    max_read_bytes: usize,
 ) -> Result<(), BootstrapError> {
-    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
+    if !is_regular_file {
         return Err(BootstrapError::ConfigValidation {
-            reason: String::from("bearer_token_path doit désigner un fichier régulier"),
+            reason: format!("{field_name} doit désigner un fichier régulier"),
         });
     }
-    if st.st_nlink != 1 {
+    if !has_single_link {
         return Err(BootstrapError::ConfigValidation {
-            reason: String::from(
-                "bearer_token_path refuse les liens matériels multiples (nlink != 1)",
-            ),
+            reason: format!("{field_name} refuse les liens matériels multiples (nlink != 1)"),
         });
     }
-    if st.st_uid != expected_uid && st.st_uid != 0 {
+    if uid != expected_uid && uid != 0 {
         return Err(BootstrapError::ConfigValidation {
             reason: format!(
-                "propriétaire invalide sur bearer_token_path (UID {} != {expected_uid}/0)",
-                st.st_uid
+                "propriétaire invalide sur {field_name} (UID {uid} != {expected_uid}/0)"
             ),
         });
     }
-    let mode = raw_mode_to_u32(st.st_mode) & 0o7777;
     if !matches!(mode, 0o400 | 0o600 | 0o440 | 0o640) {
         return Err(BootstrapError::ConfigValidation {
             reason: format!(
-                "permissions refusées ({mode:04o}) sur bearer_token_path (attendu 0400/0600/0440/0640)"
+                "permissions refusées ({mode:04o}) sur {field_name} (attendu 0400/0600/0440/0640)"
             ),
         });
     }
-    let max_file_len = i64::try_from(MAX_BEARER_TOKEN_BYTES + 4).unwrap_or(i64::MAX);
-    if st.st_size <= 0 || st.st_size > max_file_len {
+    let max_file_len = i64::try_from(max_read_bytes).unwrap_or(i64::MAX);
+    if size <= 0 || size > max_file_len {
         return Err(BootstrapError::ConfigValidation {
-            reason: format!("jeton porteur vide ou supérieur à {MAX_BEARER_TOKEN_BYTES} octets"),
+            reason: format!("{field_name} vide ou supérieur à {max_reported_bytes} octets"),
         });
     }
     Ok(())
@@ -855,11 +905,12 @@ fn parse_and_validate_bearer_bytes(raw_bytes: &[u8]) -> Result<Zeroizing<String>
 }
 
 #[cfg(target_os = "linux")]
-fn open_confined_token_fd(
+fn open_confined_secret_fd(
     dir_fd: &rustix::fd::OwnedFd,
     _parent: &Path,
     file_name: &OsStr,
     _full_path: &Path,
+    field_name: &'static str,
 ) -> Result<rustix::fd::OwnedFd, BootstrapError> {
     use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 
@@ -872,18 +923,19 @@ fn open_confined_token_fd(
     )
     .map_err(|err| BootstrapError::ConfigValidation {
         reason: format!(
-            "ouverture confinée openat2(BENEATH|NO_XDEV|NO_MAGICLINKS) du jeton porteur refusée : {}",
+            "ouverture confinée openat2(BENEATH|NO_XDEV|NO_MAGICLINKS) de {field_name} refusée : {}",
             std::io::Error::from(err)
         ),
     })
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn open_confined_token_fd(
+fn open_confined_secret_fd(
     dir_fd: &rustix::fd::OwnedFd,
     parent: &Path,
     file_name: &OsStr,
     full_path: &Path,
+    field_name: &'static str,
 ) -> Result<rustix::fd::OwnedFd, BootstrapError> {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -892,22 +944,22 @@ fn open_confined_token_fd(
     // Hors Linux (`openat2` indisponible), confiner par canonicalisation parent/cible et vérification (dev, ino).
     let canon_parent =
         std::fs::canonicalize(parent).map_err(|err| BootstrapError::ConfigValidation {
-            reason: format!("répertoire parent du jeton non résoluble : {err}"),
+            reason: format!("répertoire parent de {field_name} non résoluble : {err}"),
         })?;
     let canon_target =
         std::fs::canonicalize(full_path).map_err(|err| BootstrapError::ConfigValidation {
-            reason: format!("jeton porteur non résoluble ou boucle de liens : {err}"),
+            reason: format!("{field_name} non résoluble ou boucle de liens : {err}"),
         })?;
     if !canon_target.starts_with(&canon_parent) {
         return Err(BootstrapError::ConfigValidation {
-            reason: String::from(
-                "lien symbolique du jeton porteur sortant du répertoire de montage refusé",
+            reason: format!(
+                "lien symbolique de {field_name} sortant du répertoire de montage refusé"
             ),
         });
     }
     let expected_meta = std::fs::symlink_metadata(&canon_target).map_err(|err| {
         BootstrapError::ConfigValidation {
-            reason: format!("stat du jeton porteur impossible : {err}"),
+            reason: format!("stat de {field_name} impossible : {err}"),
         }
     })?;
     let fd = openat(
@@ -918,7 +970,7 @@ fn open_confined_token_fd(
     )
     .map_err(|err| BootstrapError::ConfigValidation {
         reason: format!(
-            "ouverture openat du jeton porteur refusée : {}",
+            "ouverture openat de {field_name} refusée : {}",
             std::io::Error::from(err)
         ),
     })?;
@@ -926,11 +978,11 @@ fn open_confined_token_fd(
     let actual_meta = file
         .metadata()
         .map_err(|err| BootstrapError::ConfigValidation {
-            reason: format!("fstat du jeton porteur ouvert impossible : {err}"),
+            reason: format!("fstat de {field_name} ouvert impossible : {err}"),
         })?;
     if actual_meta.dev() != expected_meta.dev() || actual_meta.ino() != expected_meta.ino() {
         return Err(BootstrapError::ConfigValidation {
-            reason: String::from("changement concurrent du jeton porteur détecté à l'ouverture"),
+            reason: format!("changement concurrent de {field_name} détecté à l'ouverture"),
         });
     }
     Ok(rustix::fd::OwnedFd::from(file))
@@ -1195,5 +1247,139 @@ mod tests {
             let err = read_bearer_token_file(&bad).unwrap_err();
             assert!(!format!("{err}").contains("synthetic"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_key_pem_enforces_nlink_exact_modes_and_owner_checks() {
+        let dir = local_test_dir("aifm-cfg-key-modes").unwrap();
+        let base_cfg = sample_config(dir.path());
+
+        // Quatre modes autorisés (`0400`, `0600`, `0440`, `0640`) -> OK.
+        for allowed in [0o400, 0o600, 0o440, 0o640] {
+            std::fs::set_permissions(
+                &base_cfg.client_key_pem_path,
+                PermissionsExt::from_mode(allowed),
+            )
+            .unwrap();
+            assert!(
+                base_cfg.validate_and_load().is_ok(),
+                "mode {allowed:04o} doit être accepté"
+            );
+        }
+        std::fs::set_permissions(
+            &base_cfg.client_key_pem_path,
+            PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+
+        // Modes hors {0400, 0600, 0440, 0640} -> refusés (y compris 0700 / 0444 / 0450 / 0644 / 0660).
+        for forbidden in [0o700, 0o444, 0o450, 0o644, 0o660] {
+            std::fs::set_permissions(
+                &base_cfg.client_key_pem_path,
+                PermissionsExt::from_mode(forbidden),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    base_cfg.validate_and_load().unwrap_err(),
+                    BootstrapError::ConfigValidation { .. }
+                ),
+                "mode {forbidden:04o} doit être refusé sur la clé privée mTLS"
+            );
+        }
+        std::fs::set_permissions(
+            &base_cfg.client_key_pem_path,
+            PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+
+        // Lien matériel multiple (`nlink == 2`) -> refusé avant lecture.
+        let key_hl = dir.path().join("client-key.hardlink");
+        std::fs::hard_link(&base_cfg.client_key_pem_path, &key_hl).unwrap();
+        assert!(matches!(
+            base_cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
+        ));
+        std::fs::remove_file(&key_hl).unwrap();
+
+        // Contrôle propriétaire (UID effectif ou root 0) et fichier non régulier sur les métadonnées secrètes.
+        assert!(
+            validate_private_secret_metadata(
+                true,
+                true,
+                0,
+                1000,
+                0o400,
+                64,
+                "client_key_pem_path",
+                MAX_PEM_FILE_BYTES,
+                MAX_PEM_FILE_BYTES,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_private_secret_metadata(
+                true,
+                true,
+                1001,
+                1000,
+                0o600,
+                64,
+                "client_key_pem_path",
+                MAX_PEM_FILE_BYTES,
+                MAX_PEM_FILE_BYTES,
+            ),
+            Err(BootstrapError::ConfigValidation { .. })
+        ));
+        assert!(matches!(
+            validate_private_secret_metadata(
+                false,
+                true,
+                1000,
+                1000,
+                0o600,
+                64,
+                "client_key_pem_path",
+                MAX_PEM_FILE_BYTES,
+                MAX_PEM_FILE_BYTES,
+            ),
+            Err(BootstrapError::ConfigValidation { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_key_pem_supports_confined_k8s_symlinks_and_rejects_escapes() {
+        let dir = local_test_dir("aifm-cfg-key-k8s").unwrap();
+        let base_cfg = sample_config(dir.path());
+
+        let mount = dir.path().join("key-mount");
+        let outside = dir.path().join("key-outside");
+        std::fs::create_dir_all(mount.join("..v1")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let v1_key = mount.join("..v1/tls.key");
+        std::fs::write(&v1_key, b"PROJECTED-SECRET-KEY-V1").unwrap();
+        std::fs::set_permissions(&v1_key, PermissionsExt::from_mode(0o440)).unwrap();
+        std::os::unix::fs::symlink("..v1", mount.join("..data")).unwrap();
+        let projected_key = mount.join("tls.key");
+        std::os::unix::fs::symlink("..data/tls.key", &projected_key).unwrap();
+
+        let mut projected_cfg = base_cfg.clone();
+        projected_cfg.client_key_pem_path = projected_key;
+        assert!(projected_cfg.validate_and_load().is_ok());
+
+        let outside_key = outside.join("tls.key");
+        std::fs::write(&outside_key, b"OUTSIDE-SECRET-KEY").unwrap();
+        std::fs::set_permissions(&outside_key, PermissionsExt::from_mode(0o600)).unwrap();
+        let escape_link = mount.join("escape.key");
+        std::os::unix::fs::symlink("../key-outside/tls.key", &escape_link).unwrap();
+
+        let mut escape_cfg = base_cfg;
+        escape_cfg.client_key_pem_path = escape_link;
+        assert!(matches!(
+            escape_cfg.validate_and_load().unwrap_err(),
+            BootstrapError::ConfigValidation { .. }
+        ));
     }
 }
