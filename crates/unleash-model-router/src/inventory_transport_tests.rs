@@ -1293,6 +1293,99 @@ async fn t_f012_013_inventory_gets_one_native_list_without_upload() -> TestResul
 }
 
 #[tokio::test]
+async fn t_f012_013_inventory_projects_native_metadata_without_retaining_it() -> TestResult {
+    // OLL-001 / REQ-MODEL-013: provider metadata is not the closed internal list.
+    struct ProjectionProbe(Mutex<Option<(serde_json::Value, serde_json::Value)>>);
+
+    impl InventoryObservationPort for ProjectionProbe {
+        fn persist<'a>(
+            &'a self,
+            observation: &'a InventoryObservation,
+            inventory: &'a OllamaInventory,
+        ) -> BoxFuture<'a, Result<(), InventoryObservationError>> {
+            Box::pin(async move {
+                let pair = (
+                    serde_json::to_value(observation)
+                        .map_err(|_| InventoryObservationError::Unavailable)?,
+                    serde_json::to_value(inventory)
+                        .map_err(|_| InventoryObservationError::Unavailable)?,
+                );
+                *self
+                    .0
+                    .lock()
+                    .map_err(|_| InventoryObservationError::Unavailable)? = Some(pair);
+                Ok(())
+            })
+        }
+    }
+
+    let body = br#"{
+      "server_metadata":{"model_path":"/synthetic/private/server"},
+      "models":[{
+        "name":"synthetic:135m","model":"synthetic:135m",
+        "modified_at":"2026-12-04T00:00:00Z","size":123456789,
+        "digest":"sha256:synthetic-native-digest",
+        "capabilities":["completion","tools"],
+        "model_path":"/synthetic/private/models/model.gguf",
+        "details":{
+          "parent_model":"","format":"gguf","family":"llama",
+          "families":["llama"],"parameter_size":"134.52M","quantization_level":"F16",
+          "context_length":8192,"embedding_length":576,
+          "runner":"/synthetic/private/bin/runner"
+        }
+      },{"name":"metadata-absent"}]
+    }"#;
+    assert!(serde_json::from_slice::<OllamaInventory>(body).is_err());
+    let expected = serde_json::json!({"models":[{
+        "name":"synthetic:135m","model":"synthetic:135m",
+        "modified_at":"2026-12-04T00:00:00Z","size":123456789,
+        "digest":"sha256:synthetic-native-digest",
+        "details":{"format":"gguf","family":"llama","families":["llama"],
+            "parameter_size":"134.52M","quantization_level":"F16"}
+    },{
+        "name":"metadata-absent","model":null,"modified_at":null,
+        "size":null,"digest":null,"details":null
+    }]});
+    let harness = Harness::new();
+    let observer = Arc::new(ProjectionProbe(Mutex::new(None)));
+    let mut fixture = Fixture::new(json_response(body), Arc::clone(&harness.dispatches)).await?;
+    let execution = harness
+        .run_observed(request(fixture.port, 1000, body.len())?, observer.clone())
+        .await?;
+    let inventory = listed(execution)?;
+    assert_eq!(serde_json::to_value(&inventory)?, expected);
+    let (fact, retained) = observer
+        .0
+        .lock()
+        .map_err(|_| "poisoned projection probe")?
+        .take()
+        .ok_or("inventory was not adopted")?;
+    assert_eq!(retained, expected);
+    assert_eq!(
+        fact["response_digest"],
+        serde_json::json!(Sha256Digest::from_bytes(body))
+    );
+    assert_eq!(fact["response_body_bytes"], serde_json::json!(body.len()));
+    assert_eq!(
+        fact["inventory_digest"],
+        serde_json::json!(unleash_protocol::canonical_sha256(&inventory)?)
+    );
+    let retained_bytes = serde_json::to_string(&(fact, retained))?;
+    for discarded in [
+        "/synthetic/private",
+        "capabilities",
+        "parent_model",
+        "context_length",
+        "embedding_length",
+        "runner",
+    ] {
+        assert!(!retained_bytes.contains(discarded));
+    }
+    harness.assert_one_dispatch_no_secret();
+    assert_get_only(&fixture.capture().await?, fixture.port)
+}
+
+#[tokio::test]
 async fn t_f012_013_inventory_native_extensions_do_not_relax_known_fields() -> TestResult {
     for body in [
         br#"{"capabilities":["completion"]}"#.as_slice(),
