@@ -25,9 +25,10 @@ Les ADR ci-dessous documentent options, risques, coûts de complexité et critè
 | ADR-19 | [Paquet de conception contrôlable par une application](ADR-19-design-package-ingestion.md) | Proposé en R6 ; accepté avec amendement (R7) |
 | ADR-20 | [Mention Signed-off-by facultative](ADR-20-contribution-signoff.md) | Accepté le 25 novembre 2026 pour les contributions (Q-06) |
 
-## Proposition du 27 novembre 2026
+## Propositions ouvertes et numérotation
 
-- [ADR-21](ADR-21-mysql-persistence.md) couvre l’option MySQL distante, l’exclusivité d’écriture et la qualification du second moteur de stockage.
+- [ADR-21](ADR-21-mysql-persistence.md) (`proposé`) couvre l’option MySQL distante, l’exclusivité d’écriture et la qualification du second moteur de stockage : SQLite reste le moteur par défaut (`INV-033`), les `23` tests `t_f002_mysql_*` attendent une infrastructure MySQL 8.4 TLS dédiée (`EXT-MYSQL`).
+- **Numéro d’ADR `22` réservé (non matérialisé)** : ce numéro a été cité historiquement dans le journal M3 lors de discussions précédant [ADR-23](ADR-23-current-database-schema.md) ; aucun fichier de décision numéroté `22` n’a été émis ni accepté, sans perte de décision (l’index compte vingt-trois fichiers `ADR-01`..`ADR-21`, `ADR-23` et `ADR-24`).
 
 ## Procédure d’adoption
 
@@ -41,7 +42,7 @@ Une supersession conserve l’ADR ancien et pointe vers le nouveau. Toutes les q
 
 ## Proposition du 2 décembre 2026
 
-- [ADR-24](ADR-24-aifm-worker-pull.md) fixe le bootstrap et l'exécution opt-in des workers éphémères depuis AIFM C12 sans dépendance obligatoire (produit autonome par défaut), la séparation stricte entre configuration de confiance et contenu de mission, l'épinglage `abc@7`/`abc@8`, le démarrage at-most-once (`claim-start`) et la soumission/réconciliation de revue (`review-context` / `review-report`).
+- [ADR-24](ADR-24-aifm-worker-pull.md) (`proposé`) fixe le bootstrap et l'exécution opt-in des workers éphémères depuis AIFM C12 sans dépendance obligatoire (produit autonome par défaut, `unleash-aifm-bootstrap` absent des dépendances d'exécution de `unleashd`, `unleash-client`, `unleash-tui` et `unleash-gui`), la séparation stricte entre configuration de confiance et contenu de mission, l'épinglage `abc@7`/`abc@8`, le démarrage at-most-once (`claim-start`) et la soumission/réconciliation de revue (`review-context` / `review-report`). Les tranches 1 & 2 (`g0010`) et les durcissements Piste C (`g0011-v1-qualif` : `R7-011`, reprise `/acknowledge` multi-restart, canonisation flottante CPython, `fstat`) sont intégrés sur `dev`, en attente de qualification croisée AIFM/AI-Guard avant ratification.
 
 ## Décisions R6
 

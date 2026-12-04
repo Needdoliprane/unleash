@@ -2,18 +2,21 @@
   "evidence_id": "EV-F001-009",
   "test_id": "T-F001-009",
   "requirement_id": "REQ-CORE-009",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "result": "partial",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-daemon/tests/t_f001_009_bounded_queues_backpressure.rs",
     "crates/unleash-daemon/src/subscriptions.rs",
-    "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs"
+    "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs",
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs",
+    "crates/unleash-process-host/src/host.rs"
   ],
   "verified_tests": [
     "crates/unleash-daemon/tests/t_f001_009_bounded_queues_backpressure.rs::t_f001_009_bounded_writer_queue_backpressure_and_slow_subscriber_isolation",
@@ -23,13 +26,16 @@
     "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs::corrupt_store_starts_locked_diagnostic_without_touching_database",
     "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs::corruption_after_readonly_preflight_does_not_start_diagnostic",
     "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs::diagnostic_recovery_refuses_project_scoped_session_even_with_proof",
-    "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs::unqualified_sqlite_build_is_not_reported_as_corruption"
+    "crates/unleash-daemon/tests/t_m1_corrupt_diagnostic.rs::unqualified_sqlite_build_is_not_reported_as_corruption",
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs::t_g0011_a01_201_dropped_subscribe_events_clients_release_ipc_permits",
+    "crates/unleash-process-host/src/host.rs::control_tests::t_eng_async_001_conn_handles_stay_bounded_across_sequential_connections"
   ],
   "clauses_verified": [
-    "Bounded writer and subscriber queues emit ResourceBusy/Backpressure without blocking diagnostics",
-    "Slow non-reading subscriber dropped independently while durable receipts & events remain preserved"
+    "Bounded writer/subscriber queue backpressure, dropped SubscribeEvents IPC permit release (Track A t_g0011_a01_201), bounded process-host connection handles (Track B t_eng_async_001), slow-subscriber drop at hub unit level"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "Integration-level assertion confirming slow subscriber stream termination and queue-depth/memory-growth curve telemetry under load (A06-311)"
+  ],
   "external_gates": [],
-  "limits": "Backpressure saturation and slow subscriber isolation verified under bounded queue config."
+  "limits": "Reclassified passed -> partial (A06-311): bounded queue & Track A/B permit/handle release verified; integration slow-reader disconnect assertion & depth/memory curve checks pending."
 }

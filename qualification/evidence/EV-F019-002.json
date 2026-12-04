@@ -2,19 +2,23 @@
   "evidence_id": "EV-F019-002",
   "test_id": "T-F019-002",
   "requirement_id": "REQ-AUTO-002",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
   "result": "partial",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-harness/tests/t_f019_automations.rs",
     "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs",
     "crates/unleash-store/tests/t_v1_store_2f.rs",
-    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs"
+    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs",
+    "crates/unleash-store/tests/t_auto01_mechanical_replay.rs",
+    "crates/unleash-daemon/tests/t_g0010_aifm_worker_pull.rs",
+    "crates/unleash-aifm-bootstrap/src/wire.rs"
   ],
   "verified_tests": [
     "crates/unleash-harness/tests/t_f019_automations.rs::t_f019_002_q20_catalog_lists_all_six_templates_and_recommends_deterministically",
@@ -22,7 +26,14 @@
     "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs::t_3bc_automations_full_lifecycle_q20_and_guards",
     "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs::t_3bc_f009_publication_eval_cleanup_and_save_cas_guards",
     "crates/unleash-store/tests/t_v1_store_2f.rs::t_f019_automations_full_lifecycle_and_invariants",
-    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs::e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore"
+    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs::e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs::t_auto_dryrun_false_green_01_fail_step_and_budget_enforced",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs::t_auto_dryrun_false_green_01_adversarial_bypasses_blocked",
+    "crates/unleash-harness/tests/t_f019_automations.rs::t_a01_101_replay_rows_template_reserves_bounded_retry_margin",
+    "crates/unleash-store/tests/t_auto01_mechanical_replay.rs::t_a01_306_repeated_replay_eligibility_and_checkpoint_never_leak_preparation_pins",
+    "crates/unleash-daemon/tests/t_g0010_aifm_worker_pull.rs::t_g0010_17_review_context_cpython_floats_and_finish_resumption_a03_002",
+    "crates/unleash-aifm-bootstrap/src/wire.rs::wire::tests::canonical_ascii_json_matches_cpython_float_and_int_matrix",
+    "crates/unleash-aifm-bootstrap/src/wire.rs::wire::tests::python_whitespace_rejects_ascii_group_separators_001c_to_001f"
   ],
   "clauses_verified": [
     "Q-20 6-template deterministic recommendation, evaluation-only purpose snapshots, operational StartRun block, dry-run/IPC candidate digest checks"

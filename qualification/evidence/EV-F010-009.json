@@ -2,25 +2,29 @@
   "evidence_id": "EV-F010-009",
   "test_id": "T-F010-009",
   "requirement_id": "REQ-GIT-009",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
   "result": "partial",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-daemon/src/broker_journal_sqlite_tests.rs",
     "crates/unleash-daemon/src/git_ref_adoption/tests.rs",
     "crates/unleash-daemon/src/ipc/skills_reports.rs",
-    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs"
+    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_d.rs"
   ],
   "verified_tests": [
     "crates/unleash-daemon/src/broker_journal_sqlite_tests.rs::broker_journal::sqlite_tests::t_f010_009_persists_git_observation_unknown_after_reopen",
     "crates/unleash-daemon/src/git_ref_adoption/tests.rs::git_ref_adoption::tests::t_git02_post_cas_divergence_or_checkout_yields_outcome_unknown",
     "crates/unleash-daemon/src/ipc/skills_reports.rs::ipc::skills_reports::delta_tests::t_git02_post_cas_divergence_or_checkout_keeps_outcome_unknown_and_lease",
-    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs::e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore"
+    "crates/unleash-daemon/tests/e2e_v1_acceptance.rs::e2e_v1_parcours_k_o_connectors_reports_git_unknown_backup_restore",
+    "crates/unleash-daemon/tests/t_v1_ipc_3b_d.rs::t_a01_203_reconcile_outcome_unknown_integration_releases_lease_and_unblocks_next_publish",
+    "crates/unleash-daemon/src/ipc/skills_reports.rs::ipc::skills_reports::delta_tests::t_a01_203_cas_pre_update_race_returns_target_moved_and_r4_desired_state_present"
   ],
   "clauses_verified": [
     "GIT-02 post-CAS divergence/checkout -> OutcomeUnknown & persistent lease; crash recovery before observation"

@@ -1,7 +1,7 @@
 # g0003-m2 — Exécutions, modèles et processus
 
-- Statut : done
-- Clôturé le 30 novembre 2026 sur `origin/dev@e4b6c70227f4abf2859927760f10fce42e9b9f3f` ; rapport [qualification/m2/exit.md](../../../../qualification/m2/exit.md) (34/39 preuves `EV-*` `passed`, 0 échec, 5 `not_run` tracées ; CI `46538405567` 5/5 `success`, `RETEX-015` appliqué).
+- Statut : blocked
+- Réouvert le 4 décembre 2026 suite aux contre-audits sur `dev@b8b4fe98` (`A06-007`, `R7-002..012`) et aligné sur `goal/g0011-v1-qualif/integration@e39d2431d29cef6ea9af8c72117d8875360a1044` ; rapport [`qualification/m2/exit.md`](../../../../qualification/m2/exit.md) (**`8 passed, 29 partial, 2 not_run, 0 failed`** sur `39` preuves `EV-*`, remplaçant la clôture historique `34/39` sur `e4b6c702`) ; CI `macos-latest` sur `e39d2431` attendue après push.
 - Rattaché au programme `g0000-v1` et au Goal Codex existant `01a1eeb2-a996-7291-9f6d-1e99f6534683`
 - Branche : `goal/g0003-m2@c2d1107`, préparation issue de `dev@ab2b7ba`, socle historique `dev@8598866` intégré en `cdb16bd`
 - Options : merge=oui, dry-run=non
@@ -44,6 +44,15 @@ Sur ce poste, exécuter les compilations, tests, formatages, analyses Clippy et 
 Le Store a un seul écrivain par phase. Les connexions F011 et F012 au daemon se coordonnent sur les mêmes points IPC et de composition. Les appels payants, environnements externes et validations d’OS restent soumis au mandat et aux preuves distinctes du programme.
 
 ### Actions de clôture ouvertes
+
+Réévaluation sur `e39d2431d29cef6ea9af8c72117d8875360a1044` (`A06-007`, [`qualification/m2/exit.md`](../../../../qualification/m2/exit.md)) : **`8 passed, 29 partial, 2 not_run, 0 failed`** (`F003` `3/8/0`, `F011` `2/6/2`, `F012` `3/15/0`). Le clôturé historique `e4b6c702` (`34/39 passed`) provenait de l'ancien décompte `gen_m2_evidence.py` ; le jalon repasse `blocked` jusqu'à fermeture des témoins internes et portes externes :
+
+| Périmètre ouvert (`e39d2431`) | Prochain résultat observable | Blocage / Dépendance |
+| --- | --- | --- |
+| `EV-F011-007, 009` (`not_run`) & sous-clauses `EV-F003/F011/F012` `partial` | Compléter `EV-F003-001/003/006/007`, `EV-F011-001/004/006/008/010` (`discovery_trace`, arbre OS, E2E CSI/OSC, matrice GUI/stop/worktree) et `EV-F012-001/002/003/006/007` | Témoins internes restants + `EXT-OS` (`EV-F011-010` reboot) |
+| Modèles réels & runner macOS (`EXT-MODEL*`, `EXT-OS`) | Qualification Q-19 `Ollama`/`LM Studio`/`llama.cpp` (`H1`/`H2`), essais live + `gpt-6.1-sol`/`claude-fable-5-2` (`EXT-MODEL`, incluant `EXT-LIVE` `R7-007`) et `Rust (macos-latest)` sur `e39d2431` | `EXT-MODEL-LOCAL`, `EXT-MODEL`, `EXT-OS` |
+
+Historique consolidé de l'ancienne table M2 (travaux antérieurs jusqu'au 30 novembre 2026 ; conservé pour traçabilité) :
 
 13 des 16 lots sont intégrés. Le transport, l’observation Store, la préparation Ollama et la lecture SQLite de l’autorisation durable sont intégrés. `c2d1107` rend l’attestation d’affectation obligatoire pour le classement partagé et le bail. Le réveil automatique F003, le raccord natif F012 et les critères de sortie du jalon restent ouverts. [Port SQLite](journal.md#validation-ciblée-du-port-authorizing) · [Admission commune](journal.md#admission-commune-intégrée)
 

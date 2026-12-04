@@ -2,20 +2,25 @@
   "evidence_id": "EV-F017-007",
   "test_id": "T-F017-007",
   "requirement_id": "REQ-SEC-007",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "result": "partial",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-action-broker/tests/t_f017_007_cache_revocation_races.rs",
     "crates/unleash-action-broker/tests/t_f017_regressions.rs",
     "crates/unleash-action-broker/src/cache.rs",
     "crates/unleash-daemon/tests/t_f012_probe_mandates_ipc.rs",
-    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs"
+    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs",
+    "crates/unleash-store/src/provider_probe_mandates.rs",
+    "crates/unleash-daemon/tests/t_f012_connect_ipc.rs",
+    "crates/unleash-daemon/tests/t_m1_request_backup_ipc.rs",
+    "crates/unleash-daemon/tests/e2e_m2_terminal_recovery.rs"
   ],
   "verified_tests": [
     "crates/unleash-action-broker/tests/t_f017_007_cache_revocation_races.rs::t_f017_007_cache_bounds_invalidation_revocation_and_multithread_race",
@@ -36,12 +41,25 @@
     "crates/unleash-daemon/tests/t_f012_probe_mandates_ipc.rs::t_f012_013_policy_mandates_are_causal_scoped_and_do_not_reactivate_on_replay",
     "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs::t_audit_w3b_sec003_guard_config_health_and_backup_enforcement",
     "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs::t_audit_w3b_terminal_denial_cleans_volatile_secrets_and_renewal_approval_not_disposed",
-    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs::t_audit_w3b_terminal_guard_approval_canary_and_sqlite_arg_redaction"
+    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs::t_audit_w3b_terminal_guard_approval_canary_and_sqlite_arg_redaction",
+    "crates/unleash-store/src/provider_probe_mandates.rs::provider_probe_mandates::tests::t_f012_013_binding_revocation_expiry_and_lineage_are_distinct",
+    "crates/unleash-daemon/tests/t_f012_connect_ipc.rs::t_f012_013_connect_old_lineage_is_rejected_before_mandate_resolution",
+    "crates/unleash-daemon/tests/t_f012_connect_ipc.rs::observation_scenarios::policy_scenarios::t_f012_013_connect_policy_digest_change_after_admission_disposes_without_dispatch",
+    "crates/unleash-daemon/tests/t_m1_request_backup_ipc.rs::standard_policy_does_not_deny_internal_backup",
+    "crates/unleash-daemon/tests/e2e_m2_terminal_recovery.rs::reattach_scenarios::input_scenarios::c5_scenarios::standard_policy_does_not_deny_terminal_acquisition_nor_input",
+    "crates/unleash-daemon/tests/e2e_m2_terminal_recovery.rs::reattach_scenarios::input_scenarios::c5_scenarios::policy_change_after_launch_engagement_never_launches",
+    "crates/unleash-daemon/tests/e2e_m2_terminal_recovery.rs::reattach_scenarios::input_scenarios::c5_scenarios::policy_change_after_input_engagement_never_writes",
+    "crates/unleash-daemon/tests/e2e_m2_terminal_recovery.rs::reattach_scenarios::input_scenarios::c5_scenarios::unqualified_strict_policy_never_writes_nor_launches"
   ],
   "clauses_verified": [
-    "Cache 300s UTC-rewind cap, multi-thread CAS revocation races, probe mandate replay/revocation isolation & T-F017-013 policy-snapshot pinning"
+    "Cache 300s UTC-rewind cap, multi-thread CAS revocation races, dual probe mandate CAS revocation keeping 2nd mandate active, expiration & old-lineage checks (A06-311), and T-F017-013 policy snapshot pinning across backup & terminal launch/input (R7-008)"
   ],
-  "clauses_not_run": [],
-  "external_gates": [],
-  "limits": "Covers cache races, dual probe mandate CAS revocation, and T-F017-013 policy revision pinning (W3B)."
+  "clauses_not_run": [
+    "Guard-mutation test for T-F017-013 policy-change terminal guards failing cleanly on pre-refusal daemon stop (g0003-m2 residual limit)",
+    "Live revocation coherence against an external AI-Guard service (EXT-GUARD)"
+  ],
+  "external_gates": [
+    "EXT-GUARD"
+  ],
+  "limits": "Reclassified passed -> partial (R7-008, A06-311): covers both T-F017-007 and T-F017-013 (cache races, dual mandate CAS, expiry/old-lineage, backup & terminal policy snapshot pinning); T-F017-013 guard-mutation red check & external AI-Guard revocation (EXT-GUARD) remain open."
 }

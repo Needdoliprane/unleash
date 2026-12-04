@@ -5,9 +5,12 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-# Par défaut, un avis `unmaintained` n'est émis que pour une dépendance directe d'un membre du workspace.
-# RUSTSEC-2024-0370 (proc-macro-error 1.0.4, tiré par glib-macros 0.18.5 / gtk3-macros 0.18.2) est
-# transitif : il n'est pas signalé, son ignore a donc été retiré.
+# En format v2 de cargo-deny (0.16+ / 0.21.0), le défaut d'`unmaintained` est `"all"` (contrairement à v1).
+# Nous appliquons explicitement `unmaintained = "workspace"` : les dépendances directes non maintenues
+# restent refusées (sauf exception motivée ci-dessous), tandis que `RUSTSEC-2024-0370` (`proc-macro-error`
+# 1.0.4, transitif via `glib-macros` 0.18.5 / `gtk3-macros` 0.18.2 de Tauri / WebKitGTK Linux sans mise à
+# jour amont) est écarté en tant que dépendance transitive.
+unmaintained = "workspace"
 ignore = [
   # RUSTSEC-2026-0594 (nonces de cookies privés répétables après `fork`) : la ligne 0.18 est corrigée par
   # le verrou (`cookie` 0.18.3). La ligne 0.16.2 n'a pas de version corrigée (l'avis ne corrige que

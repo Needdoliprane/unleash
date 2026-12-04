@@ -2,20 +2,22 @@
   "evidence_id": "EV-F006-010",
   "test_id": "T-F006-010",
   "requirement_id": "REQ-COMP-010",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all ; python3 -B -m unittest discover -s tools/design-package",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "result": "partial",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-store/tests/t_f006_workflow_draft.rs",
     "crates/unleash-daemon/tests/t_f006_workflow_draft_ipc.rs",
     "crates/unleash-daemon/tests/t_v1_ipc_3b_c.rs",
     "crates/unleash-daemon/tests/e2e_v1_acceptance.rs",
-    "tools/design-package/test_workflow_draft_save_contract.py"
+    "tools/design-package/test_workflow_draft_save_contract.py",
+    "apps/gui-renderer/src/__tests__/qualifTrackD.test.tsx"
   ],
   "verified_tests": [
     "crates/unleash-store/tests/t_f006_workflow_draft.rs::t_f006_010_draft_is_hidden_outside_its_project_and_refuses_bad_creations",
@@ -39,13 +41,16 @@
     "tools/design-package/test_workflow_draft_save_contract.py::test_t_f006_010_requires_a_closed_text_payload",
     "tools/design-package/test_workflow_draft_save_contract.py::test_t_f006_010_requires_a_draft_uuid",
     "tools/design-package/test_workflow_draft_save_contract.py::test_t_f006_010_requires_a_positive_expected_revision",
-    "tools/design-package/test_workflow_draft_save_contract.py::test_t_f006_010_requires_a_project_uuid"
+    "tools/design-package/test_workflow_draft_save_contract.py::test_t_f006_010_requires_a_project_uuid",
+    "apps/gui-renderer/src/__tests__/qualifTrackD.test.tsx::GUI-008 / A04-003 / A04-004 / A04-103 : inspecte le rapport de validation workflow, invalide sur édition, bloque la publication invalide et classe OutcomeUnknown sur PauseRun"
   ],
   "clauses_verified": [
-    "Manual draft derivation from exact published version, UTF-8 byte-split >1 MiB segmented upload & ReadArtifact chunking",
-    "Cross-project draft isolation, deprecated vs revoked visibility, and save revision contract checks"
+    "Manual text workflow draft creation, cross-project isolation, deprecated vs revoked visibility, save revision CAS, GUI validation invalidation & invalid publish guard (Track D GUI-008)"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "ReadArtifact with artifact_ref.kind=workflow_draft_revision (>1 MiB multi-byte UTF-8 boundary chunking & out-of-range offset refusal — absent from daemon IPC, A06-201/A06-213)",
+    "Draft-from-version derivation IPC readback & partial error resolution preserving unresolved validation diagnostics (A06-201)"
+  ],
   "external_gates": [],
-  "limits": "All draft bytes/UTF-8 segmentation, reopen persistence, and Python save-contract tests verified."
+  "limits": "Reclassified passed -> partial (A06-201/A06-213): manual text drafts, CAS, schema checks & Track D GUI-008 verified; workflow_draft_revision ReadArtifact chunking & derived draft IPC readback pending."
 }

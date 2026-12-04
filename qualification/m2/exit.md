@@ -1,60 +1,40 @@
 # M2 — Exécutions, modèles et processus
 
-Le jalon M2 (F003 `agent-runtime`, F011 `terminal-pool`, F012 `model-api-router`) est qualifié sur la publication #7 `origin/dev@e4b6c70227f4abf2859927760f10fce42e9b9f3f` (schéma courant SQLite ADR-23 `CURRENT_SCHEMA_VERSION = 23`, zéro couche legacy ni chaîne de migrations pré-V1).
+Le jalon M2 (`F003` `agent-runtime`, `F011` `terminal-pool`, `F012` `model-api-router`) est réévalué sur `goal/g0011-v1-qualif/integration@e39d2431d29cef6ea9af8c72117d8875360a1044` (schéma courant SQLite ADR-23 `CURRENT_SCHEMA_VERSION = 33`, banc Docker Linux `unleash-bench-m4b-20261125`). Son statut de jalon est rouvert (`blocked`, voir [g0003-m2](../.claude/state/goals/g0003-m2/goal.md) et `A06-007`) : le clôturé historique `e4b6c70227f4abf2859927760f10fce42e9b9f3f` (publication #7, `CURRENT_SCHEMA_VERSION = 23`, `34/39 passed` produit par l'ancien `gen_m2_evidence.py`) est remplacé par la réconciliation clause par clause des `39` preuves `EV-*` ci-dessous.
 
-## Parcours validés
+## Parcours validés et renforcements `g0011` (Pistes A, B, C)
 
 - **F003 — Exécutions d'agents et ordonnancement durable (`REQ-AGENT-001`..`009`)** :
-  - Admission globale partagée par les invocations d'agents, les workers de replay et les sondes fournisseurs (plafond 5 par défaut, 50 au maximum, réserve de contrôle respectée, jamais de 6ᵉ place cachée, 51ᵉ place refusée par test de propriété).
-  - Réveil automatique du tour d'ordonnancement depuis `unleashd` après `AssignTask`, redémarrage (`DaemonReady`) et libération d'une place par invocation, worker de replay ou sonde ; réessais coalescés ; séparation durable claims / observations / jugements (`evidence_claims`) et liaison tardive de slot (`workflow_late_binding`) vérifiées contre contournements (`E1`–`E5`).
-  - Point de contrôle bloqué en vol d'appel modèle, drainage mixte 50→5 et mort brutale `SIGKILL` du binaire `unleash-agent-worker` réel conservant les décomptes durables sans libération non prouvée.
+  - Admission globale partagée par invocations d'agents, workers de replay et sondes fournisseurs (plafond 5 par défaut, 50 max, réserve dure de contrôle, 51ᵉ refusée) ; réveil automatique depuis `unleashd`, séparation `evidence_claims`, liaison tardive de slot et `SIGKILL` du binaire `unleash-agent-worker` dans `t_f003_scheduler_sqlite`.
+  - **Renforcements Piste A (`e39d2431`)** : récupération de slots sur checkpoint/SIGKILL/annulation en réconciliation et non-fuite CAS lors de neutralisation rejouée (`t_g0011_b8_worker_checkpoint_and_a01_001_sigkill_and_restart_release_slots`, `t_g0011_a01_001_cancel_run_releases_reconciling_slot_and_wakes_queued`, `t_g0011_neutralization_skipped_or_replayed_never_leaks_cas_pin_or_orphan_ref`), admission prioritaire de contrôle urgent pendant un replay actif (`t_g0011_a01_302_urgent_control_admitted_during_active_replay`), et rafale de 12 probes + `AssignTask` sans blocage (`t_g0011_a01_002_burst_12_connect_probes_and_assign_task_no_stall`).
 - **F011 — Hôte processus, PTY et réconciliation (`REQ-TERM-001`..`006`, `008`, `010`)** :
-  - Acquisition authentifiée, secret de contrôle issu de `getrandom` (`RandomSourceUnavailable` sans repli), liaison au même hôte PTY vivant après `SIGKILL` du daemon, rotation de capacité, refus d'ancienne capacité et d'autre lignée, `ResizeTerminal`, `ReleaseTerminal`, perte d'accusé (C2/C4/C5) sans second effet.
-  - Disposition factuelle `dispose_terminal_release` sur schéma courant ADR-23 (`ReconcileProcess`), alignée sur `HOST_PROTOCOL_VERSION = 2`, avec déblocage causal du run lié et conservation des autres barrières (`t_f011_terminal_allocation` 75/75, `e2e_m2_terminal_recovery` 41/41 sur le vrai daemon/host).
-- **F012 — Routeur modèles, profils, placements et Context v2 (`REQ-MODEL-001`..`018`, 18/18 lignes `passed`)** :
-  - Profils versionnés immuables, politiques de modèle publiées/révoquées, `model_policy=forbidden` refusé avant tout effet (`CapabilityDenied` / `ModelCallsForbidden`), chemin cloud OpenAI Responses et Anthropic Messages derrière le writer et le broker sur TLS loopback réel (usage, 429, flux interrompu, timeout, résultat tardif, issue inconnue conservant réservation et budget).
-  - Placement distant approuvé (`approved_remote`) avec réservation budgétaire multi-comptes avant réseau, tarification USD exigée et relâchement sur refus pré-dispatch (`t_f012_remote_placement` 13/13, `t_f012_remote_placement_ipc` 1/1).
-  - `unleash.context.v2` (`REQ-MODEL-010` / `T-F012-010`) : validation et reconstruction déterministes, garde anti-continuation (`RemoteContextReferenceForbidden`) câblée sur Responses et Messages, contrôles d'opaque/lignée/compaction/localité/dialecte et défenses DoS DAG/JSON (`t_f012_010_explicit_context` 13/13 + tests transport TLS).
+  - Acquisition authentifiée, secret `getrandom` (`RandomSourceUnavailable` sans repli), rattachement au même PTY vivant après `SIGKILL` du daemon, perte d'accusé `C2/C4/C5` sans second effet et `ReconcileProcess` (`t_f011_terminal_allocation` 75/75, `e2e_m2_terminal_recovery` 41/41).
+  - **Renforcements Piste B (`e39d2431`)** : exposition IPC de la sortie et d'un descendant détaché par `StopProcess` (`t_a06_214_stop_process_observes_exit_and_detached_descendant`), bornage des poignées de contrôle (`t_eng_async_001_conn_handles_stay_bounded_across_sequential_connections`), nettoyage de bootstrap malformé (`t_audit_track_b_malformed_bootstrap_is_scrubbed_and_removed`), rédaction des secrets `argv`/env et de l'ensemble des `30` formes d'arguments SQLite (`track_b_priv001_*`, `track_b_a02_102_*`).
+- **F012 — Routeur modèles, profils, placements et Context v2 (`REQ-MODEL-001`..`018`)** :
+  - Profils versionnés immuables, politiques publiées/révoquées, `model_policy=forbidden` refusé avant tout effet, OpenAI Responses / Anthropic Messages sur TLS loopback, `approved_remote` avec réservation worst-case pré-dispatch et `unleash.context.v2` (`t_f012_010_explicit_context`).
+  - **Renforcements Piste A (`e39d2431`)** : réconciliation `429`/`503` sur sondes distantes (`t_a01_202_remote_probe_429_retry_exhaustion_reconcile_a`, `t_a01_202_remote_probe_503_reconcile_releases_and_unblocks_b`), refus budget absent/épuisé et libération de réservation sur probe pré-époque non dispatchée (`t_a01_204_*`, `t_g0011_prior_epoch_undispatched_remote_probe_recovery_releases_budget_reservation`), port fermé / `OutcomeUnknown` résolu par réconciliation (`t_g0011_a01_004_*`), échéance `0 ms` fail-closed et libération sans ligne d'autorisation (`t_g0011_a01_301_*`), persistance durées/usage Ollama (`t_b8_a5_02_*`) et élimination de l'expiration murale `1 s` dans `t_f012_connect_store`.
 
-## Vérification Docker locale et CI hébergée (`e4b6c70227f4abf2859927760f10fce42e9b9f3f`)
+## Vérification Docker locale (`e39d2431`) et CI antérieure (`e4b6c702` / `776fe9b6`)
 
-Banc Docker Linux partagé (`unleash-bench-m4b-20261125`, `--network none`, Rust 1.94.1, SQLite embarquée) et GitHub Actions exécution [`46538405567`](https://github.com/Needdoliprane/unleash/actions/runs/46538405567) (30 novembre 2026) :
-
-| Contrôle exécuté | Environnement | Résultat |
+| Contrôle / Banc | Périmètre | Résultat observé |
 | --- | --- | --- |
-| `renderer-install`, `typecheck`, `lint`, `test`, `build` | Banc Docker (`intm2@e4b6c702`) | Vert (5/5 `code 0`) |
-| `cargo fmt --all -- --check` | Banc Docker + CI Ubuntu + CI macOS | Vert (`code 0`) |
-| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | Banc Docker + CI Ubuntu + CI macOS | Vert (`code 0`) |
-| `cargo test --workspace --all-features --no-fail-fast` | Banc Docker (`intm2-test.log`) | **1 082 passés, 0 échec, 42 ignorés** (169 suites) |
-| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` | Banc Docker + CI Ubuntu + CI macOS | Vert (`code 0`) |
-| `fixture-build` + `fixture-test` (`gates.sh`) | Banc Docker (`intm2-fixture-test.log`) | **31 passés, 0 échec** (169 suites) |
-| `docker top unleash-bench-m4b-20261125` | Banc Docker post-campagne | Propre (zéro daemon/worker orphelin) |
-| CI `GUI Renderer (React/TypeScript)` (`142270374574`) | GitHub Actions (`ubuntu-latest`) | `success` (50 s) |
-| CI `Dépendances (cargo-deny)` (`142270375031`) | GitHub Actions (`ubuntu-latest`) | `success` (53 s) |
-| CI `Dossier de conception` (`142270375082`) | GitHub Actions (`ubuntu-latest`) | `success` (17 s ; `0 errors, 0 warnings`) |
-| CI `Rust (ubuntu-latest)` (`142270375052`) | GitHub Actions (`ubuntu-latest`) | `success` (12 m 11 s ; 1 082 + 31 fixture passés, 0 échec) |
-| CI `Rust (macos-latest)` (`142270375165`) | GitHub Actions (`macos-latest` ARM64) | `success` (17 m 24 s ; 1 114 campagne passés, 0 échec ; voir limite `RETEX-015` sur `fixture`) |
+| Banc Docker Linux (`unleash-bench-m4b-20261125` sur `e39d2431`) | `fmt --check`, `clippy --workspace --all-targets --all-features -- -D warnings`, `doc -D warnings`, campagne `--locked --offline` | **`code 0`** — **`1 893` passés, `0` échec, `82` ignorés** |
+| Suite fixture `--ignored` (`e39d2431`, avec `--skip ::track_b_process_host_driver`, sans `live_` / `t_f002_mysql_`) | Binaires `unleash`, `unleashd`, `unleash-process-host`, `unleash-agent-worker` | **`46` passés, `0` échec** |
+| CI GitHub Actions historique M2 (`e4b6c702`, exécution `46538405567`) | `ubuntu-latest` + `macos-latest` ARM64 + `cargo-deny` + `gui-renderer` + dossier | Clôture M2 initiale du 30 nov. 2026 (`1 082 + 31` / `1 114`) ; relance `macos-latest` sur `e39d2431` attendue après push sur `dev` |
 
-## Preuves `EV-F003 / EV-F011 / EV-F012` générées
+## Preuves réconciliées `EV-F003 / EV-F011 / EV-F012` sur `e39d2431`
 
-Produites de manière déterministe par [tools/qualification/gen_m2_evidence.py](../../tools/qualification/gen_m2_evidence.py) depuis les journaux réels Docker + Ubuntu CI + macOS CI au commit `e4b6c70227f4abf2859927760f10fce42e9b9f3f` (horodatage `2026-11-30T23:56:18Z`) :
+Réconciliées clause par clause dans [qualification/evidence/](../evidence/) (remplaçant le décompte historique `34/39 passed` de `e4b6c702`) :
 
-- **39 fichiers** écrits dans [qualification/evidence/](../evidence/) : **34 `passed`, 0 `failed`, 5 `not_run`**.
-- **F012** : **18 / 18 `passed`** (`EV-F012-001` à `EV-F012-018`).
-- **F011** : **8 / 10 `passed`** (`EV-F011-001`..`006`, `008`, `010`), 2 `not_run` (`EV-F011-007`, `EV-F011-009`).
-- **F003** : **8 / 11 `passed`** (`EV-F003-001`, `003`..`009`), 3 `not_run` (`EV-F003-002`, `010`, `011`).
+| Feature | `passed` | `partial` | `not_run` | `failed` | Total | Observations exactes (`e39d2431`) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `F003` (`agent-runtime`) | `3` | `8` | `0` | `0` | `11` | `EV-F003-004, 005, 008` `passed` ; `EV-F003-001, 002, 003, 006, 007, 009, 010, 011` `partial` (`A06-001, 103, 104, 208` + `EXT-MODEL`). |
+| `F011` (`terminal-pool`) | `2` | `6` | `2` | `0` | `10` | `EV-F011-003, 005` `passed` ; `EV-F011-001, 002, 004, 006, 008, 010` `partial` (`A06-005, 006, 202, 305, 306`, `R7-002`, `EXT-OS`) ; `EV-F011-007, 009` `not_run`. |
+| `F012` (`model-api-router`) | `3` | `15` | `0` | `0` | `18` | `EV-F012-004, 005, 010` `passed` ; `15` `partial` (`A06-115, 116, 210, 307, 311` + `EXT-MODEL`, `EXT-MODEL-LOCAL`, `EXT-LIVE` consolidée sous `EXT-MODEL` `R7-007`). |
+| **Total M2 (`3` features)** | **`8`** | **`29`** | **`2`** | **`0`** | **`39`** | **`0 failed`** ; `8` `passed`, `29` `partial`, `2` `not_run`. |
 
-## Revues, RETEX et limites explicites
+## Limites et portes externes ouvertes (`EXT-*`)
 
-1. **Double revue indépendante (`code-review` Standards + Spécification/Avocat du Diable)** : exécutée sur chacune des tranches de clôture M2 (`remote-placement`, `f011-close`, `f003-close`, `f012-context-v2`) ; tous les blocages et écarts (`E1`–`E5` sur `f003-close` et `f012-context-v2`, `B1`–`B4`, `HOST_PROTOCOL_VERSION`, `DeferToPrimarySkill`) ont été corrigés et vérifiés avant fusion.
-2. **`RETEX-015` (masquage `| tee` en CI sur macOS)** : la lecture directe du journal `Rust (macos-latest)` par `gen_m2_evidence.py` a révélé que `provider_service_evaluation::tests::generation_ipc::t_f012_generation_active_mandate_persists_one_result_and_replays_after_restart` (test macOS hors convention `T-F012-NNN`, non compté dans les 34 preuves) avait échoué sur `InsecurePermissions` (`0o755` vs `0o700` sur `/tmp/f012-gen-ipc-*`), masqué par `| tee` sans `set -o pipefail` dans `.github/workflows/ci.yml`. Correctif appliqué dans le commit de clôture : `set -o pipefail` obligatoire dans `.github/workflows/ci.yml`, `rendezvous.path().join("run")` dans `generation_ipc.rs`, et exclusion explicite de ce test Q-19 en CI jusqu'à qualification `EXT-MODEL-LOCAL`.
-3. **Lignes `not_run` tracées sans dissimulation (5 / 39)** :
-   - `T-F003-002` et `T-F003-011` : des témoins réels passent déjà dans la campagne (`start_assignment_tests::*`, `t_f003_assign_task_ipc`, `e2e_f003_wakeup_unleashd`), mais hors préfixe strict `t_f003_002_` / `t_f003_011_` (le repli multi-scope complet relève du harness M3/M5).
-   - `T-F003-010` : barrière de compaction de session — portée par les jalons M3/M4.
-   - `T-F011-007` : détection concurrente de port entre discovery et readiness — portée par M4/M5.
-   - `T-F011-009` : matrice de builds multi-langages (`Python/TS/Java/Go/Rust` + `ToolUnavailable`) — portée par M4/M7.
-4. **Limites externes hors périmètre local (`EXT-*`)** :
-   - **`EXT-MODEL-LOCAL` (Q-19)** : les essais sur moteurs locaux réels LM Studio, Ollama et llama.cpp avec poids épinglés Qwen3-8B / Nomic sur machines de référence H1/H2 (16 Gio / x86_64) restent `not_run` hors banc externe.
-   - **`EXT-MODEL`** : appels payants vers profils intelligents (`gpt-6.1-sol`, `claude-fable-5-2`) non exécutés sans mandat explicite.
-   - **Scénario CLI/PTY interactif suspendu** : reste non vérifié (hors périmètre automatisé).
-   - **Tests de mutation `REQ-SEC-007` / `REQ-TERM-003`** et **qualification `systemd --user` / `SMAppService` natif (`EXT-OS`)** : traités en M6/M7.
+1. **Lignes `not_run` (`2 / 39`)** : `EV-F011-007` (détection concurrente de port entre discovery et readiness) et `EV-F011-009` (matrice de builds multi-langages + `ToolUnavailable`).
+2. **Clauses internes des `29` preuves `partial`** : kill mid-action + comparaison d'identités/manifests multi-tentatives (`EV-F003-001`), barrière concurrente 20 leaders + `C=1` + retry/outils (`EV-F003-003`), résultat tardif attempt N après reprise (`EV-F003-006`), claims sur binaire `unleash-agent-worker` empaqueté (`EV-F003-007`), `discovery_trace` (`EV-F011-001`), attente durable libérant le slot sans perdre les réservations processus (`EV-F011-004`), arbre OS automatique sans PID fournis (`EV-F011-006`), neutralisation E2E `CSI`/`OSC-8`/`OSC-52` daemon→clients (`EV-F011-008`), matrice fermeture GUI/stop mission/worktree/reboot (`EV-F011-010`), et clauses `A06-115/116/210/307/311` de `F012`.
+3. **Portes externes** : **`EXT-MODEL-LOCAL`** (Q-19 Ollama/LM Studio/llama.cpp sur machines H1/H2), **`EXT-MODEL`** (profils payants intelligents `gpt-6.1-sol`/`claude-fable-5-2` + live guard `EXT-LIVE` `R7-007`), **`EXT-OS`** (`macos-latest` sur `e39d2431`, `systemd --user` / `launchd` / reboot `EV-F011-010`).

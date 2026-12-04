@@ -2,14 +2,15 @@
   "evidence_id": "EV-F018-002",
   "test_id": "T-F018-002",
   "requirement_id": "REQ-REC-002",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "result": "partial",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-store/tests/t_f018_002_actions_approvals.rs",
     "crates/unleash-store/tests/t_f018_012_broker_phases.rs",
@@ -17,7 +18,10 @@
     "crates/unleash-store/tests/t_f002_006_objects_pins_gc.rs",
     "crates/unleash-store/tests/t_f002_010_backup_restore.rs",
     "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs",
-    "crates/unleash-daemon/tests/e2e_m1_restore_lineage.rs"
+    "crates/unleash-daemon/tests/e2e_m1_restore_lineage.rs",
+    "crates/unleash-store/tests/t_auto01_mechanical_replay.rs",
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs",
+    "crates/unleash-daemon/src/recovery.rs"
   ],
   "verified_tests": [
     "crates/unleash-store/tests/t_f018_002_actions_approvals.rs::test_t_f018_002_recovery_approval_and_subject_controls",
@@ -63,12 +67,20 @@
     "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs::fun001_restore_blocks_on_inflight_sqlite_action_dispatch_without_early_snapshot",
     "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs::fun001_restore_blocks_on_unneutralized_worker_without_early_snapshot",
     "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs::fun001_restore_waits_for_active_worker_before_snapshotting_and_captures_committed_outcome",
-    "crates/unleash-daemon/tests/e2e_m1_restore_lineage.rs::e2e_m1_restore_preserves_lineage_receipt_and_prevents_second_effect"
+    "crates/unleash-daemon/tests/e2e_m1_restore_lineage.rs::e2e_m1_restore_preserves_lineage_receipt_and_prevents_second_effect",
+    "crates/unleash-daemon/tests/t_audit_w1a_restore_workers.rs::fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_and_holds_slot_until_checkpoint",
+    "crates/unleash-store/tests/t_auto01_mechanical_replay.rs::t_a01_103_pause_acked_then_epoch_crash_recovers_to_paused_and_frees_slot_plus_cancel",
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs::t_g0011_a01_003_restart_recovers_undispatched_admitted_probe_slot_and_lease",
+    "crates/unleash-daemon/src/recovery.rs::recovery::tests::t_g0011_corrupt_ledger_process_identity_returns_none_conservatively"
   ],
   "clauses_verified": [
-    "C0-C12 cutpoints incl. C10a-d pin/unlink/GC and C11a-d interrupted backup/restore lineage/tombstone & single external effect"
+    "Deterministic crash cutpoints C0-C6, C9-C11d, C8 EOF slot reconciliation (fun007_worker_channel_eof) & Track A epoch/probe restart recovery + corrupt ledger conservative identity refusal"
   ],
-  "clauses_not_run": [],
-  "external_gates": [],
-  "limits": "Full deterministic C0-C12 crash/cutpoint campaign verified across store and daemon."
+  "clauses_not_run": [
+    "Full C7 inbox catch-up / view convergence assertions, C8 checkpoint cutpoint injection + slot release, and C12 cross-boot (distinct boot_identity) crash recovery with unknown remote effects preserved (R7-002, A06-203)"
+  ],
+  "external_gates": [
+    "EXT-OS"
+  ],
+  "limits": "Reclassified passed -> partial (R7-002, A06-203): C0-C6, C9-C11d, C8 EOF & Track A restart recovery verified; C7 inbox catch-up, C8 cutpoint injection & C12 distinct-boot recovery pending (EXT-OS)."
 }

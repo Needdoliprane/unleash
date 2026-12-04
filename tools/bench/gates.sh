@@ -76,7 +76,8 @@ summary() {
 # Mêmes commandes dans .github/workflows/ci.yml, hors `--locked --offline` ; même liste d'exclusion.
 # Un `#[ignore]` n'est pas toujours un test :
 # - entrée de fixture fille : fonction lancée seulement par son parent, avec un argv exact et un
-#   environnement propriétaire. Seule, elle panique ou tourne à vide : écartée par `--skip`.
+#   environnement propriétaire (dont `::w3b_process_host_driver` et `::track_b_process_host_driver`
+#   lorsque l'hôte de repli auto-hébergé est invoqué). Seule, elle panique ou tourne à vide : écartée par `--skip`.
 #   Le motif `::nom` ancre le nom de fonction à l'arborescence des modules.
 #   Toute entrée nouvelle s'inscrit ici et dans ci.yml : absente de la liste, elle serait lancée
 #   seule, et le gate ne rougit que si elle échoue.
@@ -89,7 +90,7 @@ summary() {
 # de `unleash-platform`) ne sont pas compilés sous Linux : ils tournent sur le runner macOS de la CI.
 # La portée `fixture` suppose le renderer installé et construit (le crate de la GUI l'exige).
 fixture_bins="--bin unleash --bin unleash-process-host --bin unleash-agent-worker"
-fixture_skips="--skip live_ --skip t_f002_mysql_ --skip ::nominal_generation_listener_fixture --skip ::ollama_fixture_child --skip ::terminal_c5_daemon_fixture --skip ::terminal_c5_worker_fixture --skip ::cli_input_worker --skip ::terminal_log_rotation_worker --skip ::terminal_worker_entrypoint --skip ::terminal_renewal_daemon_fixture --skip ::native_host_fixture --skip ::daemon_before_renewal_handshake --skip ::daemon_after_renewal_handshake --skip ::resize_worker --skip ::w3b_process_host_driver --skip c5_eof_tracker_fixture --skip listener_fixture_child --skip connection_fixture_child"
+fixture_skips="--skip live_ --skip t_f002_mysql_ --skip ::nominal_generation_listener_fixture --skip ::ollama_fixture_child --skip ::terminal_c5_daemon_fixture --skip ::terminal_c5_worker_fixture --skip ::cli_input_worker --skip ::terminal_log_rotation_worker --skip ::terminal_worker_entrypoint --skip ::terminal_renewal_daemon_fixture --skip ::native_host_fixture --skip ::daemon_before_renewal_handshake --skip ::daemon_after_renewal_handshake --skip ::resize_worker --skip ::w3b_process_host_driver --skip ::track_b_process_host_driver --skip c5_eof_tracker_fixture --skip listener_fixture_child --skip connection_fixture_child"
 fixture_env="env -u UNLEASH_LIVE_TESTS UNLEASH_TEST_AGENT_WORKER_BIN=/cargo-target/debug/unleash-agent-worker UNLEASH_TEST_PROCESS_HOST_BIN=/cargo-target/debug/unleash-process-host UNLEASH_F012_CLI_BIN=/cargo-target/debug/unleash UNLEASH_TEST_CLI_BIN=/cargo-target/debug/unleash"
 
 case $scope in
@@ -101,11 +102,13 @@ if [ "$scope" != rust ] && [ "$scope" != fixture ]; then
     # Mêmes commandes que .github/workflows/ci.yml, avec le magasin préchargé hors réseau.
     step renderer-install 900 pnpm --dir apps/gui-renderer install --frozen-lockfile --offline --store-dir /opt/pnpm-store
     if [ "$code" -eq 0 ]; then
+        step renderer-format 900 pnpm --dir apps/gui-renderer run format:check
         step renderer-typecheck 900 pnpm --dir apps/gui-renderer run typecheck
         step renderer-lint 900 pnpm --dir apps/gui-renderer run lint
         step renderer-test 1800 pnpm --dir apps/gui-renderer test
         step renderer-build 1800 pnpm --dir apps/gui-renderer run build
     else
+        skip renderer-format 'installation du renderer en echec'
         skip renderer-typecheck 'installation du renderer en echec'
         skip renderer-lint 'installation du renderer en echec'
         skip renderer-test 'installation du renderer en echec'

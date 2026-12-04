@@ -571,6 +571,56 @@ class SbomGeneratorTests(unittest.TestCase):
         for check_path in (GENERATOR_PATH, WORKFLOW_PATH):
             self.assertNotIn("REQ-DIST-", check_path.read_text(encoding="utf-8"))
 
+    def test_ci_workflow_sha_pinning_format_and_fixture_skips(self):
+        ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        gates_path = TOOLS_DIR / "bench" / "gates.sh"
+        ci_text = ci_path.read_text(encoding="utf-8")
+        gates_text = gates_path.read_text(encoding="utf-8")
+
+        self.assertIn("permissions:\n  contents: read", ci_text)
+        uses_refs = re.findall(r"(?m)^\s*(?:-\s*)?uses:\s*([^\s#]+)", ci_text)
+        self.assertEqual(len(uses_refs), 11, f"expected 11 uses entries in ci.yml, got {len(uses_refs)}")
+        for ref in uses_refs:
+            self.assertRegex(ref, r"^[^@]+@[0-9a-f]{40}$", f"unpinned GitHub Action ref in ci.yml: {ref}")
+
+        checkout_count = len(re.findall(r"uses:\s*actions/checkout@[0-9a-f]{40}", ci_text))
+        persist_false_count = len(re.findall(r"persist-credentials:\s*false", ci_text))
+        self.assertEqual(checkout_count, 4)
+        self.assertEqual(persist_false_count, 4)
+
+        self.assertIn("pnpm --dir apps/gui-renderer run format:check", ci_text)
+        self.assertIn("pnpm --dir apps/gui-renderer run format:check", gates_text)
+        self.assertIn("--skip ::track_b_process_host_driver", ci_text)
+        self.assertIn("--skip ::track_b_process_host_driver", gates_text)
+
+    def test_gen_m2_evidence_never_promotes_passed_without_full_clauses(self):
+        gen_path = TOOLS_DIR / "qualification" / "gen_m2_evidence.py"
+        spec = importlib.util.spec_from_file_location("gen_m2_evidence", gen_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        records = {
+            ("crate::target", "t_f003_001_demo"): {
+                "statuses": {"bench/campaign": ({"status": "ok", "reason": ""}, {})}
+            }
+        }
+        status, ok, failed, ignored = mod.status_of(records)
+        self.assertEqual(status, "partial")
+        self.assertEqual(len(ok), 1)
+        self.assertFalse(failed)
+        self.assertFalse(ignored)
+
+        note_partial = {"full_clauses_verified": False, "gaps": []}
+        self.assertEqual(mod.status_of(records, note_partial, notes_match_sha=True)[0], "partial")
+
+        note_full = {"full_clauses_verified": True, "gaps": []}
+        self.assertEqual(mod.status_of(records, note_full, notes_match_sha=False)[0], "partial")
+        self.assertEqual(mod.status_of(records, note_full, notes_match_sha=True)[0], "passed")
+
+        note_ext = {"full_clauses_verified": True, "gaps": [], "external_gates": ["EXT-OS"]}
+        self.assertEqual(mod.status_of(records, note_ext, notes_match_sha=True)[0], "partial")
+
 
 if __name__ == "__main__":
     unittest.main()

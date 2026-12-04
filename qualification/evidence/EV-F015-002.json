@@ -2,14 +2,15 @@
   "evidence_id": "EV-F015-002",
   "test_id": "T-F015-002",
   "requirement_id": "REQ-CLI-002",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "result": "partial",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-cli/tests/t_f015_002_op_watch_backpressure.rs",
     "crates/unleash-cli/tests/t_f015_003_op_replays_same_command_id.rs",
@@ -33,9 +34,11 @@
     "crates/unleash-cli/tests/cli_binary.rs::cli_binary_returns_exit_5_when_daemon_socket_is_absent"
   ],
   "clauses_verified": [
-    "CLI UTF-8 JSON roundtrip, >8 MiB rejection, backpressure watch interrupt/resume, clean stderr & non-ANSI pipeline behavior on unleash binary"
+    "CLI UTF-8 JSON roundtrip, >MAX_FRAME_BYTES rejection, watch backpressure interrupt/resume & BrokenPipe stop (t_f015_002), clean stderr & non-ANSI pipeline behavior on unleash binary"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "CLI end-to-end retrieval of a multi-page paginated result exceeding one frame asserting version/IDs/state/cursor fields and real provider failure JSON/stderr/exit formatting in pipeline (R7-005, A06-308)"
+  ],
   "external_gates": [],
-  "limits": "All REQ-CLI-002 CLI UTF-8/JSON, >8 MiB payload rejection, watch backpressure interrupt/resume, clean stderr, and non-ANSI pipeline checks verified on the real unleash binary."
+  "limits": "Reclassified passed -> partial (R7-005, A06-308): CLI JSON/UTF-8, >MAX_FRAME_BYTES refusal & watch backpressure verified; multi-page paginated CLI result & provider error pipeline tests pending."
 }

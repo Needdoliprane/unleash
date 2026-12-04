@@ -137,3 +137,24 @@ Lors de la stabilisation M3–M7 jusqu'au vert CI `5/5` sur `dev@f4122395e4fc451
 7. **Unicité inter-threads de `SequentialUuidGenerator::default()` et délais CI sous charge (`d68ec0ff`)** :
    - Semer `SequentialUuidGenerator::default()` via un compteur atomique global au processus pour supprimer toute collision d'ID entre fils/fixtures parallèles, et calibrer largement (`15s`–`20s`) les délais d'attente de tests IPC concurrents (`t_f012_connect_ipc`, `t_f006_publish_workflow_ipc`) soumis à la contention CPU des runners Ubuntu/macOS.
 
+## RETEX-018 — Audit d'intégration V1, réconciliation honnête des preuves et durcissement gouvernance/CI (`g0011-v1-qualif`)
+
+Les deux contre-audits croisés menés sur `origin/dev@b8b4fe98` (qualification V1 Codex `R7-001..013` et audit complet Claude `A01..A06`, dont `A06-001..311`) puis la remédiation en six pistes jusqu'à `e39d2431` imposent huit règles permanentes :
+
+1. **Vérification clause par clause avant `"passed"` (`A06-001..311`, `A06-015`, `R7-002..013`)** :
+   - Un `"passed"` dans `qualification/evidence/EV-*.json` n'est autorisé que lorsque **100 % des sous-clauses et contre-exemples** de `T-Fnnn-nnn` et `AC-Fnnn-nnn` sont prouvés par des témoins réels exécutés sur le produit (pas via des doubles en mémoire, des marqueurs auto-déclarés ni des assertions tautologiques).
+   - [`tools/qualification/gen_m2_evidence.py`](../../tools/qualification/gen_m2_evidence.py) exige désormais explicitement une attestation `full_clauses_verified = true` sur le `--sha` exact avec `gaps` vide, `external_gates` vide et zéro témoin `ignored` avant de rendre `"passed"` (sinon `"partial"`).
+   - Toute ligne consolidée comme `T-F017-013 -> EV-F017-007` (`R7-008`) reste tracée explicitement dans `tests.md` et dans la fiche retenue ; aucun critère interne comme `EV-F018-006` (`R7-006`) ne doit être assimilé à une porte externe `EXT-OS` / `EXT-DIST`, et toute porte dérivée telle que `EXT-LIVE` (`EV-F012-012`, `R7-007`) est consolidée avec propriétaire et preuve attendue sous `EXT-MODEL`.
+2. **Commandes `/bin/sh -n` valides et zéro sous-commande inventée (`R7-001`)** :
+   - Chaque champ `command` dans `qualification/evidence/EV-*.json` doit passer `/bin/sh -n` avec code `0`, sans prose non commentée ni parenthèses descriptives, et n'appeler que de vraies commandes exposées par `tools/bench/gates.sh` ou `tools/bench/bench.sh` (jamais une sous-commande inexistante comme `run-docker-gates`). Les fiches `"result": "not_run"` utilisent un commentaire shell `# not_run: ...`.
+3. **Épinglage SHA-40 en CI, `persist-credentials: false`, parité `--skip` et format:check (`CI-INTEGRITE-001`)** :
+   - Chaque référence `uses:` de `.github/workflows/ci.yml` (comme `release-package.yml`) est épinglée à un commit Git de 40 caractères avec `permissions: { contents: read }` et `persist-credentials: false` sur tous les `actions/checkout`.
+   - `tools/bench/gates.sh` et `.github/workflows/ci.yml` doivent maintenir exactement les mêmes contrôles (`pnpm --dir apps/gui-renderer run format:check`) et la même liste `--skip` de drivers enfants `#[ignore]` (`::track_b_process_host_driver`), jamais cités comme témoins `verified_tests`.
+4. **Politique explicite `cargo-deny` (`SUPPLY-001`, `A02-006`)** :
+   - Maintenir `[advisories] unmaintained = "workspace"` dans `deny.toml` pour les crates transitives Tauri/WebKitGTK (`proc-macro-error 1.0.4`, `RUSTSEC-2024-0370`) sans jamais affaiblir `yanked = "deny"`, `wildcards = "deny"` ni la liste des licences autorisées, et vérifier `cargo-deny check` à code `0`.
+5. **Cohérence des rapports de sortie et états `goal.md` (`A06-007`, `A06-013`, `R7-010`)** :
+   - Aucun jalon (`M2..M7`) ne reste clos (`done`) tant que ses preuves `EV-*` comportent des lignes `partial`/`not_run` ou des portes externes ouvertes ; `qualification/m2..m7/exit.md` et `g0000-v1/goal.md` doivent être alignés à l'entier près depuis les `240` fichiers `EV-*.json`, les ADR refléter l'état réel des tranches livrées (`ADR-23` pour `unleash dev seed`, `ADR-24` pour AIFM Tranches 1 & 2 tout en conservant l'invariant standalone `unleash-aifm-bootstrap`) et chaque saut de numérotation (comme le numéro d’ADR `22` réservé dans `architecture/adr/README.md`) être justifié.
+6. **Éliminer les attentes murales courtes dans les tests concurrents (`e39d2431`)** :
+   - Éviter les TTL d'expiration d'une seconde (`expires_at_ms = now + 1_000`) dans les tests Store/IPC exécutés en parallèle sous contention CPU (ex. `t_f012_connect_store` corrigé sur `e39d2431` à `+60_000` avec horloge contrôlée), conformément au principe déterministe de [testing.md](../rules/testing.md).
+
+

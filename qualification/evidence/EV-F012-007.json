@@ -2,14 +2,15 @@
   "evidence_id": "EV-F012-007",
   "test_id": "T-F012-007",
   "requirement_id": "REQ-MODEL-007",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "result": "partial",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-daemon/src/provider_probe_generation_service/tests.rs",
     "crates/unleash-daemon/tests/t_f012_remote_placement_ipc.rs",
@@ -36,12 +37,17 @@
     "crates/unleash-model-router/src/transport_tests.rs::transport_tests::t_f012_007_rate_limit_and_interruption_do_not_retry",
     "crates/unleash-model-router/src/transport_tests.rs::transport_tests::t_f012_007_unknown_ca_and_wrong_name_never_send_post",
     "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_007_remote_probe_refused_before_exchange_releases_everything",
-    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_007_remote_probe_unknown_outcome_keeps_the_place_and_the_budget"
+    "crates/unleash-store/tests/t_f012_remote_placement.rs::t_f012_007_remote_probe_unknown_outcome_keeps_the_place_and_the_budget",
+    "crates/unleash-daemon/tests/t_f012_remote_placement_ipc.rs::t_a01_202_remote_probe_429_retry_exhaustion_reconcile_a",
+    "crates/unleash-daemon/tests/t_f012_remote_placement_ipc.rs::t_a01_202_remote_probe_503_reconcile_releases_and_unblocks_b",
+    "crates/unleash-daemon/src/provider_probe_generation_service/tests.rs::provider_probe_generation_service::tests::t_g0011_remote_probe_zero_remaining_ms_fails_without_leaving_queued"
   ],
   "clauses_verified": [
-    "Deterministic timeout/429 backoff classification (F012-R02), zero automatic retry on uncertain dispatch, pre-dispatch permit enforcement"
+    "Deterministic timeout/429/503 classification (F012-R02 + Track A reconcile), zero automatic retry on uncertain dispatch, pre-dispatch permit expiry with ManualClock, zero-remaining-ms fail-closed"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "Durable wait state with seeded exponential backoff retry policy (1s/2s/4s + jitter, max 3 attempts) and authorization revocation during durable backoff wait (A06-116)"
+  ],
   "external_gates": [],
-  "limits": "Covers F012-R02 live daemon 401/429 observation and full router non-retry posture."
+  "limits": "Reclassified passed -> partial (A06-116): 429/503/timeout non-retry, Track A reconciliation & ManualClock expiry verified; durable backoff wait (1s/2s/4s jitter) & mid-wait revocation pending."
 }

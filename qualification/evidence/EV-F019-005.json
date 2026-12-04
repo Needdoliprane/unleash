@@ -2,29 +2,39 @@
   "evidence_id": "EV-F019-005",
   "test_id": "T-F019-005",
   "requirement_id": "REQ-AUTO-005",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
   "result": "partial",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-harness/tests/t_f019_automations.rs",
-    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs"
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs",
+    "apps/gui-renderer/src/__tests__/qualifTrackD.test.tsx",
+    "crates/unleash-gui/tests/t_qualif_track_d.rs",
+    "crates/unleash-tui/tests/t_g0011_track_e_fixes.rs"
   ],
   "verified_tests": [
     "crates/unleash-harness/tests/t_f019_automations.rs::t_auto03_semicolon_and_comma_replay_rows_produce_identical_dry_run_and_bounds",
     "crates/unleash-harness/tests/t_f019_automations.rs::t_f019_005_csv_reconcile_nominal_discrepancies_duplicates_malformed_and_bounds",
-    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs::t_auto03_semicolon_vs_comma_dry_run_ipc_parity"
+    "crates/unleash-daemon/tests/t_audit_w3f_bughunt.rs::t_auto03_semicolon_vs_comma_dry_run_ipc_parity",
+    "apps/gui-renderer/src/__tests__/qualifTrackD.test.tsx::UX-CSV-001 / A04-006 : éditeur CSV intégré valide colonnes obligatoires et max_rows >= 1, importe inline et distingue évaluation cible réelle",
+    "crates/unleash-gui/tests/t_qualif_track_d.rs::t_ux_csv_001_import_automation_data_client_upload_inline_streams_segments",
+    "crates/unleash-tui/tests/t_g0011_track_e_fixes.rs::t_ux_csv_001_palette_exposes_csv_repair_action",
+    "crates/unleash-tui/tests/t_g0011_track_e_fixes.rs::t_ux_csv_001_local_csv_repair_modal_fixes_cell_preserves_disk_and_uploads",
+    "crates/unleash-tui/tests/t_g0011_track_e_fixes.rs::t_ux_csv_001_parser_profile_bounds_tracking_and_data_revision_projection"
   ],
   "clauses_verified": [
-    "CSV parser/harness normalization, discrepancy/duplicate/malformed bounds, formula neutralization, and semicolon/comma dry-run parity across harness + IPC"
+    "CSV parser/harness normalization, discrepancy/duplicate/malformed bounds, formula neutralization, and semicolon/comma dry-run parity across harness + IPC",
+    "Interactive GUI (UX-CSV-001 / A04-006 + segmented ClientUploadSegment bridge) and TUI (csv_repair modal + local-file non-mutation + correction_provenance_ref) CSV editors without LLM or external editor"
   ],
   "clauses_not_run": [
-    "Interactive GUI/TUI form correction of negative quantities without LLM or external editor (authorized temporary source copy, diff/provenance, new revision, cancellation, and unknown-effect barrier preservation across reordered rows)"
+    "Unknown-effect barrier preservation across reordered CSV rows and interactive cancellation of temporary source copy on real daemon/UI (T-F019-005)"
   ],
   "external_gates": [],
-  "limits": "Reclassified passed -> partial per T-F019-005 R6: Rust CSV parser, bounds, formula neutralization & IPC dry-run parity verified; interactive GUI/TUI negative-quantity correction form & barrier preservation across row reordering remain open."
+  "limits": "CSV parser/harness/IPC parity plus GUI & TUI CSV repair/upload flows (Tracks D & E) verified; barrier preservation across reordered rows & live cancellation remain open."
 }

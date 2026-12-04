@@ -16,7 +16,7 @@ Les outils de test spécifiques au produit sont développés en Rust. Les tests 
 | T-F017-010 | AC-F017-010 ; REQ-SEC-010 | Journal distant indisponible et receipt dupliqué. | EV-F017-010 : assertions, journal causal, versions et artefacts |
 | T-F017-011 | AC-F017-011 ; REQ-SEC-011 | WAL, cache, export, sauvegarde et rétention fournisseur. | EV-F017-011 : assertions, journal causal, versions et artefacts |
 | T-F017-012 | AC-F017-012 ; REQ-SEC-012 | Tests allow/deny/require_approval/timeout/suspend/revoke/isolation sur vrai système. | EV-F017-012 : assertions, journal causal, versions et artefacts |
-| T-F017-013 | AC-F017-007 ; REQ-SEC-007 | Politique standard posée avant une sauvegarde, une acquisition et une saisie de terminal : chaque action interne aboutit à son effet observé et engage la révision posée et son empreinte. Rejets : politique stricte non qualifiée, ou changée entre l’engagement durable d’un lancement ou d’une saisie et son exécution ; aucun effet, aucun dispatch. | EV-F017-013 : assertions, journal causal, versions et artefacts |
+| T-F017-013 | AC-F017-007 ; REQ-SEC-007 | Politique standard posée avant une sauvegarde, une acquisition et une saisie de terminal : chaque action interne aboutit à son effet observé et engage la révision posée et son empreinte. Rejets : politique stricte non qualifiée, ou changée entre l’engagement durable d’un lancement ou d’une saisie et son exécution ; aucun effet, aucun dispatch. | EV-F017-007 (fiche retenue pour T-F017-007 et T-F017-013) : assertions, journal causal, versions et artefacts |
 
 ## Procédure de validation
 

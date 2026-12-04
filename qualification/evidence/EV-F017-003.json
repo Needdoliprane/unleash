@@ -2,14 +2,15 @@
   "evidence_id": "EV-F017-003",
   "test_id": "T-F017-003",
   "requirement_id": "REQ-SEC-003",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
   "result": "partial",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-action-broker/tests/t_f017_003_secrets.rs",
     "crates/unleash-action-broker/tests/t_f017_regressions.rs",
@@ -17,7 +18,11 @@
     "crates/unleash-gui/tests/t_audit_w3b_keyring.rs",
     "crates/unleash-gui/tests/t_m7_gui_bridges.rs",
     "crates/unleash-daemon/tests/e2e_m6_security_audit.rs",
-    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs"
+    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs",
+    "crates/unleash-daemon/tests/t_audit_track_b_privacy_guard.rs",
+    "crates/unleash-gui/src/secret_bridge.rs",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs",
+    "crates/unleash-aifm-bootstrap/src/config.rs"
   ],
   "verified_tests": [
     "crates/unleash-action-broker/tests/t_f017_003_secrets.rs::t_f017_003_secret_canary_never_leaks_and_vault_errors_map_strictly",
@@ -32,7 +37,12 @@
     "crates/unleash-gui/tests/t_m7_gui_bridges.rs::t_m7_gui_native_secret_import_persists_in_keyring_zero_canary_leakage_and_bounds",
     "crates/unleash-daemon/tests/e2e_m6_security_audit.rs::m6_audit_01_secret_canaries_rejected_and_redacted_end_to_end",
     "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs::t_audit_w3b_terminal_denial_cleans_volatile_secrets_and_renewal_approval_not_disposed",
-    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs::t_audit_w3b_terminal_guard_approval_canary_and_sqlite_arg_redaction"
+    "crates/unleash-daemon/tests/t_audit_w3b_guard_redaction.rs::t_audit_w3b_terminal_guard_approval_canary_and_sqlite_arg_redaction",
+    "crates/unleash-daemon/tests/t_audit_track_b_privacy_guard.rs::track_b_priv001_a02_001_a02_002_default_daemon_propagates_argv_secrets_and_deletes_bootstrap",
+    "crates/unleash-daemon/tests/t_audit_track_b_privacy_guard.rs::track_b_a02_102_backup_rejects_unredacted_terminal_args_and_cleanly_restores_all_30_forms",
+    "crates/unleash-gui/src/secret_bridge.rs::secret_bridge::tests::t_priv_002_session_ttl_expiry_and_capacity_reclamation",
+    "crates/unleash-process-host/tests/t_audit_w3a_strict_isolation.rs::t_audit_track_b_malformed_bootstrap_is_scrubbed_and_removed",
+    "crates/unleash-aifm-bootstrap/src/config.rs::config::tests::client_key_pem_enforces_nlink_exact_modes_and_owner_checks"
   ],
   "clauses_verified": [
     "Canary secret zero-leakage, W3B OsNativeKeyring wiring in GuiAppState & headless Linux fail-closed test without D-Bus",

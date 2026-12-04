@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Preuves ``EV`` d'un jalon, lues dans des journaux d'exécution réels (bibliothèque standard seule).
 
+AVERTISSEMENT (A06-015) : Cet outil historique du jalon M2 est remplacé, pour la qualification V1
+complète, par la réconciliation clause par clause de ``qualification/evidence/EV-*.json`` contre
+``.claude/features/*/tests.md`` et ``acceptance.md``. Il ne doit jamais promouvoir une ligne à
+``passed`` sur la seule présence d'un témoin ``ok`` sans vérification explicite de toutes ses
+clauses.
+
 Le générateur ne lance aucun test et n'appelle ni cargo ni Docker. Il lit des journaux déjà
 produits, rattache chaque test à une ligne ``T-…`` du dossier par la seule convention de nommage,
 puis écrit un fichier ``EV-<T>.json`` par ligne de test des features demandées et un rapport
@@ -20,7 +26,12 @@ Tout autre test d'une feature demandée est listé dans le rapport latéral sous
 
 Statut d'une ligne :
 
-* ``passed`` : au moins un témoin rattaché est ``ok`` et aucun n'est ``FAILED`` ;
+* ``passed`` : au moins un témoin rattaché est ``ok``, aucun n'est ``FAILED`` ni ``ignored``, ET
+  des notes de couverture rédigées sur le commit exact attestent explicitement l'ensemble des
+  clauses du contrat (``full_clauses_verified = true``, liste ``gaps`` et portes externes vides) ;
+* ``partial`` : au moins un témoin rattaché est ``ok`` et aucun n'est ``FAILED``, mais des clauses
+  restent ouvertes, des témoins demeurent ``ignored``, une porte externe s'applique ou la
+  couverture complète des clauses sur ``--sha`` n'est pas attestée ;
 * ``failed`` : un témoin rattaché est ``FAILED`` dans un des journaux ;
 * ``not_run`` : aucun témoin rattaché, ou tous ignorés ou absents des journaux.
 
@@ -744,7 +755,7 @@ def line_key(test):
     return ("F" + test[3:6], test[7:10])
 
 
-def status_of(records):
+def status_of(records, note_entry=None, notes_match_sha=False):
     """Statut de la ligne et listes ``(origine, témoin, test)`` qui le déterminent."""
     ok, failed, ignored = [], [], []
     for record in records.values():
@@ -752,9 +763,18 @@ def status_of(records):
             (ok if test["status"] == "ok" else failed if test["status"] == "FAILED" else ignored).append((origin, record, test))
     if failed:
         return "failed", ok, failed, ignored
-    if ok:
-        return "passed", ok, failed, ignored
-    return "not_run", ok, failed, ignored
+    if not ok:
+        return "not_run", ok, failed, ignored
+    gaps = list(note_entry.get("gaps") or []) if note_entry else []
+    full_verified = bool(
+        notes_match_sha
+        and note_entry is not None
+        and note_entry.get("full_clauses_verified") is True
+        and not gaps
+        and not (note_entry.get("external_gates") or [])
+        and not ignored
+    )
+    return ("passed" if full_verified else "partial"), ok, failed, ignored
 
 
 def classify_bench(record, bench_label):
@@ -1253,7 +1273,18 @@ def run(args):
         proposal["proposed_line"] = "T-%s" % proposal["proposed"] if proposal.get("proposed") else None
     by_line = OrderedDict((line, OrderedDict((key, record) for key, record in records.items()
                                              if record["line"] == line_key(line))) for line in dossier)
-    results = OrderedDict((line, status_of(by_line[line])) for line in dossier)
+    notes_match_sha = notes is not None and notes.get("written_against") == repo.sha
+    results = OrderedDict(
+        (
+            line,
+            status_of(
+                by_line[line],
+                notes["lines"].get(line) if notes else None,
+                notes_match_sha,
+            ),
+        )
+        for line in dossier
+    )
     totals = {}
     for log in logs:
         if log["kind"] == "bench":
@@ -1282,7 +1313,7 @@ def run(args):
     environment = render_environment(logs)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    counts = OrderedDict((status, 0) for status in ("passed", "failed", "not_run"))
+    counts = OrderedDict((status, 0) for status in ("passed", "partial", "failed", "not_run"))
     for line, info in dossier.items():
         result, ok, failed, ignored = results[line]
         counts[result] += 1
@@ -1299,8 +1330,8 @@ def run(args):
         report = Path(args.side_report)
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(render_side_report(context), encoding="utf-8")
-    print("preuves écrites dans %s : %d passées, %d en échec, %d not_run (%d lignes) ; commit %s" % (
-        out, counts["passed"], counts["failed"], counts["not_run"], len(dossier), repo.sha))
+    print("preuves écrites dans %s : %d passées, %d partielles, %d en échec, %d not_run (%d lignes) ; commit %s" % (
+        out, counts["passed"], counts["partial"], counts["failed"], counts["not_run"], len(dossier), repo.sha))
     for line, (result, _, _, _) in results.items():
         print("  %-11s %s" % (result, line))
     print("rattachements proposés, non comptés : %d" % len([p for p in proposals.values() if p["counted"] == "non compté"]))

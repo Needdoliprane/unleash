@@ -2,24 +2,30 @@
   "evidence_id": "EV-F015-012",
   "test_id": "T-F015-012",
   "requirement_id": "REQ-CLI-012",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
   "result": "partial",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-tui/tests/t_f015_ten_spaces_parity.rs",
     "crates/unleash-tui/tests/t_audit_w3e_ux_tui.rs",
-    "crates/unleash-tui/tests/t_audit_fun002_fun004.rs"
+    "crates/unleash-tui/tests/t_audit_fun002_fun004.rs",
+    "crates/unleash-tui/tests/t_g0011_track_e_fixes.rs"
   ],
   "verified_tests": [
     "crates/unleash-tui/tests/t_f015_ten_spaces_parity.rs::t_f015_012_settings_secret_import_never_stores_displays_or_emits_secret_bytes",
     "crates/unleash-tui/tests/t_f015_ten_spaces_parity.rs::t_f015_settings_real_daemon_payloads_and_secret_controls",
     "crates/unleash-tui/tests/t_audit_w3e_ux_tui.rs::v1_09_s02_s03_s04_project_goal_edit_approvals_guard_connectors_and_activity_events",
-    "crates/unleash-tui/tests/t_audit_fun002_fun004.rs::fun004_empty_profile_onboarding_socket_roundtrip_via_unleash_client"
+    "crates/unleash-tui/tests/t_audit_fun002_fun004.rs::fun004_empty_profile_onboarding_socket_roundtrip_via_unleash_client",
+    "crates/unleash-tui/tests/t_g0011_track_e_fixes.rs::t_tui_010_secret_entry_without_vault_must_not_claim_completed_ok",
+    "crates/unleash-tui/tests/t_g0011_track_e_fixes.rs::t_tui_010_locked_vault_failure_clears_completed_status_and_reports_blocked",
+    "crates/unleash-tui/tests/t_g0011_track_e_fixes.rs::t_tui_010_in_memory_vault_persists_secret_and_emits_set_secret_reference",
+    "crates/unleash-tui/tests/t_g0011_track_e_fixes.rs::t_tui_010_empty_secret_and_blocked_dispatch_clear_completed_tracker"
   ],
   "clauses_verified": [
     "TUI secret import zero-leakage, settings/guard payloads, connectors status & empty-profile socket onboarding"

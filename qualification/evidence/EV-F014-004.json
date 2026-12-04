@@ -2,20 +2,22 @@
   "evidence_id": "EV-F014-004",
   "test_id": "T-F014-004",
   "requirement_id": "REQ-UI-004",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "apps/gui-renderer: pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test && pnpm run build ; sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16_renderer": "pnpm 10.34.9, Vite 7.3.8, Vitest (jsdom) in apps/gui-renderer — 12/12 files, 92/92 tests passed",
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
   "result": "partial",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "apps/gui-renderer/src/test/fixtureTransport.test.tsx",
     "apps/gui-renderer/src/__tests__/appConnection.test.tsx",
     "apps/gui-renderer/src/__tests__/contract.test.ts",
-    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx"
+    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx",
+    "apps/gui-renderer/src/__tests__/qualifTrackD.test.tsx",
+    "crates/unleash-gui/tests/t_qualif_track_d.rs"
   ],
   "verified_tests": [
     "apps/gui-renderer/src/test/fixtureTransport.test.tsx::délivre à l'abonnement la notification initiale du flux configuré, puis son curseur",
@@ -32,10 +34,14 @@
     "apps/gui-renderer/src/test/fixtureTransport.test.tsx::sert par opération une réponse préparée telle quelle, ou le résultat de sa fonction",
     "apps/gui-renderer/src/test/fixtureTransport.test.tsx::simule une coupure : un motif disconnected délivré une fois, puis plus rien jusqu'à un nouvel abonnement",
     "apps/gui-renderer/src/__tests__/appConnection.test.tsx::attend une réponse du daemon avant d'afficher la connexion IPC",
-    "apps/gui-renderer/src/__tests__/appConnection.test.tsx::distingue les statuts dégradés et garde le badge visible dans Workflows et Settings",
+    "apps/gui-renderer/src/__tests__/appConnection.test.tsx::distingue les statuts dégradés et garde le badge visible dans Workflows et Paramètres",
     "apps/gui-renderer/src/__tests__/contract.test.ts::refuse Hello, RecordClaim, RecordObservation et RecordJudgment côté renderer",
     "apps/gui-renderer/src/__tests__/contract.test.ts::refuse sans pont Tauri hors mode démo, puis expose subscribeEvents sur Channel Tauri ordonné sans dupliquer les DTOs",
-    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx::ParityOperationDrawer : exige confirmation explicite sur commandes destructives et gère SubscribeEvents proprement"
+    "apps/gui-renderer/src/__tests__/spacesParity.test.tsx::ParityOperationDrawer : exige confirmation explicite sur commandes destructives et gère SubscribeEvents proprement",
+    "apps/gui-renderer/src/__tests__/qualifTrackD.test.tsx::NATIVE-GUI-002 / A04-001 : classe une coupure post-envoi en Issue inconnue avec réconciliation sans parler de refus",
+    "apps/gui-renderer/src/__tests__/qualifTrackD.test.tsx::NATIVE-GUI-003 / A04-002 : bascule immédiatement vers déconnecté sur coupure IPC et se reconnecte automatiquement",
+    "crates/unleash-gui/tests/t_qualif_track_d.rs::t_native_gui_002_timeout_returns_outcome_unknown_and_resets_connection",
+    "crates/unleash-gui/tests/t_qualif_track_d.rs::t_a04_201_concurrent_subscribe_events_both_receive_continuous_batches"
   ],
   "clauses_verified": [
     "Degraded connection/disconnect UI state without synthetic receipts, Channel subscription recovery & transport queuing"

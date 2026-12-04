@@ -2,7 +2,7 @@
 
 - Statut : blocked
 - Responsable : ROOT, programme V1
-- Branche : intégrée sur `goal/g0009-audit/pub16@d68ec0ffb6ec76f8132fa4f43492fec42805d255` (banc Docker `pub16`) ; rapport [`qualification/m6/exit.md`](../../../../qualification/m6/exit.md)
+- Branche : intégrée sur `goal/g0011-v1-qualif/integration@e39d2431d29cef6ea9af8c72117d8875360a1044` (banc Docker `unleash-bench-m4b-20261125`) ; rapport [`qualification/m6/exit.md`](../../../../qualification/m6/exit.md)
 
 ## Objectif
 
@@ -10,16 +10,17 @@ Livrer F017 complet (broker, confinement `strict` Q-05, hygiène secrets `INV-05
 
 ## Critères de sortie
 
-- [x] `F017` interne : `6 passed, 6 partial, 0 not_run` en Docker `pub16` — broker (`t_f017_001..012`, `t_f017_regressions` `36`), câblage Linux `bwrap --unshare-net --seccomp <fd>` + `EgressUnixBridge` (`t_audit_w3a_strict_isolation` `17`), `HttpGuardAdapter` HMAC + daemon W3B (`t_f017_guard_adapter` `7`, `t_audit_w3b_guard_redaction` `3`) et `OsNativeKeyring::detect_default()` (`t_audit_w3b_keyring` `5`).
-- [x] `F018` interne : `3 passed, 4 partial, 3 not_run` + `t_f018_012..015`, drainage/arrêt workers & EOF (`t_audit_w1a_restore_workers` `9`), rotation physique-avant-catalogue `FUN-010`/`W1-B` & rétention fail-closed `restore-barrier.json` (`W1-R`).
-- [ ] Portes externes `EXT-LINUX-ISOLATION` (exécution Linux nue userns AppArmor), `EXT-GUARD` (endpoint réel AI-Guard), `EXT-OS` (dialogue natif GUI, trousseau déverrouillé, Seatbelt macOS post-`d68ec0ff`, `launchd`/`systemd --user`) et `EV-F018-003,006,008`.
+- [x] `F017` interne : `2 passed, 10 partial, 0 not_run` sur `e39d2431` — broker, isolation Linux `bwrap`/`seccomp` (`t_audit_w3a_strict_isolation` + Piste B bootstrap scrub), `HttpGuardAdapter` HMAC + mTLS réel (`track_b_priv003_*`), rédaction `30` formes d'args SQLite & `argv` (`track_b_priv001_*`, `track_b_a02_102_*`), TTL `secret_bridge` (`t_priv_002_*`), révocation/expiration atomique (`track_b_a04_*`, `store_a04_*`), enum fermé AIFM (`R7-011`) et rattachement `T-F017-013 -> EV-F017-007` (`R7-008`).
+- [x] `F018` interne : `1 passed, 6 partial, 3 not_run` sur `e39d2431` — drainage workers, rotation `FUN-010`, barrière `W1-R`, reprise Piste A (`t_a01_103_*`, `t_g0011_corrupt_ledger_*`), et garde GUI restauration (`qualifTrackD::GUI-003`).
+- [ ] Portes externes `EXT-LINUX-ISOLATION`, `EXT-GUARD`, `EXT-OS` (`macos-latest` sur `e39d2431`, dialogue natif GUI, trousseau déverrouillé, `launchd`/`systemd --user`, `EV-F018-003,008`), plus scénario interne `EV-F018-006` (`R7-006`) et sous-clauses `EV-F017-004/006/007` & `EV-F018-001/002/007/009`.
 
 ## Actions de clôture ouvertes
 
-Socle F017/F018 intégré sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` (`9 passed, 10 partial, 3 not_run, 0 failed` dans [`qualification/m6/exit.md`](../../../../qualification/m6/exit.md)). Restent ouverts :
+Socle F017/F018 intégré sur `e39d2431d29cef6ea9af8c72117d8875360a1044` (**`3 passed, 16 partial, 3 not_run, 0 failed`** dans [`qualification/m6/exit.md`](../../../../qualification/m6/exit.md)). Restent ouverts :
 
 | Porte / Périmètre | État | Prochaine action attendue |
 | --- | --- | --- |
+| `EV-F018-006` (`AccountingMismatch`, `R7-006`) | Ouvert interne | Rédiger et exécuter localement la réconciliation `AccountingMismatch` (multi-fournisseurs/coûts divergents, sans dépendance `EXT-OS` ni `EXT-DIST`) + compléments `EV-F017-004/006/007` & `EV-F018-001/002/007/009`. |
 | `EXT-LINUX-ISOLATION` (F017 `bwrap`/`seccomp`) | Bloqué infra Linux | Exécuter réellement `bwrap --unshare-net --seccomp <fd>` + `EgressUnixBridge` sur hôte/VM Linux autorisant les user namespaces (câblage déjà vérifié en banc par `W3A`). |
-| `EXT-GUARD` (F017) | Bloqué externe | Connecter `HttpGuardAdapter` à un endpoint AI-Guard réel OVPT (contrat/TLS/révocation/pannes). |
-| `EXT-OS` / `EXT-DIST` (F017/F018) | Bloqué externe | Dialogue natif GUI (`secret_bridge`), trousseau OS déverrouillé, `Rust (macos-latest)` Seatbelt post-`d68ec0ff`, `launchd`/`systemd --user` au logout, et `3` lignes `EV-F018` (`003,006,008`). |
+| `EXT-GUARD` (F017 `EV-F017-007..012`) | Bloqué externe | Connecter `HttpGuardAdapter` à un endpoint AI-Guard réel OVPT (contrat/TLS/révocation/cohérence cache/pannes). |
+| `EXT-OS` (`F017`/`F018` `EV-F018-002,003,008`) | Bloqué externe | Dialogue natif GUI (`secret_bridge`), trousseau OS déverrouillé, `Rust (macos-latest)` Seatbelt sur `e39d2431`, `launchd`/`systemd --user` au logout, `C12` inter-boot et hibernation OS `EV-F018-003,008`. |

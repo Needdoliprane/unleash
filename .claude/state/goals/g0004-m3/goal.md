@@ -2,7 +2,7 @@
 
 - Statut : blocked
 - Responsable : ROOT, programme V1
-- Branche : intégrée sur `goal/g0009-audit/pub16@d68ec0ffb6ec76f8132fa4f43492fec42805d255` (banc Docker `pub16`) ; rapport [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md)
+- Branche : intégrée sur `goal/g0011-v1-qualif/integration@e39d2431d29cef6ea9af8c72117d8875360a1044` (banc Docker `unleash-bench-m4b-20261125`) ; rapport [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md)
 
 ## Objectif
 
@@ -10,18 +10,18 @@ Adapter le moteur durable et les clients aux contrats F005, F008, F006, F007, F0
 
 ## Critères de sortie
 
-- [x] Workflows bornés sur les profils v1, v1.1 et v1.2, compilateur d'intention (`W2A`), contrats versionnés/parseurs (`W2C`), compétences et rôles résolus (vérifiés en Docker `pub16` sur SQLite et UDS).
+- [x] Workflows bornés sur les profils v1, v1.1 et v1.2, compilateur d'intention (`W2A`), contrats versionnés/parseurs (`W2C`), compétences et rôles résolus (vérifiés en Docker `e39d2431` sur SQLite et UDS, incluant `t_r7_009_*`, `t_func_auto_join_01_*`, `t_g0010_cli_binary_aifm001_*` et `qualifTrackD::GUI-008`).
 - [x] Replay sans modèle (`model_policy=forbidden`), supervision bornée par checkpoints, publication immuable et révision causale.
-- [ ] Couverture nominative `EV-*` des lignes encore `not_run` (`6/48`) / `partial` (`28/48` dont `T-F007-016` niveau seul, `EV-F006-005` `BoundOverflow`), `EXT-MYSQL` (`23` tests `t_f002_mysql_*`) et scénarios E2E `B, I, J, K` complets sur gates externes (`EXT-OS`, `EXT-MODEL`, `EXT-MODEL-LOCAL`).
+- [ ] Couverture nominative `EV-*` des lignes encore `not_run` (`6/48`) / `partial` (`41/48` suite aux reclassements `A06-002/003/110/111/112/113/201/204/211/213/301/302/303/304`, `R7-012`), `EXT-MYSQL` (`23` tests `t_f002_mysql_*`) et scénarios E2E `B, I, J, K` complets sur gates externes (`EXT-OS`, `EXT-MODEL`, `EXT-MODEL-LOCAL`).
 
 ## Actions de clôture ouvertes
 
-Socle technique intégré sur `d68ec0ffb6ec76f8132fa4f43492fec42805d255` avec banc Docker `pub16` vert (`1 769` campagne + `44` `--ignored` + `92` Vitest GUI dont `14` `workflowRun`, `t_audit_w2a_intent_compiler` `7`, `t_audit_w2c_contract_truth` `17`, `t_audit_w2c_worker_contracts` `10`, `t_v1_ipc_3b_c/d`, `t_v1_store_2d/2f`). Preuves réconciliées [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md) : **`14 passed, 28 partial, 6 not_run, 0 failed`** (`F005` `4/5/1`, `F006` `6/3/1`, `F007` `0/14/4`, `F008` `4/6/0`) ; `F004` (`0/10/2`) et `F019` (`5/13/0`) suivies dans [M5](../g0006-m5/goal.md).
+Socle technique intégré sur `e39d2431d29cef6ea9af8c72117d8875360a1044` avec banc Docker vert (`1 893` campagne + `46` `--ignored` + `103` Vitest GUI). Preuves réconciliées [`qualification/m3/exit.md`](../../../../qualification/m3/exit.md) : **`1 passed, 41 partial, 6 not_run, 0 failed`** (`F005` `0/9/1`, `F006` `1/8/1`, `F007` `0/14/4`, `F008` `0/10/0`) ; `F004` (`0/10/2`) et `F019` (`0/18/0`) suivies dans [M5](../g0006-m5/goal.md).
 
 | Périmètre ouvert | Prochain résultat observable | Blocage / Dépendance |
 | --- | --- | --- |
-| Témoins `EV-F005..F008` `not_run`/`partial` (`6` + `28`) | Tests dédiés pour `EV-F005-007`, `EV-F006-005` (`BoundOverflow`), `EV-F007-004/007/011/015` et matrice complète `T-F007-016` | À compléter avant clôture V1 |
-| MySQL distant, macOS & E2E `B, I, J, K` | `t_f002_mysql_*` (`EXT-MYSQL`), `Rust (macos-latest)` sur `d68ec0ff` et scénarios complets modèles réels | `EXT-MYSQL`, `EXT-OS`, `EXT-MODEL`, `EXT-MODEL-LOCAL` |
+| Témoins `EV-F005..F008` `not_run`/`partial` (`6` + `41`) | Tests dédiés pour `EV-F005-007`, `EV-F006-005` (`BoundOverflow`), `EV-F007-004/007/011/015`, `ReadArtifact` `workflow_draft_revision` (`EV-F006-010`, `A06-213`), déterminisme deux processus `EV-F005-002`, corpus `for_each` R6, matrice `T-F007-016` et cas négatifs `F006`/`F008` | À compléter avant clôture V1 |
+| MySQL distant, macOS & E2E `B, I, J, K` | `t_f002_mysql_*` (`EXT-MYSQL`), `Rust (macos-latest)` sur `e39d2431` et scénarios complets modèles réels | `EXT-MYSQL`, `EXT-OS`, `EXT-MODEL`, `EXT-MODEL-LOCAL` |
 
 ## État au 23 novembre
 

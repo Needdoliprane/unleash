@@ -2,20 +2,23 @@
   "evidence_id": "EV-F015-008",
   "test_id": "T-F015-008",
   "requirement_id": "REQ-CLI-008",
-  "commit": "d68ec0ffb6ec76f8132fa4f43492fec42805d255",
-  "command": "sh tools/bench/bench.sh run-docker-gates pub16: cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast ; targeted packaged fixture runs (t_g0010_aifm_worker_pull, t_audit_w3b_guard_redaction, t_f003_scheduler_sqlite) ; cargo +1.94.1 test --workspace --all-features --locked --offline -- --ignored (excluding live_* and t_f002_mysql_*)",
+  "commit": "e39d2431d29cef6ea9af8c72117d8875360a1044",
+  "command": "UNLEASH_BENCH_SOURCE_SHA=e39d2431d29cef6ea9af8c72117d8875360a1044 sh tools/bench/gates.sh unleash-bench-m4b-20261125 g0011-int all",
   "environment": {
-    "docker_bench_pub16": "unleash-bench-m4b-20261125 (Linux x86_64/arm64, --network none, rustc 1.94.1, SQLite 3.54.1)",
-    "macos_ci_status": "pending push after goal/g0009-audit/pub16 integration onto dev (last macOS CI green on 776fe9b6; d68ec0ff widens timeouts + SEC-006 + SequentialUuidGenerator)"
+    "docker_bench_e39d2431": "unleash-bench-m4b-20261125 (Linux, --network none, rustc 1.94.1, SQLite 3.54.1; cargo test campaign 1 893 passed / 0 failed / 82 ignored; fixture --ignored excluding live_/t_f002_mysql_/child drivers 46 passed / 0 failed)",
+    "gui_renderer": "pnpm --dir apps/gui-renderer run format:check && typecheck && lint && build (1405 modules) && vitest run (13 files, 103 tests passed)",
+    "macos_ci_status": "pending push of goal/g0011-v1-qualif/integration onto dev (last macOS CI green on 776fe9b6; e39d2431 integrates Tracks A-E + t_f012_connect_store fix)"
   },
-  "result": "passed",
-  "observed_at": "2026-12-03T02:13:50Z",
+  "result": "partial",
+  "observed_at": "2026-12-04T03:41:00Z",
   "artifacts": [
     "crates/unleash-cli/tests/t_f015_008_op_operations.rs",
     "crates/unleash-cli/tests/cli_binary.rs",
     "crates/unleash-cli/src/main.rs",
     "crates/unleash-cli/src/op.rs",
-    "crates/unleash-cli/tests/t_m7_update_cli.rs"
+    "crates/unleash-cli/tests/t_m7_update_cli.rs",
+    "crates/unleash-cli/tests/t_f015_002_op_watch_backpressure.rs",
+    "crates/unleash-cli/tests/t_audit_track_b_updater_cli.rs"
   ],
   "verified_tests": [
     "crates/unleash-cli/tests/t_f015_008_op_operations.rs::t_f015_008_op_command_generated_identity_preserved_on_reply_drop",
@@ -41,12 +44,16 @@
     "crates/unleash-cli/src/op.rs::op::tests::op_classify_matches_f015_platform_and_protocol_exit_codes",
     "crates/unleash-cli/src/op.rs::op::tests::op_failure_json_always_includes_code_reason_code_retry_class_and_command_identity",
     "crates/unleash-cli/tests/t_m7_update_cli.rs::t_m7_update_cli_check_dry_run_apply_rollback_and_security_rejections",
-    "crates/unleash-cli/tests/t_m7_update_cli.rs::t_m7_update_cli_rejects_missing_target_and_http_404_with_f015_codes"
+    "crates/unleash-cli/tests/t_m7_update_cli.rs::t_m7_update_cli_rejects_missing_target_and_http_404_with_f015_codes",
+    "crates/unleash-cli/tests/t_f015_002_op_watch_backpressure.rs::t_f015_002_op_watch_resumes_nonblocking_stdout",
+    "crates/unleash-cli/tests/t_audit_track_b_updater_cli.rs::t_audit_upd_001_002_cli_default_exec_check_and_timeout_auto_rollback"
   ],
   "clauses_verified": [
-    "Documented CLI exit codes 0 and 2..=8 across daemon absent, quota/denied, closed pipe, non-TTY, wait/timeout & updater errors"
+    "CLI exit codes 0 and 2..=8 across op_harness contract double & updater CLI (incl. Track B t_audit_upd_001_002_cli_default_exec_check_and_timeout_auto_rollback); real BrokenPipe test (t_f015_002_op_watch_resumes_nonblocking_stdout); wait timeout code 7 returning accepted receipt"
   ],
-  "clauses_not_run": [],
+  "clauses_not_run": [
+    "Policy/quota exit code matrix against real UnleashDaemon (instead of op_harness test double), closed-stdin/stdout matrix for command mode, and assertion that --wait timeout sends zero implicit cancellation and leaves inspectable business state (A06-117)"
+  ],
   "external_gates": [],
-  "limits": "All REQ-CLI-008 documented CLI exit codes (0 and 2..=8 across absent daemon, quota/denied, closed pipe, non-TTY, wait/timeout, and updater errors) verified on the real unleash binary."
+  "limits": "Reclassified passed -> partial (A06-117): updater CLI, Track B rollback & BrokenPipe watch verified; exit-code matrix runs against op_harness double and --wait zero-cancel daemon-state oracle pending."
 }

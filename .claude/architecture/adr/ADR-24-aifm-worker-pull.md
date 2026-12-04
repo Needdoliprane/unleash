@@ -1,12 +1,18 @@
 # ADR-24 — Pull opt-in de mission worker depuis AIFM C12 sans dépendance obligatoire
 
-**Statut : proposé le 2 décembre 2026 (tranches 1 et 2 implémentées dans `unleash-aifm-bootstrap` et `unleash worker {bootstrap,claim-start,run}`, qualification croisée AIFM/AI-Guard ouverte).**
+**Statut : proposé le 2 décembre 2026 (tranches 1 et 2 livrées dans `g0010-aifm-worker-pull` puis durcies en `g0011` Piste C dans `unleash-aifm-bootstrap` et `unleash worker {bootstrap,claim-start,run}` ; qualification croisée AIFM/AI-Guard et ratification formelle ouvertes).**
 
 ## Contexte et principe produit
 
-OVPT Unleash reste intégralement autonome par défaut : aucun déploiement local d'utilisateur final (daemon `unleashd`, `unleash`, `unleash-tui`, `unleash-gui`) ne requiert AIFM ni AI-Guard pour démarrer ou exécuter ses workflows (`F001`, `F005`, `F015`, `ADR-10`). `unleash-aifm-bootstrap` n'est jamais ajouté aux dépendances de `unleashd`, `unleash-client`, `unleash-tui` ou `unleash-gui`.
+OVPT Unleash reste intégralement autonome par défaut : aucun déploiement local d'utilisateur final (daemon `unleashd`, `unleash`, `unleash-tui`, `unleash-gui`) ne requiert AIFM ni AI-Guard pour démarrer ou exécuter ses workflows (`F001`, `F005`, `F015`, `ADR-10`). Cet invariant autonome reste strictement garanti : `unleash-aifm-bootstrap` ne figure jamais dans les `[dependencies]` d'exécution de `unleashd`, `unleash-client`, `unleash-tui` ou `unleash-gui`.
 
 Lorsqu'Unleash fonctionne comme worker éphémère d'une software factory administrée par AIFM et isolée par AI-Guard (`F017`), le worker démarre vierge. Au lancement, il ne reçoit que sa configuration de confiance d'installation et les coordonnées `(mission_id, attempt_id)` et doit tirer lui-même depuis AIFM C12 la révision attribuée, la vérifier cryptographiquement, l'appliquer au daemon local, la relire intégralement puis l'acquitter avant toute autorisation d'effet métier (`bootstrap`, Tranche 1), puis consommer au plus une permission de départ `/claim-start`, démarrer un unique run épinglé, lire le contexte approuvé `review-context` et déposer/réconcilier le rapport `review-report` (`claim-start` / `run`, Tranche 2).
+
+## Suivi de réalisation et durcissements (`g0010` + `g0011` Piste C)
+
+- **Tranches 1 & 2 (`g0010`)** : pull signé/vérifié, application idempotente (`abc@7` épinglé même avec `abc@8` présent), relecture `bearer_token_path` confinée à chaque `POST`, démarrage `at-most-once` `/claim-start` sous `flock`/`0600` (`emit_once`) et soumission/réconciliation `/review-context` + `/review-report` (`crates/unleash-daemon/tests/t_g0010_aifm_worker_pull.rs`).
+- **Durcissements Piste C (`g0011-v1-qualif`, `R7-011`, `AIFM-001`, `A03-002`)** : reprise durable après perte de réponse `/acknowledge` sur redémarrage du daemon sur le même `data_root` (`t_g0010_16_*`), alignement de la canonisation JSON des flottants CPython pour `task_digest` et reprise de revue (`t_g0010_17_*`, `t_g0010_cli_binary_aifm001_restart_and_a03_002_recovery`), classification fermée des erreurs AIFM selon les onze variantes exactes de [aifm-worker-mission-error.v1.schema.json](../../schemas/aifm-worker-mission-error.v1.schema.json) (tout code divergent suit la branche de réponse malformée) et contrôle `fstat` (`nlink`/UID/mode) avant lecture de jeton.
+- **Maintien du statut `proposé`** : l'acceptation formelle de l'ADR par Louis reste distincte jusqu'à la qualification croisée complète contre PostgreSQL 17.12 + `ovpt-aifm` + passerelle AI-Guard ; la mise en œuvre locale reste strictement opt-in sans impact sur le mode autonome par défaut.
 
 ## Décision
 
