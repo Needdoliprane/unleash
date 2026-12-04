@@ -4111,6 +4111,128 @@ fn t_func_auto_join_01_short_circuits_on_threshold_and_impossibility() {
 }
 
 #[test]
+fn t_func_auto_join_01_stops_immediately_on_activation_budget_exhausted() {
+    #[derive(Default)]
+    struct BudgetExhaustedPort {
+        calls: Vec<String>,
+        exhaust_on: &'static str,
+    }
+    impl ReplayActionPort for BudgetExhaustedPort {
+        fn execute_item(
+            &mut self,
+            step_id: &str,
+            _index: usize,
+            _item: &Value,
+            _scope_key: &str,
+        ) -> Result<ActionInvocationOutcome, AutomationError> {
+            self.calls.push(step_id.to_owned());
+            if step_id == self.exhaust_on {
+                return Err(AutomationError::ActivationBudgetExhausted {
+                    reason: "plafond durable atteint".to_owned(),
+                });
+            }
+            Ok(ActionInvocationOutcome {
+                target: TargetObservation::UniqueMatch {
+                    target_id: format!("t-{step_id}"),
+                    business_identity: format!("b-{step_id}"),
+                },
+                effect: EffectStatus::Succeeded,
+                mutation_count: 1,
+            })
+        }
+
+        fn execute_batch_hook(
+            &mut self,
+            _step_id: &str,
+            _batch: &unleash_harness::engine::automation::replay::BatchSummary,
+        ) -> Result<(), AutomationError> {
+            Ok(())
+        }
+    }
+
+    let budget = ReplayExecutionBudget::default();
+    let caps = builtin_replay_capabilities();
+    let mut null_model = NullModelPort;
+    let mut gate = ModelDispatchGate::forbidden(&mut null_model);
+
+    // 1. AnySuccess: b1 returns ActivationBudgetExhausted -> b2 MUST NOT run and error surfaces.
+    let any_doc = replay_v1_2_workflow(
+        "fixture.join01-any-budget",
+        20,
+        &json!({
+            "id": "par-any",
+            "kind": "parallel",
+            "join": "any_success",
+            "branches": [
+                action_json("b1", "fixture.observe-row", "s1"),
+                action_json("b2", "fixture.observe-row", "s2"),
+            ]
+        }),
+        "/results/par-any/outputs",
+    );
+    let any_def = decode(&serde_json::to_vec(&any_doc).unwrap()).unwrap();
+    let mut port_any = BudgetExhaustedPort {
+        calls: Vec::new(),
+        exhaust_on: "b1",
+    };
+    let mut barrier_any = EffectBarrierRegistry::default();
+    let err_any = execute_mechanical_replay_with_capabilities(
+        &any_def,
+        &[],
+        &budget,
+        &mut port_any,
+        &mut gate,
+        &mut barrier_any,
+        &caps,
+    )
+    .expect_err("ActivationBudgetExhausted must stop AnySuccess immediately");
+    assert!(matches!(
+        err_any,
+        AutomationError::ActivationBudgetExhausted { .. }
+    ));
+    assert_eq!(port_any.calls, vec!["b1"]);
+
+    // 2. Quorum(2): b1 succeeds, b2 returns ActivationBudgetExhausted -> b3 MUST NOT run.
+    let q2_doc = replay_v1_2_workflow(
+        "fixture.join01-q2-budget",
+        20,
+        &json!({
+            "id": "par-q2",
+            "kind": "parallel",
+            "join": "quorum",
+            "required_successes": 2,
+            "branches": [
+                action_json("b1", "fixture.observe-row", "s1"),
+                action_json("b2", "fixture.observe-row", "s2"),
+                action_json("b3", "fixture.observe-row", "s3"),
+            ]
+        }),
+        "/results/par-q2/outputs",
+    );
+    let q2_def = decode(&serde_json::to_vec(&q2_doc).unwrap()).unwrap();
+    let mut port_q2 = BudgetExhaustedPort {
+        calls: Vec::new(),
+        exhaust_on: "b2",
+    };
+    let mut barrier_q2 = EffectBarrierRegistry::default();
+    let err_q2 = execute_mechanical_replay_with_capabilities(
+        &q2_def,
+        &[],
+        &budget,
+        &mut port_q2,
+        &mut gate,
+        &mut barrier_q2,
+        &caps,
+    )
+    .expect_err("ActivationBudgetExhausted must stop Quorum immediately");
+    assert!(matches!(
+        err_q2,
+        AutomationError::ActivationBudgetExhausted { .. }
+    ));
+    assert_eq!(port_q2.calls, vec!["b1", "b2"]);
+}
+
+#[test]
 fn t_func_auto_done_02_evaluates_success_when_guard_at_replay_completion() {
     let budget = ReplayExecutionBudget::default();
     let caps = builtin_replay_capabilities();

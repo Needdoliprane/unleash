@@ -10,7 +10,7 @@ use unleash_domain::{
     AuthorityGeneration, CommandId, EvidenceId, ModelPolicy, ProjectId, RegistryVersionId,
     RequestId, Revision, RunId, Sha256Digest, TimestampMs,
 };
-use unleash_harness::ast::{self, Node, NodeKind};
+use unleash_harness::ast::{self, Join, Node, NodeKind};
 use unleash_harness::compiler::{validate_local_references, validate_result_visibility};
 use unleash_harness::contract::VerdictStatus;
 use unleash_harness::engine::automation::csv::{
@@ -33,6 +33,7 @@ use unleash_harness::templates::{
     CsvSeparator, GuidedTemplateId, compile_template, compute_activation_bound,
     validate_template_params,
 };
+use unleash_harness::values::Root;
 use unleash_protocol::dto::workflows_auto::{
     AutomationDraftOrigin, AutomationDraftProjection, AutomationDraftState,
     AutomationEvaluationProjection, AutomationEvaluationState, AutomationMode,
@@ -2746,6 +2747,70 @@ impl ReplayActionPort for V12DryRunPort {
 type ActionInvocationOutcomeProxy =
     unleash_harness::engine::automation::replay::ActionInvocationOutcome;
 
+struct V12StaticChecks {
+    all_passed: bool,
+    replay_eligible: bool,
+}
+
+fn evaluate_v1_2_static_checks(
+    def: &ast::Definition,
+    spec: &EvalInputSpec<'_>,
+    exec_mode: ExecutionMode,
+    checks: &mut Vec<Value>,
+) -> V12StaticChecks {
+    let refs_ok =
+        validate_local_references(def).is_empty() && validate_result_visibility(def).is_empty();
+    checks.push(json!({
+        "check_id": "references_and_visibility",
+        "status": if refs_ok { "pass" } else { "fail" },
+    }));
+
+    let mode_policy_ok = validate_workflow_mode(def, exec_mode).is_ok()
+        && def.model_policy().is_some_and(|p| {
+            matches!(
+                (p, spec.model_policy),
+                (ast::ModelPolicy::Forbidden, ModelPolicy::Forbidden)
+                    | (
+                        ast::ModelPolicy::AllowedBounded,
+                        ModelPolicy::AllowedBounded
+                    )
+            )
+        })
+        && (spec.model_policy != ModelPolicy::Forbidden
+            || (def.budget().max_llm_calls().get() == 0
+                && def.budget().max_cost_microusd().get() == 0));
+    checks.push(json!({
+        "check_id": "mode_and_model_policy",
+        "status": if mode_policy_ok { "pass" } else { "fail" },
+    }));
+
+    let bounds_ok = compute_activation_bound(def.body())
+        .is_ok_and(|bound| bound <= def.budget().max_step_activations().get());
+    checks.push(json!({
+        "check_id": "static_bounds",
+        "status": if bounds_ok { "pass" } else { "fail" },
+    }));
+
+    let ast_fail_free = !node_unconditionally_fails(def.body());
+    checks.push(json!({
+        "check_id": "static_ast_fail",
+        "status": if ast_fail_free { "pass" } else { "fail" },
+    }));
+
+    let budget_ok = spec
+        .budget_micros
+        .is_none_or(|limit| def.budget().max_cost_microusd().get() <= limit);
+    checks.push(json!({
+        "check_id": "budget_micros",
+        "status": if budget_ok { "pass" } else { "fail" },
+    }));
+
+    V12StaticChecks {
+        all_passed: refs_ok && mode_policy_ok && bounds_ok && ast_fail_free && budget_ok,
+        replay_eligible: refs_ok && mode_policy_ok && bounds_ok,
+    }
+}
+
 fn evaluate_v1_2_workflow(
     spec: &EvalInputSpec<'_>,
     doc: &Value,
@@ -2768,66 +2833,15 @@ fn evaluate_v1_2_workflow(
     }
 
     let mut checks = Vec::new();
-    let mut passed = true;
+    let static_checks = evaluate_v1_2_static_checks(&def, spec, exec_mode, &mut checks);
+    let mut passed = static_checks.all_passed;
     let mut denied_attempts = 0_u64;
-
-    let refs_ok =
-        validate_local_references(&def).is_empty() && validate_result_visibility(&def).is_empty();
-    if refs_ok {
-        checks.push(json!({ "check_id": "references_and_visibility", "status": "pass" }));
-    } else {
-        passed = false;
-        checks.push(json!({ "check_id": "references_and_visibility", "status": "fail" }));
-    }
-
-    let mode_policy_ok = validate_workflow_mode(&def, exec_mode).is_ok()
-        && def.model_policy().is_some_and(|p| {
-            matches!(
-                (p, spec.model_policy),
-                (ast::ModelPolicy::Forbidden, ModelPolicy::Forbidden)
-                    | (
-                        ast::ModelPolicy::AllowedBounded,
-                        ModelPolicy::AllowedBounded
-                    )
-            )
-        })
-        && (spec.model_policy != ModelPolicy::Forbidden
-            || (def.budget().max_llm_calls().get() == 0
-                && def.budget().max_cost_microusd().get() == 0));
-    if mode_policy_ok {
-        checks.push(json!({ "check_id": "mode_and_model_policy", "status": "pass" }));
-    } else {
-        passed = false;
-        checks.push(json!({ "check_id": "mode_and_model_policy", "status": "fail" }));
-    }
-
-    let bounds_ok = compute_activation_bound(def.body()).is_ok();
-    checks.push(json!({
-        "check_id": "static_bounds",
-        "status": if bounds_ok { "pass" } else { "fail" },
-    }));
-    passed &= bounds_ok;
-
-    let budget_ok = spec
-        .budget_micros
-        .is_none_or(|limit| def.budget().max_cost_microusd().get() <= limit);
-    checks.push(json!({
-        "check_id": "budget_micros",
-        "status": if budget_ok { "pass" } else { "fail" },
-    }));
-    passed &= budget_ok;
 
     let (items, data_ok) = extract_v1_2_sample_items(spec.sample_dr, &mut checks);
     passed &= data_ok;
 
     let mut executed_steps = Vec::new();
-    if exec_mode == ExecutionMode::DeterministicReplay
-        && (spec.dry_run || spec.sample_dr.is_some())
-        && refs_ok
-        && mode_policy_ok
-        && bounds_ok
-        && data_ok
-    {
+    if exec_mode == ExecutionMode::DeterministicReplay && static_checks.replay_eligible && data_ok {
         let dry_ok = execute_v1_2_replay_dry_run(
             &def,
             &items,
@@ -2902,10 +2916,17 @@ fn execute_v1_2_replay_dry_run(
             .max_concurrent_action_executions()
             .map_or(1, |c| usize::try_from(c.get()).unwrap_or(1).max(1)),
     };
+    let synthetic_items;
+    let effective_items = if items.is_empty() && contains_root_input_for_each(def.body()) {
+        synthetic_items = [json!({ "row_id": "dry-run-0", "cells": {} })];
+        &synthetic_items[..]
+    } else {
+        items
+    };
     let caps = builtin_replay_capabilities();
     let res = execute_mechanical_replay_with_capabilities(
         def,
-        items,
+        effective_items,
         &budget,
         &mut port,
         &mut gate,
@@ -2961,6 +2982,61 @@ fn contains_for_each_node(node: &Node) -> bool {
         }
         NodeKind::Repeat(rep) => contains_for_each_node(rep.body()),
         _ => false,
+    }
+}
+
+fn contains_root_input_for_each(node: &Node) -> bool {
+    match node.kind() {
+        NodeKind::ForEach(fe) => {
+            fe.items_path().root() == Root::Input
+                || contains_root_input_for_each(fe.body())
+                || fe.after_batch().is_some_and(contains_root_input_for_each)
+        }
+        NodeKind::Sequence(seq) => seq.steps().any(contains_root_input_for_each),
+        NodeKind::Parallel(par) => par.branches().any(contains_root_input_for_each),
+        NodeKind::Choice(ch) => {
+            ch.cases().any(|c| contains_root_input_for_each(c.then()))
+                || contains_root_input_for_each(ch.otherwise())
+        }
+        NodeKind::Repeat(rep) => contains_root_input_for_each(rep.body()),
+        _ => false,
+    }
+}
+
+fn node_unconditionally_fails(node: &Node) -> bool {
+    match node.kind() {
+        NodeKind::Fail(_) => true,
+        NodeKind::Sequence(seq) => seq.steps().any(node_unconditionally_fails),
+        NodeKind::Parallel(par) => {
+            let total = par.branches().len();
+            match par.join() {
+                Join::All => par.branches().any(node_unconditionally_fails),
+                Join::AnySuccess => par.branches().all(node_unconditionally_fails),
+                Join::Quorum => {
+                    let required = par
+                        .required_successes()
+                        .and_then(|c| usize::try_from(c.get()).ok())
+                        .unwrap_or(1)
+                        .min(total);
+                    let viable = par
+                        .branches()
+                        .filter(|branch| !node_unconditionally_fails(branch))
+                        .count();
+                    viable < required
+                }
+            }
+        }
+        NodeKind::Choice(ch) => {
+            ch.cases()
+                .all(|case| node_unconditionally_fails(case.then()))
+                && node_unconditionally_fails(ch.otherwise())
+        }
+        NodeKind::Repeat(rep) => node_unconditionally_fails(rep.body()),
+        NodeKind::ForEach(fe) => {
+            node_unconditionally_fails(fe.body())
+                || fe.after_batch().is_some_and(node_unconditionally_fails)
+        }
+        NodeKind::Action(_) | NodeKind::Task(_) => false,
     }
 }
 
@@ -3374,23 +3450,35 @@ fn verify_publish_eval_and_version_conn(
     }
 
     for mode in &p.draft.supported_modes {
-        let has_passed: bool = conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM automation_evaluations
-                 WHERE draft_id = ?1
-                   AND candidate_content_hash = ?2
-                   AND automation_mode = ?3
-                   AND state = 'passed'
-                   AND (?3 != 'replay' OR model_dispatch_count = 0)
-             )",
+        let mut stmt = conn.prepare(
+            "SELECT er.required_checks
+             FROM automation_evaluations e
+             LEFT JOIN evaluation_reports er ON er.evaluation_report_id = e.evaluation_report_id
+             WHERE e.draft_id = ?1
+               AND e.candidate_content_hash = ?2
+               AND e.automation_mode = ?3
+               AND e.state = 'passed'
+               AND (?3 != 'replay' OR e.model_dispatch_count = 0)",
+        )?;
+        let rows = stmt.query_map(
             params![
                 p.draft.draft_id,
                 p.draft.content_hash.as_prefixed_str(),
                 mode
             ],
-            |r| r.get(0),
+            |r| r.get::<_, Option<String>>(0),
         )?;
-        if !has_passed {
+        let mut has_qualified = false;
+        for item in rows {
+            let checks_opt = item?;
+            if let Some(raw_checks) = checks_opt
+                && report_checks_allow_publication(&raw_checks, mode)
+            {
+                has_qualified = true;
+                break;
+            }
+        }
+        if !has_qualified {
             return Err(StoreError::ContractViolation {
                 reason: Some(ReasonCode::EvidenceUnavailable),
                 message: "Aucune évaluation réussie pour l'un des modes déclarés".to_owned(),
@@ -3413,6 +3501,36 @@ fn verify_publish_eval_and_version_conn(
         });
     }
     Ok(())
+}
+
+fn report_checks_allow_publication(raw_checks: &str, mode: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw_checks) else {
+        return false;
+    };
+    if let Some(report) = val.get("report") {
+        return val.get("overall_verdict").and_then(Value::as_str) == Some("pass")
+            && report.get("overall_verdict").and_then(Value::as_str) == Some("pass")
+            && report.get("publish_eligible").and_then(Value::as_bool) == Some(true);
+    }
+    let Some(checks) = val.get("checks").and_then(Value::as_array) else {
+        return false;
+    };
+    if val.get("overall_verdict").and_then(Value::as_str) != Some("pass") {
+        return false;
+    }
+    let has_status = |id: &str, status: &str| {
+        checks.iter().any(|c| {
+            c.get("check_id").and_then(Value::as_str) == Some(id)
+                && c.get("status").and_then(Value::as_str) == Some(status)
+        })
+    };
+    if !has_status("static_bounds", "pass") || has_status("static_ast_fail", "fail") {
+        return false;
+    }
+    if mode == "replay" {
+        return has_status("replay_dry_run", "pass") || has_status("for_each_dry_run", "pass");
+    }
+    true
 }
 
 fn prepare_mode_publication_specs(

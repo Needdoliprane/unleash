@@ -237,7 +237,7 @@ impl UnleashStore {
         let commit = self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             commit_neutralization_tx(tx, &cfg, now, &input, &staged, reason, allow_prior_epoch)
         });
-        if commit.is_err()
+        if matches!(commit, Err(_) | Ok(WorkerNeutralizationOutcome::Skipped))
             && let Err(err) = self.release_pin(&pin_id)
         {
             tracing::warn!(code = %err.error_code(), "Pin de neutralisation conservé pour réconciliation");
@@ -564,15 +564,13 @@ fn commit_neutralization_tx(
         return Ok(WorkerNeutralizationOutcome::Skipped);
     }
 
-    ensure_neutralizer_principal_tx(tx, now)?;
-    tx_publish_object_reference(tx, config.id_generator.as_ref(), now, &staged.publish_req)?;
-
     let already_recorded: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM execution_checkpoint_observations WHERE reservation_id = ?1)",
         [row.reservation_id.to_string()],
         |r| r.get(0),
     )?;
     if already_recorded {
+        crate::objects::tx_release_pin(tx, now, &staged.pin_id)?;
         return if same_epoch {
             Ok(WorkerNeutralizationOutcome::ProofsRecordedSameEpoch {
                 reservation_id: row.reservation_id,
@@ -581,6 +579,9 @@ fn commit_neutralization_tx(
             Ok(WorkerNeutralizationOutcome::Skipped)
         };
     }
+
+    ensure_neutralizer_principal_tx(tx, now)?;
+    tx_publish_object_reference(tx, config.id_generator.as_ref(), now, &staged.publish_req)?;
 
     let obs = insert_four_checkpoint_proofs_tx(tx, config, now, &row, staged.object_hash)?;
     if same_epoch {

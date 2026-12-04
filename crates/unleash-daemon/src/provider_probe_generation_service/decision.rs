@@ -216,6 +216,41 @@ async fn mark_probe_budget_exhausted_and_wait(
     wait_for_admission_wakeup(state, draining, changes, deadline, activity).await
 }
 
+async fn compute_remote_wait_deadline(
+    state: &Arc<DaemonRuntimeState>,
+    probe_id: unleash_domain::ProviderProbeId,
+    activity: &GenerationActivity,
+) -> Result<Option<tokio::time::Instant>, GenerationDecisionError> {
+    let remaining_ms = compute_probe_remaining_ms(state, probe_id).await?;
+    if remaining_ms == 0 {
+        fail_queued_probe_on_timeout_or_drain(
+            state,
+            probe_id,
+            "provider_probe_queue_deadline_expired",
+            activity,
+        )
+        .await;
+        return Ok(None);
+    }
+    Ok(Some(
+        tokio::time::Instant::now() + std::time::Duration::from_millis(remaining_ms),
+    ))
+}
+
+#[cfg(test)]
+pub(super) async fn try_acquire_remote_admission_waiting_if_needed(
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: &mut GenerationActivity,
+) -> Result<bool, GenerationDecisionError> {
+    Ok(
+        acquire_remote_admission_waiting_if_needed(state, command, caller, activity)
+            .await?
+            .is_some(),
+    )
+}
+
 async fn acquire_remote_admission_waiting_if_needed(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
@@ -226,12 +261,10 @@ async fn acquire_remote_admission_waiting_if_needed(
     let mut draining = state.drain_started_tx.subscribe();
     let probe_id = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
     let mut consecutive_conflicts = 0_u8;
-    let remaining_ms = compute_probe_remaining_ms(state, probe_id).await?;
-    if remaining_ms == 0 {
+    let Some(deadline) = compute_remote_wait_deadline(state, probe_id, activity).await? else {
         return Ok(None);
-    }
+    };
     let mut last_failure_reason: &'static str = "provider_probe_queue_deadline_expired";
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(remaining_ms);
     loop {
         if *state.drain_started_tx.borrow() || tokio::time::Instant::now() >= deadline {
             fail_queued_probe_on_timeout_or_drain(state, probe_id, last_failure_reason, activity)

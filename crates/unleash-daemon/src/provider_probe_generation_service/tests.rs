@@ -1718,3 +1718,60 @@ fn t_b8_a5_02_ollama_managed_generation_persists_durations_and_usage_across_rest
     assert_eq!(gen2.get("durations"), None);
     Ok(())
 }
+
+#[test]
+fn t_g0011_remote_probe_zero_remaining_ms_fails_without_leaving_queued() -> TestResult {
+    let fixture = GenerationEnvironment::new()?;
+    let store = &fixture.store;
+    let caller = &fixture.caller;
+    let command = generation_command(store, caller)?;
+    let accepted = store
+        .commit_provider_generation_preparation(&command, caller)?
+        .receipt()
+        .clone();
+    store
+        .commit_provider_generation_authorizing(&command, caller, |record, isolation| {
+            super::authorizing(store, record, isolation)
+        })?
+        .ok_or("no generation authorization request")?;
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("probe context missing")?
+        .context
+        .action_id;
+    let state = fixture.runtime_state(accepted.event_cursor)?;
+
+    // Advance past the 5_000 ms deadline so compute_probe_remaining_ms returns 0 on entry.
+    fixture.clock.advance_ms(6_000);
+    let mut activity = GenerationActivity {
+        broker_activity: Arc::new(state.broker_activity.admit().ok_or("broker closed")?),
+        mutation_permit: Some(Arc::new(
+            Arc::clone(&state.in_flight_mutations).try_acquire_owned()?,
+        )),
+    };
+    let admitted = fixture.runtime.block_on(
+        super::decision::try_acquire_remote_admission_waiting_if_needed(
+            &state,
+            &command,
+            caller,
+            &mut activity,
+        ),
+    )?;
+    assert!(!admitted);
+
+    let probe_state: String = store.read_snapshot(|conn, _| {
+        conn.query_row(
+            "SELECT state FROM provider_probes WHERE probe_id=?1",
+            [probe.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from)
+    })?;
+    assert_eq!(probe_state, "ended");
+    let action_after = store
+        .inspect_broker_action(action)?
+        .ok_or("action missing after deadline fail")?;
+    assert_eq!(action_after.state, ActionState::Denied);
+    Ok(())
+}

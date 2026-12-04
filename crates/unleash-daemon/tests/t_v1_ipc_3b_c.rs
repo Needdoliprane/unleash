@@ -4324,3 +4324,456 @@ async fn t_auto_dryrun_false_green_01_fail_step_and_budget_enforced() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn t_auto_dryrun_false_green_01_adversarial_bypasses_blocked() {
+    let data = local_test_dir("dryrun-adv-data").expect("dir data");
+    let rdv = local_test_dir("dryrun-adv-rdv").expect("dir rdv");
+    let proj_root = local_test_dir("dryrun-adv-proj").expect("dir proj");
+    std::fs::set_permissions(rdv.path(), PermissionsExt::from_mode(0o700)).expect("chmod");
+    let (handle, mut client) = start_daemon_with_verifier(data.path(), rdv.path(), None).await;
+    let auth = client.hello().authority_generation;
+    let pid = ProjectId::from_u128(0xD2A1_0001);
+    let root_str = proj_root.path().display().to_string();
+    create_project(
+        &mut client,
+        auth,
+        pid,
+        1,
+        "DryRun Adv Proj",
+        Some(&root_str),
+    )
+    .await;
+    let disc_id = issue_f009_discovery_receipt(&mut client, auth, pid, 5_000, 0xD2A1_F009).await;
+
+    let action_step = |id: &str| {
+        json!({
+            "id": id,
+            "kind": "action",
+            "operation": { "id": "demo.data.observe", "version": 1 },
+            "contract_profile": { "id": "demo.contract.observe", "version": 1 },
+            "scope_key": "implementation",
+            "inputs": {},
+            "timeout_seconds": 30,
+            "max_attempts": 1,
+            "retry_policy": "never"
+        })
+    };
+
+    // Case (i): for_each whose static bound (1 + 5*1 = 6) exceeds max_step_activations (4)
+    // evaluated WITHOUT data_revision_id (items = []) in both replay and supervised modes.
+    for (idx, (mode, pol, max_llm, max_cost)) in [
+        ("replay", "forbidden", 0_u64, 0_u64),
+        ("supervised", "allowed_bounded", 1_u64, 100_u64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let wf = serde_json::to_string_pretty(&json!({
+            "schema_version": "unleash.workflow.v1.2",
+            "workflow_id": format!("wf.adv.fe.bound.{mode}"),
+            "version": 1,
+            "name": "ForEach exceeding max_step_activations",
+            "description": "Case (i)",
+            "model_policy": pol,
+            "bindings": {},
+            "budget": {
+                "max_duration_seconds": 60,
+                "max_step_activations": 4,
+                "max_llm_calls": max_llm,
+                "max_output_tokens": 0,
+                "max_cost_microusd": max_cost,
+                "max_agent_executions": 0,
+                "max_concurrent_action_executions": 1
+            },
+            "body": {
+                "id": "seq_root",
+                "kind": "sequence",
+                "steps": [{
+                    "id": "fe_over",
+                    "kind": "for_each",
+                    "items": { "source": "path", "path": "/input/rows" },
+                    "max_items": 5,
+                    "batch_size": 5,
+                    "body": action_step("row_act")
+                }]
+            },
+            "completion": {
+                "success_when": { "op": "exists", "path": "/results/seq_root/outputs" }
+            }
+        }))
+        .unwrap();
+        let base = 100 + u128::try_from(idx).unwrap() * 20;
+        let did = Uuid::from_u128(0xD2A1_1000 + u128::try_from(idx).unwrap());
+        let did_s = did.to_string();
+        client
+            .send_command(&cmd_env(
+                auth,
+                base,
+                base,
+                Some(pid),
+                did,
+                Revision::INITIAL,
+                "CreateAutomationDraft",
+                json!({
+                    "entry_id": format!("auto.adv.bound.{mode}"),
+                    "discovery_receipt_id": disc_id,
+                    "supported_modes": [mode],
+                    "content": wf
+                }),
+            ))
+            .await
+            .unwrap();
+        client
+            .send_command(&cmd_env(
+                auth,
+                base + 1,
+                base + 1,
+                Some(pid),
+                did,
+                Revision::new(1),
+                "ValidateAutomationDraft",
+                json!({ "draft_id": did_s, "draft_revision": 1 }),
+            ))
+            .await
+            .unwrap();
+        let eval_r = client
+            .send_command(&cmd_env(
+                auth,
+                base + 2,
+                base + 2,
+                Some(pid),
+                did,
+                Revision::new(2),
+                "EvaluateAutomationDraft",
+                json!({
+                    "draft_id": did_s,
+                    "draft_revision": 2,
+                    "automation_mode": mode,
+                    "model_policy": pol,
+                    "target": "fixture",
+                    "dry_run": true
+                }),
+            ))
+            .await
+            .unwrap();
+        let eid = eval_r
+            .result_ref
+            .as_deref()
+            .and_then(|s| s.strip_prefix("automation-evaluation:"))
+            .unwrap()
+            .to_owned();
+        let proj: AutomationEvaluationProjection = decode_query(
+            client
+                .query(&qry_env(
+                    base + 3,
+                    Some(pid),
+                    "GetAutomationEvaluation",
+                    json!({ "evaluation_id": eid }),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            proj.state,
+            AutomationEvaluationState::Failed,
+            "for_each exceeding max_step_activations MUST evaluate as Failed in {mode}"
+        );
+        let pub_err = remote_err(
+            client
+                .send_command(&cmd_env(
+                    auth,
+                    base + 4,
+                    base + 4,
+                    Some(pid),
+                    did,
+                    Revision::new(2),
+                    "PublishAutomationVersion",
+                    json!({
+                        "draft_id": did_s,
+                        "draft_revision": 2,
+                        "evaluation_id": eid
+                    }),
+                ))
+                .await,
+        );
+        assert_eq!(pub_err.reason_code, Some(ReasonCode::EvidenceUnavailable));
+    }
+
+    // Case (ii): sequence containing Fail evaluated with `"dry_run": false` (no data_revision_id, no oracles).
+    let fail_seq_wf = serde_json::to_string_pretty(&json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "wf.adv.dryrun.false",
+        "version": 1,
+        "name": "Sequence Fail bypass dry_run=false",
+        "description": "Case (ii)",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 60,
+            "max_step_activations": 10,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": {
+            "id": "seq_root",
+            "kind": "sequence",
+            "steps": [
+                action_step("s1"),
+                {
+                    "id": "s_fail",
+                    "kind": "fail",
+                    "code": "EXPECTED_FAIL",
+                    "message": "Fail must reject dry_run=false too"
+                }
+            ]
+        },
+        "completion": {
+            "success_when": { "op": "eq", "path": "/results/seq_root/status", "value": "succeeded" }
+        }
+    }))
+    .unwrap();
+    let d_false = Uuid::from_u128(0xD2A1_2001);
+    let d_false_s = d_false.to_string();
+    client
+        .send_command(&cmd_env(
+            auth,
+            200,
+            200,
+            Some(pid),
+            d_false,
+            Revision::INITIAL,
+            "CreateAutomationDraft",
+            json!({
+                "entry_id": "auto.adv.dryrun.false",
+                "discovery_receipt_id": disc_id,
+                "supported_modes": ["replay"],
+                "content": fail_seq_wf
+            }),
+        ))
+        .await
+        .unwrap();
+    client
+        .send_command(&cmd_env(
+            auth,
+            201,
+            201,
+            Some(pid),
+            d_false,
+            Revision::new(1),
+            "ValidateAutomationDraft",
+            json!({ "draft_id": d_false_s, "draft_revision": 1 }),
+        ))
+        .await
+        .unwrap();
+    let eval_false_res = client
+        .send_command(&cmd_env(
+            auth,
+            202,
+            202,
+            Some(pid),
+            d_false,
+            Revision::new(2),
+            "EvaluateAutomationDraft",
+            json!({
+                "draft_id": d_false_s,
+                "draft_revision": 2,
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "dry_run": false
+            }),
+        ))
+        .await
+        .unwrap();
+    let eval_false_id = eval_false_res
+        .result_ref
+        .as_deref()
+        .and_then(|s| s.strip_prefix("automation-evaluation:"))
+        .unwrap()
+        .to_owned();
+    let eval_false_proj: AutomationEvaluationProjection = decode_query(
+        client
+            .query(&qry_env(
+                203,
+                Some(pid),
+                "GetAutomationEvaluation",
+                json!({ "evaluation_id": eval_false_id }),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        eval_false_proj.state,
+        AutomationEvaluationState::Failed,
+        "dry_run=false must NEVER produce a Passed evaluation on a workflow containing Fail"
+    );
+    let pub_false = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                204,
+                204,
+                Some(pid),
+                d_false,
+                Revision::new(2),
+                "PublishAutomationVersion",
+                json!({
+                    "draft_id": d_false_s,
+                    "draft_revision": 2,
+                    "evaluation_id": eval_false_id
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(pub_false.reason_code, Some(ReasonCode::EvidenceUnavailable));
+
+    // Case (iii): for_each whose body unconditionally fails, evaluated with dry_run=true and WITHOUT data_revision_id.
+    let fail_fe_wf = serde_json::to_string_pretty(&json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "wf.adv.fe.fail",
+        "version": 1,
+        "name": "ForEach with Fail body without data_revision_id",
+        "description": "Case (iii)",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 60,
+            "max_step_activations": 10,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 1
+        },
+        "body": {
+            "id": "fe_fail_root",
+            "kind": "for_each",
+            "items": { "source": "path", "path": "/input/rows" },
+            "max_items": 3,
+            "batch_size": 1,
+            "body": {
+                "id": "item_seq",
+                "kind": "sequence",
+                "steps": [
+                    action_step("item_act"),
+                    {
+                        "id": "item_fail",
+                        "kind": "fail",
+                        "code": "ITEM_FAIL",
+                        "message": "Fail in for_each body"
+                    }
+                ]
+            }
+        },
+        "completion": {
+            "success_when": { "op": "exists", "path": "/results/fe_fail_root/outputs" }
+        }
+    }))
+    .unwrap();
+    let d_fe_fail = Uuid::from_u128(0xD2A1_3001);
+    let d_fe_fail_s = d_fe_fail.to_string();
+    client
+        .send_command(&cmd_env(
+            auth,
+            300,
+            300,
+            Some(pid),
+            d_fe_fail,
+            Revision::INITIAL,
+            "CreateAutomationDraft",
+            json!({
+                "entry_id": "auto.adv.fe.fail",
+                "discovery_receipt_id": disc_id,
+                "supported_modes": ["replay"],
+                "content": fail_fe_wf
+            }),
+        ))
+        .await
+        .unwrap();
+    client
+        .send_command(&cmd_env(
+            auth,
+            301,
+            301,
+            Some(pid),
+            d_fe_fail,
+            Revision::new(1),
+            "ValidateAutomationDraft",
+            json!({ "draft_id": d_fe_fail_s, "draft_revision": 1 }),
+        ))
+        .await
+        .unwrap();
+    let eval_fe_fail_r = client
+        .send_command(&cmd_env(
+            auth,
+            302,
+            302,
+            Some(pid),
+            d_fe_fail,
+            Revision::new(2),
+            "EvaluateAutomationDraft",
+            json!({
+                "draft_id": d_fe_fail_s,
+                "draft_revision": 2,
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "dry_run": true
+            }),
+        ))
+        .await
+        .unwrap();
+    let eval_fe_fail_id = eval_fe_fail_r
+        .result_ref
+        .as_deref()
+        .and_then(|s| s.strip_prefix("automation-evaluation:"))
+        .unwrap()
+        .to_owned();
+    let eval_fe_fail_proj: AutomationEvaluationProjection = decode_query(
+        client
+            .query(&qry_env(
+                303,
+                Some(pid),
+                "GetAutomationEvaluation",
+                json!({ "evaluation_id": eval_fe_fail_id }),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        eval_fe_fail_proj.state,
+        AutomationEvaluationState::Failed,
+        "for_each with Fail body evaluated without data_revision_id MUST fail"
+    );
+    let pub_fe_fail = remote_err(
+        client
+            .send_command(&cmd_env(
+                auth,
+                304,
+                304,
+                Some(pid),
+                d_fe_fail,
+                Revision::new(2),
+                "PublishAutomationVersion",
+                json!({
+                    "draft_id": d_fe_fail_s,
+                    "draft_revision": 2,
+                    "evaluation_id": eval_fe_fail_id
+                }),
+            ))
+            .await,
+    );
+    assert_eq!(
+        pub_fe_fail.reason_code,
+        Some(ReasonCode::EvidenceUnavailable)
+    );
+
+    handle
+        .shutdown_graceful("adv dryrun test done")
+        .await
+        .expect("shutdown");
+}

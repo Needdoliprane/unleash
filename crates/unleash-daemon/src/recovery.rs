@@ -108,14 +108,19 @@ fn inspect_live_processes_read_only(
                 match inspect_process_identity(pid) {
                     Ok(observed) => {
                         let expected_uid = u32::try_from(entry.owner_uid).unwrap_or(0);
+                        let (Ok(boot_identity), Ok(start_identity)) = (
+                            unleash_platform::BootIdentity::new(boot),
+                            unleash_platform::StartIdentity::new(start),
+                        ) else {
+                            verdicts.push((entry.process_id, RecoveryProcessVerdict::Suspect));
+                            continue;
+                        };
                         let expected = unleash_platform::OsProcessIdentity {
                             pid,
                             pgid: observed.pgid,
                             owner_uid: expected_uid,
-                            boot_identity: unleash_platform::BootIdentity::new(boot)
-                                .unwrap_or_else(|_| observed.boot_identity.clone()),
-                            start_identity: unleash_platform::StartIdentity::new(start)
-                                .unwrap_or_else(|_| observed.start_identity.clone()),
+                            boot_identity,
+                            start_identity,
                             backend: observed.backend,
                         };
                         match verify_process_identity(&expected) {
@@ -175,14 +180,18 @@ fn verify_reconciling_target_dead(
             Err(PlatformError::ProcessNotFound { .. }) => Some("os_process_not_found"),
             Err(_) => None,
             Ok(observed) => {
+                let (Ok(boot_identity), Ok(start_identity)) = (
+                    BootIdentity::new(boot.to_owned()),
+                    StartIdentity::new(start.to_owned()),
+                ) else {
+                    return None;
+                };
                 let expected = OsProcessIdentity {
                     pid,
                     pgid: observed.pgid,
                     owner_uid: uid,
-                    boot_identity: BootIdentity::new(boot.to_owned())
-                        .unwrap_or_else(|_| observed.boot_identity.clone()),
-                    start_identity: StartIdentity::new(start.to_owned())
-                        .unwrap_or_else(|_| observed.start_identity.clone()),
+                    boot_identity,
+                    start_identity,
                     backend: observed.backend,
                 };
                 match verify_process_identity(&expected) {
@@ -316,5 +325,39 @@ pub(crate) fn neutralize_single_reconciling_invocation_blocking(
         Ok(cursor) => Ok(cursor),
         Err(StoreError::CapacityBlocked(_)) => Ok(None),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_reconciling_target_dead;
+    use unleash_domain::{
+        AttemptId, AuthorityGeneration, DaemonEpoch, Fence, InvocationId, LeaseId, ReservationId,
+        Revision,
+    };
+    use unleash_platform::effective_uid;
+    use unleash_store::ReconcilingInvocationTarget;
+
+    #[test]
+    fn t_g0011_corrupt_ledger_process_identity_returns_none_conservatively() {
+        let target = ReconcilingInvocationTarget {
+            invocation_id: InvocationId::from_u128(1),
+            attempt_id: AttemptId::from_u128(2),
+            reservation_id: ReservationId::from_u128(3),
+            lease_id: LeaseId::from_u128(4),
+            authority_generation: AuthorityGeneration::from_u128(5),
+            daemon_epoch: DaemonEpoch::new(1),
+            fence: Fence::new(1),
+            boot_identity: "boot-1".to_owned(),
+            unit_revision: Revision::new(1),
+            pid: Some(std::process::id()),
+            owner_uid: Some(effective_uid()),
+            process_boot_identity: Some(String::new()),
+            start_identity: Some("start-ok".to_owned()),
+            exit_observed_in_ledger: false,
+            exit_code: None,
+            exit_signal: None,
+        };
+        assert_eq!(verify_reconciling_target_dead(&target, false, None), None);
     }
 }

@@ -6107,7 +6107,7 @@ fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
     } else {
         "ps"
     };
-    let mut cmd = Command::new(ps_bin);
+    let mut cmd = std::process::Command::new(ps_bin);
     cmd.env_clear()
         .env("LC_ALL", "C")
         .args(["-axo", "pid=,ppid="])

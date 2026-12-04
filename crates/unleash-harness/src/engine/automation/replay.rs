@@ -1310,6 +1310,7 @@ impl<A: ReplayActionPort> ReplayAstContext<'_, A> {
                                 | AutomationError::ModelCallsForbidden { .. }
                                 | AutomationError::IsolationUnavailable { .. }
                                 | AutomationError::BoundExceeded { .. }
+                                | AutomationError::ActivationBudgetExhausted { .. }
                         )
                     {
                         self.results = pre_results;

@@ -732,8 +732,9 @@ async fn close_after_channel_closed(
             let reaped = tokio::time::timeout(STARTUP_TIMEOUT, pending.child.wait()).await;
             drop(pending.child);
             recorded?;
-            if matches!(reaped, Ok(Ok(_))) {
-                Ok(None)
+            if let Ok(Ok(status)) = reaped {
+                let (_, exit_signal) = extract_exit_code_and_signal(status);
+                Ok(exit_signal)
             } else {
                 Err(WorkerLaunchError::ProcessExitUnconfirmed)
             }

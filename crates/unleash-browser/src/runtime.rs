@@ -214,7 +214,14 @@ fn compute_file_sha256_bounded(
         if read_bytes == 0 {
             break;
         }
-        total = total.saturating_add(read_bytes as u64);
+        let chunk_len = u64::try_from(read_bytes).map_err(|_| BrowserError::RuntimeMismatch {
+            details_ref: component_label.to_owned(),
+            message: format!(
+                "Taille de lecture hors plage pour '{component_label}' à '{}'",
+                path.display()
+            ),
+        })?;
+        total = total.saturating_add(chunk_len);
         if max_bytes.is_some_and(|cap| total > cap) {
             return Err(BrowserError::RuntimeMismatch {
                 details_ref: component_label.to_owned(),
@@ -487,7 +494,10 @@ fn read_bounded_regular_metadata_text(path: &Path, max_bytes: u64) -> Option<Str
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > max_bytes {
+    if u64::try_from(bytes.len())
+        .ok()
+        .is_none_or(|len| len > max_bytes)
+    {
         return None;
     }
     String::from_utf8(bytes).ok()

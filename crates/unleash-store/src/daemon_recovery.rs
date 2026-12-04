@@ -388,6 +388,8 @@ fn finalize_undispatched_prior_epoch_probe_tx(
                AND state IN ('prepared', 'authorizing', 'authorized', 'approval_required')",
             params![now_ms.as_i64(), aid_str],
         )?;
+        let action_id: unleash_domain::ActionId = aid_str.parse()?;
+        crate::budgets::tx_release_action_budget_if_open(tx, action_id)?;
     }
     tx.execute(
         "UPDATE model_calls SET state = 'failed', revision = revision + 1
