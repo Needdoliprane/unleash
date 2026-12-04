@@ -68,6 +68,9 @@ function parseCsvRecords(raw: string, separator: "," | ";"): string[][] {
       continue;
     }
 
+    if (ch === "\r" && raw[i + 1] !== "\n") {
+      throw new Error("Retour chariot CR isolé interdit hors cellule citée.");
+    }
     if (afterClosingQuote && ch !== separator && ch !== "\r" && ch !== "\n") {
       throw new Error("Guillemet CSV suivi de caractères inattendus.");
     }
