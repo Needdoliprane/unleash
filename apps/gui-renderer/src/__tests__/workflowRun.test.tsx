@@ -142,13 +142,16 @@ it("T-F014-012 (renderer) — annule un run en pause avec le contrat IPC v2", as
   await user.click(await screen.findByRole("button", { name: "Annuler Run" }));
 
   await waitFor(() => {
-    expect(cancel).toHaveBeenCalledExactlyOnceWith({
-      command_id: expect.stringMatching(/^[0-9a-f-]{36}$/u),
-      project_id: projectId,
-      aggregate_id: runId,
-      expected_revision: 3,
-      payload: { reason: "Annulation demandée depuis la fiche du run" },
-    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+  const command = cancel.mock.lastCall?.[0];
+  expect(command?.command_id).toMatch(/^[0-9a-f-]{36}$/u);
+  expect(command).toEqual({
+    command_id: command?.command_id,
+    project_id: projectId,
+    aggregate_id: runId,
+    expected_revision: 3,
+    payload: { reason: "Annulation demandée depuis la fiche du run" },
   });
   expect(await screen.findByText("Annulé", { exact: true })).toBeVisible();
 });
